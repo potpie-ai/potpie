@@ -7,7 +7,7 @@ services from one local runtime composition.
 - **Entrypoint:** `potpie/cli/main.py` (registered as the `potpie`
   console script in `pyproject.toml` → `[project.scripts]`).
 - **Command groups:** `potpie/cli/commands/` — one module per
-  `cli-flow.md` section (`bootstrap`, `query`, `pots`/`source`, `host`,
+  command group (`bootstrap`, `query`, `pots`/`source`, `host`,
   `daemon`, `ledger`, `graph`, `timeline`, `backend`, `skills`, `cloud`).
 - **Cross-cutting contract:** `commands/_common.py` owns `--json` output, the
   exit-code map (0 ok / 1 validation / 2 unavailable / 3 degraded / 4 auth), the
@@ -71,18 +71,11 @@ potpie host use local            # back to this machine
   `.pots` (synchronous, any thread) and `.extension(name, request, result_type)`;
   synchronous code runs them with `.run(awaitable)`.
 
-The full contract is in
-[`docs/context-graph/cli-flow.md`](../../docs/context-graph/cli-flow.md#hosts-commandshostpy).
-
 ## Authoritative reference
 
-The full command catalog, flags, profiles (local vs managed), and the output
-contract live in **[`docs/context-graph/cli-flow.md`](../../docs/context-graph/cli-flow.md)**.
-The end-state architecture (services, ports, composition roots) is in
-**[`docs/context-graph/architecture.md`](../../docs/context-graph/architecture.md)**.
-
-Run `potpie --help` (or `python -m potpie.cli.main --help`) to list
-the live commands.
+The user-facing command reference is
+[`docs/reference/cli.md`](../../docs/reference/cli.md). Run `potpie --help`
+(or `python -m potpie.cli.main --help`) to list the live commands.
 
 ## Local install (this repo)
 

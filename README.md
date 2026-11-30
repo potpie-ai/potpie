@@ -142,7 +142,9 @@ If your team needs a new integration or harness, please
 
 ## Architecture
 
-Potpie's current architecture is CLI-first. CLI is designed to be used by both humans and agents. Read the deeper architecture notes in [`docs/context-graph/architecture.md`](https://github.com/potpie-ai/potpie/blob/main/docs/context-graph/architecture.md).
+Potpie's current architecture is CLI-first. CLI is designed to be used by both humans and agents.
+
+User documentation lives in [`docs/`](https://github.com/potpie-ai/potpie/tree/main/docs) and is published at [docs.potpie.ai](https://docs.potpie.ai).
 
 ## License
 

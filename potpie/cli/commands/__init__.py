@@ -1,6 +1,6 @@
 """Typed-client and Potpie-service CLI command surface.
 
-One Typer sub-app (or top-level command set) per ``cli-flow.md`` command group,
+One Typer sub-app (or top-level command set) per command group,
 routing context operations through ``EngineClient`` and root-owned operations
 through finite Potpie services. Assembled into the root app by ``build_app``
 (see ``potpie/cli/main.py``).

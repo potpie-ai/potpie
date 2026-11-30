@@ -1,103 +1,125 @@
 ---
 title: Installation
-description: Install the Potpie CLI from PyPI with uv or pip.
+description: Install the Potpie CLI from PyPI, choose optional extras, and set up semantic document search.
 ---
 
-## Step 1: install the CLI through [PyPI](https://pypi.org/project/potpie/) with `uv` or `pip`
+## Requirements
+
+- Python 3.12, 3.13, or 3.14
+- macOS, Linux, or Windows
+- [uv](https://docs.astral.sh/uv/) (recommended) or `pip`
+- Optional: Docker or Podman, to run Qdrant for semantic document search
+
+## Install the CLI
+
+Install Potpie from [PyPI](https://pypi.org/project/potpie/) as an isolated
+tool with `uv`:
 
 ```bash
 uv tool install potpie
 ```
 
-or:
+Or with `pip`:
 
 ```bash
 python3 -m pip install --user potpie
 ```
 
-> [!NOTE]
-> Use `uv tool install potpie` to isolate the CLI from other Python packages.
+The install adds two commands to your `PATH`: `potpie` and `potpie-daemon`. You
+run `potpie`; it starts and stops `potpie-daemon` for you.
 
-## Step 2: start Qdrant for resource semantic search
-
-The default `qdrant_hybrid` resource index combines SQLite text search with
-vectors stored in a separate Qdrant service. Start a local service with Docker:
+Check the install:
 
 ```bash
-docker run -d --name potpie-qdrant -p 127.0.0.1:6333:6333 -v potpie-qdrant-data:/qdrant/storage qdrant/qdrant:v1.19.2
+potpie --version
 ```
 
-The same command works with `podman` in place of `docker`. The named volume
-preserves vectors across container replacements; the port is bound to this
-machine only. Start an existing stopped container with
-`docker start potpie-qdrant` (or `podman start potpie-qdrant`).
+If your shell cannot find `potpie` after a `uv tool install`, run
+`uv tool update-shell` and open a new terminal.
 
-Potpie connects to `http://127.0.0.1:6333` by default. To use another service,
-set its URL before starting the Potpie daemon:
+## Optional extras
+
+The base install covers the CLI, the local daemon, the embedded graph database,
+and integration logins. Extras add heavier features:
+
+| Extra | Adds |
+| --- | --- |
+| `embeddings` | Sentence-transformer models for semantic search (installs PyTorch). |
+| `ingest` | Source ingestion helpers for GitHub and reconciliation. |
+| `telemetry` | Crash reporting and metrics delivery. |
+| `ui` | The animated logo in the setup wizard. |
+| `all` | Every extra above. |
+
+Install extras with the usual syntax:
 
 ```bash
-export CONTEXT_ENGINE_QDRANT_URL="https://your-qdrant-host.example"
-export CONTEXT_ENGINE_QDRANT_API_KEY="your-service-api-key"
+uv tool install "potpie[embeddings]"
 ```
 
-In PowerShell:
+Without `embeddings`, Potpie uses a built-in hashing embedder that needs no
+model download. Semantic matches are weaker, but everything works.
 
-```powershell
-$env:CONTEXT_ENGINE_QDRANT_URL = "https://your-qdrant-host.example"
-$env:CONTEXT_ENGINE_QDRANT_API_KEY = "your-service-api-key"
-```
+## Semantic document search with Qdrant
 
-Set the API key only when the Qdrant service requires one. These commands apply
-to the current shell; restart an already running daemon from that shell with
-`potpie daemon restart` to pick up changes.
+Potpie can store documents such as PDFs, spreadsheets, and wiki pages for agents
+to search (see [Documents](../guides/documents.md)). The default document index,
+`qdrant_hybrid`, combines SQLite full-text search with vectors stored in a
+[Qdrant](https://qdrant.tech/) service.
 
-Qdrant stores vectors and pot/document routing identifiers, including document
-slugs. Resource text stays in SQLite, along with cached embeddings and pending
-vector updates and deletions. If Qdrant is unavailable, text search continues
-and index status reports the reason. The background worker retries pending work after the
-service returns, reusing cached embeddings. Check it with
-`potpie resource index status`.
+Qdrant is optional. When it is not running, document text search keeps working,
+and `potpie resource index status` reports why vector search is unavailable.
 
-For text search without a Qdrant service, select `sqlite_fts`:
+To run Qdrant locally:
 
 ```bash
-potpie config set resource_index sqlite_fts
+docker run -d --name potpie-qdrant -p 127.0.0.1:6333:6333 \
+  -v potpie-qdrant-data:/qdrant/storage qdrant/qdrant:v1.19.2
+```
+
+The same command works with `podman`. The named volume keeps vectors across
+container restarts, and the port is bound to this machine only. Start a stopped
+container again with `docker start potpie-qdrant`.
+
+Potpie connects to `http://127.0.0.1:6333` by default. To use another Qdrant
+service, or to use text search only, see
+[Resource search index](../reference/configuration.md#resource-search-index).
+
+## Platform notes
+
+- **Windows.** The default graph backend is `ladybug`, a file-backed store,
+  because FalkorDBLite has no Windows build. macOS and Linux default to
+  `falkordb_lite`.
+- **Linux ARM64.** The default graph backend needs
+  `potpie-falkordblite==0.10.0.post1` (glibc 2.36 or newer, such as Debian 12).
+  If an older environment has the upstream `falkordblite` package installed,
+  stop the daemon, uninstall `falkordblite`, then install
+  `potpie-falkordblite`. The two packages provide the same module and must not
+  be installed together. For a `uv tool` install, reinstall into a fresh tool
+  environment instead.
+
+## Upgrade
+
+```bash
+uv tool upgrade potpie
 potpie daemon restart
 ```
 
-`CONTEXT_ENGINE_RESOURCE_INDEX=sqlite_fts` is the equivalent environment
-override and takes precedence over the config key.
+A daemon started by an older Potpie version keeps running after an upgrade.
+The CLI reports it as `stale`, and `potpie daemon restart` replaces it. Run
+`potpie skills update --agent <harness>` afterwards to refresh agent skills.
 
-## Linux ARM64
-
-The Linux ARM64 default graph backend requires
-`potpie-falkordblite==0.10.0.post1`, which repairs the native module packaging.
-The prebuilt wheel supports glibc 2.36 or newer and has been validated on Debian
-12 (glibc 2.36). This corrected distribution must be published
-alongside the Potpie release before a normal PyPI installation of that release
-can succeed. Until then, use wheels built from this checkout; the native build
-recipe is in `scripts/packaging/falkordblite/README.md`. macOS and other Linux
-architectures continue using the upstream `falkordblite` distribution.
-
-Fresh isolated environments install only the corrected distribution. For an
-existing environment, follow the [migration steps below](#upgrading-an-existing-linux-arm64-environment)
-before restarting Potpie.
-
-### Upgrading an existing Linux ARM64 environment
-
-Stop the daemon with `potpie daemon stop` and download or build the corrected
-wheel first. In the Python environment that runs Potpie, remove the old package
-before installing the repair:
+## Uninstall
 
 ```bash
-python -m pip uninstall falkordblite
-python -m pip install --force-reinstall --no-deps /path/to/potpie_falkordblite-0.10.0.post1-<platform>.whl
+potpie daemon stop
+uv tool uninstall potpie
 ```
 
-Replace the path with the actual wheel filename. Both distributions own the
-`redislite` import, so they must not coexist. If both are already installed,
-remove `falkordblite` and reinstall the corrected wheel in the same order. This
-package migration preserves Potpie's data directory. For a `uv tool` install,
-reinstall into a fresh isolated tool environment instead of mixing packages.
+Uninstalling keeps your data. To delete it, remove the Potpie home directory
+(`~/.potpie`, or `$CONTEXT_ENGINE_HOME` if you set it) and the credentials
+directory (`~/.config/potpie`). To remove installed agent skills first, run
+`potpie skills remove --all --agent <harness>` before uninstalling.
 
-Continue with [First steps](./first-steps.md) to run the setup wizard.
+## Next step
+
+Continue with the [quickstart](./quickstart.md).

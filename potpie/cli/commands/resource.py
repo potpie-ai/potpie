@@ -3,8 +3,7 @@
 Document payloads are the bytes the graph only points at. An agent writes an
 extraction script, the script emits a chunk directory, and ``resource import``
 absorbs it; ``resource get`` resolves a chunk id straight to its text with no
-graph query on the path. See "Resource store" in
-``docs/context-graph/architecture.md``.
+graph query on the path.
 
 Every command is one typed operation (``resource_import``, ``resource_get``,
 ``resource_list``, ``resource_rm``, ``resource_index_*``) dispatched through

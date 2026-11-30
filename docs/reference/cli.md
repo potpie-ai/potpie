@@ -1,64 +1,164 @@
 ---
 title: CLI reference
-description: Main Potpie CLI commands and examples.
+description: Every potpie command group and command, with its purpose and main options.
 ---
 
-## Basic CLI user checklist
+## Global options
 
-The main CLI commands are:
+Put global options before the command, as in `potpie --json status`.
+
+| Option | Effect |
+| --- | --- |
+| `--json` | Print machine-readable JSON, including for errors. |
+| `--verbose`, `-v` | Print full tracebacks for unexpected errors. |
+| `--host local\|managed` | Run this command against one host without changing the active one. |
+| `--version` | Print the Potpie, engine, and Python versions. |
+| `--help` | Show help for any command or group. |
+
+Most commands that read or write a graph accept `--pot <ref>`, where `<ref>` is
+a pot name or ID, optionally qualified as `local:<ref>` or `managed:<ref>`.
+Exit codes are listed in [Troubleshooting](../guides/troubleshooting.md#errors-and-exit-codes).
+
+## Context
 
 | Command | Purpose |
 | --- | --- |
-| `potpie setup` | Run first-time local setup for config, daemon, default pot, and agent skills. |
-| `potpie login` | Sign in to Potpie for account-backed and managed features. |
-| `potpie github login` / `potpie linear login` | Connect source integrations you want agents to use. |
-| `potpie status` | Show context readiness for the active pot, including daemon, graph, and skill checks. |
-| `potpie auth status` | Show configured integration auth status. |
-| `potpie auth status --verify` | Verify integration credentials with lightweight API checks. |
-| `potpie doctor` | Run local diagnostics for daemon, backend capabilities, and skill drift. |
-| `potpie source add repo .` | Register the current repo as a source for the resolved pot. |
-| `potpie pot list` / `potpie pot use {id-or-name}` | List pots and choose the active workspace. |
-| `potpie resolve "{task}"` | Get the context an agent should read before starting a task. |
-| `potpie search "{query}"` | Look up a specific file, workflow, bug, decision, or convention. |
-| `potpie record --type {type} --summary "{summary}"` | Save a project decision, fix, or preference. |
-| `potpie graph ...` | Use lower-level graph reads, quality checks, proposals, and commits. |
-| `potpie ui` | Open the graph explorer served by the local daemon (`--pot managed:{id}` for a managed host). |
-| `potpie host set {url} --token -` | Point the CLI at a managed context-graph host; the API key is read from stdin. |
-| `potpie host use local` / `potpie host use managed` | Choose which host commands talk to by default. |
-| `potpie host list` / `potpie host clear` | Show the configured hosts, or forget the managed one. |
-| `potpie --host managed {command}` | Run one command against a host without changing the active one. |
-| `potpie skills install --agent {agent}` | Install or refresh Potpie guidance for an agent harness. |
+| `potpie resolve "<task>"` | Pull bounded context for a task. Options: `--intent`, `--include`, `--mode fast\|balanced\|deep\|verify`, `--limit`. |
+| `potpie search "<query>"` | Narrow lookup of a known phrase or entity. Options: `--include`, `--intent`, `--limit`. |
+| `potpie record --type <type> --summary "<text>"` | Write a durable learning. Options: `--detail key=value` (repeatable), `--scope key:value`. |
+| `potpie status` | Host, pot, backend, graph, and skill readiness. Options: `--intent`, `--harness`. |
+| `potpie timeline recent` | Recent project events. Options: `--window`, `--since`, `--until`, `--service`, `--query`, `--limit`, `--format`. |
 
-Examples:
+See [Using context](../guides/using-context.md) for record types and examples.
 
-```bash
-potpie setup --repo . --agent claude
-potpie github login
-potpie auth status
-potpie status
-potpie source add repo .
-potpie resolve "what should I know before working in this repository?"
-potpie search "authentication flow"
-potpie record --type decision --summary "Prefer the Potpie CLI for graph work"
-```
+## Setup and diagnostics
 
-### Managed hosts
+| Command | Purpose |
+| --- | --- |
+| `potpie setup` | Idempotent first run: config, storage, backend, default pot, daemon, repository source, skills. Options: `--repo`, `--pot`, `--agent`, `--backend`, `--embeddings`, `--embedding-model`, `--daemon/--in-process`, `--dry-run`, `--yes`. |
+| `potpie doctor` | Diagnose the daemon, install, backend, routing, and document index. |
+| `potpie ui` | Open the graph explorer. Options: `--pot`, `--no-open`. |
+| `potpie config list\|get\|set\|unset` | Read and write `config.json`. See [Configuration](./configuration.md#config-keys). |
+| `potpie telemetry status\|enable\|disable` | Control telemetry. See [Telemetry and privacy](./telemetry.md). |
 
-A managed host serves the same commands from a hosted graph. Pot refs can name
-their host (`managed:{id}`, `local:{id}`); a bare ref is looked up on the active
-host only.
+## Accounts and integrations
 
-```bash
-printf '%s\n' "$KEY" | potpie host set https://your-host.example --token -
-potpie host use managed
-potpie pot list --managed
-potpie pot use managed:{id} --also-default-for-current-repo
-potpie resolve "what changed in the payment flow?"
-potpie --host local status
-```
+| Command | Purpose |
+| --- | --- |
+| `potpie login` | Sign in to Potpie in the browser, or store a key with `--api-key`. |
+| `potpie logout` | Remove Potpie account credentials. |
+| `potpie whoami` | Show the identity the current host sees. |
+| `potpie auth status [--verify]` | Show integration connections; `--verify` checks each with a read-only API call. |
+| `potpie github login\|logout\|repos` | GitHub, via device flow. |
+| `potpie gitlab login\|logout\|ls\|repos\|select` | GitLab, via personal access token; supports several instances. |
+| `potpie gitbucket login\|logout\|repos` | GitBucket, via personal access token. |
+| `potpie linear login\|logout\|ls\|select` | Linear, via browser OAuth; `login --add` connects another workspace. |
+| `potpie jira login\|logout\|ls\|select` | Jira, via Atlassian API token. |
+| `potpie confluence login\|logout\|ls\|select` | Confluence, via Atlassian API token. |
 
-`potpie pot grant`, `revoke` and `grants` share a managed pot with other
-people; the local host is single-user. Setup, skills, the daemon and
-integration logins always stay on your machine.
+See [Integrations](../guides/integrations.md).
 
-See the [docs](https://docs.potpie.ai) for the full command reference and more examples.
+## Pots and sources
+
+| Command | Purpose |
+| --- | --- |
+| `potpie pot list` | List pots on every configured host. Options: `--local`, `--managed`, `--archived`. |
+| `potpie pot create <name>` | Create a pot. Options: `--repo`, `--use`, `--no-default`. |
+| `potpie pot use <ref>` / `potpie use <ref>` | Make a pot active. Option: `--also-default-for-current-repo`. |
+| `potpie pot info` | Show the resolved pot. |
+| `potpie pot linked` | Show pots linked to a repository and its default. |
+| `potpie pot rename <ref> <new-name>` | Rename a pot. |
+| `potpie pot reset [<ref>] --confirm` | Clear a pot's graph and documents. |
+| `potpie pot archive <ref> --confirm` | Clear and retire a pot. |
+| `potpie pot default show\|set\|clear` | Manage a repository's default pot. Option: `--repo`. |
+| `potpie pot grant\|revoke\|grants` | Share a pot on a managed host (admin only). |
+| `potpie source add <kind> <location>` | Register a source without ingesting it. Kinds: `repo`, `linear`, `jira`, `confluence`, `notion`, `url`. |
+| `potpie source list\|status\|remove` | List, inspect, or remove sources. |
+
+See [Pots and sources](../guides/pots-and-sources.md).
+
+## Hosts
+
+| Command | Purpose |
+| --- | --- |
+| `potpie host list` | Show the local and managed hosts and which is active. |
+| `potpie host set <url> --token -` | Configure a managed host; the key is read from stdin. Options: `--no-check`, `--allow-insecure`. |
+| `potpie host use local\|managed` | Make a host active. |
+| `potpie host clear` | Forget the managed host. |
+
+See [Managed hosts](../guides/managed-hosts.md).
+
+## Skills
+
+| Command | Purpose |
+| --- | --- |
+| `potpie skills list` | List available skills. |
+| `potpie skills install [<id>]` | Install the bundle, or one skill. |
+| `potpie skills update [<id>]` | Update installed skills. |
+| `potpie skills remove [<id>\|--all]` | Remove skills. |
+| `potpie skills status` | Show installed, missing, outdated, drifted, and disabled skills. |
+
+All skills commands take `--agent claude|codex|cursor|opencode` (default
+`claude`), `--scope global|project` (default `global`), and `--path`. See
+[Coding harnesses and skills](../guides/coding-harnesses.md).
+
+## Documents
+
+| Command | Purpose |
+| --- | --- |
+| `potpie resource import <dir> --doc <slug>` | Import a chunk directory as one document. Options: `--source-ref`, `--source-kind`. |
+| `potpie resource list --doc <slug>` | List a document's sections and chunk IDs. |
+| `potpie resource get <id>...` | Read chunk text by ID. Option: `--with-neighbors`. |
+| `potpie resource rm <slug> --confirm` | Remove a document. |
+| `potpie resource index status\|build\|rebuild` | Inspect, fill, or rebuild the search index. |
+
+See [Documents](../guides/documents.md).
+
+## Daemon and backend
+
+| Command | Purpose |
+| --- | --- |
+| `potpie daemon start\|stop\|restart` | Control the local daemon. |
+| `potpie daemon status` | Exit `0` when the daemon answers, `2` otherwise. |
+| `potpie daemon logs` | Show the daemon log. Options: `--tail`, `--follow`, `--since`. |
+| `potpie backend list\|status\|doctor` | Show graph backend profiles and health. |
+
+See [Configuration](./configuration.md#graph-backends) for backend profiles.
+
+## Graph workbench
+
+Lower-level commands that skills use to read and write the graph directly.
+
+| Command | Purpose |
+| --- | --- |
+| `potpie graph catalog` | Discover the graph contract: views, mutation operations, and ontology. |
+| `potpie graph describe [<subgraph>]` | Describe a subgraph or view. |
+| `potpie graph status` | Graph counts and readiness for a pot. |
+| `potpie graph read --subgraph <s> --view <v>` | Read a named view, with filters for query, scope, repo, and time. |
+| `potpie graph neighborhood --entity <key>` | Show the facts around one entity. |
+| `potpie graph search-entities <query>` | Find existing entities before a write. |
+| `potpie graph mutation-template` | Print a mutation skeleton for `propose`. |
+| `potpie graph propose` | Validate a mutation plan from `--file` or stdin. |
+| `potpie graph commit [<plan-id>]` | Commit a proposed plan. Option: `--verify`. |
+| `potpie graph bulk apply` | Apply a large mutation set in chunks. |
+| `potpie graph history` | Show change history for an entity, claim, or plan. |
+| `potpie graph commits` / `commit-show <id>` | List commits or show one. |
+| `potpie graph revert <id>` / `rollback` | Preview undoing changes; apply with `apply-preview <id>`. |
+| `potpie graph inbox ...` | Pending graph work: `add`, `list`, `show`, `claim`, `mark-applied`, `mark-rejected`, `close`. |
+| `potpie graph quality ...` | Read-only reports: `summary`, `duplicate-candidates`, `stale-facts`, `conflicting-claims`, `orphan-entities`, `low-confidence`, and more. |
+| `potpie graph export <file>` / `import <file>` | Back up or restore a pot snapshot. |
+| `potpie graph repair` | Rebuild derived graph indexes. |
+| `potpie graph nudge` | Decide whether to inject context or prompt a write for a session event. |
+
+## Event Ledger
+
+| Command | Purpose |
+| --- | --- |
+| `potpie ledger use managed\|self-hosted [<url>]` | Bind an Event Ledger to the local graph. |
+| `potpie ledger status\|disconnect` | Show or clear the binding. |
+| `potpie ledger query` | Read ledger event history. |
+| `potpie ledger pull --source <id>` | Pull events from a ledger source. |
+| `potpie ledger sources list` | List ledger source connectors. |
+
+`potpie cloud` commands are listed under "Coming soon" in `potpie --help` and
+are still in development.
