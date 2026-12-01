@@ -1,7 +1,8 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: ECS staging tasks and optional API service on an existing HTTPS ALB and private RDS database.
+Description: GitHub ingestion staging receiver, migration and scheduled collector on ECS Fargate.
 Parameters:
   Image: {Type: String, AllowedPattern: '.+@sha256:[a-f0-9]{64}'}
+  MigrationImage: {Type: String, Default: '', AllowedPattern: '(.+@sha256:[a-f0-9]{64})?', Description: Optional migration digest for upgrading a running stack before changing its services}
   Architecture: {Type: String, Default: ARM64, AllowedValues: [ARM64, X86_64]}
   Cluster: {Type: String}
   PrivateSubnets: {Type: 'List<AWS::EC2::Subnet::Id>'}
@@ -21,7 +22,26 @@ Parameters:
   InstallationId: {Type: String, AllowedPattern: '[1-9][0-9]*'}
   RepositoryId: {Type: String, AllowedPattern: '[1-9][0-9]*'}
   EnableService: {Type: String, Default: 'false', AllowedValues: ['false', 'true']}
+  EnableCollector: {Type: String, Default: 'false', AllowedValues: ['false', 'true']}
+  HistoryFrom: {Type: String, Default: '', Description: Earliest merge timestamp to request in historical scans with UTC offset}
+  GitHubAppId: {Type: String, Default: '', AllowedPattern: '([1-9][0-9]*)?'}
+  GitHubAppKeySecret: {Type: String, Default: ''}
+  CollectorExecutionRole: {Type: String, Default: ''}
+Rules:
+  RequireCollectorSettings:
+    RuleCondition: !Equals [!Ref EnableCollector, 'true']
+    Assertions:
+      - Assert: !And
+          - !Not [!Equals [!Ref HistoryFrom, '']]
+          - !Not [!Equals [!Ref GitHubAppId, '']]
+          - !Not [!Equals [!Ref GitHubAppKeySecret, '']]
+          - !Not [!Equals [!Ref CollectorExecutionRole, '']]
+        AssertDescription: A collector needs a history boundary, GitHub App credentials and execution role.
 Conditions:
+  HasMigrationImage: !Not [!Equals [!Ref MigrationImage, '']]
+  HasCollectorRole: !Not [!Equals [!Ref CollectorExecutionRole, '']]
+  Collect: !Equals [!Ref EnableCollector, 'true']
+  RunCollector: !And [!Condition Collect, !Condition Serve]
   Serve: !Equals [!Ref EnableService, 'true']
 Resources:
   Migration:
@@ -35,10 +55,11 @@ Resources:
       ExecutionRoleArn: !Ref MigrationExecutionRole
       ContainerDefinitions:
         - Name: migrate
-          Image: !Ref Image
+          Image: !If [HasMigrationImage, !Ref MigrationImage, !Ref Image]
           Essential: true
           Command: [migrate]
           Environment:
+            - {Name: LEDGER_HISTORY_FROM, Value: !Ref HistoryFrom}
             - {Name: LEDGER_POT_ID, Value: !Ref PotId}
             - {Name: GITHUB_INSTALLATION_ID, Value: !Ref InstallationId}
             - {Name: GITHUB_REPOSITORY_ID, Value: !Ref RepositoryId}
@@ -76,6 +97,48 @@ Resources:
           LogConfiguration:
             LogDriver: awslogs
             Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: api}
+  Collector:
+    Type: AWS::ECS::TaskDefinition
+    Condition: Collect
+    Properties:
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      RuntimePlatform: {CpuArchitecture: !Ref Architecture, OperatingSystemFamily: LINUX}
+      Cpu: '256'
+      Memory: '512'
+      ExecutionRoleArn: !If [HasCollectorRole, !Ref CollectorExecutionRole, !Ref ApiExecutionRole]
+      ContainerDefinitions:
+        - Name: collector
+          Image: !Ref Image
+          Essential: true
+          Command: [collect]
+          Environment:
+            - {Name: LEDGER_POT_ID, Value: !Ref PotId}
+            - {Name: GITHUB_INSTALLATION_ID, Value: !Ref InstallationId}
+            - {Name: GITHUB_REPOSITORY_ID, Value: !Ref RepositoryId}
+            - {Name: GITHUB_APP_ID, Value: !Ref GitHubAppId}
+          Secrets:
+            - {Name: DATABASE_URL, ValueFrom: !Ref RuntimeDsnSecret}
+            - {Name: LEDGER_DB_CA_PEM, ValueFrom: !Ref RdsCaSecret}
+            - {Name: GITHUB_APP_PRIVATE_KEY, ValueFrom: !Ref GitHubAppKeySecret}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: collector}
+  CollectorService:
+    Type: AWS::ECS::Service
+    Condition: RunCollector
+    Properties:
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      DesiredCount: 1
+      TaskDefinition: !Ref Collector
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref PrivateSubnets
+          SecurityGroups: [!Ref TaskSecurityGroup]
   ApiService:
     Type: AWS::ECS::Service
     Condition: Serve
@@ -98,3 +161,5 @@ Outputs:
   MigrationTaskDefinition: {Value: !Ref Migration}
   ApiTaskDefinition: {Value: !Ref Receiver}
   Service: {Condition: Serve, Value: !Ref ApiService}
+  CollectorTaskDefinition: {Condition: Collect, Value: !Ref Collector}
+  CollectorServiceName: {Condition: RunCollector, Value: !GetAtt CollectorService.Name}

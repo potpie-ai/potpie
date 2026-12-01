@@ -99,3 +99,46 @@ def test_journal_scope_and_transport(tmp_path):
     assert a != stream_directory(tmp_path, "https://test.example", "p2", "github:6")
     with pytest.raises(ValueError):
         stream_directory(tmp_path, "http://test.example", "p1", "github:6")
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ([], [30] * 8),
+        (["--max-idle-seconds", "300"], [30, 60, 120, 240, 300, 300, 30, 30]),
+    ],
+)
+def test_follower_idle_budget_and_reset(tmp_path, monkeypatch, options, expected):
+    import random
+    import time
+
+    import typer
+    from typer.testing import CliRunner
+
+    from potpie.cli.commands import _common, ledger
+    from potpie.runtime import ledger_follow
+    from potpie_context_engine.adapters.outbound import local_paths
+
+    pages = iter([(0, False)] * 6 + [(1, False), (0, False)])
+    waits = []
+
+    def sync(*args):
+        page = next(pages, None)
+        if page is None:
+            raise typer.Exit(0)
+        return page
+
+    monkeypatch.setenv("POTPIE_LEDGER_URL", "https://test.example")
+    monkeypatch.setenv("POTPIE_LEDGER_TOKEN", "test-reader")
+    monkeypatch.setattr(ledger, "get_root_runtime", lambda: None)
+    monkeypatch.setattr(ledger, "resolve_pot_id", lambda host, pot: pot)
+    monkeypatch.setattr(_common, "get_engine_client", lambda pot: None)
+    monkeypatch.setattr(local_paths, "default_home", lambda: tmp_path)
+    monkeypatch.setattr(ledger_follow, "sync_page", sync)
+    monkeypatch.setattr(random, "uniform", lambda a, b: b)
+    monkeypatch.setattr(time, "sleep", waits.append)
+    result = CliRunner().invoke(
+        ledger.ledger_app, ["follow", "--pot", "p", "--source", "github:6", *options]
+    )
+    assert result.exit_code == 0, result.exception
+    assert waits == expected

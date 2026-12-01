@@ -198,9 +198,17 @@ def ledger_follow(
         ..., "--pot", help="Destination pot for verified merge observations."
     ),
     once: bool = typer.Option(False, "--once", help="Drain the current feed and exit."),
+    max_idle_seconds: int = typer.Option(
+        30,
+        "--max-idle-seconds",
+        min=30,
+        max=300,
+        help="Maximum wait between empty feed checks. Increase to reduce idle requests.",
+    ),
 ) -> None:
     """Follow a staging feed and publish cited GitHub merge observations."""
     import os
+    import random
     import time
     from contextlib import closing
 
@@ -283,6 +291,7 @@ def ledger_follow(
                 ) as http,
             ):
                 total = 0
+                idle_seconds = 30
                 while True:
                     try:
                         applied, more = sync_page(
@@ -298,6 +307,8 @@ def ledger_follow(
                         time.sleep(30)
                         continue
                     total += applied
+                    if applied or more:
+                        idle_seconds = 30
                     if not more:
                         if once:
                             emit(
@@ -305,6 +316,9 @@ def ledger_follow(
                                 human=f"verified {total} merge(s)",
                             )
                             return
-                        time.sleep(30)
+                        # Desynchronize installations and reduce empty feed reads.
+                        time.sleep(random.uniform(0.9, 1.0) * idle_seconds)  # noqa: S311
+                        if not applied:
+                            idle_seconds = min(max_idle_seconds, idle_seconds * 2)
         finally:
             lock.release()

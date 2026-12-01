@@ -48,6 +48,7 @@ benchmarks = [
 embeddings = [
     "sentence-transformers>=5.6.0",
 ]
+ledger-github = ["pyjwt>=2.15.0", "cryptography>=50.0.0"]
 github = [
     "pygithub>=2.8.0",
 ]

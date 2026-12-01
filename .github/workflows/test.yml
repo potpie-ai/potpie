@@ -208,6 +208,16 @@ jobs:
     name: Root suite (installed artifacts, Python 3.13)
     needs: [build-distributions, build-parsing, build-falkordblite]
     runs-on: ubuntu-latest
+    services:
+      ledger-postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: ledger_test
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres -d ledger_test" --health-interval 5s
+          --health-timeout 5s --health-retries 5
     steps:
       - uses: actions/checkout@v4
         with:
@@ -230,8 +240,11 @@ jobs:
           python -m venv "$RUNNER_TEMP/root-tests"
           "$RUNNER_TEMP/root-tests/bin/python" scripts/test_distributions.py \
             --artifacts artifacts --commit "$GITHUB_SHA" --target linux-x86_64 --profile full --install-only
-          "$RUNNER_TEMP/root-tests/bin/python" -m pip install pytest pytest-asyncio build hatchling packaging
+          engine_wheels=(artifacts/distributions/engine/*.whl)
+          "$RUNNER_TEMP/root-tests/bin/python" -m pip install pytest pytest-asyncio build hatchling packaging "${engine_wheels[0]}[ledger-github,postgres]"
       - name: Run root behavior, frontend and source contracts
+        env:
+          POTPIE_TEST_LEDGER_DSN: postgresql://postgres:postgres@localhost:5432/ledger_test
         run: |
           "$RUNNER_TEMP/root-tests/bin/python" scripts/test_suites.py root --profile installed
           "$RUNNER_TEMP/root-tests/bin/python" scripts/test_suites.py root --profile source --checks python

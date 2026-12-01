@@ -5,23 +5,19 @@ from __future__ import annotations
 import hmac
 import json
 import os
-import re
-from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
-from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from potpie_context_engine.adapters.github_webhook import verify_github_signature
+from potpie_context_engine.ledger_service.github import (
+    MergedPR,
+    merge_event,
+    repository_name,
+)
 from potpie_context_engine.ledger_service.store import Binding, Store
-
-
-class MergedPR(BaseModel):
-    id: Annotated[int, Field(strict=True, gt=0)]
-    number: Annotated[int, Field(strict=True, gt=0)]
-    merged_at: datetime
 
 
 def configured_store():
@@ -126,30 +122,25 @@ def build_app(binding: Binding, store: Store, secret: str, token: str):
         try:
             pr = MergedPR.model_validate(raw_pr)
             delivery = UUID(request.headers.get("x-github-delivery", ""))
-            name = repo["full_name"]
-            if (
-                not isinstance(name, str)
-                or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name)
-                or pr.merged_at.tzinfo is None
-            ):
-                raise ValueError("invalid repository or timestamp")
-        except (KeyError, ValueError, ValidationError) as exc:
+            event = merge_event(binding.source, repository_name(repo), pr)
+        except (KeyError, ValueError) as exc:
             raise HTTPException(422, "invalid merge fields or delivery ID") from exc
-        event = {
-            "event_id": f"{binding.source}:pr:{pr.id}:merge",
-            "kind": "pr.merged",
-            "provider": "github",
-            "source_id": binding.source,
-            "occurred_at": pr.merged_at.isoformat(),
-            "payload": {
-                "repository": name,
-                "pr_id": pr.id,
-                "number": pr.number,
-                "citation": f"https://github.com/{name}/pull/{pr.number}",
-            },
-        }
         await run_in_threadpool(store.capture, str(delivery), event)
         return Response(status_code=204)
+
+    def authorize(pot, source, request):
+        auth = request.headers.get("authorization", "").encode()
+        if not hmac.compare_digest(auth, f"Bearer {token}".encode()):
+            raise HTTPException(401, "invalid reader credential")
+        if (pot, source) != (binding.pot, binding.source):
+            raise HTTPException(403, "unbound stream")
+
+    @app.get("/v1/bindings/{pot}/streams/{source}/status")
+    def scan_status(pot: str, source: str, request: Request):
+        authorize(pot, source, request)
+        if not store.status():
+            raise HTTPException(403, "binding revoked")
+        return {"scans": store.scan_status()}
 
     @app.get("/v1/bindings/{pot}/streams/{source}/events")
     def page(
@@ -159,11 +150,7 @@ def build_app(binding: Binding, store: Store, secret: str, token: str):
         after: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0,
         limit: Annotated[int, Query(ge=1, le=200)] = 100,
     ):
-        auth = request.headers.get("authorization", "").encode()
-        if not hmac.compare_digest(auth, f"Bearer {token}".encode()):
-            raise HTTPException(401, "invalid reader credential")
-        if (pot, source) != (binding.pot, binding.source):
-            raise HTTPException(403, "unbound stream")
+        authorize(pot, source, request)
         try:
             result = store.page(after, limit)
         except PermissionError as exc:
