@@ -1,0 +1,101 @@
+# ruff: noqa: S101 - pytest uses assertions to verify behavior.
+import httpx
+import pytest
+
+from potpie.runtime.ledger_follow import open_journal, stream_directory, sync_page
+
+
+def event():
+    return {
+        "event_id": "github:6:pr:7:merge",
+        "source_id": "github:6",
+        "provider": "github",
+        "kind": "pr.merged",
+        "occurred_at": "2026-01-01T10:00:00+00:00",
+        "payload": {
+            "repository": "example/payments",
+            "number": 42,
+            "pr_id": 7,
+            "citation": "https://github.com/example/payments/pull/42",
+        },
+    }
+
+
+def test_restart_reuses_saved_plan_and_rechecks_grant(tmp_path):
+    permission = True
+    positions, proposals, commits = [], [], []
+
+    def serve(request):
+        after = request.url.params["after"]
+        positions.append(after)
+        if not permission:
+            return httpx.Response(403)
+        return httpx.Response(
+            200,
+            json={
+                "events": [event()] if after == "0" else [],
+                "next_cursor": "1",
+                "has_more": False,
+            },
+        )
+
+    def propose(key, op):
+        proposals.append(key)
+        assert op["evidence"][0]["source_ref"].endswith("/pull/42")
+        return "plan-original"
+
+    def commit(plan):
+        commits.append(plan)
+        if len(commits) == 1:
+            raise TimeoutError("lost reply")
+        return {"mutation_id": "original-mutation"}
+
+    path = tmp_path / "work.sqlite3"
+    with httpx.Client(
+        base_url="https://test.example", transport=httpx.MockTransport(serve)
+    ) as http:
+        db = open_journal(path)
+        with pytest.raises(TimeoutError):
+            sync_page(db, http, "potA", "github:6", propose, commit)
+        db.close()
+        db = open_journal(path)
+        permission = False
+        with pytest.raises(httpx.HTTPStatusError):
+            sync_page(db, http, "potA", "github:6", propose, commit)
+        permission = True
+        assert sync_page(db, http, "potA", "github:6", propose, commit) == (1, False)
+        assert sync_page(db, http, "potA", "github:6", propose, commit) == (0, False)
+        assert len(proposals) == 1
+        assert commits == ["plan-original", "plan-original"]
+        assert positions == ["0", "1", "1", "1"]
+        db.close()
+
+
+def test_unsupported_event_rolls_back_whole_page(tmp_path):
+    corrupt = dict(event(), kind="unknown")
+    db = open_journal(tmp_path / "journal")
+    with httpx.Client(
+        base_url="https://test.example",
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(
+                200,
+                json={
+                    "events": [event(), corrupt],
+                    "next_cursor": "2",
+                    "has_more": False,
+                },
+            )
+        ),
+    ) as client:
+        with pytest.raises(ValueError):
+            sync_page(db, client, "p", "github:6", None, None)
+    assert db.execute("select cursor from progress").fetchone()[0] == "0"
+    assert db.execute("select count(*) from work").fetchone()[0] == 0
+    db.close()
+
+
+def test_journal_scope_and_transport(tmp_path):
+    a = stream_directory(tmp_path, "https://test.example", "p1", "github:6")
+    assert a != stream_directory(tmp_path, "https://test.example", "p2", "github:6")
+    with pytest.raises(ValueError):
+        stream_directory(tmp_path, "http://test.example", "p1", "github:6")

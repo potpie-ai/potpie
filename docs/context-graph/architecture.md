@@ -529,6 +529,8 @@ flowchart LR
 > ledger pull/query/status` exists but is non-functional against any real
 > provider today.
 
+An opt-in, single-repository [GitHub staging pilot](./github-ingestion-staging.md) runs a signed webhook receiver and a separate `potpie ledger follow` consumer. It uses a dedicated per-stream publication journal. The general managed and self-hosted clients above remain separate.
+
 The internal store, ingestion entry points, connectors (github/notion only —
 scanners are deleted), windowed batching, and the nudge trigger model are owned
 by [ingestion-nudge.md](./ingestion-nudge.md).

@@ -187,3 +187,124 @@ def ledger_pull(
 
 
 __all__ = ["ledger_app"]
+
+
+@ledger_app.command("follow")
+def ledger_follow(
+    source: str = typer.Option(
+        ..., "--source", help="Bound GitHub source, e.g. github:1234."
+    ),
+    pot: str = typer.Option(
+        ..., "--pot", help="Destination pot for verified merge observations."
+    ),
+    once: bool = typer.Option(False, "--once", help="Drain the current feed and exit."),
+) -> None:
+    """Follow a staging feed and publish cited GitHub merge observations."""
+    import os
+    import time
+    from contextlib import closing
+
+    import httpx
+
+    from potpie.cli.commands._common import (
+        get_engine_client,
+        run_engine_operation,
+        run_engine_outcome,
+    )
+    from potpie.cli.commit_recovery import commit_with_recovery
+    from potpie.runtime.ledger_follow import open_journal, stream_directory, sync_page
+    from potpie.runtime.ownership import RuntimeOwnershipLock
+    from potpie_context_engine.adapters.outbound.local_paths import default_home
+    from potpie_context_engine.requests import ProposeRequest
+
+    with contract():
+        endpoint = os.environ.get("POTPIE_LEDGER_URL", "").rstrip("/")
+        token = os.environ.get("POTPIE_LEDGER_TOKEN", "")
+        if not endpoint or not token:
+            fail(
+                code="validation_error",
+                message="set POTPIE_LEDGER_URL and POTPIE_LEDGER_TOKEN",
+            )
+        pot_id = resolve_pot_id(get_root_runtime(), pot)
+        folder = stream_directory(default_home(), endpoint, pot_id, source)
+        lock = RuntimeOwnershipLock(folder / "follow.lock")
+        if not lock.acquire().ok:
+            fail(code="conflict", message="another follower owns this stream")
+        try:
+            engine = get_engine_client(pot_id)
+
+            def propose(key, operation):
+                plan = run_engine_operation(
+                    engine.propose(
+                        ProposeRequest(
+                            mutation={"idempotency_key": key, "operations": [operation]}
+                        )
+                    )
+                )
+                if not plan.ok or not plan.auto_applicable:
+                    raise ValueError(
+                        "graph policy did not approve this automatic merge"
+                    )
+                return plan.plan_id
+
+            def verify(plan_id):
+                receipt = commit_with_recovery(
+                    engine,
+                    plan_id=plan_id,
+                    pot_id=pot_id,
+                    approved_by=None,
+                    verify=True,
+                    recover_stale=True,
+                    history_command="inspect graph history for the saved plan ID",
+                    retry_command="rerun ledger follow",
+                    run=run_engine_outcome,
+                )
+                if (
+                    not receipt.ok
+                    or not receipt.verification
+                    or not receipt.verification.ok
+                ):
+                    raise ValueError(
+                        f"graph write requires attention for plan {plan_id}"
+                    )
+                return {
+                    "plan_id": plan_id,
+                    "mutation_id": receipt.mutation_id,
+                    "verified": True,
+                }
+
+            with (
+                closing(open_journal(folder / "work.sqlite3")) as db,
+                httpx.Client(
+                    base_url=endpoint + "/",
+                    headers={"Authorization": "Bearer " + token},
+                    timeout=15,
+                    follow_redirects=False,
+                ) as http,
+            ):
+                total = 0
+                while True:
+                    try:
+                        applied, more = sync_page(
+                            db, http, pot_id, source, propose, verify
+                        )
+                    except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                        if once or (
+                            isinstance(exc, httpx.HTTPStatusError)
+                            and exc.response.status_code not in {408, 429}
+                            and exc.response.status_code < 500
+                        ):
+                            raise
+                        time.sleep(30)
+                        continue
+                    total += applied
+                    if not more:
+                        if once:
+                            emit(
+                                {"verified": total, "pot_id": pot_id},
+                                human=f"verified {total} merge(s)",
+                            )
+                            return
+                        time.sleep(30)
+        finally:
+            lock.release()

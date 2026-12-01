@@ -1,0 +1,100 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: ECS staging tasks and optional API service on an existing HTTPS ALB and private RDS database.
+Parameters:
+  Image: {Type: String, AllowedPattern: '.+@sha256:[a-f0-9]{64}'}
+  Architecture: {Type: String, Default: ARM64, AllowedValues: [ARM64, X86_64]}
+  Cluster: {Type: String}
+  PrivateSubnets: {Type: 'List<AWS::EC2::Subnet::Id>'}
+  TaskSecurityGroup: {Type: 'AWS::EC2::SecurityGroup::Id'}
+  TargetGroup: {Type: String}
+  LogGroup: {Type: String}
+  ApiExecutionRole: {Type: String}
+  MigrationExecutionRole: {Type: String}
+  RuntimeDsnSecret: {Type: String}
+  MigrationDsnSecret: {Type: String}
+  RdsCaSecret: {Type: String}
+  WebhookSecret: {Type: String}
+  ReadTokenSecret: {Type: String}
+  TargetCertificateSecret: {Type: String}
+  TargetKeySecret: {Type: String}
+  PotId: {Type: String}
+  InstallationId: {Type: String, AllowedPattern: '[1-9][0-9]*'}
+  RepositoryId: {Type: String, AllowedPattern: '[1-9][0-9]*'}
+  EnableService: {Type: String, Default: 'false', AllowedValues: ['false', 'true']}
+Conditions:
+  Serve: !Equals [!Ref EnableService, 'true']
+Resources:
+  Migration:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      RuntimePlatform: {CpuArchitecture: !Ref Architecture, OperatingSystemFamily: LINUX}
+      Cpu: '256'
+      Memory: '512'
+      ExecutionRoleArn: !Ref MigrationExecutionRole
+      ContainerDefinitions:
+        - Name: migrate
+          Image: !Ref Image
+          Essential: true
+          Command: [migrate]
+          Environment:
+            - {Name: LEDGER_POT_ID, Value: !Ref PotId}
+            - {Name: GITHUB_INSTALLATION_ID, Value: !Ref InstallationId}
+            - {Name: GITHUB_REPOSITORY_ID, Value: !Ref RepositoryId}
+          Secrets:
+            - {Name: DATABASE_URL, ValueFrom: !Ref MigrationDsnSecret}
+            - {Name: LEDGER_DB_CA_PEM, ValueFrom: !Ref RdsCaSecret}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: migration}
+  Receiver:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      RuntimePlatform: {CpuArchitecture: !Ref Architecture, OperatingSystemFamily: LINUX}
+      Cpu: '256'
+      Memory: '512'
+      ExecutionRoleArn: !Ref ApiExecutionRole
+      ContainerDefinitions:
+        - Name: ledger
+          Image: !Ref Image
+          Essential: true
+          PortMappings: [{ContainerPort: 8443, Protocol: tcp}]
+          Environment:
+            - {Name: LEDGER_POT_ID, Value: !Ref PotId}
+            - {Name: GITHUB_INSTALLATION_ID, Value: !Ref InstallationId}
+            - {Name: GITHUB_REPOSITORY_ID, Value: !Ref RepositoryId}
+          Secrets:
+            - {Name: DATABASE_URL, ValueFrom: !Ref RuntimeDsnSecret}
+            - {Name: LEDGER_DB_CA_PEM, ValueFrom: !Ref RdsCaSecret}
+            - {Name: GITHUB_WEBHOOK_SECRET, ValueFrom: !Ref WebhookSecret}
+            - {Name: LEDGER_READ_TOKEN, ValueFrom: !Ref ReadTokenSecret}
+            - {Name: LEDGER_TLS_CERT_PEM, ValueFrom: !Ref TargetCertificateSecret}
+            - {Name: LEDGER_TLS_KEY_PEM, ValueFrom: !Ref TargetKeySecret}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: api}
+  ApiService:
+    Type: AWS::ECS::Service
+    Condition: Serve
+    Properties:
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      DesiredCount: 1
+      TaskDefinition: !Ref Receiver
+      HealthCheckGracePeriodSeconds: 60
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      LoadBalancers:
+        - {ContainerName: ledger, ContainerPort: 8443, TargetGroupArn: !Ref TargetGroup}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref PrivateSubnets
+          SecurityGroups: [!Ref TaskSecurityGroup]
+Outputs:
+  MigrationTaskDefinition: {Value: !Ref Migration}
+  ApiTaskDefinition: {Value: !Ref Receiver}
+  Service: {Condition: Serve, Value: !Ref ApiService}
