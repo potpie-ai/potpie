@@ -88,6 +88,25 @@ def test_restart_reuses_saved_plan_and_rechecks_grant(tmp_path):
         db.close()
 
 
+def test_rebuilt_journal_can_verify_a_committed_graph_plan():
+    from types import SimpleNamespace
+
+    from potpie.runtime.ledger_publish import MergePublisher
+
+    plan = SimpleNamespace(
+        ok=True, auto_applicable=False, status="committed", plan_id="original"
+    )
+    publisher = MergePublisher(
+        SimpleNamespace(propose=lambda request: SimpleNamespace(ok=True, value=plan)),
+        "potA",
+        lambda outcome: outcome,
+    )
+    assert publisher.propose("same-event", {"op": "append_event"}) == "original"
+    plan.status = "review_required"
+    with pytest.raises(ValueError, match="policy"):
+        publisher.propose("same-event", {"op": "append_event"})
+
+
 def test_unsupported_event_rolls_back_whole_page(tmp_path):
     corrupt = dict(event(), kind="unknown")
     db = open_journal(tmp_path / "journal")

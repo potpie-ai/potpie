@@ -22,7 +22,9 @@ class MergePublisher:
         if not outcome.ok:
             raise EngineClientError(outcome.error)
         plan = outcome.value
-        if not plan.ok or not plan.auto_applicable:
+        # Replaying an idempotency key returns the original committed plan. It
+        # has no new work to approve, but its receipt must still be verified.
+        if not plan.ok or (not plan.auto_applicable and plan.status != "committed"):
             raise ValueError("graph policy did not approve this automatic merge")
         return plan.plan_id
 
