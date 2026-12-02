@@ -1,12 +1,23 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Route one staging hostname on an existing HTTPS listener to the Potpie ledger receiver.
+Description: Route one staging hostname on an existing ALB to the Potpie ledger receiver over HTTPS.
 Parameters:
   VpcId:
     Type: AWS::EC2::VPC::Id
   HttpsListenerArn:
     Type: String
-    Description: ARN of the existing ALB HTTPS listener on port 443.
-    AllowedPattern: 'arn:[^:]+:elasticloadbalancing:[^:]+:[0-9]{12}:listener/app/[^/]+/[^/]+/[^/]+'
+    Default: ''
+    Description: Reuse this HTTPS 443 listener if one already exists.
+    AllowedPattern: '(|arn:[^:]+:elasticloadbalancing:[^:]+:[0-9]{12}:listener/app/[^/]+/[^/]+/[^/]+)'
+  LoadBalancerArn:
+    Type: String
+    Default: ''
+    Description: Existing application load balancer on which to create the first HTTPS listener.
+    AllowedPattern: '(|arn:[^:]+:elasticloadbalancing:[^:]+:[0-9]{12}:loadbalancer/app/[^/]+/[^/]+)'
+  CertificateArn:
+    Type: String
+    Default: ''
+    Description: Issued ACM certificate in the ALB region covering LedgerHostname for the new listener.
+    AllowedPattern: '(|arn:[^:]+:acm:[^:]+:[0-9]{12}:certificate/[a-fA-F0-9-]+)'
   LedgerHostname:
     Type: String
     Description: Dedicated DNS hostname covered by the listener certificate.
@@ -17,7 +28,35 @@ Parameters:
     Description: Available priority on this listener for the new hostname rule.
     MinValue: 1
     MaxValue: 50000
+Rules:
+  SelectOneListenerMode:
+    Assertions:
+      - Assert: !Or
+          - !And
+            - !Not [!Equals [!Ref HttpsListenerArn, '']]
+            - !Equals [!Ref LoadBalancerArn, '']
+            - !Equals [!Ref CertificateArn, '']
+          - !And
+            - !Equals [!Ref HttpsListenerArn, '']
+            - !Not [!Equals [!Ref LoadBalancerArn, '']]
+            - !Not [!Equals [!Ref CertificateArn, '']]
+        AssertDescription: Supply HttpsListenerArn alone or both LoadBalancerArn and CertificateArn.
+Conditions:
+  CreateHttpsListener: !Equals [!Ref HttpsListenerArn, '']
 Resources:
+  ReceiverListener:
+    Condition: CreateHttpsListener
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancerArn
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
+      DefaultActions:
+        - Type: fixed-response
+          FixedResponseConfig: {StatusCode: '404', ContentType: text/plain}
   ReceiverTargetGroup:
     Type: AWS::ElasticLoadBalancingV2::TargetGroup
     Properties:
@@ -31,7 +70,7 @@ Resources:
   ReceiverHostRule:
     Type: AWS::ElasticLoadBalancingV2::ListenerRule
     Properties:
-      ListenerArn: !Ref HttpsListenerArn
+      ListenerArn: !If [CreateHttpsListener, !Ref ReceiverListener, !Ref HttpsListenerArn]
       Priority: !Ref RulePriority
       Conditions:
         - Field: host-header

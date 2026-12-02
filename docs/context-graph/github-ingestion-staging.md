@@ -21,7 +21,7 @@ This pilot captures merged pull requests from one approved public GitHub reposit
 | AWS account and deployment | Region, staging deploy role, cluster, ECR repository, CloudWatch log group and budget owner. Allow deployment to pass only the relevant ECS roles. |
 | Compute | One small Fargate service for the API, one for the scheduled collector, and a migration task that exits. Each task definition requests 0.25 vCPU and 512 MiB. The collector adds one continuously running task while enabled. |
 | Network | Existing VPC, two private task subnets, private RDS subnets and security groups. Public ALB accepts HTTPS 443 and forwards HTTPS to the receiver on 8443. Tasks use verified TLS to RDS on TCP 5432. The collector needs outbound HTTPS 443 to GitHub and opens no listener. Provide task access to ECR, S3 image layers, Secrets Manager and logs. |
-| Certificates and DNS | Staging DNS name, matching certificate on the existing HTTPS listener, and target-side TLS certificate and key. Supply a routed IP target group for HTTPS 8443 and `/healthz`, or use the routing stack below to create one. |
+| Certificates and DNS | Dedicated staging DNS name and an issued certificate covering it in the ALB region. The routing stack can use an existing HTTPS listener or create one. The receiver also needs its own target-side TLS certificate and key. |
 | Database | Encrypted PostgreSQL with backups and the RDS CA. Provide separate migration and runtime DSN secrets with `sslmode=verify-full`. The migration user owns the tables. The runtime user needs schema USAGE, SELECT on all five tables, INSERT on `ledger_delivery` and `ledger_event`, UPDATE on `ledger_binding` and `ledger_scan`, and INSERT and UPDATE on `ledger_provider_quota`. |
 | Secrets | Store the DB DSNs, CA, webhook secret, random per-binding read token, target TLS cert/key and GitHub App private key in Secrets Manager. Give each ECS execution role access to its task's secrets and required KMS keys. Only the collector receives the GitHub private key. |
 | Operations | Set log retention, DB storage and unhealthy target alarms. Use the authenticated scan status below to detect a stale collector independently of receiver health. Agree on budget, backup restore and when to remove staging data. |
@@ -30,9 +30,19 @@ The repository owner supplies the public repository's numeric ID, GitHub App ID,
 
 ## When the ALB has no receiver target group
 
-Use the [staging routing template](../../deploy/github-ingestion/staging-routing.yaml) with the existing ALB's VPC and HTTPS 443 listener. Choose a dedicated hostname covered by a certificate on that listener. Inspect the listener rules for an unused priority and check that an earlier wildcard or path rule would not intercept requests to this host. If the ALB has no HTTPS listener, its owner first provisions port 443 and attaches the matching certificate. [AWS listener rule properties](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-elasticloadbalancingv2-listenerrule.html)
+The [routing template](../../deploy/github-ingestion/staging-routing.yaml) reuses the ALB and creates one IP target group for the receiver. Choose a dedicated DNS hostname covered by the certificate. Use the command that matches the ALB's current configuration. [AWS HTTPS listeners](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/create-https-listener.html)
 
-Run from the repository root with the staging region and the four routing values set in the shell.
+**ALB with no listener.** Set the ALB ARN, VPC ID, regional ACM certificate ARN and hostname. This creates an HTTPS listener on port 443. Requests for the staging hostname go to the receiver. Other hostnames get a 404.
+
+```bash
+aws cloudformation deploy --region "$AWS_REGION" \
+  --stack-name potpie-ledger-staging-routing \
+  --template-file deploy/github-ingestion/staging-routing.yaml \
+  --parameter-overrides VpcId="$VPC_ID" LoadBalancerArn="$ALB_ARN" \
+    CertificateArn="$CERTIFICATE_ARN" LedgerHostname="$LEDGER_HOSTNAME" RulePriority=1
+```
+
+**ALB with an existing HTTPS 443 listener.** Confirm the hostname is covered by an attached certificate. Choose an unused rule priority ahead of any wildcard or path rule that would intercept requests for this hostname. [AWS listener rules](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/listener-rules.html)
 
 ```bash
 aws cloudformation deploy --region "$AWS_REGION" \
@@ -40,17 +50,29 @@ aws cloudformation deploy --region "$AWS_REGION" \
   --template-file deploy/github-ingestion/staging-routing.yaml \
   --parameter-overrides VpcId="$VPC_ID" HttpsListenerArn="$HTTPS_LISTENER_ARN" \
     LedgerHostname="$LEDGER_HOSTNAME" RulePriority="$RULE_PRIORITY"
+```
 
+After the routing stack finishes, retrieve the target group ARN.
+
+```bash
 aws cloudformation describe-stacks --region "$AWS_REGION" \
   --stack-name potpie-ledger-staging-routing \
   --query "Stacks[0].Outputs[?OutputKey=='TargetGroup'].OutputValue | [0]" --output text
 ```
 
-Pass the returned ARN as `TargetGroup` to the ECS template. The routing stack must finish first so ECS can register the receiver with a target group already associated with the ALB. Allow TCP 8443 from the ALB security group to the task security group. Once ECS reports a healthy target, publish the DNS alias for the staging hostname and configure the GitHub App webhook. For teardown, remove the ECS service before deleting its routing stack.
+Pass the returned ARN as `TargetGroup` to the ECS template. Allow inbound HTTPS 443 at the ALB and TCP 8443 from the ALB security group to the receiver task security group. Once the ALB reports a healthy target, publish the DNS alias for the staging hostname and configure the GitHub App webhook. For teardown, remove the ECS service before deleting its routing stack.
+
+## Publish the image
+
+From the staging checkout or extracted source bundle, run the following in AWS CloudShell. The repository URI selects the destination account and region. The current role needs ECR image read and push permissions. The script checks for a tag for this source revision and CPU architecture. On the first run it builds the image, checks the service entry point and collector imports, and pushes it. Copy the resulting `Image` digest and `Architecture` into the ECS stack parameters. [AWS CloudShell Docker guide](https://docs.aws.amazon.com/cloudshell/latest/userguide/tutorial-docker-cli.html)
+
+```bash
+bash deploy/github-ingestion/publish-image.sh "$ECR_REPOSITORY_URI"
+```
 
 ## Deploy and verify
 
-1. Build from the repository root with `docker build -f deploy/github-ingestion/Dockerfile -t potpie-github-ledger .`. Select the task's CPU architecture, push the image to staging ECR, then supply its immutable digest to the [CloudFormation template](../../deploy/github-ingestion/staging.yaml).
+1. Supply the published image digest, its CPU architecture, target group and runtime settings to the [ECS template](../../deploy/github-ingestion/staging.yaml).
 2. For a new stack, set `EnableService=false`, `EnableCollector=true`, `HistoryFrom` (for example `2026-10-01T00:00:00Z`), `GitHubAppId`, `GitHubAppKeySecret` and `CollectorExecutionRole`. For an existing stack, first keep its running service flags and `Image` digest, set `MigrationImage` to the new digest and supply `HistoryFrom`. This registers the new migration independently of the running services.
 3. Run the `MigrationTaskDefinition` output once in the private subnets with the task security group. Require exit code zero and grant the runtime DB permissions above. Rerunning the same history start preserves progress. Changing it restarts the scans from page one and preserves captured events. A revoked binding stays revoked.
 4. Set `Image` to the new digest, clear `MigrationImage` if used, and set `EnableService=true` and `EnableCollector=true` with the collector settings. The API and collector now run independently. For webhook-only staging leave `EnableCollector=false` and the history start empty on first enrollment.
