@@ -45,9 +45,11 @@ lookup_digest() {
 }
 
 build_context() {
-    local inputs=(deploy/github-ingestion/Dockerfile pyproject.toml uv.lock
-        potpie/{context-engine,integrations,parsing}/pyproject.toml
-        scripts/packaging/falkordblite/pyproject.toml potpie/context-engine/src/potpie_context_engine)
+    local -a inputs
+    inputs=(deploy/github-ingestion/Dockerfile pyproject.toml uv.lock
+        potpie/context-engine/pyproject.toml potpie/integrations/pyproject.toml
+        potpie/parsing/pyproject.toml scripts/packaging/falkordblite/pyproject.toml
+        potpie/context-engine/src/potpie_context_engine)
     if [[ -f SOURCE_REVISION ]]; then
         tar -cf - "${inputs[@]}"
     else
