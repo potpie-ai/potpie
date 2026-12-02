@@ -1,0 +1,69 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Scoped image, log and secret access for an existing set of staging ECS task execution roles.
+Parameters:
+  RepositoryArn: {Type: String}
+  ApiRoleName: {Type: String}
+  CollectorRoleName: {Type: String}
+  MigrationRoleName: {Type: String}
+  ApiLogGroup: {Type: String}
+  CollectorLogGroup: {Type: String}
+  MigrationLogGroup: {Type: String}
+  RuntimeDatabaseSecret: {Type: String}
+  MigrationDatabaseSecret: {Type: String}
+  ReceiverSecret: {Type: String}
+  GitHubAppSecret: {Type: String, Default: ''}
+Conditions:
+  RegisteredApp: !Not [!Equals [!Ref GitHubAppSecret, '']]
+Resources:
+  PullImage:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub '${AWS::StackName}-pull'
+      Roles: [!Ref ApiRoleName, !Ref CollectorRoleName, !Ref MigrationRoleName]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Action: 'ecr:GetAuthorizationToken', Resource: '*'}
+          - Effect: Allow
+            Action: ['ecr:BatchCheckLayerAvailability', 'ecr:GetDownloadUrlForLayer', 'ecr:BatchGetImage']
+            Resource: !Ref RepositoryArn
+  ReceiverConfig:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      RoleName: !Ref ApiRoleName
+      PolicyName: !Sub '${AWS::StackName}-receiver'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Action: 'secretsmanager:GetSecretValue', Resource: [!Ref RuntimeDatabaseSecret, !Ref ReceiverSecret]}
+          - Effect: Allow
+            Action: ['logs:CreateLogStream', 'logs:PutLogEvents']
+            Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${ApiLogGroup}:log-stream:api/*'
+  MigrationConfig:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      RoleName: !Ref MigrationRoleName
+      PolicyName: !Sub '${AWS::StackName}-migration'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Action: 'secretsmanager:GetSecretValue', Resource: [!Ref MigrationDatabaseSecret, !Ref RuntimeDatabaseSecret]}
+          - Effect: Allow
+            Action: ['logs:CreateLogStream', 'logs:PutLogEvents']
+            Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${MigrationLogGroup}:log-stream:migration/*'
+  CollectorConfig:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      RoleName: !Ref CollectorRoleName
+      PolicyName: !Sub '${AWS::StackName}-collector'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: 'secretsmanager:GetSecretValue'
+            Resource:
+              - !Ref RuntimeDatabaseSecret
+              - !If [RegisteredApp, !Ref GitHubAppSecret, !Ref 'AWS::NoValue']
+          - Effect: Allow
+            Action: ['logs:CreateLogStream', 'logs:PutLogEvents']
+            Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${CollectorLogGroup}:log-stream:collector/*'

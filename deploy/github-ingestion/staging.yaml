@@ -7,8 +7,11 @@ Parameters:
   Cluster: {Type: String}
   PrivateSubnets: {Type: 'List<AWS::EC2::Subnet::Id>'}
   TaskSecurityGroup: {Type: 'AWS::EC2::SecurityGroup::Id'}
-  TargetGroup: {Type: String}
+  TargetGroup: {Type: String, Default: '', Description: Routed ALB target group. Leave empty for a private receiver during DNS validation.}
   LogGroup: {Type: String}
+  MigrationLogGroup: {Type: String, Default: ''}
+  CollectorLogGroup: {Type: String, Default: ''}
+  WorkerSecurityGroup: {Type: String, Default: '', Description: Optional private collector security group}
   ApiExecutionRole: {Type: String}
   MigrationExecutionRole: {Type: String}
   RuntimeDsnSecret: {Type: String}
@@ -38,6 +41,10 @@ Rules:
           - !Not [!Equals [!Ref CollectorExecutionRole, '']]
         AssertDescription: A collector needs a history boundary, GitHub App credentials and execution role.
 Conditions:
+  HasTargetGroup: !Not [!Equals [!Ref TargetGroup, '']]
+  HasWorkerGroup: !Not [!Equals [!Ref WorkerSecurityGroup, '']]
+  HasMigrationLogs: !Not [!Equals [!Ref MigrationLogGroup, '']]
+  HasCollectorLogs: !Not [!Equals [!Ref CollectorLogGroup, '']]
   HasMigrationImage: !Not [!Equals [!Ref MigrationImage, '']]
   HasCollectorRole: !Not [!Equals [!Ref CollectorExecutionRole, '']]
   Collect: !Equals [!Ref EnableCollector, 'true']
@@ -68,7 +75,7 @@ Resources:
             - {Name: LEDGER_DB_CA_PEM, ValueFrom: !Ref RdsCaSecret}
           LogConfiguration:
             LogDriver: awslogs
-            Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: migration}
+            Options: {awslogs-group: !If [HasMigrationLogs, !Ref MigrationLogGroup, !Ref LogGroup], awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: migration}
   Receiver:
     Type: AWS::ECS::TaskDefinition
     Properties:
@@ -123,7 +130,7 @@ Resources:
             - {Name: GITHUB_APP_PRIVATE_KEY, ValueFrom: !Ref GitHubAppKeySecret}
           LogConfiguration:
             LogDriver: awslogs
-            Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: collector}
+            Options: {awslogs-group: !If [HasCollectorLogs, !Ref CollectorLogGroup, !Ref LogGroup], awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: collector}
   CollectorService:
     Type: AWS::ECS::Service
     Condition: RunCollector
@@ -138,7 +145,7 @@ Resources:
         AwsvpcConfiguration:
           AssignPublicIp: DISABLED
           Subnets: !Ref PrivateSubnets
-          SecurityGroups: [!Ref TaskSecurityGroup]
+          SecurityGroups: [!If [HasWorkerGroup, !Ref WorkerSecurityGroup, !Ref TaskSecurityGroup]]
   ApiService:
     Type: AWS::ECS::Service
     Condition: Serve
@@ -147,11 +154,13 @@ Resources:
       LaunchType: FARGATE
       DesiredCount: 1
       TaskDefinition: !Ref Receiver
-      HealthCheckGracePeriodSeconds: 60
+      HealthCheckGracePeriodSeconds: !If [HasTargetGroup, 60, !Ref 'AWS::NoValue']
       DeploymentConfiguration:
         DeploymentCircuitBreaker: {Enable: true, Rollback: true}
-      LoadBalancers:
-        - {ContainerName: ledger, ContainerPort: 8443, TargetGroupArn: !Ref TargetGroup}
+      LoadBalancers: !If
+        - HasTargetGroup
+        - [{ContainerName: ledger, ContainerPort: 8443, TargetGroupArn: !Ref TargetGroup}]
+        - !Ref 'AWS::NoValue'
       NetworkConfiguration:
         AwsvpcConfiguration:
           AssignPublicIp: DISABLED

@@ -72,6 +72,10 @@ bash deploy/github-ingestion/publish-image.sh "$ECR_REPOSITORY_URI"
 
 ## Deploy and verify
 
+**Existing database and roles.** The optional [access stack](../../deploy/github-ingestion/staging-access.yaml) grants the existing execution roles access to the staging image, their own log streams and the indicated configuration secrets. Use separate roles for migration, the receiver and the collector. Supply secret ARNs to the access stack. In the ECS template, a JSON field in a secret uses the form `<secret-arn>:<field>::`. Keep the GitHub App private key in the collector secret and the webhook signing key in the receiver secret. Applications run without an AWS task role.
+
+**Private deployment while DNS is pending.** Leave `TargetGroup` empty to run the receiver on a private task IP. Set `WorkerSecurityGroup`, `CollectorLogGroup` and `MigrationLogGroup` to use the groups provisioned for those tasks. Once the staging certificate is issued, deploy the routing stack and update the ECS stack with its `TargetGroup` output. The ALB should report a healthy target before the GitHub delivery test.
+
 1. Supply the published image digest, its CPU architecture, target group and runtime settings to the [ECS template](../../deploy/github-ingestion/staging.yaml).
 2. For a new stack, set `EnableService=false`, `EnableCollector=true`, `HistoryFrom` (for example `2026-10-01T00:00:00Z`), `GitHubAppId`, `GitHubAppKeySecret` and `CollectorExecutionRole`. For an existing stack, first keep its running service flags and `Image` digest, set `MigrationImage` to the new digest and supply `HistoryFrom`. This registers the new migration independently of the running services.
 3. Run the `MigrationTaskDefinition` output once in the private subnets with the task security group. Require exit code zero and grant the runtime DB permissions above. Rerunning the same history start preserves progress. Changing it restarts the scans from page one and preserves captured events. A revoked binding stays revoked.
@@ -82,6 +86,22 @@ bash deploy/github-ingestion/publish-image.sh "$ECR_REPOSITORY_URI"
 8. To run the follower separately, supply the URL and token to `potpie ledger follow --pot <pot-id> --source github:<repo-id>` or use the [standalone systemd user service](../../deploy/github-ingestion/potpie-ledger-follow.service). In this mode set the pot and source for the follower only. The daemon-owned mode needs only the ordinary Potpie daemon running on the graph host.
 
 The authenticated status endpoint reports the highest committed PostgreSQL feed position. The local journal records how many events the host downloaded and how many have a verified graph receipt. A pending event survives a graph error or restart. A successful timeline query confirms the graph can serve the cited fact.
+
+### Bootstrap an empty staging schema on RDS
+
+The [bootstrap runner](../../deploy/github-ingestion/run_bootstrap.py) uses the registered migration task's image, execution role, regional RDS CA and log configuration. Run it before the first binding migration. The migration role needs access to the RDS-managed administrator secret, the migration DSN and the runtime DSN. Only the one-off bootstrap task receives the administrator login. The receiver and collector use the restricted runtime DSN.
+
+Choose a schema name, then store two PostgreSQL connection strings in Secrets Manager. Their usernames must be `<schema>_migrate` and `<schema>_runtime`, with independent random passwords. Both must point to the named database on this RDS instance and specify `sslmode=verify-full`. The command creates the roles and schema, applies the ledger DDL, grants table access and verifies the restricted login. Reruns preserve existing events and checkpoints. It refuses to adopt a schema or database role created by a different deployment.
+
+```bash
+python3 deploy/github-ingestion/run_bootstrap.py \
+  --region "$AWS_REGION" --cluster "$ECS_CLUSTER" \
+  --migration-task "$MIGRATION_TASK_DEFINITION" --db-instance "$RDS_INSTANCE_ID" \
+  --schema "$LEDGER_SCHEMA" --runtime-dsn-secret "$RUNTIME_DSN_SECRET" \
+  --subnets "$PRIVATE_SUBNET_A" "$PRIVATE_SUBNET_B" --security-group "$WORKER_SECURITY_GROUP"
+```
+
+The runner prints the ECS task ARN, waits for its exit code and deregisters its temporary task definition. The migration log stream contains the verification result. Run the ordinary migration task next to enroll the pot and schedule its recovery scans.
 
 ## Pilot limits
 
