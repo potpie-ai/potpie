@@ -138,9 +138,11 @@ def build_app(binding: Binding, store: Store, secret: str, token: str):
     @app.get("/v1/bindings/{pot}/streams/{source}/status")
     def scan_status(pot: str, source: str, request: Request):
         authorize(pot, source, request)
-        if not store.status():
-            raise HTTPException(403, "binding revoked")
-        return {"scans": store.scan_status()}
+        try:
+            position = store.captured_position()
+        except PermissionError as exc:
+            raise HTTPException(403, "binding revoked") from exc
+        return {"captured_position": position, "scans": store.scan_status()}
 
     @app.get("/v1/bindings/{pot}/streams/{source}/events")
     def page(

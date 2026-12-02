@@ -2,7 +2,12 @@
 import httpx
 import pytest
 
-from potpie.runtime.ledger_follow import open_journal, stream_directory, sync_page
+from potpie.runtime.ledger_follow import (
+    journal_progress,
+    open_journal,
+    stream_directory,
+    sync_page,
+)
 
 
 def event():
@@ -48,7 +53,7 @@ def test_restart_reuses_saved_plan_and_rechecks_grant(tmp_path):
         commits.append(plan)
         if len(commits) == 1:
             raise TimeoutError("lost reply")
-        return {"mutation_id": "original-mutation"}
+        return {"mutation_id": "original-mutation", "verified": True}
 
     path = tmp_path / "work.sqlite3"
     with httpx.Client(
@@ -57,6 +62,12 @@ def test_restart_reuses_saved_plan_and_rechecks_grant(tmp_path):
         db = open_journal(path)
         with pytest.raises(TimeoutError):
             sync_page(db, http, "potA", "github:6", propose, commit)
+        assert journal_progress(path) == {
+            "downloaded_cursor": "1",
+            "downloaded": 1,
+            "pending": 1,
+            "verified": 0,
+        }
         db.close()
         db = open_journal(path)
         permission = False
@@ -65,6 +76,12 @@ def test_restart_reuses_saved_plan_and_rechecks_grant(tmp_path):
         permission = True
         assert sync_page(db, http, "potA", "github:6", propose, commit) == (1, False)
         assert sync_page(db, http, "potA", "github:6", propose, commit) == (0, False)
+        assert journal_progress(path) == {
+            "downloaded_cursor": "1",
+            "downloaded": 1,
+            "pending": 0,
+            "verified": 1,
+        }
         assert len(proposals) == 1
         assert commits == ["plan-original", "plan-original"]
         assert positions == ["0", "1", "1", "1"]
@@ -142,3 +159,39 @@ def test_follower_idle_budget_and_reset(tmp_path, monkeypatch, options, expected
     )
     assert result.exit_code == 0, result.exception
     assert waits == expected
+
+
+@pytest.mark.asyncio
+async def test_daemon_shutdown_waits_for_current_graph_write(tmp_path):
+    import asyncio
+    import threading
+    from contextlib import closing
+    from potpie.daemon.ledger_sync import DaemonLedgerSync
+
+    sync = DaemonLedgerSync(tmp_path, None)
+    entered = threading.Event()
+    release = threading.Event()
+    completed = threading.Event()
+
+    def apply(page, cursor):
+        entered.set()
+        if not release.wait(5):
+            raise TimeoutError("test did not release the commit")
+        completed.set()
+        return 1, False
+
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json={}))
+    with closing(open_journal(tmp_path / "work.sqlite3")) as db:
+        async with httpx.AsyncClient(
+            base_url="http://localhost", transport=transport
+        ) as http:
+            sync.task = asyncio.create_task(sync._follow(http, "/events", db, apply))
+            assert await asyncio.to_thread(entered.wait, 3)
+            stop = asyncio.create_task(sync.stop())
+            try:
+                await asyncio.sleep(0)
+                assert not stop.done()
+            finally:
+                release.set()
+                await stop
+            assert completed.is_set()

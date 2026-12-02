@@ -189,6 +189,55 @@ def ledger_pull(
 __all__ = ["ledger_app"]
 
 
+@ledger_app.command("progress")
+def ledger_progress(
+    pot: str = typer.Option(..., "--pot"),
+    source: str = typer.Option(..., "--source"),
+) -> None:
+    """Show the hosted feed position, local download cursor and verified writes."""
+    import os
+    import httpx
+    from potpie.runtime.ledger_follow import (
+        journal_progress,
+        stream_directory,
+        stream_path,
+    )
+    from potpie_context_engine.adapters.outbound.local_paths import default_home
+
+    with contract():
+        endpoint = os.getenv("POTPIE_LEDGER_URL", "").rstrip("/")
+        token = os.getenv("POTPIE_LEDGER_TOKEN", "")
+        if not endpoint or not token:
+            fail(
+                code="validation_error",
+                message="set POTPIE_LEDGER_URL and POTPIE_LEDGER_TOKEN",
+            )
+        pot_id = resolve_pot_id(get_root_runtime(), pot)
+        folder = stream_directory(default_home(), endpoint, pot_id, source)
+        with httpx.Client(
+            base_url=endpoint + "/",
+            headers={"Authorization": "Bearer " + token},
+            timeout=15,
+        ) as http:
+            response = http.get(stream_path(pot_id, source) + "/status")
+            response.raise_for_status()
+        position = response.json().get("captured_position")
+        local = journal_progress(folder / "work.sqlite3")
+        result = {
+            "pot_id": pot_id,
+            "source": source,
+            "captured_position": position,
+            **local,
+        }
+        emit(
+            result,
+            human=(
+                f"ledger position {position if position is not None else 'unknown'}"
+                f" · downloaded {local['downloaded']} · verified {local['verified']} · pending {local['pending']}"
+            ),
+        )
+
+
 @ledger_app.command("follow")
 def ledger_follow(
     source: str = typer.Option(
@@ -214,16 +263,11 @@ def ledger_follow(
 
     import httpx
 
-    from potpie.cli.commands._common import (
-        get_engine_client,
-        run_engine_operation,
-        run_engine_outcome,
-    )
-    from potpie.cli.commit_recovery import commit_with_recovery
+    from potpie.cli.commands._common import get_engine_client, run_engine_outcome
+    from potpie.runtime.ledger_publish import MergePublisher
     from potpie.runtime.ledger_follow import open_journal, stream_directory, sync_page
     from potpie.runtime.ownership import RuntimeOwnershipLock
     from potpie_context_engine.adapters.outbound.local_paths import default_home
-    from potpie_context_engine.requests import ProposeRequest
 
     with contract():
         endpoint = os.environ.get("POTPIE_LEDGER_URL", "").rstrip("/")
@@ -241,45 +285,7 @@ def ledger_follow(
         try:
             engine = get_engine_client(pot_id)
 
-            def propose(key, operation):
-                plan = run_engine_operation(
-                    engine.propose(
-                        ProposeRequest(
-                            mutation={"idempotency_key": key, "operations": [operation]}
-                        )
-                    )
-                )
-                if not plan.ok or not plan.auto_applicable:
-                    raise ValueError(
-                        "graph policy did not approve this automatic merge"
-                    )
-                return plan.plan_id
-
-            def verify(plan_id):
-                receipt = commit_with_recovery(
-                    engine,
-                    plan_id=plan_id,
-                    pot_id=pot_id,
-                    approved_by=None,
-                    verify=True,
-                    recover_stale=True,
-                    history_command="inspect graph history for the saved plan ID",
-                    retry_command="rerun ledger follow",
-                    run=run_engine_outcome,
-                )
-                if (
-                    not receipt.ok
-                    or not receipt.verification
-                    or not receipt.verification.ok
-                ):
-                    raise ValueError(
-                        f"graph write requires attention for plan {plan_id}"
-                    )
-                return {
-                    "plan_id": plan_id,
-                    "mutation_id": receipt.mutation_id,
-                    "verified": True,
-                }
+            publisher = MergePublisher(engine, pot_id, run_engine_outcome)
 
             with (
                 closing(open_journal(folder / "work.sqlite3")) as db,
@@ -295,7 +301,12 @@ def ledger_follow(
                 while True:
                     try:
                         applied, more = sync_page(
-                            db, http, pot_id, source, propose, verify
+                            db,
+                            http,
+                            pot_id,
+                            source,
+                            publisher.propose,
+                            publisher.verify,
                         )
                     except (httpx.TransportError, httpx.HTTPStatusError) as exc:
                         if once or (

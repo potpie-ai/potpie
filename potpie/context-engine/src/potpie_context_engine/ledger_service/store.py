@@ -265,6 +265,17 @@ class Store:
                 )
             return True
 
+    def captured_position(self):
+        with self._connect() as db:
+            row = db.execute(
+                """SELECT position FROM ledger_binding
+                   WHERE (pot,account_id,source_id)=(%s,%s,%s) AND active""",
+                self.key,
+            ).fetchone()
+            if row is None:
+                raise PermissionError("inactive binding")
+            return row[0]
+
     def scan_status(self):
         with self._connect() as db, db.cursor(row_factory=dict_row) as cur:
             cur.execute(
