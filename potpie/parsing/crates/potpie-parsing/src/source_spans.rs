@@ -119,7 +119,7 @@ pub(crate) fn pdf_spans(
         }
         let mut ranges_by_chunk = BTreeMap::<_, Vec<_>>::new();
         for item in &items {
-            let run = item.text.as_str();
+            let run = item.text.trim();
             if counts.get(run) != Some(&1) || run.chars().take(3).count() < 3 {
                 continue;
             }

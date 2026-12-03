@@ -138,6 +138,8 @@ class DocumentationUriResolver:
         remaining_chars = budget.max_total_chars
 
         for ref in refs:
+            if policy == "snippets" and remaining_chars <= 0:
+                break
             if not _is_doc_ref(ref):
                 out.fallbacks.append(
                     ResolverFallback(
@@ -277,7 +279,7 @@ class DocumentationUriResolver:
                         )
                     )
                     continue
-                for title, text in sections:
+                for title, text in sections[: max(0, budget.max_snippets_per_ref)]:
                     out.snippets.append(
                         ResolvedSnippet(
                             ref=ref.ref,
@@ -288,7 +290,9 @@ class DocumentationUriResolver:
                             source_system=ref.source_system or "documentation",
                         )
                     )
-                    remaining_chars -= len(text)
+                    remaining_chars = max(0, remaining_chars - len(text))
+                    if remaining_chars == 0:
+                        break
                 continue
 
             out.fallbacks.append(

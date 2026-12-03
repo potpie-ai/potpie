@@ -130,6 +130,7 @@ class InMemoryGraphInboxStore:
 class _StoredResource:
     manifest: DocumentManifest
     texts: dict[tuple[str, int], str]
+    skipped_pages: tuple[int, ...] = ()
 
 
 @dataclass(slots=True)
@@ -207,6 +208,9 @@ class InMemoryResourceStore:
                 source_ref=source_ref,
                 source_kind=source_kind,
             )
+            skipped_pages = (
+                source.skipped_pages if manifest.source_kind == "pdf" else ()
+            )
             if stored is not None and stored.manifest.pending_review_refs:
                 manifest = replace(
                     manifest,
@@ -217,8 +221,11 @@ class InMemoryResourceStore:
             if (
                 stored is not None
                 and manifest.revision == stored.manifest.revision
-                and _document_fingerprint(manifest, source.texts)
-                != _document_fingerprint(stored.manifest, stored.texts)
+                and (
+                    skipped_pages != stored.skipped_pages
+                    or _document_fingerprint(manifest, source.texts)
+                    != _document_fingerprint(stored.manifest, stored.texts)
+                )
             ):
                 manifest = replace(
                     manifest,
@@ -248,6 +255,7 @@ class InMemoryResourceStore:
                     pending_review_reason=manifest.pending_review_reason,
                 ),
                 texts=dict(source.texts),
+                skipped_pages=skipped_pages,
             )
             self._revision_counters[(pot_id, doc)] = manifest.revision
         return manifest
@@ -447,9 +455,7 @@ class InMemoryResourceStore:
                 pending_review_sections=tuple(dict.fromkeys(sections)),
                 pending_review_reason=reason,
             )
-            self._documents[(pot_id, doc)] = _StoredResource(
-                manifest=manifest, texts=stored.texts
-            )
+            self._documents[(pot_id, doc)] = replace(stored, manifest=manifest)
             return manifest
 
     def delete(

@@ -25,6 +25,18 @@ from potpie_context_engine.core.repository_identity import normalize_repo_ref
 #: ``subprocess.CREATE_NO_WINDOW`` by value; the name exists only on Windows.
 _WINDOWS_CREATE_NO_WINDOW: Final[int] = 0x08000000
 
+_GIT_REPOSITORY_ENV: Final = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+)
+
 
 def run_git_probe(
     args: Sequence[str],
@@ -54,8 +66,12 @@ def run_git_probe_bytes(
 ) -> bytes | None:
     """Read Git stdout without altering blob bytes or waiting on a pipe."""
     argv = ["git"]
+    env = None
     if cwd is not None:
         argv += ["-C", str(cwd)]
+        env = os.environ.copy()
+        for name in _GIT_REPOSITORY_ENV:
+            env.pop(name, None)
     argv += list(args)
     try:
         with tempfile.TemporaryFile() as out:
@@ -66,6 +82,7 @@ def run_git_probe_bytes(
                 stdout=out,
                 stderr=subprocess.DEVNULL,
                 timeout=timeout,
+                env=env,
                 **_no_window_kwargs(),
             )
             if completed.returncode != 0:

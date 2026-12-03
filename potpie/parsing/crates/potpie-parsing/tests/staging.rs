@@ -1,8 +1,9 @@
 use std::fs;
 use std::path::Path;
 
-use potpie_parsing::{parse_to_directory, ParseError};
-use serde_json::Value;
+use potpie_parsing::{parse_to_directory, payload_sections, ParseError};
+use pulldown_cmark::{Event, Options, Parser, Tag};
+use serde_json::{json, Value};
 
 fn manifest(directory: &Path) -> Value {
     serde_json::from_slice(&fs::read(directory.join("meta.json")).unwrap()).unwrap()
@@ -57,6 +58,83 @@ fn markdown_repeats_fences_and_table_headers_for_continuations() {
     }
     assert_eq!(code_text, code);
     assert_eq!(row_count, 500);
+}
+
+#[test]
+fn notion_code_fences_cannot_be_closed_by_their_contents() {
+    let code = "let answer = 42;\n   ````\n# This is code";
+    let input = json!([
+        {"type": "heading_1", "heading_1": {"rich_text": [{"plain_text": "Examples"}]}},
+        {"type": "code", "code": {"rich_text": [{"plain_text": code}]}},
+        {"type": "heading_2", "heading_2": {"rich_text": [{"plain_text": "Further reading"}]}}
+    ]);
+    let sections = payload_sections(
+        &serde_json::to_vec(&input).unwrap(),
+        "application/vnd.notion.blocks+json",
+        1_000,
+        1_000,
+    )
+    .unwrap();
+
+    assert_eq!(
+        sections
+            .iter()
+            .map(|(title, _)| title.as_str())
+            .collect::<Vec<_>>(),
+        ["Examples", "Further reading"]
+    );
+    assert!(sections[0].1.contains(&format!("`````\n{code}\n`````")));
+}
+
+#[test]
+fn html_tables_render_visible_captions_before_the_rows() {
+    let sections = payload_sections(
+        br#"<table>
+          <caption>Response time <span>(ms)</span><span hidden>Invisible</span></caption>
+          <tr><th>Endpoint</th><th>p95</th></tr><tr><td>Search</td><td>30</td></tr>
+        </table>
+        <table><caption aria-hidden="true">Hidden caption</caption>
+          <tr><th>Endpoint</th></tr><tr><td>Home</td></tr>
+        </table>"#,
+        "text/html",
+        1_000,
+        1_000,
+    )
+    .unwrap();
+
+    let markup = &sections[0].1;
+    assert!(markup.starts_with("Response time (ms)\n\n| Endpoint | p95 |\n| --- | --- |"));
+    assert!(markup.contains("| Search | 30 |"));
+    assert!(markup.contains("| Home |"));
+    assert!(!markup.contains("Invisible"));
+    assert!(!markup.contains("Hidden caption"));
+}
+
+#[test]
+fn html_tables_with_spans_keep_all_cells_in_gfm_output() {
+    let sections = payload_sections(
+        br#"<table>
+          <tr><th colspan="2">Measurements</th></tr>
+          <tr><td>Latency</td><td>31 ms</td></tr>
+          <tr><td>Throughput</td><td>42 requests/s</td></tr>
+        </table>"#,
+        "text/html",
+        1_000,
+        1_000,
+    )
+    .unwrap();
+
+    let mut visible = String::new();
+    for event in Parser::new_ext(&sections[0].1, Options::ENABLE_TABLES) {
+        match event {
+            Event::Start(Tag::Table(_)) => panic!("GFM cannot represent the merged header"),
+            Event::Text(text) => visible.push_str(&text),
+            _ => {}
+        }
+    }
+    assert!(visible.contains("| Measurements |"));
+    assert!(visible.contains("| Latency | 31 ms |"));
+    assert!(visible.contains("| Throughput | 42 requests/s |"));
 }
 
 #[test]

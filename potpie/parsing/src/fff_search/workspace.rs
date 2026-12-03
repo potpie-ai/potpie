@@ -78,7 +78,10 @@ pub fn build_workspace_index(root: &Path) -> Result<WorkspaceIndex, FffSearchErr
 }
 
 fn collect_workspace_files(root: &Path) -> Result<Vec<String>, FffSearchError> {
-    Ok(workspace_files(root)
+    let paths = workspace_files(root).map_err(|error| FffSearchError::WorkspaceUnreadable {
+        error: error.to_string(),
+    })?;
+    Ok(paths
         .iter()
         .filter_map(|path| path.strip_prefix(root).ok())
         .map(|path| path.to_string_lossy().replace('\\', "/"))

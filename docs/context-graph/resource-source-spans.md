@@ -1,3 +1,8 @@
+---
+title: Resource source spans
+description: "Source coordinates in parsing previews and the proposed v2 resource manifest."
+---
+
 # Resource source spans
 
 Resource manifests without `format_version` use v1. V1 keeps the existing

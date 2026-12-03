@@ -32,6 +32,22 @@ def test_probe_answers_inside_a_repository_and_not_outside(tmp_path: Path) -> No
     assert run_git_probe(["rev-parse", "HEAD"], cwd=tmp_path / "missing") is None
 
 
+def test_explicit_cwd_takes_precedence_over_inherited_repo(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "target"
+    inherited = tmp_path / "inherited"
+    for repo in (target, inherited):
+        repo.mkdir()
+        _git(repo, "init", "-q")
+    monkeypatch.setenv("GIT_DIR", str(inherited / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(inherited))
+
+    top_level = run_git_probe(["rev-parse", "--show-toplevel"], cwd=target)
+    assert top_level is not None
+    assert Path(top_level).samefile(target)
+
+
 def test_current_git_remote_is_normalized_to_the_pot_store_key(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -81,6 +97,30 @@ def test_every_call_site_spawns_git_without_pipes_or_a_terminal(
         assert "capture_output" not in kwargs
         assert kwargs["timeout"] > 0
         assert ("creationflags" in kwargs) == (os.name == "nt")
+
+
+def test_probe_preserves_unrelated_env_and_inherits_env_without_cwd(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    run = _RecordingRun()
+    monkeypatch.setattr(git_probe.subprocess, "run", run)
+    monkeypatch.setenv("GIT_DIR", "/inherited/repo/.git")
+    monkeypatch.setenv("GIT_OBJECT_DIRECTORY", "/inherited/repo/.git/objects")
+    monkeypatch.setenv("GIT_OPTIONAL_LOCKS", "0")
+    monkeypatch.setenv("POTPIE_TEST_ENV", "keep")
+
+    git_probe.run_git_probe_bytes(["rev-parse", "HEAD"], cwd=tmp_path)
+    git_probe.run_git_probe_bytes(["rev-parse", "HEAD"])
+
+    _, explicit = run.calls[0]
+    _, inherited = run.calls[1]
+    expected = os.environ.copy()
+    for name in git_probe._GIT_REPOSITORY_ENV:
+        expected.pop(name, None)
+    assert explicit["env"] == expected
+    assert "GIT_OBJECT_DIRECTORY" not in explicit["env"]
+    assert inherited["env"] is None
+    assert os.environ["GIT_DIR"] == "/inherited/repo/.git"
 
 
 def test_windows_probe_never_opens_a_console(monkeypatch: pytest.MonkeyPatch) -> None:

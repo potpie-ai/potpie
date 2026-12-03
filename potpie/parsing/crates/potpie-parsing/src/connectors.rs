@@ -89,20 +89,28 @@ fn render_blocks(blocks: &[Value], depth: usize, text: &mut String) -> Result<()
             }
         }
         if let Some(parts) = body.get("rich_text").and_then(Value::as_array) {
-            let prefix = match kind {
-                "heading_1" => "# ",
-                "heading_2" => "## ",
-                "heading_3" => "### ",
-                "bulleted_list_item" => "- ",
-                "numbered_list_item" => "1. ",
-                "to_do" if body.get("checked").and_then(Value::as_bool) == Some(true) => "- [x] ",
-                "to_do" => "- [ ] ",
-                "quote" | "callout" => "> ",
-                _ => "",
-            };
-            text.push_str(prefix);
-            write_rich_text(parts, text);
-            text.push_str("\n\n");
+            if kind == "code" {
+                let mut literal = String::new();
+                write_rich_text(parts, &mut literal);
+                markdown::write_fenced_code(text, &literal);
+            } else {
+                let prefix = match kind {
+                    "heading_1" => "# ",
+                    "heading_2" => "## ",
+                    "heading_3" => "### ",
+                    "bulleted_list_item" => "- ",
+                    "numbered_list_item" => "1. ",
+                    "to_do" if body.get("checked").and_then(Value::as_bool) == Some(true) => {
+                        "- [x] "
+                    }
+                    "to_do" => "- [ ] ",
+                    "quote" | "callout" => "> ",
+                    _ => "",
+                };
+                text.push_str(prefix);
+                write_rich_text(parts, text);
+                text.push_str("\n\n");
+            }
         }
         if let Some(children) = block
             .get("children")

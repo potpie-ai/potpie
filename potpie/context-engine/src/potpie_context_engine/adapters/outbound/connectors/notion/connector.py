@@ -264,7 +264,7 @@ class NotionConnector(SourceConnectorPort):
                     )
                 )
             else:
-                for section, text in sections:
+                for section, text in sections[: max(0, budget.max_snippets_per_ref)]:
                     chars_used += len(text)
                     result.snippets.append(
                         ResolvedSnippet(

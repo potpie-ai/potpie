@@ -44,6 +44,19 @@ impl Slugs {
     }
 }
 
+pub(crate) fn write_fenced_code(out: &mut String, literal: &str) {
+    let fence = "`".repeat(
+        literal
+            .split(|ch| ch != '`')
+            .map(str::len)
+            .max()
+            .unwrap_or(0)
+            .max(2)
+            + 1,
+    );
+    out.push_str(&format!("\n\n{fence}\n{literal}\n{fence}\n\n"));
+}
+
 pub(crate) fn stage(
     text: &str,
     output: &mut StagedDocument,

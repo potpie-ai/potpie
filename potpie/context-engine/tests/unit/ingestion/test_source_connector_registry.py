@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from typing import Iterable, Mapping, Sequence
 
+import pytest
+
 from potpie_context_engine.application.services.source_connector_registry import (
     SourceConnectorRegistry,
 )
@@ -222,7 +224,8 @@ def test_third_source_smoke_test_notion_connector_loads() -> None:
     assert notion_caps and notion_caps[0].provider == "notion"
 
 
-def test_notion_connector_uses_sectioned_native_payload():
+@pytest.mark.parametrize("max_snippets", [0, 1, 3])
+def test_notion_connector_uses_sectioned_native_payload(max_snippets):
     from potpie_context_engine.adapters.outbound.connectors.notion import (
         NotionConnector,
     )
@@ -264,12 +267,86 @@ def test_notion_connector_uses_sectioned_native_payload():
                 )
             ],
             source_policy="snippets",
-            budget=ResolverBudget(max_chars_per_item=128),
+            budget=ResolverBudget(
+                max_chars_per_item=128, max_snippets_per_ref=max_snippets
+            ),
             auth=ResolverAuthContext(),
         )
     )
-    assert [snippet.location for snippet in result.snippets] == [
-        "Rotation",
-        "Escalation",
-    ]
-    assert "Ask support" in result.snippets[-1].snippet
+    locations = [snippet.location for snippet in result.snippets]
+    bodies = [snippet.snippet.splitlines()[-1] for snippet in result.snippets]
+    assert locations == ["Rotation", "Escalation"][:max_snippets]
+    assert bodies == ["Schedule rotation.", "Ask support."][:max_snippets]
+
+
+@pytest.mark.parametrize("max_snippets", [0, 1, 3])
+def test_documentation_snippets_respect_count_and_char_budgets(max_snippets):
+    from potpie_context_engine.adapters.outbound.source_resolvers.documentation import (
+        DocumentationUriResolver,
+        FetchedDocumentation,
+    )
+
+    uri = "https://example.test/runbook"
+
+    async def fetch(url, auth):
+        assert url == uri
+        return FetchedDocumentation(
+            data=b"# First\n\nfirst policy\n\n# Second\n\nsecond policy\n",
+            media_type="text/markdown",
+        )
+
+    resolver = DocumentationUriResolver(content_fetcher=fetch)
+    result = asyncio.run(
+        resolver.resolve(
+            pot_id="p1",
+            refs=[
+                SourceReferenceRecord(ref="docs:runbook", source_type="docs", uri=uri)
+            ],
+            source_policy="snippets",
+            budget=ResolverBudget(
+                max_chars_per_item=8,
+                max_total_chars=12,
+                max_snippets_per_ref=max_snippets,
+            ),
+            auth=ResolverAuthContext(),
+        )
+    )
+    assert [
+        (snippet.location, len(snippet.snippet)) for snippet in result.snippets
+    ] == [
+        (f"{uri} · First", 8),
+        (f"{uri} · Second", 4),
+    ][:max_snippets]
+
+
+@pytest.mark.parametrize("max_total_chars", [0, 8])
+def test_documentation_snippets_stop_fetching_when_char_budget_runs_out(
+    max_total_chars,
+):
+    from potpie_context_engine.adapters.outbound.source_resolvers.documentation import (
+        DocumentationUriResolver,
+    )
+
+    uris = [f"https://example.test/doc-{index}" for index in range(3)]
+    fetched = []
+
+    async def fetch(uri, auth):
+        fetched.append(uri)
+        return "sample"
+
+    result = asyncio.run(
+        DocumentationUriResolver(content_fetcher=fetch).resolve(
+            pot_id="p1",
+            refs=[
+                SourceReferenceRecord(ref=uri, source_type="docs", uri=uri)
+                for uri in uris
+            ],
+            source_policy="snippets",
+            budget=ResolverBudget(max_total_chars=max_total_chars),
+            auth=ResolverAuthContext(),
+        )
+    )
+    assert fetched == (uris[:2] if max_total_chars else [])
+    assert [item.snippet for item in result.snippets] == (
+        ["sample", "s…"] if max_total_chars else []
+    )

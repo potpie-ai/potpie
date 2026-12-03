@@ -1,6 +1,6 @@
 use scraper::{ElementRef, Html, Selector};
 
-use crate::ParseError;
+use crate::{markdown, ParseError};
 
 const MAX_HTML_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DEPTH: usize = 128;
@@ -50,16 +50,7 @@ fn render(element: ElementRef<'_>, out: &mut String, depth: usize) -> Result<(),
         "pre" => {
             let mut literal = String::new();
             render_literal(element, &mut literal, depth)?;
-            let fence = "`".repeat(
-                literal
-                    .split(|ch| ch != '`')
-                    .map(str::len)
-                    .max()
-                    .unwrap_or(0)
-                    .max(2)
-                    + 1,
-            );
-            out.push_str(&format!("\n\n{fence}\n{literal}\n{fence}\n\n"));
+            markdown::write_fenced_code(out, &literal);
             return Ok(());
         }
         "table" => {
@@ -147,8 +138,22 @@ fn render_literal(
 
 fn render_table(table: ElementRef<'_>, out: &mut String, depth: usize) -> Result<(), ParseError> {
     let selector = Selector::parse("tr").expect("static HTML selector");
-    let mut has_rows = false;
     out.push_str("\n\n");
+    if let Some(caption) = table
+        .child_elements()
+        .find(|child| child.value().name() == "caption" && !is_hidden_or_ignored(*child))
+    {
+        let mut caption_text = String::new();
+        render(caption, &mut caption_text, depth + 1)?;
+        if !caption_text.trim().is_empty() {
+            out.push_str(caption_text.trim());
+            out.push_str("\n\n");
+        }
+    }
+
+    let rows_start = out.len();
+    let mut header = None;
+    let mut has_spans = false;
     for row in table.select(&selector) {
         let Some(row_depth) = visible_row_depth(row, table, depth) else {
             continue;
@@ -159,6 +164,12 @@ fn render_table(table: ElementRef<'_>, out: &mut String, depth: usize) -> Result
             .filter(|e| matches!(e.value().name(), "td" | "th"));
         let mut columns = 0;
         for cell in fields {
+            has_spans |= !is_hidden_or_ignored(cell)
+                && ["colspan", "rowspan"].into_iter().any(|name| {
+                    cell.value()
+                        .attr(name)
+                        .is_some_and(|value| value.trim().parse::<u32>() != Ok(1))
+                });
             let mut value = String::new();
             render(cell, &mut value, row_depth + 1)?;
             out.push_str("| ");
@@ -174,14 +185,21 @@ fn render_table(table: ElementRef<'_>, out: &mut String, depth: usize) -> Result
         }
         if columns > 0 {
             out.push_str("|\n");
-            if !has_rows {
-                out.push_str(&"| --- ".repeat(columns));
-                out.push_str("|\n");
-                has_rows = true;
+            if header.is_none() {
+                header = Some((out.len(), columns));
             }
         }
     }
-    out.push('\n');
+    if has_spans {
+        // GFM tables cannot represent merged cells and truncate rows wider than the header.
+        let rows = out.split_off(rows_start);
+        markdown::write_fenced_code(out, rows.trim_end_matches('\n'));
+    } else {
+        if let Some((header_end, columns)) = header {
+            out.insert_str(header_end, &format!("{}|\n", "| --- ".repeat(columns)));
+        }
+        out.push('\n');
+    }
     Ok(())
 }
 

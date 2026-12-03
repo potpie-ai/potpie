@@ -54,10 +54,17 @@ pub fn outline(py: Python<'_>, path: PathBuf) -> PyResult<Vec<Symbol>> {
 }
 
 #[pyfunction]
-pub fn find_symbols(py: Python<'_>, root: PathBuf, query: &str, limit: usize) -> Vec<Symbol> {
+pub fn find_symbols(
+    py: Python<'_>,
+    root: PathBuf,
+    query: &str,
+    limit: usize,
+) -> PyResult<Vec<Symbol>> {
     py.detach(|| {
         let needle = query.to_lowercase();
-        potpie_parsing::workspace_files(&root)
+        let paths = potpie_parsing::workspace_files(&root)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(paths
             .into_iter()
             .filter_map(|path| {
                 let display = path
@@ -74,14 +81,16 @@ pub fn find_symbols(py: Python<'_>, root: PathBuf, query: &str, limit: usize) ->
             .flatten()
             .filter(|symbol| symbol.name.to_lowercase().contains(&needle))
             .take(limit)
-            .collect()
+            .collect())
     })
 }
 
 #[pyfunction]
-pub fn discover_documents(py: Python<'_>, root: PathBuf, limit: usize) -> Vec<String> {
+pub fn discover_documents(py: Python<'_>, root: PathBuf, limit: usize) -> PyResult<Vec<String>> {
     py.detach(|| {
-        potpie_parsing::workspace_files(&root)
+        let paths = potpie_parsing::workspace_files(&root)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(paths
             .into_iter()
             .filter(|path| potpie_parsing::is_document_path(path))
             .filter_map(|path| {
@@ -93,6 +102,6 @@ pub fn discover_documents(py: Python<'_>, root: PathBuf, limit: usize) -> Vec<St
                 )
             })
             .take(limit)
-            .collect()
+            .collect())
     })
 }

@@ -19,6 +19,7 @@ mod spreadsheet;
 mod staging;
 mod walk;
 
+pub use ignore::Error as WorkspaceWalkError;
 pub use walk::workspace_files;
 
 pub use connectors::payload_sections;

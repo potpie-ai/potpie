@@ -11,7 +11,7 @@ license-files = ["LICENSE", "THIRD_PARTY_NOTICES"]
 
 [tool.uv]
 package = true
-cache-keys = [{file = "pyproject.toml"}, {file = "**/Cargo.toml"}, {file = "Cargo.lock"}, {file = "**/*.rs"}, {file = "**/*.py"}, {file = "**/*.pyi"}]
+cache-keys = [{file = "pyproject.toml"}, {file = "LICENSE"}, {file = "THIRD_PARTY_NOTICES"}, {file = "**/Cargo.toml"}, {file = "Cargo.lock"}, {file = "**/*.rs"}, {file = "**/*.py"}, {file = "**/*.pyi"}]
 
 [tool.maturin]
 python-source = "."

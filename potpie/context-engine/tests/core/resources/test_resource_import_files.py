@@ -254,6 +254,50 @@ def test_import_source_refuses_a_non_text_value():
     assert excinfo.value.code == RESOURCE_IMPORT_INVALID
 
 
+@pytest.mark.parametrize("backend", ["local", "memory"])
+def test_partial_pdf_reimports_use_the_canonical_skipped_pages(backend, tmp_path):
+    from potpie_context_engine.adapters.outbound.resources import LocalResourceStore
+    from potpie_context_engine.testing import InMemoryResourceStore
+
+    store = (
+        LocalResourceStore(home=tmp_path / "resources")
+        if backend == "local"
+        else InMemoryResourceStore()
+    )
+
+    def prepare(pages):
+        manifest = {
+            "skipped_pages": pages,
+            "sections": [
+                {
+                    "slug": "body",
+                    "content_hash": "same",
+                    "chunks": [{"seq": 0, "label": "Page 2", "page": 2}],
+                }
+            ],
+        }
+        return store.prepare_import(
+            pot_id="p",
+            slug="guide",
+            source_kind="pdf",
+            files={"meta.json": json.dumps(manifest), "body/0000.txt": "Example text"},
+        )
+
+    assert prepare([3, 1, 3])().revision == 1
+    store.set_pending_review(
+        pot_id="p",
+        slug="guide",
+        expected_revision=1,
+        refs=("potpie://res/guide/body/0000@rev1",),
+        sections=("body",),
+        reason="test",
+    )
+    assert prepare([1, 3])().revision == 1
+    assert prepare([3])().revision == 2
+    assert prepare([3, 3])().revision == 2
+    assert prepare([])().revision == 3
+
+
 def test_partial_pdf_metadata_survives_revision_changes_and_snapshot_restore(tmp_path):
     from potpie_context_engine.adapters.outbound.resources.local_resource_store import (
         LocalResourceStore,

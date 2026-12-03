@@ -121,13 +121,27 @@ pub(crate) fn stage_xlsx(bytes: &[u8], output: &mut StagedDocument) -> Result<()
         let mut cells = workbook
             .worksheet_cells_reader(&sheet.name)
             .map_err(|_| ParseError::Malformed)?;
+        let time_only_styles: Vec<_> = cells
+            .styles()
+            .iter()
+            .map(|style| {
+                style
+                    .number_format
+                    .as_ref()
+                    .is_some_and(|format| is_time_only_format(&format.format_code))
+            })
+            .collect();
         let prefix = format!("sheet-{}", index + 1);
         let mut stager = Rows::new(output, &prefix, &sheet.name, true);
         let mut row_text = String::new();
         let mut row_ranges = HashMap::new();
         let mut row_number = 0;
-        while let Some(cell) = cells.next_cell().map_err(|_| ParseError::Malformed)? {
-            let value = render_xlsx_cell(cell.get_value(), date_limit);
+        while let Some((cell, style_id)) = cells
+            .next_cell_with_style_id()
+            .map_err(|_| ParseError::Malformed)?
+        {
+            let time_only = time_only_styles.get(style_id).copied().unwrap_or(false);
+            let value = render_xlsx_cell(cell.get_value(), date_limit, time_only);
             if value.trim().is_empty() {
                 continue;
             }
@@ -175,20 +189,79 @@ pub(crate) fn stage_xlsx(bytes: &[u8], output: &mut StagedDocument) -> Result<()
 }
 
 #[cfg(feature = "documents")]
-fn render_xlsx_cell<'a>(value: &'a DataRef<'_>, date_limit: f64) -> Cow<'a, str> {
+fn render_xlsx_cell<'a>(value: &'a DataRef<'_>, date_limit: f64, time_only: bool) -> Cow<'a, str> {
     match value {
         DataRef::Empty => Cow::Borrowed(""),
         DataRef::String(text) | DataRef::DateTimeIso(text) | DataRef::DurationIso(text) => {
             Cow::Borrowed(text)
         }
         DataRef::SharedString(text) => Cow::Borrowed(text),
-        DataRef::DateTime(value) => Cow::Owned(render_excel_date_time(*value, date_limit)),
+        DataRef::DateTime(value) => {
+            Cow::Owned(render_excel_date_time(*value, date_limit, time_only))
+        }
         other => Cow::Owned(Data::from(other.clone()).to_string()),
     }
 }
 
 #[cfg(feature = "documents")]
-fn render_excel_date_time(value: ExcelDateTime, date_limit: f64) -> String {
+fn is_time_only_format(format: &str) -> bool {
+    // Inspect the first number-format section, matching Calamine's type detection.
+    // A short m token is minutes only after hours or before seconds.
+    let mut code = format.as_bytes();
+    let mut tokens = Vec::new();
+    let mut has_clock = false;
+    while let Some((&byte, rest)) = code.split_first() {
+        code = rest;
+        match byte.to_ascii_lowercase() {
+            b';' => break,
+            b'\\' | b'_' | b'*' => code = rest.get(1..).unwrap_or_default(),
+            b'[' | b'"' => {
+                let end = if byte == b'[' { b']' } else { b'"' };
+                let Some(offset) = rest.iter().position(|&value| value == end) else {
+                    return false;
+                };
+                code = &rest[offset + 1..];
+            }
+            b'a' if rest
+                .get(..4)
+                .is_some_and(|part| part.eq_ignore_ascii_case(b"m/pm")) =>
+            {
+                has_clock = true;
+                code = &rest[4..];
+            }
+            b'a' if rest
+                .get(..2)
+                .is_some_and(|part| part.eq_ignore_ascii_case(b"/p")) =>
+            {
+                has_clock = true;
+                code = &rest[2..];
+            }
+            b'd' | b'y' | b'e' | b'g' => return false,
+            token @ (b'h' | b'm' | b's') => {
+                let run = rest
+                    .iter()
+                    .take_while(|value| value.to_ascii_lowercase() == token)
+                    .count();
+                if token == b'm' && run >= 2 {
+                    return false;
+                }
+                has_clock |= token != b'm';
+                tokens.push(token);
+                code = &rest[run..];
+            }
+            _ => {}
+        }
+    }
+    has_clock
+        && tokens.iter().enumerate().all(|(index, &token)| {
+            token != b'm'
+                || (index > 0 && tokens[index - 1] == b'h')
+                || tokens.get(index + 1) == Some(&b's')
+        })
+}
+
+#[cfg(feature = "documents")]
+fn render_excel_date_time(value: ExcelDateTime, date_limit: f64, time_only: bool) -> String {
     let serial = value.as_f64();
     if value.is_duration() {
         let millis = (serial * 86_400_000.0).round();
@@ -207,11 +280,14 @@ fn render_excel_date_time(value: ExcelDateTime, date_limit: f64) -> String {
         }
     } else if (0.0..date_limit).contains(&serial) {
         let (year, month, day, hour, minute, second, milli) = value.to_ymd_hms_milli();
+        let clock = render_clock(hour.into(), minute.into(), second.into(), milli.into());
+        if time_only {
+            return clock;
+        }
         let date = format!("{year:04}-{month:02}-{day:02}");
         if (hour, minute, second, milli) == (0, 0, 0, 0) {
             return date;
         }
-        let clock = render_clock(hour.into(), minute.into(), second.into(), milli.into());
         return format!("{date} {clock}");
     }
     // Keep out-of-range numbers instead of letting the date conversion clamp them.

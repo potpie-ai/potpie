@@ -220,6 +220,19 @@ def test_pdf_preview_omits_partially_clipped_runs(tmp_path, rotation):
     assert mapped == ["Fully visible text is here."]
 
 
+def test_pdf_preview_matches_padded_runs(tmp_path):
+    source = tmp_path / "padded.pdf"
+    source.write_bytes(
+        pdf_bytes(page_content=b"BT /F1 12 Tf 42 720 Td (  Unique page text.  ) Tj ET")
+    )
+    preview = parse_path_with_spans(source)
+    assert preview.to_import_files() == parse_path(source).to_import_files()
+    [chunk] = preview.to_dict()["sections"][0]["chunks"]
+    [span] = chunk["source_spans"]
+    assert chunk["text"][span["start"] : span["end"]] == "Unique page text."
+    assert span["location"]["page"] == 1
+
+
 def test_pdf_preview_omits_ambiguous_repeated_runs(tmp_path):
     source = tmp_path / "duplicate.pdf"
     source.write_bytes(
@@ -327,9 +340,14 @@ def test_pdf_reads_sparse_columns_before_moving_to_next_column(
     )
     assert receipt.chunks == 1
     phrases = " ".join(text.split())
-    assert [phrases.index(line) for line in left + right] == sorted(
-        phrases.index(line) for line in left + right
-    )
+    if row_major and not stagger:
+        # Aligned, interleaved text is ambiguous with an unruled table, even
+        # with wide row spacing. Keep that row order.
+        expected = [item[3] for item in items]
+    else:
+        expected = left + right
+    offsets = [phrases.index(line) for line in expected]
+    assert offsets == sorted(offsets)
 
 
 def test_pdf_sparse_columns_keep_spanning_text_and_all_three_columns(tmp_path):
@@ -402,7 +420,7 @@ def test_pdf_keeps_rows_with_a_shared_label_and_value(tmp_path, ruled):
         ),
     ]
     items = [
-        (10, x, 703 - 18 * index, value)
+        (10, x, 703 - (18 if ruled else 38) * index, value)
         for index, row in enumerate(rows)
         for x, value in zip((55, 330), row, strict=True)
     ]
@@ -598,13 +616,24 @@ def test_xlsx_renders_dates_and_elapsed_time_preserving_row_labels(
       <Relationship Id="rId1" Type="{OFFICE}/worksheet" Target="worksheets/sheet1.xml"/>
       <Relationship Id="rId2" Type="{OFFICE}/styles" Target="styles.xml"/>
     </Relationships>'''
-    styles = f'''<styleSheet xmlns="{SHEET}"><cellXfs count="4">
-      <xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="22"/><xf numFmtId="46"/>
-    </cellXfs></styleSheet>'''
+    styles = f'''<styleSheet xmlns="{SHEET}">
+      <numFmts count="2">
+        <numFmt numFmtId="164" formatCode="h:mm:ss.000 &quot;day&quot;"/>
+        <numFmt numFmtId="165" formatCode="mmm h:mm"/>
+      </numFmts>
+      <cellXfs count="7">
+        <xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="22"/><xf numFmtId="46"/>
+        <xf numFmtId="19"/><xf numFmtId="164"/><xf numFmtId="165"/>
+      </cellXfs>
+    </styleSheet>'''
     date_time = serial + (15 * 3_600_000 + 30 * 60_000 + 125) / 86_400_000
     worksheet = f'''<worksheet xmlns="{SHEET}"><sheetData>
       <row r="1"><c r="A1" t="inlineStr"><is><t xml:space="preserve">   </t></is></c></row>
-      <row r="2"><c r="A2" s="1"><v>{serial}</v></c><c r="B2" s="2"><v>{date_time}</v></c></row>
+      <row r="2">
+        <c r="A2" s="1"><v>{serial}</v></c><c r="B2" s="2"><v>{date_time}</v></c>
+        <c r="C2" s="4"><v>{date_time}</v></c><c r="D2" s="5"><v>{date_time}</v></c>
+        <c r="E2" s="4"><v>{serial}</v></c><c r="F2" s="6"><v>{date_time}</v></c>
+      </row>
       <row r="4"><c r="A4" s="3"><v>2.125</v></c><c r="B4" s="3"><v>-0.0625</v></c></row>
       <row r="5"><c r="A5" s="1"><v>4000000</v></c><c r="B5"><v>0</v></c><c r="C5" t="b"><v>0</v></c></row>
     </sheetData></worksheet>'''
@@ -626,6 +655,8 @@ def test_xlsx_renders_dates_and_elapsed_time_preserving_row_labels(
     assert "Row 1" not in text
     assert "Row 2 · A=2026-12-02" in text
     assert "B=2026-12-02 15:30:00.125" in text
+    assert "C=15:30:00.125" in text and "D=15:30:00.125" in text
+    assert "E=00:00:00" in text and "F=2026-12-02 15:30:00.125" in text
     assert "Row 4 · A=51:00:00" in text
     assert "B=-01:30:00" in text
     assert "Row 5 · A=4000000" in text
@@ -920,11 +951,23 @@ def test_bad_binary_and_ocr_only_image_return_stable_errors(tmp_path):
     assert error.value.code == "resource_document_needs_ocr"
 
 
-def test_pptx_extracts_slide_text(tmp_path):
+@pytest.mark.parametrize("inherited_formatting", [False, True])
+def test_pptx_extracts_slide_text(tmp_path, inherited_formatting):
     source = tmp_path / "slides.pptx"
     main = "ppt/presentation.xml"
     media = "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
-    presentation = f'<p:presentation xmlns:p="{PRESENTATION}" xmlns:r="{OFFICE}"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>'
+    default_style = (
+        '<p:defaultTextStyle><a:lvl1pPr><a:buChar char="•"/>'
+        '<a:defRPr b="1" i="1" strike="sngStrike"/>'
+        "</a:lvl1pPr></p:defaultTextStyle>"
+        if inherited_formatting
+        else ""
+    )
+    presentation = (
+        f'<p:presentation xmlns:p="{PRESENTATION}" xmlns:r="{OFFICE}" xmlns:a="{DRAWING}">'
+        '<p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst>'
+        f"{default_style}</p:presentation>"
+    )
     relationships = f'<Relationships xmlns="{REL}"><Relationship Id="rId1" Type="{OFFICE}/slide" Target="slides/slide1.xml"/></Relationships>'
     slide = f'''<p:sld xmlns:p="{PRESENTATION}" xmlns:a="{DRAWING}">
     <p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="1" name="Text"/>
@@ -946,9 +989,10 @@ def test_pptx_extracts_slide_text(tmp_path):
     assert "Incident response slide" in staged(out)[1]
 
 
-def test_binding_model_and_plugin_staging(tmp_path):
+def test_binding_model_and_plugin_staging(tmp_path, monkeypatch):
     from potpie_parsing import (
         ParsedDocument,
+        _plugins,
         formats,
         parse_bytes,
         parse_bytes_to_directory,
@@ -971,6 +1015,7 @@ def test_binding_model_and_plugin_staging(tmp_path):
     assert staged(tmp_path / "model")[1].endswith("Native bytes")
     assert read_dir(tmp_path / "model").to_import_files() == doc.to_import_files()
 
+    monkeypatch.setattr(_plugins, "_parsers", _plugins._parsers.copy())
     register_parser(FixtureParser())
     assert any(
         row.get("name") == "fixture-plugin" and row["origin"] == "python"
@@ -1021,6 +1066,16 @@ def test_workspace_evidence_shares_nested_ignores_and_symbol_ranges(tmp_path):
         hit.path for hit in build_index(str(tmp_path)).search_content("quartzrelay", 10)
     ] == ["nested/code.py"]
     assert build_index(str(tmp_path)).search_files("ignored", 10) == []
+
+
+def test_workspace_discovery_reports_missing_roots(tmp_path):
+    from potpie_parsing.workspace import discover_documents, find_symbols
+
+    missing = tmp_path / "missing-workspace"
+    with pytest.raises(ValueError, match="missing-workspace"):
+        discover_documents(missing, 10)
+    with pytest.raises(ValueError, match="missing-workspace"):
+        find_symbols(missing, "run", 10)
 
 
 def test_connector_payload_sections_preserve_budget_and_headings():
@@ -1108,6 +1163,7 @@ def test_presentation_uses_slide_positions_without_exposing_internal_markers(
     if filename == "handmade-links.pptx":
         anchor = '<a id="slide-2"></a>'
         assert text.count(anchor) == 1
+        found_jump_link = False
         for section in manifest["sections"]:
             for chunk in section["chunks"]:
                 body = (out / section["slug"] / f"{chunk['seq']:04}.txt").read_text()
@@ -1115,8 +1171,10 @@ def test_presentation_uses_slide_positions_without_exposing_internal_markers(
                     assert chunk["label"].startswith("Slide 2 ·")
                     assert anchor in body
                 if "Jump to the second slide" in body:
+                    found_jump_link = True
                     assert chunk["label"].startswith("Slide 1 ·")
                     assert anchor not in body
+        assert found_jump_link, "Expected a link to the second slide in the first slide"
 
 
 def test_encrypted_opendocument_has_a_typed_error(tmp_path):

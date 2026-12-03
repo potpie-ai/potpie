@@ -35,6 +35,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
         with:
           toolchain: stable
+      # Create dist as the runner so it can write manifest.json after the container build.
+      - name: Prepare the Linux artifact directory
+        if: runner.os == 'Linux'
+        run: mkdir -p dist/parsing
       - name: Build the portable Linux wheel
         if: runner.os == 'Linux'
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
@@ -63,4 +67,3 @@ jobs:
           name: dist-parsing-${{ matrix.target }}
           path: dist/
           if-no-files-found: error
-

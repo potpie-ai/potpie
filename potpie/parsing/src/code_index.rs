@@ -1,5 +1,5 @@
 use crate::file_type::{is_known_binary_extension, sample_is_binary};
-use potpie_parsing::workspace_files;
+use potpie_parsing::{workspace_files, WorkspaceWalkError};
 use rayon::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -45,15 +45,9 @@ fn read_code_file(path: PathBuf, repo_path: &Path) -> Option<CodeFile> {
     })
 }
 
-pub fn create_code_indexes(repo_dir: &str) -> Vec<CodeFile> {
+pub fn create_code_indexes(repo_dir: &str) -> Result<Vec<CodeFile>, WorkspaceWalkError> {
     let repo_path = Path::new(repo_dir);
-
-    if !repo_path.exists() {
-        log::error!("Repository path does not exist: {}", repo_dir);
-        return Vec::new();
-    }
-
-    let paths = workspace_files(repo_path);
+    let paths = workspace_files(repo_path)?;
 
     let files: Vec<CodeFile> = paths
         .into_par_iter()
@@ -61,26 +55,29 @@ pub fn create_code_indexes(repo_dir: &str) -> Vec<CodeFile> {
         .collect();
 
     log::info!("Found {} text files to index in {}", files.len(), repo_dir);
-    files
+    Ok(files)
 }
 
-pub fn get_text_files(repo_dir: &str) -> Vec<PathBuf> {
-    create_code_indexes(repo_dir)
+pub fn get_text_files(repo_dir: &str) -> Result<Vec<PathBuf>, WorkspaceWalkError> {
+    Ok(create_code_indexes(repo_dir)?
         .into_iter()
         .map(|file| file.path)
-        .collect()
+        .collect())
 }
 
-pub fn process_files_parallel<F, R>(repo_dir: &str, processor: F) -> Vec<R>
+pub fn process_files_parallel<F, R>(
+    repo_dir: &str,
+    processor: F,
+) -> Result<Vec<R>, WorkspaceWalkError>
 where
     F: Fn(CodeFile) -> R + Send + Sync,
     R: Send,
 {
-    create_code_indexes(repo_dir)
+    Ok(create_code_indexes(repo_dir)?
         .into_par_iter()
         .with_min_len(16)
         .map(processor)
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]
@@ -99,7 +96,7 @@ mod tests {
 
     #[test]
     fn test_create_code_indexes() {
-        let files = create_code_indexes(".");
+        let files = create_code_indexes(".").unwrap();
         assert!(!files.is_empty(), "Should find some files");
 
         for file in &files {

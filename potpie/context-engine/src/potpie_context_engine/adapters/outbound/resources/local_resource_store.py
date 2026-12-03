@@ -113,6 +113,7 @@ class SourceDocument:
     sections: tuple[SectionManifest, ...]
     texts: Mapping[tuple[str, int], str]
     warnings: tuple[str, ...] = ()
+    skipped_pages: tuple[int, ...] = ()
 
 
 def read_source_document(source_dir: Path) -> SourceDocument:
@@ -190,6 +191,7 @@ def read_source_document(source_dir: Path) -> SourceDocument:
         sections=tuple(sections),
         texts=texts,
         warnings=tuple(warnings),
+        skipped_pages=_canonical_skipped_pages(raw.get("skipped_pages")),
     )
 
 
@@ -466,9 +468,7 @@ class LocalResourceStore:
             parsed_pdf = (
                 source_kind if source_kind is not None else source.source_kind
             ) == "pdf"
-            skipped_pages = (
-                _read_skipped_pages(root / META_FILENAME) if parsed_pdf else ()
-            )
+            skipped_pages = source.skipped_pages if parsed_pdf else ()
 
         def publish() -> DocumentManifest:
             pot_root = self._pot_root(pot_id)
@@ -1140,7 +1140,10 @@ def _manifest_to_json(manifest: DocumentManifest) -> dict[str, Any]:
 
 
 def _read_skipped_pages(path: Path) -> tuple[int, ...]:
-    pages = _read_json(path).get("skipped_pages")
+    return _canonical_skipped_pages(_read_json(path).get("skipped_pages"))
+
+
+def _canonical_skipped_pages(pages: object) -> tuple[int, ...]:
     if (
         not isinstance(pages, list)
         or len(pages) > 2_000

@@ -102,7 +102,7 @@ fn annotate(bytes: &[u8], marker: &str) -> Result<(Vec<u8>, usize), ParseError> 
             )
             .map_err(|_| ParseError::Malformed)?;
         let shape = format!(
-            r#"<p:sp xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:nvSpPr><p:cNvPr id="0" name="Potpie boundary"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{marker}{index}X</a:t></a:r></a:p></p:txBody></p:sp>"#
+            r#"<p:sp xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:nvSpPr><p:cNvPr id="0" name="Potpie boundary"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:buNone/></a:pPr><a:r><a:rPr b="0" i="0" u="none" strike="noStrike"/><a:t>{marker}{index}X</a:t></a:r></a:p></p:txBody></p:sp>"#
         );
         annotated
             .write_all(&xml[..insert])

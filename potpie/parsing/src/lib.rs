@@ -207,8 +207,9 @@ mod parsing_rs {
     }
 
     #[pyfunction]
-    fn extract_graph(repo_dir: &str) -> GraphPayload {
-        let internal = extract_graph_rs(repo_dir);
-        GraphPayload::from(internal)
+    fn extract_graph(repo_dir: &str) -> PyResult<GraphPayload> {
+        extract_graph_rs(repo_dir)
+            .map(GraphPayload::from)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
     }
 }

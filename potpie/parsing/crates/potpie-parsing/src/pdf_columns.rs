@@ -332,25 +332,22 @@ fn independent_columns(
     em: f32,
     minimum_words: usize,
 ) -> bool {
-    // Unpaired baselines suggest separate line flow. For aligned text,
-    // look for column-major stream order or unusually wide line spacing.
+    // Aligned runs can belong to the same table row even far apart vertically.
+    // Reorder them only when the PDF's text stream groups the columns.
     let in_band = |item: &TextItem| {
         (gutter.overlap_bottom - em * 0.3..=gutter.top + em * 0.3).contains(&item.y)
     };
-    let unmatched = |side: &[TextItem], opposite: &[TextItem]| {
-        side.iter().filter(|item| in_band(item)).any(|item| {
-            opposite
-                .iter()
-                .all(|peer| (peer.y - item.y).abs() > em * 0.3)
-        })
-    };
-    if minimum_words == 4 && (unmatched(left, right) || unmatched(right, left)) {
+    let has_aligned_rows = left
+        .iter()
+        .filter(|item| in_band(item))
+        .any(|item| right.iter().any(|peer| (peer.y - item.y).abs() <= em * 0.3));
+    if minimum_words == 4 && !has_aligned_rows {
         return true;
     }
     let extent = |column: &[TextItem]| {
         column
             .iter()
-            .filter(|item| in_band(item) && has_words(&item.text, minimum_words))
+            .filter(|item| in_band(item))
             .try_fold((usize::MAX, 0), |(first, last), item| {
                 let index = text_order.get(item.text.trim()).copied().flatten()?;
                 Some((first.min(index), last.max(index)))
@@ -361,8 +358,7 @@ fn independent_columns(
         |((left_first, left_last), (right_first, right_last))| {
             left_last < right_first || right_last < left_first
         },
-    ) || (minimum_words == 4
-        && gutter.top - gutter.overlap_bottom > (left.len().max(right.len()) - 1) as f32 * em * 2.5)
+    )
 }
 
 #[derive(Clone, Copy)]
