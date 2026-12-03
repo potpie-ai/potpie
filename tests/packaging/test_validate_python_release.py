@@ -25,6 +25,7 @@ def test_all_release_accepts_matching_dependency_chain(
     tmp_path,
 ) -> None:
     packages = {
+        "parsing": package("parsing", "potpie-parsing", "0.3.0"),
         "context-engine": package("context-engine", "potpie-context-engine", "0.2.0"),
         "potpie": package("potpie", "potpie", "2.1.0"),
     }
@@ -37,7 +38,11 @@ def test_all_release_accepts_matching_dependency_chain(
     monkeypatch.setattr(
         release,
         "package_requirement",
-        lambda *_args: release.Requirement("potpie-context-engine[all]==0.2.0"),
+        lambda _key, dependency: release.Requirement(
+            "potpie-parsing>=0.3,<0.4"
+            if dependency == release.PARSER_NAME
+            else "potpie-context-engine[all]==0.2.0"
+        ),
     )
     monkeypatch.setattr(
         release,
@@ -45,6 +50,16 @@ def test_all_release_accepts_matching_dependency_chain(
         lambda name, _version: name == release.NATIVE_FALKORDBLITE_NAME,
     )
     _pypi_native_files(monkeypatch, _native_wheels())
+    native_files = release.package_release_files
+    monkeypatch.setattr(
+        release,
+        "package_release_files",
+        lambda name, version: (
+            _parser_wheels()
+            if name == release.PARSER_NAME
+            else native_files(name, version)
+        ),
+    )
     monkeypatch.setattr(
         release.subprocess,
         "run",
@@ -74,6 +89,33 @@ def test_all_release_accepts_matching_dependency_chain(
         "potpie": "potpie-v2.1.0",
         "potpie-context-engine": "potpie-context-engine-v0.2.0",
     }
+
+
+def _parser_wheels():
+    return [
+        {
+            "filename": f"potpie_parsing-0.3.0-cp312-abi3-{platform}.whl",
+            "packagetype": "bdist_wheel",
+            "requires_python": ">=3.12,<3.15",
+        }
+        for platform in (
+            "manylinux_2_28_x86_64",
+            "manylinux_2_28_aarch64",
+            "macosx_11_0_arm64",
+            "macosx_10_12_x86_64",
+            "win_amd64",
+            "win_arm64",
+        )
+    ]
+
+
+def test_parser_release_gate_covers_every_platform_and_python():
+    files = _parser_wheels()
+    assert release.parser_wheel_gaps("0.3.0", files) == []
+    files[-1]["yanked"] = True
+    assert release.parser_wheel_gaps("0.3.0", files) == [
+        f"windows-arm64/CPython 3.{minor}" for minor in (12, 13, 14)
+    ]
 
 
 def test_potpie_only_publish_requires_engine_on_pypi(

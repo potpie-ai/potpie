@@ -16,18 +16,22 @@ from distribution_manifest import load_artifacts, require_product_pair, select_w
 
 
 PROFILES = {
-    "base": {"potpie": "", "potpie-context-engine": ""},
-    "engine": {"potpie-context-engine": ""},
-    "full": {"potpie": "all", "potpie-context-engine": "all"},
-    "engine-full": {"potpie-context-engine": "all"},
-    "native": {"potpie": "auth,telemetry", "potpie-context-engine": ""},
+    "base": {"potpie": "", "potpie-context-engine": "", "potpie-parsing": ""},
+    "engine": {"potpie-context-engine": "", "potpie-parsing": ""},
+    "full": {"potpie": "all", "potpie-context-engine": "all", "potpie-parsing": ""},
+    "engine-full": {"potpie-context-engine": "all", "potpie-parsing": ""},
+    "native": {
+        "potpie": "auth,telemetry",
+        "potpie-context-engine": "",
+        "potpie-parsing": "",
+    },
     "parsing": {"potpie-parsing": ""},
     "integrations": {"potpie-integrations": ""},
 }
 MODULES = {
     "potpie": "potpie",
     "potpie-context-engine": "potpie_context_engine",
-    "potpie-parsing": "parsing.parsing_rs",
+    "potpie-parsing": "potpie_parsing",
     "potpie-integrations": "integrations",
 }
 
@@ -75,10 +79,19 @@ for package, row in expected.items():
         print(f'{package}=={actual}: {origin}')
 if profile in ('engine', 'engine-full') and importlib.util.find_spec('potpie') is not None:
     raise RuntimeError('The independent engine installation unexpectedly requires the root package')
-if profile == 'base':
+if profile in ('base', 'engine', 'parsing'):
     for name in ('torch', 'sentence_transformers', 'transformers'):
         if importlib.util.find_spec(name) is not None:
             raise RuntimeError(f'{name} reached a base installation')
+if 'potpie-parsing' in expected:
+    import potpie_parsing
+    if not {'markdown', 'text'} <= set(potpie_parsing.document_formats()):
+        raise RuntimeError('The parser wheel does not expose the built-in document formats')
+    for package in ('potpie', 'potpie-context-engine'):
+        if package in expected:
+            requirements = importlib.metadata.requires(package) or []
+            if not any(row.startswith('potpie-parsing') and ';' not in row for row in requirements):
+                raise RuntimeError(f'{package} must require potpie-parsing in a standard install')
 """
     subprocess.run(
         [sys.executable, "-I", "-c", code, json.dumps(expected), profile], check=True
@@ -118,6 +131,163 @@ def _json_cli(executable: Path, cwd: Path, env: dict, *args: str) -> dict:
     return detail
 
 
+def _document_journeys(executable: Path, repo: Path, env: dict, work: Path) -> None:
+    fixtures = Path(__file__).resolve().parents[1] / "potpie/parsing/tests/fixtures"
+    (work / "plain.txt").write_text("The plain text equipment guide.", encoding="utf-8")
+    (work / "guide.html").write_text(
+        "<article><h1>Guide</h1><p>Check the lights.</p></article>", encoding="utf-8"
+    )
+    (work / "parts.csv").write_bytes(b"Name,Count\r\rbrackets,5\r")
+    (work / "parts.tsv").write_bytes(b"Name\tCount\r\rfasteners\t7\r")
+    (work / "events.jsonl").write_text(
+        '{"event":"checkpointzebra"}\n'
+        + "".join(
+            json.dumps({"id": i, "event": "other " * 40}) + "\n" for i in range(50)
+        )
+        + json.dumps(
+            {"text": "é " * 1989 + "uninterruptedidentifier" + " z" * 1400},
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    cases = (
+        ("text", work / "plain.txt", "equipment"),
+        ("html", work / "guide.html", "lights"),
+        ("csv", work / "parts.csv", "brackets"),
+        ("tsv", work / "parts.tsv", "fasteners"),
+        ("jsonl", work / "events.jsonl", "checkpointzebra"),
+        ("pdf", fixtures / "digital.pdf", "recovery"),
+        ("docx", fixtures / "office.docx", "handoff"),
+        ("pptx", fixtures / "handmade-links.pptx", "content"),
+        ("xlsx", fixtures / "sparse.xlsx", "bolts"),
+        ("epub", fixtures / "book.epub", "nested"),
+        ("odt", fixtures / "text.odt", "bookmark"),
+        ("ods", fixtures / "sheet.ods", "ten-millionths"),
+        ("odp", fixtures / "pres.odp", "Speaker"),
+        ("doc", fixtures / "handmade-blockstyle.doc", "quotation"),
+        ("ppt", fixtures / "handmade-sparsenotes.ppt", "Notes"),
+        ("xls", fixtures / "sheet.xls", "dollars"),
+        ("xlsb", fixtures / "handmade-sheet.xlsb", "merge"),
+        ("rtf", fixtures / "text.rtf", "NotBold"),
+    )
+    for kind, source, keyword in cases:
+        slug = f"artifact-{kind}"
+        staged = work / f"staged-{kind}"
+        parsed = _json_cli(
+            executable,
+            repo,
+            env,
+            "resource",
+            "parse",
+            str(source),
+            "--out",
+            str(staged),
+        )
+        if parsed["source_kind"] != kind:
+            raise RuntimeError(f"{source.name} was parsed as {parsed['source_kind']}")
+        imported = _json_cli(
+            executable, repo, env, "resource", "import", str(source), "--doc", slug
+        )
+        revision = imported["revision"]
+        reimported = _json_cli(
+            executable, repo, env, "resource", "import", str(staged), "--doc", slug
+        )
+        if reimported["revision"] != revision:
+            raise RuntimeError(
+                f"{kind} raw and staged imports produced different revisions"
+            )
+        hits = _json_cli(
+            executable, repo, env, "search", keyword, "--include", "resources"
+        )
+        manifest = json.loads((staged / "meta.json").read_text(encoding="utf-8"))
+        expected_citations = {
+            f"potpie://res/{slug}/{section['slug']}/{chunk['seq']:04}@rev{revision}": section[
+                "slug"
+            ]
+            for section in manifest["sections"]
+            for chunk in section["chunks"]
+            if keyword
+            in (staged / section["slug"] / f"{chunk['seq']:04}.txt").read_text(
+                encoding="utf-8"
+            )
+        }
+        if kind == "jsonl" and (parsed["sections"] < 2 or len(expected_citations) != 1):
+            raise RuntimeError("JSONL must keep each record in its own source row")
+        citation = next(
+            (
+                item["candidate_key"]
+                for item in hits["items"]
+                if item["candidate_key"] in expected_citations
+            ),
+            None,
+        )
+        if citation is None:
+            raise RuntimeError(
+                f"{kind} could not be found by searching for {keyword!r}"
+            )
+        chunk = _json_cli(executable, repo, env, "resource", "get", citation)["chunks"][
+            0
+        ]
+        if chunk["resource_id"] != citation or keyword not in chunk["text"]:
+            raise RuntimeError(
+                f"{kind} did not resolve by its revision-pinned citation"
+            )
+        if kind == "jsonl":
+            term = "uninterruptedidentifier"
+            matches = _json_cli(
+                executable, repo, env, "search", term, "--include", "resources"
+            )["items"]
+            if not matches:
+                raise RuntimeError("A chunk boundary split the JSONL search term")
+            match = _json_cli(
+                executable, repo, env, "resource", "get", matches[0]["candidate_key"]
+            )["chunks"][0]
+            if term not in match["text"]:
+                raise RuntimeError(
+                    "The JSONL search result did not contain the complete term"
+                )
+        if kind == "pdf" and chunk.get("page") != 1:
+            raise RuntimeError(f"PDF page citation was lost: {chunk}")
+        if kind in {"pptx", "csv", "tsv", "jsonl", "xlsx"}:
+            section = expected_citations[citation]
+            listed = _json_cli(
+                executable,
+                repo,
+                env,
+                "resource",
+                "list",
+                "--doc",
+                slug,
+                "--section",
+                section,
+            )
+            reference = next(
+                row
+                for row in listed["sections"][0]["chunks"]
+                if row["resource_id"] == citation
+            )
+            label = reference["label"]
+            if kind == "pptx" and (
+                not label.startswith("Slide 2 ·")
+                or '<a id="slide-2"></a>' not in chunk["text"]
+            ):
+                raise RuntimeError(f"PPTX slide citation was lost: {reference}")
+            if kind in {"csv", "tsv"} and label != f"{kind.upper()} · rows 1–3":
+                raise RuntimeError(f"{kind.upper()} row citation was lost: {reference}")
+            if kind == "jsonl" and not label.startswith("JSONL · rows 1–"):
+                raise RuntimeError(f"JSONL row citation was lost: {reference}")
+            if kind == "xlsx" and "row" not in label.lower():
+                raise RuntimeError(f"XLSX row citation was lost: {reference}")
+        _json_cli(executable, repo, env, "resource", "rm", slug, "--confirm")
+        hits = _json_cli(
+            executable, repo, env, "search", keyword, "--include", "resources"
+        )
+        if hits["items"]:
+            raise RuntimeError(f"{kind} remained searchable after deletion")
+        print(f"{kind}: raw and staged import, search, pinned read, and removal passed")
+
+
 def product_journey(target: str) -> None:
     executable = Path(sys.executable).parent / (
         "potpie.exe" if sys.platform == "win32" else "potpie"
@@ -125,23 +295,15 @@ def product_journey(target: str) -> None:
     with tempfile.TemporaryDirectory(prefix="potpie-artifact-") as temporary:
         work = Path(temporary)
         repo = work / "repo"
-        subprocess.run(["git", "init", "--quiet", str(repo)], check=True)
         subprocess.run(
             [
                 "git",
-                "-C",
-                str(repo),
-                "-c",
-                "user.email=ci@potpie.ai",
-                "-c",
-                "user.name=Potpie CI",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
+                "clone",
                 "--quiet",
-                "--allow-empty",
-                "-m",
-                "Artifact acceptance",
+                "--shared",
+                "--no-checkout",
+                str(Path(__file__).resolve().parents[1]),
+                str(repo),
             ],
             check=True,
         )
@@ -240,6 +402,64 @@ def product_journey(target: str) -> None:
                 raise RuntimeError(
                     "The installed daemon could not read its committed graph data"
                 )
+            document = work / "handbook.md"
+            document.write_text(
+                "# Runbook\n\nRotate the quartzrelay key.\n", encoding="utf-8"
+            )
+            staged = work / "staged"
+            _json_cli(
+                executable,
+                repo,
+                env,
+                "resource",
+                "parse",
+                str(document),
+                "--out",
+                str(staged),
+            )
+            imported = _json_cli(
+                executable,
+                repo,
+                env,
+                "resource",
+                "import",
+                str(document),
+                "--doc",
+                "handbook",
+            )
+            revision = imported["revision"]
+            reimported = _json_cli(
+                executable,
+                repo,
+                env,
+                "resource",
+                "import",
+                str(staged),
+                "--doc",
+                "handbook",
+            )
+            if reimported["revision"] != revision:
+                raise RuntimeError(
+                    "Raw and staged imports produced different revisions"
+                )
+            hits = _json_cli(
+                executable, repo, env, "search", "quartzrelay", "--include", "resources"
+            )
+            if not hits.get("items"):
+                raise RuntimeError(
+                    "The staged document is missing from resource search"
+                )
+            citation = f"potpie://res/handbook/runbook/0000@rev{revision}"
+            chunk = _json_cli(executable, repo, env, "resource", "get", citation)
+            if not any(
+                row["resource_id"] == citation and "quartzrelay" in row["text"]
+                for row in chunk["chunks"]
+            ):
+                raise RuntimeError(
+                    "The imported text did not resolve by its revision-pinned citation"
+                )
+            _json_cli(executable, repo, env, "resource", "rm", "handbook", "--confirm")
+            _document_journeys(executable, repo, env, work)
         finally:
             subprocess.run(
                 [str(executable), "daemon", "stop"],

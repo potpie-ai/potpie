@@ -14,6 +14,7 @@ becomes lexical looks identical from the outside until recall is measured.
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 
 import pytest
 
@@ -26,6 +27,7 @@ from potpie_context_engine.core.ports.resource_index import (
     MATCH_MODE_DISABLED,
     ResourceIndexError,
 )
+from potpie_context_engine.core.ports.resource_store import format_resource_id
 from potpie_context_engine.testing.conformance import (
     build_conformance_document,
     run_resource_index_conformance,
@@ -80,6 +82,64 @@ def test_hybrid_without_an_embedder_degrades_in_a_labeled_way(tmp_path):
     assert "embedder" in (status.detail or "")
 
 
+def test_lexical_search_keeps_revision_when_a_writer_reimports(tmp_path, monkeypatch):
+    from potpie_context_engine.adapters.outbound.resources.index.sqlite_fts import (
+        SqliteFtsResourceIndex,
+    )
+
+    reader = SqliteFtsResourceIndex(home=tmp_path)
+    writer = SqliteFtsResourceIndex(home=tmp_path)
+    manifest, chunks = build_conformance_document(pot_id="p")
+    original = tuple(
+        replace(
+            chunk,
+            resource_id=format_resource_id(
+                chunk.doc, chunk.section, chunk.seq, revision=1
+            ),
+        )
+        for chunk in chunks
+    )
+    writer.index_document(pot_id="p", manifest=manifest, chunks=original)
+    lexical = SqliteFtsResourceIndex._lexical_arm
+
+    def replace_after_ranking(index, conn, **kwargs):
+        ranked = lexical(index, conn, **kwargs)
+        assert ranked
+        body = "Updated operating guidance"
+        replacement = tuple(
+            replace(
+                chunk,
+                resource_id=format_resource_id(
+                    chunk.doc, chunk.section, chunk.seq, revision=2
+                ),
+                text=body,
+                chars=len(body),
+                revision=2,
+            )
+            for chunk in original
+        )
+        writer.index_document(
+            pot_id="p", manifest=replace(manifest, revision=2), chunks=replacement
+        )
+        return ranked
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(SqliteFtsResourceIndex, "_lexical_arm", replace_after_ranking)
+            result = reader.search(pot_id="p", query="ERR_QUOTA_EXCEEDED")
+            assert len(result.hits) == 1
+            assert result.hits[0].revision == 1
+            assert result.hits[0].resource_id.endswith("@rev1")
+            assert "ERR_QUOTA_EXCEEDED" in result.hits[0].snippet
+        assert not reader.search(pot_id="p", query="ERR_QUOTA_EXCEEDED").hits
+        assert (
+            reader.search(pot_id="p", query="operating guidance").hits[0].revision == 2
+        )
+    finally:
+        reader.close()
+        writer.close()
+
+
 def test_none_profile_never_raises(tmp_path):
     """The disabled profile answers every method rather than failing a read."""
     index = build_resource_index("none", home=tmp_path)
@@ -94,6 +154,33 @@ def test_none_profile_never_raises(tmp_path):
     assert index.purge_pot("p") is False
     assert index.drain().embedded == 0
     assert index.status().ready is False
+
+
+def test_delayed_index_write_cannot_replace_a_newer_revision(tmp_path):
+    from potpie_context_engine.adapters.outbound.resources.index.sqlite_fts import (
+        SqliteFtsResourceIndex,
+    )
+
+    earlier = SqliteFtsResourceIndex(home=tmp_path)
+    later = SqliteFtsResourceIndex(home=tmp_path)
+    manifest, chunks = build_conformance_document(pot_id="p")
+    body = "replacementmarker"
+    replacement = tuple(
+        replace(chunk, revision=2, text=body, chars=len(body)) for chunk in chunks
+    )
+    try:
+        later.index_document(
+            pot_id="p", manifest=replace(manifest, revision=2), chunks=replacement
+        )
+        skipped = earlier.index_document(pot_id="p", manifest=manifest, chunks=chunks)
+        assert skipped.detail == "newer revision 2 is already indexed"
+        assert not later.search(pot_id="p", query="ERR_QUOTA_EXCEEDED").hits
+        assert {hit.revision for hit in later.search(pot_id="p", query=body).hits} == {
+            2
+        }
+    finally:
+        earlier.close()
+        later.close()
 
 
 def test_unknown_profile_is_refused_not_defaulted():

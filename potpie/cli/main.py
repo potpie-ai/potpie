@@ -21,6 +21,7 @@ import typer
 
 from potpie import build_info
 from potpie.cli.commands import auth as auth_cmds
+from potpie.cli.commands import code as code_cmds
 from potpie.cli.commands import (
     bootstrap,
     cloud,
@@ -202,6 +203,7 @@ def build_app() -> typer.Typer:
     app.add_typer(graph.backend_app, name="backend")
     app.add_typer(skills_cmds.skills_app, name="skills")
     app.add_typer(resource_cmds.resource_app, name="resource")
+    app.add_typer(code_cmds.code_app, name="code")
     # Keep cloud discoverable but below the local happy path — managed routing
     # is still in development (see cli-flow.md).
     app.add_typer(

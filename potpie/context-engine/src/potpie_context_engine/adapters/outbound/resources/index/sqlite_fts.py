@@ -530,12 +530,21 @@ class SqliteFtsResourceIndex:
 
     # --- writes -------------------------------------------------------------
 
+    def ensure_document(
+        self, *, pot_id: str, manifest: DocumentManifest, chunks: tuple[Chunk, ...]
+    ) -> IndexReport:
+        """Index a stored revision if the index has not already published it."""
+        return self.index_document(
+            pot_id=pot_id, manifest=manifest, chunks=chunks, force=False
+        )
+
     def index_document(
         self,
         *,
         pot_id: str,
         manifest: DocumentManifest,
         chunks: tuple[Chunk, ...],
+        force: bool = True,
     ) -> IndexReport:
         """Replace one document's rows with this revision's.
 
@@ -557,6 +566,37 @@ class SqliteFtsResourceIndex:
         with self._lock:
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                current = conn.execute(
+                    "SELECT revision FROM documents WHERE pot_id=? AND doc=?",
+                    (pot_id, doc),
+                ).fetchone()
+                if current is not None:
+                    indexed_revision = int(current["revision"])
+                    if indexed_revision > manifest.revision:
+                        conn.commit()
+                        return IndexReport(
+                            doc=doc,
+                            profile=self.profile,
+                            detail=f"newer revision {indexed_revision} is already indexed",
+                        )
+                    if not force and indexed_revision == manifest.revision:
+                        pending = 0
+                        if self.embedder is not None:
+                            pending = int(
+                                conn.execute(
+                                    "SELECT COUNT(*) FROM windows "
+                                    "WHERE pot_id=? AND doc=? AND embedding IS NULL",
+                                    (pot_id, doc),
+                                ).fetchone()[0]
+                            )
+                        conn.commit()
+                        return IndexReport(
+                            doc=doc,
+                            profile=self.profile,
+                            sections=len(manifest.sections),
+                            chunks=len(chunks),
+                            pending_embeddings=pending,
+                        )
                 removed = self._delete_document_rows(conn, pot_id=pot_id, doc=doc)
                 first_chunk_of_section: dict[str, int] = {}
                 for chunk in chunks:
@@ -801,6 +841,27 @@ class SqliteFtsResourceIndex:
                 match_mode=MATCH_MODE_DISABLED,
                 detail=self._open_error or "resource index is unavailable",
             )
+        with self._lock:
+            # A deferred read transaction keeps ranking and citation lookup
+            # on the same revision while other connections replace documents.
+            conn.execute("BEGIN")
+            try:
+                return self._search_snapshot(
+                    conn, caps, pot_id=pot_id, query=query, limit=limit, doc=doc
+                )
+            finally:
+                conn.rollback()
+
+    def _search_snapshot(
+        self,
+        conn: sqlite3.Connection,
+        caps: IndexCapabilities,
+        *,
+        pot_id: str,
+        query: str,
+        limit: int,
+        doc: str | None,
+    ) -> IndexSearchResult:
         pool = max(limit * ARM_CANDIDATE_MULTIPLIER, ARM_CANDIDATE_MINIMUM)
         lexical = self._lexical_arm(
             conn, pot_id=pot_id, query=query, limit=pool, doc=doc
@@ -955,9 +1016,6 @@ class SqliteFtsResourceIndex:
         for rank, (row_id, (score, arm_ranks)) in enumerate(ordered, start=1):
             row = rows.get(row_id)
             if row is None:
-                # The document was dropped between the arms and the hydrate.
-                # Skipping is right: the chunk id no longer resolves, so
-                # returning it would hand an agent a dead ``resource get``.
                 continue
             lexical_match = lexical.get(row_id)
             semantic_match = semantic.get(row_id)

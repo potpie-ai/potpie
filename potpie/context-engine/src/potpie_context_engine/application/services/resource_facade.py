@@ -9,6 +9,7 @@ from __future__ import annotations
 
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -156,7 +157,6 @@ class ResourceFacade:
             self, pot_id=pot_id, payload=payload, mutation_id=mutation_id
         )
 
-    @journal_resource_workflow
     def import_dir(
         self,
         *,
@@ -176,6 +176,42 @@ class ResourceFacade:
         before the graph: it is the only one of the three that can be
         recomputed from the others, so a failure there never fails the import.
         """
+        # Materialize validated input before arming a durable journal guard.
+        # The prepared write owns its text, so a source cannot change between
+        # validation and publication.
+        prepare = getattr(self.store, "prepare_import", None)
+        prepared = None
+        if callable(prepare):
+            prepared = prepare(
+                pot_id=pot_id,
+                slug=slug,
+                source_dir=source_dir,
+                files=files,
+                source_ref=source_ref,
+                source_kind=source_kind,
+            )
+        return self._publish_import(
+            pot_id=pot_id,
+            slug=slug,
+            source_dir=source_dir,
+            files=files,
+            source_ref=source_ref,
+            source_kind=source_kind,
+            prepared=prepared,
+        )
+
+    @journal_resource_workflow
+    def _publish_import(
+        self,
+        *,
+        pot_id: str,
+        slug: str,
+        source_dir: Path | None,
+        files: ImportFiles | None,
+        source_ref: str | None,
+        source_kind: str | None,
+        prepared: Callable[[], DocumentManifest] | None,
+    ) -> ResourceImportResult:
         from .protocol_resources import protect_protocol_source
 
         if _protocols_enabled(self.graph):
@@ -187,13 +223,17 @@ class ResourceFacade:
                 files=files,
                 source_dir=source_dir,
             )
-        manifest = self.store.import_dir(
-            pot_id=pot_id,
-            slug=slug,
-            source_dir=source_dir,
-            files=files,
-            source_ref=source_ref,
-            source_kind=source_kind,
+        manifest = (
+            prepared()
+            if prepared is not None
+            else self.store.import_dir(
+                pot_id=pot_id,
+                slug=slug,
+                source_dir=source_dir,
+                files=files,
+                source_ref=source_ref,
+                source_kind=source_kind,
+            )
         )
         index_report = self._index_document(pot_id=pot_id, manifest=manifest)
         review_claims, review_errors = (), ()
@@ -283,7 +323,8 @@ class ResourceFacade:
                 for section in manifest.sections
                 for ref in section.chunks
             )
-            report = self.index.index_document(
+            index = getattr(self.index, "ensure_document", self.index.index_document)
+            report = index(
                 pot_id=pot_id,
                 manifest=manifest,
                 chunks=tuple(
@@ -645,7 +686,7 @@ class ResourceFacade:
     def index_rebuild(
         self, *, pot_id: str, doc: str | None = None
     ) -> tuple[IndexReport, ...]:
-        """Drop and re-derive the index from the files, which are the truth.
+        """Replace the index from the files, which are the truth.
 
         The whole recovery story for a derived store: there is no migration and
         no repair, so anything wrong with the index — a drifted posting, a
@@ -658,8 +699,6 @@ class ResourceFacade:
         slugs = (doc,) if doc else self._indexable_documents(pot_id=pot_id)
         reports: list[IndexReport] = []
         for slug in slugs:
-            self.index.drop_document(pot_id=pot_id, slug=slug)
-            sections = self.store.list(pot_id=pot_id, slug=slug)
             manifest = self._current_manifest(
                 pot_id=pot_id, slug=slug
             ) or DocumentManifest(
@@ -671,7 +710,7 @@ class ResourceFacade:
                 revision=0,
                 source_ref=None,
                 source_kind=None,
-                sections=sections,
+                sections=self.store.list(pot_id=pot_id, slug=slug),
             )
             chunks = self.store.get_many(
                 pot_id=pot_id,
@@ -682,7 +721,7 @@ class ResourceFacade:
                         ref.seq,
                         revision=manifest.revision or None,
                     )
-                    for section in sections
+                    for section in manifest.sections
                     for ref in section.chunks
                 ),
             )

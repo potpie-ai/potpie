@@ -230,6 +230,147 @@ def _seed(tmp_path, sections=None) -> _Host:
 # --- import -----------------------------------------------------------------
 
 
+def test_parse_and_import_markdown_share_the_resource_contract(tmp_path):
+    host = _host()
+    source = tmp_path / "handbook.md"
+    source.write_text(
+        "## Rollback\n\nUse a revision-pinned rollback.\n\n## Rollback\n\nVerify health.\n",
+        encoding="utf-8",
+    )
+    staged = tmp_path / "staged"
+
+    parsed = _run(["parse", str(source), "--out", str(staged)])
+    assert parsed.exit_code == 0, (parsed.stdout, parsed.exception)
+    assert host.store.calls == []
+    assert json.loads(parsed.stdout)["sections"] == 2
+    manifest = json.loads((staged / "meta.json").read_text(encoding="utf-8"))
+    assert [section["slug"] for section in manifest["sections"]] == [
+        "rollback",
+        "rollback-2",
+    ]
+    assert manifest["sections"][1]["chunks"][0]["offset"] == 5
+
+    direct = _run(["import", str(source), "--doc", DOC])
+    assert direct.exit_code == 0, (direct.stdout, direct.exception)
+    payload = json.loads(direct.stdout)
+    assert payload["parsing"] == {"source_kind": "markdown", "sections": 2, "chunks": 2}
+    assert payload["graph"]["written"] is True
+    assert payload["revision"] == 1
+    assert host.store.calls.count("import_dir") == 1
+
+    again = _run(["import", str(staged), "--doc", DOC])
+    assert again.exit_code == 0, (again.stdout, again.exception)
+    assert json.loads(again.stdout)["revision"] == 1
+    chunk = _run(["get", f"potpie://res/{DOC}/rollback/0000@rev1", "--full"])
+    assert chunk.exit_code == 0, (chunk.stdout, chunk.exception)
+    assert "revision-pinned rollback" in chunk.stdout
+
+
+def test_parse_refuses_existing_output_and_invalid_import_dispatches_nothing(tmp_path):
+    host = _host()
+    source = tmp_path / "handbook.txt"
+    source.write_text("Plain text", encoding="utf-8")
+    staged = tmp_path / "staged"
+    staged.mkdir()
+
+    output_exists = _run(["parse", str(source), "--out", str(staged)])
+    assert output_exists.exit_code == 1
+    assert json.loads(output_exists.stdout)["code"] == "resource_output_exists"
+    assert list(staged.iterdir()) == []
+
+    source.write_bytes(b"\xff")
+    invalid = _run(["import", str(source), "--doc", DOC])
+    assert invalid.exit_code == 1
+    assert json.loads(invalid.stdout)["code"] == "resource_document_invalid"
+    assert host.store.calls == []
+
+
+@pytest.mark.parametrize(
+    ("manifest_kind", "override"), [("pdf", None), (None, "pdf"), ("pdf", "archive")]
+)
+def test_staged_mixed_pdf_requires_consent_at_import(tmp_path, manifest_kind, override):
+    host = _host()
+    staged = _import_dir(tmp_path / "mixed", source_kind="pdf")
+    metadata = staged / "meta.json"
+    manifest = json.loads(metadata.read_text(encoding="utf-8"))
+    if manifest_kind is None:
+        manifest.pop("source_kind")
+    manifest["skipped_pages"] = [2]
+    metadata.write_text(json.dumps(manifest), encoding="utf-8")
+    args = ["import", str(staged), "--doc", DOC]
+    if override is not None:
+        args.extend(["--source-kind", override])
+
+    refused = _run(args)
+    assert refused.exit_code == 1
+    assert json.loads(refused.stdout)["code"] == "resource_document_degraded"
+    assert host.store.calls == []
+
+    imported = _run([*args, "--allow-degraded"])
+    assert imported.exit_code == 0
+    assert host.store.calls.count("import_dir") == 1
+    assert json.loads(imported.stdout)["parsing"]["skipped_pages"] == [2]
+
+
+@pytest.mark.parametrize("skipped_pages", ["2", [True], [0], [2001], [2, 2]])
+def test_staged_pdf_rejects_invalid_skipped_page_metadata(tmp_path, skipped_pages):
+    host = _host()
+    staged = _import_dir(tmp_path / "mixed", source_kind="pdf")
+    metadata = staged / "meta.json"
+    manifest = json.loads(metadata.read_text(encoding="utf-8"))
+    manifest["skipped_pages"] = skipped_pages
+    metadata.write_text(json.dumps(manifest), encoding="utf-8")
+
+    result = _run(["import", str(staged), "--doc", DOC, "--allow-degraded"])
+    assert result.exit_code == 1
+    assert json.loads(result.stdout)["code"] == "resource_manifest_invalid"
+    assert host.store.calls == []
+
+
+def test_raw_document_provenance_uses_the_parsed_bytes_and_strips_credentials(
+    tmp_path, monkeypatch
+):
+    from potpie.cli import repo_location
+
+    _host()
+    source = tmp_path / "guide.md"
+    original = b"# Guide\n\nPublished content.\n"
+    source.write_bytes(original)
+    commit = "f" * 40
+
+    def probe(args, **_kwargs):
+        if args[0] == "remote":
+            return "https://user:secret@github.com/Org/Repo.git"
+        if args[-1] == "--show-toplevel":
+            return str(tmp_path)
+        if args[-1] == "HEAD":
+            return commit
+        return str(len(original))
+
+    monkeypatch.setattr(repo_location, "run_git_probe", probe)
+    monkeypatch.setattr(
+        repo_location, "run_git_probe_bytes", lambda *_a, **_k: original
+    )
+    staged = tmp_path / "stage"
+    parsed = _run(["parse", str(source), "--out", str(staged)])
+    assert parsed.exit_code == 0
+    origin = f"github.com/org/repo@{commit}:guide.md"
+    assert json.loads(parsed.stdout)["source_ref"] == origin
+    manifest = json.loads((staged / "meta.json").read_text(encoding="utf-8"))
+    assert manifest["source_ref"] == origin
+    staged_import = _run(["import", str(staged), "--doc", DOC])
+    assert staged_import.exit_code == 0
+    assert json.loads(staged_import.stdout)["source_ref"] == origin
+
+    source.write_bytes(b"# Guide\n\nWorktree edits.\n")
+    imported = _run(["import", str(source), "--doc", DOC])
+    assert imported.exit_code == 0
+    assert (
+        json.loads(imported.stdout)["source_ref"]
+        == "github.com/org/repo@worktree:guide.md"
+    )
+
+
 def test_import_reports_the_document_and_its_sections(tmp_path):
     _host()
     directory = _import_dir(tmp_path / "in")

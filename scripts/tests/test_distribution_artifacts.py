@@ -97,6 +97,18 @@ def test_root_install_requires_its_local_engine_pin(tmp_path):
         manifest.require_product_pair(root, engine)
 
 
+def test_stable_abi_wheel_matches_supported_cpython_versions(tmp_path):
+    _wheel(tmp_path, "potpie-parsing", "0.3.0", "cp312-abi3-macosx_11_0_arm64")
+    manifest.write_manifest(tmp_path, COMMIT)
+    artifacts = manifest.load_artifacts(tmp_path, COMMIT)
+    for python in ("3.12", "3.13", "3.14"):
+        assert manifest.select_wheel(
+            artifacts, "potpie-parsing", python, "macos-arm64"
+        )["tags"] == ["cp312-abi3-macosx_11_0_arm64"]
+    with pytest.raises(ValueError, match="found 0"):
+        manifest.select_wheel(artifacts, "potpie-parsing", "3.11", "macos-arm64")
+
+
 def test_wheel_filename_cannot_claim_different_metadata(tmp_path):
     wheel = _wheel(tmp_path)
     renamed = wheel.with_name(wheel.name.replace("2.0.1", "9.0.0"))

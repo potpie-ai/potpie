@@ -556,7 +556,7 @@ def test_resource_pause_before_import_and_after_final_delete(
         ),
         "body/0000.txt": "Evidence",
     }
-    original_import = LocalResourceStore.import_dir
+    original_import = LocalResourceStore._import_validated
 
     def paused_import(self, **kwargs):
         assert journal.journal_state("p").resource_guard is not None
@@ -565,7 +565,7 @@ def test_resource_pause_before_import_and_after_final_delete(
         return original_import(self, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(LocalResourceStore, "import_dir", paused_import)
+        patch.setattr(LocalResourceStore, "_import_validated", paused_import)
         result = facade.import_dir(pot_id="p", slug="test", files=content)
     assert result.graph.ok, result.graph
     assert journal.journal_state("p").resource_guard is None
@@ -594,6 +594,34 @@ def test_resource_pause_before_import_and_after_final_delete(
         result = facade.delete(pot_id="p", slug="test")
     assert result.removed
     assert journal.journal_state("p").resource_guard is None
+
+
+def test_invalid_import_leaves_journal_available_for_the_next_document(
+    backend, tmp_path
+):
+    from potpie_context_engine.adapters.outbound.resources.local_resource_store import (
+        LocalResourceStore,
+    )
+    from potpie_context_engine.application.services.resource_facade import (
+        ResourceFacade,
+    )
+    from potpie_context_engine.core.ports.resource_store import ResourceStoreError
+
+    store = LocalResourceStore(home=tmp_path / "resources")
+    facade = ResourceFacade(store=store, journal=backend.journal)
+    with pytest.raises(ResourceStoreError, match="at least one section"):
+        facade.import_dir(
+            pot_id="p", slug="invalid", files={"meta.json": '{"sections":[]}'}
+        )
+    assert backend.journal.journal_state("p").resource_guard is None
+    valid = {
+        "meta.json": '{"sections":[{"slug":"body","chunks":[{"seq":0,"label":"Body"}]}]}',
+        "body/0000.txt": "A valid resource.",
+    }
+    assert (
+        facade.import_dir(pot_id="p", slug="valid", files=valid).manifest.revision == 1
+    )
+    assert backend.journal.journal_state("p").resource_guard is None
 
 
 def test_falkor_lost_response_preserves_receipt(backend, monkeypatch):

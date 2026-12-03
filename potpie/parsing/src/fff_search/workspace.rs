@@ -2,20 +2,11 @@ use crate::fff_search::{
     build_content_index, build_file_index, ContentIndex, FffSearchError, FileIndex,
     IndexedFileContent,
 };
-use ignore::{gitignore::Gitignore, WalkBuilder};
+use crate::file_type::{is_known_binary_extension, sample_is_binary};
+use potpie_parsing::workspace_files;
 use std::fs;
 use std::path::Path;
 
-const KNOWN_BINARY_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "bmp", "tiff", "tif", "webp", "ico", "svg", "eps", "mp4", "avi",
-    "mov", "wmv", "flv", "mkv", "webm", "mpeg", "mpg", "m4v", "mp3", "wav", "ogg", "flac", "aac",
-    "wma", "m4a", "zip", "tar", "gz", "bz2", "xz", "rar", "7z", "deb", "rpm", "dmg", "pdf", "doc",
-    "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "exe", "dll", "so", "dylib", "a",
-    "o", "obj", "bin", "ttf", "otf", "woff", "woff2", "eot", "db", "sqlite", "sqlite3", "mdb",
-    "class", "pyc", "pyo", "pyd", "swp", "swo", "lock", "psd", "ai",
-];
-
-const NON_TEXT_THRESHOLD: f64 = 0.30;
 const MAX_CONTENT_BYTES: usize = 1_048_576;
 
 #[derive(Debug, Clone)]
@@ -87,53 +78,11 @@ pub fn build_workspace_index(root: &Path) -> Result<WorkspaceIndex, FffSearchErr
 }
 
 fn collect_workspace_files(root: &Path) -> Result<Vec<String>, FffSearchError> {
-    let gitignore = root.join(".gitignore");
-    let gitignore = if gitignore.exists() {
-        Some(ignore::gitignore::Gitignore::new(&gitignore).0)
-    } else {
-        None
-    };
-
-    let mut entries = WalkBuilder::new(root)
-        .hidden(false)
-        .ignore(true)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .parents(true)
-        .follow_links(false)
-        .build()
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            entry
-                .file_type()
-                .map(|file_type| file_type.is_file())
-                .unwrap_or(false)
-                && !entry
-                    .path()
-                    .components()
-                    .any(|component| component.as_os_str() == ".git")
-        })
-        .filter_map(|entry| {
-            let relative = entry.path().strip_prefix(root).ok()?.to_path_buf();
-            if should_ignore_by_gitignore(&relative, &gitignore) {
-                return None;
-            }
-            Some(relative)
-        })
+    Ok(workspace_files(root)
+        .iter()
+        .filter_map(|path| path.strip_prefix(root).ok())
         .map(|path| path.to_string_lossy().replace('\\', "/"))
-        .collect::<Vec<_>>();
-
-    entries.sort_unstable();
-
-    Ok(entries)
-}
-
-fn should_ignore_by_gitignore(path: &Path, ignore: &Option<Gitignore>) -> bool {
-    ignore
-        .as_ref()
-        .is_some_and(|gitignore| gitignore.matched(path, false).is_ignore())
+        .collect())
 }
 
 fn build_indexed_file_content(root: &Path, relative_path: &str) -> Option<IndexedFileContent> {
@@ -172,42 +121,4 @@ fn build_indexed_file_content(root: &Path, relative_path: &str) -> Option<Indexe
         path: relative_path.to_string(),
         content,
     })
-}
-
-fn is_known_binary_extension(ext: &str) -> bool {
-    KNOWN_BINARY_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
-}
-
-fn sample_is_binary(sample: &[u8]) -> bool {
-    if sample.is_empty() {
-        return false;
-    }
-    if sample.contains(&0) {
-        return true;
-    }
-    if std::str::from_utf8(sample).is_ok() {
-        return false;
-    }
-
-    let non_newline = sample
-        .iter()
-        .filter(|&&byte| byte != b'\n' && byte != b'\r')
-        .count();
-    if non_newline == 0 {
-        return false;
-    }
-
-    let non_printable = sample
-        .iter()
-        .filter(|&&byte| {
-            !byte.is_ascii_graphic()
-                && !byte.is_ascii_whitespace()
-                && byte != 0x1B
-                && byte != b'\t'
-                && byte != b'\n'
-                && byte != b'\r'
-        })
-        .count();
-
-    (non_printable as f64 / non_newline as f64) > NON_TEXT_THRESHOLD
 }

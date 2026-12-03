@@ -51,6 +51,32 @@ def test_read_import_files_skips_hidden_entries(tmp_path):
     assert set(read_import_files(root)) == {"meta.json", "body/0000.txt"}
 
 
+def test_read_import_files_refuses_links_outside_the_directory(tmp_path):
+    root = _write_directory(tmp_path / "out")
+    other = tmp_path / "out-other"
+    other.mkdir()
+    target = other / "separate.txt"
+    target.write_text("separate source", encoding="utf-8")
+    try:
+        (root / "body" / "0001.txt").symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"cannot create file symlinks: {exc}")
+
+    with pytest.raises(ResourceStoreError, match="points outside") as excinfo:
+        read_import_files(root)
+    assert excinfo.value.code == RESOURCE_IMPORT_INVALID
+
+
+def test_read_import_files_keeps_links_within_the_directory(tmp_path):
+    root = _write_directory(tmp_path / "out")
+    try:
+        (root / "body" / "0001.txt").symlink_to("0000.txt")
+    except OSError as exc:
+        pytest.skip(f"cannot create file symlinks: {exc}")
+
+    assert read_import_files(root)["body/0001.txt"] == "alpha\n\nomega"
+
+
 def test_read_import_files_refuses_a_file_that_is_not_utf8(tmp_path):
     root = _write_directory(tmp_path / "out")
     (root / "body" / "0001.txt").write_bytes(b"\xff\xfe not text")
@@ -59,6 +85,23 @@ def test_read_import_files_refuses_a_file_that_is_not_utf8(tmp_path):
         read_import_files(root)
     assert excinfo.value.code == RESOURCE_IMPORT_INVALID
     assert "body/0001.txt" in str(excinfo.value)
+
+
+def test_read_import_files_rejects_names_that_cannot_be_encoded(tmp_path, monkeypatch):
+    root = _write_directory(tmp_path / "out")
+    as_posix = Path.as_posix
+
+    def path_with_invalid_byte(path):
+        if path == Path("body/0000.txt"):
+            return "body/unencodable-\udcff.txt"
+        return as_posix(path)
+
+    # Simulate a POSIX directory entry decoded with surrogateescape.
+    monkeypatch.setattr(Path, "as_posix", path_with_invalid_byte)
+
+    with pytest.raises(ResourceStoreError, match="file name is not UTF-8") as excinfo:
+        read_import_files(root)
+    assert excinfo.value.code == RESOURCE_IMPORT_INVALID
 
 
 def test_read_import_files_refuses_a_missing_or_empty_directory(tmp_path):
@@ -74,13 +117,62 @@ def test_read_import_files_refuses_a_missing_or_empty_directory(tmp_path):
 
 
 def test_read_import_files_refuses_a_tree_over_the_byte_cap(tmp_path, monkeypatch):
-    root = _write_directory(tmp_path / "out")
+    root = tmp_path
+    (root / "a.txt").write_text("abcd", encoding="utf-8")
+    oversized = root / "b.txt"
+    oversized.write_text("ééé", encoding="utf-8")
     monkeypatch.setattr(module, "RESOURCE_IMPORT_MAX_BYTES", 8)
+    original_open = Path.open
+
+    def fail_read(*_):
+        pytest.fail("oversized file content was read")
+
+    def open_file(path, *args, **kwargs):
+        stream = original_open(path, *args, **kwargs)
+        if path == oversized:
+            stream.read = fail_read
+        return stream
+
+    monkeypatch.setattr(Path, "open", open_file)
 
     with pytest.raises(ResourceStoreError) as excinfo:
         read_import_files(root)
     assert excinfo.value.code == RESOURCE_IMPORT_INVALID
     assert "exceeds" in str(excinfo.value)
+
+
+def test_read_import_files_accepts_exactly_the_byte_cap(tmp_path, monkeypatch):
+    (tmp_path / "a.txt").write_bytes(b"ab\r\n")
+    (tmp_path / "b.txt").write_text("éé", encoding="utf-8")
+    monkeypatch.setattr(module, "RESOURCE_IMPORT_MAX_BYTES", 8)
+
+    assert read_import_files(tmp_path) == {"a.txt": "ab\r\n", "b.txt": "éé"}
+
+
+def test_read_import_files_refuses_a_file_that_grows_while_reading(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "a.txt"
+    path.write_bytes(b"abcd")
+    original_open = Path.open
+
+    def open_file(path, *args, **kwargs):
+        stream = original_open(path, *args, **kwargs)
+        read = stream.read
+
+        def grow_then_read(size):
+            with original_open(path, "ab") as writer:
+                writer.write(b"ef")
+            return read(size)
+
+        stream.read = grow_then_read
+        return stream
+
+    monkeypatch.setattr(Path, "open", open_file)
+
+    with pytest.raises(ResourceStoreError, match="changed while reading") as excinfo:
+        read_import_files(tmp_path)
+    assert excinfo.value.code == RESOURCE_IMPORT_INVALID
 
 
 def test_import_source_round_trips_files_through_a_scratch_directory(tmp_path):
@@ -94,6 +186,21 @@ def test_import_source_round_trips_files_through_a_scratch_directory(tmp_path):
         ) == "alpha\n\nomega"
         assert root != tmp_path / "out"
     assert not scratch.exists(), "the scratch directory must not outlive the block"
+
+
+def test_import_source_keeps_wire_line_endings(tmp_path, monkeypatch):
+    open_path = Path.open
+
+    def open_with_windows_newlines(path, mode="r", *args, **kwargs):
+        if mode == "w" and kwargs.get("newline") is None:
+            kwargs["newline"] = "\r\n"
+        return open_path(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_with_windows_newlines)
+    text = "first\r\nsecond\nlast\r"
+
+    with import_source(None, {"body/0000.txt": text}) as root:
+        assert (root / "body" / "0000.txt").read_bytes() == text.encode("utf-8")
 
 
 def test_import_source_hands_a_path_straight_through(tmp_path):
@@ -145,3 +252,54 @@ def test_import_source_refuses_a_non_text_value():
         with import_source(None, {"meta.json": b"{}"}):  # type: ignore[dict-item]
             pass
     assert excinfo.value.code == RESOURCE_IMPORT_INVALID
+
+
+def test_partial_pdf_metadata_survives_revision_changes_and_snapshot_restore(tmp_path):
+    from potpie_context_engine.adapters.outbound.resources.local_resource_store import (
+        LocalResourceStore,
+    )
+
+    store = LocalResourceStore(home=tmp_path / "original")
+    manifest = {
+        "source_kind": "pdf",
+        "skipped_pages": [1, 3],
+        "sections": [
+            {
+                "slug": "body",
+                "content_hash": "same",
+                "chunks": [{"seq": 0, "label": "Page 2", "page": 2}],
+            }
+        ],
+    }
+
+    def upload():
+        return store.import_dir(
+            pot_id="p",
+            slug="guide",
+            files={"meta.json": json.dumps(manifest), "body/0000.txt": "Example text"},
+        )
+
+    assert upload().revision == 1
+    assert upload().revision == 1
+    store.set_pending_review(
+        pot_id="p",
+        slug="guide",
+        expected_revision=1,
+        refs=("potpie://res/guide/body/0000@rev1",),
+        sections=("body",),
+        reason="test",
+    )
+    assert json.loads(store.export_snapshot(pot_id="p")["files"]["guide/meta.json"])[
+        "skipped_pages"
+    ] == [1, 3]
+    manifest["skipped_pages"] = [3]
+    assert upload().revision == 2
+    archive = store.export_snapshot(pot_id="p")
+    assert json.loads(archive["files"]["guide/meta.json"])["skipped_pages"] == [3]
+    assert json.loads(archive["files"]["guide/.versions/1/meta.json"])[
+        "skipped_pages"
+    ] == [1, 3]
+    target = LocalResourceStore(home=tmp_path / "restored")
+    with target.restore_snapshot(pot_id="p", payload=archive):
+        pass
+    assert target.export_snapshot(pot_id="p") == archive

@@ -2,6 +2,7 @@ use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use regex::Regex;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -165,11 +166,23 @@ where
     C: AsRef<OsStr>,
     I: IntoIterator<Item = C>,
 {
+    // Waiting with captured pipes can block once a tree listing fills a pipe.
+    // File-backed capture also lets the timeout work when a child inherits stdio.
+    let mut stdout = tempfile::tempfile().map_err(|_| GitError::RepositoryNotFound)?;
+    let mut stderr = tempfile::tempfile().map_err(|_| GitError::RepositoryNotFound)?;
     let mut child = Command::new("git")
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(
+            stdout
+                .try_clone()
+                .map_err(|_| GitError::RepositoryNotFound)?,
+        )
+        .stderr(
+            stderr
+                .try_clone()
+                .map_err(|_| GitError::RepositoryNotFound)?,
+        )
         .spawn()
         .map_err(|_| GitError::RepositoryNotFound)?;
 
@@ -177,9 +190,21 @@ where
         .wait_timeout(Duration::from_secs(timeout_secs))
         .map_err(|_| GitError::RepositoryNotFound)?
     {
-        Some(_) => child
-            .wait_with_output()
-            .map_err(|_| GitError::RepositoryNotFound),
+        Some(status) => {
+            let read_output = |file: &mut fs::File| -> Result<Vec<u8>, GitError> {
+                file.seek(SeekFrom::Start(0))
+                    .map_err(|_| GitError::RepositoryNotFound)?;
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)
+                    .map_err(|_| GitError::RepositoryNotFound)?;
+                Ok(bytes)
+            };
+            Ok(Output {
+                status,
+                stdout: read_output(&mut stdout)?,
+                stderr: read_output(&mut stderr)?,
+            })
+        }
         None => {
             let _ = child.kill();
             let _ = child.wait();
@@ -453,6 +478,31 @@ pub fn list_files(bare_repo_path: &str, git_ref: &str) -> Result<Vec<FileEntry>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_run_git_drains_large_output_without_waiting_on_a_pipe() {
+        let workspace = tempfile::tempdir().unwrap();
+        let config = workspace.path().join("settings");
+        let value = "word".repeat(512);
+        fs::write(
+            &config,
+            format!("[sample]\n{}", format!("key = {value}\n").repeat(128)),
+        )
+        .unwrap();
+        let output = run_git(
+            [
+                "config",
+                "--file",
+                config.to_str().unwrap(),
+                "--get-all",
+                "sample.key",
+            ],
+            5,
+        )
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, format!("{value}\n").repeat(128).into_bytes());
+    }
     use std::fs;
     use std::path::Path;
     use std::process::Command;

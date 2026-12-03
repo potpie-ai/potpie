@@ -200,6 +200,51 @@ def test_wait_republishes_all_cached_vectors_after_collection_loss(tmp_path):
     assert index.embedder.calls == 1
 
 
+def test_unchanged_import_keeps_vectors_and_failed_rebuild_keeps_search(
+    tmp_path, monkeypatch
+):
+    from potpie_context_engine.adapters.outbound.resources.local_resource_store import (
+        LocalResourceStore,
+    )
+
+    index = make_index(tmp_path)
+    store = LocalResourceStore(home=tmp_path)
+    facade = ResourceFacade(store=store, index=index)
+    files = {
+        "meta.json": '{"sections":[{"slug":"body","content_hash":"a","chunks":[{"seq":0,"label":"Body"}]}]}',
+        "body/0000.txt": "quotamarker",
+    }
+    try:
+        assert (
+            facade.import_dir(pot_id="p", slug="guide", files=files).manifest.revision
+            == 1
+        )
+        pending = index.pending_count(pot_id="p")
+        assert pending > 0
+        repeated = facade.import_dir(pot_id="p", slug="guide", files=files)
+        assert repeated.index.pending_embeddings == pending
+        assert facade.index_build(pot_id="p", wait=True).remaining == 0
+        with monkeypatch.context() as patch:
+
+            def fail_read(self, **kwargs):
+                raise OSError("temporarily unavailable")
+
+            patch.setattr(LocalResourceStore, "get_many", fail_read)
+            with pytest.raises(OSError, match="temporarily unavailable"):
+                facade.index_rebuild(pot_id="p", doc="guide")
+        assert (
+            facade.import_dir(pot_id="p", slug="guide", files=files).manifest.revision
+            == 1
+        )
+        assert index.pending_count(pot_id="p") == 0
+        assert index.embedder.calls == 1
+        assert index.search(pot_id="p", query="quotamarker").hits[0].revision == 1
+        [rebuilt] = facade.index_rebuild(pot_id="p", doc="guide")
+        assert rebuilt.pending_embeddings > 0
+    finally:
+        index.close()
+
+
 @pytest.mark.parametrize("embeddings_enabled", [False, True])
 def test_wait_deletes_all_tombstones_across_multiple_budgets(
     tmp_path, embeddings_enabled

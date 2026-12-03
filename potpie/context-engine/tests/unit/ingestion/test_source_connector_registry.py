@@ -220,3 +220,56 @@ def test_third_source_smoke_test_notion_connector_loads() -> None:
     assert "notion" in manifest
     notion_caps = manifest["notion"].capabilities
     assert notion_caps and notion_caps[0].provider == "notion"
+
+
+def test_notion_connector_uses_sectioned_native_payload():
+    from potpie_context_engine.adapters.outbound.connectors.notion import (
+        NotionConnector,
+    )
+
+    class Fetcher:
+        def get_page(self, page_id):
+            assert page_id == "abc"
+            return {
+                "title": "Runbook",
+                "blocks": [
+                    {
+                        "type": "heading_1",
+                        "heading_1": {"rich_text": [{"plain_text": "Rotation"}]},
+                    },
+                    {
+                        "type": "paragraph",
+                        "paragraph": {
+                            "rich_text": [{"plain_text": "Schedule rotation."}]
+                        },
+                    },
+                    {
+                        "type": "heading_2",
+                        "heading_2": {"rich_text": [{"plain_text": "Escalation"}]},
+                    },
+                    {
+                        "type": "paragraph",
+                        "paragraph": {"rich_text": [{"plain_text": "Ask support."}]},
+                    },
+                ],
+            }
+
+    connector = NotionConnector(fetcher=Fetcher())
+    result = asyncio.run(
+        connector.fetch(
+            pot_id="p1",
+            refs=[
+                SourceReferenceRecord(
+                    ref="notion:page:abc", source_type="page", source_system="notion"
+                )
+            ],
+            source_policy="snippets",
+            budget=ResolverBudget(max_chars_per_item=128),
+            auth=ResolverAuthContext(),
+        )
+    )
+    assert [snippet.location for snippet in result.snippets] == [
+        "Rotation",
+        "Escalation",
+    ]
+    assert "Ask support" in result.snippets[-1].snippet

@@ -16,6 +16,7 @@ See "Resource store" in ``docs/context-graph/architecture.md``.
 
 from __future__ import annotations
 
+import os
 import shutil
 import tempfile
 from contextlib import contextmanager
@@ -359,6 +360,7 @@ def read_import_files(root: Path) -> dict[str, str]:
     that is not UTF-8 text, and a tree over ``RESOURCE_IMPORT_MAX_BYTES``. The
     first two carry ``resource_manifest_invalid`` like a missing ``meta.json``;
     the rest are ``resource_import_invalid``, a transport fault.
+    File links are allowed only when they resolve within the import directory.
     """
     base = Path(root)
     # A directory that is not there, or holds nothing, is the same mistake the
@@ -373,6 +375,7 @@ def read_import_files(root: Path) -> dict[str, str]:
                 "wrote: meta.json plus <section>/<seq>.txt."
             ),
         )
+    resolved_base = base.resolve()
     files: dict[str, str] = {}
     total = 0
     for path in sorted(base.rglob("*")):
@@ -381,14 +384,30 @@ def read_import_files(root: Path) -> dict[str, str]:
             continue
         if not path.is_file():
             continue
+        name = relative.as_posix()
         try:
-            data = path.read_bytes()
+            name.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ResourceStoreError(
+                RESOURCE_IMPORT_INVALID,
+                f"import file name is not UTF-8: {name!r}",
+            ) from exc
+        remaining = RESOURCE_IMPORT_MAX_BYTES - total
+        try:
+            resolved = path.resolve(strict=True)
+            if not resolved.is_relative_to(resolved_base):
+                raise ResourceStoreError(
+                    RESOURCE_IMPORT_INVALID,
+                    f"{name} points outside the import directory",
+                )
+            with resolved.open("rb") as stream:
+                size = os.fstat(stream.fileno()).st_size
+                data = stream.read(size + 1) if size <= remaining else None
         except OSError as exc:
             raise ResourceStoreError(
                 RESOURCE_IMPORT_INVALID, f"cannot read {path}: {exc}"
             ) from exc
-        total += len(data)
-        if total > RESOURCE_IMPORT_MAX_BYTES:
+        if data is None or len(data) > remaining:
             raise ResourceStoreError(
                 RESOURCE_IMPORT_INVALID,
                 f"import directory exceeds {RESOURCE_IMPORT_MAX_BYTES} bytes: {base}",
@@ -397,12 +416,17 @@ def read_import_files(root: Path) -> dict[str, str]:
                     "document into several documents."
                 ),
             )
+        if len(data) != size:
+            raise ResourceStoreError(
+                RESOURCE_IMPORT_INVALID, f"import file changed while reading: {path}"
+            )
+        total += len(data)
         try:
-            files[relative.as_posix()] = data.decode("utf-8")
+            files[name] = data.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ResourceStoreError(
                 RESOURCE_IMPORT_INVALID,
-                f"{relative.as_posix()} is not UTF-8 text",
+                f"{name} is not UTF-8 text",
                 detail=str(path),
                 recommended_next_action=(
                     "Chunk files must be UTF-8 text; fix the extraction "
@@ -468,7 +492,7 @@ def import_source(source_dir: Path | None, files: ImportFiles | None) -> Iterato
                 )
             target = scratch / _safe_relative_path(name)
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(text, encoding="utf-8")
+            target.write_text(text, encoding="utf-8", newline="")
         yield scratch
     finally:
         shutil.rmtree(scratch, ignore_errors=True)

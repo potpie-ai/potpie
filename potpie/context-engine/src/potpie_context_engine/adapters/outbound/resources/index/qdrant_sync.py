@@ -66,16 +66,6 @@ def write_transaction(conn: sqlite3.Connection) -> Iterator[None]:
         raise
 
 
-@contextmanager
-def read_transaction(conn: sqlite3.Connection) -> Iterator[None]:
-    """Keep hydration consistent without reserving SQLite's single writer."""
-    conn.execute("BEGIN")
-    try:
-        yield
-    finally:
-        conn.rollback()
-
-
 def initialize(conn: sqlite3.Connection) -> str:
     """Install triggers before model reconciliation can invalidate old vectors."""
     with write_transaction(conn):

@@ -26,6 +26,7 @@ import shutil
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping
@@ -435,6 +436,26 @@ class LocalResourceStore:
         source_ref: str | None = None,
         source_kind: str | None = None,
     ) -> DocumentManifest:
+        return self.prepare_import(
+            pot_id=pot_id,
+            slug=slug,
+            source_dir=source_dir,
+            files=files,
+            source_ref=source_ref,
+            source_kind=source_kind,
+        )()
+
+    def prepare_import(
+        self,
+        *,
+        pot_id: str,
+        slug: str,
+        source_dir: Path | None = None,
+        files: ImportFiles | None = None,
+        source_ref: str | None = None,
+        source_kind: str | None = None,
+    ) -> Callable[[], DocumentManifest]:
+        """Validate and capture the input before the caller begins publication."""
         doc = require_resource_slug(slug, kind="document")
         # Everything that can fail, fails before the first rename: a rejected
         # import must leave the prior revision exactly as it was. The texts are
@@ -442,17 +463,27 @@ class LocalResourceStore:
         # before the store touches its own state.
         with import_source(source_dir, files) as root:
             source = read_source_document(root)
-        pot_root = self._pot_root(pot_id)
-        pot_root.mkdir(parents=True, exist_ok=True)
-        with _pot_lock(pot_root, exclusive=False):
-            with _document_lock(pot_root, doc):
+            parsed_pdf = (
+                source_kind if source_kind is not None else source.source_kind
+            ) == "pdf"
+            skipped_pages = (
+                _read_skipped_pages(root / META_FILENAME) if parsed_pdf else ()
+            )
+
+        def publish() -> DocumentManifest:
+            pot_root = self._pot_root(pot_id)
+            pot_root.mkdir(parents=True, exist_ok=True)
+            with _pot_lock(pot_root, exclusive=False), _document_lock(pot_root, doc):
                 return self._import_validated(
                     pot_id=pot_id,
                     doc=doc,
                     source=source,
                     source_ref=source_ref,
                     source_kind=source_kind,
+                    skipped_pages=skipped_pages,
                 )
+
+        return publish
 
     def _import_validated(
         self,
@@ -462,6 +493,7 @@ class LocalResourceStore:
         source: SourceDocument,
         source_ref: str | None,
         source_kind: str | None,
+        skipped_pages: tuple[int, ...],
     ) -> DocumentManifest:
         pot_root = self._pot_root(pot_id)
         final = pot_root / doc
@@ -478,11 +510,21 @@ class LocalResourceStore:
             source_ref=source_ref,
             source_kind=source_kind,
         )
+        prior_skipped: tuple[int, ...] = ()
+        if (
+            prior is not None
+            and prior.source_kind == "pdf"
+            and manifest.revision == prior.revision
+        ):
+            prior_skipped = _read_skipped_pages(final / META_FILENAME)
         if (
             prior is not None
             and manifest.revision == prior.revision
-            and _document_fingerprint(manifest, source.texts)
-            != _document_fingerprint(prior, _read_document_texts(final, prior))
+            and (
+                skipped_pages != prior_skipped
+                or _document_fingerprint(manifest, source.texts)
+                != _document_fingerprint(prior, _read_document_texts(final, prior))
+            )
         ):
             # The extractor's content_hash is advisory.  When the actual bytes
             # or citation-visible metadata differ, no section may be reported
@@ -500,12 +542,20 @@ class LocalResourceStore:
         ):
             manifest = replace(manifest, revision=counter + 1)
         manifest = _with_pending_review(prior, manifest)
+        if (
+            prior is not None
+            and manifest.revision == prior.revision == counter
+            and _manifest_to_json(manifest) == _manifest_to_json(prior)
+        ):
+            return manifest
 
         # mkdtemp inside the pot root keeps staging on the same filesystem, so
         # the swap below is a rename and not a copy.
         staging = Path(tempfile.mkdtemp(dir=pot_root, prefix=f".{doc}.staging."))
         try:
-            _write_document(staging, manifest, source.texts)
+            _write_document(
+                staging, manifest, source.texts, skipped_pages=skipped_pages
+            )
             if final.exists():
                 _carry_revision_history(
                     final=final,
@@ -1089,8 +1139,23 @@ def _manifest_to_json(manifest: DocumentManifest) -> dict[str, Any]:
 # --- atomic write -----------------------------------------------------------
 
 
+def _read_skipped_pages(path: Path) -> tuple[int, ...]:
+    pages = _read_json(path).get("skipped_pages")
+    if (
+        not isinstance(pages, list)
+        or len(pages) > 2_000
+        or not all(type(page) is int and 0 < page <= 2_000 for page in pages)
+    ):
+        return ()
+    return tuple(sorted(set(pages)))
+
+
 def _write_document(
-    staging: Path, manifest: DocumentManifest, texts: Mapping[tuple[str, int], str]
+    staging: Path,
+    manifest: DocumentManifest,
+    texts: Mapping[tuple[str, int], str],
+    *,
+    skipped_pages: tuple[int, ...] = (),
 ) -> None:
     for section in manifest.sections:
         section_dir = staging / section.slug
@@ -1100,9 +1165,12 @@ def _write_document(
                 section_dir / chunk_filename(ref.seq), texts[(section.slug, ref.seq)]
             )
         _sync_dir(section_dir)
+    payload = _manifest_to_json(manifest)
+    if skipped_pages:
+        payload["skipped_pages"] = list(skipped_pages)
     _write_text(
         staging / META_FILENAME,
-        json.dumps(_manifest_to_json(manifest), indent=2, sort_keys=True),
+        json.dumps(payload, indent=2, sort_keys=True),
     )
     _sync_dir(staging)
 
@@ -1110,9 +1178,13 @@ def _write_document(
 def _write_manifest_atomic(path: Path, manifest: DocumentManifest) -> None:
     scratch = path.with_suffix(f".tmp.{uuid.uuid4().hex}")
     try:
+        payload = _manifest_to_json(manifest)
+        if manifest.source_kind == "pdf":
+            if pages := _read_skipped_pages(path):
+                payload["skipped_pages"] = list(pages)
         _write_text(
             scratch,
-            json.dumps(_manifest_to_json(manifest), indent=2, sort_keys=True),
+            json.dumps(payload, indent=2, sort_keys=True),
         )
         os.replace(scratch, path)
         _sync_dir(path.parent)

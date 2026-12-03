@@ -201,6 +201,14 @@ pub fn extract_graph(repo_dir: &str) -> GraphPayload {
 }
 
 pub fn extract_tags(relative_path: &str, text: &str) -> Vec<TagPayload> {
+    extract_path_tags(relative_path, text, false)
+}
+
+pub(crate) fn definition_tags(relative_path: &str, text: &str) -> Vec<TagPayload> {
+    extract_path_tags(relative_path, text, true)
+}
+
+fn extract_path_tags(relative_path: &str, text: &str, definitions_only: bool) -> Vec<TagPayload> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -267,14 +275,33 @@ pub fn extract_tags(relative_path: &str, text: &str) -> Vec<TagPayload> {
                 }
             }
 
+            if definitions_only && kind != "def" {
+                continue;
+            }
+            let owner = if definitions_only {
+                query_match
+                    .captures
+                    .iter()
+                    .filter(|item| {
+                        query.capture_names()[item.index as usize].strip_prefix("definition.")
+                            == Some(tag_type)
+                            && item.node.start_byte() <= capture.node.start_byte()
+                            && item.node.end_byte() >= capture.node.end_byte()
+                    })
+                    .min_by_key(|item| item.node.end_byte() - item.node.start_byte())
+                    .map(|item| item.node)
+                    .unwrap_or(capture.node)
+            } else {
+                capture.node
+            };
             tags.push(TagPayload {
                 kind: kind.to_string(),
                 tag_type: tag_type.to_string(),
                 name: node_text,
-                line: capture.node.start_position().row as u32,
-                end_line: capture.node.end_position().row as u32,
-                byte_start: capture.node.start_byte(),
-                byte_end: capture.node.end_byte(),
+                line: owner.start_position().row as u32,
+                end_line: owner.end_position().row as u32,
+                byte_start: owner.start_byte(),
+                byte_end: owner.end_byte(),
             });
         }
     }
@@ -530,7 +557,7 @@ fn is_valid_reference_direction(source_id: &str, source_type: &str, target_type:
     source_type == "FILE" && target_type == "FUNCTION"
 }
 
-fn filename_to_lang(path: &str) -> Option<&'static str> {
+pub(crate) fn filename_to_lang(path: &str) -> Option<&'static str> {
     let extension = Path::new(path)
         .extension()
         .and_then(|ext| ext.to_str())?

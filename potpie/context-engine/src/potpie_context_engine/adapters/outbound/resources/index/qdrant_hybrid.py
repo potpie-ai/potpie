@@ -168,15 +168,12 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
         )
 
     def search(self, **kwargs: Any) -> Any:
-        # A deferred read snapshot keeps lexical results and hydration consistent
-        # while allowing other connections to publish or import during paging.
         self._vector_error()
         conn = self._try_connect()
         if conn is None:
             return SqliteFtsResourceIndex.search(self, **kwargs)
         with self._lock:
-            with sync.read_transaction(conn):
-                result = SqliteFtsResourceIndex.search(self, **kwargs)
+            result = SqliteFtsResourceIndex.search(self, **kwargs)
             self._rearm_stale_points(conn)
             if self._health_error:
                 result = dataclasses.replace(
@@ -485,7 +482,7 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
 
     def index_document(self, **kwargs: Any) -> Any:
         report = SqliteFtsResourceIndex.index_document(self, **kwargs)
-        if self.embedder is not None:
+        if self.embedder is not None and report.windows:
             return dataclasses.replace(report, pending_embeddings=report.windows)
         return report
 

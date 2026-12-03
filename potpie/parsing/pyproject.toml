@@ -4,24 +4,20 @@ build-backend = "maturin"
 
 [project]
 name = "potpie-parsing"
+version = "0.3.0"
 requires-python = ">=3.12,<3.15"
-dynamic = ["version"]
-dependencies = [
-    "grep-ast>=0.6.0",
-    "loguru>=0.7.3",
-    "networkx>=3.4.2",
-    "pygments>=2.20.0",
-    "tree-sitter>=0.20.4",
-    "tree-sitter-language-pack>=0.13.0,<1.6.1",
-]
+license = "Apache-2.0"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES"]
 
 [tool.uv]
 package = true
-cache-keys = [{file = "pyproject.toml"}, {file = "Cargo.toml"}, {file = "**/*.rs"}]
+cache-keys = [{file = "pyproject.toml"}, {file = "**/Cargo.toml"}, {file = "Cargo.lock"}, {file = "**/*.rs"}, {file = "**/*.py"}, {file = "**/*.pyi"}]
 
 [tool.maturin]
 python-source = "."
 module-name = "parsing.parsing_rs"
+python-packages = ["parsing", "potpie_parsing"]
+features = ["pyo3/abi3-py312"]
 
 [dependency-groups]
 dev = [

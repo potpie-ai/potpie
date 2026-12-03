@@ -39,6 +39,20 @@ def run_git_probe(
     ``timeout`` seconds. Never raises.
     """
 
+    output = run_git_probe_bytes(args, cwd=cwd, timeout=timeout)
+    return (
+        output.decode("utf-8", errors="replace").strip() if output is not None else None
+    )
+
+
+def run_git_probe_bytes(
+    args: Sequence[str],
+    *,
+    cwd: Path | str | None = None,
+    timeout: float = 2.0,
+    max_bytes: int | None = None,
+) -> bytes | None:
+    """Read Git stdout without altering blob bytes or waiting on a pipe."""
     argv = ["git"]
     if cwd is not None:
         argv += ["-C", str(cwd)]
@@ -57,7 +71,8 @@ def run_git_probe(
             if completed.returncode != 0:
                 return None
             out.seek(0)
-            return out.read().decode("utf-8", errors="replace").strip()
+            data = out.read() if max_bytes is None else out.read(max_bytes + 1)
+            return data if max_bytes is None or len(data) <= max_bytes else None
     except Exception:  # noqa: BLE001 - absent git, timeout, missing cwd: no answer
         return None
 
@@ -83,4 +98,4 @@ def _windows() -> bool:
     return os.name == "nt"
 
 
-__all__ = ["current_git_remote", "run_git_probe"]
+__all__ = ["current_git_remote", "run_git_probe", "run_git_probe_bytes"]

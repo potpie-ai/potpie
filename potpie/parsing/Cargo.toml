@@ -1,7 +1,12 @@
+[workspace]
+members = ["crates/potpie-parsing"]
+resolver = "2"
+
 [package]
 name = "parsing_rs"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
+rust-version = "1.89"
 
 [lib]
 name = "parsing_rs"
@@ -16,15 +21,14 @@ name = "parsing_rs"
 
 [dependencies]
 pyo3 = { version = "0.29.0" }
+potpie-parsing = { path = "crates/potpie-parsing", version = "0.3.0" }
 walkdir = "2"
-jwalk = "0.8"
 log = "0.4"
 env_logger = "0.11"
 rayon = "1.10"
-bytecount = "0.6"
-ignore = "0.4"
 percent-encoding = "2"
 wait-timeout = "0.2"
+tempfile = "3"
 memmap2 = "0.9"
 regex = "1"
 url = "2"
@@ -47,6 +51,3 @@ tree-sitter-ocaml = "0.24"
 tree-sitter-elisp = "1.6"
 tree-sitter-elm = "5.9"
 tree-sitter-ql = "0.23"
-
-[dev-dependencies]
-tempfile = "3"

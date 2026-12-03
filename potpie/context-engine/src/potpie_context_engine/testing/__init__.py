@@ -8,6 +8,7 @@ from potpie_context_engine.core.mutation_plan_store import (
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from functools import partial
 import threading
 from pathlib import Path
 from typing import Callable
@@ -40,6 +41,7 @@ from potpie_context_engine.adapters.outbound.resources import (
     section_not_found,
 )
 from potpie_context_engine.adapters.outbound.resources.local_resource_store import (
+    SourceDocument,
     _document_fingerprint,
     _with_pending_review,
 )
@@ -155,9 +157,46 @@ class InMemoryResourceStore:
         source_ref: str | None = None,
         source_kind: str | None = None,
     ) -> DocumentManifest:
+        return self.prepare_import(
+            pot_id=pot_id,
+            slug=slug,
+            source_dir=source_dir,
+            files=files,
+            source_ref=source_ref,
+            source_kind=source_kind,
+        )()
+
+    def prepare_import(
+        self,
+        *,
+        pot_id: str,
+        slug: str,
+        source_dir: Path | None = None,
+        files: ImportFiles | None = None,
+        source_ref: str | None = None,
+        source_kind: str | None = None,
+    ) -> Callable[[], DocumentManifest]:
         doc = require_resource_slug(slug, kind="document")
         with import_source(source_dir, files) as root:
             source = read_source_document(root)
+        return partial(
+            self._import_validated,
+            pot_id=pot_id,
+            doc=doc,
+            source=source,
+            source_ref=source_ref,
+            source_kind=source_kind,
+        )
+
+    def _import_validated(
+        self,
+        *,
+        pot_id: str,
+        doc: str,
+        source: SourceDocument,
+        source_ref: str | None,
+        source_kind: str | None,
+    ) -> DocumentManifest:
         with self._lock:
             stored = self._documents.get((pot_id, doc))
             manifest = build_import_manifest(

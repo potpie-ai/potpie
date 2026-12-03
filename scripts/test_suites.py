@@ -215,6 +215,8 @@ def main() -> None:
             [
                 "cargo",
                 "test",
+                "--workspace",
+                "--locked",
                 "--manifest-path",
                 str(package / "Cargo.toml"),
                 "--no-default-features",

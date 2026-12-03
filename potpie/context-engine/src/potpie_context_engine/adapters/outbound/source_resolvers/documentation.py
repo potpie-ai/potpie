@@ -21,7 +21,9 @@ structured fallbacks.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Awaitable, Callable, Sequence
 from urllib.parse import urlparse
@@ -63,8 +65,33 @@ DOC_SOURCE_TYPES = frozenset(
     }
 )
 
-# Async fetcher: ``(uri, auth) -> fetched text | None``.
-ContentFetcher = Callable[[str, ResolverAuthContext], Awaitable[str | None]]
+
+@dataclass(frozen=True, slots=True)
+class FetchedDocumentation:
+    """Raw payload supplied by a host fetcher for local parsing."""
+
+    data: bytes
+    media_type: str
+
+
+ContentFetcher = Callable[
+    [str, ResolverAuthContext], Awaitable[str | FetchedDocumentation | None]
+]
+
+
+async def _sections(
+    result: str | FetchedDocumentation | None,
+    limit: int,
+    per_section: int,
+) -> list[tuple[str | None, str]]:
+    if not isinstance(result, FetchedDocumentation):
+        text = clamp_text(result, min(limit, per_section))
+        return [(None, text)] if text else []
+    from potpie_parsing import payload_sections
+
+    return await asyncio.to_thread(
+        payload_sections, result.data, result.media_type, limit, per_section
+    )
 
 
 class DocumentationUriResolver:
@@ -234,25 +261,34 @@ class DocumentationUriResolver:
                         )
                     )
                     continue
-                clamped = clamp_text(
-                    fetched,
-                    min(budget.max_chars_per_item, remaining_chars),
-                )
-                if not clamped:
-                    continue
-                out.snippets.append(
-                    ResolvedSnippet(
-                        ref=ref.ref,
-                        source_type=ref.source_type,
-                        snippet=clamped,
-                        location=uri,
-                        fetched_at=datetime.now(timezone.utc).isoformat(),
-                        source_system=ref.source_system or "documentation",
+                from potpie_parsing import ParsingError
+
+                try:
+                    sections = await _sections(
+                        fetched, remaining_chars, budget.max_chars_per_item
                     )
-                )
-                remaining_chars = max(0, remaining_chars - len(clamped))
-                if remaining_chars <= 0:
-                    break
+                except ParsingError:
+                    out.fallbacks.append(
+                        ResolverFallback(
+                            code=RESOLVER_ERROR,
+                            message="Fetched documentation could not be parsed.",
+                            ref=ref.ref,
+                            source_type=ref.source_type,
+                        )
+                    )
+                    continue
+                for title, text in sections:
+                    out.snippets.append(
+                        ResolvedSnippet(
+                            ref=ref.ref,
+                            source_type=ref.source_type,
+                            snippet=text,
+                            location=f"{uri} · {title}" if title else uri,
+                            fetched_at=datetime.now(timezone.utc).isoformat(),
+                            source_system=ref.source_system or "documentation",
+                        )
+                    )
+                    remaining_chars -= len(text)
                 continue
 
             out.fallbacks.append(
@@ -311,11 +347,22 @@ class DocumentationUriResolver:
                     )
                 )
                 return None
-            clamped = clamp_text(
-                fetched,
-                min(budget.max_chars_per_item, remaining_chars),
-            )
-            return clamped or None
+            from potpie_parsing import ParsingError
+
+            limit = min(budget.max_chars_per_item, remaining_chars)
+            try:
+                sections = await _sections(fetched, limit, limit)
+            except ParsingError:
+                out.fallbacks.append(
+                    ResolverFallback(
+                        code=RESOLVER_ERROR,
+                        message="Fetched documentation could not be parsed.",
+                        ref=ref.ref,
+                        source_type=ref.source_type,
+                    )
+                )
+                return None
+            return clamp_text("\n\n".join(text for _, text in sections), limit) or None
 
         # Fallback: reuse graph-stored title/summary so agents still get a
         # source-grouped summary block.
