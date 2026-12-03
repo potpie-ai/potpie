@@ -208,9 +208,7 @@ class InMemoryResourceStore:
                 source_ref=source_ref,
                 source_kind=source_kind,
             )
-            skipped_pages = (
-                source.skipped_pages if manifest.source_kind == "pdf" else ()
-            )
+            skipped_pages = source.skipped_pages
             if stored is not None and stored.manifest.pending_review_refs:
                 manifest = replace(
                     manifest,

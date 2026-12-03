@@ -116,7 +116,9 @@ class SourceDocument:
     skipped_pages: tuple[int, ...] = ()
 
 
-def read_source_document(source_dir: Path) -> SourceDocument:
+def read_source_document(
+    source_dir: Path, *, stored_manifest: bool = False
+) -> SourceDocument:
     """Read and fully validate the directory an extraction script produced.
 
     Everything that can be refused is refused here, before a store touches its
@@ -131,6 +133,11 @@ def read_source_document(source_dir: Path) -> SourceDocument:
     """
     root = Path(source_dir)
     raw = _read_json(root / META_FILENAME)
+    skipped_pages = (
+        _canonical_skipped_pages(raw.get("skipped_pages"))
+        if stored_manifest
+        else _source_skipped_pages(raw)
+    )
     raw_sections = raw.get("sections")
     if not isinstance(raw_sections, list) or not raw_sections:
         raise ResourceStoreError(
@@ -191,7 +198,7 @@ def read_source_document(source_dir: Path) -> SourceDocument:
         sections=tuple(sections),
         texts=texts,
         warnings=tuple(warnings),
-        skipped_pages=_canonical_skipped_pages(raw.get("skipped_pages")),
+        skipped_pages=skipped_pages,
     )
 
 
@@ -465,10 +472,6 @@ class LocalResourceStore:
         # before the store touches its own state.
         with import_source(source_dir, files) as root:
             source = read_source_document(root)
-            parsed_pdf = (
-                source_kind if source_kind is not None else source.source_kind
-            ) == "pdf"
-            skipped_pages = source.skipped_pages if parsed_pdf else ()
 
         def publish() -> DocumentManifest:
             pot_root = self._pot_root(pot_id)
@@ -480,7 +483,7 @@ class LocalResourceStore:
                     source=source,
                     source_ref=source_ref,
                     source_kind=source_kind,
-                    skipped_pages=skipped_pages,
+                    skipped_pages=source.skipped_pages,
                 )
 
         return publish
@@ -511,11 +514,7 @@ class LocalResourceStore:
             source_kind=source_kind,
         )
         prior_skipped: tuple[int, ...] = ()
-        if (
-            prior is not None
-            and prior.source_kind == "pdf"
-            and manifest.revision == prior.revision
-        ):
+        if prior is not None and manifest.revision == prior.revision:
             prior_skipped = _read_skipped_pages(final / META_FILENAME)
         if (
             prior is not None
@@ -1143,6 +1142,19 @@ def _read_skipped_pages(path: Path) -> tuple[int, ...]:
     return _canonical_skipped_pages(_read_json(path).get("skipped_pages"))
 
 
+def _source_skipped_pages(raw: dict[str, Any]) -> tuple[int, ...]:
+    if "skipped_pages" not in raw:
+        return ()
+    pages = raw["skipped_pages"]
+    canonical = _canonical_skipped_pages(pages)
+    if not isinstance(pages, list) or len(canonical) != len(pages):
+        raise ResourceStoreError(
+            RESOURCE_MANIFEST_INVALID,
+            "skipped_pages must be a list of distinct page numbers from 1 to 2000.",
+        )
+    return canonical
+
+
 def _canonical_skipped_pages(pages: object) -> tuple[int, ...]:
     if (
         not isinstance(pages, list)
@@ -1182,9 +1194,8 @@ def _write_manifest_atomic(path: Path, manifest: DocumentManifest) -> None:
     scratch = path.with_suffix(f".tmp.{uuid.uuid4().hex}")
     try:
         payload = _manifest_to_json(manifest)
-        if manifest.source_kind == "pdf":
-            if pages := _read_skipped_pages(path):
-                payload["skipped_pages"] = list(pages)
+        if pages := _read_skipped_pages(path):
+            payload["skipped_pages"] = list(pages)
         _write_text(
             scratch,
             json.dumps(payload, indent=2, sort_keys=True),

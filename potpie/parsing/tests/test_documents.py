@@ -314,6 +314,7 @@ def placed_pdf(items, *, graphics="", rotate=False):
     [
         (2, 2, 38, 0, False, False),
         (3, 3, 16, 0, False, False),
+        (4, 3, 24, 8, False, True),
         (4, 3, 24, 8, True, True),
         (4, 4, 38, 0, True, False),
     ],
@@ -340,9 +341,8 @@ def test_pdf_reads_sparse_columns_before_moving_to_next_column(
     )
     assert receipt.chunks == 1
     phrases = " ".join(text.split())
-    if row_major and not stagger:
-        # Aligned, interleaved text is ambiguous with an unruled table, even
-        # with wide row spacing. Keep that row order.
+    if row_major:
+        # Interleaved source runs can be table rows even with uneven baselines.
         expected = [item[3] for item in items]
     else:
         expected = left + right
@@ -406,8 +406,11 @@ def test_pdf_short_columns_require_independent_source_order(tmp_path, column_maj
         assert receipt.chunks == 1
 
 
-@pytest.mark.parametrize("ruled", [False, True])
-def test_pdf_keeps_rows_with_a_shared_label_and_value(tmp_path, ruled):
+@pytest.mark.parametrize(
+    ("ruled", "value_offset"),
+    [(True, 0), (False, 0), (False, 4), (False, 8), (False, 12)],
+)
+def test_pdf_keeps_rows_with_a_shared_label_and_value(tmp_path, ruled, value_offset):
     rows = [
         ("Product identifier", "Stock count"),
         (
@@ -418,15 +421,20 @@ def test_pdf_keeps_rows_with_a_shared_label_and_value(tmp_path, ruled):
             "The output valve must close completely.",
             "The gauge returns to its initial position.",
         ),
+        (
+            "The main pump operates continuously.",
+            "The meter retains its previous setting.",
+        ),
     ]
+    row_spacing = 18 if ruled else 38
     items = [
-        (10, x, 703 - (18 if ruled else 38) * index, value)
+        (10, x, 703 - row_spacing * index - offset, value)
         for index, row in enumerate(rows)
-        for x, value in zip((55, 330), row, strict=True)
+        for (x, offset), value in zip(((55, 0), (330, value_offset)), row, strict=True)
     ]
     grid = (
-        "40 657 510 57 re S 310 657 m 310 714 l S "
-        "40 692 m 550 692 l S 40 675 m 550 675 l S"
+        "40 638 510 76 re S 310 638 m 310 714 l S "
+        "40 692 m 550 692 l S 40 675 m 550 675 l S 40 656 m 550 656 l S"
         if ruled
         else ""
     )
@@ -1038,6 +1046,69 @@ def test_binding_model_and_plugin_staging(tmp_path, monkeypatch):
         parse_bytes("fixture.potpietest", b"Plugin text").source_kind
         == "fixture-plugin"
     )
+
+
+@pytest.mark.parametrize(("scanned", "pages"), [(False, []), (True, [2])])
+def test_plugin_preserves_skipped_pages_from_parsed_document(
+    tmp_path, monkeypatch, scanned, pages
+):
+    from potpie_parsing import (
+        _plugins,
+        parse_bytes,
+        parse_bytes_to_directory,
+        read_dir,
+        register_parser,
+    )
+
+    class PdfPlugin:
+        name = "fixture-pdf-plugin"
+        extensions = ("pdf",)
+
+        def parse(self, data, ref, options):
+            return _plugins._native.parse_bytes(
+                ref, data, allow_degraded=options.allow_degraded
+            )
+
+    monkeypatch.setattr(_plugins, "_parsers", {})
+    register_parser(PdfPlugin(), override=True)
+    data = pdf_bytes(scanned=scanned)
+    output = tmp_path / "staged"
+    if scanned:
+        with pytest.raises(ParsingError) as error:
+            parse_bytes_to_directory("example.pdf", data, output)
+        assert error.value.code == "resource_document_degraded"
+        assert error.value.skipped_pages == pages
+        assert not output.exists()
+
+    document = parse_bytes("example.pdf", data, allow_degraded=scanned)
+    assert document.source_kind == "fixture-pdf-plugin"
+    assert document.skipped_pages == document.to_dict()["skipped_pages"] == pages
+    receipt = parse_bytes_to_directory(
+        "example.pdf", data, output, allow_degraded=scanned
+    )
+    assert receipt.skipped_pages == read_dir(output).skipped_pages == pages
+    manifest, _ = staged(output)
+    assert manifest.get("skipped_pages", []) == pages
+
+
+def test_cpp_outline_ranges_include_function_and_method_bodies(tmp_path):
+    from potpie_parsing.workspace import outline
+
+    source = tmp_path / "sample.cpp"
+    source.write_text(
+        "struct Valve {\n    int measure() const;\n};\n"
+        "int sample() {\n    return 1;\n}\n"
+        "int Valve::measure() const {\n    return sample();\n}\n",
+        encoding="utf-8",
+    )
+    assert [
+        (item.name, item.kind, item.line, item.end_line) for item in outline(source)
+    ] == [
+        ("Valve", "class", 1, 3),
+        ("measure", "function", 2, 2),
+        ("sample", "function", 4, 6),
+        ("measure", "method", 7, 9),
+    ]
 
 
 def test_workspace_evidence_shares_nested_ignores_and_symbol_ranges(tmp_path):

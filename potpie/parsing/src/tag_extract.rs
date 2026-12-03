@@ -290,12 +290,11 @@ fn extract_path_tags(relative_path: &str, text: &str, definitions_only: bool) ->
                             && item.node.end_byte() >= capture.node.end_byte()
                     })
                     .min_by_key(|item| item.node.end_byte() - item.node.start_byte())
-                    .map(|item| {
-                        if lang == "c" && tag_type == "function" {
-                            c_function_definition(item.node).unwrap_or(item.node)
-                        } else {
-                            item.node
+                    .map(|item| match (lang, tag_type) {
+                        ("c", "function") | ("cpp", "function" | "method") => {
+                            enclosing_function_definition(item.node).unwrap_or(item.node)
                         }
+                        _ => item.node,
                     })
                     .unwrap_or(capture.node)
             } else {
@@ -316,7 +315,9 @@ fn extract_path_tags(relative_path: &str, text: &str, definitions_only: bool) ->
     tags
 }
 
-fn c_function_definition(mut declarator: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+fn enclosing_function_definition(
+    mut declarator: tree_sitter::Node<'_>,
+) -> Option<tree_sitter::Node<'_>> {
     // Follow only the defining declarator, so declarations inside a function
     // keep their own outline range.
     while let Some(parent) = declarator.parent() {

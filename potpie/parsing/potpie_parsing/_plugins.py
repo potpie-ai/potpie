@@ -95,13 +95,14 @@ def _plugin_payload(
     )
     if isinstance(parsed, _native.ParsedDocument):
         parsed = {
+            "skipped_pages": parsed.skipped_pages,
             "sections": [
                 {
                     "title": section["title"],
                     "text": "\n\n".join(chunk["text"] for chunk in section["chunks"]),
                 }
                 for section in parsed.to_dict()["sections"]
-            ]
+            ],
         }
     try:
         return json.dumps(parsed, ensure_ascii=False, allow_nan=False).encode("utf-8")

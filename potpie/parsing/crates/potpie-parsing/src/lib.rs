@@ -41,6 +41,7 @@ use std::io::Read;
 use std::path::Path;
 
 const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PDF_PAGES: u32 = 2_000;
 const TARGET_CHARS: usize = 4_000;
 const MAX_CHARS: usize = 8_000;
 const LABEL_CHARS: usize = 200;

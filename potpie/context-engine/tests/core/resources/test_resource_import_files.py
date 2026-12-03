@@ -283,7 +283,7 @@ def test_partial_pdf_reimports_use_the_canonical_skipped_pages(backend, tmp_path
             files={"meta.json": json.dumps(manifest), "body/0000.txt": "Example text"},
         )
 
-    assert prepare([3, 1, 3])().revision == 1
+    assert prepare([3, 1])().revision == 1
     store.set_pending_review(
         pot_id="p",
         slug="guide",
@@ -294,18 +294,25 @@ def test_partial_pdf_reimports_use_the_canonical_skipped_pages(backend, tmp_path
     )
     assert prepare([1, 3])().revision == 1
     assert prepare([3])().revision == 2
-    assert prepare([3, 3])().revision == 2
+    for invalid in (None, "2", [True], [1.0], [0], [2001], [3, 3], [1] * 2_001):
+        with pytest.raises(ResourceStoreError, match="skipped_pages") as excinfo:
+            prepare(invalid)
+        assert excinfo.value.code == RESOURCE_MANIFEST_INVALID
+    assert prepare([3])().revision == 2
     assert prepare([])().revision == 3
 
 
-def test_partial_pdf_metadata_survives_revision_changes_and_snapshot_restore(tmp_path):
+@pytest.mark.parametrize("source_kind", ["pdf", "fixture-pdf-plugin"])
+def test_partial_pdf_metadata_survives_revision_changes_and_snapshot_restore(
+    tmp_path, source_kind
+):
     from potpie_context_engine.adapters.outbound.resources.local_resource_store import (
         LocalResourceStore,
     )
 
     store = LocalResourceStore(home=tmp_path / "original")
     manifest = {
-        "source_kind": "pdf",
+        "source_kind": source_kind,
         "skipped_pages": [1, 3],
         "sections": [
             {
@@ -347,3 +354,11 @@ def test_partial_pdf_metadata_survives_revision_changes_and_snapshot_restore(tmp
     with target.restore_snapshot(pot_id="p", payload=archive):
         pass
     assert target.export_snapshot(pot_id="p") == archive
+
+    # Older stored manifests can carry metadata accepted by earlier versions.
+    legacy_manifest = json.loads(archive["files"]["guide/meta.json"])
+    legacy_manifest["skipped_pages"] = [3, 3]
+    archive["files"]["guide/meta.json"] = json.dumps(legacy_manifest)
+    with target.restore_snapshot(pot_id="legacy", payload=archive):
+        pass
+    assert target.export_snapshot(pot_id="legacy") == archive

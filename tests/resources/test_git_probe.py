@@ -19,7 +19,12 @@ from potpie_context_engine.domain.git_probe import run_git_probe
 
 
 def _git(cwd: Path, *args: str) -> None:
-    subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True)
+    env = os.environ.copy()
+    for name in git_probe._GIT_REPOSITORY_ENV:
+        env.pop(name, None)
+    subprocess.run(
+        ["git", "-C", str(cwd), *args], check=True, capture_output=True, env=env
+    )
 
 
 def test_probe_answers_inside_a_repository_and_not_outside(tmp_path: Path) -> None:
@@ -37,11 +42,15 @@ def test_explicit_cwd_takes_precedence_over_inherited_repo(
 ) -> None:
     target = tmp_path / "target"
     inherited = tmp_path / "inherited"
-    for repo in (target, inherited):
-        repo.mkdir()
-        _git(repo, "init", "-q")
+    inherited.mkdir()
+    _git(inherited, "init", "-q")
     monkeypatch.setenv("GIT_DIR", str(inherited / ".git"))
     monkeypatch.setenv("GIT_WORK_TREE", str(inherited))
+    monkeypatch.setenv("GIT_COMMON_DIR", str(inherited / ".git"))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(inherited / ".git" / "index"))
+    target.mkdir()
+    _git(target, "init", "-q")
+    assert (target / ".git").is_dir()
 
     top_level = run_git_probe(["rev-parse", "--show-toplevel"], cwd=target)
     assert top_level is not None

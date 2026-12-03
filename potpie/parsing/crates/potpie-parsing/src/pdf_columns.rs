@@ -286,7 +286,7 @@ fn render_columns(
         };
         target.push(item.clone());
     }
-    if !independent_columns(&left, &right, &gutter, text_order, em, minimum_words) {
+    if !independent_columns(&left, &right, &gutter, text_order, em) {
         return None;
     }
     let mut parts = Vec::with_capacity(4);
@@ -330,24 +330,14 @@ fn independent_columns(
     gutter: &Gutter,
     text_order: &TextOrder,
     em: f32,
-    minimum_words: usize,
 ) -> bool {
-    // Aligned runs can belong to the same table row even far apart vertically.
-    // Reorder them only when the PDF's text stream groups the columns.
-    let in_band = |item: &TextItem| {
-        (gutter.overlap_bottom - em * 0.3..=gutter.top + em * 0.3).contains(&item.y)
-    };
-    let has_aligned_rows = left
-        .iter()
-        .filter(|item| in_band(item))
-        .any(|item| right.iter().any(|peer| (peer.y - item.y).abs() <= em * 0.3));
-    if minimum_words == 4 && !has_aligned_rows {
-        return true;
-    }
+    // Table rows can be widely spaced or have uneven baselines. Require the
+    // text stream to group each column in the shared band before reordering.
+    let shared_band = gutter.overlap_bottom - em..=gutter.top + em;
     let extent = |column: &[TextItem]| {
         column
             .iter()
-            .filter(|item| in_band(item))
+            .filter(|item| shared_band.contains(&item.y))
             .try_fold((usize::MAX, 0), |(first, last), item| {
                 let index = text_order.get(item.text.trim()).copied().flatten()?;
                 Some((first.min(index), last.max(index)))

@@ -286,11 +286,12 @@ def test_parse_refuses_existing_output_and_invalid_import_dispatches_nothing(tmp
 
 
 @pytest.mark.parametrize(
-    ("manifest_kind", "override"), [("pdf", None), (None, "pdf"), ("pdf", "archive")]
+    ("manifest_kind", "override"),
+    [("pdf", None), (None, "pdf"), ("pdf", "archive"), ("fixture-pdf-plugin", None)],
 )
 def test_staged_mixed_pdf_requires_consent_at_import(tmp_path, manifest_kind, override):
     host = _host()
-    staged = _import_dir(tmp_path / "mixed", source_kind="pdf")
+    staged = _import_dir(tmp_path / "mixed", source_kind=manifest_kind or "pdf")
     metadata = staged / "meta.json"
     manifest = json.loads(metadata.read_text(encoding="utf-8"))
     if manifest_kind is None:
@@ -309,6 +310,45 @@ def test_staged_mixed_pdf_requires_consent_at_import(tmp_path, manifest_kind, ov
     imported = _run([*args, "--allow-degraded"])
     assert imported.exit_code == 0
     assert host.store.calls.count("import_dir") == 1
+    payload = json.loads(imported.stdout)
+    assert payload["parsing"]["skipped_pages"] == [2]
+    assert "Pages requiring OCR were skipped: 2" in payload["warnings"]
+    if manifest_kind == "fixture-pdf-plugin":
+        assert payload["parsing"]["source_kind"] == manifest_kind
+        assert "citation_granularity" not in payload["parsing"]
+
+
+def test_direct_plugin_import_requires_consent_for_skipped_pages(tmp_path, monkeypatch):
+    from potpie_parsing import _plugins, read_dir, register_parser
+
+    staged = _import_dir(tmp_path / "parsed", source_kind="pdf")
+    metadata = staged / "meta.json"
+    manifest = json.loads(metadata.read_text(encoding="utf-8"))
+    manifest["skipped_pages"] = [2]
+    metadata.write_text(json.dumps(manifest), encoding="utf-8")
+    partial = read_dir(staged)
+
+    class PdfPlugin:
+        name = "fixture-pdf-plugin"
+        extensions = ("wrappedpdf",)
+
+        def parse(self, data, ref, options):
+            return partial
+
+    monkeypatch.setattr(_plugins, "_parsers", {})
+    register_parser(PdfPlugin(), override=True)
+    source = tmp_path / "example.wrappedpdf"
+    source.write_bytes(b"Read by the test plugin")
+    host = _host()
+    args = ["import", str(source), "--doc", DOC]
+
+    refused = _run(args)
+    assert refused.exit_code == 1
+    assert json.loads(refused.stdout)["code"] == "resource_document_degraded"
+    assert host.store.calls == []
+
+    imported = _run([*args, "--allow-degraded"])
+    assert imported.exit_code == 0
     assert json.loads(imported.stdout)["parsing"]["skipped_pages"] == [2]
 
 

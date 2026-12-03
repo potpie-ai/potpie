@@ -167,7 +167,7 @@ def _ocr_warning(report: dict[str, Any]) -> str:
     return "Pages requiring OCR were skipped: " + ", ".join(map(str, pages))
 
 
-def _staged_pdf_report(
+def _staged_parse_report(
     files: dict[str, str], *, source_kind: str | None, allow_degraded: bool
 ) -> dict[str, Any] | None:
     try:
@@ -176,7 +176,9 @@ def _staged_pdf_report(
         return None  # The receiving validator owns manifest errors.
     if not isinstance(metadata, dict):
         return None
-    if metadata.get("source_kind") != "pdf" and source_kind != "pdf":
+    manifest_kind = metadata.get("source_kind")
+    is_pdf = manifest_kind == "pdf" or source_kind == "pdf"
+    if not is_pdf and "skipped_pages" not in metadata:
         return None
     pages = metadata.get("skipped_pages", [])
     if (
@@ -200,12 +202,14 @@ def _staged_pdf_report(
             detail={"skipped_pages": pages},
             next_action="Use --allow-degraded to import only the readable pages.",
         )
-    return {
-        "source_kind": "pdf",
-        "citation_granularity": "page",
+    report = {
+        "source_kind": "pdf" if is_pdf else source_kind or manifest_kind or "document",
         "status": "partial",
         "skipped_pages": pages,
     }
+    if is_pdf:
+        report["citation_granularity"] = "page"
+    return report
 
 
 @resource_app.command("discover")
@@ -289,11 +293,15 @@ def resource_import(
                     record_origin=source_ref is None,
                 )
                 files = read_import_files(output)
+                if report.get("skipped_pages") and not allow_degraded:
+                    _staged_parse_report(
+                        files, source_kind=source_kind, allow_degraded=False
+                    )
                 if source_ref is None:
                     source_ref = report.pop("source_ref", None)
         else:
             files = read_import_files(path.resolve())
-            report = _staged_pdf_report(
+            report = _staged_parse_report(
                 files, source_kind=source_kind, allow_degraded=allow_degraded
             )
         result = run_engine_operation(

@@ -10,7 +10,7 @@ use crate::source_spans::SourceSpans;
 use crate::staging::{Citation, StagedDocument};
 use crate::{
     parse_bytes_to_directory, read_local_file, ParseError, ParseOptions, ParseReceipt,
-    MAX_SOURCE_BYTES,
+    MAX_PDF_PAGES, MAX_SOURCE_BYTES,
 };
 
 /// A parsed document and its complete v1 import payload.
@@ -150,6 +150,8 @@ fn load_generated(output: &Path, receipt: ParseReceipt) -> Result<ParsedDocument
 #[derive(Deserialize)]
 struct PluginDocument {
     sections: Vec<PluginSection>,
+    #[serde(default)]
+    skipped_pages: Vec<u32>,
 }
 
 #[derive(Deserialize)]
@@ -175,8 +177,24 @@ pub fn stage_plugin_document(
     {
         return Err(ParseError::Malformed);
     }
-    let document: PluginDocument =
+    let mut document: PluginDocument =
         serde_json::from_slice(json).map_err(|_| ParseError::Malformed)?;
+    if document.skipped_pages.len() > MAX_PDF_PAGES as usize
+        || document
+            .skipped_pages
+            .iter()
+            .any(|&page| !(1..=MAX_PDF_PAGES).contains(&page))
+    {
+        return Err(ParseError::Malformed);
+    }
+    document.skipped_pages.sort_unstable();
+    if document
+        .skipped_pages
+        .windows(2)
+        .any(|pages| pages[0] == pages[1])
+    {
+        return Err(ParseError::Malformed);
+    }
     let mut staging = StagedDocument::new(output, kind)?;
     for (index, section) in document.sections.into_iter().enumerate() {
         if section.title.trim().is_empty() || section.text.contains('\0') {
@@ -190,7 +208,7 @@ pub fn stage_plugin_document(
             &[],
         )?;
     }
-    staging.publish(Vec::new(), source_ref)
+    staging.publish(document.skipped_pages, source_ref)
 }
 
 /// Load a staged resource preview without writing to an engine.

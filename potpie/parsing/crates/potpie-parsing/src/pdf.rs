@@ -5,9 +5,8 @@ use lopdf::{Document, LoadOptions, Object, ObjectId};
 use pdf_inspector::{detect_pdf_mem, extract_pages_markdown_mem, PdfError, OCR_REASON_NO_TEXT};
 
 use crate::staging::{Citation, StagedDocument};
-use crate::{markdown, pdf_columns, ParseError, ParseOptions};
+use crate::{markdown, pdf_columns, ParseError, ParseOptions, MAX_PDF_PAGES};
 
-const MAX_PAGES: u32 = 2_000;
 const MAX_LAYOUT_CACHE_BYTES: usize = 1024 * 1024;
 const MAX_LAYOUT_CACHE_OBJECTS: usize = 4_096;
 pub(crate) type PageDimensions = BTreeMap<u32, [f32; 2]>;
@@ -26,7 +25,10 @@ pub(crate) fn stage(
     let mut page_count = 0;
     if let Ok(document) = load_bounded(bytes) {
         if !document.is_encrypted() {
-            page_count = document.page_iter().take(MAX_PAGES as usize + 1).count();
+            page_count = document
+                .page_iter()
+                .take(MAX_PDF_PAGES as usize + 1)
+                .count();
             check_page_limit(page_count)?;
             tagged = document
                 .catalog()
@@ -166,7 +168,7 @@ pub(crate) fn load_bounded(bytes: &[u8]) -> Result<Document, lopdf::Error> {
 }
 
 fn check_page_limit(count: usize) -> Result<(), ParseError> {
-    if count > MAX_PAGES as usize {
+    if count > MAX_PDF_PAGES as usize {
         return Err(ParseError::LimitExceeded("2,000 PDF pages"));
     }
     Ok(())
