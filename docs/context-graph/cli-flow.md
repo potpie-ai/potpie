@@ -128,7 +128,7 @@ graph internals as the workbench; they are not a "legacy V1 surface waiting on V
 
 ```bash
 potpie resolve <task> [--intent <name>] [--include <csv>] [--mode fast|balanced|verify|deep] [--limit 12] [--pot <ref>]
-potpie search  <query> [--intent <name>] [--include <csv>] [--limit 12] [--pot <ref>]
+potpie search  <query> [--intent <name>] [--include <csv>] [--scope <k:v>] [--limit 12] [--pot <ref>] [--profile] [--profile-plan N]
 potpie record  --type <kind> --summary <text> [--detail <k=v> ...] [--scope <k:v>] [--pot <ref>]
 potpie status  [--intent <name>] [--harness claude] [--pot <ref>]
 
@@ -154,6 +154,9 @@ potpie ui      [--open/--no-open] [--pot <ref>]   # <ref> may be managed:<id>
   Agent evidence has a 32 KiB serialized response budget; omitted item and field
   counts explain trimming. Narrow the family or follow a returned entity or
   resource ID to fetch the relevant detail.
+  `search --profile` numbers the retrieval statements without replaying them.
+  On a local pot, `--profile-plan N` also gets one native DB plan after the
+  search: a FalkorDB replay or a SQLite estimate. See [Profile a search](../reference/cli.md#profile-a-search).
   `--include` replaces the intent's default families; `--mode` rides in metadata
   only — it does not change the read path in V1.5 ([querying.md](./querying.md)).
   `--mode`, `--include` and `--intent` are checked against their closed

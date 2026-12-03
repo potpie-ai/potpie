@@ -8594,6 +8594,28 @@
        "kind": "any"
       }
      }
+    },
+    {
+     "default": false,
+     "name": "profile",
+     "schema": {
+      "kind": "boolean"
+     }
+    },
+    {
+     "default": null,
+     "name": "profile_plan",
+     "schema": {
+      "kind": "union",
+      "options": [
+       {
+        "kind": "integer"
+       },
+       {
+        "kind": "null"
+       }
+      ]
+     }
     }
    ],
    "kind": "object",
