@@ -111,7 +111,7 @@ class ObservabilityPort(Protocol):
     ) -> None: ...
 
 
-class _NoopSpan:
+class NoOpSpan:
     """A span handle that does nothing. Shared singleton-friendly."""
 
     __slots__ = ()
@@ -132,7 +132,7 @@ class _NoopSpan:
         del message
 
 
-_NOOP_SPAN = _NoopSpan()
+_NOOP_SPAN = NoOpSpan()
 
 
 class NoOpObservability:
@@ -150,7 +150,7 @@ class NoOpObservability:
         kind: str = SPAN_KIND_INTERNAL,
         attributes: Mapping[str, Any] | None = None,
         links: Sequence[str] | None = None,
-    ) -> Iterator[_NoopSpan]:
+    ) -> Iterator[Span]:
         del name, kind, attributes, links
         yield _NOOP_SPAN
 

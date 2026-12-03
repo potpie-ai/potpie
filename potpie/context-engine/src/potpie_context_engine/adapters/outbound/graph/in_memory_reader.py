@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter, ClaimRow
+from potpie_context_engine.core.search_profile import annotate, profile_claim_lookup
 
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
     claim_matches_post_filter,
@@ -132,6 +133,7 @@ class InMemoryClaimQueryStore:
     # ------------------------------------------------------------------
     # ClaimQueryPort
     # ------------------------------------------------------------------
+    @profile_claim_lookup
     @_coherent_read
     def find_claims(self, filter_: ClaimQueryFilter) -> list[ClaimRow]:
         query_time = filter_.as_of or datetime.now(timezone.utc)
@@ -158,7 +160,10 @@ class InMemoryClaimQueryStore:
             if _matches_filter(row, filter_, self)
             and claim_matches_post_filter(row, filter_, query_time=query_time)
         ]
-
+        annotate(
+            match_mode=self.match_mode if filter_.fact_query else "filter",
+            rows_after_filter=len(candidates),
+        )
         if filter_.fact_query:
             candidates = self._semantic_rank(candidates, filter_.fact_query)
 
@@ -191,6 +196,7 @@ class InMemoryClaimQueryStore:
                     for row in candidates
                 ]
             except Exception:  # noqa: BLE001 - fall back to labeled lexical search.
+                annotate(match_mode="lexical", fallback_reason="embedding_error")
                 scored = [(row, embedding_score(row.fact, query)) for row in candidates]
         else:
             scored = [(row, embedding_score(row.fact, query)) for row in candidates]

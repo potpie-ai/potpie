@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+import json
+
 import pytest
 
 from potpie_context_engine.core.ports.graph_service import GraphReadRequest
@@ -22,13 +25,53 @@ from potpie_context_engine.core.ports.resource_index import (
 from potpie_context_engine.adapters.outbound.graph.backends.in_memory_backend import (
     InMemoryGraphBackend,
 )
+from potpie_context_engine.adapters.outbound.resources.index.sqlite_fts import (
+    SqliteFtsResourceIndex,
+)
 from potpie_context_engine.application.readers._common import ReadRequest
 from potpie_context_engine.application.readers.resources import ResourcesReader
 from potpie_context_engine.application.services.envelope_builder import (
     INCLUDE_RANK_WEIGHT,
 )
 from potpie_context_engine.application.services.graph_service import DefaultGraphService
+from potpie_context_engine.core.ports.agent_context import SearchRequest
 from potpie_context_engine.domain.ranking import RankingService
+from potpie_context_engine.testing.conformance import build_conformance_document
+
+
+def test_selected_sqlite_plan_explains_the_bound_read_without_actual_metrics(tmp_path):
+    index = SqliteFtsResourceIndex(home=tmp_path)
+    manifest, chunks = build_conformance_document(
+        pot_id="private-pot", doc="private-doc"
+    )
+    index.index_document(pot_id=manifest.pot_id, manifest=manifest, chunks=chunks)
+    service = DefaultGraphService(InMemoryGraphBackend(), resource_index=index)
+    req = SearchRequest(
+        pot_id=manifest.pot_id, query="ERR_QUOTA_EXCEEDED", include=("resources",)
+    )
+    try:
+        plain = service.search(req)
+        assert plain.items
+        for number, operation, path in (
+            (1, "bm25", "VIRTUAL TABLE INDEX"),
+            (2, "hydrate_chunks", "PRIMARY KEY"),
+        ):
+            found = service.search(replace(req, profile_plan=number))
+            trace = found.metadata["search_profile"]
+            plan = trace["db_plan"]
+            assert found.items == plain.items and trace["statement_count"] == 2
+            assert plan["kind"] == "estimated" and plan["status"] == "ok"
+            assert plan["statement_number"] == number and plan["operation"] == operation
+            assert any(path in op["operator"] for op in plan["operators"])
+            assert all(
+                "rows" not in op and "db_ms" not in op for op in plan["operators"]
+            )
+            assert all(
+                secret not in json.dumps(trace)
+                for secret in (req.query, manifest.pot_id, manifest.doc)
+            )
+    finally:
+        index.close()
 
 
 def hit(

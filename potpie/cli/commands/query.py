@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Literal
 
 import typer
@@ -44,6 +45,7 @@ from potpie.cli.commands._common import (
     emit,
     fail,
     get_engine_client,
+    is_json,
     parse_scope_pairs,
     require_text,
     run_engine_operation,
@@ -283,6 +285,22 @@ def register(root: typer.Typer) -> None:
             ),
         ),
         limit: int = typer.Option(12, "--limit", help=_LIMIT_HELP),
+        scope: str = typer.Option(
+            None,
+            "--scope",
+            help="Reader scope, e.g. service:checkout for a topology walk.",
+        ),
+        profile: bool = typer.Option(
+            False,
+            "--profile",
+            help="Trace readers, hops, retrieval statements, row counts and timings. --json includes query templates.",
+        ),
+        profile_plan: int | None = typer.Option(
+            None,
+            "--profile-plan",
+            metavar="N",
+            help="Get a DB plan for statement #N in this search (implies --profile). Replays one FalkorDB read; SQLite only explains. Local pots only.",
+        ),
         pot: str = typer.Option(None, "--pot"),
     ) -> None:
         """context_search — narrow follow-up lookup."""
@@ -303,6 +321,10 @@ def register(root: typer.Typer) -> None:
                         example="--intent docs",
                     )
                 _require_limit(limit)
+                if profile_plan is not None and profile_plan < 1:
+                    raise ValueError(
+                        "--profile-plan must be a positive statement number from --profile"
+                    )
                 includes = _split(include, pot=pot)
                 client = get_engine_client(pot)
                 env = run_engine_operation(
@@ -312,9 +334,25 @@ def register(root: typer.Typer) -> None:
                             include=includes,
                             intent=intent,
                             max_items=limit,
+                            scope=parse_scope_pairs(scope),
+                            profile=profile,
+                            profile_plan=profile_plan,
                         )
                     )
                 )
+                trace = None
+                if profile or profile_plan is not None:
+                    metadata = dict(env.metadata)
+                    trace = metadata.pop("search_profile", None)
+                    if trace is None or (
+                        profile_plan is not None and "db_plan" not in trace
+                    ):
+                        fail(
+                            code="profile_unavailable",
+                            message="The serving engine did not return the requested search diagnostics.",
+                            next_action="Use a host with search profiling support, or omit the profiling options.",
+                        )
+                    env = replace(env, metadata=metadata)
                 env = bound_agent_envelope(env)
             _capture_context_result(
                 command="search",
@@ -322,8 +360,14 @@ def register(root: typer.Typer) -> None:
                 confidence=env.overall_confidence,
             )
             payload = env.to_dict()
-            human = _envelope_human(env)
-            emit(payload, human=human)
+            if trace is not None:
+                payload["metadata"]["search_profile"] = trace
+            emit(payload, human=_envelope_human(env))
+            if trace is not None and not is_json():
+                from potpie.cli.ui.format import print_human_block
+
+                typer.echo()
+                print_human_block(_profile_human(trace))
 
     @root.command()
     def record(
@@ -433,6 +477,102 @@ def _record_human(receipt) -> str:
 
 # Human lines shown before the ``+N more`` footer takes over.
 _HUMAN_ITEM_LIMIT = 10
+
+
+def _profile_human(trace: Mapping) -> str:
+    lines = [
+        f"Search profile ({trace['backend']}): {trace['duration_ms']:.2f} ms engine wall, "
+        f"{trace['statement_count']} retrieval statements"
+    ]
+    depths = {None: 0}
+    metrics = {
+        "frontier": "frontier",
+        "next_frontier": "next",
+        "new_edges": "new",
+        "duplicates": "duplicates",
+        "rows_returned": "rows",
+        "rows_after_filter": "eligible",
+        "rows_kept": "kept",
+        "candidates": "candidates",
+        "returned": "returned",
+    }
+    for span in trace["spans"]:
+        depth = depths[span["id"]] = depths[span["parent_id"]] + 1
+        name = span["name"]
+        label = span.get("family", name)
+        if name == "hop":
+            label = f"hop {span['hop']} ({span['direction']})"
+        elif name == "statement":
+            label = f"{span['system']}.{span['operation']}"
+            if "statement_number" in span:
+                label = f"#{span['statement_number']} {label}"
+        elif name == "claim_lookup":
+            filters = span["filters"]
+            if "subject_key_in" in filters:
+                label = "outgoing lookup"
+            elif "object_key_in" in filters:
+                label = "incoming lookup"
+            elif "claim_key_in" in filters and "fact_query" in filters:
+                label = "rescore claims"
+            else:
+                label = "claim lookup"
+        detail = [span["match_mode"]] if "match_mode" in span else []
+        detail.extend(
+            f"{short}={span[key]:,}" for key, short in metrics.items() if key in span
+        )
+        if "db_ms" in span:
+            detail.append(f"db={span['db_ms']:.3f} ms")
+        if "fallback_reason" in span:
+            detail.append(f"fallback={span['fallback_reason']}")
+        if span.get("error"):
+            detail.append("error")
+        lines.append(
+            f"{'  ' * depth}{label}  {span['duration_ms']:.2f} ms  {' '.join(detail)}".rstrip()
+        )
+    if trace["dropped_spans"]:
+        lines.append(
+            f"  … {trace['dropped_spans']} spans omitted; statement count includes them"
+        )
+    lines.append(
+        "  Times are nested. Use --json for parameterized statements and filter shapes."
+    )
+    plan = trace.get("db_plan")
+    if plan:
+        title = f"  DB plan for #{plan['statement_number']}"
+        if "system" in plan:
+            title += f" {plan['system']}.{plan['operation']}"
+        if plan["status"] == "ok":
+            source = (
+                "actual replay"
+                if plan["kind"] == "replayed_actual"
+                else "estimated, no replay"
+            )
+            lines.append(
+                f"{title}: {source} ({plan['duration_ms']:.2f} ms outside search)"
+            )
+            for op in plan["operators"]:
+                counts = (
+                    f"  rows={op['rows']:,}  db={op['db_ms']:.3f} ms"
+                    if "rows" in op
+                    else ""
+                )
+                lines.append(f"    {'  ' * op['depth']}{op['operator']}{counts}")
+            if plan["truncated"]:
+                lines.append("    … remaining operators omitted")
+        else:
+            reasons = {
+                "not_found": "this search did not issue that statement",
+                "not_retained": "statement detail was truncated; no plan requested",
+                "unsupported": "this read has no supported native plan",
+                "statement_failed": "the original read failed; no plan requested",
+                "unavailable": "the database did not return a usable plan",
+            }
+            lines.append(f"{title}: {reasons.get(plan['status'], plan['status'])}")
+    elif any("statement_number" in s for s in trace["spans"]):
+        lines.append(
+            "  Use --profile-plan N to inspect one numbered statement on a local pot."
+        )
+    return "\n".join(lines)
 
 
 def _envelope_human(env) -> str:

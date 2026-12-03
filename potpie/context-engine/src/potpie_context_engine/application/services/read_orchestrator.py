@@ -52,6 +52,7 @@ from potpie_context_engine.core.cli_commands import (
 from potpie_context_engine.core.definition import GraphReaderSpec
 from potpie_context_engine.core.ports.claim_query import ClaimQueryPort
 from potpie_context_engine.core.ports.resource_index import ResourceIndexPort
+from potpie_context_engine.core.search_profile import search_span
 from potpie_context_engine.domain.ranking import RankingService
 from potpie_context_engine.application.search_identity import (
     exact_identity,
@@ -169,7 +170,12 @@ class ReadOrchestrator:
         for inc in resolved:
             reader = self._routing.get(inc)
             if reader is not None:
-                response = reader.read(req)
+                with search_span("reader", family=inc) as span:
+                    response = reader.read(req)
+                    if span:
+                        span.set_attribute("returned", len(response.items))
+                        if isinstance(pool := response.meta.get("candidate_pool"), int):
+                            span.set_attribute("candidates", pool)
                 response = replace(
                     response,
                     meta={
@@ -195,21 +201,25 @@ class ReadOrchestrator:
             # else: not in the vocab at all → the EnvelopeBuilder flags it
             # ``unknown_include`` from ``requested_includes``.
 
-        envelope = self.builder.build(
-            pot_id=pot_id,
-            intent=intent,
-            results=results,
-            requested_includes=include or None,
-            extra_unsupported=extra_unsupported,
-            as_of=as_of,
-            metadata=metadata,
-        )
-        return _describe_search_result(
-            envelope,
-            query=query,
-            searched_families=resolved,
-            max_items=max_items,
-        )
+        with search_span("merge") as span:
+            envelope = self.builder.build(
+                pot_id=pot_id,
+                intent=intent,
+                results=results,
+                requested_includes=include or None,
+                extra_unsupported=extra_unsupported,
+                as_of=as_of,
+                metadata=metadata,
+            )
+            result = _describe_search_result(
+                envelope,
+                query=query,
+                searched_families=resolved,
+                max_items=max_items,
+            )
+            if span:
+                span.set_attribute("returned", len(result.items))
+            return result
 
 
 __all__ = ["ReadOrchestrator"]

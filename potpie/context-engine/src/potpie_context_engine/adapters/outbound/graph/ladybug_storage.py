@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from potpie_context_engine.core.search_profile import statement
+
 from ._local_json_atomic import strict_json_load
 
 CLAIM_COLUMNS = {
@@ -99,13 +101,20 @@ def ensure_schema(conn) -> None:
 def read_payload(conn) -> dict[str, Any]:
     from potpie_context_engine.core.graph_journal import decode_journal, encode_journal
 
-    entities = execute(
-        conn,
+    def read(operation, query):
+        with statement("ladybug", operation, query) as span:
+            rows = execute(conn, query)
+            if span:
+                span.set_attribute("rows_returned", len(rows))
+            return rows
+
+    entities = read(
+        "snapshot_entities",
         "MATCH (e:Entity) RETURN e.pot_id AS pot_id, e.entity_key AS key, e.labels AS labels, e.properties AS properties, e.labels_present AS labels_present, e.properties_present AS properties_present",
     )
     fields = ", ".join(f"c.{name} AS {name}" for name in CLAIM_COLUMNS)
-    claims = execute(
-        conn,
+    claims = read(
+        "snapshot_claims",
         f"MATCH (c:Claim) RETURN {fields}, c.metadata AS metadata ORDER BY c.row_order",
     )
     rows = []
@@ -125,16 +134,17 @@ def read_payload(conn) -> dict[str, Any]:
         raw = {name: value for name, value in claim.items() if name in present}
         raw.update(metadata["extra"])
         rows.append(raw)
-    revisions = execute(
-        conn, "MATCH (r:GraphRevision) RETURN r.pot_id AS pot_id, r.version AS version"
+    revisions = read(
+        "snapshot_revisions",
+        "MATCH (r:GraphRevision) RETURN r.pot_id AS pot_id, r.version AS version",
     )
-    receipts = execute(
-        conn,
+    receipts = read(
+        "snapshot_receipts",
         "MATCH (r:ExecutionReceipt) RETURN r.payload AS payload ORDER BY r.storage_id",
     )
     journal = {}
-    for entry in execute(
-        conn,
+    for entry in read(
+        "snapshot_journal",
         "MATCH (j:JournalEntry) RETURN j.category AS category, j.pot_id AS pot_id, j.ordinal AS ordinal, j.payload AS payload ORDER BY j.ordinal",
     ):
         values = journal.setdefault(entry["category"], {})
