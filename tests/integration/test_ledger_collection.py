@@ -320,3 +320,85 @@ async def test_scope_is_rechecked_before_storing_a_provider_page(
             "SELECT page_no FROM ledger_scan WHERE pot=%s AND last_error=%s",
             (ledger.key[0], reason),
         ).fetchone() == (1,)
+
+
+@pytest.mark.parametrize(
+    ("body", "active"),
+    [
+        (
+            {
+                "message": "There is at least one repository that does not exist or is not accessible to the parent installation."
+            },
+            False,
+        ),
+        (
+            {
+                "message": "Validation Failed",
+                "errors": [{"field": "repository_ids", "code": "missing_resource"}],
+            },
+            False,
+        ),
+        (
+            {
+                "message": "The permissions requested are not granted to this installation."
+            },
+            True,
+        ),
+        ({"message": "Validation Failed"}, True),
+    ],
+)
+async def test_scoped_token_rejection_controls_feed_access(ledger, body, active):
+    import httpx
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from potpie_context_engine.ledger_service.collector import collect_once
+    from potpie_context_engine.ledger_service.github import GitHubCollector
+    from potpie_context_engine.ledger_service.store import Binding
+
+    def reject(request):
+        assert request.url.path.endswith("/access_tokens")
+        return httpx.Response(422, json=body)
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    async with httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(reject)
+    ) as http:
+        assert await collect_once(
+            ledger, GitHubCollector(http, Binding(*ledger.key), "17", key)
+        )
+    assert ledger.status() is active
+    if active:
+        assert ledger.page(0, 20)["events"] == []
+        assert "provider_http_422" in {
+            scan["last_error"] for scan in ledger.scan_status()
+        }
+    else:
+        with pytest.raises(PermissionError):
+            ledger.page(0, 20)
+
+
+async def test_slow_failure_starts_retry_clock_after_fetch(ledger, monkeypatch):
+    import httpx
+    from potpie_context_engine.ledger_service import collector
+
+    start = datetime.now(UTC)
+    clock = start
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock
+
+    class SlowProvider:
+        async def fetch_page(self, job):
+            nonlocal clock
+            clock += timedelta(seconds=45)
+            raise httpx.ReadTimeout("late response")
+
+    monkeypatch.setattr(collector, "datetime", Clock)
+    assert await collector.collect_once(ledger, SlowProvider())
+    scan = next(
+        row
+        for row in ledger.scan_status()
+        if row["last_error"] == "provider_unreachable"
+    )
+    assert scan["next_run_at"] == clock + timedelta(seconds=30)

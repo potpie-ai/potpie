@@ -21,29 +21,30 @@ async def collect_once(store: Store, provider: GitHubCollector) -> bool:
     job = await asyncio.to_thread(store.claim_scan)
     if job is None:
         return False
-    retry = datetime.now(UTC) + timedelta(
-        seconds=min(3600, 30 * 2 ** min(job.failures, 7))
-    )
     try:
         page = await provider.fetch_page(job)
     except RateLimit as failure:
         await asyncio.to_thread(
             store.fail_scan, job, "rate_limited", failure.until, shared=True
         )
+        return True
     except WithdrawnGrant:
-        await asyncio.to_thread(
-            store.fail_scan, job, "access_withdrawn", retry, withdrawn=True
-        )
+        reason = "access_withdrawn"
     except httpx.HTTPStatusError as failure:
-        await asyncio.to_thread(
-            store.fail_scan, job, f"provider_http_{failure.response.status_code}", retry
-        )
+        reason = f"provider_http_{failure.response.status_code}"
     except httpx.TransportError:
-        await asyncio.to_thread(store.fail_scan, job, "provider_unreachable", retry)
+        reason = "provider_unreachable"
     except (KeyError, TypeError, ValueError):
-        await asyncio.to_thread(store.fail_scan, job, "invalid_provider_data", retry)
+        reason = "invalid_provider_data"
     else:
         await asyncio.to_thread(store.finish_scan, job, page.events, more=page.more)
+        return True
+    retry = datetime.now(UTC) + timedelta(
+        seconds=min(3600, 30 * 2 ** min(job.failures, 7))
+    )
+    await asyncio.to_thread(
+        store.fail_scan, job, reason, retry, withdrawn=reason == "access_withdrawn"
+    )
     return True
 
 

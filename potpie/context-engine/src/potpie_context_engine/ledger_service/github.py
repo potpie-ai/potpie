@@ -72,6 +72,30 @@ def check_response(response: httpx.Response) -> None:
     response.raise_for_status()
 
 
+def _repository_grant_rejected(response: httpx.Response) -> bool:
+    # The request names one repository. A generic 422 or a permission error
+    # cannot establish that the installation lost its grant to that repository.
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    if not isinstance(body, dict):
+        return False
+    message = str(body.get("message", "")).strip().lower().rstrip(".")
+    if message == (
+        "there is at least one repository that does not exist or "
+        "is not accessible to the parent installation"
+    ):
+        return True
+    errors = body.get("errors")
+    return isinstance(errors, list) and any(
+        isinstance(error, dict)
+        and error.get("field") in ("repository_ids", "repositories")
+        and error.get("code") == "missing_resource"
+        for error in errors
+    )
+
+
 @dataclass(frozen=True)
 class ProviderPage:
     events: list[dict]
@@ -115,6 +139,8 @@ class GitHubCollector:
             )
             if result.status_code == 404:
                 # GitHub authenticated the App but cannot find this installation for it.
+                raise WithdrawnGrant()
+            if result.status_code == 422 and _repository_grant_rejected(result):
                 raise WithdrawnGrant()
             check_response(result)
             grant = result.json()

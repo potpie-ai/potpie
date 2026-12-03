@@ -12,6 +12,10 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 
+class UnexecutedPlanError(ValueError):
+    """The workbench confirmed a terminal plan without a graph write."""
+
+
 def stream_directory(home: Path, endpoint: str, pot: str, source: str) -> Path:
     origin = urlsplit(endpoint)
     if origin.scheme != "https" and not (
@@ -128,12 +132,26 @@ def publish_page(db, page, cursor, source, propose, verify, *, stopping=None):
     ).fetchall():
         if stopping is not None and stopping():
             break
-        if not plan_id:
-            plan_id = propose(key, merge_operation(json.loads(raw), source))
-            with db:
-                db.execute("UPDATE work SET plan_id=? WHERE event_id=?", (plan_id, key))
-        # Retrying the original plan recovers an uncertain commit at the workbench.
-        receipt = verify(plan_id)
+        proposal_key = key
+        for attempt in range(2):
+            if not plan_id:
+                plan_id = propose(
+                    proposal_key, merge_operation(json.loads(raw), source)
+                )
+                with db:
+                    db.execute(
+                        "UPDATE work SET plan_id=? WHERE event_id=?", (plan_id, key)
+                    )
+            try:
+                receipt = verify(plan_id)
+                break
+            except UnexecutedPlanError:
+                if attempt:
+                    raise
+                # The saved predecessor determines the replacement key even if
+                # the new proposal succeeds but its response or journal write is lost.
+                proposal_key = f"{key}:after:{plan_id}"
+                plan_id = None
         if not receipt or receipt.get("verified") is not True:
             raise ValueError("graph verification did not return a verified receipt")
         with db:

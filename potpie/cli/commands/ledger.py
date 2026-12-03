@@ -213,7 +213,7 @@ def ledger_progress(
                 message="set POTPIE_LEDGER_URL and POTPIE_LEDGER_TOKEN",
             )
         pot_id = resolve_pot_id(get_root_runtime(), pot)
-        folder = stream_directory(default_home(), endpoint, pot_id, source)
+        folder = stream_directory(default_home().resolve(), endpoint, pot_id, source)
         with httpx.Client(
             base_url=endpoint + "/",
             headers={"Authorization": "Bearer " + token},
@@ -265,7 +265,12 @@ def ledger_follow(
 
     from potpie.cli.commands._common import get_engine_client, run_engine_outcome
     from potpie.runtime.ledger_publish import MergePublisher
-    from potpie.runtime.ledger_follow import open_journal, stream_directory, sync_page
+    from potpie.runtime.ledger_follow import (
+        UnexecutedPlanError,
+        open_journal,
+        stream_directory,
+        sync_page,
+    )
     from potpie.runtime.ownership import RuntimeOwnershipLock
     from potpie_context_engine.adapters.outbound.local_paths import default_home
 
@@ -278,7 +283,7 @@ def ledger_follow(
                 message="set POTPIE_LEDGER_URL and POTPIE_LEDGER_TOKEN",
             )
         pot_id = resolve_pot_id(get_root_runtime(), pot)
-        folder = stream_directory(default_home(), endpoint, pot_id, source)
+        folder = stream_directory(default_home().resolve(), endpoint, pot_id, source)
         lock = RuntimeOwnershipLock(folder / "follow.lock")
         if not lock.acquire().ok:
             fail(code="conflict", message="another follower owns this stream")
@@ -308,7 +313,11 @@ def ledger_follow(
                             publisher.propose,
                             publisher.verify,
                         )
-                    except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                    except (
+                        UnexecutedPlanError,
+                        httpx.TransportError,
+                        httpx.HTTPStatusError,
+                    ) as exc:
                         if once or (
                             isinstance(exc, httpx.HTTPStatusError)
                             and exc.response.status_code not in {408, 429}

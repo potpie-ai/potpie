@@ -1,4 +1,7 @@
-# GitHub ingestion staging pilot
+---
+title: GitHub ingestion staging pilot
+description: "Deploy the Event Ledger, recover missed merges, and sync them to a local Potpie graph."
+---
 
 This pilot captures merged pull requests from one approved public GitHub repository into one Potpie pot. The receiver and scheduled collector run on AWS. The OSS daemon owns the graph follower on the user's machine or a team-owned host. Closing a laptop pauses its graph writes. AWS continues collecting and the follower reads its backlog when it starts again.
 
@@ -30,7 +33,7 @@ The repository owner supplies the public repository's numeric ID, GitHub App ID,
 
 ## When the ALB has no receiver target group
 
-The [routing template](../../deploy/github-ingestion/staging-routing.yaml) reuses the ALB and creates one IP target group for the receiver. Choose a dedicated DNS hostname covered by the certificate. Use the command that matches the ALB's current configuration. [AWS HTTPS listeners](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/create-https-listener.html)
+The [routing template](https://github.com/potpie-ai/potpie/blob/main/deploy/github-ingestion/staging-routing.yaml) reuses the ALB and creates one IP target group for the receiver. Choose a dedicated DNS hostname covered by the certificate. Use the command that matches the ALB's current configuration. [AWS HTTPS listeners](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/create-https-listener.html)
 
 **ALB with no listener.** Set the ALB ARN, VPC ID, regional ACM certificate ARN and hostname. This creates an HTTPS listener on port 443. Requests for the staging hostname go to the receiver. Other hostnames get a 404.
 
@@ -72,24 +75,24 @@ bash deploy/github-ingestion/publish-image.sh "$ECR_REPOSITORY_URI"
 
 ## Deploy and verify
 
-**Existing database and roles.** The optional [access stack](../../deploy/github-ingestion/staging-access.yaml) grants the existing execution roles access to the staging image, their own log streams and the indicated configuration secrets. Use separate roles for migration, the receiver and the collector. Supply secret ARNs to the access stack. In the ECS template, a JSON field in a secret uses the form `<secret-arn>:<field>::`. Keep the GitHub App private key in the collector secret and the webhook signing key in the receiver secret. Applications run without an AWS task role.
+**Existing database and roles.** The optional [access stack](https://github.com/potpie-ai/potpie/blob/main/deploy/github-ingestion/staging-access.yaml) grants the existing execution roles access to the staging image, their own log streams and the indicated configuration secrets. Use separate roles for migration, the receiver and the collector. Supply secret ARNs to the access stack. In the ECS template, a JSON field in a secret uses the form `<secret-arn>:<field>::`. Keep the GitHub App private key in the collector secret and the webhook signing key in the receiver secret. Applications run without an AWS task role.
 
 **Private deployment while DNS is pending.** Leave `TargetGroup` empty to run the receiver on a private task IP. Set `WorkerSecurityGroup`, `CollectorLogGroup` and `MigrationLogGroup` to use the groups provisioned for those tasks. Once the staging certificate is issued, deploy the routing stack and update the ECS stack with its `TargetGroup` output. The ALB should report a healthy target before the GitHub delivery test.
 
-1. Supply the published image digest, its CPU architecture, target group and runtime settings to the [ECS template](../../deploy/github-ingestion/staging.yaml).
+1. Supply the published image digest, its CPU architecture, target group and runtime settings to the [ECS template](https://github.com/potpie-ai/potpie/blob/main/deploy/github-ingestion/staging.yaml).
 2. For a new stack, set `EnableService=false`, `EnableCollector=true`, `HistoryFrom` (for example `2026-10-01T00:00:00Z`), `GitHubAppId`, `GitHubAppKeySecret` and `CollectorExecutionRole`. For an existing stack, first keep its running service flags and `Image` digest, set `MigrationImage` to the new digest and supply `HistoryFrom`. This registers the new migration independently of the running services.
 3. Run the `MigrationTaskDefinition` output once in the private subnets with the task security group. Require exit code zero and grant the runtime DB permissions above. Rerunning the same history start preserves progress. Changing it restarts the scans from page one and preserves captured events. A revoked binding stays revoked.
 4. Set `Image` to the new digest, clear `MigrationImage` if used, and set `EnableService=true` and `EnableCollector=true` with the collector settings. The API and collector now run independently. For webhook-only staging leave `EnableCollector=false` and the history start empty on first enrollment.
 5. Check `GET /healthz` on the staging hostname. With the scoped read token as an HTTP bearer credential, call `GET /v1/bindings/<pot-id>/streams/github:<repo-id>/status`. Check each scan's last success, most recent error, current page and next due time. A fresh deployment has no last success until its first scan completes. An unauthenticated events request should return 401.
 6. Configure the graph host with the matching OSS build and an existing staging pot. In the environment that launches `potpie daemon start`, set `POTPIE_LEDGER_URL` to the HTTPS ledger origin, `POTPIE_LEDGER_TOKEN` to its scoped reader credential, `LEDGER_POT_ID` to the canonical pot ID and `LEDGER_SOURCE` to `github:<numeric-repo-id>`. Restart a running daemon to load the binding. It immediately requests its saved cursor, then checks about every 30 seconds. It holds one lock per stream and releases that lock on shutdown. An HTTP 401 or 403 pauses the worker. Restore the binding or credential and restart the daemon to resume.
 7. To prove offline recovery, stop the staging daemon, merge a sandbox PR and check the feed while the graph host is off. Redeliver the same signed hook. Start the daemon, then run `potpie --json ledger progress --pot "$LEDGER_POT_ID" --source "$LEDGER_SOURCE"` on that host with the same URL and reader credential. For a new binding with one merge, expect `captured_position=1`, `downloaded=1`, `pending=0` and `verified=1`. Read the graph with `potpie --json graph read --pot "$LEDGER_POT_ID" --subgraph recent_changes --view timeline --scope repo:github.com/<owner>/<repo> --detail full`. Verify the PR URL appears once. Restart the daemon and repeat both reads. A second staging check can withhold the webhook on the dedicated test App while leaving its installation active to exercise scheduled repair.
-8. To run the follower separately, supply the URL and token to `potpie ledger follow --pot <pot-id> --source github:<repo-id>` or use the [standalone systemd user service](../../deploy/github-ingestion/potpie-ledger-follow.service). In this mode set the pot and source for the follower only. The daemon-owned mode needs only the ordinary Potpie daemon running on the graph host.
+8. To run the follower separately, supply the URL and token to `potpie ledger follow --pot <pot-id> --source github:<repo-id>` or use the [standalone systemd user service](https://github.com/potpie-ai/potpie/blob/main/deploy/github-ingestion/potpie-ledger-follow.service). In this mode set the pot and source for the follower only. The daemon-owned mode needs only the ordinary Potpie daemon running on the graph host.
 
 The authenticated status endpoint reports the highest committed PostgreSQL feed position. The local journal records how many events the host downloaded and how many have a verified graph receipt. A pending event survives a graph error or restart. A successful timeline query confirms the graph can serve the cited fact.
 
 ### Bootstrap an empty staging schema on RDS
 
-The [bootstrap runner](../../deploy/github-ingestion/run_bootstrap.py) uses the registered migration task's image, execution role, regional RDS CA and log configuration. Run it before the first binding migration. The migration role needs access to the RDS-managed administrator secret, the migration DSN and the runtime DSN. Only the one-off bootstrap task receives the administrator login. The receiver and collector use the restricted runtime DSN.
+The [bootstrap runner](https://github.com/potpie-ai/potpie/blob/main/deploy/github-ingestion/run_bootstrap.py) uses the registered migration task's image, execution role, regional RDS CA and log configuration. Run it before the first binding migration. The migration role needs access to the RDS-managed administrator secret, the migration DSN and the runtime DSN. Only the one-off bootstrap task receives the administrator login. The receiver and collector use the restricted runtime DSN.
 
 Choose a schema name, then store two PostgreSQL connection strings in Secrets Manager. Their usernames must be `<schema>_migrate` and `<schema>_runtime`, with independent random passwords. Both must point to the named database on this RDS instance and specify `sslmode=verify-full`. The command creates the roles and schema, applies the ledger DDL, grants table access and verifies the restricted login. Reruns preserve existing events and checkpoints. It refuses to adopt a schema or database role created by a different deployment.
 

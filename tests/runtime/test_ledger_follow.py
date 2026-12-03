@@ -102,6 +102,9 @@ def test_rebuilt_journal_can_verify_a_committed_graph_plan():
         lambda outcome: outcome,
     )
     assert publisher.propose("same-event", {"op": "append_event"}) == "original"
+    for status in ("expired", "conflict"):
+        plan.status, plan.ok = status, False
+        assert publisher.propose("same-event", {"op": "append_event"}) == "original"
     plan.status = "review_required"
     with pytest.raises(ValueError, match="policy"):
         publisher.propose("same-event", {"op": "append_event"})
@@ -169,7 +172,9 @@ def test_follower_idle_budget_and_reset(tmp_path, monkeypatch, options, expected
     monkeypatch.setattr(ledger, "get_root_runtime", lambda: None)
     monkeypatch.setattr(ledger, "resolve_pot_id", lambda host, pot: pot)
     monkeypatch.setattr(_common, "get_engine_client", lambda pot: None)
-    monkeypatch.setattr(local_paths, "default_home", lambda: tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CONTEXT_ENGINE_HOME", "./state")
+    assert not local_paths.default_home().is_absolute()
     monkeypatch.setattr(ledger_follow, "sync_page", sync)
     monkeypatch.setattr(random, "uniform", lambda a, b: b)
     monkeypatch.setattr(time, "sleep", waits.append)
@@ -214,3 +219,98 @@ async def test_daemon_shutdown_waits_for_current_graph_write(tmp_path):
                 release.set()
                 await stop
             assert completed.is_set()
+
+
+@pytest.mark.parametrize("terminal", ["expired", "conflict"])
+def test_terminal_plan_replacement_survives_lost_proposal_response(
+    tmp_path, monkeypatch, terminal
+):
+    from contextlib import closing
+    from types import SimpleNamespace
+    from potpie.runtime import ledger_publish
+    from potpie.runtime.ledger_follow import publish_page
+
+    original = event()
+    key = original["event_id"]
+    later = dict(
+        original,
+        event_id="github:6:pr:8:merge",
+        payload=dict(original["payload"], pr_id=8),
+    )
+    pages = {"events": [original, later], "next_cursor": "2", "has_more": False}
+    empty = {"events": [], "next_cursor": "2", "has_more": False}
+    attempts = {}
+    proposals = []
+    completed = []
+    expired = False
+    lookup = "inconclusive"
+    lose_reply = True
+
+    def propose(request):
+        nonlocal lose_reply
+        identity = request.mutation["idempotency_key"]
+        plan = attempts.setdefault(identity, f"plan-{len(attempts)}")
+        if identity != key and identity != later["event_id"] and lose_reply:
+            lose_reply = False
+            proposals.append(identity)
+            raise TimeoutError("lost replacement proposal response")
+        proposals.append(identity)
+        return SimpleNamespace(
+            ok=True,
+            value=SimpleNamespace(
+                ok=True, auto_applicable=True, plan_id=plan, status="validated"
+            ),
+        )
+
+    def commit(engine, *, plan_id, **kwargs):
+        if plan_id == "plan-0":
+            if not expired:
+                raise TimeoutError("lost connection before commit")
+            return SimpleNamespace(
+                ok=False, status=terminal, plan_id=plan_id, pot_id="p"
+            )
+        completed.append(plan_id)
+        return SimpleNamespace(
+            ok=True,
+            verification=SimpleNamespace(ok=True),
+            mutation_id=plan_id,
+            status="committed",
+        )
+
+    def verify_commit(request):
+        return SimpleNamespace(
+            ok=True,
+            value=SimpleNamespace(status=lookup, plan_id=request.plan_id, pot_id="p"),
+        )
+
+    engine = SimpleNamespace(propose=propose, verify_commit=verify_commit)
+    publisher = ledger_publish.MergePublisher(engine, "p", lambda outcome: outcome)
+    monkeypatch.setattr(ledger_publish, "commit_with_recovery", commit)
+    path = tmp_path / "journal"
+    with closing(open_journal(path)) as db:
+        with pytest.raises(TimeoutError, match="before commit"):
+            publish_page(
+                db, pages, "0", "github:6", publisher.propose, publisher.verify
+            )
+    expired = True
+    with closing(open_journal(path)) as db:
+        with pytest.raises(ValueError, match="requires attention"):
+            publish_page(
+                db, empty, "2", "github:6", publisher.propose, publisher.verify
+            )
+        assert proposals == [key]
+        lookup = "not_committed"
+        with pytest.raises(TimeoutError, match="replacement proposal"):
+            publish_page(
+                db, empty, "2", "github:6", publisher.propose, publisher.verify
+            )
+    with closing(open_journal(path)) as db:
+        assert publish_page(
+            db, empty, "2", "github:6", publisher.propose, publisher.verify
+        ) == (2, False)
+        assert publish_page(
+            db, empty, "2", "github:6", publisher.propose, publisher.verify
+        ) == (0, False)
+    assert proposals[1] == proposals[2] != key
+    assert completed == ["plan-1", "plan-2"]
+    assert journal_progress(path)["verified"] == 2

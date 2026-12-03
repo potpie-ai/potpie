@@ -46,6 +46,7 @@ def provision(schema, database, host, admin, migration_dsn, runtime_dsn, ca_file
         sslrootcert=ca_file,
         connect_timeout=10,
     ) as db:
+        db.execute("SET LOCAL lock_timeout = '60s'")
         db.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (marker,))
         for role, password in logins.items():
             existing = db.execute(
@@ -105,6 +106,7 @@ def provision(schema, database, host, admin, migration_dsn, runtime_dsn, ca_file
             raise RuntimeError(
                 "migration search path does not select the staging schema"
             )
+        db.execute("SET LOCAL lock_timeout = '60s'")
         db.execute("SELECT pg_advisory_xact_lock(40531562077233)")
         db.execute(DDL)
         for privileges, tables in [

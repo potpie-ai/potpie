@@ -5,7 +5,31 @@ import json
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
+
+
+def wait_for_bootstrap(aws, cluster, task):
+    args = ("--cluster", cluster, "--tasks", task)
+    while True:
+        try:
+            aws("ecs", "wait", "tasks-stopped", *args)
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode != 255:  # AWS CLI waiter exhausted its polling window.
+                raise
+        result = aws("ecs", "describe-tasks", *args)
+        if not result["tasks"]:
+            raise RuntimeError(
+                f"ECS could not locate bootstrap task {task}: {result.get('failures')}"
+            )
+        state = result["tasks"][0]
+        if state["lastStatus"] == "STOPPED":
+            return state
+        print(
+            f"Bootstrap task {task} is {state['lastStatus']}. Waiting for it to stop.",
+            flush=True,
+        )
+        time.sleep(6)
 
 
 def main():
@@ -41,7 +65,7 @@ def main():
                 "json",
             ]
         )
-        return json.loads(result)
+        return json.loads(result) if result.strip() else None
 
     source = aws(
         "ecs", "describe-task-definition", "--task-definition", args.migration_task
@@ -125,24 +149,7 @@ def main():
             raise SystemExit(f"Bootstrap could not start: {run.get('failures')}")
         task = run["tasks"][0]["taskArn"]
         print(task, flush=True)
-        subprocess.run(  # noqa: S603 - fixed ECS waiter, no shell
-            [
-                cli,
-                "--region",
-                args.region,
-                "ecs",
-                "wait",
-                "tasks-stopped",
-                "--cluster",
-                args.cluster,
-                "--tasks",
-                task,
-            ],
-            check=True,
-        )
-        final = aws(
-            "ecs", "describe-tasks", "--cluster", args.cluster, "--tasks", task
-        )["tasks"][0]
+        final = wait_for_bootstrap(aws, args.cluster, task)
         container = next(c for c in final["containers"] if c["name"] == "bootstrap")
         if container.get("exitCode") != 0:
             raise SystemExit(
