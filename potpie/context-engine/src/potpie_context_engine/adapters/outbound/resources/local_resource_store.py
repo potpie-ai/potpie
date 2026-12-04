@@ -26,9 +26,9 @@ import shutil
 import tempfile
 import time
 import uuid
-from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Mapping
 
 try:  # pragma: no cover - platform selected at import time
@@ -54,6 +54,7 @@ from potpie_context_engine.core.ports.resource_store import (
     Chunk,
     ChunkRef,
     DocumentManifest,
+    PreparedResourceImport,
     ResourceId,
     ResourceStoreError,
     ResourceStoreStatus,
@@ -204,7 +205,7 @@ def read_source_document(
         source_ref=_optional_text(raw, "source_ref"),
         source_kind=_optional_text(raw, "source_kind"),
         sections=tuple(sections),
-        texts=texts,
+        texts=MappingProxyType(texts),
         warnings=tuple(warnings),
         skipped_pages=skipped_pages,
     )
@@ -474,7 +475,7 @@ class LocalResourceStore:
         source_ref: str | None = None,
         source_kind: str | None = None,
         allow_degraded: bool = True,
-    ) -> Callable[[], DocumentManifest]:
+    ) -> PreparedResourceImport:
         """Validate and capture the input before the caller begins publication."""
         doc = require_resource_slug(slug, kind="document")
         # Validate before touching the stored revision. The texts are read into
@@ -496,7 +497,7 @@ class LocalResourceStore:
                     skipped_pages=source.skipped_pages,
                 )
 
-        return publish
+        return PreparedResourceImport(source.texts, publish)
 
     def _import_validated(
         self,

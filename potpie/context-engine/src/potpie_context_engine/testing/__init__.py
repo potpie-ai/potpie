@@ -45,7 +45,10 @@ from potpie_context_engine.adapters.outbound.resources.local_resource_store impo
     _document_fingerprint,
     _with_pending_review,
 )
-from potpie_context_engine.core.ports.resource_store import ResourceStoreError
+from potpie_context_engine.core.ports.resource_store import (
+    PreparedResourceImport,
+    ResourceStoreError,
+)
 from potpie_context_engine.testing.conformance import (
     GraphBackendConformanceMixin,
     ResourceStoreConformanceMixin,
@@ -179,11 +182,11 @@ class InMemoryResourceStore:
         source_ref: str | None = None,
         source_kind: str | None = None,
         allow_degraded: bool = True,
-    ) -> Callable[[], DocumentManifest]:
+    ) -> PreparedResourceImport:
         doc = require_resource_slug(slug, kind="document")
         with import_source(source_dir, files) as root:
             source = read_source_document(root, allow_degraded=allow_degraded)
-        return partial(
+        publish = partial(
             self._import_validated,
             pot_id=pot_id,
             doc=doc,
@@ -191,6 +194,7 @@ class InMemoryResourceStore:
             source_ref=source_ref,
             source_kind=source_kind,
         )
+        return PreparedResourceImport(source.texts, publish)
 
     def _import_validated(
         self,

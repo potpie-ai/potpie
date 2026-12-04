@@ -22,7 +22,7 @@ import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Protocol
+from typing import Any, Callable, Iterator, Mapping, Protocol
 
 from potpie_context_engine.core.identity import is_valid_slug_body
 
@@ -502,6 +502,17 @@ def import_source(source_dir: Path | None, files: ImportFiles | None) -> Iterato
 
 
 @dataclass(frozen=True, slots=True)
+class PreparedResourceImport:
+    """A pending publication and the chunk text it will write."""
+
+    chunk_texts: Mapping[tuple[str, int], str] | None
+    publish: Callable[[], DocumentManifest]
+
+    def __call__(self) -> DocumentManifest:
+        return self.publish()
+
+
+@dataclass(frozen=True, slots=True)
 class ResourceReadOutcome:
     """One requested root; body ids are immutable and shared by neighbor roots."""
 
@@ -629,6 +640,7 @@ __all__ = [
     "DEFAULT_SECTION_SLUG",
     "DocumentManifest",
     "ImportFiles",
+    "PreparedResourceImport",
     "RECOMMENDED_MAX_SECTION_CHUNKS",
     "RESOURCE_CHUNK_MAX_CHARS",
     "RESOURCE_CHUNK_TARGET_CHARS",

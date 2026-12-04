@@ -9,8 +9,8 @@ from __future__ import annotations
 
 
 import logging
-from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -35,13 +35,16 @@ from potpie_context_engine.core.ports.resource_store import (
     Chunk,
     DocumentManifest,
     ImportFiles,
+    PreparedResourceImport,
     ResourceBatchResult,
     ResourceStoreError,
     ResourceStorePort,
     ResourceStoreStatus,
     SectionManifest,
     format_resource_id,
+    import_source,
     parse_resource_id,
+    read_import_files,
 )
 from potpie_context_engine.core.resource_projection import project_chunk
 from potpie_context_engine.core.resource_to_semantic import (
@@ -181,7 +184,6 @@ class ResourceFacade:
         # The prepared write owns its text, so a source cannot change between
         # validation and publication.
         prepare = getattr(self.store, "prepare_import", None)
-        prepared = None
         if callable(prepare):
             prepared = prepare(
                 pot_id=pot_id,
@@ -192,16 +194,37 @@ class ResourceFacade:
                 source_kind=source_kind,
                 allow_degraded=allow_degraded,
             )
-        return self._publish_import(
-            pot_id=pot_id,
-            slug=slug,
-            source_dir=source_dir,
-            files=files,
-            source_ref=source_ref,
-            source_kind=source_kind,
-            allow_degraded=allow_degraded,
-            prepared=prepared,
-        )
+        else:
+            chunk_texts = None
+            if _protocols_enabled(self.graph) and self.claims is not None:
+                # Capture files for stores that publish through import_dir.
+                # Materialize a private copy so path aliases are resolved once.
+                from potpie_context_engine.adapters.outbound.resources import (
+                    read_source_document,
+                )
+
+                if source_dir is not None and files is None:
+                    files, source_dir = read_import_files(source_dir), None
+                with import_source(source_dir, files) as captured:
+                    chunk_texts = read_source_document(
+                        captured, allow_degraded=allow_degraded
+                    ).texts
+                    files = read_import_files(captured)
+                source_dir = None
+            prepared = PreparedResourceImport(
+                chunk_texts,
+                partial(
+                    self.store.import_dir,
+                    pot_id=pot_id,
+                    slug=slug,
+                    source_dir=source_dir,
+                    files=files,
+                    source_ref=source_ref,
+                    source_kind=source_kind,
+                    allow_degraded=allow_degraded,
+                ),
+            )
+        return self._publish_import(pot_id=pot_id, slug=slug, prepared=prepared)
 
     @journal_resource_workflow
     def _publish_import(
@@ -209,12 +232,7 @@ class ResourceFacade:
         *,
         pot_id: str,
         slug: str,
-        source_dir: Path | None,
-        files: ImportFiles | None,
-        source_ref: str | None,
-        source_kind: str | None,
-        allow_degraded: bool,
-        prepared: Callable[[], DocumentManifest] | None,
+        prepared: PreparedResourceImport,
     ) -> ResourceImportResult:
         from .protocol_resources import protect_protocol_source
 
@@ -224,22 +242,9 @@ class ResourceFacade:
                 self.claims,
                 pot_id=pot_id,
                 slug=slug,
-                files=files,
-                source_dir=source_dir,
+                incoming_chunks=prepared.chunk_texts,
             )
-        manifest = (
-            prepared()
-            if prepared is not None
-            else self.store.import_dir(
-                pot_id=pot_id,
-                slug=slug,
-                source_dir=source_dir,
-                files=files,
-                source_ref=source_ref,
-                source_kind=source_kind,
-                allow_degraded=allow_degraded,
-            )
-        )
+        manifest = prepared()
         index_report = self._index_document(pot_id=pot_id, manifest=manifest)
         review_claims, review_errors = (), ()
         if self.graph is None:

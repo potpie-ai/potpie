@@ -1,5 +1,7 @@
 """Protect source bytes used by protocol extractions until explicit reconciliation."""
 
+from collections.abc import Mapping
+
 from potpie_context_engine.core.ports.claim_query import (
     ClaimQueryFilter,
     entity_properties_many,
@@ -8,7 +10,6 @@ from potpie_context_engine.core.ports.resource_store import (
     RESOURCE_NOT_FOUND,
     ResourceStoreError,
     format_resource_id,
-    read_import_files,
 )
 from potpie_context_engine.core.protocols import (
     PREFIXES,
@@ -18,7 +19,12 @@ from potpie_context_engine.core.protocols import (
 
 
 def protect_protocol_source(
-    store, claims, *, pot_id: str, slug: str, files=None, source_dir=None
+    store,
+    claims,
+    *,
+    pot_id: str,
+    slug: str,
+    incoming_chunks: Mapping[tuple[str, int], str] | None = None,
 ) -> None:
     if claims is None:
         return
@@ -91,18 +97,11 @@ def protect_protocol_source(
                 rows = live[:1]
                 break
     if rows:
-        incoming = (
-            files
-            if files is not None
-            else read_import_files(source_dir)
-            if source_dir is not None
-            else None
-        )
-        if incoming is not None:
+        if incoming_chunks is not None:
             immutable_refs = tuple(ref for ref in refs if "@rev" in ref) or refs
             chunks = store.get_many(pot_id=pot_id, resource_ids=immutable_refs)
             if len(chunks) == len(immutable_refs) and all(
-                incoming.get(f"{chunk.section}/{chunk.seq:04}.txt") == chunk.text
+                incoming_chunks.get((chunk.section, chunk.seq)) == chunk.text
                 for chunk in chunks
             ):
                 return  # Identical evidence bytes are safe to import again.
