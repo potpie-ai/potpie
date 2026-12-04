@@ -19,14 +19,13 @@ deterministic activity layer + LLM reconciliation agent turn them into
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
 import logging
 from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import urlparse
 from uuid import uuid4
 
+from potpie_context_engine.adapters.github_webhook import verify_github_signature
 from potpie_context_engine.adapters.outbound.connectors.github.api_client import (
     GitHubReadPort,
     PyGithubSourceControl,
@@ -177,7 +176,7 @@ class GitHubConnector(SourceConnectorPort):
                     "Never use this in a network-reachable deployment."
                 )
                 self._unsigned_warned = True
-        elif not _verify_signature(payload, signature, self._webhook_secret):
+        elif not verify_github_signature(payload, signature, self._webhook_secret):
             raise PermissionError("github webhook signature mismatch")
 
         event_name = (
@@ -261,13 +260,6 @@ def _provider_host_from_repo(repository: Mapping[str, Any]) -> str | None:
         if host:
             return host.lower()
     return None
-
-
-def _verify_signature(body: bytes, signature: str | None, secret: str) -> bool:
-    if not signature or not signature.startswith("sha256="):
-        return False
-    expected = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(signature, f"sha256={expected}")
 
 
 def _default_repo_resolver(_pot_id: str, ref: SourceReferenceRecord) -> str | None:

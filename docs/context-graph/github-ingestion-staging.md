@@ -1,0 +1,207 @@
+---
+title: Event Ledger staging
+description: "Capture and replay provider deliveries with an ECS receiver, an ECS queue writer, and incident-driven recovery."
+---
+
+The Event Ledger captures signed deliveries for an authorized source and lets consumers replay them by cursor. One receiver can follow a public GitHub repository, a Slack channel and a Linear team together. Each provider is opt-in. The first consumer is the Potpie daemon. The cloud image runs independently of Potpie and its graph engine. An installation can use the feed directly over HTTPS.
+
+```mermaid
+flowchart LR
+  GH[GitHub App] -->|signed HTTPS POST| RX[ECS receiver]
+  SL[Slack Events API] -->|signed HTTPS POST| RX
+  LN[Linear issue webhooks] -->|signed HTTPS POST| RX
+  RX -->|SendMessage| Q[(SQS)]
+  Q -->|long poll| W["Our Event Writer · ECS dispatcher"]
+  Q -.->|Repeated failures| DLQ[(Dead-letter queue)]
+  W -->|TLS transaction| DB[(Existing RDS PostgreSQL)]
+  DB --> API[ECS Ledger API]
+  API -->|scoped HTTPS cursor page| J[(Consumer SQLite)]
+  J -->|Supported GitHub merges| G[Local graph ingestion]
+  AL[Receiver health and errors] -->|state change| R[ECS recovery task]
+  SC[EventBridge Scheduler] -->|every six hours by default| R
+  R -->|list failed deliveries and request redelivery| GH
+```
+
+## Capture and replay
+
+1. GitHub posts to `/webhooks/github`. The receiver checks the HMAC over the original bytes and checks the installation and public repository against its trusted binding. Every subscribed public repository event type can enter the feed. Signed installation and repository access changes are handled separately.
+2. For a matching event the receiver acknowledges only after SQS accepts the envelope. GitHub gets HTTP 204. Slack and Linear get HTTP 200. A queue failure returns 503. A delivery with a bad signature returns 401. Delivery bodies and authorization headers stay out of logs.
+3. **The ECS dispatcher is our Event Writer.** It long-polls the ingress queue for up to 20 seconds and receives up to five messages. It validates the envelope and commits each authorized event, delivery receipt and feed position in one PostgreSQL transaction. It deletes that message from SQS only after commit. A crash between commit and deletion causes a replay that adds zero rows. Unacknowledged messages become visible again, and the queue’s redrive policy handles repeated failures.
+4. A consumer authenticates with its scoped reader token, discovers its feed, and requests events after its saved cursor. Potpie stores the whole page and its cursor together in local SQLite **before** interpreting any events. Its current projector recognizes public GitHub merges. It keeps other event types in the local inbox. Different deliveries about the same merge produce one verified graph fact.
+5. A powered-off laptop accumulates no local writes. The hosted services continue to accept deliveries. When the daemon is running again, it pulls successive pages immediately until caught up. Empty reads back off from about 30 seconds to five minutes with jitter. SSE is an optional future wake-up hint. All correctness and recovery work through cursor pull.
+
+The DevOps-managed release runs one writer implementation in the ECS dispatcher service. AWS hosts the service, and our Python code owns queue polling, acknowledgement and database persistence. The collector is a separate one-shot ECS task for provider recovery. Only the local Potpie follower writes to the graph.
+
+The receiver and API share one existing ECS task to keep the pilot small. The API implements bearer authentication, scoped feed discovery, cursor reads and cursor status. Each ingress adapter verifies the signature and source scope for its provider. The graph projection lives in the consumer.
+
+### Connect a source
+
+Use `LEDGER_PROVIDERS=github,slack,linear` on the API, migration task and scheduled collector, set `LEDGER_READER_AUTH=grants`, then run `migrate`. The default provider is GitHub. Create a reader grant for each stream you want to read. One token currently grants one stream. Source registration is operator-managed.
+
+| Provider | Subscription and scope | Required Secrets Manager fields under `PROVIDER_SECRET_PREFIX` |
+| --- | --- | --- |
+| GitHub | Subscribe the GitHub App to the pilot repository and send deliveries to `/webhooks/github`. | `github` holds `feed_id`, `installation_id`, `repository_id`, `webhook_secret`. Recovery also uses `app_id` and `private_key`. |
+| Slack | Enable Events API HTTP delivery at `/webhooks/slack`. Subscribe to the channel message event for the channel type and give the app access to that channel. The receiver echoes a signed URL-verification challenge without storing it. It accepts callbacks matching the configured app, workspace and channel. A signed app uninstall revokes the stream. | `slack` holds `feed_id`, `workspace_id`, `channel_id`, `app_id`, `signing_secret`. |
+| Linear | Create a team-scoped Issue webhook at `/webhooks/linear`. The receiver accepts issue creation, updates and removal for the signed organization and team. Other teams and resource types are ignored. | `linear` holds `feed_id`, `organization_id`, `team_id`, `signing_secret`. |
+
+Slack uses the signed event ID for deduplication. Linear uses the `Linear-Delivery` UUID. Both verify the request body and timestamp before accepting a matching event. For missed deliveries, Slack and Linear currently depend on vendor retries. The six-hour recovery worker repairs GitHub deliveries only. When disconnecting a source, disable its binding and remove its reader grants. [Slack request signatures](https://docs.slack.dev/authentication/verifying-requests-from-slack/) · [Slack subscriptions and retries](https://docs.slack.dev/apis/events-api/) · [Linear webhooks](https://linear.app/developers/webhooks)
+
+### Wire contract
+
+`GET /v1/feeds` returns authorized `feed_id` and `source_id` pairs. `GET /v1/feeds/{feed_id}/streams/{source_id}/events?after=0&limit=100` returns `events`, `next_cursor`, and `has_more`. Treat the cursor as an opaque position scoped to that stream. `GET /v1/feeds/{feed_id}/streams/{source_id}/status` returns the captured position. The previous `/v1/bindings/...` routes remain available during the pilot upgrade.
+
+A version-1 event carries the feed, provider account and source IDs, provider, delivery ID, provider event type, receipt time, and the provider payload string. The Slack adapter removes the deprecated top-level verification token after signature verification and before enqueueing. The stable event ID derives from provider and delivery ID. SQS delivery order can differ from provider occurrence order. The cursor records database commit order. Before releasing a page, the API verifies that its positions follow the requested cursor consecutively. A gap returns HTTP 503 with no new cursor. The follower retries its saved position after the data is repaired. Consumers can page by count and the API also bounds page bytes, returning a large first event alone when necessary.
+
+Access revocations carry only envelope metadata and an empty JSON object in `raw_payload`. The signature check still covers the original request. For example, the first private push after a public GitHub repository changes visibility may revoke its feed, but its commit contents never enter the queue or S3. The updated writer strips bodies from older queued revocations. The API and follower also strip them on replay. Previously persisted ciphertext, backups and downloaded data have their existing retention periods.
+
+### PostgreSQL schema
+
+The schema defaults to `potpie_ledger_staging`. The physical column `pot` holds the API's opaque `feed_id` for compatibility with earlier deployments. A hosted feed can have multiple authorized readers and each can target a different local pot. The triple `(pot, account_id, source_id)` identifies a stream. The migration in `event_ledger/store.py` defines the tables and validates encrypted historical rows.
+
+| Object | What one row means | Columns and constraints |
+| --- | --- | --- |
+| `ledger_binding` | One configured stream | The stream triple is the primary key. `position bigint` is the last committed cursor. `active boolean` controls reads and writes. `grant_version bigint` increments on revocation. |
+| `ledger_delivery` | One accepted delivery that the writer committed | Stream triple plus `delivery text` is the primary key. `received_at timestamptz` records receipt time. `event_id text` links the v1 receipt to its event. |
+| `ledger_event` | One replayable event | Stream triple plus `position bigint` is the primary key. `event_id text` is unique within the stream. `captured_at timestamptz` and `captured_via text` describe capture. A check requires `payload_key_id text` and `payload_ciphertext bytea` and requires the historical `event jsonb` field to be null. |
+| `ledger_reader_grant` | One reader credential for one stream | Stream triple plus `reader_id text` is the primary key. `token_sha256 bytea` is a unique 32-byte digest. The cleartext bearer token stays with the reader. |
+| `ledger_provider_quota` | Earliest time a rate-limited provider account can retry | `account_id text` is the primary key, with `retry_at timestamptz`. |
+| `ledger_capture_log` (view) | Receipt and capture metadata for a committed event | Returns one row per event with the earliest retained receipt explicitly linked to that event in the same stream. Scan-only events and historical receipts with no recorded association can have a null receive time. The view omits event contents. |
+
+The delivery, event and reader grant tables reference the binding. One transaction locks the binding, inserts the deduplication receipt, encrypts the event and advances the cursor. A duplicate leaves the cursor unchanged. PostgreSQL holds replay history until an operator removes it. The follower stores its own downloaded cursor and inbox in local SQLite.
+
+**Delivery identity.** The current writer stores one envelope per provider delivery ID within the stream. Repeated attempts with that ID reuse the same position. Two delivery IDs that describe the same PR can produce two ledger events and one local merge observation. The older GitHub collector could link multiple delivery GUIDs to one normalized merge. These receipts explain why the database keeps `ledger_delivery`. If a receipt is missing but the encrypted event survives, a retry can restore a receipt without changing the original event or cursor.
+
+**Migrating an active database.** The capture view uses the existing receipt primary key for current deliveries and a partial index for historical receipts whose delivery and event identifiers differ. For a large active installation that already has `ledger_delivery.event_id`, the migration owner can prebuild that index outside a transaction before running `migrate`. Substitute the installed schema if it differs. The ordinary migration creates it on fresh databases. [PostgreSQL index builds](https://www.postgresql.org/docs/current/sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY)
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS ledger_delivery_alternate_event
+    ON potpie_ledger_staging.ledger_delivery (pot, account_id, source_id, event_id, received_at)
+    WHERE delivery <> event_id;
+```
+
+### What AWS stores and for how long
+
+| Store | Contents | Retention |
+| --- | --- | --- |
+| PostgreSQL event log | One committed position per feed, provider account, source and event ID. The encrypted record contains the provider, delivery ID, event type, receipt time, access action and original webhook body. Depending on the subscribed event, the body can contain usernames, email addresses, PR text, comments or commit messages. | The application has no automatic expiry for event rows or delivery receipts. They remain available to replay until removed administratively. |
+| PostgreSQL operational data | Delivery receipts for deduplication, binding status and revocation version, reader identifiers and token hashes in grants mode, and provider rate-limit deadlines. The `ledger_capture_log` view exposes feed, account, source, position, event ID, receive time, database capture time and capture method. Some old rows have incomplete timestamps. | Shares the database lifecycle. A rate-limit deadline stops affecting recovery when it passes. Removing a reader grant stops new reads. |
+| SQS ingress and dead-letter queue | An envelope and the original or compressed body, or a pointer when S3 overflow is enabled. Queue encryption must be on for both queues. An IAM principal with receive permission can obtain message contents. | The standalone configuration keeps ingress for **4 days** and the DLQ for **14 days** with redrive after five receives. A successful commit normally removes the ingress message much earlier. For standard queues, the 14 days count from the original enqueue time. Verify the DevOps queues after activation. [AWS DLQ retention](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html) |
+| Optional S3 and RDS backups | S3 overflow objects use server-side encryption. RDS snapshots and automated backups have their own retention. Historical backups and WAL can contain pre-migration row contents. | Standalone S3 expiry is **21 days**. Check the managed bucket lifecycle, RDS backup settings and any manual snapshots separately. |
+
+To size retention against actual traffic, run this read-only query in the ledger database. The row count is PostgreSQL's estimate. Total bytes include the table, large values and indexes. WAL and backups are accounted for separately.
+
+```sql
+SELECT relname, n_live_tup AS estimated_rows,
+       pg_table_size(relid) AS table_bytes, pg_indexes_size(relid) AS index_bytes,
+       pg_total_relation_size(relid) AS total_bytes
+FROM pg_stat_user_tables
+WHERE schemaname = 'potpie_ledger_staging'
+ORDER BY total_bytes DESC;
+```
+
+The receiver captures the body and selected routing fields. Webhook signatures, authorization headers, GitHub App private keys and reader tokens are excluded from the event record. Content supplied by a provider can itself contain sensitive information. CloudWatch records failures and aggregate recovery counts. An event appears in the PostgreSQL capture log after its transaction commits. Rejected requests, queue failures and database outages remain operational log signals.
+
+For an operator investigating a feed, this query returns delivery metadata without decrypting any customer content. Bind the three scope values using the database client.
+
+```sql
+SELECT position, event_id, received_at, captured_at, captured_via
+FROM ledger_capture_log
+WHERE feed_id = $1 AND account_id = $2 AND source_id = $3
+ORDER BY position DESC LIMIT 20;
+```
+
+### Payload encryption and key rotation
+
+The store encrypts the complete event record with AES-256-GCM before sending it to PostgreSQL. Feed, account, source, cursor and event ID stay queryable and are authenticated as part of the ciphertext. A database-only reader can inspect delivery metadata. Authorized API callers receive the decrypted original event. A missing key or failed authentication stops the operation. Every connector uses the same storage code. Each provider adapter owns signature and scope checks, the queue handles transport, and the local consumer owns graph interpretation.
+
+Provision a dedicated Secrets Manager JSON secret containing `active` (a key ID) and `keys` (a map from key ID to a base64-encoded, randomly generated 32-byte key). For managed ECS, set `LEDGER_PAYLOAD_KEYRING_ARN` and grant the API, dispatcher and migration task read access to that secret. The recovery task does not need it. The standalone stack accepts `PayloadKeyringSecret` and injects it through the API and migration execution roles. Grant those roles access before rollout. Keep key material out of task definition literals and deployment logs.
+
+Run the new `migrate` command before opening the upgraded feed for reads. It converts historical JSON records into ciphertext one row per transaction, preserves their cursor and event ID, and resumes on retry. A database constraint rejects new plaintext writes. Coordinate the rollout of old consumers and writers. Confirm `SELECT count(*) FROM ledger_event WHERE event IS NOT NULL` returns zero and verify an authorized replay. Enable RDS storage encryption to cover physical storage, logs and snapshots as well. [AWS RDS encryption](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Overview.Encryption.html)
+
+Keyrings are cached for the lifetime of each process. For rotation, distribute the new key to all readers and writers while the old key is still active. Restart them, then change the active ID and roll the processes again. Keep older keys available for retained rows and backup restores. A rotation only changes the key used for subsequent writes.
+
+### Multiple readers and customer isolation
+
+One deployment supports one configured source per enabled provider. Each source has its own account, stream and reader grants. For a single reader, `LEDGER_READER_AUTH=pilot` preserves the original scoped token. For a team, set `LEDGER_READER_AUTH=grants` on the API. Give each person or service a separate randomly generated bearer token (at least 32 random bytes, URL-safe encoded). The operator inserts the SHA-256 digest of the **encoded token string** into `ledger_reader_grant` with that reader's ID and exact feed, account and source. Provision it through a parameterized admin connection with bound values. The runtime role can only read grants. This mode checks the database on every request and disables the legacy shared token.
+
+Each reader keeps a separate local cursor. Delete one grant to deny that reader's subsequent requests, or deactivate a binding to close the feed to everyone. In-flight reads and previously downloaded local copies have their own lifecycle. Multiple independent customers still need separate pilot deployments. Hosting them on one API requires tenant-aware source registration, credential selection, routing, quotas and cross-tenant testing.
+
+### Oversized deliveries and optional S3
+
+S3 overflow is off by default. The managed deployment can supply `PAYLOAD_S3_BUCKET` before enabling it. The receiver tries the original envelope, then lossless compression. Both are measured against SQS’s 1 MiB limit **including encoding and metadata**. If neither fits, the receiver returns **HTTP 413** and logs `ledger_payload_too_large_for_queue`. That event never enters SQS, the DLQ, or the feed. Our sandbox merge fixture was 26.3 KiB. Large pushes can exceed the limit. [SQS message limits](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html) · [GitHub payload limits](https://docs.github.com/en/webhooks/webhook-events-and-payloads)
+
+To accept larger deliveries in the managed environment, grant the receiver write access and the dispatcher read access on the existing private bucket’s `overflow/v1/` prefix. Confirm encryption, blocked public access, and retention covering both queue retries and DLQ redrive (21 days in the standalone template). Set `LEDGER_ENABLE_OVERFLOW=true` on both services. Roll out the reader-capable dispatcher first, then enable the receiver. An independent CloudFormation installation can opt in using `EnableOverflow=true` or the helper’s `--with-overflow` flag. The receiver uploads the body and queues a reference. The writer verifies its byte count and SHA-256 before committing the original payload. The feed API, clients and database schema stay the same.
+
+After enabling S3, request provider redelivery for recent 413s while the original deliveries are still available. Enabling it alone cannot restore a rejected body. A retry during which the event still exceeds the configured limit will fail again. Before intentionally disabling overflow, finish processing or redriving queued S3 references, including those in the DLQ.
+
+## Recovery and the six-hour interval
+
+Configure EventBridge Scheduler to launch one short-lived ECS collector at `rate(6 hours)`. The managed schedule and alarm wiring need verification after activation. The same task can run on a receiver crash, an enqueue-error spike, or a receiver-health alarm and its recovery. With the ALB dimensions configured, two unhealthy one-minute intervals or three target 5xx responses in five minutes trigger recovery. An optional existing external HTTPS alarm can cover public DNS and TLS. An advisory lock coalesces overlapping runs for a binding.
+
+After activation, use a Python environment with boto3 to run the read-only check below. It rejects a five-minute or disabled schedule, a different cluster or worker command, missing queue encryption, retention drift and unencrypted RDS storage. It reports the actual RDS automated backup period. Use the schedule's group if DevOps created it outside `default`.
+
+```sh
+python deploy/github-ingestion/verify_managed.py --region "$AWS_REGION" \
+  --schedule "$COLLECTOR_SCHEDULE" --group "$SCHEDULE_GROUP" --cluster "$ECS_CLUSTER" \
+  --queue-url "$SQS_QUEUE_URL" --db-instance "$DB_INSTANCE"
+```
+
+Configuration verifies the intended target. To establish execution, correlate two scheduled ECS task starts about six hours apart with successful collector exits and recovery logs. Check incident-triggered starts separately. Five-minute CloudWatch alarm windows measure errors. The dispatcher’s 20-second SQS long poll waits for work already in AWS. Neither makes periodic requests to GitHub.
+
+
+The GitHub adapter pages the App’s delivery history, selects failures for the configured source, skips deliveries with a successful attempt or a pending latest attempt, and requests redelivery of the latest failed attempt for each GUID. Redelivery comes back through the normal signed webhook path. A provider rate limit is recorded in PostgreSQL and respected by subsequent runs. The worker exits after each pass. It starts each run from GitHub’s recent delivery history, uses a session-level lock for overlapping runs and stores rate-limit deadlines under `github-app:<app_id>`. Only the older inventory scanner used the `ledger_scan` table. Subscription gaps, events before connection, and failures that age out of GitHub’s available history require a provider-specific backfill outside this delivery-recovery contract. [GitHub failed delivery handling](https://docs.github.com/en/webhooks/using-webhooks/automatically-redelivering-failed-deliveries-for-a-github-app-webhook) · [GitHub delivery history](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/viewing-webhook-deliveries)
+
+In 30 days, five-minute scheduling means **8,640 starts** and six-hour scheduling means **120 starts**, per scheduled worker. Incident runs and paginated GitHub requests add to those totals. The recorded PR #1123 pilot test had two staging ledger rows in its December 2 snapshot, one first captured by a scan and one by webhook. That sample demonstrates recovery but cannot determine a traffic-based interval. Start at six hours and review the following over a representative week before fixing the production value.
+
+| Read in CloudWatch | Decision it informs |
+| --- | --- |
+| SQS `NumberOfMessagesSent`, `ApproximateAgeOfOldestMessage`, DLQ depth and dispatcher write errors | Whether ingress and persistence keep up, including bursts |
+| Receiver logs `ledger_payload_too_large_for_queue` and `ledger_payload_overflow` | Count rejected oversized deliveries before S3 is enabled and accepted overflow deliveries afterwards |
+| Recovery log `ledger_recovery` with pages, scoped attempts, distinct deliveries, redelivery requests and request errors | How often a safety scan actually repairs a delivery and how many GitHub calls it costs |
+| Outage duration, time to replay, and age of oldest failed provider delivery | Whether enough margin remains inside GitHub’s three-day window |
+| `RecoveryStale` and `DeadLetterAlarm` | An operator should inspect the worker or redrive failed queue messages after fixing the cause |
+
+A successful ECS task launch confirms dispatch. The `ledger_recovery_succeeded` log confirms the worker finished its pass. `RecoveryHours` accepts whole hours from 1 through 24. [EventBridge scheduling](https://docs.aws.amazon.com/scheduler/latest/UserGuide/schedule-types.html) · [Lambda partial batch retries](https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-errorhandling.html)
+
+## DevOps-managed ECS release
+
+Use the existing ECS cluster, ECR repository, RDS database, queue and supplied bucket. On first activation, DevOps creates the API and dispatcher services and the collector schedule. Run `migrate` once before accepting traffic. The dispatcher is the sole queue consumer for this environment. Deploying the standalone Lambda stack into this path would create a second consumer and duplicate infrastructure.
+
+| Managed release contract | Integration point |
+| --- | --- |
+| GitHub Actions environment and deploy role | Publish from the authorized upstream environment using GitHub OIDC. Keep account-specific resource identifiers in environment variables. |
+| Image and API | Build for `linux/amd64` (`LEDGER_IMAGE_ARCH=amd64` in the publish helper). `api` runs the receiver and feed API over HTTPS on port 8443. Check `GET /healthz` for HTTP 200. The managed API generates its own temporary target certificate inside the container unless a certificate and key are injected. |
+| Collector and dispatcher | `collector` runs one recovery pass and exits. `dispatcher` runs our SQS-to-RDS writer continuously. It exits on ECS termination, finishes an in-flight write, and leaves outstanding messages available for retry. |
+| Database and secrets | The handoff supplies `PGHOST`, `PGPORT`, `PGDATABASE`, `PGSSLMODE=verify-full` and secret ARNs. The image includes the public RDS us-east-1 CA bundle from the [AWS trust store](https://truststore.pki.rds.amazonaws.com/us-east-1/us-east-1-bundle.pem). Populate the runtime and migration secrets with `username` and `password` for separate existing database logins (a `dsn` containing those fields is also supported). Only `migrate` reads `DATABASE_ADMIN_SECRET_ARN`. It creates or upgrades the dedicated schema and grants table access to the runtime role. `LEDGER_DB_SCHEMA` defaults to `potpie_ledger_staging`; preserve the existing schema on upgrade. |
+| Queue and bucket | The receiver accepts `SQS_QUEUE_URL`. A supplied `PAYLOAD_S3_BUCKET` identifies a bucket available for later use. Set `LEDGER_ENABLE_OVERFLOW=true` on the receiver and writer to opt in using that bucket. Confirm the DLQ redrive policy and the collector interval on the managed resources. |
+
+For the single-source pilot, store a JSON object at `<PROVIDER_SECRET_PREFIX>/github` (one slash). Its keys are `feed_id`, `installation_id`, `repository_id`, `app_id`, `private_key`, `webhook_secret`, and (in pilot authentication mode) `read_token`. Existing explicit task settings still work. For an operator-managed target certificate, inject both `LEDGER_TLS_CERT_PEM` and `LEDGER_TLS_KEY_PEM`. Otherwise the managed API generates an ephemeral self-signed keypair per task in its private temporary directory. Restrict port 8443 to the ALB security group. The ALB supports self-signed certificates on HTTPS targets. [AWS target group routing](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-target-groups.html#target-group-routing-configuration) Verify the public HTTPS hostname and matching listener certificate. Having the AWS resource names alone does not establish a working delivery. Verify a signed delivery, its committed feed position, and a local follower replay.
+
+## Release acceptance
+
+1. **Exercise delivery failures in isolation.** Run the signed callback, recovery, writer and follower integration tests against a disposable PostgreSQL database. Cover stale signatures, other workspaces and teams, duplicate deliveries, a failed queue send, a database commit followed by a failed SQS delete, and resume from SQLite after a restart.
+2. **Run the private AWS path.** Use a dedicated encrypted SQS queue and a scratch schema in staging RDS. Give the migration login create access and the runtime login usage on that schema. In a private task with the ledger extras installed, run `python tests/integration/ledger_provider_probe.py`. The probe checks its queue and schema names, starts the real HTTPS receiver, submits nine signed synthetic requests with the writer stopped, then starts the dispatcher. The expected result is six encrypted events, two readable by each scoped token. The script's module docstring lists its inputs. Remove the scratch resources afterwards.
+3. **Verify the public subscriptions.** Activate the managed AMD64 API and dispatcher. Confirm the listener has a healthy target and the agreed staging DNS name has a trusted certificate. With the follower stopped, post one message in the test Slack channel, update one issue in the test Linear team, and merge one test GitHub PR. Record the provider delivery IDs and corresponding feed positions using metadata only. Confirm repeat delivery leaves each cursor unchanged. Restart the follower and check its SQLite inbox against all three IDs. Only the merged PR currently has a local graph projection.
+4. **Verify recovery and scale separately.** Observe two successful GitHub recovery tasks about six hours apart. For a 3,000-user rollout, measure the expected concurrent subscriptions, peak deliveries per second and payload sizes, then replay that traffic mix. Measure provider acknowledgement latency, oldest queued event, time to drain after a writer outage, PostgreSQL connections and any missing or cross-stream deliveries. The small correctness probe establishes no capacity estimate.
+
+## Alternative deployment with the standalone CloudFormation stack
+
+For an independent installation that uses Lambda as the writer, reuse the staging CloudFormation stack, ECS cluster, ALB, ECR repository, private subnets, security groups, RDS instance and existing Secrets Manager values. The template adds the delivery queue, DLQ, Event Writer Lambda and its SQS trigger, recovery schedule, alarm rules, scoped roles and an optional private overflow bucket. The receiver gets SQS send access. The writer gets queue-consumer access and access to the runtime database secret and CA. ECS injects the webhook secret and scoped reader token.
+
+**Where to find the writer.** In CloudFormation, the staging stack’s `WriterFunction` output gives the function name to open in the Lambda console. The stack creates the function as `Writer` and its SQS trigger as `WriterSubscription`. The function reuses the ECS image with the handler `event_ledger.writer.handler`. The trigger is enabled when `EnableService=true`, independently of the recovery schedule. If the trigger is disabled, the receiver can still acknowledge an authorized delivery after enqueueing it, but the new event becomes available through the Ledger API only after the writer commits it.
+
+1. Upgrade the local follower first. It reads the old feed representation and the version-1 envelopes and preserves existing stream cursors. Keep the ledger URL, feed ID and source ID stable. The per-feed database sequence and existing graph observations survive the upgrade.
+2. Publish the reviewed commit using `deploy/github-ingestion/publish-image.sh <existing-ecr-uri>`. Use the returned image digest and match the image architecture to the staging stack.
+3. Update the **existing** service stack from `deploy/github-ingestion/staging.yaml`. Preserve its current parameters and pass `Image=<digest>`, `MigrationImage=<digest>`, `EnableService=true`, `EnableCollector=true`, and `RecoveryHours=6`. If a target group is attached, pass the existing ALB metric dimension as `LoadBalancerFullName=app/name/id`. `ExternalReceiverAlarmName` can reference an existing DNS/TLS availability alarm. Check the change set for reuse of RDS/ECS, replacement of the old collector service by a schedule, and creation of the queue and writer. For an active public pilot, temporarily return HTTP 503 on the dedicated staging webhook route during the mixed-version rollout so GitHub records deliveries for replay.
+4. The private subnets must reach SQS, Secrets Manager, S3 when overflow is enabled, the existing RDS server over TLS, and GitHub from the recovery task. The existing runtime secret contains separate `dsn` and `ca` JSON fields as used by the ECS task definition. A fresh installation provisions the restricted schema with `run_bootstrap.py` and runs the `MigrationTaskDefinition` once before enabling consumers. An existing pilot with the previous grant and receipt tables can upgrade in place. Historical normalized rows stay readable.
+5. Confirm the writer event source mapping is enabled and the ECS receiver target is healthy. Restore the dedicated route, run the recovery task once or wait for the health recovery edge, and verify a real delivery gets HTTP 204. With the local daemon stopped, check that the scoped API cursor advances. Start the daemon and query the local graph for the same PR citation. Inspect the DLQ and recovery completion log independently.
+
+The upgrade helper verifies the AWS account, region and existing ECR repository. It discovers the current ALB dimensions, preserves the stack parameters, and previews the change set by default. Omitting the overflow flags preserves an existing stack’s setting and uses the disabled default when the option is new. Passing `--apply` performs the update. On a routed pilot it temporarily returns 503 only on the dedicated webhook path, then restores its previous routing state.
+
+```sh
+python deploy/github-ingestion/upgrade_staging.py --image "$image_digest" --payload-keyring-arn "$keyring_arn"
+```
+
+For the consumer, set the existing scoped `POTPIE_LEDGER_URL`, `POTPIE_LEDGER_TOKEN`, `LEDGER_POT_ID` and `LEDGER_SOURCE`. Start the Potpie daemon and use `potpie ledger progress --pot <pot> --source <source>`. One operator can grant several readers access to the same hosted feed. Set `POTPIE_LEDGER_FEED_ID` to that feed ID and `LEDGER_POT_ID` to the destination pot. The standalone `potpie ledger follow` and `potpie ledger progress` commands also accept `--feed <feed-id>`. Each feed, source and destination pot has its own SQLite cursor and ownership lock. When the feed ID defaults to the pot ID, the follower reuses its existing journal. Readers share storage only within the same authorized stream.
+
+If the GitHub App is reinstalled with a new installation ID, configure a new hosted feed ID and point the follower to it. PostgreSQL starts a new sequence for the new installation. Reusing the previous feed name and source would reuse the old SQLite checkpoint and could skip events.

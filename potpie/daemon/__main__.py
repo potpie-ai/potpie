@@ -17,6 +17,7 @@ from potpie.daemon.discovery import (
     write_daemon_credential,
 )
 from potpie.daemon.http.ui import build_ui_app
+from potpie.daemon.ledger_sync import DaemonLedgerSync
 from potpie.runtime import CanonicalDaemonRuntime, DaemonBuild, RuntimeEndpoint
 from potpie.runtime.clients import LocalEngineClient, TypedEngineOperationHandler
 from potpie.runtime.composition import LocalRuntimeComposition, build_local_runtime
@@ -88,6 +89,17 @@ async def _run() -> None:
         resource_manager=resource_manager,
     )
     ui_task = asyncio.create_task(ui_server.serve())
+    sync = DaemonLedgerSync(
+        home, _local_engine_client(composition, resource_manager, "ledger_sync")
+    )
+    close_resources = _then_stop_embedded_graph_servers(
+        _then_close_composition(resource_manager.shutdown, composition)
+    )
+
+    async def shutdown_resources():
+        await sync.stop()
+        return await close_resources()
+
     runtime = CanonicalDaemonRuntime(
         endpoint=endpoint,
         bearer_token=bearer_token,
@@ -98,9 +110,7 @@ async def _run() -> None:
         ),
         ownership_lock_path=home / "daemon.runtime.lock",
         instance_id=instance_id,
-        shutdown_resources=_then_stop_embedded_graph_servers(
-            _then_close_composition(resource_manager.shutdown, composition)
-        ),
+        shutdown_resources=shutdown_resources,
         after_ownership_acquired=lambda _ownership: write_daemon_credential(
             home, bearer_token
         ),
@@ -121,6 +131,8 @@ async def _run() -> None:
     )
     try:
         await _wait_for_ui_start(ui_server, ui_task)
+        await runtime.start()
+        sync.start()
         await run_foreground(runtime)
     finally:
         ui_server.should_exit = True
@@ -207,7 +219,7 @@ def _build_ui_server(
         graph=composition.engine.graph,
         backend=composition.engine.backend,
         bearer_token=bearer_token,
-        engine_client=_ui_engine_client(composition, resource_manager),
+        engine_client=_local_engine_client(composition, resource_manager, "daemon_ui"),
     )
     config = uvicorn.Config(
         app,
@@ -221,10 +233,12 @@ def _build_ui_server(
     return server
 
 
-def _ui_engine_client(
-    composition: LocalRuntimeComposition, resource_manager: ContextResourceManager
+def _local_engine_client(
+    composition: LocalRuntimeComposition,
+    resource_manager: ContextResourceManager,
+    caller: str,
 ) -> Callable[[str], LocalEngineClient]:
-    """Typed clients for explorer routes, on the daemon's own manager and locks.
+    """Typed local clients on the daemon's own manager and locks.
 
     The explorer's commit routes send the same typed operations the CLI does,
     so selection, archived-pot refusal and operation locking are shared with
@@ -234,7 +248,7 @@ def _ui_engine_client(
     def build(pot_id: str) -> LocalEngineClient:
         return LocalEngineClient(
             selector=ContextSelector(kind="explicit", value=pot_id),
-            authentication={"kind": "daemon_ui"},
+            authentication={"kind": caller},
             resource_manager=resource_manager,
             coordinator=composition.coordinator,
             context_free_handler=composition.graph_metadata,

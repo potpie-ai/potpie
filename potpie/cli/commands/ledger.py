@@ -187,3 +187,177 @@ def ledger_pull(
 
 
 __all__ = ["ledger_app"]
+
+
+@ledger_app.command("progress")
+def ledger_progress(
+    pot: str = typer.Option(..., "--pot"),
+    source: str = typer.Option(..., "--source"),
+    feed: str | None = typer.Option(
+        None,
+        "--feed",
+        envvar="POTPIE_LEDGER_FEED_ID",
+        help="Hosted feed ID. Defaults to the destination pot ID.",
+    ),
+) -> None:
+    """Show the hosted feed position, local download cursor and verified writes."""
+    import os
+    import httpx
+    from potpie.runtime.ledger_follow import (
+        journal_progress,
+        stream_directory,
+        stream_path,
+    )
+    from potpie_context_engine.adapters.outbound.local_paths import default_home
+
+    with contract():
+        endpoint = os.getenv("POTPIE_LEDGER_URL", "").rstrip("/")
+        token = os.getenv("POTPIE_LEDGER_TOKEN", "")
+        if not endpoint or not token:
+            fail(
+                code="validation_error",
+                message="set POTPIE_LEDGER_URL and POTPIE_LEDGER_TOKEN",
+            )
+        pot_id = resolve_pot_id(get_root_runtime(), pot)
+        feed_id = (feed or "").strip() or pot_id
+        folder = stream_directory(
+            default_home().resolve(), endpoint, pot_id, source, feed_id=feed_id
+        )
+        with httpx.Client(
+            base_url=endpoint + "/",
+            headers={"Authorization": "Bearer " + token},
+            timeout=15,
+        ) as http:
+            response = http.get(stream_path(feed_id, source) + "/status")
+            response.raise_for_status()
+        position = response.json().get("captured_position")
+        local = journal_progress(folder / "work.sqlite3")
+        result = {
+            "pot_id": pot_id,
+            "feed_id": feed_id,
+            "source": source,
+            "captured_position": position,
+            **local,
+        }
+        emit(
+            result,
+            human=(
+                f"ledger position {position if position is not None else 'unknown'}"
+                f" · downloaded {local['downloaded']} · verified {local['verified']} · pending {local['pending']}"
+            ),
+        )
+
+
+@ledger_app.command("follow")
+def ledger_follow(
+    source: str = typer.Option(
+        ..., "--source", help="Bound provider source, e.g. github:1234."
+    ),
+    pot: str = typer.Option(
+        ..., "--pot", help="Destination pot for verified merge observations."
+    ),
+    once: bool = typer.Option(False, "--once", help="Drain the current feed and exit."),
+    max_idle_seconds: int = typer.Option(
+        30,
+        "--max-idle-seconds",
+        min=30,
+        max=300,
+        help="Maximum wait between empty feed checks. Increase to reduce idle requests.",
+    ),
+    feed: str | None = typer.Option(
+        None,
+        "--feed",
+        envvar="POTPIE_LEDGER_FEED_ID",
+        help="Hosted feed ID. Defaults to the destination pot ID.",
+    ),
+) -> None:
+    """Follow a staging feed and publish cited GitHub merge observations."""
+    import os
+    import random
+    import time
+    from contextlib import closing
+
+    import httpx
+
+    from potpie.cli.commands._common import get_engine_client, run_engine_outcome
+    from potpie.runtime.ledger_publish import MergePublisher
+    from potpie.runtime.ledger_follow import (
+        UnexecutedPlanError,
+        open_journal,
+        stream_directory,
+        sync_page,
+    )
+    from potpie.runtime.ownership import RuntimeOwnershipLock
+    from potpie_context_engine.adapters.outbound.local_paths import default_home
+
+    with contract():
+        endpoint = os.environ.get("POTPIE_LEDGER_URL", "").rstrip("/")
+        token = os.environ.get("POTPIE_LEDGER_TOKEN", "")
+        if not endpoint or not token:
+            fail(
+                code="validation_error",
+                message="set POTPIE_LEDGER_URL and POTPIE_LEDGER_TOKEN",
+            )
+        pot_id = resolve_pot_id(get_root_runtime(), pot)
+        feed_id = (feed or "").strip() or pot_id
+        folder = stream_directory(
+            default_home().resolve(), endpoint, pot_id, source, feed_id=feed_id
+        )
+        lock = RuntimeOwnershipLock(folder / "follow.lock")
+        if not lock.acquire().ok:
+            fail(code="conflict", message="another follower owns this stream")
+        try:
+            engine = get_engine_client(pot_id)
+
+            publisher = MergePublisher(engine, pot_id, run_engine_outcome)
+
+            with (
+                closing(open_journal(folder / "work.sqlite3")) as db,
+                httpx.Client(
+                    base_url=endpoint + "/",
+                    headers={"Authorization": "Bearer " + token},
+                    timeout=15,
+                    follow_redirects=False,
+                ) as http,
+            ):
+                total = 0
+                idle_seconds = 30
+                while True:
+                    try:
+                        applied, more = sync_page(
+                            db,
+                            http,
+                            feed_id,
+                            source,
+                            publisher.propose,
+                            publisher.verify,
+                        )
+                    except (
+                        UnexecutedPlanError,
+                        httpx.TransportError,
+                        httpx.HTTPStatusError,
+                    ) as exc:
+                        if once or (
+                            isinstance(exc, httpx.HTTPStatusError)
+                            and exc.response.status_code not in {408, 429}
+                            and exc.response.status_code < 500
+                        ):
+                            raise
+                        time.sleep(30)
+                        continue
+                    total += applied
+                    if applied or more:
+                        idle_seconds = 30
+                    if not more:
+                        if once:
+                            emit(
+                                {"verified": total, "pot_id": pot_id},
+                                human=f"verified {total} merge(s)",
+                            )
+                            return
+                        # Desynchronize installations and reduce empty feed reads.
+                        time.sleep(random.uniform(0.9, 1.0) * idle_seconds)  # noqa: S311
+                        if not applied:
+                            idle_seconds = min(max_idle_seconds, idle_seconds * 2)
+        finally:
+            lock.release()

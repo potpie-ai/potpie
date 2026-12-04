@@ -208,6 +208,16 @@ jobs:
     name: Root suite (installed artifacts, Python 3.13)
     needs: [build-distributions, build-parsing, build-falkordblite]
     runs-on: ubuntu-latest
+    services:
+      ledger-postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: ledger_test
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres -d ledger_test" --health-interval 5s
+          --health-timeout 5s --health-retries 5
     steps:
       - uses: actions/checkout@v4
         with:
@@ -230,8 +240,26 @@ jobs:
           python -m venv "$RUNNER_TEMP/root-tests"
           "$RUNNER_TEMP/root-tests/bin/python" scripts/test_distributions.py \
             --artifacts artifacts --commit "$GITHUB_SHA" --target linux-x86_64 --profile full --install-only
-          "$RUNNER_TEMP/root-tests/bin/python" -m pip install pytest pytest-asyncio build hatchling packaging
+          engine_wheels=(artifacts/distributions/engine/*.whl)
+          "$RUNNER_TEMP/root-tests/bin/python" -m pip install pytest pytest-asyncio build hatchling packaging "${engine_wheels[0]}[ledger-github,postgres]"
+      - name: Enable certificate-verified connections to the test ledger
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.ledger-postgres.id }}
+        run: |
+          set -euo pipefail
+          cert="$RUNNER_TEMP/ledger-postgres.crt"
+          key="$RUNNER_TEMP/ledger-postgres.key"
+          trap 'rm -f "$key"' EXIT
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+            -addext subjectAltName=DNS:localhost -out "$cert" -keyout "$key" 2>/dev/null
+          docker exec -i -u postgres "$POSTGRES_CONTAINER" sh -c 'umask 077; cat > "$PGDATA/server.key"' < "$key"
+          docker exec -i -u postgres "$POSTGRES_CONTAINER" sh -c 'cat > "$PGDATA/server.crt"' < "$cert"
+          docker exec -u postgres "$POSTGRES_CONTAINER" psql -U postgres -d ledger_test -v ON_ERROR_STOP=1 \
+            -c "ALTER SYSTEM SET ssl TO 'on'" -c 'SELECT pg_reload_conf()'
       - name: Run root behavior, frontend and source contracts
+        env:
+          PGSSLROOTCERT: ${{ runner.temp }}/ledger-postgres.crt
+          POTPIE_TEST_LEDGER_DSN: postgresql://postgres:postgres@localhost:5432/ledger_test?sslmode=verify-full
         run: |
           "$RUNNER_TEMP/root-tests/bin/python" scripts/test_suites.py root --profile installed
           "$RUNNER_TEMP/root-tests/bin/python" scripts/test_suites.py root --profile source --checks python

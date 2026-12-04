@@ -48,6 +48,8 @@ benchmarks = [
 embeddings = [
     "sentence-transformers>=5.6.0",
 ]
+ledger-aws = ["boto3>=1.40", "cryptography>=50.0.0", "awslambdaric>=3.1; sys_platform == 'linux'"]
+ledger-github = ["pyjwt>=2.15.0", "cryptography>=50.0.0"]
 github = [
     "pygithub>=2.8.0",
 ]
@@ -76,7 +78,7 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/potpie_context_engine"]
+packages = ["src/potpie_context_engine", "src/event_ledger"]
 include = [
     "src/potpie_context_engine/py.typed",
     "src/potpie_context_engine/core/playbooks/**/*.md",
@@ -90,6 +92,7 @@ exclude = ["**/tests/**"]
 include = [
     "sentry_defaults_hook.py",
     "src/potpie_context_engine",
+    "src/event_ledger",
     "scripts/**/*.py",
     "scripts/**/*.json",
     "scripts/**/*.mjs",
