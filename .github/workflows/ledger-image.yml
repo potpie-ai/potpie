@@ -36,13 +36,15 @@ jobs:
           trap 'docker rm -f ledger-api >/dev/null 2>&1 || true; rm -rf "$tls_dir"' EXIT
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
             -addext subjectAltName=DNS:localhost -keyout "$tls_dir/key" -out "$tls_dir/cert" 2>/dev/null
-          export LEDGER_TLS_CERT_PEM LEDGER_TLS_KEY_PEM
+          export LEDGER_TLS_CERT_PEM LEDGER_TLS_KEY_PEM LEDGER_READ_TOKEN GITHUB_WEBHOOK_SECRET
+          LEDGER_READ_TOKEN=$(openssl rand -hex 32)
+          GITHUB_WEBHOOK_SECRET=$(openssl rand -hex 32)
           LEDGER_TLS_CERT_PEM=$(cat "$tls_dir/cert")
           LEDGER_TLS_KEY_PEM=$(cat "$tls_dir/key")
           docker run -d --name ledger-api \
             -e LEDGER_TLS_CERT_PEM -e LEDGER_TLS_KEY_PEM \
             -e LEDGER_FEED_ID=smoke -e LEDGER_ACCOUNT_ID=github:1 -e LEDGER_SOURCE_ID=github:2 \
-            -e LEDGER_READ_TOKEN=local-smoke -e GITHUB_WEBHOOK_SECRET=local-signature \
+            -e LEDGER_READ_TOKEN -e GITHUB_WEBHOOK_SECRET \
             -e DATABASE_URL=postgresql://localhost/ledger -e AWS_DEFAULT_REGION=us-east-1 \
             -e AWS_EC2_METADATA_DISABLED=true -e SQS_QUEUE_URL=http://localhost/queue ledger-smoke api
           for attempt in {1..20}; do
