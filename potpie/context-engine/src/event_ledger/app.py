@@ -1,5 +1,6 @@
 """Provider-independent feed discovery, authorization and cursor replay."""
 
+import hashlib
 import hmac
 from typing import Annotated
 
@@ -7,17 +8,22 @@ from fastapi import FastAPI, HTTPException, Query, Request
 
 
 def build_app(binding, store, token):
-    if not token.isascii() or len(token) < 32:
+    if token is not None and (not token.isascii() or len(token) < 32):
         raise ValueError(
             "configure a scoped random read token of at least 32 characters"
         )
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
     def authenticate(request):
-        if not hmac.compare_digest(
-            request.headers.get("authorization", "").encode(),
-            f"Bearer {token}".encode(),
-        ):
+        scheme, _, value = request.headers.get("authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or not value.isascii() or len(value) < 32:
+            raise HTTPException(401, "invalid reader credential")
+        allowed = (
+            hmac.compare_digest(value, token)
+            if token is not None
+            else store.allows_reader(hashlib.sha256(value.encode()).digest())
+        )
+        if not allowed:
             raise HTTPException(401, "invalid reader credential")
 
     def authorize(feed_id, source, request):

@@ -48,7 +48,7 @@ benchmarks = [
 embeddings = [
     "sentence-transformers>=5.6.0",
 ]
-ledger-aws = ["boto3>=1.40", "awslambdaric>=3.1; sys_platform == 'linux'"]
+ledger-aws = ["boto3>=1.40", "cryptography>=50.0.0", "awslambdaric>=3.1; sys_platform == 'linux'"]
 ledger-github = ["pyjwt>=2.15.0", "cryptography>=50.0.0"]
 github = [
     "pygithub>=2.8.0",

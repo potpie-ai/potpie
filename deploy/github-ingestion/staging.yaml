@@ -17,8 +17,10 @@ Parameters:
   RuntimeDsnSecret: {Type: String}
   MigrationDsnSecret: {Type: String}
   RdsCaSecret: {Type: String}
+  PayloadKeyringSecret: {Type: String, Description: Secrets Manager ARN for the ledger payload encryption keyring}
+  ReaderAuth: {Type: String, Default: pilot, AllowedValues: [pilot, grants]}
   WebhookSecret: {Type: String}
-  ReadTokenSecret: {Type: String}
+  ReadTokenSecret: {Type: String, Default: ''}
   TargetCertificateSecret: {Type: String}
   TargetKeySecret: {Type: String}
   FeedId: {Type: String, Default: '', Description: Opaque access scope for this feed}
@@ -35,6 +37,11 @@ Parameters:
   GitHubAppKeySecret: {Type: String, Default: ''}
   CollectorExecutionRole: {Type: String, Default: ''}
 Rules:
+  RequirePilotToken:
+    RuleCondition: !Equals [!Ref ReaderAuth, 'pilot']
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ReadTokenSecret, '']]
+        AssertDescription: Pilot authentication requires a scoped reader token secret.
   RequireFeed:
     Assertions:
       - Assert: !Or [!Not [!Equals [!Ref FeedId, '']], !Not [!Equals [!Ref PotId, '']]]
@@ -48,6 +55,7 @@ Rules:
           - !Not [!Equals [!Ref CollectorExecutionRole, '']]
         AssertDescription: A collector needs a GitHub App credentials and execution role.
 Conditions:
+  PilotReader: !Equals [!Ref ReaderAuth, 'pilot']
   HasFeedId: !Not [!Equals [!Ref FeedId, '']]
   UseOverflow: !Equals [!Ref EnableOverflow, 'true']
   Hourly: !Equals [!Ref RecoveryHours, '1']
@@ -85,6 +93,7 @@ Resources:
             - {Name: LEDGER_SOURCE_ID, Value: !Sub 'github:${RepositoryId}'}
           Secrets:
             - {Name: DATABASE_URL, ValueFrom: !Ref MigrationDsnSecret}
+            - {Name: LEDGER_PAYLOAD_KEYRING, ValueFrom: !Ref PayloadKeyringSecret}
             - {Name: LEDGER_DB_CA_PEM, ValueFrom: !Ref RdsCaSecret}
           LogConfiguration:
             LogDriver: awslogs
@@ -106,15 +115,17 @@ Resources:
           PortMappings: [{ContainerPort: 8443, Protocol: tcp}]
           Environment:
             - {Name: LEDGER_QUEUE_URL, Value: !Ref IngressQueue}
+            - {Name: LEDGER_READER_AUTH, Value: !Ref ReaderAuth}
             - !If [UseOverflow, {Name: LEDGER_OVERFLOW_BUCKET, Value: !Ref OverflowBodies}, !Ref 'AWS::NoValue']
             - {Name: LEDGER_FEED_ID, Value: !If [HasFeedId, !Ref FeedId, !Ref PotId]}
             - {Name: LEDGER_ACCOUNT_ID, Value: !Sub 'github:${InstallationId}'}
             - {Name: LEDGER_SOURCE_ID, Value: !Sub 'github:${RepositoryId}'}
           Secrets:
             - {Name: DATABASE_URL, ValueFrom: !Ref RuntimeDsnSecret}
+            - {Name: LEDGER_PAYLOAD_KEYRING, ValueFrom: !Ref PayloadKeyringSecret}
             - {Name: LEDGER_DB_CA_PEM, ValueFrom: !Ref RdsCaSecret}
             - {Name: GITHUB_WEBHOOK_SECRET, ValueFrom: !Ref WebhookSecret}
-            - {Name: LEDGER_READ_TOKEN, ValueFrom: !Ref ReadTokenSecret}
+            - !If [PilotReader, {Name: LEDGER_READ_TOKEN, ValueFrom: !Ref ReadTokenSecret}, !Ref 'AWS::NoValue']
             - {Name: LEDGER_TLS_CERT_PEM, ValueFrom: !Ref TargetCertificateSecret}
             - {Name: LEDGER_TLS_KEY_PEM, ValueFrom: !Ref TargetKeySecret}
           LogConfiguration:
@@ -244,6 +255,7 @@ Resources:
                 Resource:
                   - !Select [0, !Split [':dsn::', !Ref RuntimeDsnSecret]]
                   - !Select [0, !Split [':ca::', !Ref RdsCaSecret]]
+                  - !Ref PayloadKeyringSecret
   WriterLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
@@ -269,6 +281,7 @@ Resources:
         Variables:
           LEDGER_DB_SECRET_ARN: !Select [0, !Split [':dsn::', !Ref RuntimeDsnSecret]]
           LEDGER_CA_SECRET_ARN: !Select [0, !Split [':ca::', !Ref RdsCaSecret]]
+          LEDGER_PAYLOAD_KEYRING_ARN: !Ref PayloadKeyringSecret
           PGSSLMODE: verify-full
           LEDGER_OVERFLOW_BUCKET: !If [UseOverflow, !Ref OverflowBodies, !Ref 'AWS::NoValue']
   WriterSubscription:

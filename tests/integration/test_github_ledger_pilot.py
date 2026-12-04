@@ -12,9 +12,12 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-pytestmark = pytest.mark.skipif(
-    not os.getenv("POTPIE_TEST_LEDGER_DSN"), reason="requires disposable PostgreSQL"
-)
+pytestmark = [
+    pytest.mark.skipif(
+        not os.getenv("POTPIE_TEST_LEDGER_DSN"), reason="requires disposable PostgreSQL"
+    ),
+    pytest.mark.usefixtures("ledger_keyring"),
+]
 
 
 def test_queued_receipts_scoped_replay_and_revocation(monkeypatch, caplog):
@@ -293,3 +296,151 @@ def test_managed_migration_and_dispatch_retry(monkeypatch):
                 )
             )
             admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+
+
+def test_encrypted_history_rotation_and_reader_grants(monkeypatch, ledger_keyring):
+    import base64
+    import psycopg
+    from cryptography.exceptions import InvalidTag
+    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+    from psycopg.types.json import Jsonb
+    from event_ledger.app import build_app
+    from event_ledger.envelope import Envelope
+    from event_ledger.payloads import payload_keys
+    from event_ledger.store import Binding, Store
+
+    dsn = os.environ["POTPIE_TEST_LEDGER_DSN"]
+    schema = "privacy_" + uuid4().hex
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        try:
+            scoped = make_conninfo(dsn, options=f"-c search_path={schema}")
+            binding = Binding("team-one", "account", "repo")
+            store = Store(scoped, binding)
+            other = Store(scoped, Binding("team-two", "account", "repo"))
+            for item in (store, other):
+                item.migrate()
+            legacy = {"title": "Confidential legacy subject"}
+            with store.connect() as db:
+                # A pre-upgrade row under the original NOT NULL JSONB schema.
+                db.execute(
+                    "ALTER TABLE ledger_event DROP CONSTRAINT ledger_event_sealed"
+                )
+                db.execute(
+                    "ALTER TABLE ledger_event DROP COLUMN payload_ciphertext, DROP COLUMN payload_key_id, ALTER COLUMN event SET NOT NULL"
+                )
+                db.execute(
+                    "INSERT INTO ledger_event (pot,account_id,source_id,position,event_id,event) VALUES (%s,%s,%s,1,'old',%s)",
+                    (*store.key, Jsonb(legacy)),
+                )
+                db.execute(
+                    "UPDATE ledger_binding SET position=1 WHERE pot=%s",
+                    (binding.feed_id,),
+                )
+            store.migrate()
+            store.migrate()
+            assert store.page(0, 10)["events"] == [legacy]
+
+            ledger_keyring["keys"]["second"] = base64.b64encode(
+                secrets.token_bytes(32)
+            ).decode()
+            ledger_keyring["active"] = "second"
+            monkeypatch.setenv("LEDGER_PAYLOAD_KEYRING", json.dumps(ledger_keyring))
+            payload_keys.cache_clear()
+            event = Envelope(
+                feed_id=binding.feed_id,
+                account_id=binding.account,
+                source_id=binding.source,
+                provider="jira",
+                delivery_id="ticket-event",
+                event_type="issue",
+                raw_payload='{"description":"private issue text"}',
+            )
+            store.append_delivery(event)
+            store.append_delivery(event)
+            with store.connect() as db:
+                rows = db.execute(
+                    "SELECT event,payload_key_id,payload_ciphertext FROM ledger_event ORDER BY position"
+                ).fetchall()
+                assert [r[1] for r in rows] == ["first", "second"]
+                assert all(
+                    r[0] is None
+                    and b"Confidential" not in r[2]
+                    and b"private issue text" not in r[2]
+                    for r in rows
+                )
+                assert db.execute(
+                    "SELECT position FROM ledger_capture_log WHERE feed_id=%s ORDER BY position",
+                    (binding.feed_id,),
+                ).fetchall() == [(1,), (2,)]
+            with pytest.raises(psycopg.errors.CheckViolation), store.connect() as db:
+                db.execute(
+                    "UPDATE ledger_event SET event=%s WHERE position=2",
+                    (Jsonb(legacy),),
+                )
+            assert store.page(0, 10)["events"] == [legacy, event.feed_record()]
+            monkeypatch.setenv(
+                "LEDGER_PAYLOAD_KEYRING", json.dumps({"active": "missing", "keys": {}})
+            )
+            payload_keys.cache_clear()
+            with pytest.raises(ValueError, match="missing active"):
+                store.append_delivery(
+                    event.model_copy(update={"delivery_id": "test-key-failure"})
+                )
+            assert store.captured_position() == 2
+            with store.connect() as db:
+                assert db.execute(
+                    "SELECT count(*) FROM ledger_delivery WHERE pot=%s",
+                    (binding.feed_id,),
+                ).fetchone() == (1,)
+            monkeypatch.setenv("LEDGER_PAYLOAD_KEYRING", json.dumps(ledger_keyring))
+            payload_keys.cache_clear()
+            with pytest.raises(InvalidTag):
+                payload_keys().open(
+                    "second", rows[1][2], (*other.key, 2, event.event_id)
+                )
+            with pytest.raises(InvalidTag):
+                payload_keys().open(
+                    "second",
+                    bytes(rows[1][2][:-1]) + bytes([rows[1][2][-1] ^ 1]),
+                    (*store.key, 2, event.event_id),
+                )
+
+            client = TestClient(build_app(binding, store, None))
+            path = "/v1/feeds/team-one/streams/repo/events"
+
+            def issue(reader, target):
+                token = secrets.token_urlsafe(32)
+                with store.connect() as db:
+                    db.execute(
+                        "INSERT INTO ledger_reader_grant VALUES (%s,%s,%s,%s,%s)",
+                        (*target.key, reader, hashlib.sha256(token.encode()).digest()),
+                    )
+                return {"Authorization": "Bearer " + token}
+
+            alice, bob, outsider = (
+                issue("alice", store),
+                issue("bob", store),
+                issue("outsider", other),
+            )
+            assert client.get(path, headers=alice).json()["events"] == [
+                legacy,
+                event.feed_record(),
+            ]
+            assert client.get(path, headers=bob).status_code == 200
+            assert client.get(path, headers=outsider).status_code == 401
+            assert (
+                client.get(
+                    path.replace("team-one", "team-two"), headers=alice
+                ).status_code
+                == 403
+            )
+            with store.connect() as db:
+                db.execute("DELETE FROM ledger_reader_grant WHERE reader_id='alice'")
+            assert client.get("/v1/feeds", headers=alice).status_code == 401
+            assert client.get(path, headers=bob).status_code == 200
+        finally:
+            admin.execute(
+                sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema))
+            )

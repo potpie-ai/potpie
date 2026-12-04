@@ -7,6 +7,8 @@ import re
 import subprocess
 import shutil
 
+from run_bootstrap import wait_for_bootstrap
+
 HERE = Path(__file__).resolve().parent
 
 
@@ -17,6 +19,10 @@ def main():
     parser.add_argument("--routing-stack", default="potpie-ledger-staging-routing")
     parser.add_argument("--region", default="us-east-1")
     parser.add_argument("--recovery-hours", type=int, choices=range(1, 25), default=6)
+    parser.add_argument(
+        "--payload-keyring-arn",
+        help="Secrets Manager ARN, required on first encryption rollout",
+    )
     overflow = parser.add_mutually_exclusive_group()
     overflow.add_argument(
         "--with-overflow",
@@ -44,9 +50,8 @@ def main():
     cli = [executable, "--region", args.region, "--no-cli-pager"]
 
     def read(*cmd):
-        return json.loads(
-            subprocess.check_output([*cli, *cmd, "--output", "json"], text=True)  # noqa: S603 - argv only, fixed AWS subcommands
-        )
+        result = subprocess.check_output([*cli, *cmd, "--output", "json"], text=True)  # noqa: S603 - argv only, fixed AWS subcommands
+        return json.loads(result) if result.strip() else None
 
     def stack(name):
         res = read("cloudformation", "describe-stacks", "--stack-name", name)["Stacks"][
@@ -96,6 +101,10 @@ def main():
     ]
     if args.overflow is not None:
         params.append(f"EnableOverflow={args.overflow}")
+    if args.payload_keyring_arn:
+        params.append(f"PayloadKeyringSecret={args.payload_keyring_arn}")
+    elif not existing.get("PayloadKeyringSecret"):
+        parser.error("supply --payload-keyring-arn for the first encryption rollout")
     target = existing.get("TargetGroup")
     pause_params = None
     if target:
@@ -141,6 +150,37 @@ def main():
         deploy(args.routing_stack, "staging-routing.yaml", pause_params)
     try:
         deploy(args.stack, "staging.yaml", params)
+        settings, outputs = stack(args.stack)
+        cluster = settings["Cluster"]
+        network = {
+            "awsvpcConfiguration": {
+                "subnets": settings["PrivateSubnets"].split(","),
+                "securityGroups": [settings["TaskSecurityGroup"]],
+                "assignPublicIp": "DISABLED",
+            }
+        }
+        run = read(
+            "ecs",
+            "run-task",
+            "--cluster",
+            cluster,
+            "--launch-type",
+            "FARGATE",
+            "--task-definition",
+            outputs["MigrationTaskDefinition"],
+            "--network-configuration",
+            json.dumps(network),
+        )
+        if run.get("failures") or not run["tasks"]:
+            raise RuntimeError("could not start the ledger migration task")
+        final = wait_for_bootstrap(read, cluster, run["tasks"][0]["taskArn"])
+        if not any(
+            c.get("name") == "migrate" and c.get("exitCode") == 0
+            for c in final["containers"]
+        ):
+            raise RuntimeError(
+                "ledger migration failed, inspect the migration task logs before replay"
+            )
     finally:
         if pause_params:
             deploy(args.routing_stack, "staging-routing.yaml", ["PauseTraffic=false"])

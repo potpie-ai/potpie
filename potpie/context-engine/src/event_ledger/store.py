@@ -5,8 +5,8 @@ from dataclasses import dataclass
 import psycopg
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
-from psycopg.types.json import Jsonb
 from event_ledger.envelope import Envelope
+from event_ledger.payloads import payload_keys
 
 
 @dataclass(frozen=True)
@@ -44,6 +44,31 @@ ALTER TABLE ledger_binding ADD COLUMN IF NOT EXISTS grant_version bigint NOT NUL
 CREATE TABLE IF NOT EXISTS ledger_provider_quota (
     account_id text PRIMARY KEY, retry_at timestamptz NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ledger_reader_grant (
+    pot text NOT NULL, account_id text NOT NULL, source_id text NOT NULL,
+    reader_id text NOT NULL, token_sha256 bytea NOT NULL UNIQUE CHECK(octet_length(token_sha256)=32),
+    PRIMARY KEY(pot,account_id,source_id,reader_id),
+    FOREIGN KEY(pot,account_id,source_id) REFERENCES ledger_binding
+);
+ALTER TABLE ledger_event ALTER COLUMN event DROP NOT NULL;
+ALTER TABLE ledger_event ADD COLUMN IF NOT EXISTS payload_key_id text;
+ALTER TABLE ledger_event ADD COLUMN IF NOT EXISTS payload_ciphertext bytea;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='ledger_event'::regclass
+                   AND conname='ledger_event_sealed') THEN
+        ALTER TABLE ledger_event ADD CONSTRAINT ledger_event_sealed
+            CHECK (event IS NULL AND payload_key_id IS NOT NULL AND payload_ciphertext IS NOT NULL)
+            NOT VALID;
+    END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS ledger_event_legacy ON ledger_event (pot,account_id,source_id,position)
+    WHERE event IS NOT NULL;
+CREATE OR REPLACE VIEW ledger_capture_log AS
+    SELECT e.pot AS feed_id,e.account_id,e.source_id,e.position,e.event_id,
+           d.received_at,e.captured_at,e.captured_via
+    FROM ledger_event e LEFT JOIN ledger_delivery d
+      ON (e.pot,e.account_id,e.source_id,e.event_id)=(d.pot,d.account_id,d.source_id,d.delivery);
 """
 
 
@@ -63,7 +88,9 @@ class Store:
         )
 
     def migrate(self, *, managed_grant=None):
+        keys = payload_keys()
         with self.connect() as db:
+            db.execute("SET LOCAL statement_timeout = 0")
             db.execute("SELECT pg_advisory_xact_lock(40531562077233)")
             if managed_grant:
                 schema, role = map(sql.Identifier, managed_grant)
@@ -91,6 +118,46 @@ class Store:
                         "GRANT SELECT,INSERT,UPDATE ON ledger_provider_quota TO {}"
                     ).format(role)
                 )
+                db.execute(
+                    sql.SQL(
+                        "GRANT SELECT ON ledger_capture_log,ledger_reader_grant TO {}"
+                    ).format(role)
+                )
+        self._seal_history(keys)
+
+    def _seal_history(self, keys):
+        # Commit each historical record independently. A retry resumes from the partial index.
+        with self.connect() as db:
+            while True:
+                with db.transaction():
+                    old = db.execute(
+                        """SELECT pot,account_id,source_id,position,event_id,event FROM ledger_event
+                           WHERE event IS NOT NULL LIMIT 1 FOR UPDATE"""
+                    ).fetchone()
+                    if old is None:
+                        db.execute("SET LOCAL statement_timeout = 0")
+                        db.execute(
+                            "ALTER TABLE ledger_event VALIDATE CONSTRAINT ledger_event_sealed"
+                        )
+                        return
+                    *identity, record = old
+                    key_id, sealed = keys.seal(record, identity)
+                    db.execute(
+                        """UPDATE ledger_event SET event=NULL,payload_key_id=%s,payload_ciphertext=%s
+                           WHERE (pot,account_id,source_id,position,event_id)=(%s,%s,%s,%s,%s)""",
+                        (key_id, sealed, *identity),
+                    )
+
+    def allows_reader(self, token_hash):
+        with self.connect() as db:
+            return (
+                db.execute(
+                    """SELECT 1 FROM ledger_reader_grant
+                   WHERE (pot,account_id,source_id)=(%s,%s,%s) AND token_sha256=%s""",
+                    (*self.key, token_hash),
+                ).fetchone()
+                is not None
+            )
 
     def status(self):
         with self.connect() as db:
@@ -117,17 +184,20 @@ class Store:
             # Namespace v1 receipts so a redelivery of a legacy normalized row can preserve the raw body.
             key = envelope.event_id
             inserted = db.execute(
-                """INSERT INTO ledger_delivery (pot,account_id,source_id,delivery,event_id)
-                   VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING 1""",
-                (*self.key, key, key),
+                """INSERT INTO ledger_delivery (pot,account_id,source_id,delivery,event_id,received_at)
+                   VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING 1""",
+                (*self.key, key, key, envelope.received_at),
             ).fetchone()
             if not inserted:
                 return
             position = row[1] + 1
+            key_id, sealed = payload_keys().seal(
+                envelope.feed_record(), (*self.key, position, key)
+            )
             db.execute(
-                """INSERT INTO ledger_event (pot,account_id,source_id,position,event_id,event)
-                   VALUES (%s,%s,%s,%s,%s,%s)""",
-                (*self.key, position, key, Jsonb(envelope.feed_record())),
+                """INSERT INTO ledger_event (pot,account_id,source_id,position,event_id,payload_key_id,payload_ciphertext)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                (*self.key, position, key, key_id, sealed),
             )
             revoke = envelope.access == "revoke"
             db.execute(
@@ -160,21 +230,25 @@ class Store:
             # Select sizes before transferring bodies. A single oversized delivery must still move the cursor.
             rows = db.execute(
                 """WITH candidates AS MATERIALIZED (
-                     SELECT position, octet_length(event::text) AS bytes FROM ledger_event
+                     SELECT position, octet_length(payload_ciphertext) AS bytes FROM ledger_event
                      WHERE (pot,account_id,source_id)=(%s,%s,%s) AND position>%s
                      ORDER BY position LIMIT %s
                    ), budget AS (
                      SELECT position, row_number() OVER w AS n, sum(bytes) OVER w AS total
                      FROM candidates WINDOW w AS (ORDER BY position)
                    )
-                   SELECT e.position,e.event FROM budget b JOIN ledger_event e USING(position)
+                   SELECT e.position,e.event_id,e.payload_key_id,e.payload_ciphertext
+                   FROM budget b JOIN ledger_event e USING(position)
                    WHERE (e.pot,e.account_id,e.source_id)=(%s,%s,%s) AND (b.n=1 OR b.total<=2097152)
                    ORDER BY e.position""",
                 (*self.key, after, limit, *self.key),
             ).fetchall()
             cursor = rows[-1][0] if rows else after
             return {
-                "events": [event for _, event in rows],
+                "events": [
+                    payload_keys().open(key_id, sealed, (*self.key, position, event_id))
+                    for position, event_id, key_id, sealed in rows
+                ],
                 "next_cursor": str(cursor),
                 "has_more": cursor < row[1],
             }

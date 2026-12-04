@@ -1,5 +1,7 @@
 """Compose ingress and replay on the existing ECS task."""
 
+import os
+
 from event_ledger.app import build_app
 from event_ledger.managed import github_id, setting
 from event_ledger.store import Binding, Store
@@ -19,7 +21,11 @@ def configured_store(dsn=None):
 
 def create_app():
     binding, store = configured_store()
-    app = build_app(binding, store, setting("LEDGER_READ_TOKEN", "read_token"))
+    mode = os.environ.get("LEDGER_READER_AUTH", "pilot")
+    if mode not in {"pilot", "grants"}:
+        raise ValueError("unknown ledger reader authentication mode")
+    token = setting("LEDGER_READ_TOKEN", "read_token") if mode == "pilot" else None
+    app = build_app(binding, store, token)
     app.include_router(
         github_routes(
             binding,

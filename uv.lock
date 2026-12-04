@@ -2487,6 +2487,7 @@ ladybug = [
 ledger-aws = [
     { name = "awslambdaric", marker = "sys_platform == 'linux'" },
     { name = "boto3" },
+    { name = "cryptography" },
 ]
 ledger-github = [
     { name = "cryptography" },
@@ -2529,6 +2530,7 @@ requires-dist = [
     { name = "aiohttp", marker = "extra == 'hatchet'", specifier = ">=3.14.3" },
     { name = "awslambdaric", marker = "sys_platform == 'linux' and extra == 'ledger-aws'", specifier = ">=3.1" },
     { name = "boto3", marker = "extra == 'ledger-aws'", specifier = ">=1.40" },
+    { name = "cryptography", marker = "extra == 'ledger-aws'", specifier = ">=50.0.0" },
     { name = "cryptography", marker = "extra == 'ledger-github'", specifier = ">=50.0.0" },
     { name = "falkordb", marker = "extra == 'local'", specifier = ">=1.6.1" },
     { name = "falkordblite", marker = "(python_full_version >= '3.12' and platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and sys_platform == 'linux' and extra == 'local') or (python_full_version >= '3.12' and sys_platform != 'linux' and sys_platform != 'win32' and extra == 'local')", specifier = ">=0.10.0" },

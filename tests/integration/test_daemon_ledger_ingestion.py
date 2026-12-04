@@ -23,7 +23,7 @@ import uvicorn
     not os.getenv("POTPIE_TEST_LEDGER_DSN"), reason="requires disposable PostgreSQL"
 )
 def test_daemon_catches_up_without_a_follow_command(
-    short_socket_dir, tmp_path, monkeypatch
+    short_socket_dir, tmp_path, monkeypatch, ledger_keyring
 ):
     import psycopg
     import potpie

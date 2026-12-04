@@ -112,7 +112,7 @@ def provision(schema, database, host, admin, migration_dsn, runtime_dsn, ca_file
         for privileges, tables in [
             (
                 "SELECT",
-                "ledger_binding,ledger_delivery,ledger_event,ledger_provider_quota",
+                "ledger_binding,ledger_delivery,ledger_event,ledger_provider_quota,ledger_reader_grant,ledger_capture_log",
             ),
             ("INSERT", "ledger_delivery,ledger_event,ledger_provider_quota"),
             ("UPDATE", "ledger_binding,ledger_provider_quota"),

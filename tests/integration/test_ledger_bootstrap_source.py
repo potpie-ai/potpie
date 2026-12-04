@@ -31,3 +31,36 @@ def test_bootstrap_waits_through_waiter_timeout(monkeypatch):
     assert calls == ["wait", "describe-tasks", "wait", "describe-tasks"]
     assert stopped["lastStatus"] == "STOPPED"
     assert stopped["containers"][0]["exitCode"] == 7
+
+
+@pytest.mark.source_contract
+def test_managed_recovery_check_rejects_five_minutes_or_the_wrong_worker():
+    script = (
+        Path(__file__).resolve().parents[2]
+        / "deploy/github-ingestion/verify_managed.py"
+    )
+    check = runpy.run_path(str(script))["recovery_target"]
+    task = {"containerDefinitions": [{"name": "ledger", "command": ["collector"]}]}
+    target = {"Arn": "cluster", "EcsParameters": {"TaskCount": 1}}
+    schedule = {
+        "State": "ENABLED",
+        "ScheduleExpression": "rate(6 hours)",
+        "Target": target,
+    }
+    assert check(schedule, "cluster", task)
+    assert not check(
+        dict(schedule, ScheduleExpression="rate(5 minutes)"), "cluster", task
+    )
+    assert not check(dict(schedule, State="DISABLED"), "cluster", task)
+    assert not check(schedule, "another", task)
+    assert not check(
+        dict(
+            schedule,
+            Target={
+                **target,
+                "Input": '{"containerOverrides":[{"name":"ledger","command":["dispatcher"]}]}',
+            },
+        ),
+        "cluster",
+        task,
+    )
