@@ -10,7 +10,7 @@ import uvicorn
 from psycopg.conninfo import conninfo_to_dict
 
 from event_ledger.managed import database_dsn, database_schema, setting
-from event_ledger.service import configured_store
+from event_ledger.service import configured_store, enabled_providers
 
 
 def main():
@@ -40,8 +40,9 @@ def main():
                     raise ValueError(
                         "use separate runtime and migration database logins"
                     )
-                _, store = configured_store(admin_dsn)
-                store.migrate(managed_grant=(database_schema(), runtime_user))
+                for provider in enabled_providers():
+                    _, store = configured_store(admin_dsn, name=provider)
+                    store.migrate(managed_grant=(database_schema(), runtime_user))
             else:
                 if os.environ.get("DATABASE_SECRET_ARN") and not os.environ.get(
                     "DATABASE_URL"
@@ -49,8 +50,9 @@ def main():
                     raise ValueError(
                         "the managed migration requires DATABASE_ADMIN_SECRET_ARN"
                     )
-                _, store = configured_store()
-                store.migrate()
+                for provider in enabled_providers():
+                    _, store = configured_store(name=provider)
+                    store.migrate()
             return
         if args.command == "dispatcher":
             from event_ledger.dispatcher import run as dispatch
@@ -60,6 +62,8 @@ def main():
         if args.command in {"collector", "recover"}:
             from event_ledger.recovery import run
 
+            if "github" not in enabled_providers():
+                return
             binding, store = configured_store()
             run(
                 binding,

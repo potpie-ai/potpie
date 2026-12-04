@@ -11,6 +11,10 @@ def keypair():
     if cert or key or not os.getenv("DATABASE_SECRET_ARN"):
         raise ValueError("supply the target TLS certificate and key together")
 
+    return generate_keypair()
+
+
+def generate_keypair():
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec

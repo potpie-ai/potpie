@@ -97,7 +97,7 @@ Resources:
       Priority: !Ref PausePriority
       Conditions:
         - {Field: host-header, HostHeaderConfig: {Values: [!Ref LedgerHostname]}}
-        - {Field: path-pattern, PathPatternConfig: {Values: [/webhooks/github]}}
+        - {Field: path-pattern, PathPatternConfig: {Values: [/webhooks/github, /webhooks/slack, /webhooks/linear]}}
       Actions:
         - {Type: fixed-response, FixedResponseConfig: {StatusCode: '503', ContentType: text/plain}}
 Outputs:

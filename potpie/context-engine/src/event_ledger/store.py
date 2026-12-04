@@ -148,16 +148,13 @@ class Store:
                         (key_id, sealed, *identity),
                     )
 
-    def allows_reader(self, token_hash):
+    def reader_binding(self, token_hash):
         with self.connect() as db:
-            return (
-                db.execute(
-                    """SELECT 1 FROM ledger_reader_grant
-                   WHERE (pot,account_id,source_id)=(%s,%s,%s) AND token_sha256=%s""",
-                    (*self.key, token_hash),
-                ).fetchone()
-                is not None
-            )
+            row = db.execute(
+                "SELECT pot, account_id, source_id FROM ledger_reader_grant WHERE token_sha256=%s",
+                (token_hash,),
+            ).fetchone()
+            return Binding(*row) if row else None
 
     def status(self):
         with self.connect() as db:

@@ -48,16 +48,16 @@ def database_dsn(secret_arn):
     )
 
 
-@lru_cache(maxsize=1)
-def provider():
+@lru_cache(maxsize=3)
+def provider(name="github"):
     prefix = os.environ["PROVIDER_SECRET_PREFIX"].rstrip("/")
     if not prefix:
         raise ValueError("empty provider secret prefix")
-    return secret_json(prefix + "/github")
+    return secret_json(f"{prefix}/{name}")
 
 
-def setting(env_name, key):
-    value = os.environ.get(env_name) or provider()[key]
+def setting(env_name, key, name="github"):
+    value = os.environ.get(env_name) or provider(name)[key]
     if type(value) not in (str, int) or not str(value).strip():
         raise ValueError(f"missing required provider field {key}")
     return str(value)
