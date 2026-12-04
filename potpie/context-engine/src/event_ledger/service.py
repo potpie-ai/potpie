@@ -17,7 +17,6 @@ def configured_store():
 
 
 def create_app():
-
     binding, store = configured_store()
     app = build_app(binding, store, os.environ["LEDGER_READ_TOKEN"])
     app.include_router(
