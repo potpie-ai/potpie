@@ -1,4 +1,7 @@
-# Event Ledger staging
+---
+title: Event Ledger staging
+description: "Capture and replay provider deliveries with an ECS receiver, an SQS-triggered writer, and incident-driven recovery."
+---
 
 The Event Ledger captures signed deliveries for an authorized source and lets consumers replay them by cursor. The first ingress adapter handles one public GitHub repository. The first consumer is the Potpie daemon. The cloud image runs independently of Potpie and its graph engine. An installation can use the feed directly over HTTPS.
 
