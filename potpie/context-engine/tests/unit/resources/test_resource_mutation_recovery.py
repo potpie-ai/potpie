@@ -20,6 +20,10 @@ from potpie_context_engine.adapters.outbound.graph.backends.in_memory_backend im
 from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
     LocalJsonGraphPlanStore,
 )
+from potpie_context_engine.adapters.outbound.resources import local_resource_store
+from potpie_context_engine.adapters.outbound.resources.index import (
+    SqliteFtsResourceIndex,
+)
 from potpie_context_engine.adapters.outbound.resources.local_resource_store import (
     LocalResourceStore,
 )
@@ -239,6 +243,63 @@ def test_crash_after_resource_publication_still_reconciles_old_live_section(
         operation["op"] == "retract_claim"
         for operation in host.record(recovered).accepted_ops
     )
+
+
+@pytest.mark.parametrize("legacy_partial_publish", [False, True])
+def test_counter_write_failure_and_retry_keep_store_and_search_consistent(
+    tmp_path, monkeypatch, legacy_partial_publish
+):
+    store = LocalResourceStore(home=tmp_path)
+    index = SqliteFtsResourceIndex(home=tmp_path)
+    facade = ResourceFacade(store=store, index=index)
+    host = _Host(tmp_path, None, None, store, facade=facade)
+    _import(host, _source(host, "warehousebolt"))
+    replacement = _source(host, "warehousepin")
+    pot_root = store._pot_root(POT)
+
+    def fail_counter(*_args):
+        raise OSError("revision counter write failed")
+
+    swap = local_resource_store._swap_into_place
+
+    def publish_before_counter_failure(**kwargs):
+        # Recreate the on-disk state left by the old publication order.
+        swap(**kwargs)
+        local_resource_store._write_revision_counter(pot_root, DOC, 1)
+        fail_counter()
+
+    with monkeypatch.context() as patch:
+        if legacy_partial_publish:
+            patch.setattr(
+                local_resource_store, "_swap_into_place", publish_before_counter_failure
+            )
+        else:
+            patch.setattr(local_resource_store, "_write_revision_counter", fail_counter)
+        with pytest.raises(OSError, match="revision counter write failed"):
+            _import(host, replacement)
+
+    if legacy_partial_publish:
+        _assert_bytes(host, "warehousepin", revision=2)
+
+        def reject_swap(**_kwargs):
+            pytest.fail("retry should reuse the already published revision")
+
+        monkeypatch.setattr(local_resource_store, "_swap_into_place", reject_swap)
+    else:
+        _assert_bytes(host, "warehousebolt", revision=1)
+    assert index.search(pot_id=POT, query="warehousebolt").hits[0].revision == 1
+    assert not index.search(pot_id=POT, query="warehousepin").hits
+    assert local_resource_store._read_revision_counter(pot_root, DOC) == 1
+
+    recovered = _import(host, replacement)
+    assert recovered.manifest.revision == 2
+    assert local_resource_store._read_revision_counter(pot_root, DOC) == 2
+    assert index.search(pot_id=POT, query="warehousepin").hits[0].revision == 2
+    assert not index.search(pot_id=POT, query="warehousebolt").hits
+    original = store.get(
+        pot_id=POT, resource_id=f"potpie://res/{DOC}/warehousebolt/0000@rev1"
+    )
+    assert original.text == "warehousebolt revision 1"
 
 
 def test_reimport_after_delete_gets_a_distinct_delete_identity(host):

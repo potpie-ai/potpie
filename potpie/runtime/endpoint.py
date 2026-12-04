@@ -45,9 +45,11 @@ from potpie.runtime.operations import (
 )
 from potpie.runtime.protocol import (
     CONTROL_TICKET_OPERATIONS,
+    DEFAULT_MAX_REQUEST_BYTES,
     PROTOCOL_MAX_VERSION,
     PROTOCOL_MIN_VERSION,
     PROTOCOL_VERSION,
+    REQUEST_TOO_LARGE,
     DaemonBuild,
     DaemonInternalError,
     DaemonStatusRequest,
@@ -76,15 +78,11 @@ from potpie.runtime.resource_manager import (
 )
 from potpie_context_engine import Failure, Success
 
-#: The default request body limit, for the local daemon and managed hosts.
-DEFAULT_MAX_REQUEST_BYTES = 64 * 1024 * 1024
-
 #: The compatibility ticket a host that keeps no per-boot state answers with.
 #: The handshake result requires a non-empty ticket; this one authorizes
 #: nothing and is never checked.
 STATELESS_TICKET = "stateless"
 
-REQUEST_TOO_LARGE = "request_too_large"
 HOST_CONTROL_REFUSED = "host_control_refused"
 
 _ACTOR: ContextVar[AuthenticatedActor | None] = ContextVar(

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import click
@@ -469,11 +470,13 @@ def register(root: typer.Typer) -> None:
             cli_install = collect_cli_install_status()
             embedded_servers = _embedded_graph_servers(host.backend.profile)
             resources, resource_index = _resource_doctor_blocks(pot_id)
+            parser = _document_parser_report()
             emit(
                 {
                     "host": managed_host_report(),
                     "resources": resources,
                     "resource_index": resource_index,
+                    "document_parser": parser,
                     "daemon": daemon_status,
                     "embedded_graph_servers": embedded_servers,
                     "cli_install": cli_install,
@@ -521,6 +524,7 @@ def register(root: typer.Typer) -> None:
                     )
                     + "\n"
                     + _resource_doctor_human(resources, resource_index)
+                    + f"\n{_document_parser_human(parser)}"
                 ),
             )
 
@@ -689,6 +693,30 @@ def register(root: typer.Typer) -> None:
             emit(payload, human=human)
 
     root.add_typer(config_app, name="config")
+
+
+def _document_parser_report() -> dict:
+    try:
+        from potpie_parsing import document_formats, formats
+
+        return {
+            "version": version("potpie-parsing"),
+            "formats": document_formats(),
+            "registered_parsers": [
+                item for item in formats() if item["origin"] == "python"
+            ],
+        }
+    except (ImportError, PackageNotFoundError):
+        return {"version": None, "formats": []}
+
+
+def _document_parser_human(parser: dict) -> str:
+    if parser["version"] is None:
+        return "document parser (this machine): unavailable"
+    return (
+        f"document parser (this machine): {parser['version']} "
+        f"({', '.join(parser['formats'])})"
+    )
 
 
 def _resource_doctor_blocks(pot_id: str) -> tuple[dict, dict]:
@@ -1102,6 +1130,7 @@ def _managed_doctor(host) -> None:
     effective_current_repo_pot, default_pot_id = routing
     cli_install = collect_cli_install_status()
     resources, resource_index = _resource_doctor_blocks(pot_id)
+    parser = _document_parser_report()
     ledger, ledger_problem = _probe(lambda: get_ledger_service(host).status())
     profile = getattr(data_plane, "backend_profile", None)
     ready = bool(getattr(data_plane, "backend_ready", False)) if data_plane else None
@@ -1124,6 +1153,7 @@ def _managed_doctor(host) -> None:
             "host": report,
             "resources": resources,
             "resource_index": resource_index,
+            "document_parser": parser,
             "daemon": daemon_status,
             "embedded_graph_servers": None,
             "cli_install": cli_install,
@@ -1166,6 +1196,7 @@ def _managed_doctor(host) -> None:
             )
             + "\n"
             + _resource_doctor_human(resources, resource_index)
+            + f"\n{_document_parser_human(parser)}"
         ),
     )
 

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use potpie_parsing::WorkspaceWalkError;
 use rayon::prelude::*;
 use tree_sitter::{Language, Parser, Query, QueryCursor, StreamingIterator};
 
@@ -66,8 +67,8 @@ struct FileGraphData {
     references: Vec<(String, ReferenceRecord)>,
 }
 
-pub fn extract_graph(repo_dir: &str) -> GraphPayload {
-    let file_graphs = create_code_indexes(repo_dir)
+pub fn extract_graph(repo_dir: &str) -> Result<GraphPayload, WorkspaceWalkError> {
+    let file_graphs = create_code_indexes(repo_dir)?
         .into_par_iter()
         .with_min_len(16)
         .map(extract_file_graph)
@@ -194,13 +195,21 @@ pub fn extract_graph(repo_dir: &str) -> GraphPayload {
         }
     }
 
-    GraphPayload {
+    Ok(GraphPayload {
         nodes,
         relationships,
-    }
+    })
 }
 
 pub fn extract_tags(relative_path: &str, text: &str) -> Vec<TagPayload> {
+    extract_path_tags(relative_path, text, false)
+}
+
+pub(crate) fn definition_tags(relative_path: &str, text: &str) -> Vec<TagPayload> {
+    extract_path_tags(relative_path, text, true)
+}
+
+fn extract_path_tags(relative_path: &str, text: &str, definitions_only: bool) -> Vec<TagPayload> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -267,19 +276,60 @@ pub fn extract_tags(relative_path: &str, text: &str) -> Vec<TagPayload> {
                 }
             }
 
+            if definitions_only && kind != "def" {
+                continue;
+            }
+            let owner = if definitions_only {
+                query_match
+                    .captures
+                    .iter()
+                    .filter(|item| {
+                        query.capture_names()[item.index as usize].strip_prefix("definition.")
+                            == Some(tag_type)
+                            && item.node.start_byte() <= capture.node.start_byte()
+                            && item.node.end_byte() >= capture.node.end_byte()
+                    })
+                    .min_by_key(|item| item.node.end_byte() - item.node.start_byte())
+                    .map(|item| match (lang, tag_type) {
+                        ("c", "function") | ("cpp", "function" | "method") => {
+                            enclosing_function_definition(item.node).unwrap_or(item.node)
+                        }
+                        _ => item.node,
+                    })
+                    .unwrap_or(capture.node)
+            } else {
+                capture.node
+            };
             tags.push(TagPayload {
                 kind: kind.to_string(),
                 tag_type: tag_type.to_string(),
                 name: node_text,
-                line: capture.node.start_position().row as u32,
-                end_line: capture.node.end_position().row as u32,
-                byte_start: capture.node.start_byte(),
-                byte_end: capture.node.end_byte(),
+                line: owner.start_position().row as u32,
+                end_line: owner.end_position().row as u32,
+                byte_start: owner.start_byte(),
+                byte_end: owner.end_byte(),
             });
         }
     }
 
     tags
+}
+
+fn enclosing_function_definition(
+    mut declarator: tree_sitter::Node<'_>,
+) -> Option<tree_sitter::Node<'_>> {
+    // Follow only the defining declarator, so declarations inside a function
+    // keep their own outline range.
+    while let Some(parent) = declarator.parent() {
+        if parent.child_by_field_name("declarator") != Some(declarator) {
+            return None;
+        }
+        if parent.kind() == "function_definition" {
+            return Some(parent);
+        }
+        declarator = parent;
+    }
+    None
 }
 
 fn extract_file_graph(file: CodeFile) -> FileGraphData {
@@ -530,7 +580,7 @@ fn is_valid_reference_direction(source_id: &str, source_type: &str, target_type:
     source_type == "FILE" && target_type == "FUNCTION"
 }
 
-fn filename_to_lang(path: &str) -> Option<&'static str> {
+pub(crate) fn filename_to_lang(path: &str) -> Option<&'static str> {
     let extension = Path::new(path)
         .extension()
         .and_then(|ext| ext.to_str())?
@@ -625,6 +675,22 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn c_definition_ranges_include_bodies_and_keep_prototypes() {
+        let definition = "int calculate(int value) {\n    int nested(void);\n    return value;\n}";
+        let text = format!("int forward(int value);\n{definition}\n");
+        let tags = definition_tags("sample.c", &text);
+        for (name, expected, start, end) in [
+            ("forward", "forward(int value)", 0, 0),
+            ("calculate", definition, 1, 4),
+            ("nested", "nested(void)", 2, 2),
+        ] {
+            let tag = tags.iter().find(|tag| tag.name == name).unwrap();
+            assert_eq!(&text[tag.byte_start..tag.byte_end], expected);
+            assert_eq!((tag.line, tag.end_line), (start, end));
+        }
+    }
+
+    #[test]
     fn test_extract_graph() {
         let temp_dir = tempdir().expect("should create temp repo");
         let file_path = temp_dir.path().join("main.py");
@@ -635,7 +701,8 @@ mod tests {
         )
         .expect("should write fixture source file");
 
-        let graph = extract_graph(temp_dir.path().to_str().expect("temp path should be utf-8"));
+        let graph =
+            extract_graph(temp_dir.path().to_str().expect("temp path should be utf-8")).unwrap();
 
         assert_eq!(
             graph.nodes.len(),
@@ -692,7 +759,8 @@ mod tests {
         )
         .expect("should write main fixture source file");
 
-        let graph = extract_graph(temp_dir.path().to_str().expect("temp path should be utf-8"));
+        let graph =
+            extract_graph(temp_dir.path().to_str().expect("temp path should be utf-8")).unwrap();
 
         // We expect: 1 file node for main.py, 1 file node for helper.py,
         // 1 function node for bar (in main.py), 1 function node for foo (in helper.py)
@@ -766,7 +834,8 @@ mod tests {
         )
         .expect("should write main fixture source file");
 
-        let graph = extract_graph(temp_dir.path().to_str().expect("temp path should be utf-8"));
+        let graph =
+            extract_graph(temp_dir.path().to_str().expect("temp path should be utf-8")).unwrap();
 
         let references: Vec<_> = graph
             .relationships
@@ -810,7 +879,8 @@ mod tests {
         fs::write(lib_dir.join("helpers.py"), "def foo():\n    return 1\n")
             .expect("should write nested helper fixture source file");
 
-        let graph = extract_graph(temp_dir.path().to_str().expect("temp path should be utf-8"));
+        let graph =
+            extract_graph(temp_dir.path().to_str().expect("temp path should be utf-8")).unwrap();
 
         let node_ids: HashSet<_> = graph.nodes.iter().map(|node| node.id.as_str()).collect();
         assert!(
@@ -857,7 +927,8 @@ mod tests {
         )
         .expect("should write service fixture source file");
 
-        let graph = extract_graph(temp_dir.path().to_str().expect("temp path should be utf-8"));
+        let graph =
+            extract_graph(temp_dir.path().to_str().expect("temp path should be utf-8")).unwrap();
 
         assert!(
             graph.relationships.iter().any(|relationship| {

@@ -20,7 +20,7 @@ from pathlib import Path
 try:
     from packaging.requirements import InvalidRequirement, Requirement
     from packaging.specifiers import InvalidSpecifier, SpecifierSet
-    from packaging.tags import compatible_tags, cpython_tags
+    from packaging.tags import compatible_tags, cpython_tags, mac_platforms
     from packaging.utils import (
         InvalidWheelFilename,
         canonicalize_name,
@@ -36,6 +36,7 @@ except ImportError as exc:  # pragma: no cover - exercised in CI bootstrap failu
 ROOT = Path(__file__).resolve().parents[1]
 PYPI_BASE = "https://pypi.org/pypi"
 CONTEXT_ENGINE_NAME = "potpie-context-engine"
+PARSER_NAME = "potpie-parsing"
 NATIVE_FALKORDBLITE_NAME = "potpie-falkordblite"
 NATIVE_PYTHON_VERSIONS = ((3, 12), (3, 13), (3, 14))
 # Match the native builder and Bookworm install tests: glibc 2.36, Linux ARM64.
@@ -43,6 +44,7 @@ NATIVE_LINUX_PLATFORMS = [
     f"manylinux_2_{minor}_aarch64" for minor in range(36, 16, -1)
 ] + ["manylinux2014_aarch64"]
 PACKAGE_SOURCES = {
+    "parsing": ("potpie/parsing/pyproject.toml", PARSER_NAME),
     "context-engine": (
         "potpie/context-engine/pyproject.toml",
         CONTEXT_ENGINE_NAME,
@@ -50,6 +52,7 @@ PACKAGE_SOURCES = {
     "potpie": ("pyproject.toml", "potpie"),
 }
 PACKAGE_KEYS_BY_SCOPE = {
+    "parsing": ("parsing",),
     "all": ("context-engine", "potpie"),
     "context-engine": ("context-engine",),
     "potpie": ("potpie",),
@@ -173,7 +176,9 @@ def resolve_context_engine_version(
     packages: dict[str, PackageInfo],
 ) -> str:
     if "potpie" not in selected_keys:
-        return packages["context-engine"].version
+        return (
+            packages["context-engine"].version if "context-engine" in packages else ""
+        )
 
     potpie = packages["potpie"]
     pinned_version = exact_requirement_version(potpie, CONTEXT_ENGINE_NAME)
@@ -378,6 +383,69 @@ def validate_native_dependency_availability(
     validate_native_wheel_availability(version)
 
 
+def parser_wheel_gaps(version: str, files: list[dict]) -> list[str]:
+    platforms = {
+        **{
+            f"linux-{arch}": [
+                f"manylinux_2_{minor}_{arch}" for minor in range(28, 16, -1)
+            ]
+            + [f"manylinux2014_{arch}"]
+            for arch in ("x86_64", "aarch64")
+        },
+        **{
+            f"macos-{arch}": list(mac_platforms(version=(11, 0), arch=arch))
+            for arch in ("x86_64", "arm64")
+        },
+        "windows-amd64": ["win_amd64"],
+        "windows-arm64": ["win_arm64"],
+    }
+    wheels = []
+    for file in files:
+        if file.get("yanked") or file.get("packagetype") != "bdist_wheel":
+            continue
+        try:
+            name, actual_version, _, tags = parse_wheel_filename(file["filename"])
+            requires_python = SpecifierSet(file.get("requires_python") or "")
+        except (KeyError, InvalidWheelFilename, InvalidSpecifier):
+            continue
+        if name == PARSER_NAME and actual_version == Version(version):
+            wheels.append((tags, requires_python))
+
+    gaps = []
+    for target, target_platforms in platforms.items():
+        for python in NATIVE_PYTHON_VERSIONS:
+            label = ".".join(map(str, python))
+            compatible = set(cpython_tags(python, platforms=target_platforms))
+            if not any(
+                requires_python.contains(label) and compatible & tags
+                for tags, requires_python in wheels
+            ):
+                gaps.append(f"{target}/CPython {label}")
+    return gaps
+
+
+def validate_parser_dependency(selected_keys: set[str]) -> None:
+    consumers = selected_keys & {"potpie", "context-engine"}
+    if not consumers:
+        return
+    parser = pyproject_package("parsing")
+    for consumer in sorted(consumers):
+        requirement = package_requirement(consumer, PARSER_NAME)
+        if requirement.marker or not requirement.specifier.contains(
+            parser.parsed_version
+        ):
+            fail(
+                f"{consumer} must require {PARSER_NAME}=={parser.version} unconditionally"
+            )
+    gaps = parser_wheel_gaps(
+        parser.version, package_release_files(PARSER_NAME, parser.version)
+    )
+    if gaps:
+        fail(
+            f"publish {PARSER_NAME}=={parser.version} first; missing {', '.join(gaps)}"
+        )
+
+
 def validate_release_source() -> None:
     ref_type = os.getenv("GITHUB_REF_TYPE", "")
     ref_name = os.getenv("GITHUB_REF_NAME", "")
@@ -534,6 +602,7 @@ def main() -> int:
         context_engine_version,
     )
     validate_native_dependency_availability(selected_key_set, preexisting_packages)
+    validate_parser_dependency(selected_key_set)
     metadata_path = emit_metadata(
         args.output_dir,
         scope,

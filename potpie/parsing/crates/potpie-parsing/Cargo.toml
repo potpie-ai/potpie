@@ -1,0 +1,34 @@
+[package]
+name = "potpie-parsing"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+
+[features]
+default = ["documents"]
+documents = ["dep:anydoc", "dep:calamine", "dep:cfb", "dep:lopdf", "dep:pdf-inspector", "dep:percent-encoding", "dep:quick-xml", "dep:zip"]
+
+[dependencies]
+anydoc = { version = "=0.2.5", optional = true }
+calamine = { version = "=0.39.0", default-features = false, optional = true }
+cfb = { version = "0.14", optional = true }
+csv = "1.4"
+ignore = "0.4"
+lopdf = { version = "=0.45.0", default-features = false, optional = true }
+pdf-inspector = { version = "=1.27.1", default-features = false, optional = true }
+percent-encoding = { version = "2.3", optional = true }
+pulldown-cmark = { version = "0.13", default-features = false }
+quick-xml = { version = "0.41", optional = true }
+scraper = { version = "0.27", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+zip = { version = "9.5", default-features = false, features = ["deflate"], optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

@@ -24,6 +24,7 @@ pub struct ContentSearchResult {
 pub enum FffSearchError {
     WorkspaceNotFound { path: String },
     WorkspaceNotDirectory { path: String },
+    WorkspaceUnreadable { error: String },
     PathOutsideWorkspace { path: String },
 }
 
@@ -33,6 +34,9 @@ impl fmt::Display for FffSearchError {
             Self::WorkspaceNotFound { path } => write!(formatter, "workspace not found: {path}"),
             Self::WorkspaceNotDirectory { path } => {
                 write!(formatter, "workspace is not a directory: {path}")
+            }
+            Self::WorkspaceUnreadable { error } => {
+                write!(formatter, "cannot traverse workspace: {error}")
             }
             Self::PathOutsideWorkspace { path } => {
                 write!(formatter, "path outside workspace: {path}")

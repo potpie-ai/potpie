@@ -149,9 +149,16 @@ def select_wheel(artifacts: list[dict], package: str, python: str, target: str) 
 
     def compatible(tag: str) -> bool:
         implementation, abi, platform = tag.split("-")
-        if implementation not in {"py3", interpreter}:
-            return False
-        if abi not in {"none", interpreter}:
+        if abi == "abi3":
+            if not implementation.startswith("cp") or not implementation[2:].isdigit():
+                return False
+            minimum = implementation[2:]
+            if minimum[0] != interpreter[2] or int(minimum[1:]) > int(interpreter[3:]):
+                return False
+        elif implementation not in {"py3", interpreter} or abi not in {
+            "none",
+            interpreter,
+        }:
             return False
         if platform == "any":
             return True

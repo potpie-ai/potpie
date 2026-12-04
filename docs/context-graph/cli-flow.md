@@ -508,7 +508,9 @@ potpie cloud skills sync [--agent <id>]
 ## Resources (`commands/resource.py`)
 
 ```bash
-potpie resource import <dir> --doc <slug> [--source-ref <uri>] [--source-kind <fmt>] [--pot <ref>]
+potpie resource discover [<workspace>] [--limit 200]
+potpie resource parse <file> --out <dir> [--allow-degraded]
+potpie resource import <file-or-dir> --doc <slug> [--source-ref <uri>] [--source-kind <fmt>] [--allow-degraded] [--pot <ref>]
 potpie resource get    <id> [<id>...] [--with-neighbors] [--full] [--pot <ref>]
 potpie resource list   --doc <slug> [--section <slug>] [--limit 10] [--full] [--pot <ref>]
 potpie resource rm     <slug> [--confirm] [--pot <ref>]
@@ -517,10 +519,9 @@ potpie resource index  build [--doc <slug>] [--wait] [--pot <ref>]
 potpie resource index  rebuild [--doc <slug>] [--confirm] [--pot <ref>]
 ```
 
-Document payloads: the bytes the graph only points at. Each command is one typed
-engine operation, so the in-process runtime and the local daemon answer
-identically; the resource store in [architecture.md](./architecture.md) owns the data model, the
-retrieval index and the lifecycle.
+Document discovery and parsing run in the caller's process. Storage commands
+use the typed engine interface across in-process, daemon, and managed hosts.
+[Resource store](./architecture.md)
 
 The default `qdrant_hybrid` profile combines SQLite text search with a Qdrant
 service. Follow the
@@ -531,11 +532,18 @@ When the service is unavailable, retrieval stays lexical and `index status`
 reports the reason. Background retries resume publication from the cached
 embeddings when the service returns.
 
-- **`import`** reads the chunk directory an extraction script produced
-  (`<section>/<seq>.txt` plus `meta.json`) on the caller's side and ships its
-  contents, never a path. Bytes land first, then the `Document`/`DocumentSection`
-  structure goes to the graph through the semantic-mutation door. A re-import
-  publishes a new revision and keeps the prior ones.
+- **`parse`** prepares local Markdown, text, HTML, CSV, TSV, JSON Lines
+  (`.jsonl` and `.ndjson`), PDF, DOC/DOCX, PPT/PPTX,
+  XLS/XLSX/XLSB, ODT/ODS/ODP, RTF, and EPUB for review and section summaries.
+  The receipt reports the stored citation granularity. PDF uses page numbers,
+  PPTX uses slide labels. CSV, TSV, JSON Lines, and XLSX use row labels. The labels appear in
+  `resource list` alongside their revision-pinned IDs.
+  Documents from a Git checkout retain their source reference in `meta.json`.
+  A commit is cited when the parsed bytes match its blob.
+- **`import`** accepts a supported file or a prepared chunk directory and sends
+  the chunk contents to the selected engine. Changed content creates a new
+  revision. A PDF missing readable pages requires explicit `--allow-degraded`
+  before it can replace a stored document.
 - **`get`** resolves up to 128 `potpie://res/<doc>/<section>/<seq>[@rev<N>]` ids
   straight to file reads: no graph query, no embedding. `--with-neighbors` adds
   the chunks either side within the same section.

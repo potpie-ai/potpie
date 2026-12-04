@@ -1,7 +1,9 @@
 mod code_index;
+mod document;
+mod evidence;
 mod fff_search;
+mod file_type;
 mod git;
-mod parse;
 mod tag_extract;
 
 use pyo3::create_exception;
@@ -14,7 +16,6 @@ pub use fff_search::{
     IndexedFileContent, WorkspaceIndex,
 };
 pub use git::{bare_clone, list_files, FileEntry, GitError};
-pub use parse::{index, process_file};
 pub use tag_extract::{extract_graph, extract_tags};
 
 create_exception!(parsing_rs, GitRepositoryNotFoundError, PyException);
@@ -24,6 +25,15 @@ create_exception!(parsing_rs, GitParseError, PyException);
 #[pyo3::prelude::pymodule]
 mod parsing_rs {
     use pyo3::prelude::*;
+
+    #[pymodule_export]
+    use crate::document::{
+        document_formats, parse_bytes, parse_bytes_to_directory, parse_path, parse_path_with_spans,
+        parse_payload, parse_plugin_document, parse_to_directory, payload_sections, read_dir,
+        read_source_bytes, stage_plugin_document, ParseReceipt, ParsedDocument, ParsingError,
+    };
+    #[pymodule_export]
+    use crate::evidence::{discover_documents, find_symbols, outline, Symbol};
 
     #[pymodule_export]
     use super::GitParseError;
@@ -197,8 +207,9 @@ mod parsing_rs {
     }
 
     #[pyfunction]
-    fn extract_graph(repo_dir: &str) -> GraphPayload {
-        let internal = extract_graph_rs(repo_dir);
-        GraphPayload::from(internal)
+    fn extract_graph(repo_dir: &str) -> PyResult<GraphPayload> {
+        extract_graph_rs(repo_dir)
+            .map(GraphPayload::from)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
     }
 }

@@ -42,6 +42,12 @@ potpie pot default set --repo current <pot-id-or-alias>
 potpie --json source list
 potpie source add repo .
 potpie source add repo <owner/repo> --pot <pot>
+potpie resource discover .
+potpie resource parse <file> --out <dir>
+potpie resource import <file-or-dir> --doc <slug>
+potpie code outline <path>
+potpie code symbols <query>
+potpie code search <query>
 ```
 
 `login` takes flags, not a positional key. `potpie status` is the one health

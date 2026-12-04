@@ -1,0 +1,69 @@
+name: Build Potpie Parsing artifacts
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  wheels:
+    name: Build parsing wheel (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-latest, target: linux-x86_64, rust-target: x86_64-unknown-linux-gnu}
+          - {runner: ubuntu-24.04-arm, target: linux-aarch64, rust-target: aarch64-unknown-linux-gnu}
+          - {runner: windows-latest, target: windows-amd64}
+          - {runner: windows-11-arm, target: windows-arm64, architecture: arm64}
+          - {runner: macos-latest, target: macos-arm64}
+          - {runner: macos-15-intel, target: macos-x86_64}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          architecture: ${{ matrix.architecture }}
+      - uses: astral-sh/setup-uv@v4
+        with:
+          version: "0.10.7"
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          toolchain: stable
+      # Create dist as the runner so it can write manifest.json after the container build.
+      - name: Prepare the Linux artifact directory
+        if: runner.os == 'Linux'
+        run: mkdir -p dist/parsing
+      - name: Build the portable Linux wheel
+        if: runner.os == 'Linux'
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          command: build
+          target: ${{ matrix.rust-target }}
+          manylinux: '2_28'
+          args: >-
+            --release --locked --manifest-path potpie/parsing/Cargo.toml
+            --interpreter python3.13 --out dist/parsing
+      - name: Build the native macOS or Windows wheel
+        if: runner.os != 'Linux'
+        run: >-
+          uvx --from 'maturin>=1.13,<2' maturin build --release
+          --manifest-path potpie/parsing/Cargo.toml --interpreter python
+          --locked --out dist/parsing
+      - name: Build the source distribution once
+        if: matrix.target == 'linux-x86_64'
+        run: >-
+          uvx --from 'maturin>=1.13,<2' maturin sdist
+          --manifest-path potpie/parsing/Cargo.toml --out dist/parsing
+      - name: Record native artifact identity
+        run: python scripts/distribution_manifest.py create dist --commit "$GITHUB_SHA"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-parsing-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
