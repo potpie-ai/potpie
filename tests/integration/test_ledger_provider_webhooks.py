@@ -104,7 +104,7 @@ def test_slack_challenge_scope_and_secret_removal(callbacks):
         ).status_code
         == 200
     )
-    assert records[-1].access == "revoke"
+    assert (records[-1].access, records[-1].raw_payload) == ("revoke", "{}")
 
 
 def test_linear_signed_scope_and_delivery_identity(callbacks):

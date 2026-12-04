@@ -26,6 +26,35 @@ def event():
     }
 
 
+def test_revocations_from_an_older_ledger_keep_only_metadata_locally(tmp_path):
+    from contextlib import closing
+    import json
+
+    from event_ledger.envelope import Envelope
+    from potpie.runtime.ledger_follow import merge_from_envelope, publish_page
+
+    record = Envelope(
+        feed_id="f",
+        account_id="a",
+        source_id="s",
+        provider="github",
+        delivery_id="d",
+        event_type="pull_request",
+        access="revoke",
+        raw_payload="{}",
+    ).feed_record()
+    # An old server could return the original body. An existing journal could also contain it.
+    record["raw_payload"] = '{"private":"old contents"}'
+    page = {"events": [record], "next_cursor": "1", "has_more": False}
+    with closing(open_journal(tmp_path / "local.sqlite3")) as journal:
+        assert publish_page(
+            journal, page, "0", "s", pytest.fail, pytest.fail, feed_id="f"
+        ) == (0, False)
+        saved = json.loads(journal.execute("SELECT envelope FROM inbox").fetchone()[0])
+        assert saved["raw_payload"] == "{}" and saved["access"] == "revoke"
+    assert merge_from_envelope({**record, "raw_payload": "unreadable"}) is None
+
+
 def test_restart_reuses_saved_plan_and_rechecks_grant(tmp_path):
     permission = True
     positions, proposals, commits = [], [], []

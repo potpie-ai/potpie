@@ -52,6 +52,8 @@ Slack uses the signed event ID for deduplication. Linear uses the `Linear-Delive
 
 A version-1 event carries the feed, provider account and source IDs, provider, delivery ID, provider event type, receipt time, and the provider payload string. The Slack adapter removes the deprecated top-level verification token after signature verification and before enqueueing. The stable event ID derives from provider and delivery ID. SQS delivery order can differ from provider occurrence order. The cursor records database commit order. Before releasing a page, the API verifies that its positions follow the requested cursor consecutively. A gap returns HTTP 503 with no new cursor. The follower retries its saved position after the data is repaired. Consumers can page by count and the API also bounds page bytes, returning a large first event alone when necessary.
 
+Access revocations carry only envelope metadata and an empty JSON object in `raw_payload`. The signature check still covers the original request. For example, the first private push after a public GitHub repository changes visibility may revoke its feed, but its commit contents never enter the queue or S3. The updated writer strips bodies from older queued revocations. The API and follower also strip them on replay. Previously persisted ciphertext, backups and downloaded data have their existing retention periods.
+
 ### PostgreSQL schema
 
 The schema defaults to `potpie_ledger_staging`. The physical column `pot` holds the API's opaque `feed_id` for compatibility with earlier deployments. A hosted feed can have multiple authorized readers and each can target a different local pot. The triple `(pot, account_id, source_id)` identifies a stream. The migration in `event_ledger/store.py` defines the tables and validates encrypted historical rows.
@@ -201,3 +203,5 @@ python deploy/github-ingestion/upgrade_staging.py --image "$image_digest" --payl
 ```
 
 For the consumer, set the existing scoped `POTPIE_LEDGER_URL`, `POTPIE_LEDGER_TOKEN`, `LEDGER_POT_ID` and `LEDGER_SOURCE`. Start the Potpie daemon and use `potpie ledger progress --pot <pot> --source <source>`. One operator can grant several readers access to the same hosted feed. Set `POTPIE_LEDGER_FEED_ID` to that feed ID and `LEDGER_POT_ID` to the destination pot. The standalone `potpie ledger follow` and `potpie ledger progress` commands also accept `--feed <feed-id>`. Each feed, source and destination pot has its own SQLite cursor and ownership lock. When the feed ID defaults to the pot ID, the follower reuses its existing journal. Readers share storage only within the same authorized stream.
+
+If the GitHub App is reinstalled with a new installation ID, configure a new hosted feed ID and point the follower to it. PostgreSQL starts a new sequence for the new installation. Reusing the previous feed name and source would reuse the old SQLite checkpoint and could skip events.

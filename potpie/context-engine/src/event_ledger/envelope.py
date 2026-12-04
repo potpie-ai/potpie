@@ -4,15 +4,27 @@ import json
 from datetime import UTC, datetime
 from typing import Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 
 class ReplayGap(RuntimeError):
     """The retained event positions cannot satisfy a cursor read."""
 
 
+def redact_revocation(record):
+    """Revoking a stream requires only its routing and delivery metadata."""
+    if (
+        isinstance(record, dict)
+        and record.get("access") == "revoke"
+        and "raw_payload" in record
+    ):
+        return {**record, "raw_payload": "{}"}
+    return record
+
+
 class Envelope(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+    _redact_revocation = model_validator(mode="before")(redact_revocation)
 
     schema_version: Literal[1] = 1
     feed_id: str = Field(min_length=1)

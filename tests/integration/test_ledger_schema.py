@@ -263,3 +263,39 @@ def test_replay_gap_preserves_consumer_cursor_until_repair(
         )
         assert journal_cursor(local) == "3"
         assert local.execute("SELECT count(*) FROM inbox").fetchone() == (3,)
+
+
+def test_older_revocations_drop_provider_content_on_write_and_replay(store):
+    import json
+
+    from event_ledger.payloads import payload_keys
+    from event_ledger.transport import unpack
+
+    # An earlier receiver could have queued the signed body before access was revoked.
+    marker = webhook(store, "removed")
+    wire = {
+        **marker.model_dump(mode="json"),
+        "access": "revoke",
+        "raw_payload": '{"text":"restricted"}',
+    }
+    store.append_delivery(unpack(json.dumps(wire)))
+    keys = payload_keys()
+    identity = (*store.key, 1, marker.event_id)
+    with store.connect() as db:
+        key_id, ciphertext = db.execute(
+            "SELECT payload_key_id,payload_ciphertext FROM ledger_event"
+        ).fetchone()
+        record = keys.open(key_id, ciphertext, identity)
+        assert (record["access"], record["raw_payload"]) == ("revoke", "{}")
+        assert db.execute("SELECT active FROM ledger_binding").fetchone() == (False,)
+
+        # Model an already-encrypted historical row on a subsequently reauthorized feed.
+        old_key, old_ciphertext = keys.seal(
+            {**wire, "event_id": marker.event_id}, identity
+        )
+        db.execute(
+            "UPDATE ledger_event SET payload_key_id=%s,payload_ciphertext=%s",
+            (old_key, old_ciphertext),
+        )
+        db.execute("UPDATE ledger_binding SET active=true")
+    assert store.page(0, 1)["events"] == [record]

@@ -20,7 +20,16 @@ pytestmark = [
 ]
 
 
-def test_queued_receipts_scoped_replay_and_revocation(monkeypatch, caplog):
+@pytest.mark.parametrize(
+    ("kind", "revocation"),
+    [
+        ("installation", {"action": "suspend"}),
+        ("push", {"repository": {"id": 99, "private": True}}),
+    ],
+)
+def test_queued_receipts_scoped_replay_and_revocation(
+    monkeypatch, caplog, kind, revocation
+):
     import psycopg
     from event_ledger import writer
     from event_ledger.app import build_app
@@ -125,12 +134,15 @@ def test_queued_receipts_scoped_replay_and_revocation(monkeypatch, caplog):
         tail = client.get(path, params={"after": 1}, headers=headers).json()
         assert [e["event_type"] for e in tail["events"]] == ["issues"]
         assert client.get(path, params={"after": 9}, headers=headers).status_code == 409
-        assert (
-            post(
-                "installation", {"action": "suspend", "installation": {"id": 10}}
-            ).status_code
-            == 204
-        )
+        private_body = {
+            **revocation,
+            "installation": {"id": 10},
+            "internal": "restricted test content",
+        }
+        assert post(kind, private_body).status_code == 204
+        queued = json.loads(records[-1]["body"])
+        assert (queued["access"], queued["raw_payload"]) == ("revoke", "{}")
+        assert "restricted test content" not in records[-1]["body"]
         assert writer.handler({"Records": [records[-1]]}, None) == {
             "batchItemFailures": []
         }

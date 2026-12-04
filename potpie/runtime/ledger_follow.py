@@ -92,7 +92,11 @@ def merge_operation(event: dict, source: str) -> dict:
 
 def merge_from_envelope(record):
     """The first consumer projects public GitHub merges. Other deliveries stay in SQLite."""
-    if record["provider"] != "github" or record["event_type"] != "pull_request":
+    if (
+        record.get("access") == "revoke"
+        or record["provider"] != "github"
+        or record["event_type"] != "pull_request"
+    ):
         return None
     body = json.loads(record["raw_payload"])
     repo, pr = body.get("repository"), body.get("pull_request")
@@ -212,7 +216,7 @@ def publish_page(
                     raise ValueError("envelope does not belong to this stream")
                 db.execute(
                     "INSERT OR IGNORE INTO inbox(event_id,envelope) VALUES (?,?)",
-                    (key, json.dumps(event)),
+                    (key, json.dumps(envelope.feed_record())),
                 )
                 continue
             # Historical feeds contain product observations written by the original pilot.

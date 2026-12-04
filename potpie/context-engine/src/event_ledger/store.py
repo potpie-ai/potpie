@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import psycopg
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
-from event_ledger.envelope import Envelope, ReplayGap
+from event_ledger.envelope import Envelope, ReplayGap, redact_revocation
 from event_ledger.payloads import payload_keys
 
 
@@ -265,7 +265,11 @@ class Store:
                 raise ReplayGap("missing committed event position")
             return {
                 "events": [
-                    payload_keys().open(key_id, sealed, (*self.key, position, event_id))
+                    redact_revocation(
+                        payload_keys().open(
+                            key_id, sealed, (*self.key, position, event_id)
+                        )
+                    )
                     for position, event_id, key_id, sealed in rows
                 ],
                 "next_cursor": str(cursor),
