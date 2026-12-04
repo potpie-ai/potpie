@@ -27,7 +27,7 @@ Parameters:
   RepositoryId: {Type: String, AllowedPattern: '[1-9][0-9]*'}
   EnableService: {Type: String, Default: 'false', AllowedValues: ['false', 'true']}
   EnableCollector: {Type: String, Default: 'false', AllowedValues: ['false', 'true']}
-  EnableOverflow: {Type: String, Default: 'true', AllowedValues: ['true', 'false'], Description: Preserve deliveries which exceed the compressed SQS limit in temporary private S3}
+  EnableOverflow: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: Opt in to temporary private S3 for deliveries that exceed the compressed SQS limit}
   RecoveryHours: {Type: String, Default: '6', AllowedPattern: '([1-9]|1[0-9]|2[0-4])'}
   ExternalReceiverAlarmName: {Type: String, Default: '', Description: Existing external HTTPS availability alarm}
   LoadBalancerFullName: {Type: String, Default: '', Description: Existing ALB metric dimension app/name/id when routing is enabled}

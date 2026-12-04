@@ -3,6 +3,8 @@
 from dataclasses import dataclass
 
 import psycopg
+from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict
 from psycopg.types.json import Jsonb
 from event_ledger.envelope import Envelope
 
@@ -51,20 +53,44 @@ class Store:
         self.key = (binding.feed_id, binding.account, binding.source)
 
     def connect(self):
+        options = conninfo_to_dict(self.dsn).get("options", "")
         return psycopg.connect(
             self.dsn,
             connect_timeout=3,
-            options="-c statement_timeout=5000 -c lock_timeout=3000",
+            options=(
+                options + " -c statement_timeout=5000 -c lock_timeout=3000"
+            ).strip(),
         )
 
-    def migrate(self):
+    def migrate(self, *, managed_grant=None):
         with self.connect() as db:
             db.execute("SELECT pg_advisory_xact_lock(40531562077233)")
+            if managed_grant:
+                schema, role = map(sql.Identifier, managed_grant)
+                db.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(schema))
+                db.execute(sql.SQL("SET LOCAL search_path TO {}").format(schema))
             db.execute(DDL)
             db.execute(
                 "INSERT INTO ledger_binding (pot,account_id,source_id) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
                 self.key,
             )
+            if managed_grant:
+                db.execute(
+                    sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(schema, role)
+                )
+                db.execute(
+                    sql.SQL("GRANT SELECT,UPDATE ON ledger_binding TO {}").format(role)
+                )
+                db.execute(
+                    sql.SQL(
+                        "GRANT SELECT,INSERT ON ledger_delivery,ledger_event TO {}"
+                    ).format(role)
+                )
+                db.execute(
+                    sql.SQL(
+                        "GRANT SELECT,INSERT,UPDATE ON ledger_provider_quota TO {}"
+                    ).format(role)
+                )
 
     def status(self):
         with self.connect() as db:

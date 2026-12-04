@@ -99,15 +99,31 @@ def test_daemon_catches_up_without_a_follow_command(
     store.migrate()
     secret, reader = secrets.token_hex(32), secrets.token_hex(32)
     from event_ledger import writer
+    from event_ledger.dispatcher import dispatch_batch
     from event_ledger.receiver import github_routes
     from event_ledger.transport import QueueTransport
 
-    # Use a real SQS HTTP endpoint when supplied. CI exercises the same Lambda event contract in memory.
+    # Exercise the same dispatcher with a local queue or an SQS HTTP endpoint.
     records = []
 
     class Queue:
         def send_message(self, **kwargs):
-            records.append({"messageId": str(uuid4()), "body": kwargs["MessageBody"]})
+            ident = str(uuid4())
+            records.append(
+                {
+                    "MessageId": ident,
+                    "ReceiptHandle": ident,
+                    "Body": kwargs["MessageBody"],
+                }
+            )
+
+        def receive_message(self, **kwargs):
+            return {"Messages": records.copy()}
+
+        def delete_message(self, **kwargs):
+            records[:] = [
+                r for r in records if r["ReceiptHandle"] != kwargs["ReceiptHandle"]
+            ]
 
     queue = Queue()
     queue_url = "test"
@@ -184,19 +200,8 @@ def test_daemon_catches_up_without_a_follow_command(
                     == 204
                 )
         assert store.captured_position() == 0
-        if endpoint_url:
-            for _ in range(4):
-                page = queue.receive_message(
-                    QueueUrl=queue_url, MaxNumberOfMessages=10, WaitTimeSeconds=1
-                )
-                records.extend(
-                    {"messageId": m["MessageId"], "body": m["Body"]}
-                    for m in page.get("Messages", [])
-                )
-                if len(records) == 2:
-                    break
-        assert len(records) == 2
-        assert writer.handler({"Records": records}, None) == {"batchItemFailures": []}
+        dispatch_batch(queue, queue_url, threading.Event())
+        assert not records
         assert store.captured_position() == 1
         assert store.page(0, 10)["events"][0]["raw_payload"].encode() == body
         assert journal_progress(journal)["downloaded"] == 0

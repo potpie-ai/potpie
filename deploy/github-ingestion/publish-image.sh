@@ -24,10 +24,10 @@ else
 fi
 [[ $revision =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid source revision.' >&2; exit 1; }
 
-case "$(uname -m)" in
+case "${LEDGER_IMAGE_ARCH:-$(uname -m)}" in
     aarch64|arm64) cpu=arm64; ecs_arch=ARM64 ;;
     x86_64|amd64) cpu=amd64; ecs_arch=X86_64 ;;
-    *) echo 'Use an ARM64 or x86_64 build host.' >&2; exit 1 ;;
+    *) echo 'Choose amd64 or arm64 with LEDGER_IMAGE_ARCH.' >&2; exit 1 ;;
 esac
 tag="git-$revision-$cpu"
 image_id_args=(--region "$region" --registry-id "$account" --repository-name "$repository" --image-ids "imageTag=$tag")
@@ -46,7 +46,7 @@ lookup_digest() {
 
 build_context() {
     local -a inputs
-    inputs=(deploy/github-ingestion/Dockerfile pyproject.toml uv.lock
+    inputs=(deploy/github-ingestion/Dockerfile deploy/github-ingestion/rds-us-east-1-bundle.crt pyproject.toml uv.lock
         potpie/context-engine/pyproject.toml potpie/integrations/pyproject.toml
         potpie/parsing/pyproject.toml scripts/packaging/falkordblite/pyproject.toml
         potpie/context-engine/src/event_ledger)

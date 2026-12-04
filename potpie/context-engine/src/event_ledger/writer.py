@@ -1,4 +1,4 @@
-"""SQS-triggered Lambda. Return only failed message IDs for independent retries."""
+"""Persist one SQS delivery. The ECS dispatcher and standalone Lambda share this code."""
 
 from functools import lru_cache
 import json
@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from event_ledger.transport import aws_client, unpack
+from event_ledger.transport import aws_client, overflow_bucket, unpack
 from event_ledger.store import Binding, Store
 
 logger = logging.getLogger(__name__)
@@ -15,6 +15,12 @@ logger = logging.getLogger(__name__)
 
 @lru_cache(maxsize=1)
 def runtime_dsn():
+    if dsn := os.environ.get("DATABASE_URL"):
+        return dsn
+    if secret := os.environ.get("DATABASE_SECRET_ARN"):
+        from event_ledger.managed import database_dsn
+
+        return database_dsn(secret)
     import boto3
     from botocore.config import Config
 
@@ -62,18 +68,16 @@ def overflow_client():
     return aws_client("s3")
 
 
+def write_message(body):
+    bucket = overflow_bucket()
+    persist(unpack(body, bucket=bucket, s3=overflow_client() if bucket else None))
+
+
 def handler(event, context):
     failures = []
     for record in event["Records"]:
         try:
-            bucket = os.environ.get("LEDGER_OVERFLOW_BUCKET")
-            persist(
-                unpack(
-                    record["body"],
-                    bucket=bucket,
-                    s3=overflow_client() if bucket else None,
-                )
-            )
+            write_message(record["body"])
         except Exception as exc:
             logger.warning(
                 "Ledger write failed (%s), message %s",

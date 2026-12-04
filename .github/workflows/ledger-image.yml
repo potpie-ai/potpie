@@ -1,0 +1,55 @@
+name: Event Ledger image
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/ledger-image.yml'
+      - 'deploy/github-ingestion/Dockerfile'
+      - 'deploy/github-ingestion/rds-us-east-1-bundle.crt'
+      - 'potpie/context-engine/src/event_ledger/**'
+      - '**/pyproject.toml'
+      - 'uv.lock'
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: AMD64 image and HTTPS health
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build the managed ECS runtime
+        run: |
+          docker build --platform linux/amd64 --file deploy/github-ingestion/Dockerfile --tag ledger-smoke .
+          test "$(docker image inspect ledger-smoke --format '{{.Architecture}}')" = amd64
+          docker run --rm ledger-smoke --help | grep -F dispatcher
+          docker run --rm --entrypoint /opt/ledger/bin/python ledger-smoke -c 'import ssl, os; from event_ledger import dispatcher; assert ssl.create_default_context(cafile=os.environ["PGSSLROOTCERT"]).get_ca_certs()'
+      - name: Check the container HTTPS endpoint
+        shell: bash
+        run: |
+          set -euo pipefail
+          tls_dir=$(mktemp -d)
+          trap 'docker rm -f ledger-api >/dev/null 2>&1 || true; rm -rf "$tls_dir"' EXIT
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+            -addext subjectAltName=DNS:localhost -keyout "$tls_dir/key" -out "$tls_dir/cert" 2>/dev/null
+          export LEDGER_TLS_CERT_PEM LEDGER_TLS_KEY_PEM
+          LEDGER_TLS_CERT_PEM=$(cat "$tls_dir/cert")
+          LEDGER_TLS_KEY_PEM=$(cat "$tls_dir/key")
+          docker run -d --name ledger-api \
+            -e LEDGER_TLS_CERT_PEM -e LEDGER_TLS_KEY_PEM \
+            -e LEDGER_FEED_ID=smoke -e LEDGER_ACCOUNT_ID=github:1 -e LEDGER_SOURCE_ID=github:2 \
+            -e LEDGER_READ_TOKEN=local-smoke -e GITHUB_WEBHOOK_SECRET=local-signature \
+            -e DATABASE_URL=postgresql://localhost/ledger -e AWS_DEFAULT_REGION=us-east-1 \
+            -e AWS_EC2_METADATA_DISABLED=true -e SQS_QUEUE_URL=http://localhost/queue ledger-smoke api
+          for attempt in {1..20}; do
+            if docker exec ledger-api /opt/ledger/bin/python -c 'import os, ssl, urllib.request; c=ssl.create_default_context(cadata=os.environ["LEDGER_TLS_CERT_PEM"]); assert urllib.request.urlopen("https://localhost:8443/healthz", context=c, timeout=2).status == 200' 2>/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs ledger-api
+          exit 1

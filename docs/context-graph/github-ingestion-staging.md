@@ -1,6 +1,6 @@
 ---
 title: Event Ledger staging
-description: "Capture and replay provider deliveries with an ECS receiver, an SQS-triggered writer, and incident-driven recovery."
+description: "Capture and replay provider deliveries with an ECS receiver, an ECS queue writer, and incident-driven recovery."
 ---
 
 The Event Ledger captures signed deliveries for an authorized source and lets consumers replay them by cursor. The first ingress adapter handles one public GitHub repository. The first consumer is the Potpie daemon. The cloud image runs independently of Potpie and its graph engine. An installation can use the feed directly over HTTPS.
@@ -9,9 +9,8 @@ The Event Ledger captures signed deliveries for an authorized source and lets co
 flowchart LR
   GH[GitHub App] -->|signed HTTPS POST| RX[ECS receiver]
   RX -->|SendMessage| Q[(SQS)]
-  RX -.->|oversized body only| S3[(Private S3)]
-  Q -->|SQS event source mapping| W[Event Writer Lambda]
-  W -.->|verify referenced bytes| S3
+  Q -->|long poll| W["Our Event Writer · ECS dispatcher"]
+  Q -.->|Repeated failures| DLQ[(Dead-letter queue)]
   W -->|TLS transaction| DB[(Existing RDS PostgreSQL)]
   DB --> API[ECS Ledger API]
   API -->|scoped HTTPS cursor page| J[(Consumer SQLite)]
@@ -25,9 +24,11 @@ flowchart LR
 
 1. GitHub posts to `/webhooks/github`. The receiver checks the HMAC over the original bytes and checks the installation and public repository against its trusted binding. Every subscribed repository event type can enter the feed. Signed installation and repository access changes are handled separately.
 2. The receiver returns HTTP 204 after SQS accepts the envelope. A queue failure returns 503. A delivery with a bad signature returns 401. Delivery bodies and authorization headers stay out of logs.
-3. The **Event Writer Lambda** is required for SQS deliveries to reach the feed. Its SQS trigger invokes it with up to five messages per batch and at most four concurrent batches. For each authorized event, one PostgreSQL transaction locks the binding, deduplicates the provider delivery ID, stores the envelope including the original UTF-8 JSON, and advances the feed position. A retry after commit adds no row. The Lambda response names individual failed messages for retry. SQS retains the main queue for four days and moves repeatedly failing messages to a 14-day dead-letter queue after five receives.
+3. **The ECS dispatcher is our Event Writer.** It long-polls the ingress queue for up to 20 seconds and receives up to five messages. It validates the envelope and commits each authorized event, delivery receipt and feed position in one PostgreSQL transaction. It deletes that message from SQS only after commit. A crash between commit and deletion causes a replay that adds zero rows. Unacknowledged messages become visible again, and the queue’s redrive policy handles repeated failures.
 4. A consumer authenticates with its scoped reader token, discovers its feed, and requests events after its saved cursor. Potpie stores the whole page and its cursor together in local SQLite **before** interpreting any events. Its current projector recognizes public GitHub merges. It keeps other event types in the local inbox. Different deliveries about the same merge produce one verified graph fact.
 5. A powered-off laptop accumulates no local writes. The hosted services continue to accept deliveries. When the daemon is running again, it pulls successive pages immediately until caught up. Empty reads back off from about 30 seconds to five minutes with jitter. SSE is an optional future wake-up hint. All correctness and recovery work through cursor pull.
+
+The DevOps-managed release runs one writer implementation in the ECS dispatcher service. AWS hosts the service, and our Python code owns queue polling, acknowledgement and database persistence. The collector is a separate one-shot ECS task for provider recovery. Only the local Potpie follower writes to the graph.
 
 The receiver and API share one existing ECS task to keep the pilot small. The API implements bearer authentication, scoped feed discovery, cursor reads and cursor status. GitHub verification belongs to the ingress adapter. The graph projection lives in the consumer.
 
@@ -39,11 +40,17 @@ A version-1 event carries the feed, provider account and source IDs, provider, d
 
 The pilot uses a scoped token per deployed binding. A committed access-revocation event closes reads for that binding. Revocation delivery is asynchronous, so queue lag and dead letters matter for access changes as well as freshness. Previously downloaded local copies follow the consumer's own retention policy.
 
-The test payload for sandbox PR #3 was **26.3 KiB**. A GitHub push can include up to 2,048 commits, and GitHub allows webhook payloads up to 25 MB. The receiver first tries one SQS message. If needed it compresses the body without changing the original bytes. If the packed message still exceeds 1 MiB, it writes the body to private, encrypted S3 and queues a small reference. The writer checks the expected length and SHA-256 before committing to PostgreSQL. S3 objects expire after 21 days so a queue retry or DLQ redrive can read the same bytes. A failed S3 write or queue send returns 503. With `EnableOverflow=false`, the stack omits S3 and returns 413 for bodies that still exceed the queue limit. [GitHub payload limits](https://docs.github.com/en/webhooks/webhook-events-and-payloads) · [SQS message limits](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html)
+### Oversized deliveries and optional S3
+
+S3 overflow is off by default. The managed deployment can supply `PAYLOAD_S3_BUCKET` before enabling it. The receiver tries the original envelope, then lossless compression. Both are measured against SQS’s 1 MiB limit **including encoding and metadata**. If neither fits, the receiver returns **HTTP 413** and logs `ledger_payload_too_large_for_queue`. That event never enters SQS, the DLQ, or the feed. Our sandbox merge fixture was 26.3 KiB. Large pushes can exceed the limit. [SQS message limits](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html) · [GitHub payload limits](https://docs.github.com/en/webhooks/webhook-events-and-payloads)
+
+To accept larger deliveries in the managed environment, grant the receiver write access and the dispatcher read access on the existing private bucket’s `overflow/v1/` prefix. Confirm encryption, blocked public access, and retention covering both queue retries and DLQ redrive (21 days in the standalone template). Set `LEDGER_ENABLE_OVERFLOW=true` on both services. Roll out the reader-capable dispatcher first, then enable the receiver. An independent CloudFormation installation can opt in using `EnableOverflow=true` or the helper’s `--with-overflow` flag. The receiver uploads the body and queues a reference. The writer verifies its byte count and SHA-256 before committing the original payload. The feed API, clients and database schema stay the same.
+
+After enabling S3, request provider redelivery for recent 413s while the original deliveries are still available. Enabling it alone cannot restore a rejected body. A retry during which the event still exceeds the configured limit will fail again. Before intentionally disabling overflow, finish processing or redriving queued S3 references, including those in the DLQ.
 
 ## Recovery and the six-hour interval
 
-The migration removes the continuously running collector service. EventBridge Scheduler launches one short-lived ECS task at `rate(6 hours)`. The same task can run on a receiver crash, an enqueue-error spike, or a receiver-health alarm and its recovery. With the ALB dimensions configured, two unhealthy one-minute intervals or three target 5xx responses in five minutes trigger recovery. An optional existing external HTTPS alarm can cover public DNS and TLS. An advisory lock coalesces overlapping runs for a binding.
+Configure EventBridge Scheduler to launch one short-lived ECS collector at `rate(6 hours)`. The managed schedule and alarm wiring need verification after activation. The same task can run on a receiver crash, an enqueue-error spike, or a receiver-health alarm and its recovery. With the ALB dimensions configured, two unhealthy one-minute intervals or three target 5xx responses in five minutes trigger recovery. An optional existing external HTTPS alarm can cover public DNS and TLS. An advisory lock coalesces overlapping runs for a binding.
 
 The GitHub adapter pages the App’s delivery history, selects failures for the configured source, skips deliveries with a successful attempt or a pending latest attempt, and requests redelivery of the latest failed attempt for each GUID. Redelivery comes back through the normal signed webhook path. A provider rate limit is recorded in PostgreSQL and respected by subsequent runs. The worker exits after each pass. Subscription gaps, events before connection, and failures that age out of GitHub’s available history require a provider-specific backfill outside this delivery-recovery contract. [GitHub failed delivery handling](https://docs.github.com/en/webhooks/using-webhooks/automatically-redelivering-failed-deliveries-for-a-github-app-webhook) · [GitHub delivery history](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/viewing-webhook-deliveries)
 
@@ -51,17 +58,31 @@ In 30 days, five-minute scheduling means **8,640 starts** and six-hour schedulin
 
 | Read in CloudWatch | Decision it informs |
 | --- | --- |
-| SQS `NumberOfMessagesSent`, `ApproximateAgeOfOldestMessage`, DLQ depth and Lambda errors | Whether ingress and persistence keep up, including bursts |
-| SQS `SentMessageSize` and the receiver log `ledger_payload_overflow` | Frequency of packed deliveries exceeding 1 MiB, without logging their contents |
+| SQS `NumberOfMessagesSent`, `ApproximateAgeOfOldestMessage`, DLQ depth and dispatcher write errors | Whether ingress and persistence keep up, including bursts |
+| Receiver logs `ledger_payload_too_large_for_queue` and `ledger_payload_overflow` | Count rejected oversized deliveries before S3 is enabled and accepted overflow deliveries afterwards |
 | Recovery log `ledger_recovery` with pages, scoped attempts, distinct deliveries, redelivery requests and request errors | How often a safety scan actually repairs a delivery and how many GitHub calls it costs |
 | Outage duration, time to replay, and age of oldest failed provider delivery | Whether enough margin remains inside GitHub’s three-day window |
 | `RecoveryStale` and `DeadLetterAlarm` | An operator should inspect the worker or redrive failed queue messages after fixing the cause |
 
 A successful ECS task launch confirms dispatch. The `ledger_recovery_succeeded` log confirms the worker finished its pass. `RecoveryHours` accepts whole hours from 1 through 24. [EventBridge scheduling](https://docs.aws.amazon.com/scheduler/latest/UserGuide/schedule-types.html) · [Lambda partial batch retries](https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-errorhandling.html)
 
-## Deploy on the existing AWS resources
+## DevOps-managed ECS release
 
-Reuse the staging CloudFormation stack, ECS cluster, ALB, ECR repository, private subnets, security groups, RDS instance and existing Secrets Manager values. The template adds the delivery queue, DLQ, Event Writer Lambda and its SQS trigger, recovery schedule, alarm rules, scoped roles and an optional private overflow bucket. The receiver gets SQS send access. The writer gets queue-consumer access and access to the runtime database secret and CA. ECS injects the webhook secret and scoped reader token.
+Use the existing ECS cluster, ECR repository, RDS database, queue and supplied bucket. On first activation, DevOps creates the API and dispatcher services and the collector schedule. Run `migrate` once before accepting traffic. The dispatcher is the sole queue consumer for this environment. Deploying the standalone Lambda stack into this path would create a second consumer and duplicate infrastructure.
+
+| Managed release contract | Integration point |
+| --- | --- |
+| GitHub Actions environment and deploy role | Publish from the authorized upstream environment using GitHub OIDC. Keep account-specific resource identifiers in environment variables. |
+| Image and API | Build for `linux/amd64` (`LEDGER_IMAGE_ARCH=amd64` in the publish helper). `api` runs the receiver and feed API over HTTPS on port 8443. Check `GET /healthz` for HTTP 200. The managed API generates its own temporary target certificate inside the container unless a certificate and key are injected. |
+| Collector and dispatcher | `collector` runs one recovery pass and exits. `dispatcher` runs our SQS-to-RDS writer continuously. It exits on ECS termination, finishes an in-flight write, and leaves outstanding messages available for retry. |
+| Database and secrets | The handoff supplies `PGHOST`, `PGPORT`, `PGDATABASE`, `PGSSLMODE=verify-full` and secret ARNs. The image includes the public RDS us-east-1 CA bundle from the [AWS trust store](https://truststore.pki.rds.amazonaws.com/us-east-1/us-east-1-bundle.pem). Populate the runtime and migration secrets with `username` and `password` for separate existing database logins (a `dsn` containing those fields is also supported). Only `migrate` reads `DATABASE_ADMIN_SECRET_ARN`. It creates or upgrades the dedicated schema and grants table access to the runtime role. `LEDGER_DB_SCHEMA` defaults to `potpie_ledger_staging`; preserve the existing schema on upgrade. |
+| Queue and bucket | The receiver accepts `SQS_QUEUE_URL`. A supplied `PAYLOAD_S3_BUCKET` identifies a bucket available for later use. Set `LEDGER_ENABLE_OVERFLOW=true` on the receiver and writer to opt in using that bucket. Confirm the DLQ redrive policy and the collector interval on the managed resources. |
+
+For the single-source pilot, store a JSON object at `<PROVIDER_SECRET_PREFIX>/github` (one slash). Its keys are `feed_id`, `installation_id`, `repository_id`, `app_id`, `private_key`, `webhook_secret`, and `read_token`. Existing explicit task settings still work. For an operator-managed target certificate, inject both `LEDGER_TLS_CERT_PEM` and `LEDGER_TLS_KEY_PEM`. Otherwise the managed API generates an ephemeral self-signed keypair per task in its private temporary directory. Restrict port 8443 to the ALB security group. The ALB supports self-signed certificates on HTTPS targets. [AWS target group routing](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-target-groups.html#target-group-routing-configuration) Verify the public HTTPS hostname and matching listener certificate. Having the AWS resource names alone does not establish a working delivery. Verify a signed delivery, its committed feed position, and a local follower replay.
+
+## Alternative deployment with the standalone CloudFormation stack
+
+For an independent installation that uses Lambda as the writer, reuse the staging CloudFormation stack, ECS cluster, ALB, ECR repository, private subnets, security groups, RDS instance and existing Secrets Manager values. The template adds the delivery queue, DLQ, Event Writer Lambda and its SQS trigger, recovery schedule, alarm rules, scoped roles and an optional private overflow bucket. The receiver gets SQS send access. The writer gets queue-consumer access and access to the runtime database secret and CA. ECS injects the webhook secret and scoped reader token.
 
 **Where to find the writer.** In CloudFormation, the staging stack’s `WriterFunction` output gives the function name to open in the Lambda console. The stack creates the function as `Writer` and its SQS trigger as `WriterSubscription`. The function reuses the ECS image with the handler `event_ledger.writer.handler`. The trigger is enabled when `EnableService=true`, independently of the recovery schedule. If the trigger is disabled, the receiver can still acknowledge an authorized delivery after enqueueing it, but the new event becomes available through the Ledger API only after the writer commits it.
 
@@ -71,7 +92,7 @@ Reuse the staging CloudFormation stack, ECS cluster, ALB, ECR repository, privat
 4. The private subnets must reach SQS, Secrets Manager, S3 when overflow is enabled, the existing RDS server over TLS, and GitHub from the recovery task. The existing runtime secret contains separate `dsn` and `ca` JSON fields as used by the ECS task definition. A fresh installation provisions the restricted schema with `run_bootstrap.py` and runs the `MigrationTaskDefinition` once before enabling consumers. An existing pilot with the previous grant and receipt tables can upgrade in place. Historical normalized rows stay readable.
 5. Confirm the writer event source mapping is enabled and the ECS receiver target is healthy. Restore the dedicated route, run the recovery task once or wait for the health recovery edge, and verify a real delivery gets HTTP 204. With the local daemon stopped, check that the scoped API cursor advances. Start the daemon and query the local graph for the same PR citation. Inspect the DLQ and recovery completion log independently.
 
-The upgrade helper verifies the AWS account, region and existing ECR repository. It discovers the current ALB dimensions, preserves the stack parameters, and previews the change set by default. Passing `--apply` performs the update. On a routed pilot it temporarily returns 503 only on the dedicated webhook path, then restores its previous routing state.
+The upgrade helper verifies the AWS account, region and existing ECR repository. It discovers the current ALB dimensions, preserves the stack parameters, and previews the change set by default. Omitting the overflow flags preserves an existing stack’s setting and uses the disabled default when the option is new. Passing `--apply` performs the update. On a routed pilot it temporarily returns 503 only on the dedicated webhook path, then restores its previous routing state.
 
 ```sh
 python deploy/github-ingestion/upgrade_staging.py --image "$image_digest"

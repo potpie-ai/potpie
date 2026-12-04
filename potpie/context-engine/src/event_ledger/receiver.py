@@ -92,6 +92,7 @@ def github_routes(binding, secret, send):
         try:
             await run_in_threadpool(send, envelope)
         except PayloadTooLarge as exc:
+            logging.getLogger(__name__).warning("ledger_payload_too_large_for_queue")
             raise HTTPException(
                 413, "delivery exceeds configured queue transport limit"
             ) from exc

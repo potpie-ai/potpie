@@ -17,7 +17,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_queued_receipts_scoped_replay_and_revocation(monkeypatch):
+def test_queued_receipts_scoped_replay_and_revocation(monkeypatch, caplog):
     import psycopg
     from event_ledger import writer
     from event_ledger.app import build_app
@@ -86,6 +86,9 @@ def test_queued_receipts_scoped_replay_and_revocation(monkeypatch):
             ).status_code
             == 204
         )
+        oversized = dict(body, contents=secrets.token_urlsafe(1_100_000))
+        assert post("push", oversized).status_code == 413
+        assert "ledger_payload_too_large_for_queue" in caplog.text
         assert records == []
         queue.available = False
         assert post("issues", body).status_code == 503
@@ -188,3 +191,97 @@ def test_other_provider_feed_and_bounded_raw_pages():
                     ),
                     (binding.feed_id,),
                 )
+
+
+def test_managed_migration_and_dispatch_retry(monkeypatch):
+    import threading
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import conninfo_to_dict
+    from event_ledger import dispatcher, managed, writer
+    from event_ledger.envelope import Envelope
+    from event_ledger.store import Binding, Store
+
+    from event_ledger.__main__ import main
+    import sys
+
+    dsn = os.environ["POTPIE_TEST_LEDGER_DSN"]
+    params = conninfo_to_dict(dsn)
+    schema, role = "ledger_" + uuid4().hex, "worker_" + uuid4().hex
+    binding = Binding("pilot", "github:10", "github:99")
+    for key, value in {
+        "PGHOST": params["host"],
+        "PGPORT": "5432",
+        "PGDATABASE": "postgres",
+        "LEDGER_DB_SCHEMA": schema,
+        "LEDGER_FEED_ID": binding.feed_id,
+        "LEDGER_ACCOUNT_ID": binding.account,
+        "LEDGER_SOURCE_ID": binding.source,
+        "DATABASE_SECRET_ARN": "runtime",
+        "DATABASE_ADMIN_SECRET_ARN": "admin",
+    }.items():
+        monkeypatch.setenv(key, value)
+    for key in ("DATABASE_URL", "LEDGER_OVERFLOW_BUCKET", "LEDGER_ENABLE_OVERFLOW"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(
+        managed,
+        "secret_json",
+        lambda name: {
+            "username": role if name == "runtime" else params["user"],
+            "password": secrets.token_hex(16),
+        },
+    )
+    monkeypatch.setattr(sys, "argv", ["event_ledger", "migrate"])
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(role)))
+        try:
+            main()
+            main()
+            writer.runtime_dsn.cache_clear()
+            store = Store(writer.runtime_dsn(), binding)
+            with store.connect() as db:
+                assert db.execute(
+                    "SELECT current_schema(), has_schema_privilege(current_user,current_schema(),'CREATE')"
+                ).fetchone() == (schema, False)
+            event = Envelope(
+                feed_id=binding.feed_id,
+                account_id=binding.account,
+                source_id=binding.source,
+                provider="github",
+                delivery_id="one",
+                event_type="push",
+                raw_payload="{}",
+            )
+            good = {
+                "MessageId": "1",
+                "ReceiptHandle": "good",
+                "Body": event.model_dump_json(),
+            }
+            bad = {"MessageId": "2", "ReceiptHandle": "bad", "Body": "invalid"}
+
+            class Queue:
+                def receive_message(self, **kwargs):
+                    assert kwargs["WaitTimeSeconds"] == 20
+                    return {"Messages": [good, bad]}
+
+                def delete_message(self, *, QueueUrl, ReceiptHandle):
+                    assert ReceiptHandle == "good"
+                    assert store.captured_position() == 1
+                    deleted.append(ReceiptHandle)
+                    if len(deleted) == 1:
+                        raise TimeoutError
+
+            deleted = []
+            queue = Queue()
+            for _ in range(2):
+                dispatcher.dispatch_batch(queue, "queue", threading.Event())
+            assert deleted == ["good", "good"]
+            assert store.captured_position() == 1
+        finally:
+            writer.runtime_dsn.cache_clear()
+            admin.execute(
+                sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(
+                    sql.Identifier(schema)
+                )
+            )
+            admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))

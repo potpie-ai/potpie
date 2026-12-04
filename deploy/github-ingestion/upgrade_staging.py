@@ -17,7 +17,21 @@ def main():
     parser.add_argument("--routing-stack", default="potpie-ledger-staging-routing")
     parser.add_argument("--region", default="us-east-1")
     parser.add_argument("--recovery-hours", type=int, choices=range(1, 25), default=6)
-    parser.add_argument("--without-overflow", action="store_true")
+    overflow = parser.add_mutually_exclusive_group()
+    overflow.add_argument(
+        "--with-overflow",
+        dest="overflow",
+        action="store_const",
+        const="true",
+        help="Enable private S3 storage for oversized deliveries.",
+    )
+    overflow.add_argument(
+        "--without-overflow",
+        dest="overflow",
+        action="store_const",
+        const="false",
+        help="Disable S3 overflow after draining any queued object references.",
+    )
     parser.add_argument(
         "--apply",
         action="store_true",
@@ -79,8 +93,9 @@ def main():
         "EnableService=true",
         "EnableCollector=true",
         f"RecoveryHours={args.recovery_hours}",
-        "EnableOverflow=" + ("false" if args.without_overflow else "true"),
     ]
+    if args.overflow is not None:
+        params.append(f"EnableOverflow={args.overflow}")
     target = existing.get("TargetGroup")
     pause_params = None
     if target:

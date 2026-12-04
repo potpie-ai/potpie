@@ -20,6 +20,14 @@ class PayloadTooLarge(ValueError):
     pass
 
 
+def overflow_bucket():
+    if configured := os.environ.get("LEDGER_OVERFLOW_BUCKET"):
+        return configured
+    if os.environ.get("LEDGER_ENABLE_OVERFLOW", "false").lower() == "true":
+        return os.environ["PAYLOAD_S3_BUCKET"]
+    return None
+
+
 def object_key(metadata, digest):
     identity = [
         metadata[k]
@@ -33,13 +41,13 @@ def object_key(metadata, digest):
     )
 
 
-def aws_client(service):
+def aws_client(service, *, read_timeout=5):
     import boto3
     from botocore.config import Config
 
     config = Config(
         connect_timeout=2,
-        read_timeout=5,
+        read_timeout=read_timeout,
         retries={"total_max_attempts": 2, "mode": "standard"},
     )
     return boto3.client(service, config=config)
@@ -54,10 +62,10 @@ class QueueTransport:
 
     @classmethod
     def from_env(cls):
-        bucket = os.environ.get("LEDGER_OVERFLOW_BUCKET")
+        bucket = overflow_bucket()
         return cls(
             aws_client("sqs"),
-            os.environ["LEDGER_QUEUE_URL"],
+            os.environ.get("LEDGER_QUEUE_URL") or os.environ["SQS_QUEUE_URL"],
             bucket=bucket,
             s3=aws_client("s3") if bucket else None,
         )

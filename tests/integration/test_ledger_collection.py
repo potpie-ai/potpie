@@ -198,3 +198,20 @@ def test_overflow_survives_duplicate_reads_and_rejects_corrupt_body():
     )
     with pytest.raises(ValueError, match="checksum"):
         unpack(sqs.body, bucket="private-test", s3=s3)
+
+
+def test_managed_queue_and_bucket_require_explicit_overflow_opt_in(monkeypatch):
+    from event_ledger import transport
+
+    monkeypatch.setattr(transport, "aws_client", lambda service: service)
+    for key in ("LEDGER_QUEUE_URL", "LEDGER_OVERFLOW_BUCKET", "LEDGER_ENABLE_OVERFLOW"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("SQS_QUEUE_URL", "managed-queue")
+    monkeypatch.setenv("PAYLOAD_S3_BUCKET", "available-bucket")
+    default = transport.QueueTransport.from_env()
+    assert default.url == "managed-queue"
+    assert default.bucket is None and default.s3 is None
+    monkeypatch.setenv("LEDGER_ENABLE_OVERFLOW", "true")
+    assert transport.QueueTransport.from_env().bucket == "available-bucket"
+    monkeypatch.setenv("LEDGER_OVERFLOW_BUCKET", "existing-stack-bucket")
+    assert transport.overflow_bucket() == "existing-stack-bucket"

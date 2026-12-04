@@ -7,7 +7,9 @@ import tempfile
 from pathlib import Path
 
 import uvicorn
+from psycopg.conninfo import conninfo_to_dict
 
+from event_ledger.managed import database_dsn, database_schema, setting
 from event_ledger.service import configured_store
 
 
@@ -16,7 +18,10 @@ def main():
     logging.getLogger("event_ledger").setLevel(logging.INFO)
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "command", choices=["serve", "migrate", "recover"], default="serve", nargs="?"
+        "command",
+        choices=["api", "collector", "dispatcher", "migrate", "serve", "recover"],
+        default="api",
+        nargs="?",
     )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="potpie-ledger-") as temp:
@@ -26,23 +31,49 @@ def main():
             ca_file.write_text(ca)
             os.environ["PGSSLROOTCERT"] = str(ca_file)
         if args.command == "migrate":
-            _, store = configured_store()
-            store.migrate()
+            if admin := os.environ.get("DATABASE_ADMIN_SECRET_ARN"):
+                runtime_user = conninfo_to_dict(
+                    database_dsn(os.environ["DATABASE_SECRET_ARN"])
+                )["user"]
+                admin_dsn = database_dsn(admin)
+                if runtime_user == conninfo_to_dict(admin_dsn)["user"]:
+                    raise ValueError(
+                        "use separate runtime and migration database logins"
+                    )
+                _, store = configured_store(admin_dsn)
+                store.migrate(managed_grant=(database_schema(), runtime_user))
+            else:
+                if os.environ.get("DATABASE_SECRET_ARN") and not os.environ.get(
+                    "DATABASE_URL"
+                ):
+                    raise ValueError(
+                        "the managed migration requires DATABASE_ADMIN_SECRET_ARN"
+                    )
+                _, store = configured_store()
+                store.migrate()
             return
-        if args.command == "recover":
+        if args.command == "dispatcher":
+            from event_ledger.dispatcher import run as dispatch
+
+            dispatch()
+            return
+        if args.command in {"collector", "recover"}:
             from event_ledger.recovery import run
 
             binding, store = configured_store()
             run(
                 binding,
                 store,
-                os.environ["GITHUB_APP_ID"],
-                os.environ["GITHUB_APP_PRIVATE_KEY"],
+                setting("GITHUB_APP_ID", "app_id"),
+                setting("GITHUB_APP_PRIVATE_KEY", "private_key"),
             )
             return
         cert, key = directory / "target.pem", directory / "target.key"
-        cert.write_text(os.environ["LEDGER_TLS_CERT_PEM"])
-        key.write_text(os.environ["LEDGER_TLS_KEY_PEM"])
+        from event_ledger.target_tls import keypair
+
+        certificate, private_key = keypair()
+        cert.write_bytes(certificate)
+        key.write_bytes(private_key)
         key.chmod(0o600)
         uvicorn.run(
             "event_ledger.service:create_app",
