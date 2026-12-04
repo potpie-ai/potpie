@@ -28,6 +28,7 @@ from potpie_context_engine.core.semantic_mutations import (
 
 from .graph_mutations import ProvenanceContext
 from .claim_preparation import prepare_claim_assertions
+from .repository_visibility import record_repositories, writing
 from .reconciliation_validation import validate_mutation_batch
 from .errors import MutationBatchValidationError
 from .claim_lifecycle import ClaimLifecycleConflict
@@ -54,6 +55,7 @@ from .mutation_state import (
 from .mutation_workflow import MutationWorkflow
 
 
+@writing()
 def propose_mutation(
     self: MutationWorkflow,
     payload: Mapping[str, Any],
@@ -208,6 +210,14 @@ def propose_mutation(
                 anchor=now,
                 query=self.backend.claim_query,
                 definition=self.definition,
+            )
+            record_repositories(
+                semantic_plan.batch,
+                pot_id=pot_id,
+                repository=self.source_repository(pot_id)
+                if self.source_repository
+                else None,
+                query=self.backend.claim_query,
             )
         except (ClaimLifecycleConflict, MutationBatchValidationError) as exc:
             status = GraphMutationPlanStatus.invalid.value

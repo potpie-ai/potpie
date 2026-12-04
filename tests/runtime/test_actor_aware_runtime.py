@@ -36,6 +36,8 @@ from potpie.runtime.commit_access import (
     authorize_scoped_commit,
     commit_access_for,
     current_commit_actor,
+    scoped_hidden_repositories,
+    scoped_source_repository,
 )
 from potpie.runtime.request_policy import RemoteRequestPolicy
 from potpie.runtime.resource_manager import PassThroughAuthenticator
@@ -665,3 +667,22 @@ def test_a_version_two_snapshot_moves_as_data() -> None:
 
     assert RemoteRequestPolicy().apply(export, actor=ALICE) == Success(export)
     assert RemoteRequestPolicy().apply(load, actor=ALICE) == Success(load)
+
+
+def test_scope_names_source_and_hidden_repositories_for_its_own_pot_only():
+    scope = AuthorizationScope(
+        actor_id="alice",
+        operation="graph.read",
+        context=ContextIdentity("pot_a"),
+        attributes={
+            "source_repository": "github.com/acme/a",
+            "hidden_repositories": ["github.com/acme/b"],
+        },
+    )
+    assert scoped_source_repository("pot_a") is None
+    assert scoped_hidden_repositories("pot_a") == frozenset()
+    with authorization_scope(scope):
+        assert scoped_source_repository("pot_a") == "github.com/acme/a"
+        assert scoped_hidden_repositories("pot_a") == {"github.com/acme/b"}
+        assert scoped_source_repository("pot_b") is None
+        assert scoped_hidden_repositories("pot_b") == frozenset()

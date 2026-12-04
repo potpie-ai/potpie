@@ -166,8 +166,10 @@ class GraphWorkbenchService(GraphCommitSurface):
         lowerer: Callable[[SemanticMutationRequest, Any], Any] | None = None,
         default_plan_ttl_seconds: int | None = None,
         commit_claim_timeout_seconds: int = _DEFAULT_COMMIT_CLAIM_TIMEOUT_SECONDS,
+        source_repository: Callable[[str], str | None] | None = None,
     ) -> None:
         self.backend = backend
+        self.source_repository = source_repository
         self.plan_store = plan_store
         self.inbox_store = inbox_store
         self.definition = definition

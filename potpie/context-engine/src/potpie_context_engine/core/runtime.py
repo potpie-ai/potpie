@@ -14,9 +14,9 @@ import asyncio
 import importlib
 import inspect
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from potpie_context_engine.core.commit_service import (
@@ -34,6 +34,7 @@ from potpie_context_engine.core.mutation_policy import (
     GraphMutationPolicy,
 )
 from potpie_context_engine.core.mutation_execution import MutationCapabilities
+from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter
 from potpie_context_engine.core.ports.graph.backend import GraphBackend
 from potpie_context_engine.core.ports.graph.inbox_store import GraphInboxStorePort
 from potpie_context_engine.core.ports.graph.plan_store import GraphPlanStorePort
@@ -43,7 +44,14 @@ from potpie_context_engine.core.reconciliation_config import (
 from potpie_context_engine.core.reconciliation_flags import (
     reconciliation_config_from_env,
 )
+from potpie_context_engine.core.repository_visibility import (
+    hidden_for_read,
+    is_hidden,
+)
 from potpie_context_engine.core.workbench_service import GraphWorkbenchService
+
+#: A host's answer to "which repositories are hidden for this request?".
+HiddenRepositories = Callable[[str], Collection[str]]
 
 if TYPE_CHECKING:
     from potpie_context_engine.core.ports.graph.preview_store import (
@@ -184,85 +192,215 @@ class _MutationPortBridge:
 
 
 class _ClaimQueryPortBridge:
-    """Protocol-visible facade for a sync or async claim-query port."""
+    """Protocol-visible facade for a sync or async claim-query port.
 
-    def __init__(self, target: Any) -> None:
+    With a host's ``hidden`` lookup it leaves out, on every read, the claims
+    and entities known only from hidden repositories.
+    """
+
+    def __init__(self, target: Any, hidden: HiddenRepositories | None = None) -> None:
         self._target = target
         self._bridge = _SyncAsyncBridge(target)
+        self._hidden = hidden
 
     @property
     def match_mode(self) -> str:
         return getattr(self._target, "match_mode", "lexical")
 
-    def find_claims(self, *args: Any, **kwargs: Any) -> Any:
-        return self._bridge.call("find_claims", *args, **kwargs)
+    def find_claims(self, filter_: ClaimQueryFilter) -> Any:
+        hidden = hidden_for_read(self._hidden, filter_.pot_id)
+        if not hidden:
+            return self._bridge.call("find_claims", filter_)
+        rows = self._bridge.call("find_claims", _wider(filter_))
+        return _visible_rows(rows, hidden, filter_.limit)
 
-    async def find_claims_async(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._bridge.call_async("find_claims", *args, **kwargs)
+    async def find_claims_async(self, filter_: ClaimQueryFilter) -> Any:
+        hidden = hidden_for_read(self._hidden, filter_.pot_id)
+        if not hidden:
+            return await self._bridge.call_async("find_claims", filter_)
+        rows = await self._bridge.call_async("find_claims", _wider(filter_))
+        return _visible_rows(rows, hidden, filter_.limit)
 
-    def entity_labels(self, *args: Any, **kwargs: Any) -> Any:
-        return self._bridge.call("entity_labels", *args, **kwargs)
+    def entity_labels(self, *, pot_id: str, entity_keys: Any) -> Any:
+        keys = tuple(entity_keys)
+        labels = self._bridge.call("entity_labels", pot_id=pot_id, entity_keys=keys)
+        if not hidden_for_read(self._hidden, pot_id):
+            return labels
+        visible = self.entity_properties_many(pot_id=pot_id, entity_keys=keys)
+        return {key: value for key, value in labels.items() if visible.get(key)}
 
-    async def entity_labels_async(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._bridge.call_async("entity_labels", *args, **kwargs)
+    async def entity_labels_async(self, *, pot_id: str, entity_keys: Any) -> Any:
+        keys = tuple(entity_keys)
+        labels = await self._bridge.call_async(
+            "entity_labels", pot_id=pot_id, entity_keys=keys
+        )
+        hidden = hidden_for_read(self._hidden, pot_id)
+        if not hidden:
+            return labels
+        out = {}
+        for key, value in labels.items():
+            if await self.entity_properties_async(pot_id=pot_id, entity_key=key):
+                out[key] = value
+        return out
 
     def entity_properties_many(self, *, pot_id, entity_keys):
+        hidden = hidden_for_read(self._hidden, pot_id)
         if callable(getattr(self._target, "entity_properties_many", None)) or callable(
             getattr(self._target, "entity_properties_many_async", None)
         ):
-            return self._bridge.call(
+            found = self._bridge.call(
                 "entity_properties_many", pot_id=pot_id, entity_keys=entity_keys
             )
+        else:
+            found = {
+                key: self._bridge.call(
+                    "entity_properties", pot_id=pot_id, entity_key=key
+                )
+                for key in entity_keys
+            }
         return {
-            key: self.entity_properties(pot_id=pot_id, entity_key=key)
-            for key in entity_keys
+            key: ({} if is_hidden(props, hidden) else props)
+            for key, props in found.items()
         }
 
-    def entity_properties(self, *args: Any, **kwargs: Any) -> Any:
-        return self._bridge.call("entity_properties", *args, **kwargs)
+    def entity_properties(self, *, pot_id: str, entity_key: str) -> Any:
+        props = self._bridge.call(
+            "entity_properties", pot_id=pot_id, entity_key=entity_key
+        )
+        return {} if is_hidden(props, hidden_for_read(self._hidden, pot_id)) else props
 
-    async def entity_properties_async(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._bridge.call_async("entity_properties", *args, **kwargs)
+    async def entity_properties_async(self, *, pot_id: str, entity_key: str) -> Any:
+        props = await self._bridge.call_async(
+            "entity_properties", pot_id=pot_id, entity_key=entity_key
+        )
+        return {} if is_hidden(props, hidden_for_read(self._hidden, pot_id)) else props
+
+
+def _wider(filter_: ClaimQueryFilter) -> ClaimQueryFilter:
+    """Ask for more than the caller's limit, since hidden rows are dropped after.
+
+    A similarity search needs a bound, so it asks for a few times the limit;
+    any other read asks for everything that matches.
+    """
+    if filter_.limit is None:
+        return filter_
+    return replace(filter_, limit=filter_.limit * 4 if filter_.fact_query else None)
+
+
+def _visible_rows(rows: Any, hidden: frozenset[str], limit: int | None) -> list:
+    visible = [row for row in rows if not is_hidden(row.properties, hidden)]
+    return visible if limit is None else visible[:limit]
+
+
+def _visible_slice(graph_slice: Any, hidden: frozenset[str]) -> Any:
+    gone = {n.key for n in graph_slice.nodes if is_hidden(n.properties, hidden)}
+    return replace(
+        graph_slice,
+        nodes=tuple(n for n in graph_slice.nodes if n.key not in gone),
+        edges=tuple(
+            e
+            for e in graph_slice.edges
+            if not is_hidden(e.properties, hidden)
+            and e.from_key not in gone
+            and e.to_key not in gone
+        ),
+    )
 
 
 class _SemanticPortBridge:
-    def __init__(self, target: Any) -> None:
+    def __init__(self, target: Any, hidden: HiddenRepositories | None = None) -> None:
         self._bridge = _SyncAsyncBridge(target)
+        self._hidden = hidden
 
-    def search(self, *args: Any, **kwargs: Any) -> Any:
-        return self._bridge.call("search", *args, **kwargs)
+    def search(self, *, pot_id: str, query: str, k: int = 10, **kwargs: Any) -> Any:
+        hidden = hidden_for_read(self._hidden, pot_id)
+        rows = self._bridge.call(
+            "search", pot_id=pot_id, query=query, k=k * 4 if hidden else k, **kwargs
+        )
+        return _visible_rows(rows, hidden, k) if hidden else rows
 
-    async def search_async(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._bridge.call_async("search", *args, **kwargs)
+    async def search_async(
+        self, *, pot_id: str, query: str, k: int = 10, **kwargs: Any
+    ) -> Any:
+        hidden = hidden_for_read(self._hidden, pot_id)
+        rows = await self._bridge.call_async(
+            "search", pot_id=pot_id, query=query, k=k * 4 if hidden else k, **kwargs
+        )
+        return _visible_rows(rows, hidden, k) if hidden else rows
 
 
 class _InspectionPortBridge:
-    def __init__(self, target: Any) -> None:
+    def __init__(
+        self,
+        target: Any,
+        hidden: HiddenRepositories | None = None,
+        claims: _ClaimQueryPortBridge | None = None,
+    ) -> None:
         self._bridge = _SyncAsyncBridge(target)
+        self._hidden = hidden
+        self._claims = claims
 
-    def neighborhood(self, *args: Any, **kwargs: Any) -> Any:
-        return self._bridge.call("neighborhood", *args, **kwargs)
+    def _slice(self, graph_slice: Any, pot_id: str) -> Any:
+        hidden = hidden_for_read(self._hidden, pot_id)
+        return _visible_slice(graph_slice, hidden) if hidden else graph_slice
 
-    async def neighborhood_async(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._bridge.call_async("neighborhood", *args, **kwargs)
+    def _path(self, graph_slice: Any, pot_id: str) -> Any:
+        # A path with a hidden step is no path the caller may see.
+        shown = self._slice(graph_slice, pot_id)
+        whole = len(shown.nodes) == len(graph_slice.nodes) and len(shown.edges) == len(
+            graph_slice.edges
+        )
+        return graph_slice if whole else replace(graph_slice, nodes=(), edges=())
 
-    def path(self, *args: Any, **kwargs: Any) -> Any:
-        return self._bridge.call("path", *args, **kwargs)
+    def neighborhood(self, *, pot_id: str, **kwargs: Any) -> Any:
+        return self._slice(
+            self._bridge.call("neighborhood", pot_id=pot_id, **kwargs), pot_id
+        )
 
-    async def path_async(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._bridge.call_async("path", *args, **kwargs)
+    async def neighborhood_async(self, *, pot_id: str, **kwargs: Any) -> Any:
+        return self._slice(
+            await self._bridge.call_async("neighborhood", pot_id=pot_id, **kwargs),
+            pot_id,
+        )
 
-    def labels(self, *args: Any, **kwargs: Any) -> Any:
-        return self._bridge.call("labels", *args, **kwargs)
+    def path(self, *, pot_id: str, **kwargs: Any) -> Any:
+        return self._path(self._bridge.call("path", pot_id=pot_id, **kwargs), pot_id)
 
-    async def labels_async(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._bridge.call_async("labels", *args, **kwargs)
+    async def path_async(self, *, pot_id: str, **kwargs: Any) -> Any:
+        return self._path(
+            await self._bridge.call_async("path", pot_id=pot_id, **kwargs), pot_id
+        )
 
-    def slice(self, *args: Any, **kwargs: Any) -> Any:
-        return self._bridge.call("slice", *args, **kwargs)
+    def labels(self, *, pot_id: str, entity_keys: Any) -> Any:
+        keys = tuple(entity_keys)
+        labels = self._bridge.call("labels", pot_id=pot_id, entity_keys=keys)
+        if self._claims is None or not hidden_for_read(self._hidden, pot_id):
+            return labels
+        visible = self._claims.entity_properties_many(pot_id=pot_id, entity_keys=keys)
+        return {key: value for key, value in labels.items() if visible.get(key)}
 
-    async def slice_async(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._bridge.call_async("slice", *args, **kwargs)
+    async def labels_async(self, *, pot_id: str, entity_keys: Any) -> Any:
+        keys = tuple(entity_keys)
+        labels = await self._bridge.call_async(
+            "labels", pot_id=pot_id, entity_keys=keys
+        )
+        if self._claims is None or not hidden_for_read(self._hidden, pot_id):
+            return labels
+        out = {}
+        for key, value in labels.items():
+            if await self._claims.entity_properties_async(
+                pot_id=pot_id, entity_key=key
+            ):
+                out[key] = value
+        return out
+
+    def slice(self, *, pot_id: str, **kwargs: Any) -> Any:
+        return self._slice(self._bridge.call("slice", pot_id=pot_id, **kwargs), pot_id)
+
+    async def slice_async(self, *, pot_id: str, **kwargs: Any) -> Any:
+        return self._slice(
+            await self._bridge.call_async("slice", pot_id=pot_id, **kwargs), pot_id
+        )
 
 
 class _AnalyticsPortBridge:
@@ -388,12 +526,15 @@ class _InboxStoreBridge(_StoreBridge):
 class _BackendBridge:
     """Protocol-visible facade for a backend with async-capable nested ports."""
 
-    def __init__(self, backend: Any) -> None:
+    def __init__(self, backend: Any, hidden: HiddenRepositories | None = None) -> None:
         self._backend = backend
+        self._hidden = hidden
         self._mutation = _MutationPortBridge(backend.mutation)
-        self._claim_query = _ClaimQueryPortBridge(backend.claim_query)
-        self._semantic = _SemanticPortBridge(backend.semantic)
-        self._inspection = _InspectionPortBridge(backend.inspection)
+        self._claim_query = _ClaimQueryPortBridge(backend.claim_query, hidden)
+        self._semantic = _SemanticPortBridge(backend.semantic, hidden)
+        self._inspection = _InspectionPortBridge(
+            backend.inspection, hidden, self._claim_query
+        )
         self._analytics = _AnalyticsPortBridge(backend.analytics)
         self._snapshot = _SnapshotPortBridge(backend.snapshot)
 
@@ -438,7 +579,7 @@ class _BackendBridge:
         return self._backend.capabilities()
 
     def bind_definition(self, definition: GraphDefinition) -> _BackendBridge:
-        return _BackendBridge(self._backend.bind_definition(definition))
+        return _BackendBridge(self._backend.bind_definition(definition), self._hidden)
 
 
 @runtime_checkable
@@ -845,6 +986,8 @@ def build_graph_runtime(
     commit_host: str = "local",
     commit_actor: Callable[[], str] | None = None,
     commit_authorize: Callable[[str, str], Awaitable[object]] | None = None,
+    source_repository: Callable[[str], str | None] | None = None,
+    hidden_repositories: HiddenRepositories | None = None,
 ) -> GraphRuntime:
     """Validate composition and return the single supported graph runtime.
 
@@ -871,7 +1014,17 @@ def build_graph_runtime(
       check that raises to deny, where access is ``"read"``, ``"write"`` or
       ``"admin"``).
 
-    Both belong to the host. When ``commit_authorize`` is omitted, commit
+    * ``source_repository``: a callable taking a pot id and returning the
+      repository (any spelling of its remote) the running request writes from,
+      or ``None``. Every node and claim a write touches records it, so it can
+      be hidden with that repository later. A payload cannot set it.
+    * ``hidden_repositories``: a callable taking a pot id and returning the
+      repositories (any spelling of their remotes) hidden for the running
+      request. Claims and entities known only from those repositories are left
+      out of what the claim, semantic and inspection ports return; writes still
+      see them. Omitted, or returning nothing, reads return everything.
+
+    The commit actor and authorization belong to the host. When ``commit_authorize`` is omitted, commit
     history and rollback are refused; when ``commit_actor`` is omitted, restore
     receipts and previews record an anonymous ``"unnamed"`` actor, never the
     account that owns the process.
@@ -951,6 +1104,8 @@ def build_graph_runtime(
     for name, value in (
         ("commit_actor", commit_actor),
         ("commit_authorize", commit_authorize),
+        ("source_repository", source_repository),
+        ("hidden_repositories", hidden_repositories),
     ):
         if value is not None and not callable(value):
             raise RuntimeCompositionError(f"{name} must be callable")
@@ -978,7 +1133,7 @@ def build_graph_runtime(
         # The reference mutation adapter holds its own injected callback.
         if hasattr(backend.mutation, "resource_exists"):
             backend.mutation.resource_exists = resource_exists
-    runtime_backend = _BackendBridge(backend)
+    runtime_backend = _BackendBridge(backend, hidden_repositories)
     runtime_plan_store = _PlanStoreBridge(plan_store)
     runtime_inbox_store = (
         _InboxStoreBridge(inbox_store) if inbox_store is not None else None
@@ -990,6 +1145,7 @@ def build_graph_runtime(
         definition=definition,
         policy=policy,
         reconciliation_config=reconciliation,
+        source_repository=source_repository,
     )
     graph = composition.build_graph_service(
         backend=runtime_backend,
