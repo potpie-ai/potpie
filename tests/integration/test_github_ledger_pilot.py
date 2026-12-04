@@ -208,11 +208,12 @@ def test_managed_migration_and_dispatch_retry(monkeypatch):
     dsn = os.environ["POTPIE_TEST_LEDGER_DSN"]
     params = conninfo_to_dict(dsn)
     schema, role = "ledger_" + uuid4().hex, "worker_" + uuid4().hex
+    runtime_password = secrets.token_hex(24)
     binding = Binding("pilot", "github:10", "github:99")
     for key, value in {
         "PGHOST": params["host"],
-        "PGPORT": "5432",
-        "PGDATABASE": "postgres",
+        "PGPORT": params.get("port", "5432"),
+        "PGDATABASE": params["dbname"],
         "LEDGER_DB_SCHEMA": schema,
         "LEDGER_FEED_ID": binding.feed_id,
         "LEDGER_ACCOUNT_ID": binding.account,
@@ -227,13 +228,20 @@ def test_managed_migration_and_dispatch_retry(monkeypatch):
         managed,
         "secret_json",
         lambda name: {
-            "username": role if name == "runtime" else params["user"],
-            "password": secrets.token_hex(16),
-        },
+            "runtime": {"username": role, "password": runtime_password},
+            "admin": {
+                "username": params["user"],
+                "password": params.get("password", ""),
+            },
+        }[name],
     )
     monkeypatch.setattr(sys, "argv", ["event_ledger", "migrate"])
     with psycopg.connect(dsn, autocommit=True) as admin:
-        admin.execute(sql.SQL("CREATE ROLE {} LOGIN").format(sql.Identifier(role)))
+        admin.execute(
+            sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+                sql.Identifier(role), sql.Literal(runtime_password)
+            )
+        )
         try:
             main()
             main()
