@@ -479,7 +479,14 @@ def _mutation_result_to_dict(result: MutationResult) -> dict[str, Any]:
     }
 
 
-def _mutation_result_from_dict(raw: object) -> MutationResult | None:
+def _mutation_result_from_dict(
+    raw: object, *, historical: bool = False
+) -> MutationResult | None:
+    """Decode a completion receipt.
+
+    ``historical`` accepts a receipt written before execution metadata was
+    stored; it decodes with ``execution`` unset.
+    """
     if not isinstance(raw, Mapping):
         return None
     summary_raw = raw.get("mutation_summary")
@@ -525,10 +532,14 @@ def _mutation_result_from_dict(raw: object) -> MutationResult | None:
         for key, value in administrative.items()
     ):
         raise MutationPersistenceError("invalid administrative execution counts")
-    if "execution" not in raw:
+    if "execution" not in raw and not historical:
         raise MutationPersistenceError("execution receipt requires current metadata")
     return MutationResult(
-        execution=ExecutionMetadata.from_dict(raw["execution"]),
+        execution=(
+            ExecutionMetadata.from_dict(raw["execution"])
+            if "execution" in raw
+            else None
+        ),
         ok=True,
         administrative_summary=dict(administrative),
         mutation_id=raw["mutation_id"],
