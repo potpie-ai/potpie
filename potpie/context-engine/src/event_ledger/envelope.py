@@ -7,6 +7,10 @@ from typing import Literal
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 
+class ReplayGap(RuntimeError):
+    """The retained event positions cannot satisfy a cursor read."""
+
+
 class Envelope(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 

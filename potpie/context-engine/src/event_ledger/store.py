@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import psycopg
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
-from event_ledger.envelope import Envelope
+from event_ledger.envelope import Envelope, ReplayGap
 from event_ledger.payloads import payload_keys
 
 
@@ -253,11 +253,21 @@ class Store:
                 (*self.key, after, limit, *self.key),
             ).fetchall()
             cursor = rows[-1][0] if rows else after
+            high_water = row[1]
+            if (
+                (not rows and after < high_water)
+                or cursor > high_water
+                or any(
+                    record[0] != expected
+                    for expected, record in enumerate(rows, start=after + 1)
+                )
+            ):
+                raise ReplayGap("missing committed event position")
             return {
                 "events": [
                     payload_keys().open(key_id, sealed, (*self.key, position, event_id))
                     for position, event_id, key_id, sealed in rows
                 ],
                 "next_cursor": str(cursor),
-                "has_more": cursor < row[1],
+                "has_more": cursor < high_water,
             }

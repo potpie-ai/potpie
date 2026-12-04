@@ -200,3 +200,66 @@ def test_concurrent_writer_cannot_publish_past_uncommitted_position(
         assert db.execute("SELECT count(*) FROM ledger_delivery").fetchone() == (
             len(expected),
         )
+
+
+@pytest.mark.parametrize(
+    ("missing", "after"), [(1, 0), (2, 0), (3, 2)], ids=["prefix", "middle", "tail"]
+)
+def test_replay_gap_preserves_consumer_cursor_until_repair(
+    store, tmp_path, missing, after
+):
+    from contextlib import closing
+    import secrets
+
+    from fastapi.testclient import TestClient
+    import httpx2
+
+    from event_ledger.app import build_app
+    from event_ledger.store import Binding
+    from potpie.runtime.ledger_follow import (
+        journal_cursor,
+        open_journal,
+        publish_page,
+        sync_page,
+    )
+
+    items = [webhook(store, str(i)) for i in range(1, 4)]
+    for item in items:
+        store.append_delivery(item)
+    reader = secrets.token_urlsafe(32)
+    feed, _, source = store.key
+    app = build_app(Binding(*store.key), store, reader)
+    with (
+        TestClient(app, headers={"Authorization": "Bearer " + reader}) as client,
+        closing(open_journal(tmp_path / "journal.sqlite3")) as local,
+    ):
+        if after:
+            page = store.page(0, after)
+            publish_page(
+                local, page, "0", source, pytest.fail, pytest.fail, feed_id=feed
+            )
+        with store.connect() as db:
+            row = db.execute(
+                """DELETE FROM ledger_event WHERE position=%s
+                RETURNING pot,account_id,source_id,position,event_id,payload_key_id,payload_ciphertext,captured_at""",
+                (missing,),
+            ).fetchone()
+        with pytest.raises(httpx2.HTTPStatusError) as failure:
+            sync_page(local, client, feed, source, pytest.fail, pytest.fail)
+        assert failure.value.response.status_code == 503
+        assert set(failure.value.response.json()) == {"detail"}
+        assert journal_cursor(local) == str(after)
+        assert local.execute("SELECT count(*) FROM inbox").fetchone()[0] == after
+        with store.connect() as db:
+            db.execute(
+                """INSERT INTO ledger_event
+                (pot,account_id,source_id,position,event_id,payload_key_id,payload_ciphertext,captured_at)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+                row,
+            )
+        assert sync_page(local, client, feed, source, pytest.fail, pytest.fail) == (
+            0,
+            False,
+        )
+        assert journal_cursor(local) == "3"
+        assert local.execute("SELECT count(*) FROM inbox").fetchone() == (3,)

@@ -6,6 +6,8 @@ from typing import Annotated
 
 from fastapi import FastAPI, HTTPException, Query, Request
 
+from event_ledger.envelope import ReplayGap
+
 
 def build_app(binding, store, token, *, other_stores=()):
     stores = {binding: store, **dict(other_stores)}
@@ -73,6 +75,8 @@ def build_app(binding, store, token, *, other_stores=()):
             return selected.page(after, limit)
         except PermissionError as exc:
             raise HTTPException(403, "binding revoked") from exc
+        except ReplayGap as exc:
+            raise HTTPException(503, "ledger replay is incomplete") from exc
         except ValueError as exc:
             raise HTTPException(409, "cursor outside feed") from exc
 

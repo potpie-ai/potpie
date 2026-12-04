@@ -215,8 +215,25 @@ def test_daemon_catches_up_without_a_follow_command(
                     == 204
                 )
         assert store.captured_position() == 0
-        dispatch_batch(queue, queue_url, threading.Event())
-        assert not records
+        received = {}
+        committed = set()
+
+        class ObserveDispatch:
+            def receive_message(self, **kwargs):
+                batch = queue.receive_message(**kwargs)
+                for message in batch.get("Messages", []):
+                    received[message["ReceiptHandle"]] = message["MessageId"]
+                return batch
+
+            def delete_message(self, *, QueueUrl, ReceiptHandle):
+                queue.delete_message(QueueUrl=QueueUrl, ReceiptHandle=ReceiptHandle)
+                committed.add(received[ReceiptHandle])
+
+        observer = ObserveDispatch()
+        deadline = time.monotonic() + 45
+        while len(committed) < 2 and time.monotonic() < deadline:
+            dispatch_batch(observer, queue_url, threading.Event())
+        assert len(committed) == 2, "both distinct queue messages must be acknowledged"
         assert store.captured_position() == 1
         assert store.page(0, 10)["events"][0]["raw_payload"].encode() == body
         assert journal_progress(journal)["downloaded"] == 0
