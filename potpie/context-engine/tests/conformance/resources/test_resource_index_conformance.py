@@ -183,6 +183,75 @@ def test_delayed_index_write_cannot_replace_a_newer_revision(tmp_path):
         later.close()
 
 
+def test_rebuild_repairs_search_after_restoring_an_older_snapshot(
+    tmp_path, monkeypatch
+):
+    from potpie_context_engine.adapters.outbound.resources import LocalResourceStore
+    from potpie_context_engine.adapters.outbound.resources.index import (
+        SqliteFtsResourceIndex,
+    )
+    from potpie_context_engine.application.services.resource_facade import (
+        ResourceFacade,
+    )
+    from potpie_context_engine.core.ports.resource_store import ResourceStoreError
+
+    store = LocalResourceStore(home=tmp_path)
+    index = SqliteFtsResourceIndex(home=tmp_path)
+    facade = ResourceFacade(store=store, index=index)
+    files = {
+        "meta.json": '{"sections":[{"slug":"body","content_hash":"a","chunks":[{"seq":0,"label":"Body"}]}]}',
+        "body/0000.txt": "originalmarker",
+    }
+
+    def fail_index_cleanup(*_args, **_kwargs):
+        raise OSError("index cleanup failed")
+
+    try:
+        facade.import_dir(pot_id="p", slug="guide", files=files)
+        snapshot = store.export_snapshot(pot_id="p")
+        replacement = {**files, "body/0000.txt": "replacementmarker"}
+        second = facade.import_dir(pot_id="p", slug="guide", files=replacement)
+        stale_hit = index.search(pot_id="p", query="replacementmarker").hits[0]
+        stale_chunk = store.get(pot_id="p", resource_id=stale_hit.resource_id)
+        assert stale_hit.revision == second.manifest.revision == 2
+
+        with monkeypatch.context() as patch:
+            patch.setattr(SqliteFtsResourceIndex, "drop_document", fail_index_cleanup)
+            assert facade.delete(pot_id="p", slug="guide").removed
+        with store.restore_snapshot(pot_id="p", payload=snapshot):
+            pass
+        assert store.current_manifest(pot_id="p", slug="guide").revision == 1
+        with pytest.raises(ResourceStoreError) as exc:
+            store.get(pot_id="p", resource_id=stale_hit.resource_id)
+        assert exc.value.code == "resource_not_found"
+        assert index.search(pot_id="p", query="replacementmarker").hits
+
+        [rebuilt] = facade.index_rebuild(pot_id="p", doc="guide")
+        assert rebuilt.chunks == 1
+        assert not index.search(pot_id="p", query="replacementmarker").hits
+        repaired = index.search(pot_id="p", query="originalmarker").hits[0]
+        assert repaired.revision == 1
+        assert (
+            store.get(pot_id="p", resource_id=repaired.resource_id).text
+            == "originalmarker"
+        )
+
+        # A write that already read revision 2 before deletion must not put it
+        # back after the explicit repair, even though its revision is higher.
+        for rebuild in (False, True):
+            delayed = facade._write_index_document(
+                pot_id="p",
+                manifest=second.manifest,
+                chunks=(stale_chunk,),
+                rebuild=rebuild,
+            )
+            assert delayed.detail == "stored revision changed before indexing"
+        assert not index.search(pot_id="p", query="replacementmarker").hits
+        assert index.search(pot_id="p", query="originalmarker").hits[0] == repaired
+    finally:
+        index.close()
+
+
 def test_unknown_profile_is_refused_not_defaulted():
     """A typo must fail loudly; silently working search would hide the setting."""
     with pytest.raises(ResourceIndexError) as excinfo:

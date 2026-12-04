@@ -166,6 +166,7 @@ class ResourceFacade:
         files: ImportFiles | None = None,
         source_ref: str | None = None,
         source_kind: str | None = None,
+        allow_degraded: bool = False,
     ) -> ResourceImportResult:
         """Store the bytes, put the structure in the graph, index the text.
 
@@ -189,6 +190,7 @@ class ResourceFacade:
                 files=files,
                 source_ref=source_ref,
                 source_kind=source_kind,
+                allow_degraded=allow_degraded,
             )
         return self._publish_import(
             pot_id=pot_id,
@@ -197,6 +199,7 @@ class ResourceFacade:
             files=files,
             source_ref=source_ref,
             source_kind=source_kind,
+            allow_degraded=allow_degraded,
             prepared=prepared,
         )
 
@@ -210,6 +213,7 @@ class ResourceFacade:
         files: ImportFiles | None,
         source_ref: str | None,
         source_kind: str | None,
+        allow_degraded: bool,
         prepared: Callable[[], DocumentManifest] | None,
     ) -> ResourceImportResult:
         from .protocol_resources import protect_protocol_source
@@ -233,6 +237,7 @@ class ResourceFacade:
                 files=files,
                 source_ref=source_ref,
                 source_kind=source_kind,
+                allow_degraded=allow_degraded,
             )
         )
         index_report = self._index_document(pot_id=pot_id, manifest=manifest)
@@ -323,16 +328,10 @@ class ResourceFacade:
                 for section in manifest.sections
                 for ref in section.chunks
             )
-            index = getattr(self.index, "ensure_document", self.index.index_document)
-            report = index(
+            report = self._write_index_document(
                 pot_id=pot_id,
                 manifest=manifest,
-                chunks=tuple(
-                    project_chunk(chunk)
-                    for chunk in self.store.get_many(
-                        pot_id=pot_id, resource_ids=resource_ids
-                    )
-                ),
+                chunks=self.store.get_many(pot_id=pot_id, resource_ids=resource_ids),
             )
         except Exception as exc:  # noqa: BLE001 - see the docstring
             logger.warning("resource index write failed for %s: %s", manifest.doc, exc)
@@ -346,6 +345,35 @@ class ResourceFacade:
             # the worst a lost wake-up costs is one idle interval.
             self.drain.signal()
         return report
+
+    def _write_index_document(
+        self,
+        *,
+        pot_id: str,
+        manifest: DocumentManifest,
+        chunks: tuple[Chunk, ...],
+        rebuild: bool = False,
+    ) -> IndexReport:
+        assert self.index is not None
+        projected = tuple(project_chunk(chunk) for chunk in chunks)
+        sync = getattr(self.index, "sync_document", None)
+        if callable(sync):
+
+            def current_revision() -> int | None:
+                current = self._current_manifest(pot_id=pot_id, slug=manifest.doc)
+                return current.revision if current is not None else None
+
+            return sync(
+                pot_id=pot_id,
+                manifest=manifest,
+                chunks=projected,
+                current_revision=current_revision,
+                rebuild=rebuild,
+            )
+        index = self.index.index_document
+        if not rebuild:
+            index = getattr(self.index, "ensure_document", index)
+        return index(pot_id=pot_id, manifest=manifest, chunks=projected)
 
     def _scope_claim_count(
         self, *, pot_id: str, manifest: DocumentManifest
@@ -732,10 +760,11 @@ class ResourceFacade:
                     source_ref=chunks[0].source_ref,
                 )
             reports.append(
-                self.index.index_document(
+                self._write_index_document(
                     pot_id=pot_id,
                     manifest=manifest,
-                    chunks=tuple(project_chunk(chunk) for chunk in chunks),
+                    chunks=chunks,
+                    rebuild=True,
                 )
             )
         if self.drain is not None and any(r.pending_embeddings for r in reports):

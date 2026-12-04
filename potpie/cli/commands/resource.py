@@ -311,6 +311,7 @@ def resource_import(
                     files=files,
                     source_ref=source_ref,
                     source_kind=source_kind,
+                    allow_degraded=allow_degraded,
                 )
             )
         )

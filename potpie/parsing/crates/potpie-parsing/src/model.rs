@@ -7,7 +7,7 @@ use serde_json::Value;
 
 #[cfg(feature = "documents")]
 use crate::source_spans::SourceSpans;
-use crate::staging::{Citation, StagedDocument};
+use crate::staging::{Citation, StagedDocument, MAX_STAGED_BYTES};
 use crate::{
     parse_bytes_to_directory, read_local_file, ParseError, ParseOptions, ParseReceipt,
     MAX_PDF_PAGES, MAX_SOURCE_BYTES,
@@ -53,6 +53,60 @@ impl ParsedDocument {
 
     pub fn write_directory(&self, output: &Path) -> Result<(), ParseError> {
         crate::staging::write_file_map(output, &self.files)
+    }
+
+    /// Apply the plugin's origin while retaining the complete parsed content.
+    pub fn with_plugin_origin(
+        &self,
+        kind: &str,
+        source_ref: Option<String>,
+        options: ParseOptions,
+    ) -> Result<(Self, ParseReceipt), ParseError> {
+        validate_plugin_kind(kind)?;
+        let mut skipped_pages = self.skipped_pages.clone();
+        validate_plugin_pages(&mut skipped_pages, options)?;
+        let mut manifest: Value =
+            serde_json::from_str(&self.files["meta.json"]).map_err(ParseError::Manifest)?;
+        manifest["source_kind"] = serde_json::json!(kind);
+        if manifest.get("skipped_pages").is_some() || !skipped_pages.is_empty() {
+            manifest["skipped_pages"] = serde_json::json!(skipped_pages);
+        }
+        if let Some(source_ref) = source_ref {
+            manifest["source_ref"] = serde_json::json!(source_ref);
+        }
+        let sections = manifest["sections"]
+            .as_array()
+            .ok_or(ParseError::Malformed)?;
+        let receipt = ParseReceipt {
+            source_kind: kind.to_owned(),
+            sections: sections.len(),
+            chunks: self.files.len() - 1,
+            skipped_pages: skipped_pages.clone(),
+            source_sha256: None,
+            source_ref: manifest["source_ref"].as_str().map(str::to_owned),
+        };
+        let metadata = serde_json::to_string(&manifest).map_err(ParseError::Manifest)?;
+        let text_bytes: usize = self
+            .files
+            .iter()
+            .filter(|(path, _)| path.as_str() != "meta.json")
+            .map(|(_, text)| text.len())
+            .sum();
+        if text_bytes + metadata.len() > MAX_STAGED_BYTES {
+            return Err(ParseError::StagingTooLarge);
+        }
+        let mut files = self.files.clone();
+        files.insert("meta.json".into(), metadata);
+        Ok((
+            Self {
+                source_kind: kind.to_owned(),
+                skipped_pages,
+                files,
+                #[cfg(feature = "documents")]
+                source_spans: self.source_spans.clone(),
+            },
+            receipt,
+        ))
     }
 }
 
@@ -110,10 +164,14 @@ pub fn parse_payload(
     load_generated(&output, receipt)
 }
 
-pub fn parse_plugin_document(source_kind: &str, data: &[u8]) -> Result<ParsedDocument, ParseError> {
+pub fn parse_plugin_document(
+    source_kind: &str,
+    data: &[u8],
+    options: ParseOptions,
+) -> Result<ParsedDocument, ParseError> {
     let directory = tempfile::tempdir().map_err(ParseError::Write)?;
     let output = directory.path().join("document");
-    let receipt = stage_plugin_document(source_kind, data, &output, None)?;
+    let receipt = stage_plugin_document(source_kind, data, &output, None, options)?;
     load_generated(&output, receipt)
 }
 
@@ -165,36 +223,15 @@ pub fn stage_plugin_document(
     json: &[u8],
     output: &Path,
     source_ref: Option<String>,
+    options: ParseOptions,
 ) -> Result<ParseReceipt, ParseError> {
     if json.len() as u64 > MAX_SOURCE_BYTES {
         return Err(ParseError::SourceTooLarge);
     }
-    if kind.is_empty()
-        || kind.len() > 64
-        || !kind
-            .bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-    {
-        return Err(ParseError::Malformed);
-    }
+    validate_plugin_kind(kind)?;
     let mut document: PluginDocument =
         serde_json::from_slice(json).map_err(|_| ParseError::Malformed)?;
-    if document.skipped_pages.len() > MAX_PDF_PAGES as usize
-        || document
-            .skipped_pages
-            .iter()
-            .any(|&page| !(1..=MAX_PDF_PAGES).contains(&page))
-    {
-        return Err(ParseError::Malformed);
-    }
-    document.skipped_pages.sort_unstable();
-    if document
-        .skipped_pages
-        .windows(2)
-        .any(|pages| pages[0] == pages[1])
-    {
-        return Err(ParseError::Malformed);
-    }
+    validate_plugin_pages(&mut document.skipped_pages, options)?;
     let mut staging = StagedDocument::new(output, kind)?;
     for (index, section) in document.sections.into_iter().enumerate() {
         if section.title.trim().is_empty() || section.text.contains('\0') {
@@ -209,6 +246,36 @@ pub fn stage_plugin_document(
         )?;
     }
     staging.publish(document.skipped_pages, source_ref)
+}
+
+fn validate_plugin_pages(pages: &mut [u32], options: ParseOptions) -> Result<(), ParseError> {
+    if pages.len() > MAX_PDF_PAGES as usize
+        || pages
+            .iter()
+            .any(|&page| !(1..=MAX_PDF_PAGES).contains(&page))
+    {
+        return Err(ParseError::Malformed);
+    }
+    pages.sort_unstable();
+    if pages.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(ParseError::Malformed);
+    }
+    if !pages.is_empty() && !options.allow_degraded {
+        return Err(ParseError::Degraded(pages.to_vec()));
+    }
+    Ok(())
+}
+
+fn validate_plugin_kind(kind: &str) -> Result<(), ParseError> {
+    if kind.is_empty()
+        || kind.len() > 64
+        || !kind
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+    {
+        return Err(ParseError::Malformed);
+    }
+    Ok(())
 }
 
 /// Load a staged resource preview without writing to an engine.

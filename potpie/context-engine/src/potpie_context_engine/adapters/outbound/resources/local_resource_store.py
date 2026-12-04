@@ -117,7 +117,7 @@ class SourceDocument:
 
 
 def read_source_document(
-    source_dir: Path, *, stored_manifest: bool = False
+    source_dir: Path, *, stored_manifest: bool = False, allow_degraded: bool = True
 ) -> SourceDocument:
     """Read and fully validate the directory an extraction script produced.
 
@@ -138,6 +138,14 @@ def read_source_document(
         if stored_manifest
         else _source_skipped_pages(raw)
     )
+    if skipped_pages and allow_degraded is not True:
+        pages = list(skipped_pages)
+        raise ResourceStoreError(
+            "resource_document_degraded",
+            f"Pages {pages} need OCR.",
+            detail={"skipped_pages": pages},
+            recommended_next_action="Use --allow-degraded or set allow_degraded=true to import only the readable pages.",
+        )
     raw_sections = raw.get("sections")
     if not isinstance(raw_sections, list) or not raw_sections:
         raise ResourceStoreError(
@@ -444,6 +452,7 @@ class LocalResourceStore:
         files: ImportFiles | None = None,
         source_ref: str | None = None,
         source_kind: str | None = None,
+        allow_degraded: bool = True,
     ) -> DocumentManifest:
         return self.prepare_import(
             pot_id=pot_id,
@@ -452,6 +461,7 @@ class LocalResourceStore:
             files=files,
             source_ref=source_ref,
             source_kind=source_kind,
+            allow_degraded=allow_degraded,
         )()
 
     def prepare_import(
@@ -463,15 +473,15 @@ class LocalResourceStore:
         files: ImportFiles | None = None,
         source_ref: str | None = None,
         source_kind: str | None = None,
+        allow_degraded: bool = True,
     ) -> Callable[[], DocumentManifest]:
         """Validate and capture the input before the caller begins publication."""
         doc = require_resource_slug(slug, kind="document")
-        # Everything that can fail, fails before the first rename: a rejected
-        # import must leave the prior revision exactly as it was. The texts are
-        # read into memory here, so a scratch directory behind ``files`` is gone
-        # before the store touches its own state.
+        # Validate before touching the stored revision. The texts are read into
+        # memory here, so a scratch directory behind ``files`` is gone before
+        # the store touches its own state.
         with import_source(source_dir, files) as root:
-            source = read_source_document(root)
+            source = read_source_document(root, allow_degraded=allow_degraded)
 
         def publish() -> DocumentManifest:
             pot_root = self._pot_root(pot_id)
@@ -535,17 +545,19 @@ class LocalResourceStore:
             )
         counter = _read_revision_counter(pot_root, doc)
         if manifest.revision <= counter and (
-            not final.exists()
-            or manifest.revision
-            != _load_manifest(final, pot_id=pot_id, doc=doc).revision
+            prior is None or manifest.revision != prior.revision
         ):
             manifest = replace(manifest, revision=counter + 1)
         manifest = _with_pending_review(prior, manifest)
         if (
             prior is not None
-            and manifest.revision == prior.revision == counter
+            and manifest.revision == prior.revision
             and _manifest_to_json(manifest) == _manifest_to_json(prior)
         ):
+            # Older imports could publish before persisting the counter. Repair
+            # that state so the facade can index the already published revision.
+            if counter < manifest.revision:
+                _write_revision_counter(pot_root, doc, manifest.revision)
             return manifest
 
         # mkdtemp inside the pot root keeps staging on the same filesystem, so
@@ -563,8 +575,12 @@ class LocalResourceStore:
                     doc=doc,
                     new_revision=manifest.revision,
                 )
+            # Reserve the revision before making its contents visible so a
+            # counter failure leaves search in sync with the stored document.
+            # A later swap failure can leave a gap in revision numbers.
+            if counter < manifest.revision:
+                _write_revision_counter(pot_root, doc, manifest.revision)
             _swap_into_place(staging=staging, final=final, doc=doc)
-            _write_revision_counter(pot_root, doc, manifest.revision)
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
             raise

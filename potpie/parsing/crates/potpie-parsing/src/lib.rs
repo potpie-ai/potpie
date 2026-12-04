@@ -56,6 +56,7 @@ pub enum ParseError {
     LimitExceeded(&'static str),
     NeedsOcr(Vec<u32>),
     Degraded(Vec<u32>),
+    MissingFormulaCache { sheet: String, cell: String },
     EmptyDocument,
     SourceTooLarge,
     StagingTooLarge,
@@ -75,6 +76,7 @@ impl ParseError {
             Self::LimitExceeded(_) => "resource_document_too_large",
             Self::NeedsOcr(_) => "resource_document_needs_ocr",
             Self::Degraded(_) => "resource_document_degraded",
+            Self::MissingFormulaCache { .. } => "resource_xlsx_missing_formula_cache",
             Self::EmptyDocument => "resource_document_empty",
             Self::SourceTooLarge | Self::StagingTooLarge => "resource_document_too_large",
             Self::OutputExists => "resource_output_exists",
@@ -111,6 +113,10 @@ impl fmt::Display for ParseError {
             Self::Degraded(pages) => write!(
                 f,
                 "Pages {pages:?} need OCR. Use --allow-degraded to stage only the readable pages."
+            ),
+            Self::MissingFormulaCache { sheet, cell } => write!(
+                f,
+                "Worksheet {sheet:?}, cell {cell}, has a formula without a cached result. Recalculate and save the workbook, then try again."
             ),
             Self::EmptyDocument => write!(f, "The document has no usable text."),
             Self::SourceTooLarge => write!(

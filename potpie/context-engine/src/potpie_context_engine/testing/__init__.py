@@ -157,6 +157,7 @@ class InMemoryResourceStore:
         files: ImportFiles | None = None,
         source_ref: str | None = None,
         source_kind: str | None = None,
+        allow_degraded: bool = True,
     ) -> DocumentManifest:
         return self.prepare_import(
             pot_id=pot_id,
@@ -165,6 +166,7 @@ class InMemoryResourceStore:
             files=files,
             source_ref=source_ref,
             source_kind=source_kind,
+            allow_degraded=allow_degraded,
         )()
 
     def prepare_import(
@@ -176,10 +178,11 @@ class InMemoryResourceStore:
         files: ImportFiles | None = None,
         source_ref: str | None = None,
         source_kind: str | None = None,
+        allow_degraded: bool = True,
     ) -> Callable[[], DocumentManifest]:
         doc = require_resource_slug(slug, kind="document")
         with import_source(source_dir, files) as root:
-            source = read_source_document(root)
+            source = read_source_document(root, allow_degraded=allow_degraded)
         return partial(
             self._import_validated,
             pot_id=pot_id,

@@ -532,6 +532,7 @@ class ResourceStorePort(Protocol):
         files: ImportFiles | None = None,
         source_ref: str | None = None,
         source_kind: str | None = None,
+        allow_degraded: bool = True,
     ) -> DocumentManifest:
         """Absorb a validated chunk directory as document ``slug``.
 
@@ -546,7 +547,9 @@ class ResourceStorePort(Protocol):
         Atomic: a directory that fails validation leaves any prior revision of
         the document exactly as it was. Re-importing the same slug replaces the
         chunk set and bumps ``revision``. ``source_ref`` / ``source_kind``
-        override the values the directory's ``meta.json`` declares."""
+        override the values the directory's ``meta.json`` declares. A host
+        passes ``allow_degraded=False`` without explicit consent, so a manifest
+        that lists skipped pages is rejected before publication."""
         ...
 
     def get(self, *, pot_id: str, resource_id: str) -> Chunk:

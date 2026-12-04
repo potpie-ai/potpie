@@ -45,6 +45,7 @@ def pdf_bytes(
     digital_pages=1,
     page_content=None,
     page_tree_attributes="",
+    blank_page=None,
 ):
     """Create a small PDF with real text and/or a full-page bitmap."""
     objects = []
@@ -77,6 +78,25 @@ def pdf_bytes(
                 f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] {rotation} "
                 f"/Resources << /Font << /F1 {font} 0 R >> >> /Contents {content} 0 R >>"
             )
+        )
+    if blank_page is not None:
+        if blank_page == "no-contents":
+            contents = ""
+        elif blank_page == "empty-array":
+            contents = "/Contents []"
+        elif blank_page == "compressed":
+            compressed = zlib.compress(b" \r\n")
+            content = add(
+                b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(compressed)
+                + compressed
+                + b"\nendstream"
+            )
+            contents = f"/Contents [{content} 0 R]"
+        else:
+            content = add(stream(b"" if blank_page == "empty-stream" else b" \r\n\t"))
+            contents = f"/Contents {content} 0 R"
+        pages.append(
+            add(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] {contents} >>")
         )
     if scanned:
         image = zlib.compress(bytes([180]) * 256 * 256)
@@ -510,6 +530,36 @@ def test_mixed_and_scan_only_pdf(tmp_path):
     assert not (tmp_path / "scan").exists()
 
 
+@pytest.mark.parametrize(
+    "blank_page",
+    ["no-contents", "empty-stream", "empty-array", "compressed", "whitespace"],
+)
+def test_blank_pdf_page_does_not_require_ocr(tmp_path, blank_page):
+    source = tmp_path / "separator.pdf"
+    source.write_bytes(pdf_bytes(blank_page=blank_page))
+    out = tmp_path / "out"
+
+    receipt = parse_to_directory(source, out)
+
+    assert receipt.skipped_pages == []
+    manifest, text = staged(out)
+    assert "quartzrelay" in text
+    assert [c["page"] for s in manifest["sections"] for c in s["chunks"]] == [1]
+
+
+def test_blank_pdf_page_does_not_hide_the_following_scan(tmp_path):
+    source = tmp_path / "mixed.pdf"
+    source.write_bytes(pdf_bytes(blank_page="no-contents", scanned=True))
+    out = tmp_path / "out"
+
+    with pytest.raises(ParsingError) as error:
+        parse_to_directory(source, out)
+    assert error.value.code == "resource_document_degraded"
+    assert error.value.skipped_pages == [3]
+    assert not out.exists()
+    assert parse_to_directory(source, out, allow_degraded=True).skipped_pages == [3]
+
+
 def test_docx_and_filename_conflict(tmp_path):
     source = tmp_path / "office.docx"
     main = "word/document.xml"
@@ -547,7 +597,7 @@ def test_xlsx_preserves_original_sheet_rows_and_cached_values(tmp_path, extra_ta
     worksheet = f'''
     <worksheet xmlns="{SHEET}"><sheetData>
       <row r="2"><c r="A2" t="inlineStr"><is><t>SKU</t></is></c><c r="XFD2" t="inlineStr"><is><t>Units</t></is></c></row>
-      <row r="900000"><c r="A900000" t="inlineStr"><is><t>bolts 🙂</t></is></c><c r="XFD900000"><f>2+2</f><v>9</v></c></row>
+      <row r="900000"><c r="A900000" t="inlineStr"><is><t>bolts 🙂</t></is></c><c r="B900000" t="str"><f>IF(FALSE,1,"")</f><v/></c><c r="XFD900000"><f>2+2</f><v>9</v></c></row>
     </sheetData></worksheet>'''
     package(
         source,
@@ -609,6 +659,31 @@ def test_xlsx_omits_ambiguous_duplicate_cell_coordinates(tmp_path):
         for span in chunk["source_spans"]
     ]
     assert cells == [(2, 16384), (900000, 1), (900000, 16384)]
+
+
+@pytest.mark.parametrize(
+    ("cell_type", "missing_cache"), [(b"", b""), (b"", b"<v/>"), (b' t="str"', b"")]
+)
+def test_xlsx_reports_formula_without_cached_result_before_staging(
+    tmp_path, cell_type, missing_cache
+):
+    source = tmp_path / "inventory.xlsx"
+    with ZipFile(FIXTURES / "sparse.xlsx") as original, ZipFile(source, "w") as archive:
+        for name in original.namelist():
+            content = original.read(name)
+            if name == "xl/worksheets/sheet1.xml":
+                content = content.replace(
+                    b'<c r="XFD900000"><f>2+2</f><v>9</v>',
+                    b'<c r="XFD900000"' + cell_type + b"><f>2+2</f>" + missing_cache,
+                )
+            archive.writestr(name, content)
+
+    output = tmp_path / "staged"
+    with pytest.raises(ParsingError) as error:
+        parse_to_directory(source, output)
+    assert error.value.code == "resource_xlsx_missing_formula_cache"
+    assert "Inventory" in str(error.value) and "XFD900000" in str(error.value)
+    assert not output.exists()
 
 
 @pytest.mark.parametrize(("epoch", "serial"), [(0, 46358), (1, 44896)])
@@ -1049,7 +1124,7 @@ def test_binding_model_and_plugin_staging(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(("scanned", "pages"), [(False, []), (True, [2])])
-def test_plugin_preserves_skipped_pages_from_parsed_document(
+def test_plugin_preserves_chunks_and_skipped_pages_from_parsed_document(
     tmp_path, monkeypatch, scanned, pages
 ):
     from potpie_parsing import (
@@ -1072,6 +1147,7 @@ def test_plugin_preserves_skipped_pages_from_parsed_document(
     monkeypatch.setattr(_plugins, "_parsers", {})
     register_parser(PdfPlugin(), override=True)
     data = pdf_bytes(scanned=scanned)
+    native = _plugins._native.parse_bytes("example.pdf", data, allow_degraded=scanned)
     output = tmp_path / "staged"
     if scanned:
         with pytest.raises(ParsingError) as error:
@@ -1083,10 +1159,22 @@ def test_plugin_preserves_skipped_pages_from_parsed_document(
     document = parse_bytes("example.pdf", data, allow_degraded=scanned)
     assert document.source_kind == "fixture-pdf-plugin"
     assert document.skipped_pages == document.to_dict()["skipped_pages"] == pages
+    sections = native.to_dict()["sections"]
+    assert sections[0]["slug"] == "page-1-body"
+    assert sections[0]["chunks"][0]["page"] == 1
+    assert document.to_dict()["sections"] == sections
+    source_ref = "file:///fixture/example.pdf"
     receipt = parse_bytes_to_directory(
-        "example.pdf", data, output, allow_degraded=scanned
+        "example.pdf",
+        data,
+        output,
+        allow_degraded=scanned,
+        reference_resolver=lambda _digest: source_ref,
     )
-    assert receipt.skipped_pages == read_dir(output).skipped_pages == pages
+    stored = read_dir(output)
+    assert receipt.skipped_pages == stored.skipped_pages == pages
+    assert receipt.source_ref == stored.to_dict()["source_ref"] == source_ref
+    assert stored.to_dict()["sections"] == sections
     manifest, _ = staged(output)
     assert manifest.get("skipped_pages", []) == pages
 

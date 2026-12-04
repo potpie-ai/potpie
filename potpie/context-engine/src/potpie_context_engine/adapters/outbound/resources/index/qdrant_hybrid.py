@@ -486,6 +486,15 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             return dataclasses.replace(report, pending_embeddings=report.windows)
         return report
 
+    def _pending_document_windows(
+        self, conn: sqlite3.Connection, pot_id: str, doc: str
+    ) -> int:
+        if self.embedder is None:
+            return 0
+        return sync.pending_window_count(
+            conn, collection=self.collection, pot_id=pot_id, doc=doc
+        )
+
     def pending_count(self, *, pot_id: str | None = None) -> int:
         conn = self._try_connect()
         if conn is None:

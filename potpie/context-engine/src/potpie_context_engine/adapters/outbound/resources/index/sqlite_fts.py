@@ -38,6 +38,7 @@ import re
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -538,6 +539,24 @@ class SqliteFtsResourceIndex:
             pot_id=pot_id, manifest=manifest, chunks=chunks, force=False
         )
 
+    def sync_document(
+        self,
+        *,
+        pot_id: str,
+        manifest: DocumentManifest,
+        chunks: tuple[Chunk, ...],
+        current_revision: Callable[[], int | None],
+        rebuild: bool = False,
+    ) -> IndexReport:
+        """Project a store-owned revision, allowing an explicit rebuild to repair drift."""
+        return self.index_document(
+            pot_id=pot_id,
+            manifest=manifest,
+            chunks=chunks,
+            force=rebuild,
+            current_revision=current_revision,
+        )
+
     def index_document(
         self,
         *,
@@ -545,6 +564,7 @@ class SqliteFtsResourceIndex:
         manifest: DocumentManifest,
         chunks: tuple[Chunk, ...],
         force: bool = True,
+        current_revision: Callable[[], int | None] | None = None,
     ) -> IndexReport:
         """Replace one document's rows with this revision's.
 
@@ -566,13 +586,27 @@ class SqliteFtsResourceIndex:
         with self._lock:
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                # Validate after taking the writer lock, so a delayed rebuild
+                # or import cannot undo a projection already written by a peer.
+                if (
+                    current_revision is not None
+                    and current_revision() != manifest.revision
+                ):
+                    conn.commit()
+                    return IndexReport(
+                        doc=doc,
+                        profile=self.profile,
+                        detail="stored revision changed before indexing",
+                    )
                 current = conn.execute(
                     "SELECT revision FROM documents WHERE pot_id=? AND doc=?",
                     (pot_id, doc),
                 ).fetchone()
                 if current is not None:
                     indexed_revision = int(current["revision"])
-                    if indexed_revision > manifest.revision:
+                    if indexed_revision > manifest.revision and not (
+                        force and current_revision is not None
+                    ):
                         conn.commit()
                         return IndexReport(
                             doc=doc,
@@ -580,15 +614,7 @@ class SqliteFtsResourceIndex:
                             detail=f"newer revision {indexed_revision} is already indexed",
                         )
                     if not force and indexed_revision == manifest.revision:
-                        pending = 0
-                        if self.embedder is not None:
-                            pending = int(
-                                conn.execute(
-                                    "SELECT COUNT(*) FROM windows "
-                                    "WHERE pot_id=? AND doc=? AND embedding IS NULL",
-                                    (pot_id, doc),
-                                ).fetchone()[0]
-                            )
+                        pending = self._pending_document_windows(conn, pot_id, doc)
                         conn.commit()
                         return IndexReport(
                             doc=doc,
@@ -677,6 +703,19 @@ class SqliteFtsResourceIndex:
             # drain that will never run.
             pending_embeddings=windows_written if self.capabilities().semantic else 0,
             removed_chunks=removed,
+        )
+
+    def _pending_document_windows(
+        self, conn: sqlite3.Connection, pot_id: str, doc: str
+    ) -> int:
+        if self.embedder is None:
+            return 0
+        return int(
+            conn.execute(
+                "SELECT COUNT(*) FROM windows "
+                "WHERE pot_id=? AND doc=? AND embedding IS NULL",
+                (pot_id, doc),
+            ).fetchone()[0]
         )
 
     def _write_chunk_windows(

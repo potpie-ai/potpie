@@ -48,7 +48,7 @@ impl SourceRange {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct SourceSpan {
     start: usize,
     end: usize,

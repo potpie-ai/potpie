@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import re
 import threading
 from collections.abc import Callable
@@ -89,21 +89,12 @@ def _registration(filename: str | Path) -> _Registration | None:
 
 def _plugin_payload(
     registration: _Registration, data: bytes, filename: str | Path, allow_degraded: bool
-) -> bytes:
+) -> _native.ParsedDocument | bytes:
     parsed = registration.parser.parse(
         data, str(filename), ParseOptions(allow_degraded)
     )
     if isinstance(parsed, _native.ParsedDocument):
-        parsed = {
-            "skipped_pages": parsed.skipped_pages,
-            "sections": [
-                {
-                    "title": section["title"],
-                    "text": "\n\n".join(chunk["text"] for chunk in section["chunks"]),
-                }
-                for section in parsed.to_dict()["sections"]
-            ],
-        }
+        return parsed
     try:
         return json.dumps(parsed, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (TypeError, ValueError) as exc:
@@ -149,7 +140,9 @@ def parse_bytes(
         data,
         allow_degraded,
         lambda: _native.parse_bytes(filename, data, allow_degraded=allow_degraded),
-        _native.parse_plugin_document,
+        lambda name, payload: _native.parse_plugin_document(
+            name, payload, allow_degraded=allow_degraded
+        ),
     )
 
 
@@ -189,6 +182,7 @@ def parse_bytes_to_directory(
             reference_resolver(hashlib.sha256(data).hexdigest())
             if reference_resolver is not None
             else None,
+            allow_degraded=allow_degraded,
         ),
     )
 

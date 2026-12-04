@@ -136,10 +136,12 @@ pub(crate) fn stage_xlsx(bytes: &[u8], output: &mut StagedDocument) -> Result<()
         let mut row_text = String::new();
         let mut row_ranges = HashMap::new();
         let mut row_number = 0;
+        let mut has_empty_cells = false;
         while let Some((cell, style_id)) = cells
             .next_cell_with_style_id()
             .map_err(|_| ParseError::Malformed)?
         {
+            has_empty_cells |= matches!(cell.get_value(), DataRef::Empty);
             let time_only = time_only_styles.get(style_id).copied().unwrap_or(false);
             let value = render_xlsx_cell(cell.get_value(), date_limit, time_only);
             if value.trim().is_empty() {
@@ -177,6 +179,30 @@ pub(crate) fn stage_xlsx(bytes: &[u8], output: &mut StagedDocument) -> Result<()
                         }));
                     }
                     Entry::Vacant(_) => {}
+                }
+            }
+        }
+        drop(cells);
+        if has_empty_cells {
+            // Calamine exposes formula metadata and style IDs through separate
+            // streams. Only rescan sheets where a cached result could be missing.
+            let mut formulas = workbook
+                .worksheet_cells_reader(&sheet.name)
+                .map_err(|_| ParseError::Malformed)?;
+            while let Some(cell) = formulas
+                .next_cell_with_formula_metadata()
+                .map_err(|_| ParseError::Malformed)?
+            {
+                if cell.formula.is_some() && matches!(cell.value, DataRef::Empty) {
+                    let (row, column) = cell.pos;
+                    let mut address = String::new();
+                    append_column_label(&mut address, column);
+                    write!(address, "{}", u64::from(row) + 1)
+                        .expect("writing to a string cannot fail");
+                    return Err(ParseError::MissingFormulaCache {
+                        sheet: sheet.name,
+                        cell: address,
+                    });
                 }
             }
         }
@@ -304,7 +330,7 @@ fn render_clock(hour: u64, minute: u64, second: u64, milli: u64) -> String {
     }
 }
 
-fn append_cell(out: &mut String, mut column: u32, value: &str) -> Result<Range<usize>, ParseError> {
+fn append_column_label(out: &mut String, mut column: u32) {
     // Use A, B, AA identifiers so empty columns need no placeholder cells.
     // Seven base-26 letters suffice for every u32 column index.
     let mut letters = [' '; 7];
@@ -317,10 +343,14 @@ fn append_cell(out: &mut String, mut column: u32, value: &str) -> Result<Range<u
         }
         column = column / 26 - 1;
     }
+    out.extend(letters[start..].iter().copied());
+}
+
+fn append_cell(out: &mut String, column: u32, value: &str) -> Result<Range<usize>, ParseError> {
     if !out.is_empty() {
         out.push_str(" | ");
     }
-    out.extend(letters[start..].iter().copied());
+    append_column_label(out, column);
     out.push('=');
     let value_start = out.len();
     // Keep the original row address on continuations, even for multiline cells.

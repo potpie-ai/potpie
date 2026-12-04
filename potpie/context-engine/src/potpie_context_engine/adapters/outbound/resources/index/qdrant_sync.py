@@ -251,24 +251,39 @@ def delete_pending(
     return len(rows)
 
 
-def pending_count(
-    conn: sqlite3.Connection, *, collection: str, pot_id: str | None
+def pending_window_count(
+    conn: sqlite3.Connection,
+    *,
+    collection: str,
+    pot_id: str | None,
+    doc: str | None = None,
 ) -> int:
     scope = " AND w.pot_id=?" if pot_id else ""
     params: list[Any] = [collection, collection]
     if pot_id:
         params.append(pot_id)
-    windows = conn.execute(
-        "SELECT COUNT(*) FROM windows w JOIN qdrant_windows i ON i.window_id=w.id "
-        "LEFT JOIN qdrant_points p "
-        "ON p.window_id=w.id AND p.collection=? "
-        "WHERE i.skipped_collection IS NOT ? "
-        "AND (w.embedding IS NULL OR p.point_id IS NULL OR p.synced=0)" + scope,
-        params,
-    ).fetchone()[0]
+    if doc is not None:
+        scope += " AND w.doc=?"
+        params.append(doc)
+    return int(
+        conn.execute(
+            "SELECT COUNT(*) FROM windows w JOIN qdrant_windows i ON i.window_id=w.id "
+            "LEFT JOIN qdrant_points p "
+            "ON p.window_id=w.id AND p.collection=? "
+            "WHERE i.skipped_collection IS NOT ? "
+            "AND (w.embedding IS NULL OR p.point_id IS NULL OR p.synced=0)" + scope,
+            params,
+        ).fetchone()[0]
+    )
+
+
+def pending_count(
+    conn: sqlite3.Connection, *, collection: str, pot_id: str | None
+) -> int:
+    windows = pending_window_count(conn, collection=collection, pot_id=pot_id)
     deletes = conn.execute(
         "SELECT COUNT(*) FROM qdrant_deletes WHERE completed=0"
         + (" AND pot_id=?" if pot_id else ""),
         (pot_id,) if pot_id else (),
     ).fetchone()[0]
-    return int(windows) + int(deletes)
+    return windows + int(deletes)

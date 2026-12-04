@@ -223,31 +223,55 @@ pub fn read_source_bytes(
 }
 
 #[pyfunction]
-#[pyo3(signature = (source_kind, data, output, source_ref=None))]
+#[pyo3(signature = (source_kind, data, output, source_ref=None, *, allow_degraded=false))]
 pub fn stage_plugin_document(
     py: Python<'_>,
     source_kind: &str,
-    data: &Bound<'_, pyo3::types::PyBytes>,
+    data: &Bound<'_, PyAny>,
     output: PathBuf,
     source_ref: Option<String>,
+    allow_degraded: bool,
 ) -> PyResult<ParseReceipt> {
-    let bytes = data.as_bytes();
+    let options = potpie_parsing::ParseOptions { allow_degraded };
+    if let Ok(document) = data.cast::<ParsedDocument>() {
+        let content = &document.get().content;
+        return receipt(
+            py,
+            py.detach(|| {
+                let (document, report) =
+                    content.with_plugin_origin(source_kind, source_ref, options)?;
+                document.write_directory(&output)?;
+                Ok(report)
+            }),
+        );
+    }
+    let bytes = data.cast::<pyo3::types::PyBytes>()?.as_bytes();
     receipt(
         py,
         py.detach(|| {
-            potpie_parsing::stage_plugin_document(source_kind, bytes, &output, source_ref)
+            potpie_parsing::stage_plugin_document(source_kind, bytes, &output, source_ref, options)
         }),
     )
 }
 
 #[pyfunction]
+#[pyo3(signature = (source_kind, data, *, allow_degraded=false))]
 pub fn parse_plugin_document(
     py: Python<'_>,
     source_kind: &str,
-    data: &Bound<'_, pyo3::types::PyBytes>,
+    data: &Bound<'_, PyAny>,
+    allow_degraded: bool,
 ) -> PyResult<ParsedDocument> {
-    let bytes = data.as_bytes();
-    py.detach(|| potpie_parsing::parse_plugin_document(source_kind, bytes))
+    let options = potpie_parsing::ParseOptions { allow_degraded };
+    if let Ok(document) = data.cast::<ParsedDocument>() {
+        let content = &document.get().content;
+        return py
+            .detach(|| content.with_plugin_origin(source_kind, None, options))
+            .map(|(content, _)| ParsedDocument { content })
+            .map_err(|error| parse_error(py, error));
+    }
+    let bytes = data.cast::<pyo3::types::PyBytes>()?.as_bytes();
+    py.detach(|| potpie_parsing::parse_plugin_document(source_kind, bytes, options))
         .map(|content| ParsedDocument { content })
         .map_err(|error| parse_error(py, error))
 }

@@ -27,11 +27,17 @@ from potpie.runtime import (
     EngineOperationRequest,
     FailureResponse,
     SuccessResponse,
+    decode_request,
     decode_response,
+    encode_request,
     encode_response,
 )
 from potpie.runtime.local_engine import LocalEngineOperations
 from potpie_context_engine import ContextIdentity, DomainError, Failure, Success
+from potpie_context_engine.adapters.outbound.resources import LocalResourceStore
+from potpie_context_engine.adapters.outbound.resources.index import (
+    SqliteFtsResourceIndex,
+)
 from potpie_context_engine.application.services.resource_facade import ResourceFacade
 from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter
 from potpie_context_engine.core.ports.resource_index import (
@@ -48,6 +54,7 @@ from potpie_context_engine.core.ports.resource_store import (
     ResourceStoreStatus,
     SectionManifest,
     format_resource_id,
+    read_import_files,
 )
 from potpie_context_engine.core.resource_projection import project_resource_text
 from potpie_context_engine.requests import (
@@ -310,6 +317,7 @@ def test_staged_mixed_pdf_requires_consent_at_import(tmp_path, manifest_kind, ov
     imported = _run([*args, "--allow-degraded"])
     assert imported.exit_code == 0
     assert host.store.calls.count("import_dir") == 1
+    assert host.store.import_kwargs[0]["allow_degraded"] is True
     payload = json.loads(imported.stdout)
     assert payload["parsing"]["skipped_pages"] == [2]
     assert "Pages requiring OCR were skipped: 2" in payload["warnings"]
@@ -318,7 +326,10 @@ def test_staged_mixed_pdf_requires_consent_at_import(tmp_path, manifest_kind, ov
         assert "citation_granularity" not in payload["parsing"]
 
 
-def test_direct_plugin_import_requires_consent_for_skipped_pages(tmp_path, monkeypatch):
+@pytest.mark.parametrize("native_result", [False, True])
+def test_plugin_parse_and_import_require_consent_for_skipped_pages(
+    tmp_path, monkeypatch, native_result
+):
     from potpie_parsing import _plugins, read_dir, register_parser
 
     staged = _import_dir(tmp_path / "parsed", source_kind="pdf")
@@ -326,7 +337,14 @@ def test_direct_plugin_import_requires_consent_for_skipped_pages(tmp_path, monke
     manifest = json.loads(metadata.read_text(encoding="utf-8"))
     manifest["skipped_pages"] = [2]
     metadata.write_text(json.dumps(manifest), encoding="utf-8")
-    partial = read_dir(staged)
+    partial = (
+        read_dir(staged)
+        if native_result
+        else {
+            "sections": [{"title": "Page 1", "text": "Readable"}],
+            "skipped_pages": [2],
+        }
+    )
 
     class PdfPlugin:
         name = "fixture-pdf-plugin"
@@ -340,6 +358,20 @@ def test_direct_plugin_import_requires_consent_for_skipped_pages(tmp_path, monke
     source = tmp_path / "example.wrappedpdf"
     source.write_bytes(b"Read by the test plugin")
     host = _host()
+    output = tmp_path / "output"
+    parse_args = ["parse", str(source), "--out", str(output)]
+
+    refused_parse = _run(parse_args)
+    assert refused_parse.exit_code == 1
+    failure = json.loads(refused_parse.stdout)
+    assert failure["code"] == "resource_document_degraded"
+    assert failure["detail"] == {"skipped_pages": [2]}
+    assert not output.exists()
+
+    accepted_parse = _run([*parse_args, "--allow-degraded"])
+    assert accepted_parse.exit_code == 0
+    assert read_dir(output).skipped_pages == [2]
+
     args = ["import", str(source), "--doc", DOC]
 
     refused = _run(args)
@@ -1400,6 +1432,67 @@ def _envelope(operation: EngineOperation, payload) -> EngineOperationRequest:
         selector=ContextSelector(kind="explicit", value="p"),
         payload=payload,
     )
+
+
+@pytest.mark.anyio
+async def test_engine_requires_consent_before_replacing_a_complete_pdf(tmp_path):
+    host = _Host(_CountingStore())
+    store = LocalResourceStore(home=tmp_path)
+    index = SqliteFtsResourceIndex(home=tmp_path)
+    host.resources.store = store
+    host.resources.index = index
+    operations = LocalEngineOperations(host)
+    context = ContextIdentity("p")
+    page_one = _section(
+        "page-one", chunks=[{"label": "Page 1", "text": "firstpage", "page": 1}]
+    )
+    page_two = _section(
+        "page-two", chunks=[{"label": "Page 2", "text": "secondpage", "page": 2}]
+    )
+    complete = read_import_files(
+        _import_dir(tmp_path / "complete", [page_one, page_two])
+    )
+    partial = read_import_files(_import_dir(tmp_path / "partial", [page_one]))
+    metadata = json.loads(partial["meta.json"])
+    metadata["skipped_pages"] = [2]
+    # A path alias still resolves to the manifest the receiving store reads.
+    partial["./meta.json"] = json.dumps(metadata)
+
+    async def submit(request):
+        envelope = _envelope(EngineOperation.RESOURCE_IMPORT, request)
+        decoded = decode_request(encode_request(envelope))
+        assert isinstance(decoded, Success), decoded
+        assert decoded.value.payload == request
+        return await operations.resource_import(context, decoded.value.payload)
+
+    try:
+        first = await submit(ResourceImportRequest(doc=DOC, files=complete))
+        assert isinstance(first, Success)
+        original = index.search(pot_id="p", query="secondpage").hits[0]
+
+        refused = await submit(
+            ResourceImportRequest(doc=DOC, files=partial, source_kind="archive")
+        )
+        assert isinstance(refused, Failure)
+        assert refused.error.code == "resource_document_degraded"
+        assert refused.error.details["detail"] == {"skipped_pages": [2]}
+        assert store.current_manifest(pot_id="p", slug=DOC).revision == 1
+        assert (
+            index.search(pot_id="p", query="secondpage").hits[0].resource_id
+            == original.resource_id
+        )
+
+        accepted = await submit(
+            ResourceImportRequest(doc=DOC, files=partial, allow_degraded=True)
+        )
+        assert isinstance(accepted, Success)
+        assert accepted.value.manifest.revision == 2
+        assert not index.search(pot_id="p", query="secondpage").hits
+        assert (
+            store.get(pot_id="p", resource_id=original.resource_id).text == "secondpage"
+        )
+    finally:
+        index.close()
 
 
 def _imported_result(tmp_path):

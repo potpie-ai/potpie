@@ -12,7 +12,7 @@ use crate::markdown::{Block, Framing};
 use crate::source_spans::{SourceRange, SourceSpans, MAX_SOURCE_SPANS};
 use crate::{ParseError, ParseReceipt, LABEL_CHARS, MAX_CHARS, TARGET_CHARS};
 
-const MAX_STAGED_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_STAGED_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Serialize)]
 struct Chunk {

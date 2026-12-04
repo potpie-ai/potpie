@@ -9,6 +9,7 @@ use crate::{markdown, pdf_columns, ParseError, ParseOptions, MAX_PDF_PAGES};
 
 const MAX_LAYOUT_CACHE_BYTES: usize = 1024 * 1024;
 const MAX_LAYOUT_CACHE_OBJECTS: usize = 4_096;
+const MAX_BLANK_STREAM_BYTES: usize = 4_096;
 pub(crate) type PageDimensions = BTreeMap<u32, [f32; 2]>;
 
 pub(crate) fn stage(
@@ -23,21 +24,27 @@ pub(crate) fn stage(
     let mut layout_source = None;
     let mut tagged = false;
     let mut page_count = 0;
+    let mut blank_pages = BTreeSet::new();
     if let Ok(document) = load_bounded(bytes) {
         if !document.is_encrypted() {
-            page_count = document
+            let pages: Vec<_> = document
                 .page_iter()
                 .take(MAX_PDF_PAGES as usize + 1)
-                .count();
+                .collect();
+            page_count = pages.len();
             check_page_limit(page_count)?;
+            blank_pages.extend(
+                (1..)
+                    .zip(pages.iter().copied())
+                    .filter_map(|(page, id)| page_is_blank(&document, id).then_some(page)),
+            );
             tagged = document
                 .catalog()
                 .is_ok_and(|catalog| catalog.has(b"StructTreeRoot"));
             if let Some(dimensions) = dimensions {
                 dimensions.extend(
-                    document
-                        .get_pages()
-                        .into_iter()
+                    (1..)
+                        .zip(pages)
                         .filter_map(|(page, id)| Some((page, display_size(&document, id)?))),
                 );
             }
@@ -66,7 +73,9 @@ pub(crate) fn stage(
     let mut readable = Vec::new();
     for page in result.pages {
         if page.needs_ocr && page.ocr_reason.as_deref() != Some(OCR_REASON_NO_TEXT) {
-            skipped.insert(page.page + 1);
+            if !blank_pages.contains(&(page.page + 1)) {
+                skipped.insert(page.page + 1);
+            }
         } else if !page.markdown.trim().is_empty() {
             readable.push(page);
         }
@@ -87,6 +96,41 @@ pub(crate) fn stage(
         markdown::stage(&page.markdown, output, Citation::Page(page.page + 1))?;
     }
     Ok(skipped)
+}
+
+fn page_is_blank(document: &Document, id: ObjectId) -> bool {
+    let Ok(page) = document.get_dictionary(id) else {
+        return false;
+    };
+    // An annotation can have a visible appearance without a page content stream.
+    if page.has(b"Annots")
+        && !matches!(page.get_deref(b"Annots", document),
+            Ok(Object::Array(annotations)) if annotations.is_empty())
+    {
+        return false;
+    }
+    if !page.has(b"Contents") {
+        return true;
+    }
+    match page.get_deref(b"Contents", document) {
+        Ok(Object::Null) => true,
+        Ok(Object::Array(contents)) => contents.iter().all(|entry| {
+            matches!(document.dereference(entry), Ok((_, Object::Stream(stream))) if stream_is_empty(stream))
+        }),
+        Ok(Object::Stream(stream)) => stream_is_empty(stream),
+        _ => false,
+    }
+}
+
+fn stream_is_empty(stream: &lopdf::Stream) -> bool {
+    let whitespace = |byte: &u8| matches!(byte, b'\0' | b'\t' | b'\n' | b'\x0c' | b'\r' | b' ');
+    if stream.dict.has(b"Filter") {
+        stream
+            .decompressed_content_with_limit(MAX_BLANK_STREAM_BYTES)
+            .is_ok_and(|bytes| bytes.iter().all(whitespace))
+    } else {
+        stream.content.iter().all(whitespace)
+    }
 }
 
 fn display_size(document: &Document, page: ObjectId) -> Option<[f32; 2]> {
