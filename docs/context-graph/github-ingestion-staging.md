@@ -10,7 +10,7 @@ flowchart LR
   GH[GitHub App] -->|signed HTTPS POST| RX[ECS receiver]
   RX -->|SendMessage| Q[(SQS)]
   RX -.->|oversized body only| S3[(Private S3)]
-  Q -->|event source mapping| W[Lambda writer]
+  Q -->|SQS event source mapping| W[Event Writer Lambda]
   W -.->|verify referenced bytes| S3
   W -->|TLS transaction| DB[(Existing RDS PostgreSQL)]
   DB --> API[ECS Ledger API]
@@ -25,7 +25,7 @@ flowchart LR
 
 1. GitHub posts to `/webhooks/github`. The receiver checks the HMAC over the original bytes and checks the installation and public repository against its trusted binding. Every subscribed repository event type can enter the feed. Signed installation and repository access changes are handled separately.
 2. The receiver returns HTTP 204 after SQS accepts the envelope. A queue failure returns 503. A delivery with a bad signature returns 401. Delivery bodies and authorization headers stay out of logs.
-3. The SQS event source invokes the Lambda writer in batches of five, with at most four concurrent batches. For each delivery, one PostgreSQL transaction locks the binding, deduplicates the provider delivery ID, stores the envelope including the original UTF-8 JSON, and advances the feed position. A retry after commit returns success at the existing position. The Lambda response names individual failed messages for retry. SQS retains the main queue for four days and moves repeatedly failing messages to a 14-day dead-letter queue after five receives.
+3. The **Event Writer Lambda** is required for SQS deliveries to reach the feed. Its SQS trigger invokes it with up to five messages per batch and at most four concurrent batches. For each authorized event, one PostgreSQL transaction locks the binding, deduplicates the provider delivery ID, stores the envelope including the original UTF-8 JSON, and advances the feed position. A retry after commit adds no row. The Lambda response names individual failed messages for retry. SQS retains the main queue for four days and moves repeatedly failing messages to a 14-day dead-letter queue after five receives.
 4. A consumer authenticates with its scoped reader token, discovers its feed, and requests events after its saved cursor. Potpie stores the whole page and its cursor together in local SQLite **before** interpreting any events. Its current projector recognizes public GitHub merges. It keeps other event types in the local inbox. Different deliveries about the same merge produce one verified graph fact.
 5. A powered-off laptop accumulates no local writes. The hosted services continue to accept deliveries. When the daemon is running again, it pulls successive pages immediately until caught up. Empty reads back off from about 30 seconds to five minutes with jitter. SSE is an optional future wake-up hint. All correctness and recovery work through cursor pull.
 
@@ -61,7 +61,9 @@ A successful ECS task launch confirms dispatch. The `ledger_recovery_succeeded` 
 
 ## Deploy on the existing AWS resources
 
-Reuse the staging CloudFormation stack, ECS cluster, ALB, ECR repository, private subnets, security groups, RDS instance and existing Secrets Manager values. The template adds the delivery queue, DLQ, writer Lambda, recovery schedule, alarm rules, scoped roles and an optional private overflow bucket. The receiver gets SQS send access. The writer gets queue-consumer access and access to the runtime database secret and CA. ECS injects the webhook secret and scoped reader token. No graph server runs in AWS.
+Reuse the staging CloudFormation stack, ECS cluster, ALB, ECR repository, private subnets, security groups, RDS instance and existing Secrets Manager values. The template adds the delivery queue, DLQ, Event Writer Lambda and its SQS trigger, recovery schedule, alarm rules, scoped roles and an optional private overflow bucket. The receiver gets SQS send access. The writer gets queue-consumer access and access to the runtime database secret and CA. ECS injects the webhook secret and scoped reader token.
+
+**Where to find the writer.** In CloudFormation, the staging stack’s `WriterFunction` output gives the function name to open in the Lambda console. The stack creates the function as `Writer` and its SQS trigger as `WriterSubscription`. The function reuses the ECS image with the handler `event_ledger.writer.handler`. The trigger is enabled when `EnableService=true`, independently of the recovery schedule. If the trigger is disabled, the receiver can still acknowledge an authorized delivery after enqueueing it, but the new event becomes available through the Ledger API only after the writer commits it.
 
 1. Upgrade the local follower first. It reads the old feed representation and the version-1 envelopes and preserves existing stream cursors. Keep the ledger URL, feed ID and source ID stable. The per-feed database sequence and existing graph observations survive the upgrade.
 2. Publish the reviewed commit using `deploy/github-ingestion/publish-image.sh <existing-ecr-uri>`. Use the returned image digest and match the image architecture to the staging stack.
