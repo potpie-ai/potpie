@@ -134,7 +134,19 @@ def test_unsupported_event_rolls_back_whole_page(tmp_path):
 
 
 def test_journal_scope_and_transport(tmp_path):
-    a = stream_directory(tmp_path, "https://test.example", "p1", "github:6")
+    import hashlib
+    import json
+
+    scope = ["https://test.example", "p1", "github:6"]
+    a = stream_directory(tmp_path, *scope)
+    assert a.name == hashlib.sha256(json.dumps(scope).encode()).hexdigest()
+    assert a == stream_directory(tmp_path, *scope, feed_id="p1")
+    shared = stream_directory(tmp_path, *scope, feed_id="shared")
+    assert shared != a
+    assert shared != stream_directory(tmp_path, *scope, feed_id="other")
+    assert shared != stream_directory(
+        tmp_path, scope[0], "p2", scope[2], feed_id="shared"
+    )
     assert a != stream_directory(tmp_path, "https://test.example", "p2", "github:6")
     with pytest.raises(ValueError):
         stream_directory(tmp_path, "http://test.example", "p1", "github:6")

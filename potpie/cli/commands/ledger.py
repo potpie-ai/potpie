@@ -193,6 +193,12 @@ __all__ = ["ledger_app"]
 def ledger_progress(
     pot: str = typer.Option(..., "--pot"),
     source: str = typer.Option(..., "--source"),
+    feed: str | None = typer.Option(
+        None,
+        "--feed",
+        envvar="POTPIE_LEDGER_FEED_ID",
+        help="Hosted feed ID. Defaults to the destination pot ID.",
+    ),
 ) -> None:
     """Show the hosted feed position, local download cursor and verified writes."""
     import os
@@ -213,18 +219,22 @@ def ledger_progress(
                 message="set POTPIE_LEDGER_URL and POTPIE_LEDGER_TOKEN",
             )
         pot_id = resolve_pot_id(get_root_runtime(), pot)
-        folder = stream_directory(default_home().resolve(), endpoint, pot_id, source)
+        feed_id = (feed or "").strip() or pot_id
+        folder = stream_directory(
+            default_home().resolve(), endpoint, pot_id, source, feed_id=feed_id
+        )
         with httpx.Client(
             base_url=endpoint + "/",
             headers={"Authorization": "Bearer " + token},
             timeout=15,
         ) as http:
-            response = http.get(stream_path(pot_id, source) + "/status")
+            response = http.get(stream_path(feed_id, source) + "/status")
             response.raise_for_status()
         position = response.json().get("captured_position")
         local = journal_progress(folder / "work.sqlite3")
         result = {
             "pot_id": pot_id,
+            "feed_id": feed_id,
             "source": source,
             "captured_position": position,
             **local,
@@ -241,7 +251,7 @@ def ledger_progress(
 @ledger_app.command("follow")
 def ledger_follow(
     source: str = typer.Option(
-        ..., "--source", help="Bound GitHub source, e.g. github:1234."
+        ..., "--source", help="Bound provider source, e.g. github:1234."
     ),
     pot: str = typer.Option(
         ..., "--pot", help="Destination pot for verified merge observations."
@@ -253,6 +263,12 @@ def ledger_follow(
         min=30,
         max=300,
         help="Maximum wait between empty feed checks. Increase to reduce idle requests.",
+    ),
+    feed: str | None = typer.Option(
+        None,
+        "--feed",
+        envvar="POTPIE_LEDGER_FEED_ID",
+        help="Hosted feed ID. Defaults to the destination pot ID.",
     ),
 ) -> None:
     """Follow a staging feed and publish cited GitHub merge observations."""
@@ -283,7 +299,10 @@ def ledger_follow(
                 message="set POTPIE_LEDGER_URL and POTPIE_LEDGER_TOKEN",
             )
         pot_id = resolve_pot_id(get_root_runtime(), pot)
-        folder = stream_directory(default_home().resolve(), endpoint, pot_id, source)
+        feed_id = (feed or "").strip() or pot_id
+        folder = stream_directory(
+            default_home().resolve(), endpoint, pot_id, source, feed_id=feed_id
+        )
         lock = RuntimeOwnershipLock(folder / "follow.lock")
         if not lock.acquire().ok:
             fail(code="conflict", message="another follower owns this stream")
@@ -308,7 +327,7 @@ def ledger_follow(
                         applied, more = sync_page(
                             db,
                             http,
-                            pot_id,
+                            feed_id,
                             source,
                             publisher.propose,
                             publisher.verify,

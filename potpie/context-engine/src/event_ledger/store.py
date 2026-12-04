@@ -64,11 +64,19 @@ BEGIN
 END $$;
 CREATE INDEX IF NOT EXISTS ledger_event_legacy ON ledger_event (pot,account_id,source_id,position)
     WHERE event IS NOT NULL;
+-- V1 receipts already have a primary-key lookup. Only historical alternate IDs need another index.
+CREATE INDEX IF NOT EXISTS ledger_delivery_alternate_event
+    ON ledger_delivery (pot,account_id,source_id,event_id,received_at) WHERE delivery <> event_id;
 CREATE OR REPLACE VIEW ledger_capture_log AS
     SELECT e.pot AS feed_id,e.account_id,e.source_id,e.position,e.event_id,
-           d.received_at,e.captured_at,e.captured_via
+           LEAST(d.received_at, (
+               SELECT min(a.received_at) FROM ledger_delivery a
+               WHERE a.pot=e.pot AND a.account_id=e.account_id AND a.source_id=e.source_id
+                 AND a.event_id=e.event_id AND a.delivery<>a.event_id
+           )) AS received_at, e.captured_at,e.captured_via
     FROM ledger_event e LEFT JOIN ledger_delivery d
-      ON (e.pot,e.account_id,e.source_id,e.event_id)=(d.pot,d.account_id,d.source_id,d.delivery);
+      ON d.pot=e.pot AND d.account_id=e.account_id AND d.source_id=e.source_id
+     AND d.delivery=e.event_id AND d.event_id=e.event_id;
 """
 
 
@@ -191,11 +199,15 @@ class Store:
             key_id, sealed = payload_keys().seal(
                 envelope.feed_record(), (*self.key, position, key)
             )
-            db.execute(
+            written = db.execute(
                 """INSERT INTO ledger_event (pot,account_id,source_id,position,event_id,payload_key_id,payload_ciphertext)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                   VALUES (%s,%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT (pot,account_id,source_id,event_id) DO NOTHING""",
                 (*self.key, position, key, key_id, sealed),
             )
+            if written.rowcount == 0:
+                # A retained event can outlive its receipt. Only a new event advances replay.
+                return
             revoke = envelope.access == "revoke"
             db.execute(
                 """UPDATE ledger_binding SET position=%s, active=NOT %s,

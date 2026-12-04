@@ -46,13 +46,16 @@ class DaemonLedgerSync:
                 "Ledger sync needs LEDGER_POT_ID, LEDGER_SOURCE, POTPIE_LEDGER_URL and POTPIE_LEDGER_TOKEN"
             )
             return
+        feed_id = os.getenv("POTPIE_LEDGER_FEED_ID", "").strip() or pot
         try:
-            directory = stream_directory(self.home, endpoint, pot, source)
+            directory = stream_directory(
+                self.home, endpoint, pot, source, feed_id=feed_id
+            )
         except ValueError as exc:
             logger.warning("Ledger sync configuration rejected: %s", exc)
             return
         self.task = asyncio.create_task(
-            self._run(directory, endpoint, pot, source, token)
+            self._run(directory, endpoint, pot, feed_id, source, token)
         )
 
     async def stop(self):
@@ -62,7 +65,7 @@ class DaemonLedgerSync:
             with suppress(asyncio.CancelledError):
                 await self.task
 
-    async def _run(self, directory, endpoint, pot, source, token):
+    async def _run(self, directory, endpoint, pot, feed_id, source, token):
         lock = RuntimeOwnershipLock(directory / "follow.lock")
         loop = asyncio.get_running_loop()
 
@@ -85,7 +88,7 @@ class DaemonLedgerSync:
                         publisher.propose,
                         publisher.verify,
                         stopping=self.stopping.is_set,
-                        feed_id=pot,
+                        feed_id=feed_id,
                     )
 
             async with httpx.AsyncClient(
@@ -96,7 +99,7 @@ class DaemonLedgerSync:
             ) as http:
                 with closing(open_journal(path)) as reader:
                     await self._follow(
-                        http, stream_path(pot, source) + "/events", reader, apply
+                        http, stream_path(feed_id, source) + "/events", reader, apply
                     )
         except Exception as exc:
             logger.error(

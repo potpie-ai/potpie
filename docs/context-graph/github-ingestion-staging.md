@@ -54,7 +54,7 @@ A version-1 event carries the feed, provider account and source IDs, provider, d
 
 ### PostgreSQL schema
 
-The schema defaults to `potpie_ledger_staging`. The physical column `pot` holds the API's `feed_id`. The triple `(pot, account_id, source_id)` identifies a stream. The migration in `event_ledger/store.py` defines the tables and validates encrypted historical rows.
+The schema defaults to `potpie_ledger_staging`. The physical column `pot` holds the API's opaque `feed_id` for compatibility with earlier deployments. A hosted feed can have multiple authorized readers and each can target a different local pot. The triple `(pot, account_id, source_id)` identifies a stream. The migration in `event_ledger/store.py` defines the tables and validates encrypted historical rows.
 
 | Object | What one row means | Columns and constraints |
 | --- | --- | --- |
@@ -63,9 +63,19 @@ The schema defaults to `potpie_ledger_staging`. The physical column `pot` holds 
 | `ledger_event` | One replayable event | Stream triple plus `position bigint` is the primary key. `event_id text` is unique within the stream. `captured_at timestamptz` and `captured_via text` describe capture. A check requires `payload_key_id text` and `payload_ciphertext bytea` and requires the historical `event jsonb` field to be null. |
 | `ledger_reader_grant` | One reader credential for one stream | Stream triple plus `reader_id text` is the primary key. `token_sha256 bytea` is a unique 32-byte digest. The cleartext bearer token stays with the reader. |
 | `ledger_provider_quota` | Earliest time a rate-limited provider account can retry | `account_id text` is the primary key, with `retry_at timestamptz`. |
-| `ledger_capture_log` (view) | Receipt and capture metadata for a committed event | Exposes feed, account, source, position, event ID, receive time, capture time and method. This view omits event contents. |
+| `ledger_capture_log` (view) | Receipt and capture metadata for a committed event | Returns one row per event with the earliest retained receipt explicitly linked to that event in the same stream. Scan-only events and historical receipts with no recorded association can have a null receive time. The view omits event contents. |
 
 The delivery, event and reader grant tables reference the binding. One transaction locks the binding, inserts the deduplication receipt, encrypts the event and advances the cursor. A duplicate leaves the cursor unchanged. PostgreSQL holds replay history until an operator removes it. The follower stores its own downloaded cursor and inbox in local SQLite.
+
+**Delivery identity.** The current writer stores one envelope per provider delivery ID within the stream. Repeated attempts with that ID reuse the same position. Two delivery IDs that describe the same PR can produce two ledger events and one local merge observation. The older GitHub collector could link multiple delivery GUIDs to one normalized merge. These receipts explain why the database keeps `ledger_delivery`. If a receipt is missing but the encrypted event survives, a retry can restore a receipt without changing the original event or cursor.
+
+**Migrating an active database.** The capture view uses the existing receipt primary key for current deliveries and a partial index for historical receipts whose delivery and event identifiers differ. For a large active installation that already has `ledger_delivery.event_id`, the migration owner can prebuild that index outside a transaction before running `migrate`. Substitute the installed schema if it differs. The ordinary migration creates it on fresh databases. [PostgreSQL index builds](https://www.postgresql.org/docs/current/sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY)
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS ledger_delivery_alternate_event
+    ON potpie_ledger_staging.ledger_delivery (pot, account_id, source_id, event_id, received_at)
+    WHERE delivery <> event_id;
+```
 
 ### What AWS stores and for how long
 
@@ -75,6 +85,17 @@ The delivery, event and reader grant tables reference the binding. One transacti
 | PostgreSQL operational data | Delivery receipts for deduplication, binding status and revocation version, reader identifiers and token hashes in grants mode, and provider rate-limit deadlines. The `ledger_capture_log` view exposes feed, account, source, position, event ID, receive time, database capture time and capture method. Some old rows have incomplete timestamps. | Shares the database lifecycle. A rate-limit deadline stops affecting recovery when it passes. Removing a reader grant stops new reads. |
 | SQS ingress and dead-letter queue | An envelope and the original or compressed body, or a pointer when S3 overflow is enabled. Queue encryption must be on for both queues. An IAM principal with receive permission can obtain message contents. | The standalone configuration keeps ingress for **4 days** and the DLQ for **14 days** with redrive after five receives. A successful commit normally removes the ingress message much earlier. For standard queues, the 14 days count from the original enqueue time. Verify the DevOps queues after activation. [AWS DLQ retention](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html) |
 | Optional S3 and RDS backups | S3 overflow objects use server-side encryption. RDS snapshots and automated backups have their own retention. Historical backups and WAL can contain pre-migration row contents. | Standalone S3 expiry is **21 days**. Check the managed bucket lifecycle, RDS backup settings and any manual snapshots separately. |
+
+To size retention against actual traffic, run this read-only query in the ledger database. The row count is PostgreSQL's estimate. Total bytes include the table, large values and indexes. WAL and backups are accounted for separately.
+
+```sql
+SELECT relname, n_live_tup AS estimated_rows,
+       pg_table_size(relid) AS table_bytes, pg_indexes_size(relid) AS index_bytes,
+       pg_total_relation_size(relid) AS total_bytes
+FROM pg_stat_user_tables
+WHERE schemaname = 'potpie_ledger_staging'
+ORDER BY total_bytes DESC;
+```
 
 The receiver captures the body and selected routing fields. Webhook signatures, authorization headers, GitHub App private keys and reader tokens are excluded from the event record. Content supplied by a provider can itself contain sensitive information. CloudWatch records failures and aggregate recovery counts. An event appears in the PostgreSQL capture log after its transaction commits. Rejected requests, queue failures and database outages remain operational log signals.
 
@@ -126,7 +147,7 @@ python deploy/github-ingestion/verify_managed.py --region "$AWS_REGION" \
 Configuration verifies the intended target. To establish execution, correlate two scheduled ECS task starts about six hours apart with successful collector exits and recovery logs. Check incident-triggered starts separately. Five-minute CloudWatch alarm windows measure errors. The dispatcher’s 20-second SQS long poll waits for work already in AWS. Neither makes periodic requests to GitHub.
 
 
-The GitHub adapter pages the App’s delivery history, selects failures for the configured source, skips deliveries with a successful attempt or a pending latest attempt, and requests redelivery of the latest failed attempt for each GUID. Redelivery comes back through the normal signed webhook path. A provider rate limit is recorded in PostgreSQL and respected by subsequent runs. The worker exits after each pass. Subscription gaps, events before connection, and failures that age out of GitHub’s available history require a provider-specific backfill outside this delivery-recovery contract. [GitHub failed delivery handling](https://docs.github.com/en/webhooks/using-webhooks/automatically-redelivering-failed-deliveries-for-a-github-app-webhook) · [GitHub delivery history](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/viewing-webhook-deliveries)
+The GitHub adapter pages the App’s delivery history, selects failures for the configured source, skips deliveries with a successful attempt or a pending latest attempt, and requests redelivery of the latest failed attempt for each GUID. Redelivery comes back through the normal signed webhook path. A provider rate limit is recorded in PostgreSQL and respected by subsequent runs. The worker exits after each pass. It starts each run from GitHub’s recent delivery history, uses a session-level lock for overlapping runs and stores rate-limit deadlines under `github-app:<app_id>`. Only the older inventory scanner used the `ledger_scan` table. Subscription gaps, events before connection, and failures that age out of GitHub’s available history require a provider-specific backfill outside this delivery-recovery contract. [GitHub failed delivery handling](https://docs.github.com/en/webhooks/using-webhooks/automatically-redelivering-failed-deliveries-for-a-github-app-webhook) · [GitHub delivery history](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/viewing-webhook-deliveries)
 
 In 30 days, five-minute scheduling means **8,640 starts** and six-hour scheduling means **120 starts**, per scheduled worker. Incident runs and paginated GitHub requests add to those totals. The recorded PR #1123 pilot test had two staging ledger rows in its December 2 snapshot, one first captured by a scan and one by webhook. That sample demonstrates recovery but cannot determine a traffic-based interval. Start at six hours and review the following over a representative week before fixing the production value.
 
@@ -179,4 +200,4 @@ The upgrade helper verifies the AWS account, region and existing ECR repository.
 python deploy/github-ingestion/upgrade_staging.py --image "$image_digest" --payload-keyring-arn "$keyring_arn"
 ```
 
-For the consumer, set the existing scoped `POTPIE_LEDGER_URL`, `POTPIE_LEDGER_TOKEN`, `LEDGER_POT_ID` and `LEDGER_SOURCE`. Start the Potpie daemon and use `potpie ledger progress --pot <pot> --source <source>`. The standalone `potpie ledger follow` command remains available. Both take the same per-stream ownership lock.
+For the consumer, set the existing scoped `POTPIE_LEDGER_URL`, `POTPIE_LEDGER_TOKEN`, `LEDGER_POT_ID` and `LEDGER_SOURCE`. Start the Potpie daemon and use `potpie ledger progress --pot <pot> --source <source>`. One operator can grant several readers access to the same hosted feed. Set `POTPIE_LEDGER_FEED_ID` to that feed ID and `LEDGER_POT_ID` to the destination pot. The standalone `potpie ledger follow` and `potpie ledger progress` commands also accept `--feed <feed-id>`. Each feed, source and destination pot has its own SQLite cursor and ownership lock. When the feed ID defaults to the pot ID, the follower reuses its existing journal. Readers share storage only within the same authorized stream.

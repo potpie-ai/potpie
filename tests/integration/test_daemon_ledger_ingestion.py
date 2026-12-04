@@ -22,8 +22,11 @@ import uvicorn
 @pytest.mark.skipif(
     not os.getenv("POTPIE_TEST_LEDGER_DSN"), reason="requires disposable PostgreSQL"
 )
+@pytest.mark.parametrize(
+    "shared_feed", [False, True], ids=["legacy-pot-feed", "shared-feed"]
+)
 def test_daemon_catches_up_without_a_follow_command(
-    short_socket_dir, tmp_path, monkeypatch, ledger_keyring
+    short_socket_dir, tmp_path, monkeypatch, ledger_keyring, shared_feed
 ):
     import psycopg
     import potpie
@@ -63,6 +66,7 @@ def test_daemon_catches_up_without_a_follow_command(
     }
     for name in (
         "LEDGER_POT_ID",
+        "POTPIE_LEDGER_FEED_ID",
         "LEDGER_SOURCE",
         "POTPIE_LEDGER_URL",
         "POTPIE_LEDGER_TOKEN",
@@ -93,9 +97,9 @@ def test_daemon_catches_up_without_a_follow_command(
     created = cli("pot", "create", "ledger-e2e")
     pot = created.get("pot_id") or created.get("id") or created["pot"]["id"]
     source = f"github:{repo['id']}"
-    store = Store(
-        os.environ["POTPIE_TEST_LEDGER_DSN"], Binding(pot, "github:17", source)
-    )
+    feed = "feed-" + uuid4().hex if shared_feed else pot
+    binding = Binding(feed, "github:17", source)
+    store = Store(os.environ["POTPIE_TEST_LEDGER_DSN"], binding)
     store.migrate()
     secret, reader = secrets.token_hex(32), secrets.token_hex(32)
     from event_ledger import writer
@@ -141,10 +145,19 @@ def test_daemon_catches_up_without_a_follow_command(
             "QueueUrl"
         ]
     transport = QueueTransport(queue, queue_url)
-    app = build_app(Binding(pot, "github:17", source), store, reader)
-    app.include_router(
-        github_routes(Binding(pot, "github:17", source), secret, transport.send)
-    )
+    other_reader = secrets.token_hex(32)
+    if shared_feed:
+        with store.connect() as db:
+            for name, token in (
+                ("developer-one", reader),
+                ("developer-two", other_reader),
+            ):
+                db.execute(
+                    "INSERT INTO ledger_reader_grant VALUES (%s,%s,%s,%s,%s)",
+                    (*store.key, name, hashlib.sha256(token.encode()).digest()),
+                )
+    app = build_app(binding, store, None if shared_feed else reader)
+    app.include_router(github_routes(binding, secret, transport.send))
     monkeypatch.setattr(writer, "runtime_dsn", lambda: store.dsn)
     resumed = threading.Event()
 
@@ -170,7 +183,9 @@ def test_daemon_catches_up_without_a_follow_command(
         target=server.run, kwargs={"sockets": [sock]}, daemon=True
     )
     thread.start()
-    journal = stream_directory(home, endpoint, pot, source) / "work.sqlite3"
+    journal = (
+        stream_directory(home, endpoint, pot, source, feed_id=feed) / "work.sqlite3"
+    )
     started = False
     try:
         deadline = time.monotonic() + 10
@@ -212,6 +227,8 @@ def test_daemon_catches_up_without_a_follow_command(
             LEDGER_SOURCE=source,
             CONTEXT_ENGINE_HOST_MODE="daemon",
         )
+        if shared_feed:
+            env["POTPIE_LEDGER_FEED_ID"] = feed
         cli("daemon", "start")
         started = True
         deadline = time.monotonic() + 35
@@ -227,7 +244,11 @@ def test_daemon_catches_up_without_a_follow_command(
             progress["verified"],
             progress["pending"],
         ) == (1, 1, 1, 0), progress
-        assert progress["downloaded_cursor"] == "1"
+        assert (
+            progress["pot_id"],
+            progress["feed_id"],
+            progress["downloaded_cursor"],
+        ) == (pot, feed, "1")
         cli("daemon", "stop")
         started = False
         resumed.clear()
@@ -251,6 +272,33 @@ def test_daemon_catches_up_without_a_follow_command(
         citations = [ref for e in timeline["events"] for ref in e["source_refs"]]
         assert citations.count(citation) == 1
         assert cli("ledger", "progress", "--pot", pot, "--source", source) == progress
+        if shared_feed:
+            second = cli("pot", "create", "ledger-other")
+            other_pot = second.get("pot_id") or second.get("id") or second["pot"]["id"]
+            env.pop("POTPIE_LEDGER_FEED_ID")
+            env["POTPIE_LEDGER_TOKEN"] = other_reader
+            flags = ["--pot", other_pot, "--source", source, "--feed", feed]
+            assert cli("ledger", "progress", *flags)["downloaded_cursor"] == "0"
+            assert cli("ledger", "follow", *flags, "--once")["verified"] == 1
+            assert cli("ledger", "progress", *flags)["downloaded_cursor"] == "1"
+            second_timeline = cli(
+                "graph",
+                "read",
+                "--pot",
+                other_pot,
+                "--subgraph",
+                "recent_changes",
+                "--view",
+                "timeline",
+                "--scope",
+                "repo:github.com/" + repo["full_name"],
+                "--detail",
+                "full",
+            )
+            assert [
+                ref for e in second_timeline["events"] for ref in e["source_refs"]
+            ].count(citation) == 1
+            assert store.captured_position() == 1
         print(
             json.dumps(
                 {
@@ -280,6 +328,7 @@ def test_daemon_catches_up_without_a_follow_command(
                 for sql in (
                     "DELETE FROM ledger_delivery WHERE pot=%s",
                     "DELETE FROM ledger_event WHERE pot=%s",
+                    "DELETE FROM ledger_reader_grant WHERE pot=%s",
                     "DELETE FROM ledger_binding WHERE pot=%s",
                 ):
-                    db.execute(sql, (pot,))
+                    db.execute(sql, (feed,))

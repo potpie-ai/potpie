@@ -18,7 +18,9 @@ class UnexecutedPlanError(ValueError):
     """The workbench confirmed a terminal plan without a graph write."""
 
 
-def stream_directory(home: Path, endpoint: str, pot: str, source: str) -> Path:
+def stream_directory(
+    home: Path, endpoint: str, pot: str, source: str, *, feed_id: str | None = None
+) -> Path:
     origin = urlsplit(endpoint)
     if origin.scheme != "https" and not (
         origin.scheme == "http" and origin.hostname in {"127.0.0.1", "::1", "localhost"}
@@ -32,7 +34,11 @@ def stream_directory(home: Path, endpoint: str, pot: str, source: str) -> Path:
         or origin.fragment
     ):
         raise ValueError("invalid ledger URL")
-    identity = json.dumps([endpoint.rstrip("/"), pot, source]).encode()
+    scope = [endpoint.rstrip("/"), pot, source]
+    # Existing installations used the pot ID as their feed and must resume the same journal.
+    if feed_id is not None and feed_id != pot:
+        scope.append(feed_id)
+    identity = json.dumps(scope).encode()
     return home / "ledger-sync" / hashlib.sha256(identity).hexdigest()
 
 
