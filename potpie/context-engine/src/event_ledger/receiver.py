@@ -1,0 +1,104 @@
+"""GitHub's signed ingress adapter. Queue acceptance is the delivery acknowledgement."""
+
+import json
+import logging
+from uuid import UUID
+
+from fastapi import APIRouter, HTTPException, Request, Response
+from starlette.concurrency import run_in_threadpool
+
+from event_ledger.github_signature import verify_github_signature
+from event_ledger.envelope import Envelope
+from event_ledger.transport import RAW_LIMIT, PayloadTooLarge
+
+
+def github_routes(binding, secret, send):
+    if not secret.strip():
+        raise ValueError("a webhook signing secret is required")
+    router = APIRouter()
+
+    @router.post("/webhooks/github", status_code=204)
+    async def receive(request: Request):
+        data = bytearray()
+        async for chunk in request.stream():
+            if len(data) + len(chunk) > RAW_LIMIT:
+                raise HTTPException(413, "webhook exceeds provider size limit")
+            data.extend(chunk)
+        if not verify_github_signature(
+            data, request.headers.get("x-hub-signature-256"), secret
+        ):
+            raise HTTPException(401, "invalid signature")
+        try:
+            raw = data.decode("utf-8")
+            del data
+            body = json.loads(raw)
+            if not isinstance(body, dict):
+                raise ValueError
+            delivery = str(UUID(request.headers.get("x-github-delivery", "")))
+            kind = request.headers["x-github-event"]
+            if not kind.strip():
+                raise ValueError
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(400, "invalid delivery metadata or JSON") from exc
+        installation = body.get("installation") or {}
+        if (
+            not isinstance(installation, dict)
+            or f"github:{installation.get('id')}" != binding.account
+        ):
+            return Response(status_code=204)
+        repo = body.get("repository") or {}
+        removed = body.get("repositories_removed") or []
+        if not isinstance(repo, dict) or not isinstance(removed, list):
+            raise HTTPException(400, "invalid source metadata")
+        action = body.get("action")
+        match = f"github:{repo.get('id')}" == binding.source
+        restricted = (
+            repo.get("private") is True or repo.get("visibility", "public") != "public"
+        )
+        revoke = (
+            (kind == "installation" and action in {"deleted", "suspend"})
+            or (
+                kind == "installation_repositories"
+                and action == "removed"
+                and any(
+                    isinstance(r, dict) and f"github:{r.get('id')}" == binding.source
+                    for r in removed
+                )
+            )
+            or (
+                match
+                and (
+                    restricted
+                    or (
+                        kind == "repository"
+                        and action in {"deleted", "privatized", "transferred"}
+                    )
+                )
+            )
+        )
+        if not revoke and (not match or repo.get("private") is not False):
+            return Response(status_code=204)
+        del body
+        envelope = Envelope(
+            feed_id=binding.feed_id,
+            account_id=binding.account,
+            source_id=binding.source,
+            provider="github",
+            delivery_id=delivery,
+            event_type=kind,
+            raw_payload=raw,
+            access="revoke" if revoke else "event",
+        )
+        try:
+            await run_in_threadpool(send, envelope)
+        except PayloadTooLarge as exc:
+            raise HTTPException(
+                413, "delivery exceeds configured queue transport limit"
+            ) from exc
+        except Exception:
+            logging.getLogger(__name__).error("ledger_enqueue_failed")
+            # Never include a provider body, signing header or AWS exception in a response.
+            raise HTTPException(503, "queue temporarily unavailable") from None
+        return Response(status_code=204)
+
+    return router

@@ -1,121 +1,75 @@
----
-title: GitHub ingestion staging pilot
-description: "Deploy the Event Ledger, recover missed merges, and sync them to a local Potpie graph."
----
+# Event Ledger staging
 
-This pilot captures merged pull requests from one approved public GitHub repository into one Potpie pot. The receiver and scheduled collector run on AWS. The OSS daemon owns the graph follower on the user's machine or a team-owned host. Closing a laptop pauses its graph writes. AWS continues collecting and the follower reads its backlog when it starts again.
+The Event Ledger captures signed deliveries for an authorized source and lets consumers replay them by cursor. The first ingress adapter handles one public GitHub repository. The first consumer is the Potpie daemon. The cloud image runs independently of Potpie and its graph engine. An installation can use the feed directly over HTTPS.
 
-## What happens to a merge
+```mermaid
+flowchart LR
+  GH[GitHub App] -->|signed HTTPS POST| RX[ECS receiver]
+  RX -->|SendMessage| Q[(SQS)]
+  RX -.->|oversized body only| S3[(Private S3)]
+  Q -->|event source mapping| W[Lambda writer]
+  W -.->|verify referenced bytes| S3
+  W -->|TLS transaction| DB[(Existing RDS PostgreSQL)]
+  DB --> API[ECS Ledger API]
+  API -->|scoped HTTPS cursor page| J[(Consumer SQLite)]
+  J --> G[Local graph ingestion]
+  AL[Receiver health and errors] -->|state change| R[ECS recovery task]
+  SC[EventBridge Scheduler] -->|every six hours by default| R
+  R -->|list failed deliveries and request redelivery| GH
+```
 
-| When | What runs | What gets saved |
-| --- | --- | --- |
-| A PR merges | GitHub sends a signed HTTPS POST to the receiver. The receiver checks the installation, public repository and event type. | One delivery receipt in PostgreSQL `ledger_delivery` and one normalized merge in `ledger_event`, committed before the receiver acknowledges GitHub. The event contains the repository, PR ID, number, merge time and citation. |
-| The collector starts | Its Python scheduler checks PostgreSQL for due work every 15 seconds when idle. It leases one page at a time, obtains a repository-scoped GitHub App token and calls the GitHub REST API over HTTPS. | `ledger_scan` holds two jobs. The **follow** job reads recently updated PRs about every five minutes with a ten-minute overlap. The **inventory** job starts at enrollment and runs again about daily, looking for merges back to the chosen history start. |
-| A scan finds a merge | The collector checks repository identity and visibility on the response and uses the same merge ID as the webhook receiver. | It commits new merges and the page checkpoint in one PostgreSQL transaction. The event records when and how it was first captured (webhook, follow scan or inventory). A late webhook adds a receipt linked to that event. A duplicate keeps its original feed position. |
-| GitHub limits requests, a worker dies, or access is revoked | A rate-limit response delays requests for the installation in `ledger_provider_quota`. Transient failures retry the same page. Another collector can reclaim a lease after two minutes. Confirmed withdrawal disables the binding. | The checkpoint survives a restart. A worker that lost its lease or whose binding was revoked cannot publish its page. Revocation also closes the feed to the follower. |
-| The graph host is online | `potpie ledger follow` fetches a page over HTTPS and saves pending work and its feed cursor together. It proposes the cited merge through the graph workbench, commits and verifies. | Local `work.sqlite3` holds the feed cursor, plan ID and verified receipt. The graph stores the cited fact. The provider checkpoint and the graph cursor advance independently. |
+## Capture and replay
 
-**Request cost.** An idle collector checks PostgreSQL every 15 seconds. A due GitHub scan uses one repository-access check and one PR-list request per page, plus an occasional token exchange. A one-page follow every five minutes would use about 576 GitHub requests per day before jitter, token exchanges and inventory. Longer history windows take more pages to reconcile each day. Choose the smallest history window that covers the pilot. The daemon checks the ledger API about every 30 seconds. For the standalone follower, set `--max-idle-seconds 300` to let it back off to five minutes when the feed is empty. It returns to 30 seconds after new work. This reduces idle requests at the cost of up to five minutes of pickup delay.
+1. GitHub posts to `/webhooks/github`. The receiver checks the HMAC over the original bytes and checks the installation and public repository against its trusted binding. Every subscribed repository event type can enter the feed. Signed installation and repository access changes are handled separately.
+2. The receiver returns HTTP 204 after SQS accepts the envelope. A queue failure returns 503. A delivery with a bad signature returns 401. Delivery bodies and authorization headers stay out of logs.
+3. The SQS event source invokes the Lambda writer in batches of five, with at most four concurrent batches. For each delivery, one PostgreSQL transaction locks the binding, deduplicates the provider delivery ID, stores the envelope including the original UTF-8 JSON, and advances the feed position. A retry after commit returns success at the existing position. The Lambda response names individual failed messages for retry. SQS retains the main queue for four days and moves repeatedly failing messages to a 14-day dead-letter queue after five receives.
+4. A consumer authenticates with its scoped reader token, discovers its feed, and requests events after its saved cursor. Potpie stores the whole page and its cursor together in local SQLite **before** interpreting any events. Its current projector recognizes public GitHub merges. It keeps other event types in the local inbox. Different deliveries about the same merge produce one verified graph fact.
+5. A powered-off laptop accumulates no local writes. The hosted services continue to accept deliveries. When the daemon is running again, it pulls successive pages immediately until caught up. Empty reads back off from about 30 seconds to five minutes with jitter. SSE is an optional future wake-up hint. All correctness and recovery work through cursor pull.
 
-## What DevOps needs to provide
+The receiver and API share one existing ECS task to keep the pilot small. The API implements bearer authentication, scoped feed discovery, cursor reads and cursor status. GitHub verification belongs to the ingress adapter. The graph projection lives in the consumer.
 
-| Resource | Staging requirement |
+### Wire contract
+
+`GET /v1/feeds` returns authorized `feed_id` and `source_id` pairs. `GET /v1/feeds/{feed_id}/streams/{source_id}/events?after=0&limit=100` returns `events`, `next_cursor`, and `has_more`. Treat the cursor as an opaque position scoped to that stream. `GET /v1/feeds/{feed_id}/streams/{source_id}/status` returns the captured position. The previous `/v1/bindings/...` routes remain available during the pilot upgrade.
+
+A version-1 event carries the feed, provider account and source IDs, provider, delivery ID, provider event type, receipt time, and the original payload string. The stable event ID derives from provider and delivery ID. SQS delivery order can differ from provider occurrence order. The cursor records database commit order. Consumers can page by count and the API also bounds page bytes, returning a large first event alone when necessary.
+
+The pilot uses a scoped token per deployed binding. A committed access-revocation event closes reads for that binding. Revocation delivery is asynchronous, so queue lag and dead letters matter for access changes as well as freshness. Previously downloaded local copies follow the consumer's own retention policy.
+
+The test payload for sandbox PR #3 was **26.3 KiB**. A GitHub push can include up to 2,048 commits, and GitHub allows webhook payloads up to 25 MB. The receiver first tries one SQS message. If needed it compresses the body without changing the original bytes. If the packed message still exceeds 1 MiB, it writes the body to private, encrypted S3 and queues a small reference. The writer checks the expected length and SHA-256 before committing to PostgreSQL. S3 objects expire after 21 days so a queue retry or DLQ redrive can read the same bytes. A failed S3 write or queue send returns 503. With `EnableOverflow=false`, the stack omits S3 and returns 413 for bodies that still exceed the queue limit. [GitHub payload limits](https://docs.github.com/en/webhooks/webhook-events-and-payloads) · [SQS message limits](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html)
+
+## Recovery and the six-hour interval
+
+The migration removes the continuously running collector service. EventBridge Scheduler launches one short-lived ECS task at `rate(6 hours)`. The same task can run on a receiver crash, an enqueue-error spike, or a receiver-health alarm and its recovery. With the ALB dimensions configured, two unhealthy one-minute intervals or three target 5xx responses in five minutes trigger recovery. An optional existing external HTTPS alarm can cover public DNS and TLS. An advisory lock coalesces overlapping runs for a binding.
+
+The GitHub adapter pages the App’s delivery history, selects failures for the configured source, skips deliveries with a successful attempt or a pending latest attempt, and requests redelivery of the latest failed attempt for each GUID. Redelivery comes back through the normal signed webhook path. A provider rate limit is recorded in PostgreSQL and respected by subsequent runs. The worker exits after each pass. Subscription gaps, events before connection, and failures that age out of GitHub’s available history require a provider-specific backfill outside this delivery-recovery contract. [GitHub failed delivery handling](https://docs.github.com/en/webhooks/using-webhooks/automatically-redelivering-failed-deliveries-for-a-github-app-webhook) · [GitHub delivery history](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/viewing-webhook-deliveries)
+
+In 30 days, five-minute scheduling means **8,640 starts** and six-hour scheduling means **120 starts**, per scheduled worker. Incident runs and paginated GitHub requests add to those totals. The recorded PR #1123 pilot test had two staging ledger rows in its December 2 snapshot, one first captured by a scan and one by webhook. That sample demonstrates recovery but cannot determine a traffic-based interval. Start at six hours and review the following over a representative week before fixing the production value.
+
+| Read in CloudWatch | Decision it informs |
 | --- | --- |
-| AWS account and deployment | Region, staging deploy role, cluster, ECR repository, CloudWatch log group and budget owner. Allow deployment to pass only the relevant ECS roles. |
-| Compute | One small Fargate service for the API, one for the scheduled collector, and a migration task that exits. Each task definition requests 0.25 vCPU and 512 MiB. The collector adds one continuously running task while enabled. |
-| Network | Existing VPC, two private task subnets, private RDS subnets and security groups. Public ALB accepts HTTPS 443 and forwards HTTPS to the receiver on 8443. Tasks use verified TLS to RDS on TCP 5432. The collector needs outbound HTTPS 443 to GitHub and opens no listener. Provide task access to ECR, S3 image layers, Secrets Manager and logs. |
-| Certificates and DNS | Dedicated staging DNS name and an issued certificate covering it in the ALB region. The routing stack can use an existing HTTPS listener or create one. The receiver also needs its own target-side TLS certificate and key. |
-| Database | Encrypted PostgreSQL with backups and the RDS CA. Provide separate migration and runtime DSN secrets with `sslmode=verify-full`. The migration user owns the tables. The runtime user needs schema USAGE, SELECT on all five tables, INSERT on `ledger_delivery` and `ledger_event`, UPDATE on `ledger_binding` and `ledger_scan`, and INSERT and UPDATE on `ledger_provider_quota`. |
-| Secrets | Store the DB DSNs, CA, webhook secret, random per-binding read token, target TLS cert/key and GitHub App private key in Secrets Manager. Give each ECS execution role access to its task's secrets and required KMS keys. Only the collector receives the GitHub private key. |
-| Operations | Set log retention, DB storage and unhealthy target alarms. Use the authenticated scan status below to detect a stale collector independently of receiver health. Agree on budget, backup restore and when to remove staging data. |
+| SQS `NumberOfMessagesSent`, `ApproximateAgeOfOldestMessage`, DLQ depth and Lambda errors | Whether ingress and persistence keep up, including bursts |
+| SQS `SentMessageSize` and the receiver log `ledger_payload_overflow` | Frequency of packed deliveries exceeding 1 MiB, without logging their contents |
+| Recovery log `ledger_recovery` with pages, scoped attempts, distinct deliveries, redelivery requests and request errors | How often a safety scan actually repairs a delivery and how many GitHub calls it costs |
+| Outage duration, time to replay, and age of oldest failed provider delivery | Whether enough margin remains inside GitHub’s three-day window |
+| `RecoveryStale` and `DeadLetterAlarm` | An operator should inspect the worker or redrive failed queue messages after fixing the cause |
 
-The repository owner supplies the public repository's numeric ID, GitHub App ID, installation ID, pot ID and a UTC history start. Install a dedicated App on the selected repository with read-only metadata and pull request permissions. Subscribe to pull request and repository events and configure its signed webhook at `https://<staging-host>/webhooks/github`. Installation lifecycle deliveries also reach this endpoint. Put the App private key directly in the secret store. [GitHub installation tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app) · [GitHub pull request API](https://docs.github.com/en/rest/pulls/pulls#list-pull-requests)
+A successful ECS task launch confirms dispatch. The `ledger_recovery_succeeded` log confirms the worker finished its pass. `RecoveryHours` accepts whole hours from 1 through 24. [EventBridge scheduling](https://docs.aws.amazon.com/scheduler/latest/UserGuide/schedule-types.html) · [Lambda partial batch retries](https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-errorhandling.html)
 
-## When the ALB has no receiver target group
+## Deploy on the existing AWS resources
 
-The [routing template](https://github.com/potpie-ai/potpie/blob/main/deploy/github-ingestion/staging-routing.yaml) reuses the ALB and creates one IP target group for the receiver. Choose a dedicated DNS hostname covered by the certificate. Use the command that matches the ALB's current configuration. [AWS HTTPS listeners](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/create-https-listener.html)
+Reuse the staging CloudFormation stack, ECS cluster, ALB, ECR repository, private subnets, security groups, RDS instance and existing Secrets Manager values. The template adds the delivery queue, DLQ, writer Lambda, recovery schedule, alarm rules, scoped roles and an optional private overflow bucket. The receiver gets SQS send access. The writer gets queue-consumer access and access to the runtime database secret and CA. ECS injects the webhook secret and scoped reader token. No graph server runs in AWS.
 
-**ALB with no listener.** Set the ALB ARN, VPC ID, regional ACM certificate ARN and hostname. This creates an HTTPS listener on port 443. Requests for the staging hostname go to the receiver. Other hostnames get a 404.
+1. Upgrade the local follower first. It reads the old feed representation and the version-1 envelopes and preserves existing stream cursors. Keep the ledger URL, feed ID and source ID stable. The per-feed database sequence and existing graph observations survive the upgrade.
+2. Publish the reviewed commit using `deploy/github-ingestion/publish-image.sh <existing-ecr-uri>`. Use the returned image digest and match the image architecture to the staging stack.
+3. Update the **existing** service stack from `deploy/github-ingestion/staging.yaml`. Preserve its current parameters and pass `Image=<digest>`, `MigrationImage=<digest>`, `EnableService=true`, `EnableCollector=true`, and `RecoveryHours=6`. If a target group is attached, pass the existing ALB metric dimension as `LoadBalancerFullName=app/name/id`. `ExternalReceiverAlarmName` can reference an existing DNS/TLS availability alarm. Check the change set for reuse of RDS/ECS, replacement of the old collector service by a schedule, and creation of the queue and writer. For an active public pilot, temporarily return HTTP 503 on the dedicated staging webhook route during the mixed-version rollout so GitHub records deliveries for replay.
+4. The private subnets must reach SQS, Secrets Manager, S3 when overflow is enabled, the existing RDS server over TLS, and GitHub from the recovery task. The existing runtime secret contains separate `dsn` and `ca` JSON fields as used by the ECS task definition. A fresh installation provisions the restricted schema with `run_bootstrap.py` and runs the `MigrationTaskDefinition` once before enabling consumers. An existing pilot with the previous grant and receipt tables can upgrade in place. Historical normalized rows stay readable.
+5. Confirm the writer event source mapping is enabled and the ECS receiver target is healthy. Restore the dedicated route, run the recovery task once or wait for the health recovery edge, and verify a real delivery gets HTTP 204. With the local daemon stopped, check that the scoped API cursor advances. Start the daemon and query the local graph for the same PR citation. Inspect the DLQ and recovery completion log independently.
 
-```bash
-aws cloudformation deploy --region "$AWS_REGION" \
-  --stack-name potpie-ledger-staging-routing \
-  --template-file deploy/github-ingestion/staging-routing.yaml \
-  --parameter-overrides VpcId="$VPC_ID" LoadBalancerArn="$ALB_ARN" \
-    CertificateArn="$CERTIFICATE_ARN" LedgerHostname="$LEDGER_HOSTNAME" RulePriority=1
+The upgrade helper verifies the AWS account, region and existing ECR repository. It discovers the current ALB dimensions, preserves the stack parameters, and previews the change set by default. Passing `--apply` performs the update. On a routed pilot it temporarily returns 503 only on the dedicated webhook path, then restores its previous routing state.
+
+```sh
+python deploy/github-ingestion/upgrade_staging.py --image "$image_digest"
 ```
 
-**ALB with an existing HTTPS 443 listener.** Confirm the hostname is covered by an attached certificate. Choose an unused rule priority ahead of any wildcard or path rule that would intercept requests for this hostname. [AWS listener rules](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/listener-rules.html)
-
-```bash
-aws cloudformation deploy --region "$AWS_REGION" \
-  --stack-name potpie-ledger-staging-routing \
-  --template-file deploy/github-ingestion/staging-routing.yaml \
-  --parameter-overrides VpcId="$VPC_ID" HttpsListenerArn="$HTTPS_LISTENER_ARN" \
-    LedgerHostname="$LEDGER_HOSTNAME" RulePriority="$RULE_PRIORITY"
-```
-
-After the routing stack finishes, retrieve the target group ARN.
-
-```bash
-aws cloudformation describe-stacks --region "$AWS_REGION" \
-  --stack-name potpie-ledger-staging-routing \
-  --query "Stacks[0].Outputs[?OutputKey=='TargetGroup'].OutputValue | [0]" --output text
-```
-
-Pass the returned ARN as `TargetGroup` to the ECS template. Allow inbound HTTPS 443 at the ALB and TCP 8443 from the ALB security group to the receiver task security group. Once the ALB reports a healthy target, publish the DNS alias for the staging hostname and configure the GitHub App webhook. For teardown, remove the ECS service before deleting its routing stack.
-
-## Publish the image
-
-From the staging checkout or extracted source bundle, run the following in AWS CloudShell. The repository URI selects the destination account and region. The current role needs ECR image read and push permissions. The script checks for a tag for this source revision and CPU architecture. On the first run it builds the image, checks the service entry point and collector imports, and pushes it. Copy the resulting `Image` digest and `Architecture` into the ECS stack parameters. [AWS CloudShell Docker guide](https://docs.aws.amazon.com/cloudshell/latest/userguide/tutorial-docker-cli.html)
-
-```bash
-bash deploy/github-ingestion/publish-image.sh "$ECR_REPOSITORY_URI"
-```
-
-## Deploy and verify
-
-**Existing database and roles.** The optional [access stack](https://github.com/potpie-ai/potpie/blob/main/deploy/github-ingestion/staging-access.yaml) grants the existing execution roles access to the staging image, their own log streams and the indicated configuration secrets. Use separate roles for migration, the receiver and the collector. Supply secret ARNs to the access stack. In the ECS template, a JSON field in a secret uses the form `<secret-arn>:<field>::`. Keep the GitHub App private key in the collector secret and the webhook signing key in the receiver secret. Applications run without an AWS task role.
-
-**Private deployment while DNS is pending.** Leave `TargetGroup` empty to run the receiver on a private task IP. Set `WorkerSecurityGroup`, `CollectorLogGroup` and `MigrationLogGroup` to use the groups provisioned for those tasks. Once the staging certificate is issued, deploy the routing stack and update the ECS stack with its `TargetGroup` output. The ALB should report a healthy target before the GitHub delivery test.
-
-1. Supply the published image digest, its CPU architecture, target group and runtime settings to the [ECS template](https://github.com/potpie-ai/potpie/blob/main/deploy/github-ingestion/staging.yaml).
-2. For a new stack, set `EnableService=false`, `EnableCollector=true`, `HistoryFrom` (for example `2026-10-01T00:00:00Z`), `GitHubAppId`, `GitHubAppKeySecret` and `CollectorExecutionRole`. For an existing stack, first keep its running service flags and `Image` digest, set `MigrationImage` to the new digest and supply `HistoryFrom`. This registers the new migration independently of the running services.
-3. Run the `MigrationTaskDefinition` output once in the private subnets with the task security group. Require exit code zero and grant the runtime DB permissions above. Rerunning the same history start preserves progress. Changing it restarts the scans from page one and preserves captured events. A revoked binding stays revoked.
-4. Set `Image` to the new digest, clear `MigrationImage` if used, and set `EnableService=true` and `EnableCollector=true` with the collector settings. The API and collector now run independently. For webhook-only staging leave `EnableCollector=false` and the history start empty on first enrollment.
-5. Check `GET /healthz` on the staging hostname. With the scoped read token as an HTTP bearer credential, call `GET /v1/bindings/<pot-id>/streams/github:<repo-id>/status`. Check each scan's last success, most recent error, current page and next due time. A fresh deployment has no last success until its first scan completes. An unauthenticated events request should return 401.
-6. Configure the graph host with the matching OSS build and an existing staging pot. In the environment that launches `potpie daemon start`, set `POTPIE_LEDGER_URL` to the HTTPS ledger origin, `POTPIE_LEDGER_TOKEN` to its scoped reader credential, `LEDGER_POT_ID` to the canonical pot ID and `LEDGER_SOURCE` to `github:<numeric-repo-id>`. Restart a running daemon to load the binding. It immediately requests its saved cursor, then checks about every 30 seconds. It holds one lock per stream and releases that lock on shutdown. An HTTP 401 or 403 pauses the worker. Restore the binding or credential and restart the daemon to resume.
-7. To prove offline recovery, stop the staging daemon, merge a sandbox PR and check the feed while the graph host is off. Redeliver the same signed hook. Start the daemon, then run `potpie --json ledger progress --pot "$LEDGER_POT_ID" --source "$LEDGER_SOURCE"` on that host with the same URL and reader credential. For a new binding with one merge, expect `captured_position=1`, `downloaded=1`, `pending=0` and `verified=1`. Read the graph with `potpie --json graph read --pot "$LEDGER_POT_ID" --subgraph recent_changes --view timeline --scope repo:github.com/<owner>/<repo> --detail full`. Verify the PR URL appears once. Restart the daemon and repeat both reads. A second staging check can withhold the webhook on the dedicated test App while leaving its installation active to exercise scheduled repair.
-8. To run the follower separately, supply the URL and token to `potpie ledger follow --pot <pot-id> --source github:<repo-id>` or use the [standalone systemd user service](https://github.com/potpie-ai/potpie/blob/main/deploy/github-ingestion/potpie-ledger-follow.service). In this mode set the pot and source for the follower only. The daemon-owned mode needs only the ordinary Potpie daemon running on the graph host.
-
-The authenticated status endpoint reports the highest committed PostgreSQL feed position. The local journal records how many events the host downloaded and how many have a verified graph receipt. A pending event survives a graph error or restart. A successful timeline query confirms the graph can serve the cited fact.
-
-### Bootstrap an empty staging schema on RDS
-
-The [bootstrap runner](https://github.com/potpie-ai/potpie/blob/main/deploy/github-ingestion/run_bootstrap.py) uses the registered migration task's image, execution role, regional RDS CA and log configuration. Run it before the first binding migration. The migration role needs access to the RDS-managed administrator secret, the migration DSN and the runtime DSN. Only the one-off bootstrap task receives the administrator login. The receiver and collector use the restricted runtime DSN.
-
-Choose a schema name, then store two PostgreSQL connection strings in Secrets Manager. Their usernames must be `<schema>_migrate` and `<schema>_runtime`, with independent random passwords. Both must point to the named database on this RDS instance and specify `sslmode=verify-full`. The command creates the roles and schema, applies the ledger DDL, grants table access and verifies the restricted login. Reruns preserve existing events and checkpoints. It refuses to adopt a schema or database role created by a different deployment.
-
-```bash
-python3 deploy/github-ingestion/run_bootstrap.py \
-  --region "$AWS_REGION" --cluster "$ECS_CLUSTER" \
-  --migration-task "$MIGRATION_TASK_DEFINITION" --db-instance "$RDS_INSTANCE_ID" \
-  --schema "$LEDGER_SCHEMA" --runtime-dsn-secret "$RUNTIME_DSN_SECRET" \
-  --subnets "$PRIVATE_SUBNET_A" "$PRIVATE_SUBNET_B" --security-group "$WORKER_SECURITY_GROUP"
-```
-
-The runner prints the ECS task ARN, waits for its exit code and deregisters its temporary task definition. The migration log stream contains the verification result. Run the ordinary migration task next to enroll the pot and schedule its recovery scans.
-
-## Pilot limits
-
-This version supports public GitHub merges for one preconfigured binding. It saves selected merge metadata and accepted delivery IDs. Incoming bodies are capped at 2 MiB. A scan can recover a missed merge while GitHub still exposes the record within the configured history window. It cannot reconstruct a deleted upstream record or a missing delivery ID. A suspended local graph catches up when its host and follower are running. A hosted workflow dispatcher, self-service onboarding, additional provider adapters, historical gap reporting and automatic retention still need implementation.
-
-## When a shared deployment would use SQS
-
-An OSS user can run the receiver and collector against PostgreSQL and keep their graph local. The receiver currently returns HTTP 204 after the delivery receipt and merge commit together. Users who follow a hosted ledger only need a scoped Potpie credential. Their laptops can be offline during capture.
-
-Consider a shared SQS Standard queue when webhook bursts make PostgreSQL writes slow enough that GitHub times out waiting for the receiver. GitHub expects a 2xx response within ten seconds. Record the 95th-percentile acknowledgment time, timeouts and database write latency before changing the deployment. For a 3,000-user load test, 3,000 deliveries in a minute average 50 incoming webhooks per second. Separately, 3,000 online followers checking one stream every 30 seconds generate 100 ledger reads per second even with no deliveries. SQS can absorb the incoming burst. Follower polling and provider recovery scans still need their own capacity. These figures are test scenarios. The pilot exercised one binding. [GitHub webhook guidance](https://docs.github.com/en/webhooks/using-webhooks/best-practices-for-using-webhooks)
-
-With that optional deployment, the receiver would verify the signature and binding, enqueue the permitted event and delivery ID, then acknowledge GitHub. A worker would recheck authorization, commit the receipt and unique merge to PostgreSQL, then delete the message. Standard SQS can repeat deliveries and deliver them out of order. PostgreSQL would continue to deduplicate merges, assign feed positions and serve each laptop from its own cursor. A dead-letter queue and an alarm on the oldest waiting message would surface failed writes. A receiver that cannot establish current authorization during a database outage must withhold acknowledgment. [SQS Standard delivery](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/standard-queues.html)
-
-[GitHub rate limits and retries](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#handle-rate-limit-errors-appropriately) · [GitHub webhook redelivery](https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries) · [AWS Fargate networking](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-task-networking.html) · [RDS PostgreSQL TLS](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/PostgreSQL.Concepts.General.SSL.html)
+For the consumer, set the existing scoped `POTPIE_LEDGER_URL`, `POTPIE_LEDGER_TOKEN`, `LEDGER_POT_ID` and `LEDGER_SOURCE`. Start the Potpie daemon and use `potpie ledger progress --pot <pot> --source <source>`. The standalone `potpie ledger follow` command remains available. Both take the same per-stream ownership lock.

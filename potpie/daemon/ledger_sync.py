@@ -38,7 +38,7 @@ class DaemonLedgerSync:
         token = os.getenv("POTPIE_LEDGER_TOKEN", "").strip()
         if (
             not pot
-            or not re.fullmatch(r"github:[1-9][0-9]*", source)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}", source)
             or not endpoint
             or not token
         ):
@@ -85,6 +85,7 @@ class DaemonLedgerSync:
                         publisher.propose,
                         publisher.verify,
                         stopping=self.stopping.is_set,
+                        feed_id=pot,
                     )
 
             async with httpx.AsyncClient(
@@ -107,14 +108,14 @@ class DaemonLedgerSync:
 
     async def _follow(self, http, route, reader, apply):
         retry_seconds = 30
+        idle_seconds = 30
         while True:
             try:
                 cursor = journal_cursor(reader)
                 response = await http.get(route, params={"after": cursor, "limit": 100})
                 response.raise_for_status()
-                batch = asyncio.create_task(
-                    asyncio.to_thread(apply, response.json(), cursor)
-                )
+                page = response.json()
+                batch = asyncio.create_task(asyncio.to_thread(apply, page, cursor))
                 try:
                     _, more = await asyncio.shield(batch)
                 except asyncio.CancelledError:
@@ -141,8 +142,11 @@ class DaemonLedgerSync:
                 )
             else:
                 retry_seconds = 30
+                if page["events"] or more:
+                    idle_seconds = 30
                 if not more:
-                    await asyncio.sleep(random.uniform(27, 30))  # noqa: S311
+                    await asyncio.sleep(random.uniform(0.9, 1.0) * idle_seconds)  # noqa: S311
+                    idle_seconds = min(300, idle_seconds * 2)
                 continue
             await asyncio.sleep(retry_seconds)
             retry_seconds = min(300, retry_seconds * 2)

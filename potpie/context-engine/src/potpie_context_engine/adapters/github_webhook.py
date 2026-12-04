@@ -1,11 +1,5 @@
-"""GitHub webhook authentication shared by ingestion entry points."""
+"""Shared GitHub signature verifier."""
 
-import hashlib
-import hmac
+from event_ledger.github_signature import verify_github_signature
 
-
-def verify_github_signature(body: bytes, signature: str | None, secret: str) -> bool:
-    if not signature or not signature.isascii() or not signature.startswith("sha256="):
-        return False
-    expected = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(signature, f"sha256={expected}")
+__all__ = ["verify_github_signature"]

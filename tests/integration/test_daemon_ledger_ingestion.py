@@ -22,13 +22,15 @@ import uvicorn
 @pytest.mark.skipif(
     not os.getenv("POTPIE_TEST_LEDGER_DSN"), reason="requires disposable PostgreSQL"
 )
-def test_daemon_catches_up_without_a_follow_command(short_socket_dir, tmp_path):
+def test_daemon_catches_up_without_a_follow_command(
+    short_socket_dir, tmp_path, monkeypatch
+):
     import psycopg
     import potpie
     import potpie_context_engine
     from potpie.runtime.ledger_follow import journal_progress, stream_directory
-    from potpie_context_engine.ledger_service.app import build_app
-    from potpie_context_engine.ledger_service.store import Binding, Store
+    from event_ledger.app import build_app
+    from event_ledger.store import Binding, Store
 
     home = short_socket_dir
     repo = {"id": 99, "full_name": "example/payments", "private": False}
@@ -96,7 +98,38 @@ def test_daemon_catches_up_without_a_follow_command(short_socket_dir, tmp_path):
     )
     store.migrate()
     secret, reader = secrets.token_hex(32), secrets.token_hex(32)
-    app = build_app(Binding(pot, "github:17", source), store, secret, reader)
+    from event_ledger import writer
+    from event_ledger.receiver import github_routes
+    from event_ledger.transport import QueueTransport
+
+    # Use a real SQS HTTP endpoint when supplied. CI exercises the same Lambda event contract in memory.
+    records = []
+
+    class Queue:
+        def send_message(self, **kwargs):
+            records.append({"messageId": str(uuid4()), "body": kwargs["MessageBody"]})
+
+    queue = Queue()
+    queue_url = "test"
+    if endpoint_url := os.getenv("POTPIE_TEST_SQS_ENDPOINT"):
+        import boto3
+
+        queue = boto3.client(
+            "sqs",
+            endpoint_url=endpoint_url,
+            region_name="us-east-1",
+            aws_access_key_id="testing",
+            aws_secret_access_key="testing",  # noqa: S106 - isolated emulator only
+        )
+        queue_url = queue.create_queue(QueueName="ledger-e2e-" + uuid4().hex)[
+            "QueueUrl"
+        ]
+    transport = QueueTransport(queue, queue_url)
+    app = build_app(Binding(pot, "github:17", source), store, reader)
+    app.include_router(
+        github_routes(Binding(pot, "github:17", source), secret, transport.send)
+    )
+    monkeypatch.setattr(writer, "runtime_dsn", lambda: store.dsn)
     resumed = threading.Event()
 
     @app.middleware("http")
@@ -150,7 +183,22 @@ def test_daemon_catches_up_without_a_follow_command(short_socket_dir, tmp_path):
                     ).status_code
                     == 204
                 )
+        assert store.captured_position() == 0
+        if endpoint_url:
+            for _ in range(4):
+                page = queue.receive_message(
+                    QueueUrl=queue_url, MaxNumberOfMessages=10, WaitTimeSeconds=1
+                )
+                records.extend(
+                    {"messageId": m["MessageId"], "body": m["Body"]}
+                    for m in page.get("Messages", [])
+                )
+                if len(records) == 2:
+                    break
+        assert len(records) == 2
+        assert writer.handler({"Records": records}, None) == {"batchItemFailures": []}
         assert store.captured_position() == 1
+        assert store.page(0, 10)["events"][0]["raw_payload"].encode() == body
         assert journal_progress(journal)["downloaded"] == 0
         env.update(
             POTPIE_LEDGER_URL=endpoint,
@@ -218,6 +266,8 @@ def test_daemon_catches_up_without_a_follow_command(short_socket_dir, tmp_path):
             if started:
                 cli("daemon", "stop")
         finally:
+            if endpoint_url:
+                queue.delete_queue(QueueUrl=queue_url)
             server.should_exit = True
             thread.join(10)
             sock.close()

@@ -49,7 +49,7 @@ build_context() {
     inputs=(deploy/github-ingestion/Dockerfile pyproject.toml uv.lock
         potpie/context-engine/pyproject.toml potpie/integrations/pyproject.toml
         potpie/parsing/pyproject.toml scripts/packaging/falkordblite/pyproject.toml
-        potpie/context-engine/src/potpie_context_engine)
+        potpie/context-engine/src/event_ledger)
     if [[ -f SOURCE_REVISION ]]; then
         tar -cf - "${inputs[@]}"
     else
@@ -60,11 +60,11 @@ build_context() {
 export AWS_PAGER=''
 digest=$(lookup_digest)
 if [[ -z $digest ]]; then
-    build_context | docker build --platform "linux/$cpu" --label "org.opencontainers.image.revision=$revision" \
+    build_context | docker buildx build --load --provenance=false --platform "linux/$cpu" --label "org.opencontainers.image.revision=$revision" \
         -f deploy/github-ingestion/Dockerfile -t "$uri:$tag" -
     docker run --rm --platform "linux/$cpu" "$uri:$tag" --help
     docker run --rm --platform "linux/$cpu" --entrypoint /opt/ledger/bin/python "$uri:$tag" \
-        -c 'from potpie_context_engine.ledger_service.collector import collect_once; from jwt.algorithms import RSAAlgorithm; import psycopg'
+        -c 'from event_ledger.writer import handler; from event_ledger.recovery import recover; import boto3, awslambdaric; from jwt.algorithms import RSAAlgorithm; import psycopg'
     aws ecr get-login-password --region "$region" | docker login --username AWS --password-stdin "$registry"
     docker push "$uri:$tag"
     digest=$(lookup_digest)

@@ -1,0 +1,154 @@
+"""Durable delivery receipts and a per-binding replay sequence in PostgreSQL."""
+
+from dataclasses import dataclass
+
+import psycopg
+from psycopg.types.json import Jsonb
+from event_ledger.envelope import Envelope
+
+
+@dataclass(frozen=True)
+class Binding:
+    feed_id: str
+    account: str
+    source: str
+
+
+DDL = """
+CREATE TABLE IF NOT EXISTS ledger_binding (
+    pot text NOT NULL, account_id text NOT NULL, source_id text NOT NULL,
+    position bigint NOT NULL DEFAULT 0, active boolean NOT NULL DEFAULT true,
+    PRIMARY KEY (pot, account_id, source_id)
+);
+CREATE TABLE IF NOT EXISTS ledger_delivery (
+    pot text NOT NULL, account_id text NOT NULL, source_id text NOT NULL,
+    delivery text NOT NULL, received_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (pot, account_id, source_id, delivery),
+    FOREIGN KEY (pot, account_id, source_id) REFERENCES ledger_binding
+);
+CREATE TABLE IF NOT EXISTS ledger_event (
+    pot text NOT NULL, account_id text NOT NULL, source_id text NOT NULL,
+    position bigint NOT NULL, event_id text NOT NULL, event jsonb NOT NULL,
+    PRIMARY KEY (pot, account_id, source_id, position),
+    UNIQUE (pot, account_id, source_id, event_id),
+    FOREIGN KEY (pot, account_id, source_id) REFERENCES ledger_binding
+);
+ALTER TABLE ledger_delivery ADD COLUMN IF NOT EXISTS event_id text;
+ALTER TABLE ledger_event ADD COLUMN IF NOT EXISTS captured_via text NOT NULL DEFAULT 'webhook'
+    CHECK (captured_via IN ('webhook','follow','inventory'));
+ALTER TABLE ledger_event ADD COLUMN IF NOT EXISTS captured_at timestamptz;
+ALTER TABLE ledger_event ALTER COLUMN captured_at SET DEFAULT now();
+ALTER TABLE ledger_binding ADD COLUMN IF NOT EXISTS grant_version bigint NOT NULL DEFAULT 1;
+CREATE TABLE IF NOT EXISTS ledger_provider_quota (
+    account_id text PRIMARY KEY, retry_at timestamptz NOT NULL
+);
+"""
+
+
+class Store:
+    def __init__(self, dsn: str, binding: Binding):
+        self.dsn = dsn
+        self.key = (binding.feed_id, binding.account, binding.source)
+
+    def connect(self):
+        return psycopg.connect(
+            self.dsn,
+            connect_timeout=3,
+            options="-c statement_timeout=5000 -c lock_timeout=3000",
+        )
+
+    def migrate(self):
+        with self.connect() as db:
+            db.execute("SELECT pg_advisory_xact_lock(40531562077233)")
+            db.execute(DDL)
+            db.execute(
+                "INSERT INTO ledger_binding (pot,account_id,source_id) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
+                self.key,
+            )
+
+    def status(self):
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT active FROM ledger_binding WHERE (pot,account_id,source_id)=(%s,%s,%s)",
+                self.key,
+            ).fetchone()
+            if row is None:
+                raise RuntimeError("binding has not been provisioned")
+            return row[0]
+
+    def append_delivery(self, envelope: Envelope):
+        if (envelope.feed_id, envelope.account_id, envelope.source_id) != self.key:
+            raise ValueError("queue envelope belongs to another binding")
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT active,position FROM ledger_binding WHERE (pot,account_id,source_id)=(%s,%s,%s) FOR UPDATE",
+                self.key,
+            ).fetchone()
+            if row is None:
+                raise ValueError("unprovisioned feed")
+            if not row[0]:
+                return
+            # Namespace v1 receipts so a redelivery of a legacy normalized row can preserve the raw body.
+            key = envelope.event_id
+            inserted = db.execute(
+                """INSERT INTO ledger_delivery (pot,account_id,source_id,delivery,event_id)
+                   VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING 1""",
+                (*self.key, key, key),
+            ).fetchone()
+            if not inserted:
+                return
+            position = row[1] + 1
+            db.execute(
+                """INSERT INTO ledger_event (pot,account_id,source_id,position,event_id,event)
+                   VALUES (%s,%s,%s,%s,%s,%s)""",
+                (*self.key, position, key, Jsonb(envelope.feed_record())),
+            )
+            revoke = envelope.access == "revoke"
+            db.execute(
+                """UPDATE ledger_binding SET position=%s, active=NOT %s,
+                   grant_version=grant_version+%s WHERE (pot,account_id,source_id)=(%s,%s,%s)""",
+                (position, revoke, int(revoke), *self.key),
+            )
+
+    def captured_position(self):
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT position FROM ledger_binding
+                   WHERE (pot,account_id,source_id)=(%s,%s,%s) AND active""",
+                self.key,
+            ).fetchone()
+            if row is None:
+                raise PermissionError("inactive binding")
+            return row[0]
+
+    def page(self, after: int, limit: int):
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT active,position FROM ledger_binding WHERE (pot,account_id,source_id)=(%s,%s,%s) FOR SHARE",
+                self.key,
+            ).fetchone()
+            if row is None or not row[0]:
+                raise PermissionError("inactive binding")
+            if after > row[1]:
+                raise ValueError("cursor outside feed")
+            # Select sizes before transferring bodies. A single oversized delivery must still move the cursor.
+            rows = db.execute(
+                """WITH candidates AS MATERIALIZED (
+                     SELECT position, octet_length(event::text) AS bytes FROM ledger_event
+                     WHERE (pot,account_id,source_id)=(%s,%s,%s) AND position>%s
+                     ORDER BY position LIMIT %s
+                   ), budget AS (
+                     SELECT position, row_number() OVER w AS n, sum(bytes) OVER w AS total
+                     FROM candidates WINDOW w AS (ORDER BY position)
+                   )
+                   SELECT e.position,e.event FROM budget b JOIN ledger_event e USING(position)
+                   WHERE (e.pot,e.account_id,e.source_id)=(%s,%s,%s) AND (b.n=1 OR b.total<=2097152)
+                   ORDER BY e.position""",
+                (*self.key, after, limit, *self.key),
+            ).fetchall()
+            cursor = rows[-1][0] if rows else after
+            return {
+                "events": [event for _, event in rows],
+                "next_cursor": str(cursor),
+                "has_more": cursor < row[1],
+            }

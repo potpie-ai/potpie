@@ -529,7 +529,7 @@ flowchart LR
 > ledger pull/query/status` exists but is non-functional against any real
 > provider today.
 
-An opt-in, single-repository [GitHub staging pilot](./github-ingestion-staging.md) runs a signed webhook receiver and an optional scheduled collector for backfill and repair. Both append to the same PostgreSQL feed. The OSS daemon follows the configured stream, verifies graph writes and records a local per-stream publication journal. Operators can inspect capture, download and verification with `potpie ledger progress`. The general managed and self-hosted clients above remain separate.
+The independent [Event Ledger](./github-ingestion-staging.md) receives signed provider deliveries on ECS. SQS buffers the original envelope until a Lambda writer commits it to PostgreSQL. Receiver incidents and a configurable six-hour safety schedule run a short-lived recovery task. The Potpie daemon is the first consumer. It pulls authorized events after its cursor, commits them to local SQLite, and projects supported events into its graph. The initial ingress adapter handles a public GitHub repository.
 
 The internal store, ingestion entry points, connectors (github/notion only —
 scanners are deleted), windowed batching, and the nudge trigger model are owned

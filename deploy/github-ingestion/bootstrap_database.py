@@ -13,7 +13,7 @@ from pathlib import Path
 import psycopg
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
-from potpie_context_engine.ledger_service.store import DDL
+from event_ledger.store import DDL
 
 
 def provision(schema, database, host, admin, migration_dsn, runtime_dsn, ca_file, port):
@@ -112,10 +112,10 @@ def provision(schema, database, host, admin, migration_dsn, runtime_dsn, ca_file
         for privileges, tables in [
             (
                 "SELECT",
-                "ledger_binding,ledger_delivery,ledger_event,ledger_scan,ledger_provider_quota",
+                "ledger_binding,ledger_delivery,ledger_event,ledger_provider_quota",
             ),
             ("INSERT", "ledger_delivery,ledger_event,ledger_provider_quota"),
-            ("UPDATE", "ledger_binding,ledger_scan,ledger_provider_quota"),
+            ("UPDATE", "ledger_binding,ledger_provider_quota"),
         ]:
             db.execute(
                 sql.SQL("GRANT {} ON {} TO {}").format(
@@ -132,7 +132,7 @@ def provision(schema, database, host, admin, migration_dsn, runtime_dsn, ca_file
         if current != schema or can_create:
             raise RuntimeError("unexpected runtime privileges")
         db.execute("SELECT position FROM ledger_binding LIMIT 1")
-    print("Staging schema, five ledger tables and restricted runtime access verified.")
+    print("Staging schema, ledger tables and restricted runtime access verified.")
 
 
 if __name__ == "__main__":

@@ -314,3 +314,111 @@ def test_terminal_plan_replacement_survives_lost_proposal_response(
     assert proposals[1] == proposals[2] != key
     assert completed == ["plan-1", "plan-2"]
     assert journal_progress(path)["verified"] == 2
+
+
+def test_raw_deliveries_survive_restart_without_blocking_unsupported_events(tmp_path):
+    import json
+    from event_ledger.envelope import Envelope
+    from potpie.runtime.ledger_follow import publish_page
+
+    path = tmp_path / "journal"
+    db = open_journal(path)
+    source = "github:6"
+
+    def record(delivery, kind, body):
+        return Envelope(
+            feed_id="f",
+            account_id="a",
+            source_id=source,
+            provider="github",
+            delivery_id=delivery,
+            event_type=kind,
+            raw_payload=json.dumps(body),
+        ).feed_record()
+
+    repo = {"id": 6, "full_name": "example/payments", "private": False}
+    body = {
+        "action": "closed",
+        "repository": repo,
+        "pull_request": {
+            "id": 99,
+            "number": 9,
+            "merged": True,
+            "merged_at": "2026-12-01T12:00:00Z",
+        },
+    }
+    events = [
+        record("push", "push", {}),
+        record("invalid", "pull_request", dict(body, pull_request={"merged": True})),
+        record("one", "pull_request", body),
+        record("two", "pull_request", body),
+    ]
+    page = {"events": events, "next_cursor": "4", "has_more": False}
+    seen = []
+
+    def propose(key, op):
+        seen.append(key)
+        return "plan"
+
+    assert publish_page(
+        db,
+        page,
+        "0",
+        source,
+        propose,
+        lambda _: {"verified": True},
+        stopping=lambda: True,
+        feed_id="f",
+    ) == (0, False)
+    db.close()
+    with open_journal(path) as db:
+        assert db.execute("SELECT count(*) FROM inbox WHERE routed=0").fetchone() == (
+            4,
+        )
+        assert publish_page(
+            db,
+            {"events": [], "next_cursor": "4", "has_more": False},
+            "4",
+            source,
+            propose,
+            lambda _: {"verified": True},
+            feed_id="f",
+        ) == (1, False)
+        assert seen == ["github:6:pr:99:merge"]
+        assert db.execute("SELECT COUNT(*) FROM inbox").fetchone() == (4,)
+
+
+@pytest.mark.asyncio
+async def test_daemon_increases_empty_poll_interval_and_resets_on_activity(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    from potpie.daemon.ledger_sync import DaemonLedgerSync
+    from potpie.daemon import ledger_sync
+    from contextlib import closing
+
+    sleeps = []
+
+    async def wait(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 6:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(ledger_sync.asyncio, "sleep", wait)
+    monkeypatch.setattr(ledger_sync.random, "uniform", lambda *_: 1)
+
+    def respond(request):
+        events = [{"id": "activity"}] if len(sleeps) == 5 else []
+        return httpx.Response(
+            200, json={"events": events, "has_more": False, "next_cursor": "0"}
+        )
+
+    with closing(open_journal(tmp_path / "journal")) as db:
+        async with httpx.AsyncClient(
+            base_url="https://test.example", transport=httpx.MockTransport(respond)
+        ) as http:
+            with pytest.raises(asyncio.CancelledError):
+                await DaemonLedgerSync(tmp_path, None)._follow(
+                    http, "events", db, lambda page, cursor: (0, page["has_more"])
+                )
+    assert sleeps == [30, 60, 120, 240, 300, 30]
