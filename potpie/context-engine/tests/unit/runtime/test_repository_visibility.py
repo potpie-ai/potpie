@@ -15,7 +15,7 @@ pytestmark = pytest.mark.unit
 POT = "pot"
 REPO_A = "github.com/acme/a"
 REPO_B = "github.com/acme/b"
-KEYS = ("service:a", "service:b", "service:c")
+KEYS = ("service:a", "service:b", "service:c", "service:d")
 
 
 class _Host:
@@ -24,16 +24,24 @@ class _Host:
     def __init__(self) -> None:
         self.source: str | None = None
         self.hidden: list[str] = []
-        self.runtime = build_graph_runtime(
+        stores = (
             build_test_backend(),
             InMemoryGraphPlanStore(),
             InMemoryGraphInboxStore(),
+        )
+        self.runtime = build_graph_runtime(
+            *stores,
             source_repository=lambda pot_id: self.source,
             hidden_repositories=lambda pot_id: self.hidden,
         )
+        # The same pot as a host served it before repositories were recorded.
+        self.before = build_graph_runtime(*stores)
 
-    def write(self, source: str | None, object_: str, **properties) -> None:
+    def write(
+        self, source: str | None, object_: str, runtime=None, **properties
+    ) -> None:
         self.source = source
+        runtime = runtime or self.runtime
         operation = {
             "op": "link_entities",
             "subgraph": "infra_topology",
@@ -46,9 +54,9 @@ class _Host:
         }
         if properties:
             operation["properties"] = properties
-        proposal = self.runtime.propose({"operations": [operation]}, pot_id=POT)
+        proposal = runtime.propose({"operations": [operation]}, pot_id=POT)
         assert proposal.ok, proposal
-        assert self.runtime.commit(proposal.plan_id, pot_id=POT, verify=True).ok
+        assert runtime.commit(proposal.plan_id, pot_id=POT, verify=True).ok
 
     def seen(self, *hidden: str) -> tuple[set[str], set[str], set[str]]:
         """What a reader gets: claim objects, entities, neighbourhood nodes."""
@@ -77,7 +85,8 @@ def test_reads_leave_out_what_is_known_only_from_hidden_repositories():
     host.write("git@github.com:acme/b.git", "service:b")
     host.write(REPO_B, "service:c", prov_repositories=["github.com/other/repo"])
 
-    everything = ({"service:b", "service:c"}, set(KEYS), set(KEYS))
+    known = {"service:a", "service:b", "service:c"}
+    everything = ({"service:b", "service:c"}, known, known)
     assert host.seen() == everything
     assert host.seen(REPO_A) == everything
     assert host.seen("github.com/other/repo") == everything
@@ -103,8 +112,21 @@ def test_a_write_extends_hidden_knowledge_instead_of_duplicating_it():
     assert claims[0].properties["prov_repositories"] == [REPO_A, REPO_B]
 
 
-def test_knowledge_written_without_a_repository_is_never_hidden():
+def test_knowledge_also_known_outside_repositories_is_never_hidden():
     host = _Host()
+    # b: from a repository, then again by a write tied to none (a person's
+    # note). c: stored before repositories were recorded, then from the
+    # repository. d: only ever written with no repository. A later write from
+    # the repository must not make any of them hideable.
+    host.write(REPO_A, "service:b")
     host.write(None, "service:b")
+    host.write(REPO_A, "service:c", runtime=host.before)
+    host.write(None, "service:d")
+    for known in ("service:b", "service:c", "service:d"):
+        host.write(REPO_A, known)
 
-    assert host.seen(REPO_A, REPO_B)[0] == {"service:b"}
+    assert host.seen(REPO_A) == (
+        {"service:b", "service:c", "service:d"},
+        {"service:a", *KEYS[1:], "service:d"},
+        {"service:a", *KEYS[1:], "service:d"},
+    )

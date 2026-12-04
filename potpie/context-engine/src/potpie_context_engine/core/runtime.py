@@ -1016,8 +1016,10 @@ def build_graph_runtime(
 
     * ``source_repository``: a callable taking a pot id and returning the
       repository (any spelling of its remote) the running request writes from,
-      or ``None``. Every node and claim a write touches records it, so it can
-      be hidden with that repository later. A payload cannot set it.
+      or ``None`` for a write tied to no repository. Every node and claim a
+      write touches records it, so what is known only from a repository can be
+      hidden with it later. A payload cannot set it. Omitted, nothing is
+      recorded.
     * ``hidden_repositories``: a callable taking a pot id and returning the
       repositories (any spelling of their remotes) hidden for the running
       request. Claims and entities known only from those repositories are left

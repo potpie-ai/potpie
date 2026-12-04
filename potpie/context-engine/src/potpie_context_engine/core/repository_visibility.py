@@ -6,15 +6,16 @@ surface leaves out what is known only from hidden repositories. The engine
 stores no hiding decision: it records, on every node and claim, the list of
 repositories that contributed to it, and applies the host's answer on read.
 
-An element is hidden only when it names at least one repository and every
-repository it names is hidden. Something also known from a visible repository
-stays visible; something with no repository is never hidden.
+An element is hidden only when every source it names is a hidden repository.
+Something also known from a visible repository stays visible, and so does
+something a write tied to no repository touched, or that was stored before
+repositories were recorded.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Collection, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
@@ -29,6 +30,11 @@ from .repository_identity import normalize_repo_ref
 
 #: The stored list of contributing repositories, each ``host/owner/repo``.
 REPOSITORIES_PROPERTY = "prov_repositories"
+
+#: Recorded for a write the host ties to no repository (a person's own note,
+#: say). It is never a hidden repository, so what carries it is never hidden.
+#: Upper case, so no normalized repository can equal it.
+NO_REPOSITORY = "NONE"
 
 _WRITING: ContextVar[bool] = ContextVar("potpie_repository_write", default=False)
 
@@ -53,7 +59,8 @@ def merge_repositories(*groups: Iterable[str | None]) -> list[str]:
         normalized
         for group in groups
         for item in group
-        if item and (normalized := normalize_repo_ref(item))
+        if item
+        and (normalized := item if item == NO_REPOSITORY else normalize_repo_ref(item))
     }
     return sorted(merged)
 
@@ -62,7 +69,7 @@ def record_repositories(
     batch: MutationBatch,
     *,
     pot_id: str,
-    repository: str | None,
+    source: Callable[[str], str | None] | None,
     query: ClaimQueryPort,
 ) -> None:
     """Set each written element's repositories: those it has plus this write's.
@@ -70,20 +77,22 @@ def record_repositories(
     Runs inside the preparation's revision-checked read, after claim
     assertions are resolved, so a concurrent write cannot drop a repository.
     The stored list always replaces whatever the payload carried under the
-    same property: only the host's ``repository`` can add to it.
+    same property: only the host's ``source`` can add to it. A host that names
+    no ``source`` records nothing.
     """
-    incoming = (repository,)
+    if source is None:
+        for item in (*batch.entity_upserts, *batch.edge_upserts):
+            item.properties.pop(REPOSITORIES_PROPERTY, None)
+        return
+    incoming = normalize_repo_ref(source(pot_id) or "") or NO_REPOSITORY
     entities = entity_properties_many(
         query,
         pot_id=pot_id,
         entity_keys=[item.entity_key for item in batch.entity_upserts],
     )
     for item in batch.entity_upserts:
-        _set(
-            item.properties,
-            merge_repositories(
-                repositories_of(entities.get(item.entity_key)), incoming
-            ),
+        item.properties[REPOSITORIES_PROPERTY] = _extended(
+            entities.get(item.entity_key), incoming
         )
     kept = [
         edge.resolution.record_id
@@ -107,19 +116,20 @@ def record_repositories(
     )
     for edge in batch.edge_upserts:
         row = stored.get(edge.resolution.record_id) if edge.resolution else None
-        _set(
-            edge.properties,
-            merge_repositories(
-                repositories_of(row.properties if row else None), incoming
-            ),
+        edge.properties[REPOSITORIES_PROPERTY] = _extended(
+            row.properties if row else None, incoming
         )
 
 
-def _set(properties: dict[str, Any], repositories: list[str]) -> None:
-    if repositories:
-        properties[REPOSITORIES_PROPERTY] = repositories
-    else:
-        properties.pop(REPOSITORIES_PROPERTY, None)
+def _extended(stored: Mapping[str, Any] | None, incoming: str) -> list[str]:
+    """What a stored element already names, plus this write.
+
+    An element stored without a list predates recording, so it counts as
+    known outside any repository rather than as known only from this write.
+    """
+    if not stored:
+        return [incoming]
+    return merge_repositories(repositories_of(stored) or (NO_REPOSITORY,), (incoming,))
 
 
 def is_hidden(properties: Mapping[str, Any] | None, hidden: Collection[str]) -> bool:
@@ -149,10 +159,15 @@ def hidden_for_read(lookup: Any, pot_id: str) -> frozenset[str]:
     """The repositories hidden for this read of ``pot_id``; none inside a write."""
     if lookup is None or _WRITING.get():
         return frozenset()
-    return frozenset(merge_repositories(lookup(pot_id) or ()))
+    return frozenset(
+        repository
+        for item in lookup(pot_id) or ()
+        if item and (repository := normalize_repo_ref(item))
+    )
 
 
 __all__ = [
+    "NO_REPOSITORY",
     "REPOSITORIES_PROPERTY",
     "hidden_for_read",
     "is_hidden",

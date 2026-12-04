@@ -214,9 +214,7 @@ def propose_mutation(
             record_repositories(
                 semantic_plan.batch,
                 pot_id=pot_id,
-                repository=self.source_repository(pot_id)
-                if self.source_repository
-                else None,
+                source=self.source_repository,
                 query=self.backend.claim_query,
             )
         except (ClaimLifecycleConflict, MutationBatchValidationError) as exc:
