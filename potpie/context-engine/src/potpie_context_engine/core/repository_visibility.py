@@ -18,8 +18,10 @@ import json
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import replace
 from typing import Any
 
+from .graph_journal import CommitReceipt, RecordChange
 from .ports.claim_query import (
     ClaimQueryFilter,
     ClaimQueryPort,
@@ -166,6 +168,70 @@ def hidden_for_read(lookup: Any, pot_id: str) -> frozenset[str]:
     )
 
 
+def visible_receipt(
+    receipt: CommitReceipt, *, hidden: Collection[str], query: ClaimQueryPort
+) -> CommitReceipt | None:
+    """A commit without its changes to hidden elements; ``None`` if none is left.
+
+    An element is judged as it is stored now, like every other read, so a
+    commit shows again once its repository does. One that no longer exists is
+    judged by the last state the commit recorded for it, and is left out when
+    the commit recorded none.
+    """
+    changes = (*receipt.semantic_changes, *receipt.audit_changes)
+    if not hidden or not changes:
+        return receipt
+    entities = entity_properties_many(
+        query,
+        pot_id=receipt.pot_id,
+        entity_keys=[c.logical_key for c in changes if c.kind == "entity"],
+    )
+    claims = {
+        row.record_id: row.properties
+        for row in query.find_claims(
+            ClaimQueryFilter(
+                pot_id=receipt.pot_id,
+                record_id_in=tuple(c.record_id for c in changes if c.kind != "entity"),
+                include_invalidated=True,
+                include_retired=True,
+            )
+        )
+    }
+
+    def shown(change: RecordChange) -> bool:
+        stored = (
+            entities.get(change.logical_key)
+            if change.kind == "entity"
+            else claims.get(change.record_id)
+        )
+        if stored is None:
+            last = change.after_record or change.before_record
+            if last is None:
+                return False
+            stored = last.fields.get("properties")
+        return not is_hidden(stored, hidden)
+
+    semantic = tuple(c for c in receipt.semantic_changes if shown(c))
+    audit = tuple(c for c in receipt.audit_changes if shown(c))
+    if not semantic and not audit:
+        return None
+    kept = {c.record_id for c in (*semantic, *audit)}
+    kept.update(
+        endpoint
+        for context in receipt.display_context
+        if context["record_id"] in kept
+        for endpoint in context.get("endpoint_record_ids", ())
+    )
+    return replace(
+        receipt,
+        semantic_changes=semantic,
+        audit_changes=audit,
+        display_context=tuple(
+            c for c in receipt.display_context if c["record_id"] in kept
+        ),
+    )
+
+
 __all__ = [
     "NO_REPOSITORY",
     "REPOSITORIES_PROPERTY",
@@ -173,6 +239,7 @@ __all__ = [
     "is_hidden",
     "merge_repositories",
     "record_repositories",
+    "visible_receipt",
     "repositories_of",
     "writing",
 ]

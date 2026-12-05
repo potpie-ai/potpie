@@ -193,6 +193,8 @@ class GraphMutationPlanRecord:
     verification_quality_before: Mapping[str, Any] | None = None
     prepared: PreparedMutation | None = None
     execution: ExecutionMetadata | None = None
+    source_repository: str | None = None
+    """The repository the host tied this plan's write to, normalized."""
 
     def validate_prepared(self) -> None:
         prepared = self.prepared
@@ -264,6 +266,7 @@ class GraphMutationPlanRecord:
             "detail": self.detail,
             "graph_contract_version": self.graph_contract_version,
             "ontology_version": self.ontology_version,
+            "source_repository": self.source_repository,
         }
         return out
 
@@ -323,6 +326,7 @@ class GraphMutationPlanRecord:
                 raw.get("graph_contract_version") or GRAPH_CONTRACT_VERSION
             ),
             ontology_version=str(raw.get("ontology_version") or ONTOLOGY_VERSION),
+            source_repository=str(raw.get("source_repository") or "") or None,
         )
         record.validate_prepared()
         return record

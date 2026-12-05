@@ -1148,6 +1148,7 @@ def build_graph_runtime(
         policy=policy,
         reconciliation_config=reconciliation,
         source_repository=source_repository,
+        hidden_repositories=hidden_repositories,
     )
     graph = composition.build_graph_service(
         backend=runtime_backend,
@@ -1168,6 +1169,8 @@ def build_graph_runtime(
         host=commit_host,
         actor=commit_actor or (lambda: UNNAMED_COMMIT_ACTOR),
         authorize=commit_authorize or deny_commit_access,
+        claim_query=backend.claim_query,
+        hidden_repositories=hidden_repositories,
     )
     workbench.commit_service = commits
     return GraphRuntime(
