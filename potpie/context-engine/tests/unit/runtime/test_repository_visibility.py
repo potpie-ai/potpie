@@ -195,3 +195,40 @@ async def test_history_and_commits_leave_out_hidden_repositories(tmp_path):
     host.hidden = [REPO_A]
     refused = await commits.commit_show_async(hidden_commit["commit_id"], pot_id=POT)
     assert not refused["ok"]
+
+
+async def test_a_commit_page_reads_past_hidden_commits(tmp_path, monkeypatch):
+    host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
+    host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
+    # Two visible commits, then the three newest from A alone.
+    for n, source in enumerate((REPO_B, REPO_B, REPO_A, REPO_A, REPO_A)):
+        host.write(source, f"service:q{n}", subject=f"service:p{n}")
+    host.hidden = [REPO_A]
+    commits = host.runtime.commit_service
+
+    async def pages() -> list[list[str]]:
+        """Every page of one commit at a time: the subjects each one touched."""
+        out, cursor = [], None
+        while True:
+            page = await commits.commits_async(pot_id=POT, cursor=cursor, limit=1)
+            assert page["ok"], page
+            out.append(
+                [
+                    key
+                    for header in page["headers"]
+                    for key in header["touched_keys"]
+                    if key.startswith("service:p")
+                ]
+            )
+            cursor = page["next_cursor"]
+            if cursor is None:
+                return out
+
+    # The hidden newest commits do not leave the first page empty.
+    assert await pages() == [["service:p1"], ["service:p0"]]
+    # Past the scan bound a page comes back short, and the next one resumes
+    # where it stopped: nothing is skipped or listed twice.
+    monkeypatch.setattr(
+        "potpie_context_engine.core.journal_history._MAX_REDACTED_SCAN", 2
+    )
+    assert await pages() == [[], ["service:p1"], ["service:p0"]]
