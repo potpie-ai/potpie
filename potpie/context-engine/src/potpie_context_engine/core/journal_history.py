@@ -9,7 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,6 +27,10 @@ class CommitFilters:
     origin: str | None = None
     logical_key: str | None = None
 
+
+#: Returns a receipt without what the reader may not see, or ``None`` when
+#: nothing of it is left to show.
+Redact = Callable[[CommitReceipt], CommitReceipt | None]
 
 _DEFAULT_FILTERS = CommitFilters()
 _MAX_RESPONSE_BYTES = 1_000_000
@@ -253,7 +257,15 @@ async def list_history(
     cursor: str | None = None,
     limit: int = 50,
     filters: CommitFilters = _DEFAULT_FILTERS,
+    redact: Redact | None = None,
 ):
+    """One page of commit headers, newest first.
+
+    ``redact`` leaves out what the reader may not see. A page then holds only
+    the commits it keeps, and may be short or empty while more follow.
+    """
+    import asyncio
+
     if not 1 <= limit <= 200:
         raise JournalError("commit page size must be between 1 and 200")
     coverage = await reconcile_history(journal, mirror, pot_id=pot_id)
@@ -308,6 +320,19 @@ async def list_history(
         if more
         else None
     )
+    if redact is not None:
+        receipts = await asyncio.gather(
+            *(
+                asyncio.to_thread(
+                    journal.get_receipt, pot_id=pot_id, commit_id=row["commit_id"]
+                )
+                for row in page
+            )
+        )
+        shown = await asyncio.to_thread(
+            lambda: [redact(r) for r in receipts if r is not None]
+        )
+        page = [commit_header(r) for r in shown if r is not None]
     result = {"headers": page, "next_cursor": next_cursor, "coverage": coverage}
     if len(journal_json(result).encode()) > _MAX_RESPONSE_BYTES:
         raise JournalError("listing response exceeds byte limit")
@@ -315,12 +340,20 @@ async def list_history(
 
 
 def receipt_detail(
-    journal, *, pot_id: str, commit_id: str, offset: int = 0, limit: int = 100
+    journal,
+    *,
+    pot_id: str,
+    commit_id: str,
+    offset: int = 0,
+    limit: int = 100,
+    redact: Redact | None = None,
 ):
     """Native detail pagination is bounded independently of listing size."""
     if not 1 <= limit <= 200 or offset < 0:
         raise JournalError("invalid detail pagination")
     receipt = journal.get_receipt(pot_id=pot_id, commit_id=commit_id)
+    if receipt is not None and redact is not None:
+        receipt = redact(receipt)
     if receipt is None:
         raise JournalError("commit is unavailable or outside coverage")
     state = journal.journal_state(pot_id)

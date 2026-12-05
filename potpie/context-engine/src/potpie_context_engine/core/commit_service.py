@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import asdict
+from functools import partial
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -23,6 +24,7 @@ from potpie_context_engine.core.graph_journal import (
 from potpie_context_engine.core.journal_fields import capture_changes
 from potpie_context_engine.core.journal_history import (
     CommitFilters,
+    Redact,
     commit_header,
     list_history,
     rebuild_history,
@@ -33,6 +35,12 @@ from potpie_context_engine.core.ports.graph.preview_store import (
     RollbackPreviewStorePort,
 )
 
+
+from potpie_context_engine.core.ports.claim_query import ClaimQueryPort
+from potpie_context_engine.core.repository_visibility import (
+    hidden_for_read,
+    visible_receipt,
+)
 
 #: Access levels the commit service asks a host's ``authorize`` callback for.
 COMMIT_ACCESS_LEVELS = frozenset({"read", "write", "admin"})
@@ -76,7 +84,11 @@ class GraphCommitService:
         actor: Callable[[], str],
         authorize: Callable[[str, str], Awaitable[object]],
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        claim_query: ClaimQueryPort | None = None,
+        hidden_repositories: Callable[[str], Collection[str]] | None = None,
     ):
+        self.claim_query = claim_query
+        self.hidden_repositories = hidden_repositories
         self.journal = journal
         self.mirror = mirror
         self.previews = previews
@@ -84,6 +96,13 @@ class GraphCommitService:
         self.actor = actor
         self.authorize = authorize
         self.clock = clock
+
+    def _redact(self, pot_id: str) -> Redact | None:
+        """History leaves out changes to elements hidden for this read."""
+        hidden = hidden_for_read(self.hidden_repositories, pot_id)
+        if not hidden or self.claim_query is None:
+            return None
+        return partial(visible_receipt, hidden=hidden, query=self.claim_query)
 
     async def journal_status_async(self, *, pot_id: str):
         await self.authorize(pot_id, "read")
@@ -154,6 +173,7 @@ class GraphCommitService:
                 cursor=cursor,
                 limit=limit,
                 filters=CommitFilters(actor, origin, logical_key),
+                redact=self._redact(pot_id),
             )
             return {"ok": True, **page}
         except JournalError as exc:
@@ -178,6 +198,7 @@ class GraphCommitService:
                 commit_id=commit_id,
                 offset=offset,
                 limit=limit,
+                redact=self._redact(pot_id),
             )
             return {"ok": True, **detail}
         except JournalError as exc:

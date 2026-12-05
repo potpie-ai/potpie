@@ -6,7 +6,7 @@ import hashlib
 import logging
 import uuid
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
@@ -93,6 +93,7 @@ from .mutation_execution_service import (
     verify_commit as verify_committed_mutation,
 )
 from .mutation_preparation import propose_mutation
+from .repository_visibility import hidden_for_read
 from .mutation_state import (
     _claim_keys_from_record,
     _dedupe_claim_rows,
@@ -167,9 +168,11 @@ class GraphWorkbenchService(GraphCommitSurface):
         default_plan_ttl_seconds: int | None = None,
         commit_claim_timeout_seconds: int = _DEFAULT_COMMIT_CLAIM_TIMEOUT_SECONDS,
         source_repository: Callable[[str], str | None] | None = None,
+        hidden_repositories: Callable[[str], Collection[str]] | None = None,
     ) -> None:
         self.backend = backend
         self.source_repository = source_repository
+        self.hidden_repositories = hidden_repositories
         self.plan_store = plan_store
         self.inbox_store = inbox_store
         self.definition = definition
@@ -289,10 +292,12 @@ class GraphWorkbenchService(GraphCommitSurface):
             until=until,
             limit=request.limit,
         )
+        hidden = hidden_for_read(self.hidden_repositories, pot_id)
         records = tuple(
             record
             for record in records
             if _record_matches_history_filter(record, request)
+            and record.source_repository not in hidden
         )
         entries = [_history_entry_from_plan(record) for record in records]
 
