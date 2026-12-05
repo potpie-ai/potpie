@@ -34,6 +34,8 @@ Redact = Callable[[CommitReceipt], CommitReceipt | None]
 
 _DEFAULT_FILTERS = CommitFilters()
 _MAX_RESPONSE_BYTES = 1_000_000
+#: How many commits one listing reads looking for ones the reader may see.
+_MAX_REDACTED_SCAN = 1_000
 
 
 def commit_header(receipt: CommitReceipt) -> dict[str, Any]:
@@ -261,8 +263,10 @@ async def list_history(
 ):
     """One page of commit headers, newest first.
 
-    ``redact`` leaves out what the reader may not see. A page then holds only
-    the commits it keeps, and may be short or empty while more follow.
+    ``redact`` leaves out what the reader may not see. The listing then reads
+    further back until the page is full, so hidden commits do not leave it
+    short; after ``_MAX_REDACTED_SCAN`` commits it returns what it has, and a
+    page may then be short, or empty, while more follow.
     """
     import asyncio
 
@@ -282,57 +286,79 @@ async def list_history(
         )
         if ceiling > coverage["indexed_through"]:
             raise JournalError("cursor exceeds verified mirror coverage")
-    page_progress, rows = await mirror.read_page_async(
-        pot_id=pot_id,
-        generation=generation,
-        before_sequence=before,
-        ceiling=ceiling,
-        actor=filters.actor,
-        origin=filters.origin,
-        logical_key=filters.logical_key,
-        limit=limit + 1,
-    )
-    if page_progress < coverage["indexed_through"]:
-        raise JournalError(
-            "History index is being rebuilt; retry the listing.",
-            code="history_rebuilding",
-        )
-    for row in rows:
-        verify_header(row)
-    page, used_bytes = [], 0
-    for row in rows[:limit]:
-        size = len(journal_json(dict(row)).encode())
-        if used_bytes + size > _MAX_RESPONSE_BYTES - 4000:
-            if not page:
-                raise JournalError("commit header exceeds listing response byte limit")
-            break
-        page.append(row)
-        used_bytes += size
-    more = len(rows) > len(page)
-    next_cursor = (
-        cursor_encode(
-            pot_id=pot_id,
-            generation=generation,
-            filters=filters,
-            before=page[-1]["sequence"],
-            ceiling=ceiling,
-        )
-        if more
-        else None
-    )
-    if redact is not None:
+
+    async def shown(rows) -> list:
+        """Each row's header as the reader may see it, or ``None``."""
+        if redact is None:
+            return list(rows)
         receipts = await asyncio.gather(
             *(
                 asyncio.to_thread(
                     journal.get_receipt, pot_id=pot_id, commit_id=row["commit_id"]
                 )
-                for row in page
+                for row in rows
             )
         )
-        shown = await asyncio.to_thread(
-            lambda: [redact(r) for r in receipts if r is not None]
+
+        def visible(receipt):
+            kept = redact(receipt) if receipt is not None else None
+            return commit_header(kept) if kept is not None else None
+
+        return await asyncio.to_thread(lambda: [visible(r) for r in receipts])
+
+    page, used_bytes, scanned = [], 0, 0
+    consumed: int | None = None  # the oldest sequence this page has passed
+    more = full = False
+    while not full:
+        page_progress, rows = await mirror.read_page_async(
+            pot_id=pot_id,
+            generation=generation,
+            before_sequence=before if consumed is None else consumed,
+            ceiling=ceiling,
+            actor=filters.actor,
+            origin=filters.origin,
+            logical_key=filters.logical_key,
+            limit=limit + 1,
         )
-        page = [commit_header(r) for r in shown if r is not None]
+        if page_progress < coverage["indexed_through"]:
+            raise JournalError(
+                "History index is being rebuilt; retry the listing.",
+                code="history_rebuilding",
+            )
+        for row in rows:
+            verify_header(row)
+        batch = rows[:limit]
+        more = len(rows) > len(batch)
+        for index, header in enumerate(await shown(batch)):
+            if len(page) == limit:
+                full = more = True
+                break
+            if header is not None:
+                size = len(journal_json(dict(header)).encode())
+                if used_bytes + size > _MAX_RESPONSE_BYTES - 4000:
+                    if not page:
+                        raise JournalError(
+                            "commit header exceeds listing response byte limit"
+                        )
+                    full = more = True
+                    break
+                page.append(header)
+                used_bytes += size
+            consumed = batch[index]["sequence"]
+            scanned += 1
+        if not more or len(page) == limit or scanned >= _MAX_REDACTED_SCAN:
+            break
+    next_cursor = (
+        cursor_encode(
+            pot_id=pot_id,
+            generation=generation,
+            filters=filters,
+            before=consumed,
+            ceiling=ceiling,
+        )
+        if more and consumed is not None
+        else None
+    )
     result = {"headers": page, "next_cursor": next_cursor, "coverage": coverage}
     if len(journal_json(result).encode()) > _MAX_RESPONSE_BYTES:
         raise JournalError("listing response exceeds byte limit")
