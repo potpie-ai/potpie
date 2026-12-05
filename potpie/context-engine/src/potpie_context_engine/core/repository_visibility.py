@@ -1,0 +1,245 @@
+"""Which repositories an element came from, and hiding the ones a host names.
+
+A host that fills a pot from repositories can lose the right to read one of
+them. It then names that repository as hidden for a request, and the read
+surface leaves out what is known only from hidden repositories. The engine
+stores no hiding decision: it records, on every node and claim, the list of
+repositories that contributed to it, and applies the host's answer on read.
+
+An element is hidden only when every source it names is a hidden repository.
+Something also known from a visible repository stays visible, and so does
+something a write tied to no repository touched, or that was stored before
+repositories were recorded.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import replace
+from typing import Any
+
+from .graph_journal import CommitReceipt, RecordChange
+from .ports.claim_query import (
+    ClaimQueryFilter,
+    ClaimQueryPort,
+    entity_properties_many,
+)
+from .reconciliation import MutationBatch
+from .repository_identity import normalize_repo_ref
+
+#: The stored list of contributing repositories, each ``host/owner/repo``.
+REPOSITORIES_PROPERTY = "prov_repositories"
+
+#: Recorded for a write the host ties to no repository (a person's own note,
+#: say). It is never a hidden repository, so what carries it is never hidden.
+#: Upper case, so no normalized repository can equal it.
+NO_REPOSITORY = "NONE"
+
+_WRITING: ContextVar[bool] = ContextVar("potpie_repository_write", default=False)
+
+
+def repositories_of(properties: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """The repositories stored on one element's properties."""
+    value = (properties or {}).get(REPOSITORIES_PROPERTY)
+    if isinstance(value, str):
+        # Some backends keep a list property as its JSON text.
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return ()
+    if not isinstance(value, (list, tuple)):
+        return ()
+    return tuple(item for item in value if isinstance(item, str) and item)
+
+
+def merge_repositories(*groups: Iterable[str | None]) -> list[str]:
+    """Every repository of the groups, normalized, once each, in a stable order."""
+    merged = {
+        normalized
+        for group in groups
+        for item in group
+        if item
+        and (normalized := item if item == NO_REPOSITORY else normalize_repo_ref(item))
+    }
+    return sorted(merged)
+
+
+def record_repositories(
+    batch: MutationBatch,
+    *,
+    pot_id: str,
+    source: Callable[[str], str | None] | None,
+    query: ClaimQueryPort,
+) -> None:
+    """Set each written element's repositories: those it has plus this write's.
+
+    Runs inside the preparation's revision-checked read, after claim
+    assertions are resolved, so a concurrent write cannot drop a repository.
+    The stored list always replaces whatever the payload carried under the
+    same property: only the host's ``source`` can add to it. A host that names
+    no ``source`` records nothing.
+    """
+    if source is None:
+        for item in (*batch.entity_upserts, *batch.edge_upserts):
+            item.properties.pop(REPOSITORIES_PROPERTY, None)
+        return
+    incoming = normalize_repo_ref(source(pot_id) or "") or NO_REPOSITORY
+    entities = entity_properties_many(
+        query,
+        pot_id=pot_id,
+        entity_keys=[item.entity_key for item in batch.entity_upserts],
+    )
+    for item in batch.entity_upserts:
+        item.properties[REPOSITORIES_PROPERTY] = _extended(
+            entities.get(item.entity_key), incoming
+        )
+    kept = [
+        edge.resolution.record_id
+        for edge in batch.edge_upserts
+        if edge.resolution is not None and edge.resolution.existing
+    ]
+    stored = (
+        {
+            row.record_id: row
+            for row in query.find_claims(
+                ClaimQueryFilter(
+                    pot_id=pot_id,
+                    record_id_in=tuple(kept),
+                    include_invalidated=True,
+                    include_retired=True,
+                )
+            )
+        }
+        if kept
+        else {}
+    )
+    for edge in batch.edge_upserts:
+        row = stored.get(edge.resolution.record_id) if edge.resolution else None
+        edge.properties[REPOSITORIES_PROPERTY] = _extended(
+            row.properties if row else None, incoming
+        )
+
+
+def _extended(stored: Mapping[str, Any] | None, incoming: str) -> list[str]:
+    """What a stored element already names, plus this write.
+
+    An element stored without a list predates recording, so it counts as
+    known outside any repository rather than as known only from this write.
+    """
+    if not stored:
+        return [incoming]
+    return merge_repositories(repositories_of(stored) or (NO_REPOSITORY,), (incoming,))
+
+
+def is_hidden(properties: Mapping[str, Any] | None, hidden: Collection[str]) -> bool:
+    """Whether an element is known only from hidden repositories."""
+    if not hidden:
+        return False
+    repositories = repositories_of(properties)
+    return bool(repositories) and all(repo in hidden for repo in repositories)
+
+
+@contextmanager
+def writing() -> Iterator[None]:
+    """Run a write: it reads every element, hidden or not.
+
+    A write must see what is stored to extend it rather than duplicate it, so
+    ingestion of a hidden repository can resume. Its answer carries only the
+    caller's own content.
+    """
+    token = _WRITING.set(True)
+    try:
+        yield
+    finally:
+        _WRITING.reset(token)
+
+
+def hidden_for_read(lookup: Any, pot_id: str) -> frozenset[str]:
+    """The repositories hidden for this read of ``pot_id``; none inside a write."""
+    if lookup is None or _WRITING.get():
+        return frozenset()
+    return frozenset(
+        repository
+        for item in lookup(pot_id) or ()
+        if item and (repository := normalize_repo_ref(item))
+    )
+
+
+def visible_receipt(
+    receipt: CommitReceipt, *, hidden: Collection[str], query: ClaimQueryPort
+) -> CommitReceipt | None:
+    """A commit without its changes to hidden elements; ``None`` if none is left.
+
+    An element is judged as it is stored now, like every other read, so a
+    commit shows again once its repository does. One that no longer exists is
+    judged by the last state the commit recorded for it, and is left out when
+    the commit recorded none.
+    """
+    changes = (*receipt.semantic_changes, *receipt.audit_changes)
+    if not hidden or not changes:
+        return receipt
+    entities = entity_properties_many(
+        query,
+        pot_id=receipt.pot_id,
+        entity_keys=[c.logical_key for c in changes if c.kind == "entity"],
+    )
+    claims = {
+        row.record_id: row.properties
+        for row in query.find_claims(
+            ClaimQueryFilter(
+                pot_id=receipt.pot_id,
+                record_id_in=tuple(c.record_id for c in changes if c.kind != "entity"),
+                include_invalidated=True,
+                include_retired=True,
+            )
+        )
+    }
+
+    def shown(change: RecordChange) -> bool:
+        stored = (
+            entities.get(change.logical_key)
+            if change.kind == "entity"
+            else claims.get(change.record_id)
+        )
+        if stored is None:
+            last = change.after_record or change.before_record
+            if last is None:
+                return False
+            stored = last.fields.get("properties")
+        return not is_hidden(stored, hidden)
+
+    semantic = tuple(c for c in receipt.semantic_changes if shown(c))
+    audit = tuple(c for c in receipt.audit_changes if shown(c))
+    if not semantic and not audit:
+        return None
+    kept = {c.record_id for c in (*semantic, *audit)}
+    kept.update(
+        endpoint
+        for context in receipt.display_context
+        if context["record_id"] in kept
+        for endpoint in context.get("endpoint_record_ids", ())
+    )
+    return replace(
+        receipt,
+        semantic_changes=semantic,
+        audit_changes=audit,
+        display_context=tuple(
+            c for c in receipt.display_context if c["record_id"] in kept
+        ),
+    )
+
+
+__all__ = [
+    "NO_REPOSITORY",
+    "REPOSITORIES_PROPERTY",
+    "hidden_for_read",
+    "is_hidden",
+    "merge_repositories",
+    "record_repositories",
+    "visible_receipt",
+    "repositories_of",
+    "writing",
+]

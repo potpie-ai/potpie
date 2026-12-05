@@ -28,6 +28,8 @@ from potpie_context_engine.core.semantic_mutations import (
 
 from .graph_mutations import ProvenanceContext
 from .claim_preparation import prepare_claim_assertions
+from .repository_identity import normalize_repo_ref
+from .repository_visibility import record_repositories, writing
 from .reconciliation_validation import validate_mutation_batch
 from .errors import MutationBatchValidationError
 from .claim_lifecycle import ClaimLifecycleConflict
@@ -54,6 +56,7 @@ from .mutation_state import (
 from .mutation_workflow import MutationWorkflow
 
 
+@writing()
 def propose_mutation(
     self: MutationWorkflow,
     payload: Mapping[str, Any],
@@ -209,6 +212,12 @@ def propose_mutation(
                 query=self.backend.claim_query,
                 definition=self.definition,
             )
+            record_repositories(
+                semantic_plan.batch,
+                pot_id=pot_id,
+                source=self.source_repository,
+                query=self.backend.claim_query,
+            )
         except (ClaimLifecycleConflict, MutationBatchValidationError) as exc:
             status = GraphMutationPlanStatus.invalid.value
             semantic_plan.issues = (
@@ -343,6 +352,16 @@ def propose_mutation(
 def _persist_preparation(
     self: MutationWorkflow, record: GraphMutationPlanRecord, key: str
 ) -> tuple[GraphMutationPlanRecord, bool]:
+    if self.source_repository is not None:
+        # A plan holds the write's content whether or not it is ever applied,
+        # so it is hidden with the repository it came from.
+        record = replace(
+            record,
+            source_repository=normalize_repo_ref(
+                self.source_repository(record.pot_id) or ""
+            )
+            or None,
+        )
     if not key:
         self.plan_store.save(record)
         return record, True

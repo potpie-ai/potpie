@@ -28,6 +28,7 @@ from potpie_context_engine.core.ports.graph.mutation import (
     MutationExecutionState,
 )
 
+from .repository_visibility import writing
 from .mutation_state import (
     _CONFLICT_NEXT_ACTION,
     _apply_if_current,
@@ -61,6 +62,7 @@ from .mutation_execution import MutationPersistenceError
 _LOG = logging.getLogger(__name__)
 
 
+@writing()
 def commit_mutation(
     self: MutationWorkflow,
     plan_id: str,
@@ -569,6 +571,7 @@ def commit_status(self, plan_id: str, *, pot_id: str) -> GraphMutationCommitResu
     )
 
 
+@writing()
 def verify_commit(self, plan_id: str, *, pot_id: str, verify_receipt):
     """Recover execution evidence before readback; never execute an absent plan."""
     record = self.plan_store.get(pot_id=pot_id, plan_id=plan_id)

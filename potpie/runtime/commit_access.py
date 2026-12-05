@@ -163,6 +163,37 @@ def current_commit_actor() -> str:
     return scope.actor_id if scope is not None else UNNAMED_COMMIT_ACTOR
 
 
+def scoped_source_repository(pot_id: str) -> str | None:
+    """The repository the running operation writes from in ``pot_id``, if any.
+
+    The ``source_repository`` callback for an embedding host's graph runtime,
+    read from the scope's ``source_repository`` attribute.
+    """
+
+    scope = _SCOPE.get()
+    if scope is None or scope.context.value != pot_id:
+        return None
+    repository = scope.attributes.get("source_repository")
+    return repository if isinstance(repository, str) and repository else None
+
+
+def scoped_hidden_repositories(pot_id: str) -> frozenset[str]:
+    """The repositories the running operation's scope hides in ``pot_id``.
+
+    The ``hidden_repositories`` callback for an embedding host's graph runtime.
+    The Resource Manager names them in the scope's ``hidden_repositories``
+    attribute; a scope for another pot, or no scope, hides nothing here.
+    """
+
+    scope = _SCOPE.get()
+    if scope is None or scope.context.value != pot_id:
+        return frozenset()
+    hidden = scope.attributes.get("hidden_repositories")
+    if not isinstance(hidden, (set, frozenset, list, tuple)):
+        return frozenset()
+    return frozenset(str(repository) for repository in hidden)
+
+
 def local_commit_actor() -> str:
     return LOCAL_COMMIT_ACTOR
 
@@ -205,6 +236,8 @@ __all__ = [
     "authorization_scope",
     "authorize_local_commit",
     "authorize_scoped_commit",
+    "scoped_hidden_repositories",
+    "scoped_source_repository",
     "commit_access_for",
     "commit_grant",
     "current_authorization_scope",

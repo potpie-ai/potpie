@@ -1,0 +1,234 @@
+"""Knowledge known only from repositories the host hides is left out of reads."""
+
+import pytest
+
+from potpie_context_engine.adapters.outbound.graph.local_commit_mirror import (
+    LocalCommitMirror,
+)
+from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter
+from potpie_context_engine.core.runtime import build_graph_runtime
+from potpie_context_engine.testing import (
+    InMemoryGraphInboxStore,
+    InMemoryGraphPlanStore,
+    build_test_backend,
+)
+
+pytestmark = pytest.mark.unit
+
+POT = "pot"
+REPO_A = "github.com/acme/a"
+REPO_B = "github.com/acme/b"
+KEYS = ("service:a", "service:b", "service:c", "service:d")
+
+
+async def _allow(pot_id: str, access: str) -> None:
+    return None
+
+
+class _Host:
+    """The embedding host's answers for the running request."""
+
+    def __init__(self, commit_mirror=None) -> None:
+        self.source: str | None = None
+        self.hidden: list[str] = []
+        stores = (
+            build_test_backend(),
+            InMemoryGraphPlanStore(),
+            InMemoryGraphInboxStore(),
+        )
+        self.runtime = build_graph_runtime(
+            *stores,
+            source_repository=lambda pot_id: self.source,
+            hidden_repositories=lambda pot_id: self.hidden,
+            commit_mirror=commit_mirror,
+            commit_authorize=_allow,
+        )
+        # The same pot as a host served it before repositories were recorded.
+        self.before = build_graph_runtime(*stores)
+
+    def write(
+        self,
+        source: str | None,
+        object_: str,
+        runtime=None,
+        subject: str = "service:a",
+        **properties,
+    ) -> None:
+        self.source = source
+        runtime = runtime or self.runtime
+        operation = {
+            "op": "link_entities",
+            "subgraph": "infra_topology",
+            "subject": {"key": subject, "type": "Service"},
+            "predicate": "DEPENDS_ON",
+            "object": {"key": object_, "type": "Service"},
+            "truth": "source_observation",
+            "evidence": [{"source_ref": "repo:manifest"}],
+            "description": f"{subject} depends on {object_}",
+        }
+        if properties:
+            operation["properties"] = properties
+        proposal = runtime.propose({"operations": [operation]}, pot_id=POT)
+        assert proposal.ok, proposal
+        assert runtime.commit(proposal.plan_id, pot_id=POT, verify=True).ok
+
+    def seen(self, *hidden: str) -> tuple[set[str], set[str], set[str]]:
+        """What a reader gets: claim objects, entities, neighbourhood nodes."""
+        self.hidden = list(hidden)
+        backend = self.runtime.backend
+        claims = backend.claim_query.find_claims(ClaimQueryFilter(pot_id=POT))
+        entities = backend.claim_query.entity_properties_many(
+            pot_id=POT, entity_keys=KEYS
+        )
+        labels = backend.claim_query.entity_labels(pot_id=POT, entity_keys=KEYS)
+        around = backend.inspection.neighborhood(pot_id=POT, entity_key="service:a")
+        assert {key for key, value in entities.items() if value} == set(labels)
+        assert {edge.to_key for edge in around.edges} <= {n.key for n in around.nodes}
+        return (
+            {row.object_key for row in claims},
+            set(labels),
+            {node.key for node in around.nodes},
+        )
+
+
+def test_reads_leave_out_what_is_known_only_from_hidden_repositories():
+    host = _Host()
+    # a→b is known from both repositories (given in two spellings), a→c from B
+    # only. The payload's own claim to another repository is not believed.
+    host.write("https://github.com/acme/a.git", "service:b")
+    host.write("git@github.com:acme/b.git", "service:b")
+    host.write(REPO_B, "service:c", prov_repositories=["github.com/other/repo"])
+
+    known = {"service:a", "service:b", "service:c"}
+    everything = ({"service:b", "service:c"}, known, known)
+    assert host.seen() == everything
+    assert host.seen(REPO_A) == everything
+    assert host.seen("github.com/other/repo") == everything
+    assert host.seen(REPO_B) == (
+        {"service:b"},
+        {"service:a", "service:b"},
+        {"service:a", "service:b"},
+    )
+    assert host.seen(REPO_A, REPO_B) == (set(), set(), set())
+
+
+def test_a_write_extends_hidden_knowledge_instead_of_duplicating_it():
+    host = _Host()
+    host.write(REPO_A, "service:b")
+    host.hidden = [REPO_A]
+    # Written again while hidden, from another repository: the same claim
+    # gains that repository and becomes visible, and nothing is duplicated.
+    host.write(REPO_B, "service:b")
+
+    assert host.seen(REPO_A)[0] == {"service:b"}
+    claims = host.runtime.backend.claim_query.find_claims(ClaimQueryFilter(pot_id=POT))
+    assert len(claims) == 1
+    assert claims[0].properties["prov_repositories"] == [REPO_A, REPO_B]
+
+
+def test_knowledge_also_known_outside_repositories_is_never_hidden():
+    host = _Host()
+    # b: from a repository, then again by a write tied to none (a person's
+    # note). c: stored before repositories were recorded, then from the
+    # repository. d: only ever written with no repository. A later write from
+    # the repository must not make any of them hideable.
+    host.write(REPO_A, "service:b")
+    host.write(None, "service:b")
+    host.write(REPO_A, "service:c", runtime=host.before)
+    host.write(None, "service:d")
+    for known in ("service:b", "service:c", "service:d"):
+        host.write(REPO_A, known)
+
+    assert host.seen(REPO_A) == (
+        {"service:b", "service:c", "service:d"},
+        {"service:a", *KEYS[1:], "service:d"},
+        {"service:a", *KEYS[1:], "service:d"},
+    )
+
+
+async def test_history_and_commits_leave_out_hidden_repositories(tmp_path):
+    host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
+    host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
+    # a→b from A, a→c from B, and x→y from A alone: A's first commit also
+    # touches service:a, which B knows too; its second touches nothing else.
+    host.write(REPO_A, "service:b")
+    host.write(REPO_B, "service:c")
+    host.write(REPO_A, "service:y", subject="service:x")
+    commits = host.runtime.commit_service
+
+    async def seen(*hidden: str) -> tuple[list[str], list[list[str]], set[str]]:
+        """History's entry kinds, each listed commit's keys, keys in commit details."""
+        host.hidden = list(hidden)
+        history = sorted(e.kind for e in host.runtime.history(pot_id=POT).entries)
+        page = await commits.commits_async(pot_id=POT)
+        assert page["ok"], page
+        detailed: set[str] = set()
+        for header in page["headers"]:
+            detail = await commits.commit_show_async(header["commit_id"], pot_id=POT)
+            assert detail["ok"] and detail["header"] == header, detail
+            detailed.update(change.logical_key for change in detail["changes"])
+        entities = [
+            sorted(key for key in header["touched_keys"] if key.startswith("service:"))
+            for header in reversed(page["headers"])
+        ]
+        return history, entities, {k for k in detailed if k.startswith("service:")}
+
+    everything = await seen()
+    assert everything == (
+        ["claim"] * 3 + ["plan"] * 3,
+        [
+            ["service:a", "service:b"],
+            ["service:a", "service:c"],
+            ["service:x", "service:y"],
+        ],
+        {"service:a", "service:b", "service:c", "service:x", "service:y"},
+    )
+    assert await seen("github.com/other/repo") == everything
+    assert await seen(REPO_A) == (
+        ["claim", "plan"],
+        [["service:a"], ["service:a", "service:c"]],
+        {"service:a", "service:c"},
+    )
+    # A commit with nothing left to show cannot be opened by its id either.
+    host.hidden = []
+    hidden_commit = (await commits.commits_async(pot_id=POT))["headers"][0]
+    host.hidden = [REPO_A]
+    refused = await commits.commit_show_async(hidden_commit["commit_id"], pot_id=POT)
+    assert not refused["ok"]
+
+
+async def test_a_commit_page_reads_past_hidden_commits(tmp_path, monkeypatch):
+    host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
+    host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
+    # Two visible commits, then the three newest from A alone.
+    for n, source in enumerate((REPO_B, REPO_B, REPO_A, REPO_A, REPO_A)):
+        host.write(source, f"service:q{n}", subject=f"service:p{n}")
+    host.hidden = [REPO_A]
+    commits = host.runtime.commit_service
+
+    async def pages() -> list[list[str]]:
+        """Every page of one commit at a time: the subjects each one touched."""
+        out, cursor = [], None
+        while True:
+            page = await commits.commits_async(pot_id=POT, cursor=cursor, limit=1)
+            assert page["ok"], page
+            out.append(
+                [
+                    key
+                    for header in page["headers"]
+                    for key in header["touched_keys"]
+                    if key.startswith("service:p")
+                ]
+            )
+            cursor = page["next_cursor"]
+            if cursor is None:
+                return out
+
+    # The hidden newest commits do not leave the first page empty.
+    assert await pages() == [["service:p1"], ["service:p0"]]
+    # Past the scan bound a page comes back short, and the next one resumes
+    # where it stopped: nothing is skipped or listed twice.
+    monkeypatch.setattr(
+        "potpie_context_engine.core.journal_history._MAX_REDACTED_SCAN", 2
+    )
+    assert await pages() == [[], ["service:p1"], ["service:p0"]]

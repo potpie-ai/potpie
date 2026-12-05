@@ -22,6 +22,7 @@ class MutationWorkflow(Protocol):
     lowerer: Callable[[SemanticMutationRequest, Any], Any]
     default_plan_ttl_seconds: int
     commit_claim_timeout_seconds: int
+    source_repository: Callable[[str], str | None] | None
 
     def verify_commit(
         self, plan_id: str, *, pot_id: str
