@@ -319,5 +319,5 @@ def test_successful_restore_rebuilds_index_for_all_target_documents(tmp_path):
         pot_id="target", payload=source.export_snapshot(pot_id="source")
     )
 
-    assert index.dropped == ["guide", "unrelated"]
+    assert index.dropped == []
     assert index.indexed == ["guide", "unrelated"]

@@ -10,6 +10,7 @@ on:
         type: choice
         options:
           - all
+          - parsing
           - context-engine
           - potpie
 
@@ -68,6 +69,7 @@ jobs:
 
   build:
     name: Build release distributions
+    if: inputs.release_scope != 'parsing'
     needs: preflight
     runs-on: ubuntu-latest
     env:
@@ -259,7 +261,7 @@ jobs:
               print(f"verified {package}=={actual}")
           PY
 
-          "$release_python" -c "import potpie_context_engine"
+          "$release_python" -c "import potpie_context_engine, potpie_parsing"
 
       - name: Run root CLI smoke journey
         if: ${{ needs.preflight.outputs.release_scope == 'all' || needs.preflight.outputs.release_scope == 'potpie' }}
@@ -475,7 +477,7 @@ jobs:
 
           "$pypi_python" -m pip install --no-cache-dir "$install_spec"
           "$pypi_python" -m pip check
-          "$pypi_python" -c "import potpie_context_engine"
+          "$pypi_python" -c "import potpie_context_engine, potpie_parsing"
           if [[ "$RELEASE_SCOPE" != "context-engine" ]]; then
             PATH="$pypi_bin:$PATH" potpie --help >/dev/null
           fi
@@ -554,3 +556,155 @@ jobs:
               echo "- \`$tag\` at \`$RELEASE_SHA\`"
             done
           } >> "$GITHUB_STEP_SUMMARY"
+
+  build_parser:
+    if: inputs.release_scope == 'parsing'
+    needs: preflight
+    uses: ./.github/workflows/build_potpie_parsing.yml
+
+  smoke_parser:
+    name: Parser install (${{ matrix.platform.target }}, Python ${{ matrix.python }})
+    needs: build_parser
+    runs-on: ${{ matrix.platform.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - {runner: ubuntu-latest, target: linux-x86_64}
+          - {runner: ubuntu-24.04-arm, target: linux-aarch64}
+          - {runner: macos-15-intel, target: macos-x86_64}
+          - {runner: macos-latest, target: macos-arm64}
+          - {runner: windows-latest, target: windows-amd64}
+          - {runner: windows-11-arm, target: windows-arm64, architecture: arm64}
+        python: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ matrix.platform.target == 'windows-arm64' && matrix.python == '3.12' && '3.12.10' || matrix.python }}
+          architecture: ${{ matrix.platform.architecture }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dist-parsing-${{ matrix.platform.target }}
+          path: artifacts
+      - name: Verify an offline installation and parse
+        shell: bash
+        run: |
+          python -m venv .parser-smoke
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            parser_python="$PWD/.parser-smoke/Scripts/python.exe"
+          else
+            parser_python="$PWD/.parser-smoke/bin/python"
+          fi
+          "$parser_python" -m pip install --no-index --only-binary :all: --find-links artifacts/parsing potpie-parsing
+          "$parser_python" -m pip check
+          "$parser_python" -m pip install 'pytest>=9,<10'
+          "$parser_python" -I -m pytest --import-mode=importlib potpie/parsing/tests/test_documents.py
+
+  smoke_parser_sdist:
+    name: Build and install the parser source distribution
+    needs: build_parser
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          toolchain: stable
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dist-parsing-linux-x86_64
+          path: artifacts
+      - shell: bash
+        run: |
+          python -m venv .parser-sdist
+          .parser-sdist/bin/python -m pip install artifacts/parsing/*.tar.gz 'pytest>=9,<10'
+          .parser-sdist/bin/python -m pip check
+          .parser-sdist/bin/python -I -m pytest --import-mode=importlib potpie/parsing/tests/test_documents.py
+
+  assemble_parser:
+    needs: [smoke_parser, smoke_parser_sdist, preflight]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: dist-parsing-*
+          path: artifacts
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-metadata
+          path: metadata
+      - name: Verify the release artifact set
+        run: |
+          mkdir -p dist/parsing
+          cp artifacts/*/parsing/*.whl dist/parsing/
+          cp artifacts/dist-parsing-linux-x86_64/parsing/*.tar.gz dist/parsing/
+          python -m pip install --requirement .github/requirements/python-release.txt
+          python -m twine check dist/parsing/*
+          python - <<'PY'
+          from pathlib import Path
+          from scripts.validate_python_release import parser_wheel_gaps
+          from scripts.verify_pypi_release import release_plan
+
+          release, = release_plan(Path("metadata/release-metadata.json"), Path("dist"))
+          gaps = parser_wheel_gaps(release.version, [
+              {"filename": name, "packagetype": "bdist_wheel"}
+              for name in release.artifacts if name.endswith(".whl")
+          ])
+          if gaps:
+              raise SystemExit(f"Missing parser wheels for {', '.join(gaps)}")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: parser-release-bundle
+          path: |
+            dist/
+            metadata/
+          if-no-files-found: error
+
+  publish_parser:
+    needs: assemble_parser
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/potpie-parsing/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: parser-release-bundle
+          path: bundle
+      - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
+        with:
+          packages-dir: bundle/dist/parsing/
+
+  verify_parser:
+    needs: publish_parser
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: parser-release-bundle
+          path: bundle
+      - run: >-
+          python scripts/verify_pypi_release.py
+          --metadata bundle/metadata/release-metadata.json --dist-dir bundle/dist

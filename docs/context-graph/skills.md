@@ -168,12 +168,10 @@ run. **There is no top-level `potpie install`** — skills install only via
 | `potpie-change-timeline` | v3 | Use-case read+record skill (recent changes). |
 | `potpie-debug-memory` | v5 | Use-case read+record skill (prior bugs/fixes). |
 
-Three per-format skills handle document payloads: `potpie-resource-pdf`,
-`potpie-resource-spreadsheet` and `potpie-resource-markdown` (v1 each). Each
-teaches the agent to write an extraction script that emits a chunk directory,
-import it with `potpie resource import`, summarize its sections, and link the
-document to what it covers; see the resource store in
-[`architecture.md`](./architecture.md).
+The `potpie-resource-document` skill covers document preparation, section
+summaries, import, graph links, and revision-pinned citations. It uses the
+native parser for supported files and accepts prepared chunk directories
+from custom extractors. [Resource store](./architecture.md)
 
 The four use-case skills share one shape: a **Fast Path** read, an **Apply
 Results** step, a **Report Back** step (the exact commands behind the answer,

@@ -793,6 +793,7 @@ class ServiceEngineOperations:
                 files=dict(request.files),
                 source_ref=request.source_ref,
                 source_kind=request.source_kind,
+                allow_degraded=request.allow_degraded,
             )
         )
 
