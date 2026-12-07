@@ -9,7 +9,7 @@ description: "Checks the graph plan commit state machine with TLC after a change
 
 Read that README section before you edit the model. It maps each action to code and lists what the model leaves out.
 
-The backend door below `commit` (`compare_and_apply`, `mutation.apply`, `reset_pot`) has its own model, `spec/graph-write/GraphWrite.tla`, and its own skill, `.cursor/skills/verify-graph-write/SKILL.md`. Use that skill for a change to the door.
+The backend door below `commit` (`compare_and_apply`, `mutation.apply`, `reset_pot`) has its own model, `spec/graph-write/GraphWrite.tla`, and its own skill, `.agents/skills/verify-graph-write/SKILL.md`. Use that skill for a change to the door.
 
 If covered code changed in commits that nobody checked with this skill, use `/maintain-formal-verification-skill` first.
 
@@ -94,7 +94,7 @@ The model was confirmed against these functions at that commit. Paths are under 
 | `core/runtime.py` | `commit` and `commit_async`, which pass `recover_stale` through |
 | `requests.py` | `CommitRequest.recover_stale` (default `True`) |
 
-The model also relies on `compare_and_apply` and `lookup_execution` of the atomic backends. Their coverage record is in `.cursor/skills/verify-graph-write/SKILL.md`.
+The model also relies on `compare_and_apply` and `lookup_execution` of the atomic backends. Their coverage record is in `.agents/skills/verify-graph-write/SKILL.md`.
 
 To see whether covered code changed since the sync commit:
 
