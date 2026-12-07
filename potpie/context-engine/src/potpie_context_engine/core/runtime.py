@@ -14,7 +14,8 @@ import asyncio
 import importlib
 import inspect
 import logging
-from collections.abc import Awaitable, Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
@@ -963,9 +964,20 @@ async def run_in_worker_thread(
     those port calls while the worker waits.
     """
 
+    with bridged_to_running_loop():
+        return await asyncio.to_thread(function, *args, **kwargs)
+
+
+@contextmanager
+def bridged_to_running_loop() -> Iterator[None]:
+    """Let worker threads this task starts reach async-only ports on its loop.
+
+    ``asyncio.to_thread`` copies the task's context, so a sync port call in
+    such a thread runs its port's ``*_async`` method on this loop.
+    """
     token = _BRIDGE_LOOP.set(asyncio.get_running_loop())
     try:
-        return await asyncio.to_thread(function, *args, **kwargs)
+        yield
     finally:
         _BRIDGE_LOOP.reset(token)
 
@@ -1169,7 +1181,8 @@ def build_graph_runtime(
         host=commit_host,
         actor=commit_actor or (lambda: UNNAMED_COMMIT_ACTOR),
         authorize=commit_authorize or deny_commit_access,
-        claim_query=backend.claim_query,
+        # Unfiltered: redaction judges elements by what is stored.
+        claim_query=_ClaimQueryPortBridge(backend.claim_query),
         hidden_repositories=hidden_repositories,
         plan_store=runtime_plan_store,
     )

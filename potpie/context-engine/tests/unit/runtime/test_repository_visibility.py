@@ -35,7 +35,7 @@ class _Host:
     def __init__(self, commit_mirror=None) -> None:
         self.source: str | None = None
         self.hidden: list[str] = []
-        stores = (
+        self.stores = stores = (
             build_test_backend(),
             InMemoryGraphPlanStore(),
             InMemoryGraphInboxStore(),
@@ -396,6 +396,84 @@ async def test_a_revert_that_brings_a_hidden_repository_back_withholds_its_value
     assert "secret from a" not in await shown(REPO_A)
     assert "secret from a" in await shown("github.com/other/repo")
     assert "secret from a" in await shown()
+
+
+class _AsyncOnlyPlans:
+    """A plan store with only async methods, as a host's database store has."""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+
+    async def reserve_idempotency_async(self, **kwargs):
+        return self._inner.reserve_idempotency(**kwargs)
+
+    async def save_async(self, record):
+        self._inner.save(record)
+
+    async def get_async(self, **kwargs):
+        return self._inner.get(**kwargs)
+
+    async def compare_and_set_async(self, **kwargs):
+        return self._inner.compare_and_set(**kwargs)
+
+    async def list_async(self, **kwargs):
+        return self._inner.list(**kwargs)
+
+
+class _AsyncOnlyClaims:
+    """A claim reader with only async methods, as a host's may have."""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+
+    async def find_claims_async(self, filter_):
+        return self._inner.find_claims(filter_)
+
+    async def entity_properties_many_async(self, **kwargs):
+        return self._inner.entity_properties_many(**kwargs)
+
+    async def entity_properties_async(self, **kwargs):
+        return self._inner.entity_properties(**kwargs)
+
+    async def entity_labels_async(self, **kwargs):
+        return self._inner.entity_labels(**kwargs)
+
+
+class _AsyncOnlyClaimsBackend:
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self.claim_query = _AsyncOnlyClaims(inner.claim_query)
+
+    def bind_definition(self, definition):
+        self._inner = self._inner.bind_definition(definition)
+        self.claim_query = _AsyncOnlyClaims(self._inner.claim_query)
+        return self
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+async def test_hidden_history_reads_async_only_host_stores(tmp_path):
+    mirror = LocalCommitMirror(tmp_path / "commits.sqlite")
+    host = _Host(mirror)
+    host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
+    host.write(REPO_B, "service:b")
+    backend, plans, inbox = host.stores
+    served = build_graph_runtime(
+        _AsyncOnlyClaimsBackend(backend),
+        _AsyncOnlyPlans(plans),
+        inbox,
+        hidden_repositories=lambda pot_id: ["github.com/other/repo"],
+        commit_mirror=mirror,
+        commit_authorize=_allow,
+    )
+
+    page = await served.commit_service.commits_async(pot_id=POT)
+    assert page["ok"] and len(page["headers"]) == 1, page
+    detail = await served.commit_service.commit_show_async(
+        page["headers"][0]["commit_id"], pot_id=POT
+    )
+    assert detail["ok"], detail
 
 
 def test_a_rejected_proposal_is_hidden_with_its_repository():

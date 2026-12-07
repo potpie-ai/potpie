@@ -75,6 +75,14 @@ def failure(code: str, message: str) -> dict[str, Any]:
     }
 
 
+def _bridged():
+    """Redaction reads the plan and claim stores from worker threads; a
+    host's store may be async-only, so those threads use this loop."""
+    from potpie_context_engine.core.runtime import bridged_to_running_loop
+
+    return bridged_to_running_loop()
+
+
 class GraphCommitService:
     def __init__(
         self,
@@ -189,15 +197,16 @@ class GraphCommitService:
                 "Commit history requires a native journal and listing store.",
             )
         try:
-            page = await list_history(
-                self.journal,
-                self.mirror,
-                pot_id=pot_id,
-                cursor=cursor,
-                limit=limit,
-                filters=CommitFilters(actor, origin, logical_key),
-                redact=self._redact(pot_id),
-            )
+            with _bridged():
+                page = await list_history(
+                    self.journal,
+                    self.mirror,
+                    pot_id=pot_id,
+                    cursor=cursor,
+                    limit=limit,
+                    filters=CommitFilters(actor, origin, logical_key),
+                    redact=self._redact(pot_id),
+                )
             return {"ok": True, **page}
         except JournalError as exc:
             return failure(
@@ -214,15 +223,16 @@ class GraphCommitService:
                 "unavailable", "This backend does not support the graph journal."
             )
         try:
-            detail = await asyncio.to_thread(
-                receipt_detail,
-                self.journal,
-                pot_id=pot_id,
-                commit_id=commit_id,
-                offset=offset,
-                limit=limit,
-                redact=self._redact(pot_id),
-            )
+            with _bridged():
+                detail = await asyncio.to_thread(
+                    receipt_detail,
+                    self.journal,
+                    pot_id=pot_id,
+                    commit_id=commit_id,
+                    offset=offset,
+                    limit=limit,
+                    redact=self._redact(pot_id),
+                )
             return {"ok": True, **detail}
         except JournalError as exc:
             return failure("invalid_detail", str(exc))
