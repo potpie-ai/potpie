@@ -224,7 +224,7 @@ def recover_binding(http, db, key, quota_key, app_id, private_key):
     def save(state):
         db.execute(
             """UPDATE ledger_binding SET recovery_state=%s
-                      WHERE (pot,account_id,source_id)=(%s,%s,%s)""",
+                      WHERE (pot,account_id,source_id)=(%s,%s,%s) AND active AND NOT capture_paused""",
             (Jsonb(state) if state is not None else None, *key),
         )
 
@@ -242,21 +242,28 @@ def recover_binding(http, db, key, quota_key, app_id, private_key):
                 time.sleep(wait)
                 continue
         try:
-            if not installation_allows(
-                http, app_id, private_key, installation, repository
-            ):
-                db.execute(
-                    """UPDATE ledger_binding SET active=false, grant_version=grant_version+1, recovery_state=NULL
-                              WHERE (pot,account_id,source_id)=(%s,%s,%s) AND active""",
-                    key,
-                )
-                logger.warning("ledger_recovery_binding_revoked")
-                return
-            row = db.execute(
-                """SELECT recovery_state FROM ledger_binding
-                                 WHERE (pot,account_id,source_id)=(%s,%s,%s) AND active""",
+            # A webhook can pause capture while the provider check is in flight.
+            version = db.execute(
+                "SELECT grant_version FROM ledger_binding WHERE (pot,account_id,source_id)=(%s,%s,%s) AND active",
                 key,
             ).fetchone()
+            if version is None:
+                return
+            allowed = installation_allows(
+                http, app_id, private_key, installation, repository
+            )
+            row = db.execute(
+                """UPDATE ledger_binding SET capture_paused=NOT %s,
+                       grant_version=grant_version + (capture_paused <> (NOT %s))::int,
+                       accept_from=CASE WHEN capture_paused AND %s THEN clock_timestamp() ELSE accept_from END,
+                       recovery_state=CASE WHEN %s THEN recovery_state ELSE NULL END
+                   WHERE (pot,account_id,source_id)=(%s,%s,%s) AND active AND grant_version=%s
+                   RETURNING recovery_state""",
+                (allowed, allowed, allowed, allowed, *key, version[0]),
+            ).fetchone()
+            if not allowed:
+                logger.warning("ledger_recovery_capture_paused")
+                return
             if row:
                 recover(
                     http,

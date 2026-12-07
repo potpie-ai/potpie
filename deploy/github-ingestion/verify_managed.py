@@ -73,7 +73,17 @@ def main():
     db = session.client("rds").describe_db_instances(
         DBInstanceIdentifier=args.db_instance
     )["DBInstances"][0]
+    consumers = (
+        session.client("lambda")
+        .get_paginator("list_event_source_mappings")
+        .paginate(EventSourceArn=ingress["QueueArn"])
+    )
     checks = {
+        "no_competing_lambda_writer": all(
+            mapping["State"] == "Disabled"
+            for page in consumers
+            for mapping in page["EventSourceMappings"]
+        ),
         "enabled_six_hour_ecs_collector": bool(
             task and recovery_target(schedule, cluster, task)
         ),

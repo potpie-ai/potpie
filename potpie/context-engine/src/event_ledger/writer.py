@@ -1,14 +1,16 @@
 """Persist one SQS delivery. The ECS dispatcher and standalone Lambda share this code."""
 
+import atexit
 from functools import lru_cache
 import json
 import logging
 import os
 from pathlib import Path
 import tempfile
+from threading import Lock
 
 from event_ledger.transport import aws_client, overflow_bucket, unpack
-from event_ledger.store import Binding, Store
+from event_ledger.store import Binding, Store, connection_pool
 
 logger = logging.getLogger(__name__)
 
@@ -45,12 +47,33 @@ def runtime_dsn():
     return field(secret, "dsn")
 
 
+_pool_lock = Lock()
+_writer_pool = None
+
+
+@atexit.register
+def close_writer_pool():
+    if _writer_pool is not None:
+        _writer_pool.close()
+
+
+def writer_pool(dsn):
+    global _writer_pool
+    with _pool_lock:
+        if _writer_pool is None or _writer_pool.conninfo != dsn:
+            if _writer_pool is not None:
+                _writer_pool.close()
+            _writer_pool = connection_pool(dsn)
+        return _writer_pool
+
+
 def persist(envelope):
     import psycopg
 
     try:
         binding = Binding(envelope.feed_id, envelope.account_id, envelope.source_id)
-        Store(runtime_dsn(), binding).append_delivery(envelope)
+        dsn = runtime_dsn()
+        Store(dsn, binding, pool=writer_pool(dsn)).append_delivery(envelope)
     except psycopg.OperationalError:
         runtime_dsn.cache_clear()
         raise

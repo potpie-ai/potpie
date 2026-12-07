@@ -147,8 +147,12 @@ def merge_from_envelope(record):
 
 
 def stream_path(pot: str, source: str) -> str:
-    # This compatibility route exists on both sides of a rolling upgrade.
-    return f"v1/bindings/{quote(pot, safe='')}/streams/{quote(source, safe='')}"
+    return f"v1/feeds/{quote(pot, safe='')}/streams/{quote(source, safe='')}"
+
+
+def legacy_route(route):
+    # The original pilot exposed only /bindings. Try it only after a canonical route 404.
+    return route.replace("v1/feeds/", "v1/bindings/", 1)
 
 
 def journal_cursor(db):
@@ -188,19 +192,76 @@ def journal_progress(path: Path) -> dict:
         }
 
 
-def sync_page(db, http: httpx.Client, pot: str, source: str, propose, verify):
+def restart_request(response, params):
+    """Choose a fresh replay only on an authenticated stream-identity conflict."""
+    if response.status_code == 409:
+        detail = response.json().get("detail")
+        if isinstance(detail, dict) and detail.get("code") == "stream_changed":
+            identity = detail.get("stream_instance")
+            if isinstance(identity, str) and re.fullmatch("[0-9a-f]{64}", identity):
+                return {**params, "after": "0", "after_instance": identity}
+    return None
+
+
+def sync_page(
+    db,
+    http: httpx.Client,
+    pot: str,
+    source: str,
+    propose,
+    verify,
+    *,
+    accept_expired=False,
+):
     """Obtain a fresh scoped page before publishing any saved backlog."""
     params = page_request(db)
     url = stream_path(pot, source) + "/events"
     response = http.get(url, params=params)
+    if response.status_code == 404:
+        url = legacy_route(url)
+        response = http.get(url, params=params)
+    if restart := restart_request(response, params):
+        response = http.get(url, params=restart)
+    retained_after = None
+    if response.status_code == 410 and accept_expired:
+        detail = response.json().get("detail")
+        if isinstance(detail, dict) and detail.get("code") == "cursor_expired":
+            floor = detail.get("earliest_cursor")
+            identity = detail.get("stream_instance")
+            if (
+                isinstance(floor, str)
+                and re.fullmatch("[0-9]{1,19}", floor)
+                and isinstance(identity, str)
+                and re.fullmatch("[0-9a-f]{64}", identity)
+            ):
+                response = http.get(
+                    url, params={**params, "after": floor, "after_instance": identity}
+                )
+                retained_after = floor
     response.raise_for_status()
     return publish_page(
-        db, response.json(), params["after"], source, propose, verify, feed_id=pot
+        db,
+        response.json(),
+        params["after"],
+        source,
+        propose,
+        verify,
+        feed_id=pot,
+        retained_after=retained_after,
     )
 
 
 def publish_page(
-    db, page, cursor, source, propose, verify, *, stopping=None, feed_id=None
+    db,
+    page,
+    cursor,
+    source,
+    propose,
+    verify,
+    *,
+    stopping=None,
+    feed_id=None,
+    retained_after=None,
 ):
     checkpoint = page_request(db)
     if checkpoint["after"] != cursor:
@@ -215,6 +276,10 @@ def publish_page(
     reset = instance is not None and instance != checkpoint["after_instance"]
     if reset:
         cursor = "0"
+    if retained_after is not None:
+        if int(retained_after) < int(cursor):
+            raise ValueError("retained history moved backwards")
+        cursor = retained_after
     events = page["events"]
     next_cursor = page["next_cursor"]
     if (

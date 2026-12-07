@@ -205,6 +205,7 @@ def ledger_progress(
     import httpx
     from potpie.runtime.ledger_follow import (
         journal_progress,
+        legacy_route,
         stream_directory,
         stream_path,
     )
@@ -228,7 +229,10 @@ def ledger_progress(
             headers={"Authorization": "Bearer " + token},
             timeout=15,
         ) as http:
-            response = http.get(stream_path(feed_id, source) + "/status")
+            route = stream_path(feed_id, source) + "/status"
+            response = http.get(route)
+            if response.status_code == 404:
+                response = http.get(legacy_route(route))
             response.raise_for_status()
         position = response.json().get("captured_position")
         local = journal_progress(folder / "work.sqlite3")
@@ -257,6 +261,11 @@ def ledger_follow(
         ..., "--pot", help="Destination pot for verified merge observations."
     ),
     once: bool = typer.Option(False, "--once", help="Drain the current feed and exit."),
+    accept_expired: bool = typer.Option(
+        False,
+        "--accept-expired",
+        help="Skip a confirmed expired prefix and sync the remaining history.",
+    ),
     max_idle_seconds: int = typer.Option(
         30,
         "--max-idle-seconds",
@@ -331,6 +340,7 @@ def ledger_follow(
                             source,
                             publisher.propose,
                             publisher.verify,
+                            accept_expired=accept_expired,
                         )
                     except (
                         UnexecutedPlanError,

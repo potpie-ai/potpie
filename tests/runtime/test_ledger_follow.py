@@ -202,7 +202,8 @@ def test_follower_idle_budget_and_reset(tmp_path, monkeypatch, options, expected
     pages = iter([(0, False)] * 6 + [(1, False), (0, False)])
     waits = []
 
-    def sync(*args):
+    def sync(*args, accept_expired=False):
+        assert not accept_expired
         page = next(pages, None)
         if page is None:
             raise typer.Exit(0)

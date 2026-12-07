@@ -432,6 +432,17 @@ def test_reinstall_replays_every_event_even_with_a_plausible_old_cursor(
                 current.append_delivery(webhook(current, str(number)))
             app = build_app(Binding(*current.key), current, token)
             with TestClient(app, headers={"Authorization": "Bearer " + token}) as http:
+                if current is second:
+                    old = local.execute("SELECT value FROM stream_instance").fetchone()[
+                        0
+                    ]
+                    conflict = http.get(
+                        f"/v1/feeds/{feed}/streams/{source}/events",
+                        params={"after": "3", "after_instance": old},
+                    )
+                    assert conflict.status_code == 409
+                    assert conflict.json()["detail"]["code"] == "stream_changed"
+                    assert "events" not in conflict.json()
                 for _ in range(2):
                     assert sync_page(
                         local, http, feed, source, pytest.fail, pytest.fail
@@ -543,6 +554,259 @@ def test_recovery_restarts_at_throttled_page_and_revokes_a_missing_installation(
         ).fetchone() == (None,)
         phase = "uninstalled"
         run()
-        with pytest.raises(PermissionError):
-            current.page(0, 10)
+        assert current.page(0, 10)["next_cursor"] == "0"
+        assert db.execute(
+            "SELECT capture_paused FROM ledger_binding WHERE account_id='github:10'"
+        ).fetchone() == (True,)
+        phase = "restored"
+        run()
+        assert db.execute(
+            "SELECT active, capture_paused FROM ledger_binding WHERE account_id='github:10'"
+        ).fetchone() == (True, False)
         assert store.status()  # Other bindings remain authorized.
+
+
+def test_shared_receiver_grants_queue_readiness_and_scoped_erasure(
+    store, monkeypatch, tmp_path
+):
+    import hashlib
+    import hmac
+    import json
+    import secrets
+    from fastapi.testclient import TestClient
+    from event_ledger import admin, service
+    from event_ledger.store import Binding, Store
+    from event_ledger.transport import QueueTransport
+
+    bindings = [
+        Binding("team", "github:1", "github:10"),
+        Binding("team", "github:1", "github:11"),
+        Binding("team", "github:2", "github:10"),
+    ]
+    key = secrets.token_hex(32)
+    queued = []
+
+    class Queue:
+        available = True
+
+        def get_queue_attributes(self, *, QueueUrl, AttributeNames):
+            assert (QueueUrl, AttributeNames) == ("fixture", ["QueueArn"])
+            if not self.available:
+                raise TimeoutError
+
+        def send_message(self, *, QueueUrl, MessageBody):
+            queued.append(json.loads(MessageBody))
+
+    queue = Queue()
+    monkeypatch.setattr(
+        service.QueueTransport, "from_env", lambda: QueueTransport(queue, "fixture")
+    )
+    monkeypatch.setattr(service, "runtime_dsn", lambda: store.dsn)
+    monkeypatch.setenv("DATABASE_URL", store.dsn)
+    monkeypatch.delenv("DATABASE_ADMIN_SECRET_ARN", raising=False)
+    monkeypatch.delenv("LEDGER_READER_AUTH", raising=False)
+    monkeypatch.setenv("LEDGER_PROVIDERS", "github")
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", key)
+    monkeypatch.setenv(
+        "GITHUB_BINDINGS",
+        json.dumps(
+            [
+                {"feed_id": b.feed_id, "account_id": b.account, "source_id": b.source}
+                for b in bindings
+            ]
+        ),
+    )
+    tokens = []
+    for index, binding in enumerate(bindings):
+        Store(store.dsn, binding).migrate()
+        token = secrets.token_urlsafe(32)
+        token_file = tmp_path / str(index)
+        token_file.write_text(token)
+        admin.main(
+            [
+                "issue",
+                "--feed",
+                binding.feed_id,
+                "--account",
+                binding.account,
+                "--source",
+                binding.source,
+                "--reader",
+                "a",
+                "--token-file",
+                str(token_file),
+            ]
+        )
+        tokens.append(token)
+
+    with TestClient(service.create_app()) as client:
+
+        def post(installation, repository, kind="push", **fields):
+            body = json.dumps(
+                {
+                    "installation": {"id": installation},
+                    "repository": {"id": repository, "private": False},
+                    **fields,
+                }
+            ).encode()
+            return client.post(
+                "/webhooks/github",
+                content=body,
+                headers={
+                    "x-hub-signature-256": "sha256="
+                    + hmac.new(key.encode(), body, hashlib.sha256).hexdigest(),
+                    "x-github-event": kind,
+                    "x-github-delivery": str(uuid4()),
+                },
+            )
+
+        assert client.get("/healthz").status_code == 200
+        queue.available = False
+        assert (
+            client.get("/healthz").status_code == 503
+            and client.get("/livez").status_code == 200
+        )
+        queue.available = True
+        assert client.get("/healthz").status_code == 200
+        for account, repo in ((1, 10), (1, 11), (2, 10), (2, 11)):
+            assert post(account, repo).status_code == 204
+        assert [(e["account_id"], e["source_id"]) for e in queued] == [
+            (b.account, b.source) for b in bindings
+        ]
+        from event_ledger.envelope import Envelope
+
+        for row, binding in zip(queued, bindings, strict=True):
+            Store(store.dsn, binding).append_delivery(Envelope.model_validate(row))
+
+        def events(index, token):
+            return client.get(
+                f"/v1/feeds/team/streams/{bindings[index].source}/events",
+                headers={"Authorization": "Bearer " + token},
+            )
+
+        for index, tok in enumerate(tokens):
+            assert (
+                events(index, tok).json()["events"][0]["account_id"]
+                == bindings[index].account
+            )
+        assert events(1, tokens[0]).status_code == 403
+        assert post(1, 10, "installation", action="suspend").status_code == 204
+        assert [
+            (e["account_id"], e["source_id"], e["raw_payload"]) for e in queued[3:]
+        ] == [(b.account, b.source, "{}") for b in bindings[:2]]
+        flags = ["--feed", "team", "--account", "github:1", "--source", "github:10"]
+        replacement = secrets.token_urlsafe(32)
+        path = tmp_path / "replacement"
+        path.write_text(replacement)
+        admin.main(["issue", *flags, "--reader", "a", "--token-file", str(path)])
+        assert (
+            events(0, tokens[0]).status_code == 401
+            and events(0, replacement).status_code == 200
+        )
+        admin.main(["revoke", *flags, "--reader", "a"])
+        assert events(0, replacement).status_code == 401
+        with store.connect() as db:
+            db.execute(
+                "UPDATE ledger_binding SET active=false WHERE pot='team' AND account_id='github:1' AND source_id='github:10'"
+            )
+        admin.main(["resume", *flags, "--confirm-reauthorized"])
+        with store.connect() as db:
+            assert db.execute(
+                "SELECT active,capture_paused FROM ledger_binding WHERE pot='team' AND account_id='github:1' AND source_id='github:10'"
+            ).fetchone() == (True, True)
+        late = {**queued[0], "delivery_id": "arrived-after-reauthorization"}
+        Store(store.dsn, bindings[0]).append_delivery(Envelope.model_validate(late))
+        with store.connect() as db:
+            assert db.execute(
+                "SELECT count(*) FROM ledger_delivery WHERE disposition='prior_authorization'"
+            ).fetchone() == (1,)
+        admin.main(["erase", *flags, "--confirm-erase"])
+        erased = Store(store.dsn, bindings[0])
+        erased.migrate()
+        erased.append_delivery(Envelope.model_validate(queued[0]))
+        assert not erased.status()
+        with pytest.raises(ValueError, match="erased"):
+            admin.main(["resume", *flags, "--confirm-reauthorized"])
+        assert events(2, tokens[2]).json()["next_cursor"] == "1"
+        with erased.connect() as db:
+            assert db.execute(
+                "SELECT count(*) FROM ledger_event WHERE (pot,account_id,source_id)=(%s,%s,%s)",
+                erased.key,
+            ).fetchone() == (0,)
+
+
+def test_reader_snapshot_does_not_block_behind_writer_and_pool_is_reused(store):
+    from event_ledger.store import Binding, Store, connection_pool
+
+    store.append_delivery(webhook(store, "committed"))
+    with connection_pool(store.dsn) as pool:
+        reader = Store(store.dsn, Binding(*store.key), pool=pool)
+        with reader.connect() as db:
+            pid = db.execute("SELECT pg_backend_pid()").fetchone()
+        with store.connect() as writer:
+            writer.execute("SELECT position FROM ledger_binding FOR UPDATE")
+            assert reader.page(0, 1)["next_cursor"] == "1"
+        with reader.connect() as db:
+            assert db.execute("SELECT pg_backend_pid()").fetchone() == pid
+
+
+def test_expired_cursor_requires_consent_and_deduplicates_late_retries(
+    store, tmp_path, monkeypatch
+):
+    from contextlib import closing
+    import secrets
+    from fastapi.testclient import TestClient
+    from event_ledger import admin
+    from event_ledger.store import Binding
+    from event_ledger.app import build_app
+    from potpie.runtime.ledger_follow import open_journal, sync_page, journal_cursor
+    import httpx2
+
+    monkeypatch.setenv("DATABASE_URL", store.dsn)
+    monkeypatch.delenv("DATABASE_ADMIN_SECRET_ARN", raising=False)
+    first, second = (webhook(store, s) for s in ["old", "retained"])
+    store.append_delivery(first)
+    store.append_delivery(second)
+    with store.connect() as db:
+        db.execute(
+            "UPDATE ledger_event SET captured_at=now()-interval '2 days' WHERE position=1"
+        )
+    admin.main(
+        [
+            "expire",
+            "--feed",
+            store.key[0],
+            "--account",
+            store.key[1],
+            "--source",
+            store.key[2],
+            "--days",
+            "1",
+        ]
+    )
+    store.append_delivery(first)
+    token = secrets.token_urlsafe(32)
+    with (
+        TestClient(
+            build_app(Binding(*store.key), store, token),
+            headers={"Authorization": "Bearer " + token},
+        ) as http,
+        closing(open_journal(tmp_path / "local")) as local,
+    ):
+        with pytest.raises(httpx2.HTTPStatusError) as err:
+            sync_page(local, http, store.key[0], store.key[2], pytest.fail, pytest.fail)
+        assert err.value.response.status_code == 410 and journal_cursor(local) == "0"
+        assert err.value.response.json()["detail"]["earliest_cursor"] == "1"
+        assert sync_page(
+            local,
+            http,
+            store.key[0],
+            store.key[2],
+            pytest.fail,
+            pytest.fail,
+            accept_expired=True,
+        ) == (0, False)
+        assert journal_cursor(local) == "2"
+        assert local.execute("SELECT event_id FROM inbox").fetchall() == [
+            (second.event_id,)
+        ]

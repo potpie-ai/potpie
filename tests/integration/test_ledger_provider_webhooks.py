@@ -169,3 +169,40 @@ def test_offline_follower_resumes_each_provider_from_its_own_journal(
                 2,
             )
             assert db.execute("SELECT count(*) FROM work").fetchone()[0] == 0
+
+
+def test_linear_organizations_have_independent_signing_keys():
+    bindings = [
+        Binding("one", "linear:a", "linear:team"),
+        Binding("two", "linear:b", "linear:team"),
+    ]
+    keys = {b.account: secrets.token_hex(32) for b in bindings}
+    records = []
+    with pytest.raises(ValueError, match="separate"):
+        linear_routes(bindings, secrets.token_hex(32), records.append)
+    app = FastAPI()
+    app.include_router(linear_routes(bindings, keys, records.append))
+    with TestClient(app) as client:
+        raw = json.dumps(
+            {
+                **LINEAR,
+                "organizationId": "b",
+                "webhookTimestamp": int(time.time() * 1000),
+            }
+        ).encode()
+        for account, expected in [("linear:a", 401), ("linear:b", 200)]:
+            signature = hmac.new(
+                keys[account].encode(), raw, hashlib.sha256
+            ).hexdigest()
+            assert (
+                client.post(
+                    "/webhooks/linear",
+                    content=raw,
+                    headers={
+                        "linear-signature": signature,
+                        "linear-delivery": str(uuid4()),
+                    },
+                ).status_code
+                == expected
+            )
+        assert [e.feed_id for e in records] == ["two"]

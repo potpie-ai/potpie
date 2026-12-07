@@ -1,12 +1,15 @@
 """Compose the configured provider routes and shared replay API on one ECS task."""
 
+import json
 import os
+import re
+from contextlib import asynccontextmanager
 
 from event_ledger.app import build_app
-from event_ledger.managed import github_id, setting
+from event_ledger.managed import github_id, provider, setting
 from event_ledger.provider_webhooks import linear_routes, slack_routes
 from event_ledger.receiver import github_routes
-from event_ledger.store import Binding, Store
+from event_ledger.store import Binding, Store, connection_pool
 from event_ledger.transport import QueueTransport
 from event_ledger.writer import runtime_dsn
 
@@ -18,7 +21,36 @@ def enabled_providers():
     return names
 
 
-def configured_store(dsn=None, *, name="github"):
+def bindings_for(name):
+    # Identity fields are operator configuration. A signed webhook can select only a registered source.
+    raw = os.getenv(f"{name.upper()}_BINDINGS")
+    rows = None
+    if raw:
+        rows = json.loads(raw)
+    elif os.getenv("PROVIDER_SECRET_PREFIX") and not os.getenv(
+        "LEDGER_FEED_ID" if name == "github" else f"{name.upper()}_FEED_ID"
+    ):
+        rows = provider(name).get("bindings")
+    if rows is not None:
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("expected a nonempty binding list")
+        result = []
+        pattern = (
+            r"github:[1-9][0-9]*" if name == "github" else rf"{name}:[A-Za-z0-9_-]+"
+        )
+        for row in rows:
+            binding = Binding(row["feed_id"], row["account_id"], row["source_id"])
+            if not (
+                isinstance(binding.feed_id, str)
+                and binding.feed_id.strip()
+                and re.fullmatch(pattern, binding.account)
+                and re.fullmatch(pattern, binding.source)
+            ):
+                raise ValueError("invalid provider binding")
+            result.append(binding)
+        if len(set(result)) != len(result):
+            raise ValueError("duplicate provider binding")
+        return result
     if name == "github":
         binding = Binding(
             setting("LEDGER_FEED_ID", "feed_id"),
@@ -39,37 +71,67 @@ def configured_store(dsn=None, *, name="github"):
         binding = Binding(
             field("feed_id"), f"{name}:{field(account)}", f"{name}:{field(source)}"
         )
-    return binding, Store(dsn or runtime_dsn(), binding)
+    return [binding]
+
+
+def configured_stores(dsn=None):
+    dsn = dsn or runtime_dsn()
+    return [Store(dsn, b) for name in enabled_providers() for b in bindings_for(name)]
 
 
 def create_app():
     providers = enabled_providers()
-    mode = os.environ.get("LEDGER_READER_AUTH", "pilot")
-    if mode not in {"pilot", "grants"} or (len(providers) > 1 and mode != "grants"):
-        raise ValueError("enable scoped reader grants for multiple provider streams")
-    stores = [configured_store(name=name) for name in providers]
+    groups = {name: bindings_for(name) for name in providers}
+    mode = os.environ.get("LEDGER_READER_AUTH", "grants")
+    count = sum(map(len, groups.values()))
+    if mode not in {"pilot", "grants"} or (count > 1 and mode != "grants"):
+        raise ValueError("enable scoped reader grants for multiple streams")
     token = (
         setting("LEDGER_READ_TOKEN", "read_token", providers[0])
         if mode == "pilot"
         else None
     )
-    app = build_app(*stores[0], token, other_stores=stores[1:])
-    send = QueueTransport.from_env().send
-    for name, (binding, _) in zip(providers, stores, strict=True):
+    transport = QueueTransport.from_env()
+    dsn = runtime_dsn()
+    pool = connection_pool(dsn)
+    stores = [
+        (b, Store(dsn, b, pool=pool)) for bindings in groups.values() for b in bindings
+    ]
+
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            yield
+        finally:
+            pool.close()
+
+    app = build_app(
+        *stores[0],
+        token,
+        other_stores=stores[1:],
+        queue_check=transport.check,
+        lifespan=lifespan,
+    )
+    for name, bindings in groups.items():
         if name == "github":
             router = github_routes(
-                binding, setting("GITHUB_WEBHOOK_SECRET", "webhook_secret"), send
+                bindings,
+                setting("GITHUB_WEBHOOK_SECRET", "webhook_secret"),
+                transport.send,
             )
         elif name == "slack":
             router = slack_routes(
-                binding,
+                bindings,
                 setting("SLACK_APP_ID", "app_id", name),
                 setting("SLACK_SIGNING_SECRET", "signing_secret", name),
-                send,
+                transport.send,
             )
         else:
-            router = linear_routes(
-                binding, setting("LINEAR_SIGNING_SECRET", "signing_secret", name), send
-            )
+            if os.getenv("LINEAR_SIGNING_SECRET"):
+                secret = setting("LINEAR_SIGNING_SECRET", "signing_secret", name)
+            else:
+                config = provider(name)
+                secret = config.get("signing_secrets") or config["signing_secret"]
+            router = linear_routes(bindings, secret, transport.send)
         app.include_router(router)
     return app

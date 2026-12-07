@@ -10,7 +10,7 @@ import uvicorn
 from psycopg.conninfo import conninfo_to_dict
 
 from event_ledger.managed import database_dsn, database_schema, setting
-from event_ledger.service import configured_store, enabled_providers
+from event_ledger.service import bindings_for, configured_stores, enabled_providers
 
 
 def main():
@@ -21,6 +21,7 @@ def main():
         "command",
         choices=[
             "api",
+            "admin",
             "collector",
             "dispatcher",
             "migrate",
@@ -32,13 +33,22 @@ def main():
         default="api",
         nargs="?",
     )
+    parser.add_argument("admin_args", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    extra = args.admin_args
+    if extra and args.command != "admin":
+        parser.error("unexpected command arguments")
     with tempfile.TemporaryDirectory(prefix="potpie-ledger-") as temp:
         directory = Path(temp)
         if ca := os.environ.get("LEDGER_DB_CA_PEM"):
             ca_file = directory / "rds-ca.pem"
             ca_file.write_text(ca)
             os.environ["PGSSLROOTCERT"] = str(ca_file)
+        if args.command == "admin":
+            from event_ledger.admin import main as administer
+
+            administer(extra)
+            return
         if args.command in {"check-existing", "migrate-existing"}:
             from event_ledger.existing_schema import run
 
@@ -54,9 +64,8 @@ def main():
                     raise ValueError(
                         "use separate runtime and migration database logins"
                     )
-                for provider in enabled_providers():
-                    _, store = configured_store(admin_dsn, name=provider)
-                    store.migrate(managed_grant=(database_schema(), runtime_user))
+                stores = configured_stores(admin_dsn)
+                options = {"managed_grant": (database_schema(), runtime_user)}
             else:
                 if os.environ.get("DATABASE_SECRET_ARN") and not os.environ.get(
                     "DATABASE_URL"
@@ -64,9 +73,9 @@ def main():
                     raise ValueError(
                         "the managed migration requires DATABASE_ADMIN_SECRET_ARN"
                     )
-                for provider in enabled_providers():
-                    _, store = configured_store(name=provider)
-                    store.migrate(runtime_role=os.getenv("LEDGER_RUNTIME_ROLE") or None)
+                stores = configured_stores()
+                options = {"runtime_role": os.getenv("LEDGER_RUNTIME_ROLE") or None}
+            stores[0].migrate(other_keys=[s.key for s in stores[1:]], **options)
             return
         if args.command == "dispatcher":
             from event_ledger.dispatcher import run as dispatch
@@ -78,13 +87,25 @@ def main():
 
             if "github" not in enabled_providers():
                 return
-            binding, store = configured_store()
-            run(
-                binding,
-                store,
-                setting("GITHUB_APP_ID", "app_id"),
-                setting("GITHUB_APP_PRIVATE_KEY", "private_key"),
-            )
+            from event_ledger.store import Store
+            from event_ledger.writer import runtime_dsn
+
+            failed = 0
+            for binding in bindings_for("github"):
+                try:
+                    run(
+                        binding,
+                        Store(runtime_dsn(), binding),
+                        setting("GITHUB_APP_ID", "app_id"),
+                        setting("GITHUB_APP_PRIVATE_KEY", "private_key"),
+                    )
+                except Exception as exc:
+                    failed += 1
+                    logging.getLogger(__name__).error(
+                        "ledger_recovery_failed error=%s", type(exc).__name__
+                    )
+            if failed:
+                raise RuntimeError(f"recovery failed for {failed} bindings")
             return
         cert, key = directory / "target.pem", directory / "target.key"
         from event_ledger.target_tls import keypair

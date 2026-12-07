@@ -24,7 +24,10 @@ pytestmark = [
     ("kind", "revocation"),
     [
         ("installation", {"action": "suspend"}),
-        ("push", {"repository": {"id": 99, "private": True}}),
+        (
+            "repository",
+            {"action": "privatized", "repository": {"id": 99, "private": True}},
+        ),
     ],
 )
 def test_queued_receipts_scoped_replay_and_revocation(
@@ -134,6 +137,14 @@ def test_queued_receipts_scoped_replay_and_revocation(
         tail = client.get(path, params={"after": 1}, headers=headers).json()
         assert [e["event_type"] for e in tail["events"]] == ["issues"]
         assert client.get(path, params={"after": 9}, headers=headers).status_code == 409
+        before = len(records)
+        assert (
+            post(
+                "push", {**body, "repository": {"id": 99, "private": True}}
+            ).status_code
+            == 204
+        )
+        assert len(records) == before
         private_body = {
             **revocation,
             "installation": {"id": 10},
@@ -147,8 +158,20 @@ def test_queued_receipts_scoped_replay_and_revocation(
             "batchItemFailures": []
         }
         store.migrate()
-        assert client.get(path, headers=headers).status_code == 403
-        assert client.get("/v1/feeds", headers=headers).json() == {"feeds": []}
+        assert client.get(path, headers=headers).json()["next_cursor"] == "3"
+        assert len(client.get("/v1/feeds", headers=headers).json()["feeds"]) == 1
+        late = uuid4()
+        assert post("push", body, late).status_code == 204
+        writer.write_message(records[-1]["body"])
+        with store.connect() as db:
+            assert db.execute(
+                "SELECT disposition FROM ledger_delivery WHERE pot=%s AND delivery=%s",
+                (
+                    binding.feed_id,
+                    json.dumps(["github", str(late)], separators=(",", ":")),
+                ),
+            ).fetchone() == ("capture_paused",)
+        assert store.captured_position() == 3
     finally:
         with psycopg.connect(store.dsn) as db:
             for table in ("ledger_delivery", "ledger_event", "ledger_binding"):

@@ -7,6 +7,12 @@ from typing import Literal
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 
+class CursorExpired(Exception):
+    def __init__(self, floor):
+        self.floor = floor
+        super().__init__("requested history has expired")
+
+
 class ReplayGap(RuntimeError):
     """The retained event positions cannot satisfy a cursor read."""
 

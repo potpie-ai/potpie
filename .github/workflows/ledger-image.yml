@@ -48,7 +48,8 @@ jobs:
             -e DATABASE_URL=postgresql://localhost/ledger -e AWS_DEFAULT_REGION=us-east-1 \
             -e AWS_EC2_METADATA_DISABLED=true -e SQS_QUEUE_URL=http://localhost/queue ledger-smoke api
           for _ in {1..20}; do
-            if docker exec ledger-api /opt/ledger/bin/python -c 'import os, ssl, urllib.request; c=ssl.create_default_context(cadata=os.environ["LEDGER_TLS_CERT_PEM"]); assert urllib.request.urlopen("https://localhost:8443/healthz", context=c, timeout=2).status == 200' 2>/dev/null; then
+            if docker exec ledger-api /opt/ledger/bin/python -c 'import os, ssl, urllib.request; c=ssl.create_default_context(cadata=os.environ["LEDGER_TLS_CERT_PEM"]); assert urllib.request.urlopen("https://localhost:8443/livez", context=c, timeout=2).status == 200' 2>/dev/null; then
+              docker exec ledger-api /opt/ledger/bin/python -c 'import os, ssl, http.client; c=http.client.HTTPSConnection("localhost",8443,context=ssl.create_default_context(cadata=os.environ["LEDGER_TLS_CERT_PEM"]),timeout=10); c.request("GET","/healthz"); assert c.getresponse().status == 503'
               exit 0
             fi
             sleep 1

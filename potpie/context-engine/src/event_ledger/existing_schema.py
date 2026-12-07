@@ -7,7 +7,7 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from event_ledger.managed import database_schema
-from event_ledger.service import configured_store, enabled_providers
+from event_ledger.service import configured_stores
 from event_ledger.store import grant_runtime_tables
 
 
@@ -40,7 +40,7 @@ def run(*, apply):
         sslrootcert=os.environ["PGSSLROOTCERT"],
         options=f"-c search_path={schema}",
     )
-    stores = [configured_store(dsn, name=name)[1] for name in enabled_providers()]
+    stores = configured_stores(dsn)
     with stores[0].connect() as db:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         current_schema, allowed = db.execute(
@@ -75,8 +75,7 @@ def run(*, apply):
     )
     if not apply:
         return
-    for store in stores:
-        store.migrate()
+    stores[0].migrate(other_keys=[s.key for s in stores[1:]])
     with stores[0].connect() as db:
         after, current = snapshot(db)
         if counts != after or any(current.get(k) != v for k, v in cursors.items()):

@@ -8,6 +8,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request, Response
 
+from event_ledger.bindings import Routes
 from event_ledger.envelope import Envelope
 from event_ledger.receiver import enqueue, request_body
 
@@ -44,7 +45,8 @@ def delivery(binding, provider, delivery_id, kind, raw, *, revoke=False):
     )
 
 
-def slack_routes(binding, app_id, secret, send):
+def slack_routes(bindings, app_id, secret, send):
+    routes = Routes(bindings)
     router = APIRouter()
 
     @router.post("/webhooks/slack")
@@ -69,7 +71,7 @@ def slack_routes(binding, app_id, secret, send):
         if (
             body.get("type") != "event_callback"
             or body.get("api_app_id") != app_id
-            or f"slack:{body.get('team_id')}" != binding.account
+            or not routes.account(f"slack:{body.get('team_id')}")
         ):
             return Response(status_code=200)
         event = body.get("event")
@@ -80,33 +82,62 @@ def slack_routes(binding, app_id, secret, send):
         if not isinstance(kind, str) or not kind:
             raise HTTPException(400, "missing event type")
         revoke = kind == "app_uninstalled"
-        if not revoke and f"slack:{event.get('channel')}" != binding.source:
-            return Response(status_code=200)
+        account = f"slack:{body.get('team_id')}"
+        targets = (
+            routes.account(account)
+            if revoke
+            else routes.match(account, f"slack:{event.get('channel')}")
+        )
         if "token" in body:
             # Slack may include its deprecated verification credential in the signed body.
             del body["token"]
             raw = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
-        await enqueue(
-            send, delivery(binding, "slack", event_id, kind, raw, revoke=revoke)
-        )
+        for binding in targets:
+            await enqueue(
+                send, delivery(binding, "slack", event_id, kind, raw, revoke=revoke)
+            )
         return Response(status_code=200)
 
     return router
 
 
-def linear_routes(binding, secret, send):
+def linear_routes(bindings, secret, send):
+    routes = Routes(bindings)
+    if isinstance(secret, dict):
+        if any(
+            not isinstance(secret.get(a), str) or not secret[a].strip()
+            for a in routes.by_account
+        ):
+            raise ValueError(
+                "configure a Linear signing secret for each registered organization"
+            )
+        if len({secret[a] for a in routes.by_account}) != len(routes.by_account):
+            raise ValueError(
+                "separate Linear organizations require separate signing secrets"
+            )
+    elif len(routes.by_account) != 1 or not secret.strip():
+        raise ValueError(
+            "separate Linear organizations require separate signing secrets"
+        )
     router = APIRouter()
 
     @router.post("/webhooks/linear")
     async def receive(request: Request):
         data = await request_body(request)
-        signature(secret, data, request.headers.get("linear-signature", ""))
-        raw, body = payload(data)
+        if isinstance(secret, dict):
+            raw, body = payload(data)
+            key = secret.get(f"linear:{body.get('organizationId')}")
+            if not key:
+                raise HTTPException(401, "invalid signature")
+            signature(key, data, request.headers.get("linear-signature", ""))
+        else:
+            signature(secret, data, request.headers.get("linear-signature", ""))
+            raw, body = payload(data)
         stamp = body.get("webhookTimestamp")
         if type(stamp) is not int or abs(int(time.time() * 1000) - stamp) > 60_000:
             raise HTTPException(401, "invalid Linear timestamp")
         if (
-            f"linear:{body.get('organizationId')}" != binding.account
+            not routes.account(f"linear:{body.get('organizationId')}")
             or body.get("type") != "Issue"
             or body.get("action") not in ("create", "update", "remove")
         ):
@@ -114,7 +145,10 @@ def linear_routes(binding, secret, send):
         issue = body.get("data")
         if not isinstance(issue, dict):
             raise HTTPException(400, "invalid issue")
-        if f"linear:{issue.get('teamId')}" != binding.source:
+        targets = routes.match(
+            f"linear:{body.get('organizationId')}", f"linear:{issue.get('teamId')}"
+        )
+        if not targets:
             return Response(status_code=200)
         try:
             identifier = UUID(request.headers.get("linear-delivery", ""))
@@ -122,12 +156,13 @@ def linear_routes(binding, secret, send):
                 raise ValueError
         except ValueError as exc:
             raise HTTPException(400, "invalid delivery identifier") from exc
-        await enqueue(
-            send,
-            delivery(
-                binding, "linear", str(identifier), "Issue." + body["action"], raw
-            ),
-        )
+        for binding in targets:
+            await enqueue(
+                send,
+                delivery(
+                    binding, "linear", str(identifier), "Issue." + body["action"], raw
+                ),
+            )
         return Response(status_code=200)
 
     return router

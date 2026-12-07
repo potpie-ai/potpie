@@ -10,7 +10,9 @@ import re
 import httpx
 
 from potpie.runtime.ledger_follow import (
+    legacy_route,
     page_request,
+    restart_request,
     open_journal,
     publish_page,
     stream_directory,
@@ -117,6 +119,12 @@ class DaemonLedgerSync:
                 params = page_request(reader)
                 cursor = params["after"]
                 response = await http.get(route, params=params)
+                page_route = route
+                if response.status_code == 404:
+                    page_route = legacy_route(route)
+                    response = await http.get(page_route, params=params)
+                if restart := restart_request(response, params):
+                    response = await http.get(page_route, params=restart)
                 response.raise_for_status()
                 page = response.json()
                 batch = asyncio.create_task(asyncio.to_thread(apply, page, cursor))
@@ -129,6 +137,11 @@ class DaemonLedgerSync:
                     raise
             except httpx.HTTPStatusError as exc:
                 status = exc.response.status_code
+                if status == 410:
+                    logger.warning(
+                        "Ledger history expired before the saved cursor. Inspect earliest_cursor and reconcile the missing interval before restarting."
+                    )
+                    return
                 if status in {401, 403}:
                     logger.warning(
                         "Ledger sync paused on HTTP %d. Restore access and restart the daemon.",

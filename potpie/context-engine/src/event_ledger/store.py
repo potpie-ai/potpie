@@ -1,19 +1,13 @@
 """Durable delivery receipts and a per-binding replay sequence in PostgreSQL."""
 
-from dataclasses import dataclass
+from event_ledger.bindings import Binding as Binding
 
 import psycopg
+from psycopg_pool import ConnectionPool
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
-from event_ledger.envelope import Envelope, ReplayGap, redact_revocation
+from event_ledger.envelope import CursorExpired, Envelope, ReplayGap, redact_revocation
 from event_ledger.payloads import payload_keys
-
-
-@dataclass(frozen=True)
-class Binding:
-    feed_id: str
-    account: str
-    source: str
 
 
 DDL = """
@@ -40,6 +34,11 @@ ALTER TABLE ledger_event ADD COLUMN IF NOT EXISTS captured_via text NOT NULL DEF
     CHECK (captured_via IN ('webhook','follow','inventory'));
 ALTER TABLE ledger_event ADD COLUMN IF NOT EXISTS captured_at timestamptz;
 ALTER TABLE ledger_event ALTER COLUMN captured_at SET DEFAULT now();
+ALTER TABLE ledger_binding ADD COLUMN IF NOT EXISTS erased_at timestamptz;
+ALTER TABLE ledger_binding ADD COLUMN IF NOT EXISTS accept_from timestamptz;
+ALTER TABLE ledger_binding ADD COLUMN IF NOT EXISTS retained_after bigint NOT NULL DEFAULT 0;
+ALTER TABLE ledger_binding ADD COLUMN IF NOT EXISTS capture_paused boolean NOT NULL DEFAULT false;
+ALTER TABLE ledger_delivery ADD COLUMN IF NOT EXISTS disposition text NOT NULL DEFAULT 'captured';
 ALTER TABLE ledger_binding ADD COLUMN IF NOT EXISTS grant_version bigint NOT NULL DEFAULT 1;
 -- Resumable GitHub recovery holds only provider delivery IDs, statuses and a page cursor.
 ALTER TABLE ledger_binding ADD COLUMN IF NOT EXISTS recovery_state jsonb;
@@ -101,22 +100,41 @@ def grant_runtime_tables(db, role: sql.Identifier):
     )
 
 
+def connection_options(dsn):
+    options = conninfo_to_dict(dsn).get("options", "")
+    return {
+        "connect_timeout": 3,
+        "options": (
+            options + " -c statement_timeout=5000 -c lock_timeout=3000"
+        ).strip(),
+    }
+
+
+def connection_pool(dsn):
+    # One bounded pool per service process. Idle API instances need no database connection.
+    return ConnectionPool(
+        dsn,
+        min_size=0,
+        open=True,
+        max_size=4,
+        timeout=3,
+        kwargs=connection_options(dsn),
+        check=ConnectionPool.check_connection,
+    )
+
+
 class Store:
-    def __init__(self, dsn: str, binding: Binding):
+    def __init__(self, dsn: str, binding: Binding, *, pool=None):
         self.dsn = dsn
         self.key = (binding.feed_id, binding.account, binding.source)
+        self.pool = pool
 
     def connect(self):
-        options = conninfo_to_dict(self.dsn).get("options", "")
-        return psycopg.connect(
-            self.dsn,
-            connect_timeout=3,
-            options=(
-                options + " -c statement_timeout=5000 -c lock_timeout=3000"
-            ).strip(),
-        )
+        if self.pool is not None:
+            return self.pool.connection()
+        return psycopg.connect(self.dsn, **connection_options(self.dsn))
 
-    def migrate(self, *, managed_grant=None, runtime_role=None):
+    def migrate(self, *, managed_grant=None, runtime_role=None, other_keys=()):
         keys = payload_keys()
         with self.connect() as db:
             db.execute("SET LOCAL statement_timeout = 0")
@@ -126,10 +144,11 @@ class Store:
                 db.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(schema))
                 db.execute(sql.SQL("SET LOCAL search_path TO {}").format(schema))
             db.execute(DDL)
-            db.execute(
-                "INSERT INTO ledger_binding (pot,account_id,source_id) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
-                self.key,
-            )
+            with db.cursor() as cursor:
+                cursor.executemany(
+                    "INSERT INTO ledger_binding (pot,account_id,source_id) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
+                    [self.key, *other_keys],
+                )
             if runtime_role:
                 if db.execute(
                     "SELECT current_user = %s OR has_schema_privilege(%s,current_schema(),'CREATE') OR NOT has_schema_privilege(%s,current_schema(),'USAGE')",
@@ -190,23 +209,38 @@ class Store:
             raise ValueError("queue envelope belongs to another binding")
         with self.connect() as db:
             row = db.execute(
-                "SELECT active,position FROM ledger_binding WHERE (pot,account_id,source_id)=(%s,%s,%s) FOR UPDATE",
+                "SELECT active,position,capture_paused,accept_from,erased_at FROM ledger_binding WHERE (pot,account_id,source_id)=(%s,%s,%s) FOR UPDATE",
                 self.key,
             ).fetchone()
             if row is None:
                 raise ValueError("unprovisioned feed")
-            if not row[0]:
+            active, previous_position, paused, accept_from, erased_at = row
+            if erased_at is not None:
                 return
+            revoke = envelope.access == "revoke"
+            disposition = "captured"
+            if not active:
+                disposition = "binding_disabled"
+            elif accept_from is not None and envelope.received_at < accept_from:
+                disposition = "prior_authorization"
+            elif paused and not revoke:
+                disposition = "capture_paused"
             # Namespace v1 receipts so a redelivery of a legacy normalized row can preserve the raw body.
             key = envelope.event_id
             inserted = db.execute(
-                """INSERT INTO ledger_delivery (pot,account_id,source_id,delivery,event_id,received_at)
-                   VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING 1""",
-                (*self.key, key, key, envelope.received_at),
+                """INSERT INTO ledger_delivery (pot,account_id,source_id,delivery,event_id,received_at,disposition)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING 1""",
+                (
+                    *self.key,
+                    key,
+                    key,
+                    envelope.received_at,
+                    disposition,
+                ),
             ).fetchone()
-            if not inserted:
+            if not inserted or disposition != "captured":
                 return
-            position = row[1] + 1
+            position = previous_position + 1
             key_id, sealed = payload_keys().seal(
                 envelope.feed_record(), (*self.key, position, key)
             )
@@ -219,11 +253,17 @@ class Store:
             if written.rowcount == 0:
                 # A retained event can outlive its receipt. Only a new event advances replay.
                 return
-            revoke = envelope.access == "revoke"
+            github_pause = revoke and envelope.provider == "github"
             db.execute(
-                """UPDATE ledger_binding SET position=%s, active=NOT %s,
+                """UPDATE ledger_binding SET position=%s, active=NOT %s, capture_paused=%s,
                    grant_version=grant_version+%s WHERE (pot,account_id,source_id)=(%s,%s,%s)""",
-                (position, revoke, int(revoke), *self.key),
+                (
+                    position,
+                    revoke and not github_pause,
+                    github_pause,
+                    int(revoke),
+                    *self.key,
+                ),
             )
 
     def captured_position(self):
@@ -239,12 +279,15 @@ class Store:
 
     def page(self, after: int, limit: int):
         with self.connect() as db:
+            db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             row = db.execute(
-                "SELECT active,position FROM ledger_binding WHERE (pot,account_id,source_id)=(%s,%s,%s) FOR SHARE",
+                "SELECT active,position,retained_after FROM ledger_binding WHERE (pot,account_id,source_id)=(%s,%s,%s)",
                 self.key,
             ).fetchone()
             if row is None or not row[0]:
                 raise PermissionError("inactive binding")
+            if after < row[2]:
+                raise CursorExpired(row[2])
             if after > row[1]:
                 raise ValueError("cursor outside feed")
             # Select sizes before transferring bodies. A single oversized delivery must still move the cursor.
@@ -281,15 +324,13 @@ class Store:
                 )
             ):
                 raise ReplayGap("missing committed event position")
-            return {
-                "events": [
-                    redact_revocation(
-                        payload_keys().open(
-                            key_id, sealed, (*self.key, position, event_id)
-                        )
-                    )
-                    for position, event_id, key_id, sealed in rows
-                ],
-                "next_cursor": str(cursor),
-                "has_more": cursor < high_water,
-            }
+        return {
+            "events": [
+                redact_revocation(
+                    payload_keys().open(key_id, sealed, (*self.key, position, event_id))
+                )
+                for position, event_id, key_id, sealed in rows
+            ],
+            "next_cursor": str(cursor),
+            "has_more": cursor < high_water,
+        }

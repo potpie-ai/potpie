@@ -18,7 +18,7 @@ Parameters:
   MigrationDsnSecret: {Type: String}
   RdsCaSecret: {Type: String}
   PayloadKeyringSecret: {Type: String, Description: Secrets Manager ARN for the ledger payload encryption keyring}
-  ReaderAuth: {Type: String, Default: pilot, AllowedValues: [pilot, grants]}
+  ReaderAuth: {Type: String, Default: grants, AllowedValues: [pilot, grants]}
   WebhookSecret: {Type: String}
   ReadTokenSecret: {Type: String, Default: ''}
   TargetCertificateSecret: {Type: String}
@@ -237,7 +237,7 @@ Resources:
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
-              - {Effect: Allow, Action: 'sqs:SendMessage', Resource: !GetAtt IngressQueue.Arn}
+              - {Effect: Allow, Action: ['sqs:SendMessage', 'sqs:GetQueueAttributes'], Resource: !GetAtt IngressQueue.Arn}
               - !If [UseOverflow, {Effect: Allow, Action: 's3:PutObject', Resource: !Sub '${OverflowBodies.Arn}/overflow/v1/*'}, !Ref 'AWS::NoValue']
   WriterRole:
     Type: AWS::IAM::Role

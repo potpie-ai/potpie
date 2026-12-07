@@ -39,7 +39,7 @@ neo4j = [
 ]
 postgres = [
     "sqlalchemy>=2.0",
-    "psycopg[binary]>=3.2",
+    "psycopg[binary,pool]>=3.2",
 ]
 benchmarks = [
     "pyyaml>=6.0",

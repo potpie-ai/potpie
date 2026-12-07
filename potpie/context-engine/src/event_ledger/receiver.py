@@ -7,6 +7,7 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException, Request, Response
 from starlette.concurrency import run_in_threadpool
 
+from event_ledger.bindings import Routes
 from event_ledger.github_signature import verify_github_signature
 from event_ledger.envelope import Envelope
 from event_ledger.transport import RAW_LIMIT, PayloadTooLarge
@@ -35,7 +36,8 @@ async def enqueue(send, envelope):
         raise HTTPException(503, "queue temporarily unavailable") from None
 
 
-def github_routes(binding, secret, send):
+def github_routes(bindings, secret, send):
+    routes = Routes(bindings)
     if not secret.strip():
         raise ValueError("a webhook signing secret is required")
     router = APIRouter()
@@ -60,55 +62,55 @@ def github_routes(binding, secret, send):
         except (KeyError, ValueError) as exc:
             raise HTTPException(400, "invalid delivery metadata or JSON") from exc
         installation = body.get("installation") or {}
-        if (
-            not isinstance(installation, dict)
-            or f"github:{installation.get('id')}" != binding.account
-        ):
-            return Response(status_code=204)
+        if not isinstance(installation, dict):
+            raise HTTPException(400, "invalid installation")
+        account = f"github:{installation.get('id')}"
         repo = body.get("repository") or {}
-        removed = body.get("repositories_removed") or []
-        if not isinstance(repo, dict) or not isinstance(removed, list):
-            raise HTTPException(400, "invalid source metadata")
+        if not isinstance(repo, dict):
+            raise HTTPException(400, "invalid repository")
         action = body.get("action")
-        match = f"github:{repo.get('id')}" == binding.source
-        restricted = (
-            repo.get("private") is True or repo.get("visibility", "public") != "public"
-        )
-        revoke = (
-            (kind == "installation" and action in {"deleted", "suspend"})
-            or (
-                kind == "installation_repositories"
-                and action == "removed"
-                and any(
-                    isinstance(r, dict) and f"github:{r.get('id')}" == binding.source
-                    for r in removed
-                )
+        if kind == "installation" and action in ("deleted", "suspend"):
+            targets, revoke = routes.account(account), True
+        elif kind == "installation_repositories" and action == "removed":
+            removed = body.get("repositories_removed")
+            if not isinstance(removed, list) or not all(
+                isinstance(r, dict) for r in removed
+            ):
+                raise HTTPException(400, "invalid removed repositories")
+            targets = {
+                b
+                for r in removed
+                for b in routes.match(account, f"github:{r.get('id')}")
+            }
+            revoke = True
+        else:
+            targets = routes.match(account, f"github:{repo.get('id')}")
+            revoke = kind == "repository" and action in (
+                "privatized",
+                "transferred",
+                "deleted",
             )
-            or (
-                match
-                and (
-                    restricted
-                    or (
-                        kind == "repository"
-                        and action in {"deleted", "privatized", "transferred"}
-                    )
-                )
-            )
-        )
-        if not revoke and (not match or repo.get("private") is not False):
-            return Response(status_code=204)
+            if not revoke and (
+                repo.get("private") is not False
+                or repo.get("visibility", "public") != "public"
+            ):
+                # Ordinary private activity is outside the capture contract.
+                return Response(status_code=204)
         del body
-        envelope = Envelope(
-            feed_id=binding.feed_id,
-            account_id=binding.account,
-            source_id=binding.source,
-            provider="github",
-            delivery_id=delivery,
-            event_type=kind,
-            raw_payload=raw,
-            access="revoke" if revoke else "event",
-        )
-        await enqueue(send, envelope)
+        for binding in targets:
+            await enqueue(
+                send,
+                Envelope(
+                    feed_id=binding.feed_id,
+                    account_id=binding.account,
+                    source_id=binding.source,
+                    provider="github",
+                    delivery_id=delivery,
+                    event_type=kind,
+                    raw_payload=raw,
+                    access="revoke" if revoke else "event",
+                ),
+            )
         return Response(status_code=204)
 
     return router

@@ -74,6 +74,9 @@ class QueueTransport:
             s3=aws_client("s3") if bucket else None,
         )
 
+    def check(self):
+        self.sqs.get_queue_attributes(QueueUrl=self.url, AttributeNames=["QueueArn"])
+
     def send(self, envelope: Envelope):
         raw = envelope.raw_payload.encode("utf-8")
         if len(raw) > RAW_LIMIT:

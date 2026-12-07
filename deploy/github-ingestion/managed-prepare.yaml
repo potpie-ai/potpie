@@ -4,6 +4,8 @@ Parameters:
   ReleasePhase: {Type: String, Default: prepare, AllowedValues: [prepare, writer, serve, live]}
   OverflowBucketName: {Type: String, Default: '', Description: Existing private S3 bucket for oversized deliveries. Enables dispatcher reads.}
   WriteOverflow: {Type: String, Default: 'false', AllowedValues: ['true','false'], Description: Enable only after the dispatcher can read the bucket.}
+  ReceiverLoadBalancerFullName: {Type: String, Default: '', Description: Existing CloudWatch ALB dimension app/name/id for target availability alerts.}
+  ReceiverAlarmTopicArn: {Type: String, Default: '', Description: Optional existing SNS topic for missed webhook risk alerts.}
   ReceiverTargetGroupArn: {Type: String, Default: '', Description: Existing HTTPS target group on the dedicated ledger route.}
   CandidateImage: {Type: String, AllowedPattern: '.+@sha256:[a-f0-9]{64}'}
   NamePrefix: {Type: String, AllowedPattern: '[a-zA-Z][a-zA-Z0-9-]{0,39}'}
@@ -41,6 +43,9 @@ Parameters:
   GitHubAppId: {Type: String, AllowedPattern: '[1-9][0-9]*'}
   WebhookSecret: {Type: String}
   GitHubAppKeySecret: {Type: String}
+  GitHubBindings: {Type: String, Default: '', Description: Optional JSON array of authorized GitHub streams.}
+  SlackBindings: {Type: String, Default: '', Description: Optional JSON array of authorized Slack streams.}
+  LinearBindings: {Type: String, Default: '', Description: Optional JSON array of authorized Linear streams.}
   LedgerProviders: {Type: String, Default: github, AllowedValues: [github, 'github,slack', 'github,linear', 'github,slack,linear']}
   SlackFeedId: {Type: String, Default: ''}
   SlackWorkspaceId: {Type: String, Default: ''}
@@ -59,12 +64,14 @@ Rules:
     Assertions:
       - Assert: !Not [!Equals [!Ref ReceiverTargetGroupArn, '']]
         AssertDescription: Supply the existing target group before starting the receiver.
-  SlackBindings:
+  RequireSlackSingleSource:
     RuleCondition:
-      Fn::Contains:
-      - - github,slack
-        - github,slack,linear
-      - !Ref LedgerProviders
+      Fn::And:
+      - !Equals [!Ref SlackBindings, '']
+      - Fn::Contains:
+        - - github,slack
+          - github,slack,linear
+        - !Ref LedgerProviders
     Assertions:
     - Assert:
         Fn::Not:
@@ -84,12 +91,14 @@ Rules:
           - !Ref SlackChannelId
           - ''
       AssertDescription: SlackChannelId must be configured for this provider.
-  LinearBindings:
+  RequireLinearSingleSource:
     RuleCondition:
-      Fn::Contains:
-      - - github,linear
-        - github,slack,linear
-      - !Ref LedgerProviders
+      Fn::And:
+      - !Equals [!Ref LinearBindings, '']
+      - Fn::Contains:
+        - - github,linear
+          - github,slack,linear
+        - !Ref LedgerProviders
     Assertions:
     - Assert:
         Fn::Not:
@@ -110,6 +119,8 @@ Rules:
           - ''
       AssertDescription: LinearTeamId must be configured for this provider.
 Conditions:
+  NotifyTargetOutage: !And [!Condition NotifyIngressFailures, !Condition RoutedTarget, !Condition RunReceiver, !Not [!Equals [!Ref ReceiverLoadBalancerFullName, '']]]
+  NotifyIngressFailures: !Not [!Equals [!Ref ReceiverAlarmTopicArn, '']]
   ReadOverflow: !Not [!Equals [!Ref OverflowBucketName, '']]
   UploadOverflow: !Equals [!Ref WriteOverflow, 'true']
   RunWriter: !Not [!Equals [!Ref ReleasePhase, prepare]]
@@ -117,6 +128,47 @@ Conditions:
   RunRecovery: !Equals [!Ref ReleasePhase, live]
   RoutedTarget: !Not [!Equals [!Ref ReceiverTargetGroupArn, '']]
 Resources:
+  IngressFailureMetric:
+    Type: AWS::Logs::MetricFilter
+    Condition: NotifyIngressFailures
+    Properties:
+      LogGroupName: !Ref LogGroup
+      FilterPattern: '?ledger_enqueue_failed ?ledger_payload_too_large_for_queue'
+      MetricTransformations:
+      - {MetricNamespace: EventLedger, MetricName: !Sub '${NamePrefix}-failed-deliveries', MetricValue: '1'}
+  IngressFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: NotifyIngressFailures
+    Properties:
+      AlarmDescription: A verified webhook could not be queued. Check receiver health and provider retry deadlines.
+      Namespace: EventLedger
+      MetricName: !Sub '${NamePrefix}-failed-deliveries'
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref ReceiverAlarmTopicArn]
+      OKActions: [!Ref ReceiverAlarmTopicArn]
+  ReceiverTargetOutage:
+    Type: AWS::CloudWatch::Alarm
+    Condition: NotifyTargetOutage
+    Properties:
+      AlarmDescription: No healthy receiver target. Check external HTTPS delivery before provider retries expire.
+      Namespace: AWS/ApplicationELB
+      MetricName: HealthyHostCount
+      Dimensions:
+      - {Name: LoadBalancer, Value: !Ref ReceiverLoadBalancerFullName}
+      - {Name: TargetGroup, Value: !Select [5, !Split [':', !Ref ReceiverTargetGroupArn]]}
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref ReceiverAlarmTopicArn]
+      OKActions: [!Ref ReceiverAlarmTopicArn]
   CandidateApiTask:
     Type: AWS::ECS::TaskDefinition
     Properties:
@@ -147,6 +199,9 @@ Resources:
         - {Name: LEDGER_ACCOUNT_ID, Value: !Sub 'github:${InstallationId}'}
         - {Name: LEDGER_SOURCE_ID, Value: !Sub 'github:${RepositoryId}'}
         - {Name: LEDGER_PROVIDERS, Value: !Ref LedgerProviders}
+        - {Name: GITHUB_BINDINGS, Value: !Ref GitHubBindings}
+        - {Name: SLACK_BINDINGS, Value: !Ref SlackBindings}
+        - {Name: LINEAR_BINDINGS, Value: !Ref LinearBindings}
         - {Name: SLACK_FEED_ID, Value: !Ref SlackFeedId}
         - {Name: SLACK_WORKSPACE_ID, Value: !Ref SlackWorkspaceId}
         - {Name: SLACK_CHANNEL_ID, Value: !Ref SlackChannelId}
@@ -236,6 +291,7 @@ Resources:
         - {Name: LEDGER_ACCOUNT_ID, Value: !Sub 'github:${InstallationId}'}
         - {Name: LEDGER_SOURCE_ID, Value: !Sub 'github:${RepositoryId}'}
         - {Name: LEDGER_PROVIDERS, Value: github}
+        - {Name: GITHUB_BINDINGS, Value: !Ref GitHubBindings}
         - {Name: GITHUB_APP_ID, Value: !Ref GitHubAppId}
         LogConfiguration:
           LogDriver: awslogs
@@ -275,6 +331,9 @@ Resources:
         - {Name: LEDGER_ACCOUNT_ID, Value: !Sub 'github:${InstallationId}'}
         - {Name: LEDGER_SOURCE_ID, Value: !Sub 'github:${RepositoryId}'}
         - {Name: LEDGER_PROVIDERS, Value: !Ref LedgerProviders}
+        - {Name: GITHUB_BINDINGS, Value: !Ref GitHubBindings}
+        - {Name: SLACK_BINDINGS, Value: !Ref SlackBindings}
+        - {Name: LINEAR_BINDINGS, Value: !Ref LinearBindings}
         - {Name: SLACK_FEED_ID, Value: !Ref SlackFeedId}
         - {Name: SLACK_WORKSPACE_ID, Value: !Ref SlackWorkspaceId}
         - {Name: SLACK_CHANNEL_ID, Value: !Ref SlackChannelId}
