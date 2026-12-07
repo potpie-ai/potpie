@@ -10,6 +10,7 @@ import pytest
 from potpie_context_engine.adapters.outbound.graph.backends.in_memory_backend import (
     InMemoryGraphBackend,
 )
+from potpie_context_engine.core.errors import GraphMutationVersionConflict
 from potpie_context_engine.core.graph_mutations import ProvenanceContext
 from potpie_context_engine.core.mutation_plan_store import InMemoryGraphPlanStore
 from potpie_context_engine.core.runtime import build_graph_runtime
@@ -103,6 +104,101 @@ def test_default_recovers_stale_unexecuted_attempt():
     )
     assert wb.commit(record.plan_id, pot_id="p").ok
     assert backend.mutation.current_version("p") == 1
+
+
+def _attempted(record, status):
+    """The row an earlier commit attempt left: its claim, or its error."""
+    claimed = status == "committing"
+    return replace(
+        record,
+        status=status,
+        commit_attempt_id="owner" if claimed else None,
+        commit_attempt_started_at=(
+            datetime.now(timezone.utc) - timedelta(hours=1) if claimed else None
+        ),
+    )
+
+
+@pytest.mark.parametrize("expired", [False, True])
+@pytest.mark.parametrize("status", ["committing", "error"])
+def test_own_write_landing_during_commit_is_committed_not_failed(status, expired):
+    backend, store, wb, record = _prepared()
+    attempted = _attempted(record, status)
+    if expired:
+        attempted = replace(
+            attempted, expires_at=datetime.now(timezone.utc) - timedelta(minutes=1)
+        )
+    store.save(attempted)
+    inner = backend.mutation
+    lookups = []
+
+    class EarlierAttemptLandsAfterFirstLookup:
+        def __getattr__(self, name):
+            return getattr(inner, name)
+
+        def lookup_execution(self, *args, **kwargs):
+            lookup = inner.lookup_execution(*args, **kwargs)
+            if not lookups:
+                _execute(backend, record)
+            lookups.append(lookup.state)
+            return lookup
+
+    backend._mutation = EarlierAttemptLandsAfterFirstLookup()
+    result = wb.commit(record.plan_id, pot_id="p")
+    assert lookups[0] == "absent"
+    assert result.ok and result.status == "committed"
+    assert store.get(pot_id="p", plan_id=record.plan_id).status == "committed"
+    assert backend.mutation.current_version("p") == 1
+
+
+@pytest.mark.parametrize("status", ["committing", "error"])
+def test_expiry_after_an_attempt_started_does_not_claim_nothing_landed(status):
+    backend, store, wb, record = _prepared()
+    store.save(
+        replace(
+            _attempted(record, status),
+            expires_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+        )
+    )
+    refused = wb.commit(record.plan_id, pot_id="p")
+    assert not refused.ok and refused.status == "error"
+    assert "plan_expired_unresolved" in refused.detail
+    assert store.get(pot_id="p", plan_id=record.plan_id).status == "error"
+    assert backend.mutation.current_version("p") == 0
+
+    late = _execute(backend, record)
+    recovered = wb.commit(record.plan_id, pot_id="p")
+    assert recovered.ok and recovered.execution == late.execution
+
+
+@pytest.mark.parametrize("status", ["committing", "error"])
+def test_expiry_after_an_attempt_is_expired_once_the_write_cannot_land(status):
+    backend, store, wb, record = _prepared()
+    store.save(
+        replace(
+            _attempted(record, status),
+            expires_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+        )
+    )
+    backend.mutation.reset_pot("p")
+    assert backend.mutation.current_version("p") == 1
+
+    result = wb.commit(record.plan_id, pot_id="p")
+    assert not result.ok and result.status == "expired"
+    assert store.get(pot_id="p", plan_id=record.plan_id).status == "expired"
+    with pytest.raises(GraphMutationVersionConflict):
+        _execute(backend, record)
+    assert backend.mutation.current_version("p") == 1
+
+
+def test_expiry_before_any_attempt_is_still_expired():
+    backend, store, wb, record = _prepared()
+    store.save(
+        replace(record, expires_at=datetime.now(timezone.utc) - timedelta(minutes=1))
+    )
+    result = wb.commit(record.plan_id, pot_id="p")
+    assert not result.ok and result.status == "expired"
+    assert backend.mutation.current_version("p") == 0
 
 
 def test_unprepared_plan_cannot_execute():
