@@ -409,15 +409,11 @@ in the **resource store** instead, split in two:
   retrieval finds. Chunks are files, not nodes, so a 500-page PDF becomes tens
   of nodes, not hundreds.
 
-Potpie parses local Markdown, plain text, HTML, CSV, PDF, DOC/DOCX, PPT/PPTX,
-XLS/XLSX/XLSB, ODT/ODS/ODP, RTF, and EPUB on the caller's machine.
-`potpie resource parse <file> --out <dir>` prepares a chunk directory
-(`meta.json` plus `<section>/<seq>.txt`) for review and section summaries.
-`potpie resource import` accepts a raw supported file or a prepared directory.
-For additional formats, an extraction script can prepare the same directory.
-The receiving engine validates the staged content on both import paths.
-See the [resource skills](./skills.md), [CLI workflow](./cli-flow.md), and
-[source span design](./resource-source-spans.md).
+Potpie does not parse documents. The agent writes an extraction script that
+emits a chunk directory (`meta.json` plus `<section>/<seq>.txt`) and
+`potpie resource import` absorbs it, so chunk text never passes through the
+agent's output tokens. The `potpie-resource-*` skills teach that flow
+([skills.md](./skills.md)); the commands are in [cli-flow.md](./cli-flow.md).
 
 ```text
 evidence id   potpie://res/<doc>/<section>/<seq>@rev<N>   immutable; seq zero-padded to 4 digits
