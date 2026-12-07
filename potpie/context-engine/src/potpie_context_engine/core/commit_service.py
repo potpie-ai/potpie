@@ -120,7 +120,9 @@ class GraphCommitService:
             )
             if any(plan.source_repository in hidden for plan in plans):
                 return None
-            return visible_receipt(receipt, hidden=hidden, query=claim_query)
+            return visible_receipt(
+                receipt, hidden=hidden, query=claim_query, planned=bool(plans)
+            )
 
         return redact
 

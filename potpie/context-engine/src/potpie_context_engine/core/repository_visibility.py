@@ -172,7 +172,11 @@ def hidden_for_read(lookup: Any, pot_id: str) -> frozenset[str]:
 
 
 def visible_receipt(
-    receipt: CommitReceipt, *, hidden: Collection[str], query: ClaimQueryPort
+    receipt: CommitReceipt,
+    *,
+    hidden: Collection[str],
+    query: ClaimQueryPort,
+    planned: bool = False,
 ) -> CommitReceipt | None:
     """A commit without its changes to hidden elements; ``None`` if none is left.
 
@@ -328,21 +332,33 @@ def visible_receipt(
         if field.path == ("properties", "name")
     } | {c.record_id for c in semantic if c.action == "create"}
 
+    # A commit that applied no plan (a revert, rollback or repair) writes
+    # values whose source is unknown, often earlier ones it restores; its new
+    # values are withheld the same way. A plan's own values came from it.
     def withhold(change: RecordChange) -> RecordChange:
         if change.record_id not in withheld:
             return change
         return replace(
             change,
             fields=tuple(
-                replace(field, before=WITHHELD) if field.before.present else field
+                replace(
+                    field,
+                    before=WITHHELD if field.before.present else field.before,
+                    after=field.after
+                    if planned or not field.after.present
+                    else WITHHELD,
+                )
                 for field in change.fields
             ),
             before_record=None,
+            after_record=change.after_record if planned else None,
         )
 
     def context(item: Mapping[str, Any]) -> Mapping[str, Any]:
         # A name this commit did not write may be an earlier one.
-        if item["record_id"] in withheld and item["record_id"] not in renamed:
+        if item["record_id"] in withheld and (
+            not planned or item["record_id"] not in renamed
+        ):
             return {**item, "name": WITHHELD.value}
         return item
 

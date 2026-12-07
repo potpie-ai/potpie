@@ -5,6 +5,9 @@ import pytest
 from potpie_context_engine.adapters.outbound.graph.local_commit_mirror import (
     LocalCommitMirror,
 )
+from potpie_context_engine.adapters.outbound.graph.local_rollback_previews import (
+    LocalRollbackPreviews,
+)
 from potpie_context_engine.core.graph_journal import journal_json
 from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter
 from potpie_context_engine.core.runtime import build_graph_runtime
@@ -279,6 +282,45 @@ async def test_a_visible_commit_withholds_a_previous_value_from_a_hidden_one(
     # Nothing hidden wrote b, or nothing is hidden: previous values stay.
     assert "secret from a" in await shown("github.com/other/repo")
     assert "secret from a" in await shown()
+
+
+async def test_a_revert_withholds_the_hidden_value_it_restores(tmp_path):
+    host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
+    host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
+    commits = host.runtime.commit_service
+    commits.previews = LocalRollbackPreviews(tmp_path / "previews.sqlite")
+    # A renames b, then C renames it; reverting C's commit restores A's name.
+    # y is only ever known from B.
+    host.write(REPO_B, "service:b", name="first from b")
+    host.write(REPO_A, "service:b", name="secret from a")
+    host.write("github.com/acme/c", "service:b", name="public from c")
+    host.write(REPO_B, "service:y", subject="service:x", name="first y")
+    host.write(REPO_B, "service:y", subject="service:x", name="second y")
+
+    async def revert(target: str) -> None:
+        head = (await commits.commits_async(pot_id=POT))["headers"][0]
+        preview = await commits.revert_preview_async(
+            target, pot_id=POT, expected_head=head["commit_id"]
+        )
+        assert preview["ok"], preview
+        applied = await commits.apply_preview_async(
+            preview["preview"].preview_id, pot_id=POT
+        )
+        assert applied["ok"], applied
+
+    listed = (await commits.commits_async(pot_id=POT))["headers"]
+    await revert(listed[0]["commit_id"])
+    await revert(listed[2]["commit_id"])
+    host.hidden = [REPO_A]
+    page = await commits.commits_async(pot_id=POT)
+    details = [
+        await commits.commit_show_async(header["commit_id"], pot_id=POT)
+        for header in page["headers"][:2]
+    ]
+
+    assert all(detail["ok"] for detail in details)
+    shown = journal_json(details)
+    assert "secret from a" not in shown and "first y" in shown
 
 
 def test_a_rejected_proposal_is_hidden_with_its_repository():
