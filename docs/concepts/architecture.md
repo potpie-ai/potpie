@@ -11,7 +11,7 @@ Ask your agent, “Why does the payments handler skip duplicate events?” Two d
 
 Start at the terminal and follow the request to the stored decision. You can run the same lookup yourself; the agent doesn't have a private route into the graph.
 
-![Sequence diagram: the CLI sends the task to the local daemon API. The engine reads the selected pot and returns matching evidence through the API to the CLI.](/products/potpie/assets/local-lookup.svg)
+![Sequence diagram: the CLI sends the task to the local daemon API. The engine reads the selected pot and returns matching evidence through the API to the CLI.](../assets/local-lookup.svg)
 
 Read the arrows from top to bottom. The first crosses a process boundary: `potpie resolve` talks to the daemon over an authenticated local connection. The engine runs on the daemon side. What comes back is ranked evidence, such as a recorded decision or a passage from a runbook. Whoever asked the question still has to decide what that evidence proves.
 

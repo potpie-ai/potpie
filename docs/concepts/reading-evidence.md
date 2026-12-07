@@ -31,7 +31,7 @@ potpie search "duplicate webhook delivery" --include prior_bugs
 
 Even an exact match on an identifier tells you **which item** you found, not whether its claim is still true. For this review, a test that delivers the same event twice can check present behavior. The original decision can explain why the team wanted that behavior. You may need both.
 
-![Replay test example: both versions process the first event. On redelivery, the guard skips it. Without the guard, the handler may write a second time.](/products/potpie/assets/replay-test.svg)
+![Replay test example: both versions process the first event. On redelivery, the guard skips it. Without the guard, the handler may write a second time.](../assets/replay-test.svg)
 
 The first delivery tells you nothing about the guard: both versions pass. Count writes after the **second** delivery. If removing the guard still produces only one write, find out what else prevented the duplicate before crediting this particular check.
 

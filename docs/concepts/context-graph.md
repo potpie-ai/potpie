@@ -11,7 +11,7 @@ Suppose you find a check in the payments service that skips webhook events it ha
 
 In this example the **entity** is the payments service. The **claim** is that it must skip duplicate webhook events. Two sources help you judge that claim, but they answer different questions.
 
-![The payments service has a decision to skip duplicate events. The pull request explains why; the replay test checks whether the guard still works.](/products/potpie/assets/webhook-claim.svg)
+![The payments service has a decision to skip duplicate events. The pull request explains why; the replay test checks whether the guard still works.](../assets/webhook-claim.svg)
 
 The same service can have many claims: who owns it, where it runs, or which change fixed a bug. Keeping the service separate from the statements about it means a new owner needn’t erase the reason for the webhook check. A claim can carry an observation time and confidence score. When a later claim supersedes it, the old one can remain as history.
 

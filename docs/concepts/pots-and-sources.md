@@ -9,7 +9,7 @@ Imagine your payments API and its retry worker live in different repositories. A
 
 ## Decide what belongs together
 
-![The API and worker repositories both link to the payments pot. The mail repository links to a separate pot, so its retry worker has a different history.](/products/potpie/assets/pot-boundaries.svg)
+![The API and worker repositories both link to the payments pot. The mail repository links to a separate pot, so its retry worker has a different history.](../assets/pot-boundaries.svg)
 
 A **pot** holds one isolated body of project context, including the graph and
 any documents imported into it. Use one pot for a project, or share a pot
