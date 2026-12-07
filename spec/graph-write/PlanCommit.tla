@@ -21,7 +21,9 @@ CONSTANTS
   MaxAttempts,           \* bound on commit attempts for the plan
   DoorKeepsContract,     \* FALSE: compare_and_apply checks neither receipt nor revision
   DoorStoresReceipt,     \* FALSE: compare_and_apply writes the batch without its receipt
-  LookupFirst,           \* FALSE: a conflict, expired or committed row is answered before the receipt lookup
+  LookupFirst,           \* FALSE: the row's status, claim and expiry are answered before the receipt lookup
+  RecheckReceipt,        \* FALSE: a moved revision is stored as conflict or expired without a second receipt lookup
+  ExpiryNeedsProof,      \* FALSE: a row that had a commit attempt is stored as expired like a row that had none
   OwnerDiesBeforeTimeout \* TRUE: a claim goes stale only after its owner stopped
 
 Callers == {"a", "b"}
@@ -34,7 +36,7 @@ Statuses == {"validated", "committing", "committed", "conflict", "expired", "err
 \* row can carry. The row's mutation_id is fixed by propose and never changes,
 \* so it is not a field here.
 Records == [status : Statuses, attempt : 0..MaxAttempts,
-            why : {"none", "backend", "lookup"}]
+            why : {"none", "backend", "lookup", "expired"}]
 
 VARIABLES
   plan,        \* the stored plan row
@@ -83,30 +85,37 @@ SwapAndReturn(c, new) ==
 \* verify_commit enter the same way and stop after the lookup.
 Start(c) ==
   /\ pc[c] = "idle"
-  /\ LookupFirst \/ plan.status \notin {"committed", "conflict", "expired"}
   /\ rec' = [rec EXCEPT ![c] = plan]
   /\ sawExpired' = [sawExpired EXCEPT ![c] = planExpired]
   /\ sawStale' = [sawStale EXCEPT ![c] = claimStale]
   /\ Goto(c, "lookup")
   /\ UNCHANGED shared
 
+\* What commit decides from the row and the clock alone. "none" means that
+\* they do not settle the call.
+FromRow(c) ==
+  IF rec[c].status \in {"committed", "conflict", "expired"}
+    THEN "idle"   \* refused: the row is final
+  ELSE IF rec[c].status = "committing" /\ ~sawStale[c]
+    THEN "idle"   \* another caller holds a live claim
+  ELSE IF sawExpired[c]
+    THEN IF ExpiryNeedsProof /\ rec[c].status \in {"committing", "error"}
+         THEN "expiredVersion" ELSE "markExpired"
+  ELSE "none"
+
 \* _lookup_mutation_execution answers. It runs for every row, before commit
-\* looks at the row's status.
+\* looks at the row's status, its claim or its expiry.
 LookupAnswers(c) ==
   /\ pc[c] = "lookup"
-  /\ Goto(c, IF receipt THEN "complete"
-             ELSE IF rec[c].status \in {"committed", "conflict", "expired"}
-               THEN "idle"   \* refused: the row is final and nothing landed
-             ELSE IF rec[c].status = "committing" /\ ~sawStale[c]
-               THEN "idle"   \* another caller holds a live claim
-             ELSE IF sawExpired[c] THEN "markExpired"
+  /\ Goto(c, IF receipt /\ (LookupFirst \/ FromRow(c) = "none") THEN "complete"
+             ELSE IF FromRow(c) # "none" THEN FromRow(c)
              ELSE "version")
   /\ UNCHANGED <<shared, local>>
 
 \* The lookup raised or was ambiguous: _fail_unsafe_recovery. It changes the
 \* row only when the caller was taking over a stale claim.
 LookupFails(c) ==
-  /\ pc[c] = "lookup"
+  /\ pc[c] \in {"lookup", "recheck", "expiredRecheck"}
   /\ Goto(c, IF rec[c].status = "committing" /\ sawStale[c]
              THEN "lookupError" ELSE "idle")
   /\ UNCHANGED <<shared, local>>
@@ -120,15 +129,45 @@ LookupError(c) ==
   /\ pc[c] = "lookupError"
   /\ SwapAndReturn(c, Row("error", 0, "lookup"))
 
-\* "plan expired before commit". Keeps commit_attempt_id.
+\* "plan expired before commit". The caller is told that nothing was applied.
+\* A row that never had a commit attempt proves that by the swap. A row that
+\* had one gets here only through ExpiredVersion and Recheck.
 MarkExpired(c) ==
   /\ pc[c] = "markExpired"
   /\ SwapAndReturn(c, [rec[c] EXCEPT !.status = "expired"])
 
+\* The plan expired after a commit attempt started. _subgraph_versions tells
+\* whether that attempt can still land: the door takes it only at Expected.
+ExpiredVersion(c) ==
+  /\ pc[c] = "expiredVersion"
+  /\ Goto(c, IF revision = Expected THEN "expiredUnresolved"
+             ELSE IF RecheckReceipt THEN "expiredRecheck" ELSE "markExpired")
+  /\ UNCHANGED <<shared, local>>
+
+\* The attempt may still write, so the caller is refused without a claim
+\* about the graph: a stale committing row becomes error, an error row stays
+\* as it is.
+ExpiredUnresolved(c) ==
+  /\ pc[c] = "expiredUnresolved"
+  /\ IF rec[c].status = "committing"
+     THEN SwapAndReturn(c, Row("error", 0, "expired"))
+     ELSE /\ Goto(c, "idle")
+          /\ UNCHANGED <<shared, local>>
+
 \* _subgraph_versions + _version_conflict before the reservation.
 Version(c) ==
   /\ pc[c] = "version"
-  /\ Goto(c, IF revision # Expected THEN "markConflict" ELSE "reserve")
+  /\ Goto(c, IF revision = Expected THEN "reserve"
+             ELSE IF RecheckReceipt THEN "recheck" ELSE "markConflict")
+  /\ UNCHANGED <<shared, local>>
+
+\* The revision moved. It may have moved because this plan's own write landed
+\* after the first lookup, so commit looks the receipt up again. No receipt
+\* now means no receipt ever: the door refuses a revision that has moved.
+Recheck(c) ==
+  /\ pc[c] \in {"recheck", "expiredRecheck"}
+  /\ Goto(c, IF receipt THEN "complete"
+             ELSE IF pc[c] = "recheck" THEN "markConflict" ELSE "markExpired")
   /\ UNCHANGED <<shared, local>>
 
 \* The caller is told "nothing from this plan was applied".
@@ -233,7 +272,9 @@ PlanTtlPasses ==
 Next ==
   \/ \E c \in Callers:
        \/ Start(c) \/ LookupAnswers(c) \/ LookupFails(c) \/ Complete(c)
-       \/ LookupError(c) \/ MarkExpired(c) \/ Version(c) \/ MarkConflict(c)
+       \/ LookupError(c) \/ MarkExpired(c) \/ ExpiredVersion(c)
+       \/ ExpiredUnresolved(c)
+       \/ Version(c) \/ Recheck(c) \/ MarkConflict(c)
        \/ Reserve(c) \/ Apply(c) \/ ApplyConflict(c) \/ ApplyError(c)
        \/ Finalize(c) \/ Crash(c)
   \/ OtherWrite
@@ -246,7 +287,9 @@ Spec == Init /\ [][Next]_vars
 Progress ==
   \E c \in Callers:
     \/ Start(c) \/ LookupAnswers(c) \/ Complete(c) \/ LookupError(c)
-    \/ MarkExpired(c) \/ Version(c) \/ MarkConflict(c) \/ Reserve(c)
+    \/ MarkExpired(c) \/ ExpiredVersion(c) \/ ExpiredUnresolved(c)
+    \/ Version(c) \/ Recheck(c)
+    \/ MarkConflict(c) \/ Reserve(c)
     \/ Apply(c) \/ ApplyConflict(c) \/ ApplyError(c) \/ Finalize(c)
 
 \* Somebody keeps calling. The receipt lookup answers now and then. A caller
@@ -278,9 +321,6 @@ CommittedMeansLanded == plan.status = "committed" => receipt
 \* Once the write is in the graph, callers that keep asking get the row to
 \* committed, whatever the row said before, and the row stays committed.
 LandedGetsCommitted == (landed = 1) ~> [](plan.status = "committed")
-
------------------------------------------------------------------------------
-\* Promise commit does not keep. Checked by PlanCommitPromise.cfg.
 
 \* A plan is stored as conflict or expired, and its caller told that nothing
 \* was applied, only when the plan wrote nothing.

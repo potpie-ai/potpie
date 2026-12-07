@@ -17,7 +17,11 @@ If covered code changed in commits that nobody checked with this skill, use `/ma
 
 A change touches the model when it edits a function in the coverage record below, or when it adds a writer of the plan row's `status`, `commit_attempt_id`, or `commit_attempt_started_at`. A change to result text, logging, approval, or `verify` does not, unless it moves a plan-store call or a backend call.
 
-Ask of every such change: does it add, remove, or reorder a `plan_store.get`, a `plan_store.compare_and_set`, a `lookup_execution`, a `current_version` read, or a `compare_and_apply` inside `commit_mutation` or `commit_status`? Each of those calls is one action in the model. The receipt lookup must stay in front of every check of the row's status.
+Ask of every such change: does it add, remove, or reorder a `plan_store.get`, a `plan_store.compare_and_set`, a `lookup_execution`, a `current_version` read, or a `compare_and_apply` inside `commit_mutation` or `commit_status`? Each of those calls is one action in the model. Three orders must stay:
+
+- The receipt lookup runs before every check of the row's status, its claim, and its expiry.
+- A swap to `conflict` follows a receipt lookup that ran after the revision read.
+- A swap to `expired` applies to a row that never reserved a commit attempt. For a `committing` or `error` row, it follows a revision read that saw a moved revision, and then a receipt lookup.
 
 ## Run
 
@@ -27,39 +31,22 @@ From the repo root:
 make check-graph-write
 ```
 
-The command needs Java and takes about 25 seconds. The script finds Homebrew's `openjdk` on macOS. Set `JAVA=/path/to/java` to use another runtime. The script downloads the pinned `tla2tools.jar` on first run.
+The command needs Java and takes about 30 seconds. The script finds Homebrew's `openjdk` on macOS. Set `JAVA=/path/to/java` to use another runtime. The script downloads the pinned `tla2tools.jar` on first run.
 
-The command runs both models. For this model:
-
-- `plan commit contract` must pass. It checks `AppliedAtMostOnce`, `CommittedMeansLanded`, and `LandedGetsCommitted`.
-- `plan commit promise` must fail on `FailedMeansNotLanded`. That failure is a recorded finding.
-- `plan commit promise without takeover` must fail on `FailedMeansNotLanded`. That failure is the same finding by a second route.
-
-Exit 0 means that the contract passed and the recorded finding reproduced. Exit 0 does not mean that `commit` keeps `FailedMeansNotLanded`.
+The command runs both models. For this model, `plan commit contract` must pass. This model has no recorded finding. A failure of `plan commit contract` is a bug until you have replayed the trace and found a step that the code cannot take.
 
 Read every TLC result with the `/statechart` skill. It tells each violation as its shortest path in plain words, and draws the state chart when a check passes.
 
 ## Properties
 
-Contract, in `PlanCommit.cfg`. The code keeps these:
+`PlanCommit.cfg` checks four properties:
 
 - `AppliedAtMostOnce`. The plan's batch is written to the graph at most once.
 - `CommittedMeansLanded`. A plan stored as `committed` has a backend receipt under its mutation id.
-- `LandedGetsCommitted`. Once the write is in the graph, callers that keep asking get the row to `committed`, and the row stays `committed`. This is a liveness property. A failure ends in `Stuttering`.
-
-Promise, in `PlanCommitPromise.cfg` and `PlanCommitPromiseNoTakeover.cfg`. The code breaks this one. Leave the failure in place:
-
 - `FailedMeansNotLanded`. A plan is stored as `conflict` or `expired`, and its caller told that nothing was applied, only when the plan wrote nothing.
+- `LandedGetsCommitted`. Once the write is in the graph, callers that keep asking get the row to `committed`, and the row stays `committed`. This is a liveness property. A failure ends in `Stuttering` or in `Back to state`.
 
-The recorded finding, as calls:
-
-1. Caller `a` runs `commit` and reserves the plan. The row is `committing`.
-2. The claim timeout passes while `a` still runs.
-3. Caller `b` runs `commit`. `recover_stale` is `True` by default. `_lookup_mutation_execution` finds no receipt.
-4. The `compare_and_apply` of `a` lands.
-5. Caller `b` reads the moved revision and swaps the row to `conflict`. The swap succeeds because `a` has not changed the row since `b` read it.
-
-The write is in the graph. Caller `b` is told "nothing from this plan was applied". The row says `conflict` until the next `commit`, `commit_status`, or `verify_commit` for the plan finds the receipt and repairs it. The README has the `expired` route and the route without a takeover.
+The README section "Why a failed plan wrote nothing" says how `commit_mutation` keeps `FailedMeansNotLanded`, and lists the three routes by which the property failed before commit `7f16d757`.
 
 ## Tell a bug from a modeling error
 
@@ -67,9 +54,8 @@ Replay the printed states in order against the functions in the coverage record.
 
 - If the code cannot take one of the steps, the model is wrong. Fix the action. Keep one plan-store call or one backend call per action. Do not merge two calls into one action to make a trace disappear.
 - If the code can take every step, the code breaks the property. Report the trace in the code's words. Do not change product code unless the user asks. Do not delete the property, and do not add a guard to an action so that the trace disappears.
-- A failure of `FailedMeansNotLanded` in the two promise checks is the recorded finding, not drift.
 
-To confirm a trace on the real code, drive `GraphWorkbenchService.commit` from two threads with `InMemoryGraphBackend` and `InMemoryGraphPlanStore`. Wrap `compare_and_apply` and `lookup_execution` on the backend's mutation class so that each caller waits at the step that the trace names. Set `commit_claim_timeout_seconds=1` to let a claim go stale. `test_public_async_runtime_recovers_a_stale_commit_attempt` in `potpie/context-engine/tests/conformance/runtime/test_public_graph_runtime.py` is the nearest existing test.
+To confirm a trace on the real code, drive `GraphWorkbenchService.commit` from two threads with `InMemoryGraphBackend` and `InMemoryGraphPlanStore`. Wrap `compare_and_apply` and `lookup_execution` on the backend's mutation class so that each caller waits at the step that the trace names. Set `commit_claim_timeout_seconds=1` to let a claim go stale. The nearest existing tests are in `potpie/context-engine/tests/unit/durability/test_mutation_recovery_contract.py`. They land an earlier attempt from inside a wrapped `lookup_execution`, which needs no threads.
 
 ## Update the model when the code change is intended
 
@@ -77,23 +63,28 @@ To confirm a trace on the real code, drive `GraphWorkbenchService.commit` from t
 2. Change the action to match the new code. If the order of two calls changed, change the order of the two actions.
 3. Change a property only when the promise changed on purpose. Cite the docstring, test, or commit message that says so, and write down the old wording and the new wording.
 4. Run `make check-graph-write`.
-5. If a promise check now passes, the script exits non-zero and says so. Confirm from the code that the fix is real, move `FailedMeansNotLanded` to `PlanCommit.cfg`, and remove the matching `expect_finding` line from `scripts/check-graph-write.sh`.
-6. Show that the contract properties can still fail. Set each of these to `FALSE` in `PlanCommit.cfg`, one at a time, and confirm the violation: `LookupFirst` violates `LandedGetsCommitted`, `DoorStoresReceipt` violates `CommittedMeansLanded`, and `DoorKeepsContract` violates `AppliedAtMostOnce`. Set all three back to `TRUE` and run the command again.
-7. Move the sync commit below to the commit you checked. Move it only after step 4 ran on that commit.
+5. Show that each property can still fail. Set each of these to `FALSE` in `PlanCommit.cfg`, one at a time, and confirm the violation: `RecheckReceipt` and `ExpiryNeedsProof` each violate `FailedMeansNotLanded`, `LookupFirst` violates `LandedGetsCommitted`, `DoorStoresReceipt` violates `CommittedMeansLanded`, and `DoorKeepsContract` violates `AppliedAtMostOnce`. Set all five back to `TRUE` and run the command again.
+6. Move the sync commit below to the commit you checked. Move it only after step 4 ran on that commit.
 
-The last scratch change that was checked and reverted: `commit_mutation` and `commit_status` returned for a `conflict`, `expired`, or `committed` row before the receipt lookup. On the real code, `commit_status` then left a `conflict` row in place for a write that was in the graph. `LookupFirst = FALSE` mirrors that change, and TLC violated `LandedGetsCommitted`.
+The last scratch changes that were checked and reverted, all on `commit_mutation` at commit `7f16d757`:
 
-The last intended promise change: commit `72fb6d11` (#1094, "make plan persistence and public recovery crash-safe") moved the receipt lookup in front of the status checks. `LandedGetsCommitted` is new with that change. `FailedMeansNotLanded` kept its formula. Its wording changed from "A plan stored as conflict or expired wrote nothing" to "A plan is stored as conflict or expired, and its caller told that nothing was applied, only when the plan wrote nothing", because the wrong row is no longer permanent.
+- The second lookup and the expiry proof were taken out (the file as of `f6abe0b8`). Tests in `test_mutation_recovery_contract.py` failed, and a two-thread replay stored `conflict` or `expired` for a landed write on three routes of three. `RecheckReceipt = FALSE` and `ExpiryNeedsProof = FALSE` mirror that change, and TLC violated `FailedMeansNotLanded` for each.
+- The second lookup was taken out of the expiry branch only. `test_own_write_landing_during_commit_is_committed_not_failed` failed for an expired plan: the row said `expired` for a landed write.
+- The receipt from the lookup on entry was used only for a row that was not final, not `committing`, and not expired. Tests in the same file failed, among them the case of a live claim with `recover_stale=False`. `LookupFirst = FALSE` mirrors that change, and TLC violated `LandedGetsCommitted`.
+
+The last intended promise change: commit `7f16d757` ("Stop commit from reporting a landed plan as conflict or expired") made `commit_mutation` keep `FailedMeansNotLanded`. The property kept its formula and its wording, and moved from two configs that had to fail into `PlanCommit.cfg`. The same commit changed what `commit` answers for a plan that expired after a commit attempt started. The answer was `expired` in every case. It is now `expired` only when the revision has moved and no receipt exists, `committed` when a receipt exists, and `error` with `plan_expired_unresolved` otherwise. The commit message and the `test_expiry_after_an_attempt_*` tests say so.
+
+Before that, commit `72fb6d11` (#1094, "make plan persistence and public recovery crash-safe") moved the receipt lookup in front of the status checks. `LandedGetsCommitted` is new with that change.
 
 ## Coverage
 
-Sync commit: `55f096e80009b1a9ac6e1a333467ffd9baf991dd`
+Sync commit: `7f16d757502cdb6f015f34980f2daa51e0702bd0`
 
-The model was confirmed against these functions at that commit. Product code was not changed. Paths are under `potpie/context-engine/src/potpie_context_engine/`.
+The model was confirmed against these functions at that commit. Paths are under `potpie/context-engine/src/potpie_context_engine/`.
 
 | File | Functions |
 | --- | --- |
-| `core/mutation_execution_service.py` | `commit_mutation`, `_complete_execution`, `_fail_unsafe_recovery`, `commit_status`, `verify_commit` |
+| `core/mutation_execution_service.py` | `commit_mutation`, `_complete_execution`, `_fail_unsafe_recovery`, `_refuse_unresolved`, `_answer_unless_absent`, `_ATTEMPTED_PLAN_STATUSES`, `commit_status`, `verify_commit` |
 | `core/mutation_state.py` | `_apply_if_current`, `_lookup_mutation_execution`, `_commit_attempt_is_stale`, `_subgraph_versions`, `_version_conflict`, `_commit_state_changed_result`, `_execution_matches_record` |
 | `core/workbench_service.py` | `GraphWorkbenchService.commit`, `commit_status`, `verify_commit` (they pass `recover_stale` and the plan id through) |
 | `core/graph_plans.py` | `GraphMutationPlanStatus`, `TERMINAL_PLAN_STATUSES`, `GraphMutationPlanRecord` (its fields, `validate_prepared`, and `is_expired`) |
@@ -108,7 +99,7 @@ The model also relies on `compare_and_apply` and `lookup_execution` of the atomi
 To see whether covered code changed since the sync commit:
 
 ```bash
-git diff --stat 55f096e80009b1a9ac6e1a333467ffd9baf991dd -- \
+git diff --stat 7f16d757502cdb6f015f34980f2daa51e0702bd0 -- \
   potpie/context-engine/src/potpie_context_engine/core/mutation_execution_service.py \
   potpie/context-engine/src/potpie_context_engine/core/mutation_state.py \
   potpie/context-engine/src/potpie_context_engine/core/workbench_service.py \

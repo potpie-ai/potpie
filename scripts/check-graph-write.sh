@@ -48,24 +48,6 @@ run_tlc() {
     "$SPEC_DIR/$module.tla"
 }
 
-# A recorded finding: the run must fail, and must fail on the named property.
-expect_finding() {
-  local module="$1" cfg="$2" property="$3" out code
-  set +e
-  out="$(run_tlc "$module" "$cfg" 2>&1)"
-  code=$?
-  set -e
-  printf '%s\n' "$out"
-  if [[ "$code" -eq 0 ]]; then
-    echo "$property passed in $cfg. The code now keeps this promise, or the model no longer describes it; update the model and this script." >&2
-    exit 1
-  fi
-  if ! grep -q "$property is violated" <<<"$out"; then
-    echo "$cfg failed for a reason other than $property" >&2
-    exit 1
-  fi
-}
-
 echo "== graph write contract (must pass) =="
 run_tlc GraphWrite GraphWrite.cfg
 
@@ -74,13 +56,4 @@ echo "== plan commit contract (must pass) =="
 run_tlc PlanCommit PlanCommit.cfg
 
 echo
-echo "== plan commit promise (must fail: a live commit is taken over as stale) =="
-expect_finding PlanCommit PlanCommitPromise.cfg FailedMeansNotLanded
-
-echo
-echo "== plan commit promise without takeover (must fail: the error row repeats) =="
-expect_finding PlanCommit PlanCommitPromiseNoTakeover.cfg FailedMeansNotLanded
-
-echo
-echo "contracts passed. known finding reproduced:"
-echo "  GraphWorkbenchService.commit can store a plan as conflict or expired, and tell its caller that nothing was applied, after the plan's write landed."
+echo "contracts passed."
