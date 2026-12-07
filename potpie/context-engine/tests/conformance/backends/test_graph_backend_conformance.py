@@ -21,8 +21,8 @@ from potpie_context_engine.adapters.outbound.graph.backends import build_backend
 from potpie_context_engine.adapters.outbound.graph.inbox_stores.local_json import (
     LocalJsonGraphInboxStore,
 )
-from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-    LocalJsonGraphPlanStore,
+from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+    LocalSqliteGraphPlanStore,
 )
 from potpie_context_engine.core.context_events import EventRef
 from potpie_context_engine.core.errors import CapabilityNotImplemented
@@ -169,7 +169,7 @@ def test_workbench_commands_conform_on_runnable_backends(
     backend = _build(profile, tmp_path / "backend", monkeypatch)
     workbench = GraphWorkbenchService(
         backend=backend,
-        plan_store=LocalJsonGraphPlanStore(home=tmp_path / "workbench"),
+        plan_store=LocalSqliteGraphPlanStore(home=tmp_path / "workbench"),
         inbox_store=LocalJsonGraphInboxStore(home=tmp_path / "workbench"),
     )
 
@@ -307,7 +307,7 @@ def test_retracted_claim_can_be_reasserted(profile, tmp_path, monkeypatch):
     backend = _build(profile, tmp_path / "backend", monkeypatch)
     workbench = GraphWorkbenchService(
         backend=backend,
-        plan_store=LocalJsonGraphPlanStore(home=tmp_path / "workbench"),
+        plan_store=LocalSqliteGraphPlanStore(home=tmp_path / "workbench"),
         inbox_store=LocalJsonGraphInboxStore(home=tmp_path / "workbench"),
     )
 
@@ -362,7 +362,7 @@ def test_reasserted_claim_carries_no_stale_invalidation_metadata(
     backend = _build(profile, tmp_path / "backend", monkeypatch)
     workbench = GraphWorkbenchService(
         backend=backend,
-        plan_store=LocalJsonGraphPlanStore(home=tmp_path / "workbench"),
+        plan_store=LocalSqliteGraphPlanStore(home=tmp_path / "workbench"),
         inbox_store=LocalJsonGraphInboxStore(home=tmp_path / "workbench"),
     )
     for payload in (_semantic_payload(), _retract_payload(), _semantic_payload()):

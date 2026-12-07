@@ -268,8 +268,10 @@ receipt. Skills always commit with `--verify`.
 `GraphMutationPlanStatus` (`domain/graph_plans.py`): `validated`, `invalid`, `conflict`,
 `review_required`, `approved`, `committed`, `expired`, `abandoned`, `error`.
 `TERMINAL_PLAN_STATUSES` blocks re-commit. Plans persist in
-`adapters/outbound/graph/plan_stores/local_json.py` (`~/.potpie/graph_plans.json`, atomic
-tmp-replace, keyed pot → plan_id).
+`adapters/outbound/graph/plan_stores/local_sqlite.py` (`~/.potpie/graph_plans.sqlite`, one
+row per plan keyed by pot and plan_id, with a unique permanent idempotency reservation per
+pot). Its first open imports a former `graph_plans.json` and renames that file to
+`graph_plans.json.migrated`.
 
 ### 5.2 Optimistic concurrency and receipts
 

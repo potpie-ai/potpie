@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
-from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 
@@ -13,8 +14,8 @@ from potpie_context_engine.adapters.outbound.graph import _local_json_atomic as 
 from potpie_context_engine.adapters.outbound.graph.backends.in_memory_backend import (
     InMemoryGraphBackend,
 )
-from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-    LocalJsonGraphPlanStore,
+from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+    LocalSqliteGraphPlanStore,
 )
 from potpie_context_engine.core.mutation_execution import MutationPersistenceError
 from potpie_context_engine.core.mutation_plan_store import InMemoryGraphPlanStore
@@ -25,7 +26,7 @@ from potpie_context_engine.core.workbench_service import GraphWorkbenchService
 def test_datetime_payload_survives_reload_retry_and_commit(tmp_path, persisted_input):
     backend = InMemoryGraphBackend()
     workbench = GraphWorkbenchService(
-        backend=backend, plan_store=LocalJsonGraphPlanStore(tmp_path)
+        backend=backend, plan_store=LocalSqliteGraphPlanStore(tmp_path)
     )
     payload = {
         "idempotency_key": "datetime-request",
@@ -43,7 +44,7 @@ def test_datetime_payload_survives_reload_retry_and_commit(tmp_path, persisted_i
         ],
     }
     proposal = workbench.propose(payload, pot_id="p")
-    store = LocalJsonGraphPlanStore(tmp_path)
+    store = LocalSqliteGraphPlanStore(tmp_path)
     record = store.get(pot_id="p", plan_id=proposal.plan_id)
     assert (
         record.original_payload["operations"][0]["valid_from"]
@@ -62,7 +63,7 @@ def test_datetime_payload_survives_reload_retry_and_commit(tmp_path, persisted_i
     assert backend.mutation.current_version("p") == 1
 
 
-def _proposal(store):
+def _proposal(store, pot_id="p"):
     workbench = GraphWorkbenchService(backend=InMemoryGraphBackend(), plan_store=store)
     proposal = workbench.propose(
         {
@@ -74,29 +75,37 @@ def _proposal(store):
                 }
             ],
         },
-        pot_id="p",
+        pot_id=pot_id,
     )
-    return store.get(pot_id="p", plan_id=proposal.plan_id)
+    return store.get(pot_id=pot_id, plan_id=proposal.plan_id)
 
 
-@pytest.mark.parametrize(
-    "payload",
-    [
-        "{",
-        "[]",
-        "null",
-        '{"plans":null}',
-        '{"plans":{"p":[]}}',
-        '{"plans":{"p":{"bad":null}}}',
-        '{"plans":{},"plans":{}}',
-        '{"schema_version":99,"plans":{}}',
-    ],
-)
-def test_corrupt_plan_store_fails_closed_without_overwriting(tmp_path, payload):
-    store = LocalJsonGraphPlanStore(tmp_path)
-    record = _proposal(store)
-    store._path.write_text(payload)
-    original = store._path.read_bytes()
+def _not_a_database(path):
+    path.write_bytes(b"not a sqlite database\n" * 200)
+
+
+def _future_schema(path):
+    # Closed, so the change is checkpointed into the file before it is read.
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("PRAGMA user_version=99")
+        conn.commit()
+
+
+def _missing_table(path):
+    # Closed, so the change is checkpointed into the file before it is read.
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("DROP TABLE plans")
+        conn.commit()
+
+
+@pytest.mark.parametrize("corrupt", [_not_a_database, _future_schema, _missing_table])
+def test_corrupt_plan_store_fails_closed_without_overwriting(tmp_path, corrupt):
+    record = _proposal(LocalSqliteGraphPlanStore(tmp_path))
+    path = tmp_path / "graph_plans.sqlite"
+    corrupt(path)
+    original = path.read_bytes()
+    # A new process opens the damaged file.
+    store = LocalSqliteGraphPlanStore(tmp_path)
     operations = [
         lambda: store.get(pot_id="p", plan_id=record.plan_id),
         lambda: store.list(pot_id="p"),
@@ -110,7 +119,7 @@ def test_corrupt_plan_store_fails_closed_without_overwriting(tmp_path, payload):
     for operation in operations:
         with pytest.raises(MutationPersistenceError):
             operation()
-        assert store._path.read_bytes() == original
+        assert path.read_bytes() == original
 
 
 @pytest.mark.parametrize(
@@ -129,28 +138,29 @@ def test_corrupt_plan_store_fails_closed_without_overwriting(tmp_path, payload):
     ],
 )
 def test_invalid_record_is_never_silently_dropped(tmp_path, field, value):
-    store = LocalJsonGraphPlanStore(tmp_path)
+    store = LocalSqliteGraphPlanStore(tmp_path)
     record = _proposal(store)
-    data = json.loads(store._path.read_text())
-    data["plans"]["p"][record.plan_id][field] = value
-    store._path.write_text(json.dumps(data))
-    before = store._path.read_bytes()
+    with sqlite3.connect(store._path) as conn:
+        data = json.loads(conn.execute("SELECT record FROM plans").fetchone()[0])
+        data[field] = value
+        conn.execute("UPDATE plans SET record=?", (json.dumps(data),))
+        before = conn.execute("SELECT * FROM plans").fetchall()
     with pytest.raises(MutationPersistenceError):
         store.get(pot_id="p", plan_id=record.plan_id)
-    assert store._path.read_bytes() == before
+    with pytest.raises(MutationPersistenceError):
+        store.list(pot_id="p")
+    with sqlite3.connect(store._path) as conn:
+        assert conn.execute("SELECT * FROM plans").fetchall() == before
 
 
 def test_unreadable_store_is_not_absence(tmp_path, monkeypatch):
-    store = LocalJsonGraphPlanStore(tmp_path)
+    store = LocalSqliteGraphPlanStore(tmp_path)
     record = _proposal(store)
-    original = Path.read_text
 
-    def denied(path, *args, **kwargs):
-        if path == store._path:
-            raise PermissionError("denied")
-        return original(path, *args, **kwargs)
+    def denied(*_args, **_kwargs):
+        raise sqlite3.OperationalError("unable to open database file")
 
-    monkeypatch.setattr(Path, "read_text", denied)
+    monkeypatch.setattr(sqlite3, "connect", denied)
     with pytest.raises(MutationPersistenceError, match="unreadable"):
         store.save(record)
 
@@ -231,16 +241,95 @@ def test_abrupt_process_exit_after_reservation_preserves_request_identity(tmp_pa
 import os, sys
 from pathlib import Path
 from potpie_context_engine.adapters.outbound.graph.backends.in_memory_backend import InMemoryGraphBackend
-from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import LocalJsonGraphPlanStore
+from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import LocalSqliteGraphPlanStore
 from potpie_context_engine.core.workbench_service import GraphWorkbenchService
-store=LocalJsonGraphPlanStore(Path(sys.argv[1]))
+store=LocalSqliteGraphPlanStore(Path(sys.argv[1]))
 wb=GraphWorkbenchService(backend=InMemoryGraphBackend(),plan_store=store)
 wb.propose({'idempotency_key':'reserved','operations':[{'op':'upsert_entity','subject':{'key':'service:a','type':'Service'}}]},pot_id='p')
 os._exit(23)
 """
     child = subprocess.run([sys.executable, "-c", script, str(tmp_path)], timeout=20)
     assert child.returncode == 23
-    store = LocalJsonGraphPlanStore(tmp_path)
+    store = LocalSqliteGraphPlanStore(tmp_path)
     prior = store.list(pot_id="p")[0]
     retry = _proposal(store)
     assert retry == prior
+
+
+def test_json_plan_store_is_imported_once_and_kept_aside(tmp_path):
+    proposed = _proposal(InMemoryGraphPlanStore())
+    other_pot = _proposal(InMemoryGraphPlanStore(), pot_id="q")
+    legacy = {
+        "schema_version": 1,
+        "plans": {
+            "p": {proposed.plan_id: proposed.to_dict()},
+            "q": {other_pot.plan_id: other_pot.to_dict()},
+        },
+    }
+    (tmp_path / "graph_plans.json").write_text(json.dumps(legacy))
+
+    store = LocalSqliteGraphPlanStore(tmp_path)
+    assert store.get(pot_id="p", plan_id=proposed.plan_id) == proposed
+    assert store.get_reservation(pot_id="p", idempotency_key="reserved") == proposed
+    assert store.get_reservation(pot_id="q", idempotency_key="reserved") == other_pot
+    assert store.list(pot_id="q") == (other_pot,)
+    assert not (tmp_path / "graph_plans.json").exists()
+    assert json.loads((tmp_path / "graph_plans.json.migrated").read_text()) == legacy
+
+    # A JSON store that reappears later is not imported again.
+    (tmp_path / "graph_plans.json").write_text(
+        json.dumps({"schema_version": 1, "plans": {}})
+    )
+    assert LocalSqliteGraphPlanStore(tmp_path).list(pot_id="q") == (other_pot,)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "{",
+        "[]",
+        "null",
+        '{"schema_version":1,"plans":null}',
+        '{"schema_version":1,"plans":{"p":[]}}',
+        '{"schema_version":1,"plans":{"p":{"bad":null}}}',
+        '{"schema_version":1,"plans":{},"plans":{}}',
+        '{"schema_version":99,"plans":{}}',
+    ],
+)
+def test_invalid_json_plan_store_blocks_the_import(tmp_path, payload):
+    legacy = tmp_path / "graph_plans.json"
+    legacy.write_text(payload)
+    with pytest.raises(MutationPersistenceError):
+        LocalSqliteGraphPlanStore(tmp_path).list(pot_id="p")
+    assert legacy.read_text() == payload
+    assert not (tmp_path / "graph_plans.json.migrated").exists()
+    with sqlite3.connect(tmp_path / "graph_plans.sqlite") as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
+
+
+def test_stored_plan_with_a_duplicated_key_is_invalid(tmp_path):
+    store = LocalSqliteGraphPlanStore(tmp_path)
+    record = _proposal(store)
+    with sqlite3.connect(store._path) as conn:
+        (raw,) = conn.execute("SELECT record FROM plans").fetchone()
+        # A lenient parser keeps the last value, which here is the valid one.
+        conn.execute("UPDATE plans SET record=?", ('{"status":"bogus",' + raw[1:],))
+    with pytest.raises(MutationPersistenceError, match="duplicate storage key"):
+        store.get(pot_id="p", plan_id=record.plan_id)
+
+
+def test_every_connection_requests_full_sync(tmp_path, monkeypatch):
+    statements = []
+    connect = sqlite3.connect
+
+    def tracing(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    store = LocalSqliteGraphPlanStore(tmp_path)
+    store.list(pot_id="p")
+    monkeypatch.setattr(sqlite3, "connect", tracing)
+    store.list(pot_id="p")
+    store.list(pot_id="p")
+    assert statements.count("PRAGMA synchronous=FULL") == 2

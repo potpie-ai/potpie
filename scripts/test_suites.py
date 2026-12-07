@@ -50,7 +50,7 @@ WINDOWS_ENGINE = (
     "test_mutation_apply_once.py::test_embedded_concurrent_processes_share_one_durable_receipt",
     "test_graph_workbench_plans.py::test_embedded_competing_processes_atomically_compare_and_apply",
     "test_graph_workbench_plans.py::test_idempotency_key_different_bodies_race_atomically_across_processes",
-    "test_graph_workbench_plans.py::test_local_json_plan_store_compare_and_set_is_process_safe",
+    "test_graph_workbench_plans.py::test_local_sqlite_plan_store_compare_and_set_is_process_safe",
 )
 
 

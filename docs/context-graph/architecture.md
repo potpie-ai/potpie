@@ -341,7 +341,7 @@ ports.
 | `apply_plan.py` | `apply_mutation_batch` — the **single async write door** (high-level below; full flow in [writing.md](./writing.md)). |
 | `writer_port.py` | `GraphWriterPort` — the narrow async mutation surface (`ensure_indexes`, 4 verbs, `reset_pot`), implemented by `Neo4jGraphWriter` and `FalkorDBGraphWriter`. Storage-internal; services depend on `GraphBackend`/`GraphMutationPort`, not this. |
 | `in_memory_reader.py` | `InMemoryClaimQueryStore` — full filter semantics; `match_mode` = `vector` (embedder cosine over `fact_embedding`) or `lexical` (token overlap). |
-| `plan_stores/local_json.py`, `inbox_stores/local_json.py` | JSON workbench stores (plans, inbox) under the Potpie home. |
+| `plan_stores/local_sqlite.py`, `inbox_stores/local_json.py` | Workbench stores under the Potpie home: plans in SQLite, the inbox in JSON. |
 
 `FalkorDBGraphProvider` memoizes **one** graph handle so the Falkor reader and
 writer share a single embedded instance.

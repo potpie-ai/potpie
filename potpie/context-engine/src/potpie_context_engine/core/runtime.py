@@ -361,6 +361,16 @@ class _PlanStoreBridge(_StoreBridge):
         self._require_reservation()
         return await self._bridge.call_async("reserve_idempotency", *args, **kwargs)
 
+    def __getattr__(self, name: str) -> Any:
+        # Expose the target's keyed reservation lookup only when it has one,
+        # so callers fall back to listing for stores without it.
+        if name == "get_reservation" and any(
+            callable(getattr(self._bridge._target, candidate, None))
+            for candidate in ("get_reservation", "get_reservation_async")
+        ):
+            return lambda **kwargs: self._bridge.call("get_reservation", **kwargs)
+        raise AttributeError(name)
+
     def _require_reservation(self) -> None:
         if not any(
             callable(getattr(self._bridge._target, name, None))
