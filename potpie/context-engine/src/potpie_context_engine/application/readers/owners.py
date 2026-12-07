@@ -106,15 +106,8 @@ class OwnersReader:
         # query MEMBER_OF for owner kinds that are actually present.
         person_keys = tuple(key for key in owner_keys if key.startswith("person:"))
         team_keys = tuple(key for key in owner_keys if key.startswith("team:"))
-        member_of = {
-            "pot_id": req.pot_id,
-            "predicate_in": ("MEMBER_OF",),
-            "include_invalidated": req.include_invalidated,
-            "as_of": req.as_of,
-            "source_ref_in": req.source_refs,
-            "subgraph_not_in": EXCLUDE_KNOWLEDGE_SUBGRAPH,
-            "limit": max(req.max_items * 8, 64),
-        }
+        # Expansion is structural: no fact_query, so a vector backend cannot prune it.
+        member_of = {**base, "predicate_in": ("MEMBER_OF",), "fact_query": None}
         if person_keys:
             rows.extend(
                 self.claim_query.find_claims(
