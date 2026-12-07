@@ -1,4 +1,4 @@
-use crate::fff_search::{
+use crate::code::fff_search::{
     self, build_workspace_index as build_workspace_index_rs, FffSearchError, WorkspaceIndex,
 };
 use pyo3::exceptions::PyRuntimeError;

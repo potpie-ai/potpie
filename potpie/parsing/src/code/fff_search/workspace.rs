@@ -1,9 +1,9 @@
-use crate::fff_search::{
+use super::{
     build_content_index, build_file_index, ContentIndex, FffSearchError, FileIndex,
     IndexedFileContent,
 };
-use crate::file_type::{is_known_binary_extension, sample_is_binary};
-use potpie_parsing::workspace_files;
+use crate::code::file_type::{is_known_binary_extension, sample_is_binary};
+use crate::workspace::workspace_files;
 use std::fs;
 use std::path::Path;
 
@@ -32,20 +32,12 @@ impl WorkspaceIndex {
         &self.content_index
     }
 
-    pub fn search_files(
-        &self,
-        query: &str,
-        limit: usize,
-    ) -> Vec<crate::fff_search::FileSearchResult> {
-        crate::fff_search::search_files(self.file_index(), query, limit)
+    pub fn search_files(&self, query: &str, limit: usize) -> Vec<super::FileSearchResult> {
+        super::search_files(self.file_index(), query, limit)
     }
 
-    pub fn search_content(
-        &self,
-        query: &str,
-        limit: usize,
-    ) -> Vec<crate::fff_search::ContentSearchResult> {
-        crate::fff_search::search_content(self.content_index(), query, limit)
+    pub fn search_content(&self, query: &str, limit: usize) -> Vec<super::ContentSearchResult> {
+        super::search_content(self.content_index(), query, limit)
     }
 }
 

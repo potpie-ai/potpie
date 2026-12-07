@@ -7,8 +7,8 @@ use quick_xml::{Reader, XmlVersion};
 use sha2::{Digest, Sha256};
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
-use crate::staging::{Citation, StagedDocument};
-use crate::{markdown, ParseError};
+use super::staging::{Citation, StagedDocument};
+use super::{markdown, ParseError};
 
 const MAX_SLIDES: usize = 2_000;
 const MAX_PART_BYTES: u64 = 64 * 1024 * 1024;
@@ -17,7 +17,7 @@ pub(crate) fn stage(bytes: &[u8], output: &mut StagedDocument) -> Result<(), Par
     let marker = format!("PotpieSlideBoundary{:x}N", Sha256::digest(bytes));
     let (annotated, expected) = annotate(bytes, &marker)?;
     let text = anydoc::to_markdown_bytes(&annotated, anydoc::Format::Pptx)
-        .map_err(crate::office::convert_error)?;
+        .map_err(super::office::convert_error)?;
     let mut boundaries = Vec::new();
     let mut seen = HashSet::new();
     let mut offset = 0;
@@ -118,7 +118,7 @@ fn annotate(bytes: &[u8], marker: &str) -> Result<(Vec<u8>, usize), ParseError> 
         .finish()
         .map_err(|_| ParseError::Malformed)?
         .into_inner();
-    if patched.len() as u64 > crate::MAX_SOURCE_BYTES {
+    if patched.len() as u64 > super::MAX_SOURCE_BYTES {
         return Err(ParseError::SourceTooLarge);
     }
     Ok((patched, expected))

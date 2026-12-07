@@ -1,6 +1,5 @@
 pub mod content_index;
 pub mod file_index;
-pub mod python;
 mod types;
 pub mod workspace;
 

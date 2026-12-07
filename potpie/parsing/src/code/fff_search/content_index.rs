@@ -1,4 +1,4 @@
-use crate::fff_search::{ContentIndex, ContentSearchResult, IndexedFileContent};
+use super::{ContentIndex, ContentSearchResult, IndexedFileContent};
 
 pub fn build_content_index(files: Vec<IndexedFileContent>) -> ContentIndex {
     ContentIndex { files }

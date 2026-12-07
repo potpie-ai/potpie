@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use crate::{html, markdown, staging::Citation, utf8, ParseError};
+use super::{html, markdown, staging::Citation, utf8, ParseError};
 
 const MAX_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BLOCK_DEPTH: usize = 64;
@@ -22,7 +22,7 @@ pub fn payload_sections(
             let snippet: String = body.trim().chars().take(chars).collect();
             if !snippet.is_empty() {
                 remaining -= snippet.chars().count();
-                snippets.push((title.chars().take(crate::LABEL_CHARS).collect(), snippet));
+                snippets.push((title.chars().take(super::LABEL_CHARS).collect(), snippet));
             }
         }
         Ok(())
@@ -44,8 +44,8 @@ pub(crate) fn payload_markup(
             Ok(("confluence", html::to_markdown(utf8(data)?)?))
         }
         "text/html" => Ok(("html", html::to_markdown(utf8(data)?)?)),
-        "text/markdown" => Ok(("markdown", crate::source_text(data)?.into_owned())),
-        "text/plain" => Ok(("text", crate::source_text(data)?.into_owned())),
+        "text/markdown" => Ok(("markdown", super::source_text(data)?.into_owned())),
+        "text/plain" => Ok(("text", super::source_text(data)?.into_owned())),
         _ => Err(ParseError::UnsupportedFormat),
     }
 }

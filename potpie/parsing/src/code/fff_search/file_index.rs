@@ -1,4 +1,4 @@
-use crate::fff_search::{FileIndex, FileSearchResult};
+use super::{FileIndex, FileSearchResult};
 use std::collections::HashMap;
 
 pub fn build_file_index(paths: Vec<String>) -> FileIndex {

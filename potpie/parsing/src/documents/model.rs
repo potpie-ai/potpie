@@ -6,9 +6,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 #[cfg(feature = "documents")]
-use crate::source_spans::SourceSpans;
-use crate::staging::{Citation, StagedDocument, MAX_STAGED_BYTES};
-use crate::{
+use super::source_spans::SourceSpans;
+use super::staging::{Citation, StagedDocument, MAX_STAGED_BYTES};
+use super::{
     parse_bytes_to_directory, read_local_file, ParseError, ParseOptions, ParseReceipt,
     MAX_PDF_PAGES, MAX_SOURCE_BYTES,
 };
@@ -52,7 +52,7 @@ impl ParsedDocument {
     }
 
     pub fn write_directory(&self, output: &Path) -> Result<(), ParseError> {
-        crate::staging::write_file_map(output, &self.files)
+        super::staging::write_file_map(output, &self.files)
     }
 
     /// Apply the plugin's origin while retaining the complete parsed content.
@@ -123,13 +123,13 @@ pub fn parse_path_with_spans(
     let bytes = read_local_file(source)?;
     let directory = tempfile::tempdir().map_err(ParseError::Write)?;
     let output = directory.path().join("document");
-    let mut prepared = crate::prepare_bytes(source, &bytes, &output, options, true)?;
+    let mut prepared = super::prepare_bytes(source, &bytes, &output, options, true)?;
     let spans = prepared.staging.take_source_spans();
     let dimensions = std::mem::take(&mut prepared.pdf_dimensions);
     let mut parsed = load_generated(&output, prepared.publish(None)?)?;
     parsed.source_spans = spans;
     if parsed.source_kind == "pdf" {
-        parsed.source_spans = crate::source_spans::pdf_spans(&bytes, &parsed.files, &dimensions)?;
+        parsed.source_spans = super::source_spans::pdf_spans(&bytes, &parsed.files, &dimensions)?;
     }
     Ok(parsed)
 }
@@ -151,14 +151,14 @@ pub fn parse_payload(
     media_type: &str,
     source_ref: &str,
 ) -> Result<ParsedDocument, ParseError> {
-    let (source_kind, markup) = crate::connectors::payload_markup(data, media_type)?;
+    let (source_kind, markup) = super::connectors::payload_markup(data, media_type)?;
     let directory = tempfile::tempdir().map_err(ParseError::Write)?;
     let output = directory.path().join("document");
     let mut staged = StagedDocument::new(&output, source_kind)?;
     match source_kind {
         "text" => staged.add_section("body", "Body", &markup, Citation::Line(1), &[])?,
-        "markdown" => crate::markdown::stage(&markup, &mut staged, Citation::Line(1))?,
-        _ => crate::markdown::stage(&markup, &mut staged, Citation::Section)?,
+        "markdown" => super::markdown::stage(&markup, &mut staged, Citation::Line(1))?,
+        _ => super::markdown::stage(&markup, &mut staged, Citation::Section)?,
     }
     let receipt = staged.publish(Vec::new(), Some(source_ref.to_owned()))?;
     load_generated(&output, receipt)
@@ -285,7 +285,7 @@ pub fn read_dir(path: &Path) -> Result<ParsedDocument, ParseError> {
     if !path.symlink_metadata().map_err(ParseError::Read)?.is_dir() {
         return Err(ParseError::Malformed);
     }
-    let manifest = crate::read_local_file(&path.join("meta.json"))?;
+    let manifest = super::read_local_file(&path.join("meta.json"))?;
     let parsed: Value = serde_json::from_slice(&manifest).map_err(ParseError::Manifest)?;
     let sections = parsed["sections"]
         .as_array()
@@ -327,13 +327,13 @@ pub fn read_dir(path: &Path) -> Result<ParsedDocument, ParseError> {
             if files.contains_key(&name) {
                 return Err(ParseError::Malformed);
             }
-            let text = crate::read_local_file(&path.join(&name))?;
+            let text = super::read_local_file(&path.join(&name))?;
             bytes += text.len() as u64;
             if bytes > MAX_SOURCE_BYTES {
                 return Err(ParseError::StagingTooLarge);
             }
             let text = String::from_utf8(text).map_err(|_| ParseError::InvalidText)?;
-            if text.chars().take(crate::MAX_CHARS + 1).count() > crate::MAX_CHARS {
+            if text.chars().take(super::MAX_CHARS + 1).count() > super::MAX_CHARS {
                 return Err(ParseError::LimitExceeded("8,000 characters per chunk"));
             }
             files.insert(name, text);

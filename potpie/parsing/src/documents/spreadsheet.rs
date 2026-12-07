@@ -1,11 +1,11 @@
 use std::fmt::Write as _;
 use std::ops::Range;
 
-use crate::staging::{Citation, StagedDocument};
-use crate::{Format, ParseError, TARGET_CHARS};
+use super::staging::{Citation, StagedDocument};
+use super::{Format, ParseError, TARGET_CHARS};
 
 #[cfg(feature = "documents")]
-use crate::source_spans::{SourceLocation, SourceRange};
+use super::source_spans::{SourceLocation, SourceRange};
 #[cfg(feature = "documents")]
 use calamine::{Data, DataRef, ExcelDateTime};
 #[cfg(feature = "documents")]

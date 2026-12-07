@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
-use crate::staging::{Citation, StagedDocument};
-use crate::ParseError;
+use super::staging::{Citation, StagedDocument};
+use super::ParseError;
 
 pub(crate) struct Block<'a> {
     pub range: std::ops::Range<usize>,

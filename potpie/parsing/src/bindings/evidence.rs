@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::tag_extract::{definition_tags, filename_to_lang};
+use crate::code::tag_extract::{definition_tags, filename_to_lang};
+use crate::{documents, workspace};
 
 #[pyclass(frozen, module = "parsing.parsing_rs")]
 pub struct Symbol {
@@ -21,12 +22,12 @@ pub struct Symbol {
     end_line: u32,
 }
 
-fn symbols(path: &Path, display: String) -> Result<Vec<Symbol>, potpie_parsing::ParseError> {
+fn symbols(path: &Path, display: String) -> Result<Vec<Symbol>, documents::ParseError> {
     let Some(language) = filename_to_lang(&display) else {
         return Ok(Vec::new());
     };
-    let bytes = potpie_parsing::read_local_file(path)?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| potpie_parsing::ParseError::InvalidText)?;
+    let bytes = documents::read_local_file(path)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| documents::ParseError::InvalidText)?;
     let mut items: Vec<_> = definition_tags(&display, text)
         .into_iter()
         .map(|tag| Symbol {
@@ -62,7 +63,7 @@ pub fn find_symbols(
 ) -> PyResult<Vec<Symbol>> {
     py.detach(|| {
         let needle = query.to_lowercase();
-        let paths = potpie_parsing::workspace_files(&root)
+        let paths = workspace::workspace_files(&root)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         Ok(paths
             .into_iter()
@@ -88,11 +89,11 @@ pub fn find_symbols(
 #[pyfunction]
 pub fn discover_documents(py: Python<'_>, root: PathBuf, limit: usize) -> PyResult<Vec<String>> {
     py.detach(|| {
-        let paths = potpie_parsing::workspace_files(&root)
+        let paths = workspace::workspace_files(&root)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         Ok(paths
             .into_iter()
-            .filter(|path| potpie_parsing::is_document_path(path))
+            .filter(|path| documents::is_document_path(path))
             .filter_map(|path| {
                 Some(
                     path.strip_prefix(&root)

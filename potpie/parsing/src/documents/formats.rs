@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::ParseError;
+use super::ParseError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Format {
@@ -163,7 +163,7 @@ fn sniff(bytes: &[u8]) -> Result<Option<Format>, ParseError> {
     let looks_like_ole = bytes.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1");
     if looks_like_ole {
         #[cfg(feature = "documents")]
-        return crate::office::detect_legacy_container(bytes).map(Some);
+        return super::office::detect_legacy_container(bytes).map(Some);
         #[cfg(not(feature = "documents"))]
         return Err(ParseError::UnsupportedFormat);
     }
@@ -173,7 +173,7 @@ fn sniff(bytes: &[u8]) -> Result<Option<Format>, ParseError> {
             return Ok(Some(Format::Pdf));
         }
         if looks_like_zip {
-            return crate::office::detect(bytes).map(Some);
+            return super::office::detect(bytes).map(Some);
         }
         if matches!(anydoc::Format::from_bytes(bytes), Some(anydoc::Format::Rtf)) {
             return Ok(Some(Format::Rtf));

@@ -4,7 +4,7 @@ Extract code graphs from repositories and stage local documents for Potpie.
 
 ## Documents
 
-The Rust document crate supports Markdown, UTF-8 plain text, local HTML, CSV,
+The Rust document parser supports Markdown, UTF-8 plain text, local HTML, CSV,
 TSV, JSON Lines (`.jsonl` and `.ndjson`),
 PDF, DOC/DOCX, PPT/PPTX, XLS/XLSX/XLSB, OpenDocument (ODT, ODS, ODP), RTF, and EPUB.
 The commands below use the standard resource format. PDF chunks carry a
@@ -159,4 +159,4 @@ print([(r.path, r.score) for r in index.search_files("auth", 5)])
 ```
 
 This is lexical, in-memory search only. It intentionally does not do semantic matching.
-Pre-sandbox `list_files` behavior (`potpie/parsing/src/git.rs`) is unchanged.
+Pre-sandbox `list_files` behavior (`potpie/parsing/src/code/git.rs`) is unchanged.

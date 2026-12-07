@@ -1,9 +1,11 @@
 use std::path::{Path, PathBuf};
 
-use ignore::{Error, WalkBuilder};
+use ignore::WalkBuilder;
+
+pub use ignore::Error as WorkspaceWalkError;
 
 /// Enumerate regular workspace files under one ignore policy, reporting traversal errors.
-pub fn workspace_files(root: &Path) -> Result<Vec<PathBuf>, Error> {
+pub fn workspace_files(root: &Path) -> Result<Vec<PathBuf>, WorkspaceWalkError> {
     let mut paths = Vec::new();
     for entry in WalkBuilder::new(root)
         .hidden(false)

@@ -7,10 +7,10 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-use crate::markdown::{Block, Framing};
+use super::markdown::{Block, Framing};
 #[cfg(feature = "documents")]
-use crate::source_spans::{SourceRange, SourceSpans, MAX_SOURCE_SPANS};
-use crate::{ParseError, ParseReceipt, LABEL_CHARS, MAX_CHARS, TARGET_CHARS};
+use super::source_spans::{SourceRange, SourceSpans, MAX_SOURCE_SPANS};
+use super::{ParseError, ParseReceipt, LABEL_CHARS, MAX_CHARS, TARGET_CHARS};
 
 pub(crate) const MAX_STAGED_BYTES: usize = 64 * 1024 * 1024;
 

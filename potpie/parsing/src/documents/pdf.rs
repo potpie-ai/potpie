@@ -4,8 +4,8 @@ use lopdf::xref::XrefEntry;
 use lopdf::{Document, LoadOptions, Object, ObjectId};
 use pdf_inspector::{detect_pdf_mem, extract_pages_markdown_mem, PdfError, OCR_REASON_NO_TEXT};
 
-use crate::staging::{Citation, StagedDocument};
-use crate::{markdown, pdf_columns, ParseError, ParseOptions, MAX_PDF_PAGES};
+use super::staging::{Citation, StagedDocument};
+use super::{markdown, pdf_columns, ParseError, ParseOptions, MAX_PDF_PAGES};
 
 const MAX_LAYOUT_CACHE_BYTES: usize = 1024 * 1024;
 const MAX_LAYOUT_CACHE_OBJECTS: usize = 4_096;

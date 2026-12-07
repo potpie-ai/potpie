@@ -17,11 +17,6 @@ mod presentation;
 mod source_spans;
 mod spreadsheet;
 mod staging;
-mod walk;
-
-pub use ignore::Error as WorkspaceWalkError;
-pub use walk::workspace_files;
-
 pub use connectors::payload_sections;
 use formats::Format;
 pub use formats::{formats, is_document_path};

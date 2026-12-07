@@ -1,5 +1,5 @@
-use crate::file_type::{is_known_binary_extension, sample_is_binary};
-use potpie_parsing::{workspace_files, WorkspaceWalkError};
+use super::file_type::{is_known_binary_extension, sample_is_binary};
+use crate::workspace::{workspace_files, WorkspaceWalkError};
 use rayon::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};

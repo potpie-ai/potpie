@@ -1,6 +1,6 @@
 use scraper::{ElementRef, Html, Selector};
 
-use crate::{markdown, ParseError};
+use super::{markdown, ParseError};
 
 const MAX_HTML_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DEPTH: usize = 128;

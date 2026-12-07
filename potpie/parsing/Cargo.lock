@@ -1204,14 +1204,27 @@ dependencies = [
 name = "parsing_rs"
 version = "0.3.0"
 dependencies = [
+ "anydoc",
+ "calamine",
+ "cfb 0.14.0",
+ "csv",
  "env_logger",
+ "ignore",
  "log",
+ "lopdf",
  "memmap2",
+ "pdf-inspector",
  "percent-encoding",
- "potpie-parsing",
+ "pulldown-cmark",
  "pyo3",
+ "quick-xml 0.41.0",
  "rayon",
  "regex",
+ "rustix",
+ "scraper",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "streaming-iterator",
  "tempfile",
  "tree-sitter",
@@ -1234,6 +1247,8 @@ dependencies = [
  "url",
  "wait-timeout",
  "walkdir",
+ "windows-sys",
+ "zip",
 ]
 
 [[package]]
@@ -1342,30 +1357,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0103b1cef7ec0cf76490e969665504990193874ea05c85ff9bab8b911d0a0564"
 dependencies = [
  "zerovec",
-]
-
-[[package]]
-name = "potpie-parsing"
-version = "0.3.0"
-dependencies = [
- "anydoc",
- "calamine",
- "cfb 0.14.0",
- "csv",
- "ignore",
- "lopdf",
- "pdf-inspector",
- "percent-encoding",
- "pulldown-cmark",
- "quick-xml 0.41.0",
- "rustix",
- "scraper",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "windows-sys",
- "zip",
 ]
 
 [[package]]

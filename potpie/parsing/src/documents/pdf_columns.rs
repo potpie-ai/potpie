@@ -420,7 +420,7 @@ struct ColumnSource {
 
 impl ColumnSource {
     fn load(bytes: &[u8], document: Option<Document>) -> Option<Self> {
-        let document = document.or_else(|| crate::pdf::load_bounded(bytes).ok())?;
+        let document = document.or_else(|| super::pdf::load_bounded(bytes).ok())?;
         if document.is_encrypted() || document.catalog().ok()?.has(b"StructTreeRoot") {
             return None;
         }

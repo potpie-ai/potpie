@@ -1,37 +1,48 @@
-[workspace]
-members = ["crates/potpie-parsing"]
-resolver = "2"
-
 [package]
 name = "parsing_rs"
 version = "0.3.0"
 edition = "2021"
 rust-version = "1.89"
+license = "Apache-2.0"
 
 [lib]
 name = "parsing_rs"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["extension-module"]
+default = ["documents", "extension-module"]
+documents = ["dep:anydoc", "dep:calamine", "dep:cfb", "dep:lopdf", "dep:pdf-inspector", "dep:quick-xml", "dep:zip"]
 extension-module = ["pyo3/extension-module"]
 
 [package.metadata.maturin]
 name = "parsing_rs"
 
 [dependencies]
-pyo3 = { version = "0.29.0" }
-potpie-parsing = { path = "crates/potpie-parsing", version = "0.3.0" }
-walkdir = "2"
-log = "0.4"
+anydoc = { version = "=0.2.5", optional = true }
+calamine = { version = "=0.39.0", default-features = false, optional = true }
+cfb = { version = "0.14", optional = true }
+csv = "1.4"
 env_logger = "0.11"
-rayon = "1.10"
-percent-encoding = "2"
-wait-timeout = "0.2"
-tempfile = "3"
+ignore = "0.4"
+log = "0.4"
+lopdf = { version = "=0.45.0", default-features = false, optional = true }
 memmap2 = "0.9"
+pdf-inspector = { version = "=1.27.1", default-features = false, optional = true }
+percent-encoding = "2"
+pulldown-cmark = { version = "0.13", default-features = false }
+pyo3 = { version = "0.29.0" }
+quick-xml = { version = "0.41", optional = true }
+rayon = "1.10"
 regex = "1"
+scraper = { version = "0.27", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
 url = "2"
+wait-timeout = "0.2"
+walkdir = "2"
+zip = { version = "9.5", default-features = false, features = ["deflate"], optional = true }
 
 tree-sitter = "0.26"
 streaming-iterator = "0.1"
@@ -51,3 +62,9 @@ tree-sitter-ocaml = "0.24"
 tree-sitter-elisp = "1.6"
 tree-sitter-elm = "5.9"
 tree-sitter-ql = "0.23"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

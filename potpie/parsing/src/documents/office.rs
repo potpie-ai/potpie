@@ -3,8 +3,8 @@ use std::io::{self, Cursor, Read};
 use anydoc::{ConvertError, Format as OfficeFormat};
 use zip::ZipArchive;
 
-use crate::staging::{Citation, StagedDocument};
-use crate::{markdown, Format, ParseError};
+use super::staging::{Citation, StagedDocument};
+use super::{markdown, Format, ParseError};
 
 const MAX_ZIP_ENTRIES: usize = 10_000;
 const MAX_ZIP_EXPANSION: u64 = 256 * 1024 * 1024;
@@ -86,7 +86,7 @@ pub(crate) fn stage(
 ) -> Result<(), ParseError> {
     let format = match format {
         Format::Docx => OfficeFormat::Docx,
-        Format::Pptx => return crate::presentation::stage(bytes, output),
+        Format::Pptx => return super::presentation::stage(bytes, output),
         Format::Epub => OfficeFormat::Epub,
         Format::Odt => OfficeFormat::Odt,
         Format::Ods => OfficeFormat::Ods,

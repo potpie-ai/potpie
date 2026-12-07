@@ -8,7 +8,7 @@ use pdf_inspector::{
 };
 use serde::Serialize;
 
-use crate::{pdf::PageDimensions, ParseError};
+use super::{pdf::PageDimensions, ParseError};
 
 pub(crate) const MAX_SOURCE_SPANS: usize = 100_000;
 const MAX_PAGE_RUNS: usize = 512;

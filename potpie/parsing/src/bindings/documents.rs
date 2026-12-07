@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 
+use crate::documents;
+
 pyo3::create_exception!(parsing_rs, ParsingError, PyException);
 
 #[pyclass(frozen, module = "parsing.parsing_rs")]
@@ -24,7 +26,7 @@ pub struct ParseReceipt {
 
 #[pyfunction]
 pub fn document_formats() -> Vec<&'static str> {
-    potpie_parsing::formats()
+    documents::formats()
 }
 
 #[pyfunction]
@@ -36,9 +38,9 @@ pub fn parse_to_directory(
     allow_degraded: bool,
     reference_resolver: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<ParseReceipt> {
-    let options = potpie_parsing::ParseOptions { allow_degraded };
+    let options = documents::ParseOptions { allow_degraded };
     let prepared = py
-        .detach(|| potpie_parsing::prepare_to_directory(&source, &output, options))
+        .detach(|| documents::prepare_to_directory(&source, &output, options))
         .map_err(|error| parse_error(py, error))?;
     publish(py, prepared, reference_resolver)
 }
@@ -53,17 +55,17 @@ pub fn parse_bytes_to_directory(
     allow_degraded: bool,
     reference_resolver: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<ParseReceipt> {
-    let options = potpie_parsing::ParseOptions { allow_degraded };
+    let options = documents::ParseOptions { allow_degraded };
     let bytes = data.as_bytes();
     let prepared = py
-        .detach(|| potpie_parsing::prepare_bytes_to_directory(&filename, bytes, &output, options))
+        .detach(|| documents::prepare_bytes_to_directory(&filename, bytes, &output, options))
         .map_err(|error| parse_error(py, error))?;
     publish(py, prepared, reference_resolver)
 }
 
 fn publish(
     py: Python<'_>,
-    prepared: potpie_parsing::PreparedDocument,
+    prepared: documents::PreparedDocument,
     reference_resolver: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<ParseReceipt> {
     let source_ref = match reference_resolver {
@@ -75,7 +77,7 @@ fn publish(
 
 fn receipt(
     py: Python<'_>,
-    result: Result<potpie_parsing::ParseReceipt, potpie_parsing::ParseError>,
+    result: Result<documents::ParseReceipt, documents::ParseError>,
 ) -> PyResult<ParseReceipt> {
     let receipt = match result {
         Ok(receipt) => receipt,
@@ -107,7 +109,7 @@ pub fn payload_sections(
     max_section_chars: usize,
 ) -> PyResult<Vec<(String, String)>> {
     let bytes = data.as_bytes();
-    py.detach(|| potpie_parsing::payload_sections(bytes, media_type, max_chars, max_section_chars))
+    py.detach(|| documents::payload_sections(bytes, media_type, max_chars, max_section_chars))
         .map_err(|error| parse_error(py, error))
 }
 
@@ -119,12 +121,12 @@ pub fn parse_payload(
     source_ref: &str,
 ) -> PyResult<ParsedDocument> {
     let bytes = data.as_bytes();
-    py.detach(|| potpie_parsing::parse_payload(bytes, media_type, source_ref))
+    py.detach(|| documents::parse_payload(bytes, media_type, source_ref))
         .map(|content| ParsedDocument { content })
         .map_err(|error| parse_error(py, error))
 }
 
-fn parse_error(py: Python<'_>, error: potpie_parsing::ParseError) -> PyErr {
+fn parse_error(py: Python<'_>, error: documents::ParseError) -> PyErr {
     let exception = ParsingError::new_err(error.to_string());
     let _ = exception.value(py).setattr("code", error.code());
     let _ = exception
@@ -135,7 +137,7 @@ fn parse_error(py: Python<'_>, error: potpie_parsing::ParseError) -> PyErr {
 
 #[pyclass(frozen, module = "parsing.parsing_rs")]
 pub struct ParsedDocument {
-    content: potpie_parsing::ParsedDocument,
+    content: documents::ParsedDocument,
 }
 
 #[pymethods]
@@ -177,12 +179,13 @@ pub fn parse_path(
     source: PathBuf,
     allow_degraded: bool,
 ) -> PyResult<ParsedDocument> {
-    let options = potpie_parsing::ParseOptions { allow_degraded };
-    py.detach(|| potpie_parsing::parse_path(&source, options))
+    let options = documents::ParseOptions { allow_degraded };
+    py.detach(|| documents::parse_path(&source, options))
         .map(|content| ParsedDocument { content })
         .map_err(|error| parse_error(py, error))
 }
 
+#[cfg(feature = "documents")]
 #[pyfunction]
 #[pyo3(signature = (source, *, allow_degraded=false))]
 pub fn parse_path_with_spans(
@@ -190,8 +193,8 @@ pub fn parse_path_with_spans(
     source: PathBuf,
     allow_degraded: bool,
 ) -> PyResult<ParsedDocument> {
-    let options = potpie_parsing::ParseOptions { allow_degraded };
-    py.detach(|| potpie_parsing::parse_path_with_spans(&source, options))
+    let options = documents::ParseOptions { allow_degraded };
+    py.detach(|| documents::parse_path_with_spans(&source, options))
         .map(|content| ParsedDocument { content })
         .map_err(|error| parse_error(py, error))
 }
@@ -205,8 +208,8 @@ pub fn parse_bytes(
     allow_degraded: bool,
 ) -> PyResult<ParsedDocument> {
     let bytes = data.as_bytes();
-    let options = potpie_parsing::ParseOptions { allow_degraded };
-    py.detach(|| potpie_parsing::parse_bytes(&filename, bytes, options))
+    let options = documents::ParseOptions { allow_degraded };
+    py.detach(|| documents::parse_bytes(&filename, bytes, options))
         .map(|content| ParsedDocument { content })
         .map_err(|error| parse_error(py, error))
 }
@@ -217,7 +220,7 @@ pub fn read_source_bytes(
     filename: PathBuf,
 ) -> PyResult<Bound<'_, pyo3::types::PyBytes>> {
     let bytes = py
-        .detach(|| potpie_parsing::read_local_file(&filename))
+        .detach(|| documents::read_local_file(&filename))
         .map_err(|error| parse_error(py, error))?;
     Ok(pyo3::types::PyBytes::new(py, &bytes))
 }
@@ -232,7 +235,7 @@ pub fn stage_plugin_document(
     source_ref: Option<String>,
     allow_degraded: bool,
 ) -> PyResult<ParseReceipt> {
-    let options = potpie_parsing::ParseOptions { allow_degraded };
+    let options = documents::ParseOptions { allow_degraded };
     if let Ok(document) = data.cast::<ParsedDocument>() {
         let content = &document.get().content;
         return receipt(
@@ -249,7 +252,7 @@ pub fn stage_plugin_document(
     receipt(
         py,
         py.detach(|| {
-            potpie_parsing::stage_plugin_document(source_kind, bytes, &output, source_ref, options)
+            documents::stage_plugin_document(source_kind, bytes, &output, source_ref, options)
         }),
     )
 }
@@ -262,7 +265,7 @@ pub fn parse_plugin_document(
     data: &Bound<'_, PyAny>,
     allow_degraded: bool,
 ) -> PyResult<ParsedDocument> {
-    let options = potpie_parsing::ParseOptions { allow_degraded };
+    let options = documents::ParseOptions { allow_degraded };
     if let Ok(document) = data.cast::<ParsedDocument>() {
         let content = &document.get().content;
         return py
@@ -271,14 +274,14 @@ pub fn parse_plugin_document(
             .map_err(|error| parse_error(py, error));
     }
     let bytes = data.cast::<pyo3::types::PyBytes>()?.as_bytes();
-    py.detach(|| potpie_parsing::parse_plugin_document(source_kind, bytes, options))
+    py.detach(|| documents::parse_plugin_document(source_kind, bytes, options))
         .map(|content| ParsedDocument { content })
         .map_err(|error| parse_error(py, error))
 }
 
 #[pyfunction]
 pub fn read_dir(py: Python<'_>, path: PathBuf) -> PyResult<ParsedDocument> {
-    py.detach(|| potpie_parsing::read_dir(&path))
+    py.detach(|| documents::read_dir(&path))
         .map(|content| ParsedDocument { content })
         .map_err(|error| parse_error(py, error))
 }

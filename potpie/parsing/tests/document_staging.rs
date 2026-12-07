@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use potpie_parsing::{parse_to_directory, payload_sections, ParseError};
+use parsing_rs::documents::{parse_to_directory, payload_sections, ParseError};
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use serde_json::{json, Value};
 
@@ -161,7 +161,7 @@ fn text_uses_unicode_characters_and_rejects_existing_targets() {
 
 #[test]
 fn malformed_inputs_leave_no_published_staging_directory() {
-    use potpie_parsing::{parse_bytes_to_directory, ParseOptions};
+    use parsing_rs::documents::{parse_bytes_to_directory, ParseOptions};
 
     let workspace = tempfile::tempdir().unwrap();
     let output = workspace.path().join("staged");
