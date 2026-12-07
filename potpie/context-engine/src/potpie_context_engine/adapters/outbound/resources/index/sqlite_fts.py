@@ -64,6 +64,7 @@ from potpie_context_engine.core.ports.resource_store import (
     require_resource_slug,
 )
 from potpie_context_engine.core.resource_to_semantic import document_key, section_key
+from potpie_context_engine.core.search_profile import annotate, defer_plan, statement
 from potpie_context_engine.adapters.outbound.local_paths import default_home
 from potpie_context_engine.adapters.outbound.resources.index._unimplemented import (
     UnimplementedSemanticArm,
@@ -76,6 +77,52 @@ logger = logging.getLogger(__name__)
 #: is always ``WHERE pot_id = ?`` and never opens a second handle, so the
 #: hardest invariant is enforced in one place instead of by filesystem layout.
 INDEX_FILENAME = "resources.sqlite3"
+
+
+def _plan_operator(detail: str) -> str:
+    """Keep known access paths, never arbitrary schema names or FTS details."""
+    for label in (
+        "USE TEMP B-TREE FOR ORDER BY",
+        "SCAN CONSTANT ROW",
+        "SCALAR SUBQUERY",
+    ):
+        if detail.startswith(label):
+            return label
+    match = re.match(r"^(SCAN|SEARCH) (?:TABLE )?(\w+)", detail)
+    if not match:
+        return "Other"
+    label, table = match.groups()
+    if table in {
+        "chunks",
+        "chunks_fts",
+        "qdrant_points",
+        "qdrant_deletes",
+        "c",
+        "p",
+        "w",
+    }:
+        label += " " + table
+    for path in (
+        "VIRTUAL TABLE INDEX",
+        "USING INTEGER PRIMARY KEY",
+        "USING COVERING INDEX",
+        "USING INDEX",
+        "USING AUTOMATIC COVERING INDEX",
+    ):
+        if path in detail:
+            label += " " + path
+            index = detail.partition(path)[2].strip().split(" ", 1)[0]
+            if index in {
+                "chunks_doc",
+                "chunks_resource",
+                "qdrant_pending",
+                "windows_doc",
+                "windows_chunk",
+            }:
+                label += " " + index
+            break
+    return label
+
 
 #: Windows of a chunk (embedded in slices) versus a section's agent-authored
 #: summary (embedded whole). Sections give paraphrase recall at ~25x fewer
@@ -863,6 +910,35 @@ class SqliteFtsResourceIndex:
 
     # --- reads --------------------------------------------------------------
 
+    def _search_rows(
+        self,
+        conn: sqlite3.Connection,
+        operation: str,
+        sql: str,
+        params: Sequence[Any],
+        *,
+        template: str | None = None,
+    ) -> list[sqlite3.Row]:
+        with statement(
+            "sqlite", operation, template or sql, bind_count=len(params)
+        ) as span:
+            rows = conn.execute(sql, params).fetchall()
+            if span:
+                span.set_attribute("rows_returned", len(rows))
+                defer_plan("estimated", lambda: self._explain(conn, sql, params))
+            return rows
+
+    def _explain(self, conn, sql, params):
+        # The original search lock/transaction has ended. The shared handle is
+        # also used by the drain thread. Explain the actual SQL (including IN
+        # placeholders), not its display template, without fetching data again.
+        with self._lock:
+            rows = conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
+        depths: dict[int, int] = {}
+        for node, parent, _, detail in rows:
+            depth = depths[node] = depths.get(parent, -1) + 1
+            yield {"depth": depth, "operator": _plan_operator(detail)}
+
     def search(
         self,
         *,
@@ -1002,11 +1078,12 @@ class SqliteFtsResourceIndex:
         params.append(limit)
         with self._lock:
             try:
-                rows = conn.execute(sql, params).fetchall()
+                rows = self._search_rows(conn, "bm25", sql, params)
             except sqlite3.OperationalError as exc:
                 # A malformed MATCH is a defect in :func:`fts_match_expression`,
                 # not the caller's problem, and a search that raises would fail
                 # a whole envelope. Log it and answer with the other arm.
+                annotate(fallback_reason="fts_error")
                 logger.warning("resource index lexical arm failed: %s", exc)
                 return {}
         return {
@@ -1041,15 +1118,20 @@ class SqliteFtsResourceIndex:
             return ()
         ids = [row_id for row_id, _ in ordered]
         placeholders = ",".join("?" * len(ids))
+        template = (
+            "SELECT id, doc, section, seq, resource_id, section_title, label, "
+            "text, chars, revision, source_ref FROM chunks WHERE id IN ({ids})"
+        )
         with self._lock:
             rows = {
                 int(row["id"]): row
-                for row in conn.execute(
-                    f"SELECT id, doc, section, seq, resource_id, section_title, label, "
-                    f"text, chars, revision, source_ref FROM chunks "
-                    f"WHERE id IN ({placeholders})",
+                for row in self._search_rows(
+                    conn,
+                    "hydrate_chunks",
+                    template.format(ids=placeholders),
                     ids,
-                ).fetchall()
+                    template=template,
+                )
             }
         hits: list[ChunkHit] = []
         for rank, (row_id, (score, arm_ranks)) in enumerate(ordered, start=1):
