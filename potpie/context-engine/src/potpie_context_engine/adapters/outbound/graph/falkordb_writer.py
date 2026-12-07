@@ -101,6 +101,8 @@ _INDEX_STATEMENTS = (
     "CREATE INDEX FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.name)",
     "CREATE INDEX FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.invalid_at)",
     "CREATE INDEX FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.name, r.valid_at)",
+    # Writes look up only their own receipt.
+    "CREATE INDEX FOR (r:PotpieMutationReceipt) ON (r.pot_id, r.mutation_id)",
 )
 
 # reset_pot batch size for the client-side delete loop.

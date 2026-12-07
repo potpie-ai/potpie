@@ -13,11 +13,14 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timezone
 from typing import Any
 
-from potpie_context_engine.core.ports.graph.analytics import RepairReport
+from potpie_context_engine.core.ports.graph.analytics import (
+    RepairFinding,
+    RepairReport,
+)
 
 from potpie_context_engine.adapters.outbound.graph.backends.claim_query_analytics import (
     ClaimQueryAnalytics,
@@ -108,8 +111,34 @@ class FalkorDBAnalytics:
             "claim_count": claim_count,
         }
 
+    def integrity(self, pot_id: str) -> tuple[str, ...]:
+        """Whole-pot integrity issues; writes check only what they touch."""
+        from potpie_context_engine.adapters.outbound.graph.falkordb_inventory import (
+            pot_integrity_issues,
+        )
+
+        return pot_integrity_issues(self.graph_provider(), pot_id)
+
     def repair(self, pot_id: str, *, targets: Sequence[str] = ()) -> RepairReport:
-        return self.fallback.repair(pot_id, targets=targets)
+        report = self.fallback.repair(pot_id, targets=targets)
+        issues = self.integrity(pot_id)
+        if not issues:
+            return report
+        finding = RepairFinding(
+            target="pot_integrity",
+            count=len(issues),
+            samples=issues[:5],
+            detail=f"{len(issues)} pot integrity issue(s): " + "; ".join(issues),
+            recommended_next_action=(
+                "Export the pot with `potpie graph export` before repairing these "
+                "records by hand; writes no longer check them."
+            ),
+        )
+        return replace(
+            report,
+            findings=(*report.findings, finding),
+            detail="; ".join(part for part in (report.detail, finding.detail) if part),
+        )
 
 
 __all__ = ["FalkorDBAnalytics"]

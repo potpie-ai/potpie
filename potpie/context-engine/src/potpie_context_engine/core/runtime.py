@@ -290,6 +290,12 @@ class _AnalyticsPortBridge:
     def repair(self, *args: Any, **kwargs: Any) -> Any:
         return self._bridge.call("repair", *args, **kwargs)
 
+    def integrity(self, pot_id: str) -> tuple[str, ...] | None:
+        """Whole-pot integrity issues, or None when the backend has no check."""
+        if not callable(getattr(self._bridge._target, "integrity", None)):
+            return None
+        return tuple(self._bridge.call("integrity", pot_id))
+
     async def repair_async(self, *args: Any, **kwargs: Any) -> Any:
         return await self._bridge.call_async("repair", *args, **kwargs)
 

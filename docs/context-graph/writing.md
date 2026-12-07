@@ -273,6 +273,14 @@ row per plan keyed by pot and plan_id, with a unique permanent idempotency reser
 pot). Its first open imports a former `graph_plans.json` and renames that file to
 `graph_plans.json.migrated`.
 
+Writes check only the records they touch: the entities a batch upserts, the claims it reads
+as candidates, and its own receipt. A `record_id` or `uuid` the batch supplies for a new
+entity is also looked up across the pot, and the write is refused if any other entity or
+claim already owns it. Whole-pot checks (duplicated entity keys or record
+identities, malformed or duplicated receipts, a revision below its receipts) run in
+`potpie doctor` (`pot_integrity`), `graph repair` (a `pot_integrity` finding) and snapshot
+export. A pot whose revision node is missing while receipts exist still refuses every write.
+
 ### 5.2 Optimistic concurrency and receipts
 
 A proposal records the pot's monotonic **revision** (`{"_global": <revision>}`); commit compares

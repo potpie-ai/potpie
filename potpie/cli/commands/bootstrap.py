@@ -471,6 +471,7 @@ def register(root: typer.Typer) -> None:
             embedded_servers = _embedded_graph_servers(host.backend.profile)
             resources, resource_index = _resource_doctor_blocks(pot_id)
             parser = _document_parser_report()
+            pot_integrity = _doctor_pot_integrity(pot_id)
             emit(
                 {
                     "host": managed_host_report(),
@@ -490,6 +491,7 @@ def register(root: typer.Typer) -> None:
                     },
                     "backend_capabilities": list(caps.implemented()),
                     "active_pot": pot_id or None,
+                    "pot_integrity": pot_integrity,
                     "effective_current_repo_pot": effective_current_repo_pot,
                     "repo_default_pot": default_pot_id,
                     "recommended_next_action": None
@@ -520,6 +522,12 @@ def register(root: typer.Typer) -> None:
                     + (
                         f"\nembedded servers: {embedded_servers['detail']}"
                         if embedded_servers and embedded_servers.get("detail")
+                        else ""
+                    )
+                    + (
+                        f"\npot integrity: {pot_integrity['status']}"
+                        + "".join(f"\n  {issue}" for issue in pot_integrity["issues"])
+                        if pot_integrity is not None
                         else ""
                     )
                     + "\n"
@@ -934,6 +942,26 @@ def _status_quality_summary(client):
         )
     except Exception as exc:  # noqa: BLE001 - status must survive a bad probe
         return QualitySummaryUnavailable(detail=f"quality summary unavailable: {exc}")
+
+
+def _doctor_pot_integrity(pot_id: str) -> dict[str, object] | None:
+    """Whole-pot integrity checks, which writes run only on touched records.
+
+    Runs in the engine through the ``integrity`` quality report. A failure is
+    reported in the block and never fails doctor.
+    """
+    if not pot_id:
+        return None
+    try:
+        report = run_engine_operation(
+            get_engine_client(pot_id).quality(QualityRequest(report="integrity"))
+        )
+    except Exception as exc:  # noqa: BLE001 - doctor must survive a bad probe
+        return {"status": "unavailable", "issues": [], "detail": str(exc)}
+    if report.unsupported:
+        return {"status": "unsupported", "issues": [], "detail": None}
+    issues = [finding.summary for finding in report.findings]
+    return {"status": "degraded" if issues else "ok", "issues": issues, "detail": None}
 
 
 def _nudge_dict(nudge) -> dict[str, object] | None:

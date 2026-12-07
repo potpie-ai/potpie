@@ -55,20 +55,124 @@ def raw_inventory(graph, pot_id, pipe=None):
     return tuple(item[0] for item in captured), tuple(item[1] for item in captured)
 
 
+_TOUCHED_ENTITIES = (
+    "MATCH (e:Entity {group_id:$pot}) WHERE e.entity_key IN $keys "
+    "RETURN id(e) AS locator, e.entity_key AS key, labels(e) AS labels, "
+    "properties(e) AS props"
+)
+
+
+def touched_entities(graph, pipe, plan, *, pot_id):
+    """Raw before-images of the entities a batch upserts, and nothing else."""
+    keys = sorted({item.entity_key for item in plan.entity_upserts})
+    if not keys:
+        return []
+    rows = _read(graph, pipe, _TOUCHED_ENTITIES, {"pot": pot_id, "keys": keys})
+    names = ("locator", "key", "labels", "props")
+    return [
+        inventory_record(dict(zip(names, values)), pot_id=pot_id, kind="entity")
+        for values in rows
+    ]
+
+
+def touched_claims(claim_props, *, pot_id):
+    """Stored records for the claims a batch read as its candidates."""
+    return [
+        inventory_record({"props": props}, pot_id=pot_id, kind="claim")
+        for props in claim_props.values()
+    ]
+
+
+def pot_integrity_issues(graph, pot_id):
+    """Whole-pot checks that writes no longer run, for doctor and repair.
+
+    Writes check only the records they touch. This reads every entity, claim
+    and receipt in the pot and reports duplicated entity keys or physical
+    record identities, malformed or duplicated receipts, and a revision below
+    its receipts.
+    """
+    from potpie_context_engine.core.mutation_execution import (
+        MutationPersistenceError,
+    )
+
+    from .falkordb_revision import read_revision
+
+    issues = []
+    try:
+        read_revision(graph, pot_id, complete=True)
+    except MutationPersistenceError as exc:
+        issues.append(f"receipts: {exc}")
+    records, _ = raw_inventory(graph, pot_id)
+    try:
+        validate_alias_ownership(records)
+    except ValueError as exc:
+        issues.append(f"records: {exc}")
+    unlabeled = sorted(
+        record.key
+        for record in records
+        if record.kind == "entity" and "Entity" not in record.labels
+    )
+    if unlabeled:
+        # Writes match on the Entity label, so they cannot see these nodes.
+        issues.append(
+            f"records: {len(unlabeled)} entities are missing their Entity label, "
+            f"such as {unlabeled[0]!r}"
+        )
+    return tuple(issues)
+
+
+# Who already owns an identity a batch supplies for a new entity. These match
+# the same nodes and edges as the whole-pot inventory, and run only when a
+# batch supplies identities, so ordinary writes never pay for them.
+_ENTITY_OWNERS = (
+    "MATCH (e) WHERE e.group_id = $pot "
+    "AND (e.record_id IN $ids OR e.uuid IN $ids) RETURN count(e)"
+)
+_CLAIM_OWNERS = (
+    "MATCH (a)-[r]->(b) "
+    "WHERE (r.group_id = $pot OR a.group_id = $pot OR b.group_id = $pot) "
+    "AND (r.record_id IN $ids OR r.uuid IN $ids) RETURN count(r)"
+)
+
+
+def _refuse_owned_identities(graph, pipe, plan, staged, *, pot_id):
+    """A new entity cannot take an identity another record in the pot owns.
+
+    Identities the write generates derive from its mutation ID, which receipts
+    keep unique, so only identities the batch supplies are looked up.
+    """
+    supplied = sorted(
+        {
+            value
+            for item in plan.entity_upserts
+            if item.entity_key not in staged
+            for name in ("record_id", "uuid")
+            if isinstance(value := item.properties.get(name), str) and value
+        }
+    )
+    if not supplied:
+        return
+    params = {"pot": pot_id, "ids": supplied}
+    for query in (_ENTITY_OWNERS, _CLAIM_OWNERS):
+        if _read(graph, pipe, query, params)[0][0]:
+            raise ValueError("physical identity is shared by multiple records")
+
+
 def prepare_entities(graph, pipe, plan, *, pot_id, mutation_id):
-    """Resolve ordinary entity identities from complete raw before-images."""
-    records, _ = raw_inventory(graph, pot_id, pipe)
-    validate_alias_ownership(records)
+    """Resolve the identities of the entities a batch upserts.
+
+    Reads only those entities; duplicated keys or identities elsewhere in the
+    pot are reported by :func:`pot_integrity_issues`.
+    """
+    records = touched_entities(graph, pipe, plan, pot_id=pot_id)
+    validate_alias_ownership(tuple(records))
     staged = {record.key: record for record in records if record.kind == "entity"}
+    _refuse_owned_identities(graph, pipe, plan, staged, pot_id=pot_id)
     counts = Counter(record.key for record in records if record.kind == "entity")
     for item in plan.entity_upserts:
         if counts[item.entity_key] > 1:
             raise ValueError("ambiguous native entity logical identity")
         old = staged.get(item.entity_key)
-        if old is not None and "Entity" not in old.labels:
-            raise ValueError(
-                "invalid stored entity: existing entity is missing its Entity label"
-            )
         item.properties = resolve_entity_identity(
             old.properties if old else None,
             item.properties,
@@ -88,7 +192,7 @@ def prepare_entities(graph, pipe, plan, *, pot_id, mutation_id):
 
 
 def validate_final_aliases(records, plan, claim_writes, *, pot_id):
-    """Check final ownership across every stored kind and both physical aliases."""
+    """Check final ownership across the touched records and both aliases."""
     final = list(records)
     entities = {
         record.key: index

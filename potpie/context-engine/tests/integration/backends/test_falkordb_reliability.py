@@ -586,3 +586,40 @@ def test_server_aof_receipt_survives_restart():
     finally:
         graph.delete()
         database.connection.close()
+
+
+@pytest.mark.parametrize(
+    ("field", "owner"),
+    (("record_id", "entity"), ("uuid", "entity"), ("record_id", "claim")),
+)
+def test_new_entity_cannot_take_an_identity_owned_by_an_untouched_record(
+    graph, field, owner
+):
+    # Writes read only the records they touch, yet a new entity must still be
+    # refused an identity that another entity or claim in the pot owns.
+    store, seeded = backend(graph), batch()
+    store.mutation.compare_and_apply(
+        seeded,
+        expected_pot_id="p",
+        expected_version=0,
+        provenance_context=context(seeded),
+    )
+    query = (
+        "MATCH (e:Entity {group_id:'p',entity_key:'service:db'}) RETURN e.record_id"
+        if owner == "entity"
+        else "MATCH ()-[r:RELATES_TO {group_id:'p'}]->() RETURN r.record_id"
+    )
+    identity = graph.ro_query(query).result_set[0][0]
+    before = snapshot(graph)
+    plan = MutationBatch(
+        entity_upserts=[
+            EntityUpsert("service:new", ("Entity", "Service"), {field: identity})
+        ]
+    )
+    with pytest.raises(ValueError, match="physical identity is shared"):
+        store.mutation.apply(
+            plan,
+            expected_pot_id="p",
+            provenance_context=ProvenanceContext(mutation_id="collide"),
+        )
+    assert snapshot(graph) == before

@@ -60,7 +60,7 @@ class FalkorDBSnapshot:
                 pipe.watch(graph.name)
                 from .falkordb_revision import read_revision
 
-                read_revision(graph, pot_id, pipe)
+                read_revision(graph, pot_id, pipe, complete=True)
                 entities, claims = _snapshot_rows(graph, pipe, pot_id)
                 pipe.multi()
                 pipe.execute()

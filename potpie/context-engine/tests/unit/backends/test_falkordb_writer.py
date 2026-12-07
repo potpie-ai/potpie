@@ -208,7 +208,7 @@ async def test_ensure_indexes_best_effort_swallows_errors() -> None:
     w = FalkorDBGraphWriter(_FakeSettings(), graph=graph)
     # Even though every CREATE INDEX raises, ensure_indexes must not propagate.
     assert await w.ensure_indexes() is True
-    assert sum("CREATE INDEX" in q for q, _ in graph.queries) == 4
+    assert sum("CREATE INDEX" in q for q, _ in graph.queries) == 5
 
 
 async def test_ensure_indexes_uses_unnamed_form() -> None:
