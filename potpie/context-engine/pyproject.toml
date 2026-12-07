@@ -115,6 +115,7 @@ markers = [
 [dependency-groups]
 dev = [
     "pytest-cov>=7.1.0",
+    "pytest-xdist>=3.8.0",
 ]
 
 [tool.uv]

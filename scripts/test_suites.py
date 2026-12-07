@@ -133,6 +133,9 @@ raise SystemExit(pytest.main(sys.argv[1:]))
         command.extend(["-m", "not source_contract"])
     elif package == ROOT:
         command.append(str(ROOT / "scripts/tests"))
+    if profile == "local" and package in (ROOT, PACKAGES["engine"]):
+        # Their dev groups carry pytest-xdist; CI profiles stay serial.
+        command.extend(["-n", "auto"])
     if package.name == "context-engine" and (tier or strict):
         command.extend(["-p", "tests.required_acceptance"])
         if tier:
