@@ -54,7 +54,7 @@ Check the document index:
 potpie resource index status
 ```
 
-If the status reports Qdrant as unavailable, start the Qdrant container or switch to text-only search. For both options, see [Resource search index in the configuration reference](/products/potpie/reference/configuration/#resource-search-index).
+If the status reports Qdrant as unavailable, start the Qdrant container or switch to text-only search. For both options, see [Document search index in the configuration reference](/products/potpie/reference/configuration/#document-search-index).
 
 ## Read an error
 

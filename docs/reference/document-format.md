@@ -32,6 +32,7 @@ Each section has one directory, named by its slug. Each chunk is one text file i
       "title": "Rolling back a bad deploy",
       "summary": "",
       "ordinal": 2,
+      "content_hash": "sha256:4f1c9e",
       "chunks": [
         {"seq": 0, "label": "Preconditions and freeze checklist"},
         {"seq": 1, "label": "helm rollback steps and verification"}
@@ -50,6 +51,7 @@ Each section has one directory, named by its slug. Each chunk is one text file i
 | `label` | Required for every chunk. At most 200 characters. |
 | `title` | At most 200 characters. |
 | `summary` | At most 2,000 characters. An empty summary marks the section as pending. |
+| `content_hash` | Optional. At most 200 characters. A hash of the section text that the import compares across re-imports. |
 | `slug` | Lowercase letters, digits, and single hyphens. Keep it the same across re-imports. |
 
 ## Chunk IDs
@@ -58,4 +60,4 @@ A chunk ID has the form `potpie://res/<doc>/<section>/<seq>`, for example `potpi
 
 ## Re-import behavior
 
-An import with an existing `--doc` slug replaces the whole document in one step. A section keeps the summary from the previous import when its content did not change and its new `summary` is empty.
+An import with an existing `--doc` slug replaces the whole document in one step. A section keeps the summary from the previous import when its `content_hash` is not empty, matches the previous import, and its new `summary` is empty. Without a `content_hash`, the import treats the section as changed.

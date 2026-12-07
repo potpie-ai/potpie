@@ -39,8 +39,7 @@ token, secret, password, API key, or credential.
 | `graph.protocols` | `on` or `off` (default). Turns on the optional protocol ontology. |
 | `ledger.binding`, `ledger.org`, `ledger.url` | Event Ledger binding. `potpie ledger use` sets these keys. |
 
-The daemon reads configuration when it starts. After you change a key, run
-`potpie daemon restart`.
+The daemon reads the embedding and document index keys when it starts. After you change one of them, run `potpie daemon restart`. The `profile`, `backend`, and `home` keys record the choices made at setup. The daemon does not read them. The daemon takes its graph backend from `CONTEXT_ENGINE_BACKEND`, or from the platform default, and `potpie daemon restart` keeps the backend of the running daemon. To change the backend, stop the daemon, set `CONTEXT_ENGINE_BACKEND`, and start the daemon again.
 
 ## Environment variables
 
@@ -94,7 +93,7 @@ Server backends read their connection settings from the environment:
   `CONTEXT_ENGINE_FALKORDB_URL`. Without `server` mode, the `falkordb` profile
   uses the embedded store.
 
-## Resource search index
+## Document search index
 
 The document index makes imported documents searchable.
 

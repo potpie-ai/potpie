@@ -13,7 +13,7 @@ From your repository, run:
 potpie ui
 ```
 
-The command opens the graph explorer in your browser for the pot that the command resolves. The local daemon serves the explorer, even when the pot is on a managed host. The explorer shows the entities in the context graph and the relationships between them.
+The command opens the graph explorer for the active pot in your browser. It does not use the repository's default pot. The local daemon serves the explorer, even when the pot is on a managed host. The explorer shows the entities in the context graph and the relationships between them.
 
 Right after setup, the graph can be empty, because registering a repository does not add facts. Ask your coding agent to use Potpie to learn the repository, and then open the explorer again.
 

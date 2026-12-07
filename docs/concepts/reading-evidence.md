@@ -7,7 +7,7 @@ sidebar:
 
 A search result tells you that the graph holds a related item. It does not tell you that the item explains the code in front of you. Before you act on a result, check that it describes the same code and that it is still true.
 
-For example, you review a change that removes the duplicate-event check from the payments webhook handler. A teammate remembers a bug that involved retries. A search for "retries" will return results. The useful question is whether that bug explains **this** check.
+For example, you review a change that removes the duplicate-event check from the payments webhook handler. A teammate remembers a bug that involved retries. A search for "retries" will return results. The useful question is whether that bug explains this check.
 
 ## Start with the task, then narrow the question
 
@@ -35,11 +35,11 @@ Each kind of match calls for a different check:
 | A possible match about retries in the mail worker | Treat it as a lead. Similar wording does not show that payments can receive duplicates. |
 | A runbook passage about replaying failed events | Read the surrounding section. An operator replay and an automatic provider retry can reach different code. |
 
-An exact match on an identifier tells you **which item** you found. It does not tell you whether the item's claim is still true. In this review, a test that delivers the same event twice checks the current behavior. The original decision explains why the team wanted that behavior. You may need both.
+An exact match on an identifier tells you which item you found. It does not tell you whether the item's claim is still true. In this review, a test that delivers the same event twice checks the current behavior. The original decision explains why the team wanted that behavior. You may need both.
 
 ![Replay test example in two rows: with the guard on, the handler processes the first delivery and skips the same event when it arrives again. With the guard off, the handler processes both deliveries, if nothing else in the handler prevents a second write.](../assets/replay-test.svg)
 
-The first delivery tells you nothing about the guard, because both versions process it. Count the writes after the **second** delivery. If the handler still writes only once without the guard, find out what else prevents the duplicate before you credit this check.
+The first delivery tells you nothing about the guard, because both versions process it. Count the writes after the second delivery. If the handler still writes only once without the guard, find out what else prevents the duplicate before you credit this check.
 
 ## When nothing comes back
 

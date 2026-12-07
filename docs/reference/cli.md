@@ -61,7 +61,7 @@ For record types, evidence families, and intents, see
 | `potpie jira login\|logout\|ls\|select` | Jira, with an Atlassian API token. Options: `--email`, `--api-token`, `--site-subdomain` (login), `--key` (select). |
 | `potpie confluence login\|logout\|ls\|select` | Confluence, with an Atlassian API token. Options: `--email`, `--api-token`, `--site-subdomain` (login), `--key` (select). |
 
-Each `login` command also accepts `--force` to sign in again. See
+The `gitlab`, `gitbucket`, `linear`, `jira`, and `confluence` `login` commands also accept `--force` to sign in again. See
 [Source control](/products/potpie/integrations/source-control/) and
 [Project tools](/products/potpie/integrations/project-tools/).
 
@@ -151,20 +151,20 @@ Skills use these commands to read and write the graph directly.
 | Command | Purpose |
 | --- | --- |
 | `potpie graph catalog` | Show the graph contract: versions, views, mutation operations, and ontology. |
-| `potpie graph describe [<subgraph>]` | Describe a subgraph or view. Options: `--view`, `--examples`. |
+| `potpie graph describe <subgraph>` | Describe a subgraph or view. Options: `--view`, `--examples`. |
 | `potpie graph status` | Show graph counts and readiness for a pot. |
 | `potpie graph read --subgraph <s> --view <v>` | Read a named view. Filters include `--query`, `--scope`, `--repo`, `--since`, `--until`, and `--window`. |
 | `potpie graph neighborhood --entity <key>` | Show the facts around one entity. |
 | `potpie graph search-entities <query>` | Find existing entities and claims before a write. |
 | `potpie graph mutation-template` | Print a mutation skeleton for `propose`. Option: `--kind`. |
 | `potpie graph propose` | Validate a mutation plan from `--file` or standard input. |
-| `potpie graph commit [<plan-id>]` | Commit a proposed plan. Option: `--verify`. |
+| `potpie graph commit <plan-id>` | Commit a proposed plan. Option: `--verify`. |
 | `potpie graph bulk apply --file <file>` | Apply many mutations in propose and commit chunks. |
 | `potpie graph history` | Show change history for an entity, claim, subgraph, plan, or mutation. |
 | `potpie graph commits` | List commits. |
 | `potpie graph commit-show <commit-id>` | Show one commit. |
-| `potpie graph revert <commit-id> --expected-head <id>` | Preview a revert of one commit. |
-| `potpie graph rollback --to <commit-id> --expected-head <id>` | Preview a rollback of every commit after the target. |
+| `potpie graph revert <commit-id> --expected-head <id> --preview` | Preview a revert of one commit. |
+| `potpie graph rollback --to <commit-id> --expected-head <id> --preview` | Preview a rollback of every commit after the target. |
 | `potpie graph apply-preview <preview-id>` | Apply a revert or rollback preview. |
 | `potpie graph journal-status` | Show change journal coverage and limits. |
 | `potpie graph disable-rollback` | Turn off rollback and keep the change journal. Admin only. |
@@ -172,9 +172,9 @@ Skills use these commands to read and write the graph directly.
 | `potpie graph inbox add\|list\|show\|claim\|mark-applied\|mark-rejected\|close` | Manage pending graph work. |
 | `potpie graph quality <report>` | Read-only reports: `summary`, `duplicate-candidates`, `stale-facts`, `conflicting-claims`, `orphan-entities`, `low-confidence`, `entity-label-drift`, `projection-drift`. |
 | `potpie graph export <file>` | Write a pot snapshot. Options: `--overwrite`, `--graph-only`. |
-| `potpie graph import <file>` | Merge a snapshot into a pot. Option: `--graph-only`. |
+| `potpie graph import <file>` | Merge a snapshot into a pot. Options: `--graph-only`, `--mutation-id`, `--yes`. Without `--yes`, the command asks for confirmation. |
 | `potpie graph repair` | Rebuild derived graph data. Options: `--semantic-index`, `--entity-summaries`, `--entity-labels`, `--all`, `--yes`. |
-| `potpie graph nudge --event <event>` | Decide whether to inject context, prompt a write, or do nothing for a session event. |
+| `potpie graph nudge --event <event> --session <id>` | Decide whether to inject context, prompt a write, or do nothing for a session event. |
 
 ## Event Ledger
 

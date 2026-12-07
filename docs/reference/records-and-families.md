@@ -60,7 +60,7 @@ Enabled extensions can add more families. `potpie graph catalog` lists every fam
 
 ## Intents
 
-Without `--include`, `potpie resolve` infers an intent from the task text and searches that intent's families. `--intent` sets the intent explicitly. `potpie search` without `--intent` uses `unknown`.
+Without `--include`, `potpie resolve` infers an intent from the task text and searches that intent's families. `--intent` sets the intent explicitly. Without `--intent`, `potpie search` uses `definition` for a question about an acronym, and `unknown` otherwise.
 
 | Intent | Families searched |
 | --- | --- |

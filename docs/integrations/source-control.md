@@ -25,7 +25,7 @@ GitHub sign-in uses the GitHub device flow.
    your browser.
 
 2. Enter the code on GitHub and authorize access.
-3. List the repositories that you can access:
+3. List the repositories that your GitHub account owns:
 
    ```bash
    potpie github repos

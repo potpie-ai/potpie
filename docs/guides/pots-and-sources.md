@@ -60,7 +60,7 @@ Each source kind takes a different location:
 | `notion` | A Notion workspace, database, or page. |
 | `url` | A web page. |
 
-Registering a source does not scan or ingest it. Coding agents add facts from a source when a task needs them, or when you ask them to ingest the source.
+Registering a source does not read it. Coding agents read a source and add facts from it when a task needs them, or when you ask them to.
 
 When you register a repository source, Potpie makes the pot that repository's default. To skip the default, add `--no-default`. Registration uses the active pot. To register the source in another pot, add `--pot <ref>`.
 
