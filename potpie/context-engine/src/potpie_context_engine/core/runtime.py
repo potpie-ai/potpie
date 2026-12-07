@@ -1171,6 +1171,7 @@ def build_graph_runtime(
         authorize=commit_authorize or deny_commit_access,
         claim_query=backend.claim_query,
         hidden_repositories=hidden_repositories,
+        plan_store=runtime_plan_store,
     )
     workbench.commit_service = commits
     return GraphRuntime(

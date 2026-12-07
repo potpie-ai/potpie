@@ -10,11 +10,11 @@ import asyncio
 import uuid
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import asdict
-from functools import partial
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from potpie_context_engine.core.graph_journal import (
+    CommitReceipt,
     JournalError,
     RollbackPreview,
     RollbackRequest,
@@ -37,6 +37,7 @@ from potpie_context_engine.core.ports.graph.preview_store import (
 
 
 from potpie_context_engine.core.ports.claim_query import ClaimQueryPort
+from potpie_context_engine.core.ports.graph.plan_store import GraphPlanStorePort
 from potpie_context_engine.core.repository_visibility import (
     hidden_for_read,
     visible_receipt,
@@ -86,8 +87,10 @@ class GraphCommitService:
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         claim_query: ClaimQueryPort | None = None,
         hidden_repositories: Callable[[str], Collection[str]] | None = None,
+        plan_store: GraphPlanStorePort | None = None,
     ):
         self.claim_query = claim_query
+        self.plan_store = plan_store
         self.hidden_repositories = hidden_repositories
         self.journal = journal
         self.mirror = mirror
@@ -98,11 +101,28 @@ class GraphCommitService:
         self.clock = clock
 
     def _redact(self, pot_id: str) -> Redact | None:
-        """History leaves out changes to elements hidden for this read."""
+        """History leaves out changes to elements hidden for this read.
+
+        A commit made for a hidden repository shows nothing, whatever else
+        knows the elements it changed. Its repository is the one stored on
+        the plan it applied; a commit is identified by that plan's mutation.
+        """
         hidden = hidden_for_read(self.hidden_repositories, pot_id)
         if not hidden or self.claim_query is None:
             return None
-        return partial(visible_receipt, hidden=hidden, query=self.claim_query)
+        claim_query, plan_store = self.claim_query, self.plan_store
+
+        def redact(receipt: CommitReceipt) -> CommitReceipt | None:
+            plans = (
+                plan_store.list(pot_id=pot_id, mutation_id=receipt.commit_id)
+                if plan_store is not None
+                else ()
+            )
+            if any(plan.source_repository in hidden for plan in plans):
+                return None
+            return visible_receipt(receipt, hidden=hidden, query=claim_query)
+
+        return redact
 
     async def journal_status_async(self, *, pot_id: str):
         await self.authorize(pot_id, "read")

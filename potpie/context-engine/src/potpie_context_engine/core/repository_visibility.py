@@ -191,13 +191,19 @@ def visible_receipt(
     records = [(c.record_id, c.kind, c.logical_key) for c in changes] + [
         (c["record_id"], c["kind"], c["logical_key"]) for c in receipt.display_context
     ]
-    rows = query.find_claims(
-        ClaimQueryFilter(
-            pot_id=receipt.pot_id,
-            record_id_in=tuple(id_ for id_, kind, _ in records if kind != "entity"),
-            include_invalidated=True,
-            include_retired=True,
+    claim_ids = tuple(id_ for id_, kind, _ in records if kind != "entity")
+    # An empty id filter would read every claim of the pot.
+    rows = (
+        query.find_claims(
+            ClaimQueryFilter(
+                pot_id=receipt.pot_id,
+                record_id_in=claim_ids,
+                include_invalidated=True,
+                include_retired=True,
+            )
         )
+        if claim_ids
+        else []
     )
     claims = {row.record_id: row.properties for row in rows}
     # Commit context shortens keys, so endpoints are found by their claims'

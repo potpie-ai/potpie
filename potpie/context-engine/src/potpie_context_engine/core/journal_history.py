@@ -302,7 +302,12 @@ async def list_history(
 
         def visible(receipt):
             kept = redact(receipt) if receipt is not None else None
-            return commit_header(kept) if kept is not None else None
+            header = commit_header(kept) if kept is not None else None
+            # The listing matched the key against the whole commit.
+            if header is not None and filters.logical_key is not None:
+                if filters.logical_key not in header["touched_keys"]:
+                    return None
+            return header
 
         return await asyncio.to_thread(lambda: [visible(r) for r in receipts])
 

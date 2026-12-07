@@ -136,7 +136,8 @@ def propose_mutation(
                     current_subgraph_versions=current_versions,
                     detail=issue["message"],
                 )
-                self.plan_store.save(record)
+                # Saved without the key, but with its repository.
+                record, _ = _persist_preparation(self, record, "")
                 return _proposal_from_record(
                     record,
                     ok=False,

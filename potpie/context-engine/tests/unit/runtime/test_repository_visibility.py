@@ -194,6 +194,10 @@ async def test_history_and_commits_leave_out_hidden_repositories(tmp_path):
         [["service:c"]],
         {"service:c"},
     )
+    # A key filter matches what the reader sees: B's commit no longer shows
+    # service:a, so it is not listed for it.
+    filtered = await commits.commits_async(pot_id=POT, logical_key="service:a")
+    assert filtered["ok"] and not filtered["headers"]
     # A commit with nothing left to show cannot be opened by its id either.
     host.hidden = []
     hidden_commit = (await commits.commits_async(pot_id=POT))["headers"][0]
@@ -226,6 +230,69 @@ async def test_commit_details_withhold_values_a_hidden_repository_supplied(tmp_p
     assert "secret from a" not in shown
     assert REPO_A not in shown
     assert "service:c" in shown
+
+
+async def test_a_hidden_repository_commit_on_a_visible_record_is_left_out(tmp_path):
+    host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
+    host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
+    # B creates a->b and names b; A later restates it and renames b.
+    host.write(REPO_B, "service:b", name="public from b")
+    host.write(REPO_A, "service:b", name="secret from a")
+    host.write(REPO_B, "service:c")
+    host.hidden = [REPO_A]
+    commits = host.runtime.commit_service
+
+    page = await commits.commits_async(pot_id=POT)
+    details = [
+        await commits.commit_show_async(header["commit_id"], pot_id=POT)
+        for header in page["headers"]
+    ]
+    assert page["ok"] and len(page["headers"]) == 2
+    assert "secret from a" not in journal_json([page, details])
+
+
+def test_a_rejected_proposal_is_hidden_with_its_repository():
+    host = _Host()
+    host.source = REPO_A
+    for description in ("first", "second"):
+        operation = {
+            "op": "upsert_entity",
+            "subject": {"key": "service:a", "type": "Service"},
+            "description": description,
+        }
+        host.runtime.propose(
+            {"operations": [operation], "idempotency_key": "same-request"},
+            pot_id=POT,
+        )
+    # The second reuses the key with other content and is refused.
+    host.hidden = [REPO_A]
+
+    assert host.runtime.history(pot_id=POT).entries == ()
+
+
+async def test_an_entity_only_commit_does_not_read_every_claim(tmp_path):
+    host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
+    host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
+    host.write(REPO_B, "service:b")
+    host.source = REPO_B
+    operation = {
+        "op": "upsert_entity",
+        "subject": {"key": "service:z", "type": "Service"},
+    }
+    proposal = host.runtime.propose({"operations": [operation]}, pot_id=POT)
+    assert host.runtime.commit(proposal.plan_id, pot_id=POT, verify=True).ok
+    host.hidden = [REPO_A]
+    commits = host.runtime.commit_service
+    filters = []
+    find_claims = commits.claim_query.find_claims
+    commits.claim_query = _ServerReads(commits.claim_query)
+    commits.claim_query.find_claims = lambda f: filters.append(f) or find_claims(f)
+
+    newest = (await commits.commits_async(pot_id=POT))["headers"][0]
+    detail = await commits.commit_show_async(newest["commit_id"], pot_id=POT)
+
+    assert detail["ok"] and newest["touched_keys"] == ["service:z"]
+    assert all(f.record_id_in for f in filters)
 
 
 class _ServerReads:
