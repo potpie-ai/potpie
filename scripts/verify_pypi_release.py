@@ -17,15 +17,18 @@ from pathlib import Path
 
 PYPI_BASE = "https://pypi.org/pypi"
 PACKAGE_DIRS = {
+    "potpie-parsing": "parsing",
     "potpie-context-engine": "context-engine",
     "potpie": "potpie",
 }
 PACKAGE_NAMES_BY_SCOPE = {
-    "all": frozenset(PACKAGE_DIRS),
+    "all": frozenset({"potpie-context-engine", "potpie"}),
+    "parsing": frozenset({"potpie-parsing"}),
     "context-engine": frozenset({"potpie-context-engine"}),
     "potpie": frozenset({"potpie"}),
 }
 EXPECTED_ARTIFACT_COUNTS = {
+    "potpie-parsing": {"wheel": 6, "sdist": 1},
     "potpie-context-engine": {"wheel": 1, "sdist": 0},
     "potpie": {"wheel": 1, "sdist": 1},
 }

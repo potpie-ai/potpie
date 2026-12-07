@@ -6,20 +6,22 @@ import dataclasses
 import math
 import sqlite3
 import threading
+from unittest.mock import Mock
 
 import pytest
 
+from potpie_context_engine.adapters.outbound.resources.index import qdrant_sync
 from potpie_context_engine.adapters.outbound.resources.index.qdrant_hybrid import (
     QdrantHybridResourceIndex,
 )
 from potpie_context_engine.adapters.outbound.resources.index.qdrant_http import (
     QdrantError,
 )
-from potpie_context_engine.adapters.outbound.resources.index.sqlite_fts import (
-    SqliteFtsResourceIndex,
-)
 from potpie_context_engine.adapters.outbound.resources.index.qdrant_sync import (
     pack_vector,
+)
+from potpie_context_engine.adapters.outbound.resources.index.sqlite_fts import (
+    SqliteFtsResourceIndex,
 )
 from potpie_context_engine.application.services.resource_facade import ResourceFacade
 from potpie_context_engine.testing.conformance import build_conformance_document
@@ -168,6 +170,61 @@ def test_lost_upsert_ack_reuses_the_same_ids_and_cached_embeddings(tmp_path):
     assert index.embedder.calls == 1
 
 
+@pytest.mark.parametrize("lost_ack", [False, True])
+def test_unchanged_import_reports_pending_upload_and_wakes_worker(
+    tmp_path, monkeypatch, lost_ack
+):
+    from potpie_context_engine.adapters.outbound.resources.local_resource_store import (
+        LocalResourceStore,
+    )
+
+    index = make_index(tmp_path)
+    worker = Mock()
+    facade = ResourceFacade(
+        store=LocalResourceStore(home=tmp_path), index=index, drain=worker
+    )
+    files = {
+        "meta.json": '{"sections":[{"slug":"body","content_hash":"a","chunks":[{"seq":0,"label":"Body"}]}]}',
+        "body/0000.txt": "quotamarker",
+    }
+
+    def fail_before_upload(*_args, **_kwargs):
+        raise QdrantError("could not prepare upload")
+
+    try:
+        first = facade.import_dir(pot_id="p", slug="guide", files=files)
+        with monkeypatch.context() as patch:
+            if lost_ack:
+                index.transport.lose_upsert_ack = True
+            else:
+                patch.setattr(qdrant_sync, "prepare_points", fail_before_upload)
+            failed = index.drain()
+        assert failed.embedded == failed.remaining == first.index.pending_embeddings
+        assert failed.detail
+        import_doc(index, doc="unrelated")
+        worker.reset_mock()
+
+        retried = facade.import_dir(pot_id="p", slug="guide", files=files)
+
+        assert retried.manifest.revision == first.manifest.revision
+        assert retried.index.pending_embeddings == failed.remaining
+        worker.signal.assert_called_once_with()
+        assert index.pending_count(pot_id="p") > failed.remaining
+        index.drop_document(pot_id="p", slug="unrelated")
+        assert index.drain().remaining == 0
+        assert index.embedder.calls == 1
+        worker.reset_mock()
+        assert (
+            facade.import_dir(
+                pot_id="p", slug="guide", files=files
+            ).index.pending_embeddings
+            == 0
+        )
+        worker.signal.assert_not_called()
+    finally:
+        index.close()
+
+
 def test_collection_recreation_and_lost_create_ack_republish_without_embedding(
     tmp_path,
 ):
@@ -198,6 +255,51 @@ def test_wait_republishes_all_cached_vectors_after_collection_loss(tmp_path):
     assert report.embedded == 0
     assert len(index.transport.collections[index.collection]) == 5
     assert index.embedder.calls == 1
+
+
+def test_unchanged_import_keeps_vectors_and_failed_rebuild_keeps_search(
+    tmp_path, monkeypatch
+):
+    from potpie_context_engine.adapters.outbound.resources.local_resource_store import (
+        LocalResourceStore,
+    )
+
+    index = make_index(tmp_path)
+    store = LocalResourceStore(home=tmp_path)
+    facade = ResourceFacade(store=store, index=index)
+    files = {
+        "meta.json": '{"sections":[{"slug":"body","content_hash":"a","chunks":[{"seq":0,"label":"Body"}]}]}',
+        "body/0000.txt": "quotamarker",
+    }
+    try:
+        assert (
+            facade.import_dir(pot_id="p", slug="guide", files=files).manifest.revision
+            == 1
+        )
+        pending = index.pending_count(pot_id="p")
+        assert pending > 0
+        repeated = facade.import_dir(pot_id="p", slug="guide", files=files)
+        assert repeated.index.pending_embeddings == pending
+        assert facade.index_build(pot_id="p", wait=True).remaining == 0
+        with monkeypatch.context() as patch:
+
+            def fail_read(self, **kwargs):
+                raise OSError("temporarily unavailable")
+
+            patch.setattr(LocalResourceStore, "get_many", fail_read)
+            with pytest.raises(OSError, match="temporarily unavailable"):
+                facade.index_rebuild(pot_id="p", doc="guide")
+        assert (
+            facade.import_dir(pot_id="p", slug="guide", files=files).manifest.revision
+            == 1
+        )
+        assert index.pending_count(pot_id="p") == 0
+        assert index.embedder.calls == 1
+        assert index.search(pot_id="p", query="quotamarker").hits[0].revision == 1
+        [rebuilt] = facade.index_rebuild(pot_id="p", doc="guide")
+        assert rebuilt.pending_embeddings > 0
+    finally:
+        index.close()
 
 
 @pytest.mark.parametrize("embeddings_enabled", [False, True])
