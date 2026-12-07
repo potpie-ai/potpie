@@ -338,21 +338,7 @@ def visible_receipt(
     def withhold(change: RecordChange) -> RecordChange:
         if change.record_id not in withheld:
             return change
-        return replace(
-            change,
-            fields=tuple(
-                replace(
-                    field,
-                    before=WITHHELD if field.before.present else field.before,
-                    after=field.after
-                    if planned or not field.after.present
-                    else WITHHELD,
-                )
-                for field in change.fields
-            ),
-            before_record=None,
-            after_record=change.after_record if planned else None,
-        )
+        return withhold_values(change, keep_after=planned)
 
     def context(item: Mapping[str, Any]) -> Mapping[str, Any]:
         # A name this commit did not write may be an earlier one.
@@ -372,6 +358,55 @@ def visible_receipt(
     )
 
 
+def withhold_values(change: RecordChange, *, keep_after: bool) -> RecordChange:
+    """``change`` with its previous values, and new ones unless kept, withheld."""
+    return replace(
+        change,
+        fields=tuple(
+            replace(
+                field,
+                before=WITHHELD if field.before.present else field.before,
+                after=field.after
+                if keep_after or not field.after.present
+                else WITHHELD,
+            )
+            for field in change.fields
+        ),
+        before_record=None,
+        after_record=change.after_record if keep_after else None,
+    )
+
+
+def visible_restore(
+    changes: Iterable[RecordChange],
+    records: Iterable[Any],
+    *,
+    hidden: Collection[str],
+) -> tuple[RecordChange, ...]:
+    """A restore's changes as a reader may see them before it is applied.
+
+    A restore writes values whose source is unknown, so for an element a
+    hidden repository knows, now or in the state restored, both its current
+    and its restored values are withheld. ``records`` are the restore's
+    ``before``/``after`` record pairs.
+    """
+    if not hidden:
+        return tuple(changes)
+    knew = {
+        record.record_id
+        for pair in records
+        for record in (pair.before, pair.after)
+        if record is not None
+        and any(
+            repo in hidden for repo in repositories_of(record.fields.get("properties"))
+        )
+    }
+    return tuple(
+        withhold_values(c, keep_after=False) if c.record_id in knew else c
+        for c in changes
+    )
+
+
 __all__ = [
     "NO_REPOSITORY",
     "REPOSITORIES_PROPERTY",
@@ -380,6 +415,8 @@ __all__ = [
     "merge_repositories",
     "record_repositories",
     "visible_receipt",
+    "visible_restore",
+    "withhold_values",
     "repositories_of",
     "writing",
 ]

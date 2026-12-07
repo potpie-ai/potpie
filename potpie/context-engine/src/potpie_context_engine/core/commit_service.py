@@ -41,6 +41,7 @@ from potpie_context_engine.core.ports.graph.plan_store import GraphPlanStorePort
 from potpie_context_engine.core.repository_visibility import (
     hidden_for_read,
     visible_receipt,
+    visible_restore,
 )
 
 #: Access levels the commit service asks a host's ``authorize`` callback for.
@@ -288,7 +289,13 @@ class GraphCommitService:
             )
             state = await asyncio.to_thread(self.journal.journal_state, pot_id)
             # A preview is bounded even when the permitted atomic restore is larger.
-            changes = (*semantic, *audit)
+            # It shows no value a hidden repository may have supplied; applying
+            # it plans the restore again from the journal.
+            changes = visible_restore(
+                (*semantic, *audit),
+                plan.records,
+                hidden=hidden_for_read(self.hidden_repositories, pot_id),
+            )
             page = changes[: min(100, state.limits.max_detail_records)]
             result = {
                 "ok": True,

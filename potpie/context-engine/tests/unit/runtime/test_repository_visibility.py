@@ -323,6 +323,42 @@ async def test_a_revert_withholds_the_hidden_value_it_restores(tmp_path):
     assert "secret from a" not in shown and "first y" in shown
 
 
+async def test_a_revert_preview_withholds_the_hidden_value_it_would_restore(
+    tmp_path,
+):
+    host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
+    host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
+    commits = host.runtime.commit_service
+    commits.previews = LocalRollbackPreviews(tmp_path / "previews.sqlite")
+    host.write(REPO_B, "service:b", name="first from b")
+    host.write(REPO_A, "service:b", name="secret from a")
+    host.write("github.com/acme/c", "service:b", name="public from c")
+    head = (await commits.commits_async(pot_id=POT))["headers"][0]["commit_id"]
+
+    async def preview(*hidden: str):
+        host.hidden = list(hidden)
+        result = await commits.revert_preview_async(
+            head, pot_id=POT, expected_head=head
+        )
+        assert result["ok"], result
+        return result
+
+    assert "secret from a" in journal_json((await preview())["changes"])
+    withheld = await preview(REPO_A)
+    assert "secret from a" not in journal_json(withheld["changes"])
+    applied = await commits.apply_preview_async(
+        withheld["preview"].preview_id, pot_id=POT
+    )
+
+    # Applying it still restores the real value.
+    assert applied["ok"], applied
+    host.hidden = []
+    restored = host.runtime.backend.claim_query.entity_properties(
+        pot_id=POT, entity_key="service:b"
+    )
+    assert restored["name"] == "secret from a"
+
+
 def test_a_rejected_proposal_is_hidden_with_its_repository():
     host = _Host()
     host.source = REPO_A
