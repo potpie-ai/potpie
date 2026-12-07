@@ -185,6 +185,13 @@ jobs:
     needs: [build-distributions, build-parsing, build-falkordblite]
     runs-on: ubuntu-latest
     services:
+      ledger-sqs:
+        # Moto 5.2.7, the same FIFO implementation used by the ledger outage tests.
+        image: motoserver/moto@sha256:9d6a02f85c40484818cece7a5f54cb27ca4a5eabcfe395c8da1462dcd4997219
+        ports: ["5000:5000"]
+        options: >-
+          --health-cmd "python -c 'import socket; socket.create_connection((socket.gethostname(), 5000), 2).close()'"
+          --health-interval 5s --health-timeout 5s --health-retries 8
       ledger-postgres:
         image: postgres:17
         env:
@@ -239,6 +246,7 @@ jobs:
       - name: Run root behavior, frontend and source contracts
         env:
           PGSSLROOTCERT: ${{ runner.temp }}/ledger-postgres.crt
+          POTPIE_TEST_SQS_ENDPOINT: http://127.0.0.1:5000
           POTPIE_TEST_LEDGER_DSN: postgresql://postgres:postgres@localhost:5432/ledger_test?sslmode=verify-full
         run: |
           "$RUNNER_TEMP/root-tests/bin/python" scripts/test_suites.py root --profile installed
