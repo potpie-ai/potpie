@@ -7779,6 +7779,13 @@
        }
       ]
      }
+    },
+    {
+     "default": false,
+     "name": "allow_degraded",
+     "schema": {
+      "kind": "boolean"
+     }
     }
    ],
    "kind": "object",

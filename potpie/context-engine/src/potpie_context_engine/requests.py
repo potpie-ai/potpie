@@ -380,12 +380,16 @@ class ResourceImportRequest(EngineRequest):
     transport. A host that composes ``ResourceFacade`` itself may still pass
     ``source_dir`` to it for a job running beside the store; that path must
     never be accepted from a remote caller.
+
+    ``allow_degraded`` explicitly accepts the omitted pages listed in the
+    import manifest.
     """
 
     doc: str = ""
     files: Mapping[str, str] = field(default_factory=dict)
     source_ref: str | None = None
     source_kind: str | None = None
+    allow_degraded: bool = False
 
 
 @dataclass(frozen=True, slots=True)

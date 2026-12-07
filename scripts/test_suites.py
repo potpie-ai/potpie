@@ -215,9 +215,12 @@ def main() -> None:
             [
                 "cargo",
                 "test",
+                "--locked",
                 "--manifest-path",
                 str(package / "Cargo.toml"),
                 "--no-default-features",
+                "--features",
+                "documents",
             ]
         )
     if (

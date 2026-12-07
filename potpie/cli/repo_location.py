@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 from pathlib import Path
 
-from potpie_context_engine.domain.git_probe import run_git_probe
+from potpie_context_engine.domain.git_probe import run_git_probe, run_git_probe_bytes
 
 
 def resolve_repo_location(location: str) -> str:
@@ -84,9 +86,52 @@ def normalize_repo_ref(value: str) -> str | None:
     return raw.strip("/").lower()
 
 
+def document_source_ref(source: Path, parsed_sha256: str | None) -> str | None:
+    """Return an origin reference tied to the bytes the native parser read."""
+    if parsed_sha256 is None:
+        return None
+    source = source.absolute()
+    origin = run_git_probe(["remote", "get-url", "origin"], cwd=source.parent)
+    if not origin or not origin.startswith(
+        ("https://", "http://", "ssh://", "git://", "git@")
+    ):
+        return None
+    try:
+        remote = normalize_repo_ref(origin)
+    except ValueError:
+        return None
+    if not remote or any(char in remote for char in ("@", "?", "#", "\n", "\r")):
+        return None
+    directory = run_git_probe(["rev-parse", "--show-toplevel"], cwd=source.parent)
+    if not directory:
+        return None
+    root = Path(directory)
+    try:
+        relative = source.resolve().relative_to(root.resolve()).as_posix()
+    except (OSError, ValueError):
+        return None
+    commit = run_git_probe(["rev-parse", "--verify", "HEAD"], cwd=root)
+    if commit and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit):
+        blob_ref = f"{commit}:{relative}"
+        size = run_git_probe(["cat-file", "-s", blob_ref], cwd=root)
+        if (
+            size
+            and size.isdecimal()
+            and len(size) < 12
+            and int(size) <= 64 * 1024 * 1024
+        ):
+            blob = run_git_probe_bytes(
+                ["cat-file", "blob", blob_ref], cwd=root, max_bytes=int(size)
+            )
+            if blob is not None and hashlib.sha256(blob).hexdigest() == parsed_sha256:
+                return f"{remote}@{commit}:{relative}"
+    return f"{remote}@worktree:{relative}"
+
+
 __all__ = [
     "current_git_remote",
     "current_repo_identity",
+    "document_source_ref",
     "normalize_repo_ref",
     "repo_identity_key",
     "resolve_repo_location",
