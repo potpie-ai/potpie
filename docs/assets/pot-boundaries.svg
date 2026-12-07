@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="540" height="264" viewBox="0 0 540 264" role="img">
+  <title>Two repositories share payments context; mail keeps a separate retry history</title>
+  <rect width="540" height="264" rx="14" fill="#f4f1e8"/>
+  <g font-family="system-ui,sans-serif" fill="#183e3c">
+    <g text-anchor="middle" font-size="17" font-weight="600"><text x="89" y="38">API repo</text><text x="216" y="38">Worker repo</text><text x="423" y="38">Mail repo</text></g>
+    <g fill="none" stroke="#416761" stroke-width="2"><path d="M89 48v18h63 M216 48v18h-64v29m-5-7 5 7 5-7"/><path d="M423 48v47m-5-7 5 7 5-7"/></g>
+    <rect x="18" y="104" width="270" height="144" rx="13" fill="#d8ece5" stroke="#498174" stroke-dasharray="5 3"/>
+    <rect x="310" y="104" width="212" height="144" rx="13" fill="#f6e5cb" stroke="#9e7136" stroke-dasharray="5 3"/>
+    <text x="37" y="135" font-size="15" letter-spacing="1">PAYMENTS POT</text><text x="327" y="135" font-size="15" letter-spacing="1">MAIL POT</text>
+    <path d="M37 148h231m59 0h177" stroke="#97a89a"/>
+    <g font-size="20" font-weight="650"><text x="37" y="180">Retry worker</text><text x="327" y="180">Retry worker</text></g>
+    <g font-size="17"><text x="37" y="208">Replays a payment event.</text><text x="327" y="208">Retries an email.</text></g>
+  </g>
+</svg>

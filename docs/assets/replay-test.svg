@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="540" height="262" viewBox="0 0 540 262" role="img">
+  <title>Compare two deliveries of the same event with and without a duplicate-event guard</title>
+  <rect width="540" height="262" rx="14" fill="#f4f1e8"/>
+  <g font-family="system-ui,sans-serif" fill="#203f3b">
+    <text x="22" y="36" font-size="16" letter-spacing="1">REPLAY TEST  /  EXAMPLE</text>
+    <g font-size="17" text-anchor="middle"><text x="247" y="79">First delivery</text><text x="429" y="79">Same event again</text></g>
+    <path d="M247 88v139m182-139v139" stroke="#9fafa7" stroke-dasharray="3 4"/>
+    <g font-size="18" font-weight="650"><text x="22" y="133">Guard on</text><text x="22" y="208">Guard off</text></g>
+    <path d="M131 127h364M131 202h364" stroke="#a4b1aa" stroke-width="2"/>
+    <g fill="#214f49"><rect x="181" y="107" width="132" height="40" rx="20"/><rect x="181" y="182" width="132" height="40" rx="20"/></g>
+    <rect x="363" y="107" width="132" height="40" rx="20" fill="#fffdf7" stroke="#42665f"/>
+    <rect x="363" y="182" width="132" height="40" rx="20" fill="#ffcf85" stroke="#965c18"/>
+    <g text-anchor="middle" font-size="18"><text x="247" y="133" fill="white">Process</text><text x="247" y="208" fill="white">Process</text><text x="429" y="133">Skip</text><text x="429" y="208">Process twice*</text></g>
+    <text x="22" y="246" font-size="15">*If nothing else in the handler prevents a second write.</text>
+  </g>
+</svg>

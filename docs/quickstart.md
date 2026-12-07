@@ -1,12 +1,15 @@
 ---
 title: Quickstart
 description: Set up Potpie for a repository and a coding harness, then read and record your first context.
+sidebar:
+  order: 2
 ---
 
 ## Before you start
 
-[Install the CLI](./installation.md) and open a terminal in the repository you
-want agents to work on.
+Open a terminal in the repository you want agents to work on. Install the CLI
+with `uv tool install potpie` if you haven't already. See [Installation](/products/potpie/getting-started/installation/)
+for prerequisites and other install methods.
 
 ## 1. Run setup
 
@@ -100,7 +103,6 @@ Pass `--no-open` to print the URL instead.
 
 ## Next steps
 
-- Learn the [core concepts](./concepts.md).
-- Connect [integrations](../guides/integrations.md) such as GitHub or Linear.
-- Read [Using context](../guides/using-context.md) for every way to read and
-  write the graph.
+- Learn [what the context graph stores](/products/potpie/concepts/context-graph/).
+- Connect [source control](/products/potpie/integrations/source-control/) or [project tools](/products/potpie/integrations/project-tools/).
+- Learn how to [read and record context](/products/potpie/guides/using-context/).

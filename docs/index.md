@@ -1,72 +1,28 @@
 ---
-title: Potpie
-description: Give AI coding agents durable, project-specific context from a local context graph.
+title: Introduction to Potpie
+description: Learn what Potpie stores, how coding agents use it, and how to get started locally.
+sidebar:
+  label: Overview
+  order: 1
 ---
 
-## What Potpie does
+Potpie is an open-source tool that gives coding agents a persistent, sourced context graph for a project. The graph connects code to the decisions, past fixes, owners, and conventions that explain how a project works. Claude Code, Codex, Cursor, and OpenCode can read and update it across sessions.
 
-[Potpie](https://potpie.ai) keeps a **context graph** of your project for AI
-coding agents. The graph stores sourced facts about your code and the way your
-team works on it: decisions and their reasons, prior bugs and fixes, coding
-preferences, owners, services and infrastructure, features, and recent changes.
+**[Follow the quickstart](./quickstart/)** to set up Potpie in a repository and read back your first decision. The local setup needs no Potpie account.
 
-Coding agents such as Claude Code, Codex, Cursor, and OpenCode read that context
-before they plan, debug, review, or write code, and record what they learn when
-they finish. Every later task starts from what earlier tasks found instead of
-re-reading the same code, pull requests, and tickets.
-
-![Potpie context graph demo](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/context_graph.gif)
+![Potpie graph explorer showing connected project entities](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/web_ui.png)
 
 ## How it works
 
-- **One CLI for people and agents.** Everything goes through the `potpie`
-  command. Agents call the same commands you do, usually with `--json`.
-- **Local by default.** A background daemon on your machine serves an embedded
-  graph database under `~/.potpie`. You need no account and no server.
-- **Agents do the reasoning.** Potpie installs skills into your coding harness
-  that teach the agent when to read context and what to record. Potpie stores,
-  validates, and ranks the facts; it does not call a model for you.
-- **Evidence, not answers.** Reads return ranked, sourced evidence. Your agent
-  decides what it means.
+The CLI registers sources such as repositories and issue trackers. Registration alone does not index them. When you ask your agent to learn a repository or investigate a change, its installed skills guide it to read the sources and record what it finds. On a later task, the agent can retrieve the facts and check their evidence. Potpie stores and retrieves context; the coding agent interprets it.
 
-## Start here
+The graph lives on your machine by default. Read the [architecture overview](./concepts/architecture/) for the roles of the CLI, daemon, and storage, or see [managed hosts](./guides/managed-hosts/) to share a graph with a team.
 
-1. [Install Potpie](./getting-started/installation.md).
-2. Follow the [quickstart](./getting-started/quickstart.md) to set up your
-   first repository and harness.
-3. Read [core concepts](./getting-started/concepts.md) to learn the vocabulary:
-   pots, sources, hosts, skills, and records.
+## Where to go next
 
-## Guides
-
-- [Using context](./guides/using-context.md): `resolve`, `search`, `record`,
-  the timeline, and the graph explorer.
-- [Coding harnesses and skills](./guides/coding-harnesses.md): install and
-  maintain Potpie in Claude Code, Codex, Cursor, and OpenCode.
-- [Integrations](./guides/integrations.md): connect GitHub, GitLab, GitBucket,
-  Linear, Jira, and Confluence.
-- [Pots and sources](./guides/pots-and-sources.md): organize projects, route
-  repositories, back up and restore a graph.
-- [Documents](./guides/documents.md): make PDFs, spreadsheets, and wiki pages
-  searchable.
-- [Managed hosts](./guides/managed-hosts.md): use a hosted context graph and
-  share pots with your team.
-- [Troubleshooting](./guides/troubleshooting.md): diagnose the daemon, the
-  backend, and skills.
-
-## Reference
-
-- [CLI reference](./reference/cli.md)
-- [Configuration](./reference/configuration.md)
-- [Telemetry and privacy](./reference/telemetry.md)
-
-## Community and support
-
-- [GitHub Issues](https://github.com/potpie-ai/potpie/issues): bugs and feature
-  requests
-- [Discord](https://discord.gg/ryk5CMD5v6): community discussion and support
-- [Contributing guide](https://github.com/potpie-ai/potpie/blob/main/.github/CONTRIBUTING.md):
-  set up a development environment and open a pull request
-
-Potpie is licensed under the
-[Apache 2.0 License](https://github.com/potpie-ai/potpie/blob/main/LICENSE).
+- **Getting started:** [Install the CLI](./getting-started/installation/) and [set up your first repository](./quickstart/).
+- **Concepts:** Learn [what the graph stores](./concepts/context-graph/) and [how pots and sources scope context](./concepts/pots-and-sources/).
+- **Guides:** [Read and record context](./guides/using-context/), [explore the graph](./guides/graph-explorer/), or [add documents](./guides/documents/).
+- **Integrations:** Configure a [coding agent](./integrations/coding-agents/), connect [source control](./integrations/source-control/), or add [project tools](./integrations/project-tools/).
+- **Troubleshooting:** [Diagnose setup, daemon, or search problems](./troubleshooting/).
+- **Contributing:** [Set up a development checkout, run tests, or propose a change](./contributing/).

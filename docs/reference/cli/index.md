@@ -1,6 +1,8 @@
 ---
 title: CLI reference
 description: Every potpie command group and command, with its purpose and main options.
+sidebar:
+  hidden: true
 ---
 
 ## Global options
@@ -17,7 +19,7 @@ Put global options before the command, as in `potpie --json status`.
 
 Most commands that read or write a graph accept `--pot <ref>`, where `<ref>` is
 a pot name or ID, optionally qualified as `local:<ref>` or `managed:<ref>`.
-Exit codes are listed in [Troubleshooting](../guides/troubleshooting.md#errors-and-exit-codes).
+Exit codes are listed in [Troubleshooting](../../troubleshooting/#errors-and-exit-codes).
 
 ## Context
 
@@ -29,7 +31,7 @@ Exit codes are listed in [Troubleshooting](../guides/troubleshooting.md#errors-a
 | `potpie status` | Host, pot, backend, graph, and skill readiness. Options: `--intent`, `--harness`. |
 | `potpie timeline recent` | Recent project events. Options: `--window`, `--since`, `--until`, `--service`, `--query`, `--limit`, `--format`. |
 
-See [Using context](../guides/using-context.md) for record types and examples.
+See [Read and record context](../../guides/using-context/) for record types and examples.
 
 ## Setup and diagnostics
 
@@ -38,8 +40,8 @@ See [Using context](../guides/using-context.md) for record types and examples.
 | `potpie setup` | Idempotent first run: config, storage, backend, default pot, daemon, repository source, skills. Options: `--repo`, `--pot`, `--agent`, `--backend`, `--embeddings`, `--embedding-model`, `--daemon/--in-process`, `--dry-run`, `--yes`. |
 | `potpie doctor` | Diagnose the daemon, install, backend, routing, and document index. |
 | `potpie ui` | Open the graph explorer. Options: `--pot`, `--no-open`. |
-| `potpie config list\|get\|set\|unset` | Read and write `config.json`. See [Configuration](./configuration.md#config-keys). |
-| `potpie telemetry status\|enable\|disable` | Control telemetry. See [Telemetry and privacy](./telemetry.md). |
+| `potpie config list\|get\|set\|unset` | Read and write `config.json`. See [Configuration](../configuration/#config-keys). |
+| `potpie telemetry status\|enable\|disable` | Control telemetry. See [Telemetry and privacy](../telemetry/). |
 
 ## Accounts and integrations
 
@@ -56,7 +58,7 @@ See [Using context](../guides/using-context.md) for record types and examples.
 | `potpie jira login\|logout\|ls\|select` | Jira, via Atlassian API token. |
 | `potpie confluence login\|logout\|ls\|select` | Confluence, via Atlassian API token. |
 
-See [Integrations](../guides/integrations.md).
+See [Source control](../../integrations/source-control/) and [Project tools](../../integrations/project-tools/).
 
 ## Pots and sources
 
@@ -75,7 +77,7 @@ See [Integrations](../guides/integrations.md).
 | `potpie source add <kind> <location>` | Register a source without ingesting it. Kinds: `repo`, `linear`, `jira`, `confluence`, `notion`, `url`. |
 | `potpie source list\|status\|remove` | List, inspect, or remove sources. |
 
-See [Pots and sources](../guides/pots-and-sources.md).
+See [Manage pots and sources](../../guides/pots-and-sources/).
 
 ## Hosts
 
@@ -86,7 +88,7 @@ See [Pots and sources](../guides/pots-and-sources.md).
 | `potpie host use local\|managed` | Make a host active. |
 | `potpie host clear` | Forget the managed host. |
 
-See [Managed hosts](../guides/managed-hosts.md).
+See [Use a managed host and share a pot](../../guides/managed-hosts/).
 
 ## Skills
 
@@ -100,7 +102,7 @@ See [Managed hosts](../guides/managed-hosts.md).
 
 All skills commands take `--agent claude|codex|cursor|opencode` (default
 `claude`), `--scope global|project` (default `global`), and `--path`. See
-[Coding harnesses and skills](../guides/coding-harnesses.md).
+[Coding agents](../../integrations/coding-agents/).
 
 ## Documents
 
@@ -112,7 +114,7 @@ All skills commands take `--agent claude|codex|cursor|opencode` (default
 | `potpie resource rm <slug> --confirm` | Remove a document. |
 | `potpie resource index status\|build\|rebuild` | Inspect, fill, or rebuild the search index. |
 
-See [Documents](../guides/documents.md).
+See [Add documents](../../guides/documents/).
 
 ## Daemon and backend
 
@@ -123,7 +125,7 @@ See [Documents](../guides/documents.md).
 | `potpie daemon logs` | Show the daemon log. Options: `--tail`, `--follow`, `--since`. |
 | `potpie backend list\|status\|doctor` | Show graph backend profiles and health. |
 
-See [Configuration](./configuration.md#graph-backends) for backend profiles.
+See [Configuration](../configuration/#graph-backends) for backend profiles.
 
 ## Graph workbench
 

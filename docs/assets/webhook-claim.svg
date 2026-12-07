@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="540" height="344" viewBox="0 0 540 344" role="img">
+  <title>A decision has a subject and supporting evidence</title>
+  <rect width="540" height="344" rx="14" fill="#f4f1e8"/>
+  <g font-family="system-ui,sans-serif" text-anchor="middle" fill="#173f3c">
+    <rect x="186" y="17" width="168" height="42" rx="21" fill="#173f3c"/>
+    <text x="270" y="44" font-size="19" fill="white">Payments service</text>
+    <path d="M270 59v55m-5-7 5 7 5-7" stroke="#49716b" fill="none" stroke-width="2"/>
+    <text x="332" y="92" font-size="16">has decision</text>
+    <rect x="93" y="120" width="354" height="63" rx="8" fill="#ffe09d" stroke="#a77919"/>
+    <text x="270" y="146" font-size="20" font-weight="650">Skip duplicate events</text>
+    <text x="270" y="170" font-size="17">A retry can deliver the same event twice.</text>
+    <path d="M270 183v28H137v37m-5-7 5 7 5-7 M270 211h132v37m-5-7 5 7 5-7" stroke="#49716b" fill="none" stroke-width="2"/>
+    <text x="73" y="236" font-size="16">explained by</text><text x="461" y="236" font-size="16">checked by</text>
+    <g fill="#fffdf7" stroke="#49716b"><path d="M37 254h175l15 15v52H37z M212 254v15h15"/><path d="M313 254h175l15 15v52H313z M488 254v15h15"/></g>
+    <text x="132" y="282" font-size="19" font-weight="650">Pull request</text><text x="132" y="305" font-size="16">Why add the guard?</text>
+    <text x="408" y="282" font-size="19" font-weight="650">Replay test</text><text x="408" y="305" font-size="16">Does it still work?</text>
+  </g>
+</svg>

@@ -1,6 +1,8 @@
 ---
 title: Telemetry and privacy
 description: What the Potpie CLI reports, what it never sends, and how to turn telemetry off.
+sidebar:
+  hidden: true
 ---
 
 ## What is collected

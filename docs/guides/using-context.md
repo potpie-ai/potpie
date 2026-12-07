@@ -1,6 +1,8 @@
 ---
-title: Using context
-description: Read and write project context with resolve, search, record, the timeline, and the graph explorer.
+title: Read and record context
+description: Retrieve evidence for a task, look up a fact, record a decision, and check recent changes.
+sidebar:
+  order: 30
 ---
 
 ## Overview
@@ -35,7 +37,7 @@ intent needs. Override the defaults when needed:
 | `--limit` | Maximum results across all families (default 12). |
 | `--pot` | Read a specific pot. |
 
-The families are listed in [Core concepts](../getting-started/concepts.md#context-graph).
+See [The context graph](/products/potpie/concepts/context-graph/) for the families you can search.
 
 ## Look up something specific
 
@@ -91,20 +93,4 @@ potpie timeline recent --query "rate limiting" --service api
 pot. Narrow it with `--since`/`--until` (ISO timestamps), `--window` (such as
 `24h` or `2w`), `--service`, and `--query`.
 
-## Graph explorer
-
-```bash
-potpie ui
-```
-
-Opens a browser view of the active pot's graph. Use `--pot <ref>` to open
-another pot and `--no-open` to print the URL instead of opening it.
-
-## Lower-level graph commands
-
-`potpie graph` exposes the full graph workbench that skills build on: contract
-discovery (`catalog`, `describe`), named-view reads (`read`, `neighborhood`),
-identity lookup (`search-entities`), reviewed writes (`propose`, `commit`),
-history and rollback (`history`, `commits`, `revert`, `rollback`), quality
-reports (`quality`), and snapshots (`export`, `import`). Most users never call
-these directly. See the [CLI reference](../reference/cli.md#graph-workbench).
+To inspect the relationships between results, [open the graph explorer](/products/potpie/guides/graph-explorer/).

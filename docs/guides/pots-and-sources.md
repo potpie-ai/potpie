@@ -1,6 +1,8 @@
 ---
-title: Pots and sources
-description: Create and switch pots, route repositories to pots, register sources, and back up a graph.
+title: Manage pots and sources
+description: Create and switch pots, route repositories to pots, and register sources.
+sidebar:
+  order: 32
 ---
 
 ## Pots
@@ -22,9 +24,7 @@ that repository's default. `--use` also makes it the active pot. `potpie use
 
 ## How commands choose a pot
 
-1. `--pot <ref>` on the command.
-2. The default pot of the repository you are in.
-3. The active pot.
+An explicit `--pot <ref>` overrides repository routing. See [Pots and sources](/products/potpie/concepts/pots-and-sources/) for how repository defaults, links, and the active pot determine the destination.
 
 Inspect and change repository routing with:
 
@@ -61,18 +61,7 @@ tasks need them, or when you ask them to ingest it.
 
 Repository sources set the pot as that repository's default. Pass
 `--no-default` to skip that, and `--pot <ref>` to register into a pot other
-than the resolved one.
-
-## Back up and restore
-
-```bash
-potpie graph export backup.json
-potpie graph export backup/ --overwrite
-potpie graph import backup.json --pot payments --yes
-```
-
-`export` writes a portable snapshot of a pot, including the text of imported
-documents unless you pass `--graph-only`. `import` merges a snapshot into a pot.
+than the active one.
 
 ## Reset and archive
 
@@ -83,5 +72,4 @@ potpie pot archive payments --confirm
 
 `reset` clears a pot's graph and stored documents and keeps the pot.
 `archive` clears them and retires the pot; archived pots cannot be used and are hidden from `pot list` unless
-you pass `--archived`. Both are permanent, so export first if you may need the
-data.
+you pass `--archived`. Both are permanent, so [back up the pot](/products/potpie/guides/backup-and-restore/) first if you may need the data.

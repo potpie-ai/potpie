@@ -1,6 +1,8 @@
 ---
 title: Installation
 description: Install the Potpie CLI from PyPI, choose optional extras, and set up semantic document search.
+sidebar:
+  order: 10
 ---
 
 ## Requirements
@@ -62,7 +64,7 @@ model download. Semantic matches are weaker, but everything works.
 ## Semantic document search with Qdrant
 
 Potpie can store documents such as PDFs, spreadsheets, and wiki pages for agents
-to search (see [Documents](../guides/documents.md)). The default document index,
+to search (see [Add documents](/products/potpie/guides/documents/)). The default document index,
 `qdrant_hybrid`, combines SQLite full-text search with vectors stored in a
 [Qdrant](https://qdrant.tech/) service.
 
@@ -82,7 +84,7 @@ container again with `docker start potpie-qdrant`.
 
 Potpie connects to `http://127.0.0.1:6333` by default. To use another Qdrant
 service, or to use text search only, see
-[Resource search index](../reference/configuration.md#resource-search-index).
+[Resource search index](/products/potpie/reference/configuration/#resource-search-index).
 
 ## Platform notes
 
@@ -122,4 +124,4 @@ directory (`~/.config/potpie`). To remove installed agent skills first, run
 
 ## Next step
 
-Continue with the [quickstart](./quickstart.md).
+Continue with the [quickstart](/products/potpie/quickstart/).

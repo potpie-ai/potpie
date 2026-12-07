@@ -1,6 +1,8 @@
 ---
 title: Configuration
 description: Potpie's home directory, config keys, environment variables, graph backends, and document search index.
+sidebar:
+  hidden: true
 ---
 
 ## Where Potpie keeps data
@@ -92,7 +94,7 @@ The document index makes imported documents searchable.
 | `sqlite_fts` | SQLite full-text search only. Needs no other service. |
 
 For `qdrant_hybrid`, run Qdrant as described in
-[Installation](../getting-started/installation.md#semantic-document-search-with-qdrant),
+[Installation](../../getting-started/installation/#semantic-document-search-with-qdrant),
 or point Potpie at another service:
 
 ```bash

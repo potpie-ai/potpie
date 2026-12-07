@@ -1,6 +1,8 @@
 ---
 title: Troubleshooting
 description: Diagnose the daemon, graph backend, skills, and document index, and read CLI errors and exit codes.
+sidebar:
+  order: 50
 ---
 
 ## Start with doctor
@@ -47,7 +49,7 @@ potpie resource index status
 
 If vector search reports Qdrant as unavailable, start the Qdrant container or
 switch to text-only search. See
-[Resource search index](../reference/configuration.md#resource-search-index).
+[Resource search index](/products/potpie/reference/configuration/#resource-search-index).
 
 ## Errors and exit codes
 

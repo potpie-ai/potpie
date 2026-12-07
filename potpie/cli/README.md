@@ -73,8 +73,8 @@ potpie host use local            # back to this machine
 
 ## Authoritative reference
 
-The user-facing command reference is
-[`docs/reference/cli.md`](../../docs/reference/cli.md). Run `potpie --help`
+The user-facing [command reference](../../docs/reference/cli/index.md) lists
+the CLI options. Run `potpie --help`
 (or `python -m potpie.cli.main --help`) to list the live commands.
 
 ## Local install (this repo)

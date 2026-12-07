@@ -1,6 +1,8 @@
 ---
-title: Managed hosts
+title: Use a managed host and share a pot
 description: Point the CLI at a hosted context graph, switch between hosts, and share pots with your team.
+sidebar:
+  order: 34
 ---
 
 ## Overview

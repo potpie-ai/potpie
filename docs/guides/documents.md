@@ -1,6 +1,8 @@
 ---
-title: Documents
+title: Add documents
 description: Import PDFs, spreadsheets, and Markdown or HTML pages so agents can search and cite them.
+sidebar:
+  order: 33
 ---
 
 ## Overview
@@ -88,4 +90,4 @@ potpie resource index rebuild --confirm
 re-derives the index from the stored files and never loses data.
 
 The default index uses Qdrant for vectors. To set it up or switch to text-only
-search, see [Resource search index](../reference/configuration.md#resource-search-index).
+search, see [Resource search index](/products/potpie/reference/configuration/#resource-search-index).

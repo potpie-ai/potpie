@@ -1,9 +1,17 @@
 ---
-title: Coding harnesses and skills
+title: Coding agents
 description: Install, update, and remove Potpie skills in Claude Code, Codex, Cursor, and OpenCode.
+sidebar:
+  order: 40
 ---
 
-## Supported harnesses
+Potpie installs skills into your coding agent's host application, also called
+a harness. Skills tell the agent how to read and record context with the
+Potpie CLI. They don't sign in to providers or register sources in a pot.
+For that, see [Source control](/products/potpie/integrations/source-control/) and
+[Project tools](/products/potpie/integrations/project-tools/).
+
+## Supported coding agents
 
 | Harness | `--agent` value | Global skills directory | Global instructions |
 | --- | --- | --- | --- |
@@ -17,17 +25,18 @@ To request another harness,
 
 ## Install skills
 
-`potpie setup --agent <harness>` installs skills for you. To install or refresh
-them separately:
+[Initial setup](/products/potpie/quickstart/) installs skills for the
+harness you choose. If Potpie is already set up, you can install skills
+separately. For Codex:
 
 ```bash
 potpie skills install --agent codex
 ```
 
-By default skills install globally, once per harness. Installing the bundle
-also adds or updates a short Potpie block in the harness's global instruction
-file. Potpie edits only the section between `<!-- potpie-start -->` and
-`<!-- potpie-end -->` and keeps everything else in the file.
+By default, skills install globally, once per harness. Where the harness uses
+an instruction file, Potpie adds or updates a routing block between
+`<!-- potpie-start -->` and `<!-- potpie-end -->` and leaves the rest of the
+file intact.
 
 To install into one repository instead:
 
@@ -35,9 +44,10 @@ To install into one repository instead:
 potpie skills install --agent claude --scope project --path .
 ```
 
-Project installs write skills into the repository (for example
-`.claude/skills/`) and merge the Potpie block into the repository's
-`AGENTS.md` or `CLAUDE.md`.
+Run this from the repository root. This example writes skills to
+`.claude/skills/` and updates the Potpie block in the repository's `CLAUDE.md`.
+Use the same `--scope project --path .` flags when checking, updating, or
+removing a project install.
 
 ## The skill bundle
 
@@ -63,14 +73,24 @@ potpie skills install potpie-debug-memory --agent cursor
 
 ## Check and update
 
+Check the installed skills for your harness:
+
 ```bash
 potpie skills status --agent codex
+```
+
+For a fresh bundle install, check that no skills are missing or outdated.
+`status` also flags `drifted` skills (edited since installation) and `disabled`
+skills (removed by ID). Then open your coding agent in the repository and ask
+it to use Potpie to look up project context.
+
+After upgrading Potpie, refresh the installed skills:
+
+```bash
 potpie skills update --agent codex
 ```
 
-`status` lists skills as `installed`, `missing`, `outdated`, `drifted`
-(installed, but edited since), or `disabled`. `update` refreshes everything
-installed, or one skill when you name its ID. Run it after upgrading Potpie.
+Name a skill ID to update just that skill.
 
 ## Remove
 
@@ -81,5 +101,5 @@ potpie skills remove --all --agent claude
 
 A skill removed by ID is remembered as disabled, so later bundle installs skip
 it until you install it again by ID. `--all` removes every Potpie skill for
-that harness and takes the Potpie block back out of its instruction file. Add
-`--scope project --path .` to clean up a repository install.
+that harness in the selected scope and removes its Potpie instruction block
+where present.

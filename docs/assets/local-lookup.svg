@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="540" height="338" viewBox="0 0 540 338" role="img">
+  <title>Local lookup: the task travels out and evidence travels back</title>
+  <rect width="540" height="338" rx="14" fill="#142f32"/>
+  <g font-family="system-ui,sans-serif" text-anchor="middle">
+    <rect x="174" y="14" width="350" height="308" rx="10" fill="#203f43"/>
+    <text x="348" y="40" font-size="16" fill="#bde4db">LOCAL DAEMON PROCESS</text>
+    <g fill="#ffedc8"><rect x="18" y="56" width="107" height="40" rx="6"/><rect x="190" y="56" width="140" height="40" rx="6"/><rect x="366" y="56" width="142" height="40" rx="6"/></g>
+    <g fill="#173438" font-size="19" font-weight="650"><text x="72" y="82">CLI</text><text x="260" y="82">Daemon API</text><text x="437" y="82">Engine</text></g>
+    <path d="M72 96v216 M260 96v216 M437 96v216" stroke="#7f9d9d" stroke-dasharray="3 5"/>
+    <g fill="#e2f6ed" font-size="17"><text x="166" y="127">resolve task</text><text x="349" y="178">read selected pot</text><text x="349" y="233">matching evidence</text><text x="166" y="284">ranked results</text></g>
+    <g fill="none" stroke="#9be2c8" stroke-width="3"><path d="M72 139h185m-9-6 9 6-9 6"/><path d="M260 190h174m-9-6 9 6-9 6"/></g>
+    <g fill="none" stroke="#ffda90" stroke-width="3"><path d="M437 246H264m9-6-9 6 9 6"/><path d="M260 297H76m9-6-9 6 9 6"/></g>
+  </g>
+</svg>
