@@ -767,3 +767,21 @@ def test_shutdown_survives_a_server_that_is_already_gone(tmp_path) -> None:
 
     assert shutdown_embedded_servers() == 0  # counted only what actually stopped
     assert _OPEN_SERVERS == {}
+
+
+def test_backend_graph_provider_creates_range_indexes_on_open(monkeypatch) -> None:
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    graph = _FakeGraph(raise_on_index=True)
+    monkeypatch.setattr(falkordb_writer, "build_falkordb_graph", lambda _s: graph)
+    provider = falkordb_writer.FalkorDBGraphProvider(
+        _FakeSettings(), ensure_indexes=True
+    )
+
+    assert provider() is graph
+    assert provider() is graph
+    index_qs = [q for q, _ in graph.queries if "CREATE" in q and "INDEX" in q]
+    # Once per process, receipts included, and never the vector index.
+    assert len(index_qs) == 5
+    assert any("PotpieMutationReceipt" in q for q in index_qs)
+    assert not any("VECTOR" in q for q in index_qs)

@@ -611,13 +611,31 @@ class FalkorDBGraphProvider:
     a redis-server). Lazy so ``build_container`` never connects at wiring time.
     """
 
-    def __init__(self, settings: ContextEngineSettingsPort) -> None:
+    def __init__(
+        self,
+        settings: ContextEngineSettingsPort,
+        *,
+        ensure_indexes: bool = False,
+    ) -> None:
         self._settings = settings
         self._graph: Any | None = None
+        self._ensure_indexes = ensure_indexes
 
     def __call__(self) -> Any:
         if self._graph is None:
-            self._graph = build_falkordb_graph(self._settings)
+            graph = build_falkordb_graph(self._settings)
+            if self._ensure_indexes:
+                # Writes look entities and receipts up by these range indexes,
+                # but only `potpie setup` created them, and it does not run
+                # again when a release adds one. Existing indexes make each
+                # statement a fast no-op. The vector index stays with setup:
+                # it changes how reads rank claims.
+                for stmt in _INDEX_STATEMENTS:
+                    try:
+                        graph.query(stmt)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("falkordb index skipped (%s): %s", stmt, exc)
+            self._graph = graph
         return self._graph
 
 
