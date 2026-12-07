@@ -35,4 +35,4 @@ potpie graph catalog --profile full
 
 The catalog lists entity types, key formats, predicates, and the allowed subject and object types for each predicate. `full` is the default profile. Check the catalog when you are not sure how to model a relationship, or when the graph rejects a write.
 
-You do not need to build these relationships yourself for everyday records. `potpie record --type decision` uses the ontology to store the decision and relate it to its scope. See [Record a learning](/products/potpie/guides/using-context/#record-a-learning).
+You do not need to build these relationships yourself for everyday records. `potpie record --type decision` uses the ontology to store the decision and relate it to its scope. See [Record a decision or fix](/products/potpie/guides/using-context/#record-a-decision-or-fix).

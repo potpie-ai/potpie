@@ -2,7 +2,7 @@
 title: CLI reference
 description: Every potpie command group and command, with its purpose and main options.
 sidebar:
-  hidden: true
+  order: 70
 ---
 
 Run `potpie <command> --help` for the full option list of any command.
@@ -21,8 +21,7 @@ Put global options before the command, as in `potpie --json status`.
 
 Most commands that read or write a graph accept `--pot <ref>`. A `<ref>` is a
 pot name or ID. You can qualify it as `local:<ref>` or `managed:<ref>`.
-For exit codes, see
-[Read errors and exit codes in Troubleshooting](/products/potpie/troubleshooting/#read-errors-and-exit-codes).
+For exit codes, see [Exit codes](#exit-codes).
 
 ## Context
 
@@ -34,8 +33,8 @@ For exit codes, see
 | `potpie status` | Show host, pot, backend, and skill readiness. Options: `--intent` (default `feature`), `--harness` (default `claude`). |
 | `potpie timeline recent` | List recent project events. Options: `--window`, `--since`, `--until`, `--service`, `--query`, `--query-threshold`, `--limit`, `--format`, `--detail`, `--relations`. |
 
-For record types and examples, see
-[Read and record context](/products/potpie/guides/using-context/).
+For record types, evidence families, and intents, see
+[Records, families, and intents](/products/potpie/reference/records-and-families/).
 
 ## Setup and diagnostics
 
@@ -187,6 +186,26 @@ Skills use these commands to read and write the graph directly.
 | `potpie ledger query` | Read ledger event history without advancing the cursor. Options: `--source`, `--type`, `--since`, `--until`, `--limit`. |
 | `potpie ledger pull --source <id>` | Pull events from a ledger source. |
 | `potpie ledger sources list` | List ledger source connectors. |
+
+## Exit codes
+
+Every `potpie` command exits with one of these codes:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success. |
+| `1` | Validation error, such as a bad argument, an unknown pot, or malformed input. |
+| `2` | Unavailable. The daemon, backend, or host cannot serve the request, or the host does not implement the capability. |
+| `3` | Degraded. The command finished, but some steps failed, for example a step of `potpie setup`. |
+| `4` | Authentication is required or the host rejected the credentials. |
+
+## JSON errors
+
+With `--json`, an error is a JSON object with the keys `code`, `message`, `detail`, and `recommended_next_action`:
+
+```json
+{"code": "pot_not_found", "message": "No pot matching 'nosuchpot'.", "detail": null, "recommended_next_action": "run 'potpie pot list'"}
+```
 
 ## Cloud
 

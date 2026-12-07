@@ -2,7 +2,7 @@
 title: Troubleshooting
 description: Diagnose the daemon, graph backend, skills, and document index, and read CLI errors and exit codes.
 sidebar:
-  order: 50
+  order: 80
 ---
 
 ## Start with doctor
@@ -56,25 +56,9 @@ potpie resource index status
 
 If the status reports Qdrant as unavailable, start the Qdrant container or switch to text-only search. For both options, see [Resource search index in the configuration reference](/products/potpie/reference/configuration/#resource-search-index).
 
-## Read errors and exit codes
+## Read an error
 
-Every command exits with one of these codes:
-
-| Code | Meaning |
-| --- | --- |
-| `0` | Success. |
-| `1` | Validation error, such as a bad argument, an unknown pot, or malformed input. |
-| `2` | Unavailable. The daemon, backend, or host cannot serve the request, or the host does not implement the capability. |
-| `3` | Degraded. The command finished, but some steps failed, for example a step of `potpie setup`. |
-| `4` | Authentication is required or the host rejected the credentials. |
-
-With `--json`, an error is a JSON object with the keys `code`, `message`, `detail`, and `recommended_next_action`:
-
-```json
-{"code": "pot_not_found", "message": "No pot matching 'nosuchpot'.", "detail": null, "recommended_next_action": "run 'potpie pot list'"}
-```
-
-To print the full traceback of an unexpected error, put `--verbose` before the command name.
+With `--json`, every error is a JSON object. Its `recommended_next_action` key names the command to run next. To print the full traceback of an unexpected error, put `--verbose` before the command name. For the meaning of each exit code, see [Exit codes](/products/potpie/reference/cli/#exit-codes).
 
 ## Get help
 

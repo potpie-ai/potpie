@@ -37,8 +37,6 @@ The table below shows the result when `default` is the active pot and you work i
 | `payments` and `sandbox` are both linked, and no repository default is set. | None. `default` is not one of the linked pots, so you must choose one. |
 | You pass `--pot sandbox` for one lookup. | `sandbox`, for this command only. The repository default does not change. |
 
-If a result seems to come from another project, run `potpie pot linked` and `potpie pot default show` in the checkout before you change the search terms.
-
 ## Registration is not ingestion
 
 A **source** is a place that a pot can draw context from. A source can be a code repository, a Linear team, a Jira project, a Confluence space, a Notion workspace, or a URL. When you register a source, `potpie` stores its kind, location, and name in the pot. Registration does not scan a repository, fetch a page, or write claims to the graph. Coding agents read registered sources and record relevant facts as they work. Imported documents are stored and indexed separately from source registration.

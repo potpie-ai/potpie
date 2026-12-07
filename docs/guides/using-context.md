@@ -28,17 +28,13 @@ Pass the task description to `resolve`:
 potpie resolve "add retry logic to the payment webhook handler"
 ```
 
-`resolve` infers an intent from the task text and searches the evidence families that the intent needs. Use these options to override the defaults:
+`resolve` infers an intent from the task text and searches the evidence families that the intent needs. To choose the families yourself, pass `--include`. To set the intent, pass `--intent`. To search more deeply, pass `--mode balanced` or `--mode deep`:
 
-| Option | Effect |
-| --- | --- |
-| `--intent` | One of `debugging`, `definition`, `docs`, `feature`, `onboarding`, `operations`, `planning`, `refactor`, `review`, `security`, `test`, or `unknown`. |
-| `--include` | Comma-separated families, such as `decisions,prior_bugs`. |
-| `--mode` | Retrieval depth: `fast` (default), `balanced`, `deep`, or `verify`. |
-| `--limit` | Maximum results across all families. The default is 12. |
-| `--pot` | Read a specific pot. |
+```bash
+potpie resolve "why do webhook retries create duplicate charges?" --include decisions,prior_bugs --mode deep
+```
 
-For the list of families, see [The context graph](/products/potpie/concepts/context-graph/).
+For every intent, family, and mode, see [Records, families, and intents](/products/potpie/reference/records-and-families/).
 
 ## Look up something specific
 
@@ -51,7 +47,7 @@ potpie search "SLA" --include docs
 
 `search` accepts the `--include`, `--intent`, `--limit`, and `--pot` options from `resolve`. It does not accept `--mode`.
 
-## Record a learning
+## Record a decision or fix
 
 Run `potpie record` with a type and a one-line summary:
 
@@ -59,18 +55,7 @@ Run `potpie record` with a type and a one-line summary:
 potpie record --type <type> --summary "<one-line summary>" [--detail key=value ...]
 ```
 
-Potpie checks the required `--detail` keys of a structured type and returns structured records through a dedicated reader. Each structured type needs these keys:
-
-| Type | Required details |
-| --- | --- |
-| `decision` | `rationale` |
-| `fix` | none |
-| `bug_pattern` | `kind` |
-| `preference` | `policy_kind` |
-| `policy` | `policy_kind` |
-| `verification` | `target_ref`, `outcome` |
-
-The free-form types store the summary and any details as a note. The free-form types are `diagnostic_signal`, `doc_reference`, `feature_note`, `incident_summary`, `integration_note`, `investigation`, `runbook_note`, `service_note`, and `workflow`.
+Each record type needs its own `--detail` keys. For example, a `decision` needs `rationale`. For every type and its required keys, see [Record types](/products/potpie/reference/records-and-families/#record-types).
 
 Repeat `--detail` to add more fields. Repeat a key to build a list. To attach the record to one part of the project, add `--scope key:value`:
 

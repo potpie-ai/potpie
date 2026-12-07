@@ -2,7 +2,7 @@
 title: Contributing
 description: Set up a Potpie development checkout, run the relevant tests, and report issues or propose changes.
 sidebar:
-  order: 60
+  order: 90
 ---
 
 ## Set up a development checkout

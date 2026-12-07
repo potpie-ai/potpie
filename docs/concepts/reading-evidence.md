@@ -45,4 +45,4 @@ The first delivery tells you nothing about the guard, because both versions proc
 
 First, check [which pot the checkout selects](/products/potpie/concepts/pots-and-sources/). Then check whether anyone recorded the decision or imported the document that you expected. Registering a repository does not add its pull requests or tests to the graph.
 
-If the pot has no answer, go back to the code, the test, or the original discussion. When you know why the check exists, [record the decision and its rationale](/products/potpie/guides/using-context/#record-a-learning). The next reviewer can then find it.
+If the pot has no answer, go back to the code, the test, or the original discussion. When you know why the check exists, [record the decision and its rationale](/products/potpie/guides/using-context/#record-a-decision-or-fix). The next reviewer can then find it.

@@ -2,14 +2,14 @@
 title: Quickstart
 description: Set up Potpie for a repository and a coding agent, then read and record your first context.
 sidebar:
-  order: 2
+  order: 3
 ---
 
 In this tutorial, you set up Potpie for one repository and one coding agent. You then record a decision and read it back from the context graph.
 
 ## Before you start
 
-You need the Potpie CLI. If `potpie --version` fails, install the CLI with `uv tool install potpie`. For prerequisites and other install methods, see [Installation](/products/potpie/getting-started/installation/).
+You need the Potpie CLI. If `potpie --version` fails, install the CLI with `uv tool install potpie`. For prerequisites and other install methods, see [Installation](/products/potpie/installation/).
 
 Open a terminal in the repository that you want your coding agent to work on.
 
@@ -35,6 +35,8 @@ After the checklist, the wizard asks four questions in this order:
 The wizard then creates the pot and makes it the active pot. It also registers the current repository as a source of that pot. When setup is done, the wizard prints that the pot is ready.
 
 You can run `potpie setup` again at any time. A second run does not register the same repository twice, so you can rerun it to repair a step that failed.
+
+To run setup in a script or CI without questions, see [Run setup without prompts](/products/potpie/installation/#run-setup-without-prompts).
 
 ## 2. Check readiness
 
@@ -109,16 +111,6 @@ potpie ui
 The CLI prints the explorer URL and opens it in your browser. The daemon serves the explorer. To print the URL without opening a browser, run `potpie ui --no-open`.
 
 ![The Potpie graph explorer showing project entities and the links between them](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/web_ui.png)
-
-## Set up without prompts
-
-In scripts and CI, pass your choices as flags and add `--yes`:
-
-```bash
-potpie setup --repo . --agent codex --yes
-```
-
-With `--yes`, setup asks no questions. It creates a pot named `default`, or the name you pass with `--pot`. It registers the repository from `--repo` and installs skills for the agent from `--agent`. `--agent` accepts `claude`, `codex`, `cursor`, or `opencode`. The default is `claude`. To list the setup steps without running them, add `--dry-run`.
 
 ## Next steps
 

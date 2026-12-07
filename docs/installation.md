@@ -1,8 +1,8 @@
 ---
 title: Installation
-description: Install the Potpie CLI from PyPI, choose optional extras, and set up semantic document search.
+description: Install, upgrade, and uninstall the Potpie CLI, choose optional extras, and run setup without prompts.
 sidebar:
-  order: 10
+  order: 2
 ---
 
 ## Requirements
@@ -12,7 +12,7 @@ Potpie needs the following software:
 - Python 3.12, 3.13, or 3.14
 - macOS, Linux, or Windows
 - [uv](https://docs.astral.sh/uv/), which is recommended, or `pip`
-- Docker or Podman, if you want semantic document search with Qdrant
+- Docker or Podman, if you want [vector search over imported documents](/products/potpie/guides/documents/#turn-on-vector-search-with-qdrant)
 
 ## Install the CLI
 
@@ -62,23 +62,6 @@ uv tool install "potpie[embeddings]"
 
 Without `embeddings`, Potpie uses its built-in hashing embedder, `local-hashing-v1`, which downloads no model. Semantic matches are weaker, but every command works.
 
-## Semantic document search with Qdrant
-
-Potpie can store documents such as PDFs, spreadsheets, and wiki pages for agents to search. For details, see [Add documents](/products/potpie/guides/documents/). The default document index, `qdrant_hybrid`, combines SQLite full-text search with vectors stored in a [Qdrant](https://qdrant.tech/) service.
-
-Qdrant is optional. When Qdrant is not running, document text search keeps working, and `potpie resource index status` reports why vector search is unavailable.
-
-To run Qdrant locally, start a container:
-
-```bash
-docker run -d --name potpie-qdrant -p 127.0.0.1:6333:6333 \
-  -v potpie-qdrant-data:/qdrant/storage qdrant/qdrant:v1.19.2
-```
-
-The same command works with `podman`. The named volume keeps vectors when the container restarts, and the port accepts connections from this machine only. To start a stopped container again, run `docker start potpie-qdrant`.
-
-Potpie connects to `http://127.0.0.1:6333` by default. To use another Qdrant service, or to use text search only, see [Resource search index](/products/potpie/reference/configuration/#resource-search-index).
-
 ## Platform notes
 
 The default graph backend depends on the platform:
@@ -94,6 +77,16 @@ The `potpie-falkordblite` and `falkordblite` packages provide the same Python mo
 3. Install `potpie-falkordblite`.
 
 For a `uv tool` install, reinstall Potpie into a new tool environment instead.
+
+## Run setup without prompts
+
+In scripts and CI, pass your choices as flags and add `--yes`:
+
+```bash
+potpie setup --repo . --agent codex --yes
+```
+
+With `--yes`, setup asks no questions. It creates a pot named `default`, or the name you pass with `--pot`. It registers the repository from `--repo` and installs skills for the agent from `--agent`. `--agent` accepts `claude`, `codex`, `cursor`, or `opencode`. The default is `claude`. To list the setup steps without running them, add `--dry-run`.
 
 ## Upgrade
 
@@ -144,4 +137,4 @@ Uninstalling keeps your data. To delete the data, remove two directories:
 
 ## Next step
 
-Continue with the [quickstart](/products/potpie/quickstart/).
+To set up your first repository step by step, follow the [quickstart](/products/potpie/quickstart/).

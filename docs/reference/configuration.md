@@ -2,7 +2,7 @@
 title: Configuration
 description: Potpie's home directory, config keys, environment variables, graph backends, and document search index.
 sidebar:
-  hidden: true
+  order: 71
 ---
 
 ## Where Potpie keeps data
@@ -104,31 +104,6 @@ The document index makes imported documents searchable.
 | `sqlite_fts` | SQLite full-text search only. Needs no other service. |
 | `none` | No index. Document search returns no chunks. |
 
-For `qdrant_hybrid`, run Qdrant as described in
-[Semantic document search with Qdrant in Installation](/products/potpie/getting-started/installation/#semantic-document-search-with-qdrant),
-or point Potpie at another Qdrant service:
+`qdrant_hybrid` reads the Qdrant service from `CONTEXT_ENGINE_QDRANT_URL` and `CONTEXT_ENGINE_QDRANT_API_KEY`. Qdrant stores vectors and pot and document identifiers. SQLite stores the document text, cached embeddings, and pending vector updates. If Qdrant is unreachable, text search still works. A background worker sends the pending vectors when Qdrant is reachable again, without computing the embeddings again.
 
-```bash
-export CONTEXT_ENGINE_QDRANT_URL="https://your-qdrant-host.example"
-export CONTEXT_ENGINE_QDRANT_API_KEY="your-service-api-key"
-potpie daemon restart
-```
-
-In PowerShell, set the same variables, then run `potpie daemon restart`:
-
-```powershell
-$env:CONTEXT_ENGINE_QDRANT_URL = "https://your-qdrant-host.example"
-$env:CONTEXT_ENGINE_QDRANT_API_KEY = "your-service-api-key"
-```
-
-Qdrant stores vectors and pot and document identifiers. SQLite stores the
-document text, cached embeddings, and pending vector updates. If Qdrant is
-unreachable, text search still works. A background worker sends the pending
-vectors when Qdrant is reachable again, without computing the embeddings again.
-
-To use text search only, run these commands:
-
-```bash
-potpie config set resource_index sqlite_fts
-potpie daemon restart
-```
+To run Qdrant or switch to text search only, see [Add documents](/products/potpie/guides/documents/#turn-on-vector-search-with-qdrant).

@@ -22,7 +22,7 @@ By default, the graph is stored on your machine. The [architecture overview](/pr
 
 These pages cover the next steps:
 
-- [Install the CLI](/products/potpie/getting-started/installation/), then [set up your first repository](/products/potpie/quickstart/).
+- [Install the CLI](/products/potpie/installation/), then [set up your first repository](/products/potpie/quickstart/).
 - Learn [what the graph stores](/products/potpie/concepts/context-graph/) and [how pots and sources scope context](/products/potpie/concepts/pots-and-sources/).
 - [Read and record context](/products/potpie/guides/using-context/), [explore the graph](/products/potpie/guides/graph-explorer/), or [add documents](/products/potpie/guides/documents/).
 - Configure a [coding agent](/products/potpie/integrations/coding-agents/), connect [source control](/products/potpie/integrations/source-control/), or add [project tools](/products/potpie/integrations/project-tools/).

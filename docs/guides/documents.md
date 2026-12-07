@@ -1,11 +1,11 @@
 ---
 title: Add documents
-description: Import PDFs, spreadsheets, and Markdown or HTML pages so agents can search and cite them.
+description: Import PDFs, spreadsheets, and Markdown or HTML pages so coding agents can search and cite them, and set up vector search.
 sidebar:
   order: 33
 ---
 
-Import a long document, such as a spec, runbook, report, or spreadsheet, so that coding agents can search and cite it. Potpie stores a document as chunks of text grouped into sections. The context graph points at the chunks. The document index makes the chunk text searchable through the `docs` and `resources` families of `resolve` and `search`.
+Import a long document, such as a spec, runbook, report, or spreadsheet, so that coding agents can search and cite it. Potpie stores a document as chunks of text grouped into sections. `potpie resolve` and `potpie search` return its passages through the `docs` and `resources` evidence families.
 
 ## Ask your coding agent
 
@@ -13,76 +13,69 @@ Ask your coding agent to import the file:
 
 > Import docs/oncall-runbook.pdf into Potpie.
 
-The `potpie-resource-pdf`, `potpie-resource-spreadsheet`, and `potpie-resource-markdown` skills tell the agent how to import a document. The agent writes an extraction script, imports the result, writes section summaries, and links the document to the entities it covers.
+The `potpie-resource-pdf`, `potpie-resource-spreadsheet`, and `potpie-resource-markdown` skills tell the agent how to do this task. The agent writes an extraction script, imports the result, writes section summaries, and links the document to the entities it covers.
 
-## Prepare a chunk directory
+## Import a document yourself
 
-`potpie resource import` reads a directory with this layout:
+1. Write a chunk directory that follows the [document import format](/products/potpie/reference/document-format/).
+2. Import the directory as one document:
 
-```text
-out/
-  meta.json
-  <section-slug>/0000.txt
-  <section-slug>/0001.txt
-```
+   ```bash
+   potpie resource import out/ --doc oncall-runbook --source-kind pdf
+   ```
 
-`meta.json` describes the document and its sections:
+3. List the sections and chunk IDs of the document:
 
-```json
-{
-  "source_ref": "https://wiki.example.com/payments/oncall",
-  "source_kind": "html",
-  "sections": [
-    {
-      "slug": "rollback-procedure",
-      "title": "Rolling back a bad deploy",
-      "summary": "",
-      "ordinal": 2,
-      "chunks": [
-        {"seq": 0, "label": "Preconditions and freeze checklist"},
-        {"seq": 1, "label": "helm rollback steps and verification"}
-      ]
-    }
-  ]
-}
-```
+   ```bash
+   potpie resource list --doc oncall-runbook
+   ```
 
-The import checks each field against these rules:
+4. Read one chunk by its ID:
 
-| Field | Rule |
-| --- | --- |
-| Chunk file | UTF-8 text, at most 8,000 characters. Aim for about 4,000. |
-| Section | One to five chunks. More than five produces a warning. |
-| `label` | Required for every chunk. At most 200 characters. |
-| `title` | At most 200 characters. |
-| `summary` | At most 2,000 characters. An empty summary marks the section as pending. |
-| `slug` | Lowercase letters, digits, and single hyphens. Keep it the same across re-imports. |
+   ```bash
+   potpie resource get potpie://res/oncall-runbook/rollback-procedure/0000@rev1
+   ```
 
-## Import and read a document
-
-Use these commands to import, list, read, and remove a document:
-
-```bash
-potpie resource import out/ --doc oncall-runbook --source-kind pdf
-potpie resource list --doc oncall-runbook
-potpie resource get potpie://res/oncall-runbook/rollback-procedure/0000@rev1
-potpie resource rm oncall-runbook --confirm
-```
-
-A chunk ID has the form `potpie://res/<doc>/<section>/<seq>`. The sequence number has four digits, and an optional `@rev<N>` suffix names a revision. `resource list` and search results print chunk IDs.
-
-If you import the same `--doc` again, the import replaces the whole document in one step. If a section's content did not change and its new `summary` is empty, the section keeps the summary from the previous import.
+To update the document, import a new chunk directory with the same `--doc` slug. To remove the document, run `potpie resource rm oncall-runbook --confirm`.
 
 ## Build the search index
 
-The import command returns before the embeddings exist. The daemon creates them in the background. Use these commands to check the index or build it now:
+The import command returns before the embeddings exist. The daemon creates them in the background.
+
+- To see the state of the index, run `potpie resource index status`.
+- To embed all pending chunks before the next command, such as in CI, run `potpie resource index build --wait`.
+- To drop the index and build it again from the stored chunk files, run `potpie resource index rebuild --confirm`. The stored files do not change.
+
+## Turn on vector search with Qdrant
+
+The default document index, `qdrant_hybrid`, combines SQLite full-text search with vectors in a [Qdrant](https://qdrant.tech/) service. Without Qdrant, text search still works, and `potpie resource index status` reports why vector search is unavailable.
+
+To run Qdrant on your machine, start a container. The same command works with `podman`:
 
 ```bash
-potpie resource index status
-potpie resource index build --wait
-potpie resource index rebuild --confirm
+docker run -d --name potpie-qdrant -p 127.0.0.1:6333:6333 \
+  -v potpie-qdrant-data:/qdrant/storage qdrant/qdrant:v1.19.2
 ```
 
-`build --wait` embeds all pending chunks before it returns. Use it in CI or when you need search to work before the next command. `rebuild` drops the index and builds it again from the stored chunk files. It does not change the stored files.
+The named volume keeps the vectors when the container restarts. The port accepts connections from this machine only. Potpie connects to `http://127.0.0.1:6333` by default, so no configuration is necessary. To start a stopped container again, run `docker start potpie-qdrant`.
 
-The default index stores vectors in Qdrant. To set up Qdrant or switch to text-only search, see [Resource search index in the configuration reference](/products/potpie/reference/configuration/#resource-search-index).
+To use another Qdrant service, set its URL and key in the shell that starts the daemon, then restart the daemon:
+
+```bash
+export CONTEXT_ENGINE_QDRANT_URL="https://your-qdrant-host.example"
+export CONTEXT_ENGINE_QDRANT_API_KEY="your-service-api-key"
+potpie daemon restart
+```
+
+In PowerShell, set the variables with `$env:CONTEXT_ENGINE_QDRANT_URL = "..."` and `$env:CONTEXT_ENGINE_QDRANT_API_KEY = "..."`.
+
+If Qdrant becomes unreachable, text search keeps working. The daemon sends the pending vectors when Qdrant is reachable again.
+
+## Use text search only
+
+To stop using Qdrant, switch the index to SQLite full-text search and restart the daemon:
+
+```bash
+potpie config set resource_index sqlite_fts
+potpie daemon restart
+```

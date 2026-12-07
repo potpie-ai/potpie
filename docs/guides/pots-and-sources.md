@@ -5,9 +5,9 @@ sidebar:
   order: 32
 ---
 
-## Create and switch pots
+Create pots, choose which pot each repository uses, and register the sources that a pot draws context from. For what a pot is and when to split one, see [Pots and sources](/products/potpie/concepts/pots-and-sources/).
 
-A pot holds one isolated context graph. Create one pot per project, or one pot per team when several repositories share context.
+## Create and switch pots
 
 Use these commands to list, create, select, inspect, and rename pots:
 
@@ -36,6 +36,8 @@ potpie pot default clear
 
 The three `default` commands act on the current repository. To act on another repository, add `--repo <path>`.
 
+If `potpie resolve` or `potpie search` returns results from another project, run `potpie pot linked` and `potpie pot default show` in the checkout. Fix the routing before you change the search terms.
+
 ## Register sources
 
 Use these commands to register, list, check, and remove sources:
@@ -51,7 +53,7 @@ Each source kind takes a different location:
 
 | Kind | Location |
 | --- | --- |
-| `repo` | A path, `owner/repo`, or a URL. `.` or `current` registers the current repository. GitHub, GitLab, and GitBucket repositories all use `repo`. |
+| `repo` | A path, a clone URL, or `host/owner/repo`. `.` or `current` registers the current repository. GitHub, GitLab, and GitBucket repositories all use `repo`. |
 | `linear` | A Linear workspace, team, or issue. |
 | `jira` | A Jira project or issue. |
 | `confluence` | A Confluence space or page. |
@@ -60,7 +62,7 @@ Each source kind takes a different location:
 
 Registering a source does not scan or ingest it. Coding agents add facts from a source when a task needs them, or when you ask them to ingest the source.
 
-When you register a repository source, Potpie makes the pot that repository's default. To skip the default, add `--no-default`. To register the source in a pot other than the resolved pot, add `--pot <ref>`.
+When you register a repository source, Potpie makes the pot that repository's default. To skip the default, add `--no-default`. Registration uses the active pot. To register the source in another pot, add `--pot <ref>`.
 
 ## Reset or archive a pot
 

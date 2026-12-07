@@ -23,25 +23,13 @@ See [Graph ontology](/products/potpie/concepts/ontology/) for how entity keys wo
 
 A record is useful when it states a decision and its reason. "Investigated webhooks today" does not help the next person decide anything. "Keep the duplicate-event check because the provider can retry a delivery" gives them a decision and a reason to look up. Name the handler that the record applies to. Keep a reference to the code, test, or discussion that supports it.
 
-A **record** is a durable learning that you write with `potpie record`. Structured record types are `decision`, `fix`, `bug_pattern`, `preference`, `policy`, and `verification`. `potpie` validates their required details, and a dedicated reader returns them through the matching evidence family. Free-form record types, such as `workflow` and `runbook_note`, store the summary and details as a note.
+A **record** is a fact that you or a coding agent writes with `potpie record`. Structured record types, such as `decision` and `fix`, have required fields, and Potpie returns them through a matching evidence family. Free-form types, such as `workflow`, store the summary and details as a note. [Record types](/products/potpie/reference/records-and-families/#record-types) lists every type.
 
 ## Evidence families
 
-Potpie groups evidence into named families. A task can then ask for only the kinds of context that it needs. Potpie has these built-in families:
+Potpie groups evidence into named families, such as `decisions`, `prior_bugs`, `owners`, and `timeline`. Each family has its own reader, which knows which entities and claims to return. A task asks only for the families it needs. A debugging task reads past bugs and recent changes. A review reads decisions, coding preferences, and owners.
 
-| Family | What it returns |
-| --- | --- |
-| `decisions` | Decisions, their rationale, and what they affect. |
-| `prior_bugs` | Bug patterns, fixes that worked, fixes that failed, and verification outcomes. |
-| `coding_preferences` | Coding preferences and policies that apply to the task scope. |
-| `owners` | Owners of services and repositories, and team membership. |
-| `infra_topology` | Services, environments, deployments, and dependencies. |
-| `features` | Features that a repository or service provides, and where they are implemented. |
-| `timeline` | Activities that mention the scope, such as pull requests, tickets, deploys, and alerts. |
-| `docs` | Documents and document sections, matched on their summaries and text. |
-| `resources` | Matching passages from the text of imported documents. |
-
-Enabled extensions can add more families. `potpie graph catalog` lists them.
+When you do not name the families, `potpie resolve` infers an intent from the task text, and the intent selects them. [Evidence families](/products/potpie/reference/records-and-families/#evidence-families) lists every family and the families each intent searches.
 
 ## Evidence, not answers
 
