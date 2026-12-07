@@ -177,50 +177,89 @@ def visible_receipt(
     commit shows again once its repository does. One that no longer exists is
     judged by the last state the commit recorded for it, and is left out when
     the commit recorded none.
+
+    The values a commit recorded are judged too, by the repositories the
+    element had then: a state known only from hidden repositories is left
+    out even when a visible repository touched the element later. The
+    journal keeps those repositories only where the commit changed them, so
+    where it did not, the element is shown only if none of its repositories
+    is hidden now.
     """
     changes = (*receipt.semantic_changes, *receipt.audit_changes)
     if not hidden or not changes:
         return receipt
+    records = [(c.record_id, c.kind, c.logical_key) for c in changes] + [
+        (c["record_id"], c["kind"], c["logical_key"]) for c in receipt.display_context
+    ]
     entities = entity_properties_many(
         query,
         pot_id=receipt.pot_id,
-        entity_keys=[c.logical_key for c in changes if c.kind == "entity"],
+        entity_keys=[key for _, kind, key in records if kind == "entity"],
     )
     claims = {
         row.record_id: row.properties
         for row in query.find_claims(
             ClaimQueryFilter(
                 pot_id=receipt.pot_id,
-                record_id_in=tuple(c.record_id for c in changes if c.kind != "entity"),
+                record_id_in=tuple(id_ for id_, kind, _ in records if kind != "entity"),
                 include_invalidated=True,
                 include_retired=True,
             )
         )
     }
+    # Each element's repositories in the states this commit recorded.
+    recorded: dict[str, list[tuple[str, ...]]] = {}
+    for change in changes:
+        states = recorded.setdefault(change.record_id, [])
+        for record in (change.before_record, change.after_record):
+            if record is not None:
+                states.append(repositories_of(record.fields.get("properties")))
+        for field in change.fields:
+            if field.path == ("properties", REPOSITORIES_PROPERTY):
+                states.extend(
+                    repositories_of({REPOSITORIES_PROPERTY: side.value})
+                    for side in (field.before, field.after)
+                    if side.present
+                )
 
-    def shown(change: RecordChange) -> bool:
+    def shown(record_id: str, kind: str, logical_key: str, last: Any) -> bool:
         stored = (
-            entities.get(change.logical_key)
-            if change.kind == "entity"
-            else claims.get(change.record_id)
+            entities.get(logical_key) if kind == "entity" else claims.get(record_id)
         )
         if stored is None:
-            last = change.after_record or change.before_record
             if last is None:
                 return False
             stored = last.fields.get("properties")
-        return not is_hidden(stored, hidden)
+        states = recorded.get(record_id)
+        if not states:
+            return not any(repo in hidden for repo in repositories_of(stored))
+        return not is_hidden(stored, hidden) and not any(
+            all(repo in hidden for repo in state) for state in states if state
+        )
 
-    semantic = tuple(c for c in receipt.semantic_changes if shown(c))
-    audit = tuple(c for c in receipt.audit_changes if shown(c))
+    def change_shown(change: RecordChange) -> bool:
+        last = change.after_record or change.before_record
+        return shown(change.record_id, change.kind, change.logical_key, last)
+
+    semantic = tuple(c for c in receipt.semantic_changes if change_shown(c))
+    audit = tuple(c for c in receipt.audit_changes if change_shown(c))
     if not semantic and not audit:
         return None
     kept = {c.record_id for c in (*semantic, *audit)}
+    contexts = {c["record_id"]: c for c in receipt.display_context}
+    # An endpoint's name and labels are shown only if the endpoint is.
     kept.update(
         endpoint
         for context in receipt.display_context
         if context["record_id"] in kept
         for endpoint in context.get("endpoint_record_ids", ())
+        if endpoint in contexts
+        and shown(
+            endpoint,
+            contexts[endpoint]["kind"],
+            contexts[endpoint]["logical_key"],
+            None,
+        )
     )
     return replace(
         receipt,

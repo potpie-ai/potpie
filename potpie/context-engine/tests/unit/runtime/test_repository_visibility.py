@@ -5,6 +5,7 @@ import pytest
 from potpie_context_engine.adapters.outbound.graph.local_commit_mirror import (
     LocalCommitMirror,
 )
+from potpie_context_engine.core.graph_journal import journal_json
 from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter
 from potpie_context_engine.core.runtime import build_graph_runtime
 from potpie_context_engine.testing import (
@@ -52,6 +53,7 @@ class _Host:
         object_: str,
         runtime=None,
         subject: str = "service:a",
+        name: str | None = None,
         **properties,
     ) -> None:
         self.source = source
@@ -66,6 +68,8 @@ class _Host:
             "evidence": [{"source_ref": "repo:manifest"}],
             "description": f"{subject} depends on {object_}",
         }
+        if name:
+            operation["object"]["name"] = name
         if properties:
             operation["properties"] = properties
         proposal = runtime.propose({"operations": [operation]}, pot_id=POT)
@@ -149,8 +153,9 @@ def test_knowledge_also_known_outside_repositories_is_never_hidden():
 async def test_history_and_commits_leave_out_hidden_repositories(tmp_path):
     host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
     host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
-    # a→b from A, a→c from B, and x→y from A alone: A's first commit also
-    # touches service:a, which B knows too; its second touches nothing else.
+    # a→b from A, a→c from B, and x→y from A alone. B knows service:a too,
+    # but A's commit created it and B's commit records its state from before:
+    # both states are known only from A, so neither commit shows service:a.
     host.write(REPO_A, "service:b")
     host.write(REPO_B, "service:c")
     host.write(REPO_A, "service:y", subject="service:x")
@@ -186,8 +191,8 @@ async def test_history_and_commits_leave_out_hidden_repositories(tmp_path):
     assert await seen("github.com/other/repo") == everything
     assert await seen(REPO_A) == (
         ["claim", "plan"],
-        [["service:a"], ["service:a", "service:c"]],
-        {"service:a", "service:c"},
+        [["service:c"]],
+        {"service:c"},
     )
     # A commit with nothing left to show cannot be opened by its id either.
     host.hidden = []
@@ -195,6 +200,32 @@ async def test_history_and_commits_leave_out_hidden_repositories(tmp_path):
     host.hidden = [REPO_A]
     refused = await commits.commit_show_async(hidden_commit["commit_id"], pot_id=POT)
     assert not refused["ok"]
+
+
+async def test_commit_details_withhold_values_a_hidden_repository_supplied(tmp_path):
+    host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
+    host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
+    # A names b. B then also states a->b, links b->c while b still has A's
+    # name, and renames b. Only B's name is current; A's must not show.
+    host.write(REPO_A, "service:b", name="secret from a")
+    host.write(REPO_B, "service:b")
+    host.write(REPO_B, "service:c", subject="service:b")
+    host.write(REPO_B, "service:b", name="public from b")
+    host.hidden = [REPO_A]
+    commits = host.runtime.commit_service
+
+    page = await commits.commits_async(pot_id=POT)
+    details = [
+        await commits.commit_show_async(header["commit_id"], pot_id=POT)
+        for header in page["headers"]
+    ]
+
+    assert page["ok"] and all(detail["ok"] for detail in details)
+    shown = journal_json([page, details])
+    # Not as an earlier value, an endpoint's name, or A's own name.
+    assert "secret from a" not in shown
+    assert REPO_A not in shown
+    assert "service:c" in shown
 
 
 async def test_a_commit_page_reads_past_hidden_commits(tmp_path, monkeypatch):
