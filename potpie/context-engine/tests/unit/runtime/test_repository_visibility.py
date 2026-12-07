@@ -359,6 +359,45 @@ async def test_a_revert_preview_withholds_the_hidden_value_it_would_restore(
     assert restored["name"] == "secret from a"
 
 
+async def test_a_revert_that_brings_a_hidden_repository_back_withholds_its_value(
+    tmp_path,
+):
+    host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
+    host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
+    commits = host.runtime.commit_service
+    commits.previews = LocalRollbackPreviews(tmp_path / "previews.sqlite")
+    host.write(REPO_B, "service:b", name="first from b")
+    host.write(REPO_A, "service:b", name="secret from a")
+
+    async def revert_head() -> None:
+        head = (await commits.commits_async(pot_id=POT))["headers"][0]["commit_id"]
+        preview = await commits.revert_preview_async(
+            head, pot_id=POT, expected_head=head
+        )
+        applied = await commits.apply_preview_async(
+            preview["preview"].preview_id, pot_id=POT
+        )
+        assert applied["ok"], applied
+
+    # Undo A's commit, then undo the undo: A and its name come back.
+    await revert_head()
+    await revert_head()
+
+    async def shown(*hidden: str) -> str:
+        host.hidden = list(hidden)
+        page = await commits.commits_async(pot_id=POT)
+        return journal_json(
+            [
+                await commits.commit_show_async(header["commit_id"], pot_id=POT)
+                for header in page["headers"]
+            ]
+        )
+
+    assert "secret from a" not in await shown(REPO_A)
+    assert "secret from a" in await shown("github.com/other/repo")
+    assert "secret from a" in await shown()
+
+
 def test_a_rejected_proposal_is_hidden_with_its_repository():
     host = _Host()
     host.source = REPO_A

@@ -237,26 +237,17 @@ def visible_receipt(
     }
     # Each element's repositories in the states this commit recorded.
     recorded: dict[str, list[tuple[str, ...]]] = {}
-    # And in the state just before it, where the commit recorded that.
-    previous: dict[str, tuple[str, ...]] = {}
     for change in changes:
         states = recorded.setdefault(change.record_id, [])
         for record in (change.before_record, change.after_record):
             if record is not None:
                 states.append(repositories_of(record.fields.get("properties")))
-        if change.before_record is not None:
-            previous[change.record_id] = states[0]
         for field in change.fields:
             if field.path == ("properties", REPOSITORIES_PROPERTY):
                 states.extend(
                     repositories_of({REPOSITORIES_PROPERTY: side.value})
                     for side in (field.before, field.after)
                     if side.present
-                )
-                previous[change.record_id] = (
-                    repositories_of({REPOSITORIES_PROPERTY: field.before.value})
-                    if field.before.present
-                    else ()
                 )
 
     def stored_of(record_id: str, kind: str, logical_key: str, last: Any) -> Any:
@@ -306,23 +297,24 @@ def visible_receipt(
         )
     )
     # A previous value came from whoever last wrote it, which the journal
-    # does not record. It is withheld unless no hidden repository knew the
-    # element then; the current repositories stand in where the commit
-    # recorded none.
+    # does not record. It is withheld if a hidden repository knew the
+    # element before or after the commit, or knows it now.
     withheld = {
         c.record_id
         for c in (*semantic, *audit)
-        if any(
-            repo in hidden
-            for repo in previous.get(c.record_id)
-            or repositories_of(
-                stored_of(
-                    c.record_id,
-                    c.kind,
-                    c.logical_key,
-                    c.after_record or c.before_record,
-                )
-            )
+        if hidden_knew(
+            (
+                *recorded.get(c.record_id, ()),
+                repositories_of(
+                    stored_of(
+                        c.record_id,
+                        c.kind,
+                        c.logical_key,
+                        c.after_record or c.before_record,
+                    )
+                ),
+            ),
+            hidden,
         )
     }
     renamed = {
@@ -356,6 +348,14 @@ def visible_receipt(
             context(c) for c in receipt.display_context if c["record_id"] in kept
         ),
     )
+
+
+def hidden_knew(states: Iterable[Iterable[str]], hidden: Collection[str]) -> bool:
+    """Whether any of an element's repository lists names a hidden one.
+
+    The one test for withholding values in commits and restore previews.
+    """
+    return any(repo in hidden for state in states for repo in state)
 
 
 def withhold_values(change: RecordChange, *, keep_after: bool) -> RecordChange:
@@ -393,12 +393,15 @@ def visible_restore(
     if not hidden:
         return tuple(changes)
     knew = {
-        record.record_id
+        (pair.after or pair.before).record_id
         for pair in records
-        for record in (pair.before, pair.after)
-        if record is not None
-        and any(
-            repo in hidden for repo in repositories_of(record.fields.get("properties"))
+        if hidden_knew(
+            (
+                repositories_of(record.fields.get("properties"))
+                for record in (pair.before, pair.after)
+                if record is not None
+            ),
+            hidden,
         )
     }
     return tuple(
@@ -411,6 +414,7 @@ __all__ = [
     "NO_REPOSITORY",
     "REPOSITORIES_PROPERTY",
     "hidden_for_read",
+    "hidden_knew",
     "is_hidden",
     "merge_repositories",
     "record_repositories",
