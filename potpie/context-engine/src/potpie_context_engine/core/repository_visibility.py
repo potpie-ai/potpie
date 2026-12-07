@@ -191,21 +191,36 @@ def visible_receipt(
     records = [(c.record_id, c.kind, c.logical_key) for c in changes] + [
         (c["record_id"], c["kind"], c["logical_key"]) for c in receipt.display_context
     ]
+    rows = query.find_claims(
+        ClaimQueryFilter(
+            pot_id=receipt.pot_id,
+            record_id_in=tuple(id_ for id_, kind, _ in records if kind != "entity"),
+            include_invalidated=True,
+            include_retired=True,
+        )
+    )
+    claims = {row.record_id: row.properties for row in rows}
+    # Commit context shortens keys, so endpoints are found by their claims'
+    # full keys and matched by record id.
+    endpoint_keys = [key for row in rows for key in (row.subject_key, row.object_key)]
+    endpoint_keys += [
+        record.fields[name]
+        for change in changes
+        for record in (change.before_record, change.after_record)
+        if record is not None
+        for name in ("subject_key", "object_key")
+        if isinstance(record.fields.get(name), str)
+    ]
     entities = entity_properties_many(
         query,
         pot_id=receipt.pot_id,
-        entity_keys=[key for _, kind, key in records if kind == "entity"],
+        entity_keys=[key for _, kind, key in records if kind == "entity"]
+        + endpoint_keys,
     )
-    claims = {
-        row.record_id: row.properties
-        for row in query.find_claims(
-            ClaimQueryFilter(
-                pot_id=receipt.pot_id,
-                record_id_in=tuple(id_ for id_, kind, _ in records if kind != "entity"),
-                include_invalidated=True,
-                include_retired=True,
-            )
-        )
+    entity_keys = {
+        props["record_id"]: key
+        for key, props in entities.items()
+        if props and isinstance(props.get("record_id"), str)
     }
     # Each element's repositories in the states this commit recorded.
     recorded: dict[str, list[tuple[str, ...]]] = {}
@@ -223,8 +238,11 @@ def visible_receipt(
                 )
 
     def shown(record_id: str, kind: str, logical_key: str, last: Any) -> bool:
+        # A missing entity reads as empty on some backends.
         stored = (
-            entities.get(logical_key) if kind == "entity" else claims.get(record_id)
+            entities.get(logical_key) or None
+            if kind == "entity"
+            else claims.get(record_id)
         )
         if stored is None:
             if last is None:
@@ -257,7 +275,7 @@ def visible_receipt(
         and shown(
             endpoint,
             contexts[endpoint]["kind"],
-            contexts[endpoint]["logical_key"],
+            entity_keys.get(endpoint, contexts[endpoint]["logical_key"]),
             None,
         )
     )

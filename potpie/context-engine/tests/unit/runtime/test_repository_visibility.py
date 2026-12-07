@@ -228,6 +228,40 @@ async def test_commit_details_withhold_values_a_hidden_repository_supplied(tmp_p
     assert "service:c" in shown
 
 
+class _ServerReads:
+    """Leaves unknown keys out of bulk entity reads, as server backends do."""
+
+    def __init__(self, query) -> None:
+        self._query = query
+
+    def __getattr__(self, name):
+        return getattr(self._query, name)
+
+    def entity_properties_many(self, *, pot_id, entity_keys):
+        found = self._query.entity_properties_many(
+            pot_id=pot_id, entity_keys=entity_keys
+        )
+        return {key: props for key, props in found.items() if props}
+
+
+async def test_a_commit_shows_an_endpoint_whose_key_the_journal_shortened(tmp_path):
+    host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
+    host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
+    # Commit context keeps only the first 256 characters of a key.
+    long_key = "service:" + "x" * 300
+    host.write(REPO_B, "service:c", subject=long_key)
+    host.write(REPO_B, "service:d", subject=long_key)
+    host.hidden = [REPO_A]
+    commits = host.runtime.commit_service
+    commits.claim_query = _ServerReads(commits.claim_query)
+
+    newest = (await commits.commits_async(pot_id=POT))["headers"][0]
+    detail = await commits.commit_show_async(newest["commit_id"], pot_id=POT)
+
+    assert detail["ok"], detail
+    assert long_key[:256] in {c["logical_key"] for c in detail["display_context"]}
+
+
 async def test_a_commit_page_reads_past_hidden_commits(tmp_path, monkeypatch):
     host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
     host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
