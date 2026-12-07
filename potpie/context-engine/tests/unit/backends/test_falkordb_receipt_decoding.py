@@ -12,13 +12,16 @@ from potpie_context_engine.core.mutation_execution import MutationPersistenceErr
 pytestmark = pytest.mark.unit
 
 
-def _row(payload: dict) -> tuple:
-    return ("fingerprint", json.dumps(payload), 2, 1, 0, 0, None)
+def _row(payload: dict, affected: list[str] | None) -> tuple:
+    return ("fingerprint", json.dumps(payload), 2, 1, 0, 0, affected)
 
 
-def _decode(payload: dict):
+def _decode(payload: dict, affected: list[str] | None = None):
     return decode_receipt(
-        _row(payload), pot_id="pot", mutation_id="mutation", fingerprint="fingerprint"
+        _row(payload, affected),
+        pot_id="pot",
+        mutation_id="mutation",
+        fingerprint="fingerprint",
     )
 
 
@@ -33,6 +36,7 @@ def test_a_receipt_holding_only_its_summary_decodes_without_execution_metadata()
     assert result.mutation_summary.entity_upserts_applied == 2
     assert result.mutation_summary.edge_upserts_applied == 1
 
-    # A receipt in the current shape that lost its metadata is still corrupt.
+    # A current receipt (it stores affected claim identities) that lost its
+    # metadata is still corrupt.
     with pytest.raises(MutationPersistenceError):
-        _decode({"ok": True, "mutation_id": "mutation", "mutation_summary": {}})
+        _decode({"ok": True, "mutation_id": "mutation", "mutation_summary": {}}, [])

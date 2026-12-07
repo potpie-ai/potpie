@@ -30,9 +30,12 @@ def decode_receipt(row, *, pot_id, mutation_id, fingerprint):
         raw = strict_json_load(StringIO(payload))
         if not isinstance(raw, dict):
             raise MutationPersistenceError("native execution receipt must be an object")
+        # Receipts written before execution metadata carry neither the
+        # execution block nor affected claim identities; current ones always
+        # carry both.
+        historical = "execution" not in raw and native[4] is None
         # Historical journal receipts contained only their mutation summary.
-        historical = set(raw) == {"mutation_summary"}
-        if historical:
+        if set(raw) == {"mutation_summary"}:
             raw["ok"] = True
             raw["mutation_id"] = mutation_id
         summary = raw["mutation_summary"]
