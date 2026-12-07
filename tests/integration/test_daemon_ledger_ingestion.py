@@ -109,13 +109,18 @@ def test_daemon_catches_up_without_a_follow_command(
 
     # Exercise the same dispatcher with a local queue or an SQS HTTP endpoint.
     records = []
+    seen = set()
 
     class Queue:
         def send_message(self, **kwargs):
+            if kwargs["MessageDeduplicationId"] in seen:
+                return
+            seen.add(kwargs["MessageDeduplicationId"])
             ident = str(uuid4())
             records.append(
                 {
                     "MessageId": ident,
+                    "Attributes": {"MessageGroupId": kwargs["MessageGroupId"]},
                     "ReceiptHandle": ident,
                     "Body": kwargs["MessageBody"],
                 }
@@ -141,9 +146,10 @@ def test_daemon_catches_up_without_a_follow_command(
             aws_access_key_id="testing",
             aws_secret_access_key="testing",  # noqa: S106 - isolated emulator only
         )
-        queue_url = queue.create_queue(QueueName="ledger-e2e-" + uuid4().hex)[
-            "QueueUrl"
-        ]
+        queue_url = queue.create_queue(
+            QueueName="ledger-e2e-" + uuid4().hex + ".fifo",
+            Attributes={"FifoQueue": "true"},
+        )["QueueUrl"]
     transport = QueueTransport(queue, queue_url)
     other_reader = secrets.token_hex(32)
     if shared_feed:
@@ -231,9 +237,9 @@ def test_daemon_catches_up_without_a_follow_command(
 
         observer = ObserveDispatch()
         deadline = time.monotonic() + 45
-        while len(committed) < 2 and time.monotonic() < deadline:
+        while not committed and time.monotonic() < deadline:
             dispatch_batch(observer, queue_url, threading.Event())
-        assert len(committed) == 2, "both distinct queue messages must be acknowledged"
+        assert len(committed) == 1, "duplicate webhook IDs share one FIFO send identity"
         assert store.captured_position() == 1
         assert store.page(0, 10)["events"][0]["raw_payload"].encode() == body
         assert journal_progress(journal)["downloaded"] == 0

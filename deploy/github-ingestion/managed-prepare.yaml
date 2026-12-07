@@ -13,7 +13,7 @@ Parameters:
   PrivateSubnets: {Type: 'List<AWS::EC2::Subnet::Id>'}
   TaskSecurityGroup: {Type: 'AWS::EC2::SecurityGroup::Id'}
   WorkerSecurityGroup: {Type: 'AWS::EC2::SecurityGroup::Id'}
-  IngressQueueUrl: {Type: String}
+  IngressQueueUrl: {Type: String, AllowedPattern: '.+\.fifo', Description: Existing FIFO ingress with automatic redrive disabled.}
   DatabaseHost: {Type: String}
   DatabasePort: {Type: String, Default: '5432'}
   DatabaseName: {Type: String}
@@ -169,6 +169,22 @@ Resources:
       TreatMissingData: breaching
       AlarmActions: [!Ref ReceiverAlarmTopicArn]
       OKActions: [!Ref ReceiverAlarmTopicArn]
+  OrderedBacklogAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: NotifyIngressFailures
+    Properties:
+      AlarmDescription: Inspect failed message groups before ingress retention expires.
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+      - {Name: QueueName, Value: !Select [4, !Split ['/', !Ref IngressQueueUrl]]}
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 300
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref ReceiverAlarmTopicArn]
   CandidateApiTask:
     Type: AWS::ECS::TaskDefinition
     Properties:
@@ -290,6 +306,7 @@ Resources:
         - {Name: LEDGER_FEED_ID, Value: !Ref FeedId}
         - {Name: LEDGER_ACCOUNT_ID, Value: !Sub 'github:${InstallationId}'}
         - {Name: LEDGER_SOURCE_ID, Value: !Sub 'github:${RepositoryId}'}
+        - {Name: SQS_QUEUE_URL, Value: !Ref IngressQueueUrl}
         - {Name: LEDGER_PROVIDERS, Value: github}
         - {Name: GITHUB_BINDINGS, Value: !Ref GitHubBindings}
         - {Name: GITHUB_APP_ID, Value: !Ref GitHubAppId}

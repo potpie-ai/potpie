@@ -1,6 +1,6 @@
 """Exercise the release entry points against a dedicated queue and disposable PostgreSQL schema.
 
-Requires ledger extras, SQS_QUEUE_URL ending in /ledger-qa-<id>, PGSSLROOTCERT,
+Requires ledger extras, SQS_QUEUE_URL ending in /ledger-qa-<id>.fifo, PGSSLROOTCERT,
 LEDGER_DB_SCHEMA=ledger_qa_<id>, QA_MIGRATION_DSN and QA_RUNTIME_DSN. Both logins
 must have access only as appropriate to that schema. All webhook fixtures are synthetic.
 """
@@ -61,7 +61,7 @@ def main():
     )
     check(
         urlsplit(os.environ["SQS_QUEUE_URL"]).path.split("/")[-1]
-        == "ledger-qa-" + suffix,
+        == "ledger-qa-" + suffix + ".fifo",
         "use the queue dedicated to this probe",
     )
     dsns = {
@@ -324,6 +324,7 @@ def main():
                 seen[event["delivery_id"]] = json.loads(event["raw_payload"])
                 cursor = page["next_cursor"]
             check(seen == received[p], "wrong payload or duplicate")
+            check(list(seen) == list(received[p]), "stream replay reordered deliveries")
             check(
                 cursor == "2" and json.loads(read(p, cursor)[1])["events"] == [],
                 "resume did not converge",
@@ -340,6 +341,7 @@ def main():
                     "cross_stream_access": "denied",
                     "unsigned": "rejected",
                     "writer_started_after_capture": True,
+                    "per_stream_order": "preserved",
                 }
             ),
             flush=True,

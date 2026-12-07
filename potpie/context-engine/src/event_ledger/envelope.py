@@ -3,6 +3,7 @@
 import json
 from datetime import UTC, datetime
 from typing import Literal
+from uuid import UUID, uuid4
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
@@ -26,6 +27,26 @@ def redact_revocation(record):
     ):
         return {**record, "raw_payload": "{}"}
     return record
+
+
+class AccessCheck(BaseModel):
+    """Internal GitHub recovery command. Only provider envelopes appear in the public feed."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    transport: Literal["github-access-v1"] = "github-access-v1"
+    feed_id: str = Field(min_length=1)
+    account_id: str = Field(pattern=r"^github:[1-9][0-9]*$")
+    source_id: str = Field(pattern=r"^github:[1-9][0-9]*$")
+    check_id: UUID = Field(default_factory=uuid4)
+    grant_version: int = Field(ge=1, strict=True)
+    allowed: bool = Field(strict=True)
+
+    @property
+    def event_id(self):
+        return json.dumps(
+            ["ledger.github-access", str(self.check_id)], separators=(",", ":")
+        )
 
 
 class Envelope(BaseModel):

@@ -9,7 +9,7 @@ import os
 import re
 import zlib
 
-from event_ledger.envelope import Envelope
+from event_ledger.envelope import AccessCheck, Envelope
 
 SQS_LIMIT = 1_048_576
 RAW_LIMIT = 25 * 1024 * 1024
@@ -21,7 +21,26 @@ class PayloadTooLarge(ValueError):
 
 
 def queue_url():
-    return os.environ.get("LEDGER_QUEUE_URL") or os.environ["SQS_QUEUE_URL"]
+    url = os.environ.get("LEDGER_QUEUE_URL") or os.environ["SQS_QUEUE_URL"]
+    if not url.endswith(".fifo"):
+        raise ValueError("the ledger requires a FIFO ingress queue")
+    return url
+
+
+def stream_group(item):
+    return identity_hash([item.feed_id, item.account_id, item.source_id])
+
+
+def identity_hash(parts):
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+
+
+def check_ingress(sqs, url):
+    attrs = sqs.get_queue_attributes(
+        QueueUrl=url, AttributeNames=["FifoQueue", "RedrivePolicy"]
+    )["Attributes"]
+    if attrs.get("FifoQueue") != "true" or attrs.get("RedrivePolicy"):
+        raise ValueError("FIFO ingress requires operator-controlled quarantine")
 
 
 def overflow_bucket():
@@ -75,9 +94,21 @@ class QueueTransport:
         )
 
     def check(self):
-        self.sqs.get_queue_attributes(QueueUrl=self.url, AttributeNames=["QueueArn"])
+        check_ingress(self.sqs, self.url)
 
-    def send(self, envelope: Envelope):
+    def _enqueue(self, item, body):
+        group = stream_group(item)
+        self.sqs.send_message(
+            QueueUrl=self.url,
+            MessageBody=body,
+            MessageGroupId=group,
+            MessageDeduplicationId=identity_hash([group, item.event_id]),
+        )
+
+    def send(self, envelope: Envelope | AccessCheck):
+        if isinstance(envelope, AccessCheck):
+            self._enqueue(envelope, envelope.model_dump_json())
+            return
         raw = envelope.raw_payload.encode("utf-8")
         if len(raw) > RAW_LIMIT:
             raise PayloadTooLarge
@@ -89,7 +120,7 @@ class QueueTransport:
                 separators=(",", ":"),
             )
             if len(body) <= SQS_LIMIT:
-                self.sqs.send_message(QueueUrl=self.url, MessageBody=body)
+                self._enqueue(envelope, body)
                 return
         packed = zlib.compress(raw, level=1)
         if len(packed) <= SQS_LIMIT * 3 // 4:
@@ -102,7 +133,7 @@ class QueueTransport:
                 separators=(",", ":"),
             )
             if len(body) <= SQS_LIMIT:
-                self.sqs.send_message(QueueUrl=self.url, MessageBody=body)
+                self._enqueue(envelope, body)
                 return
         if not self.bucket:
             raise PayloadTooLarge
@@ -122,15 +153,15 @@ class QueueTransport:
             "sha256": digest.hex(),
             "bytes": len(raw),
         }
-        self.sqs.send_message(
-            QueueUrl=self.url, MessageBody=json.dumps(pointer, separators=(",", ":"))
-        )
+        self._enqueue(envelope, json.dumps(pointer, separators=(",", ":")))
         logger.info("ledger_payload_overflow bytes=%d", len(raw))
 
 
 def unpack(body, *, bucket=None, s3=None):
     data = json.loads(body)
     transport = data.get("transport")
+    if transport == "github-access-v1":
+        return AccessCheck.model_validate(data)
     if transport == "deflate-v1":
         decoder = zlib.decompressobj()
         raw = decoder.decompress(

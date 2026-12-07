@@ -52,7 +52,13 @@ def test_queued_receipts_scoped_replay_and_revocation(
         def send_message(self, **kwargs):
             if not self.available:
                 raise TimeoutError
-            records.append({"messageId": str(uuid4()), "body": kwargs["MessageBody"]})
+            records.append(
+                {
+                    "messageId": str(uuid4()),
+                    "body": kwargs["MessageBody"],
+                    "attributes": {"MessageGroupId": kwargs["MessageGroupId"]},
+                }
+            )
 
     queue = Queue()
     app = build_app(binding, store, reader)
@@ -116,7 +122,11 @@ def test_queued_receipts_scoped_replay_and_revocation(
         )
         assert post("issues", body).status_code == 204
         assert store.captured_position() == 0
-        bad = {"messageId": "bad", "body": "{}"}
+        bad = {
+            "messageId": "bad",
+            "body": "{}",
+            "attributes": {"MessageGroupId": "another-group"},
+        }
         assert writer.handler({"Records": [records[0], bad, records[2]]}, None) == {
             "batchItemFailures": [{"itemIdentifier": "bad"}]
         }
@@ -162,7 +172,9 @@ def test_queued_receipts_scoped_replay_and_revocation(
         assert len(client.get("/v1/feeds", headers=headers).json()["feeds"]) == 1
         late = uuid4()
         assert post("push", body, late).status_code == 204
-        writer.write_message(records[-1]["body"])
+        writer.write_message(
+            records[-1]["body"], records[-1]["attributes"]["MessageGroupId"]
+        )
         with store.connect() as db:
             assert db.execute(
                 "SELECT disposition FROM ledger_delivery WHERE pot=%s AND delivery=%s",
@@ -298,12 +310,20 @@ def test_managed_migration_and_dispatch_retry(monkeypatch):
                 event_type="push",
                 raw_payload="{}",
             )
+            from event_ledger.transport import stream_group
+
             good = {
+                "Attributes": {"MessageGroupId": stream_group(event)},
                 "MessageId": "1",
                 "ReceiptHandle": "good",
                 "Body": event.model_dump_json(),
             }
-            bad = {"MessageId": "2", "ReceiptHandle": "bad", "Body": "invalid"}
+            bad = {
+                "MessageId": "2",
+                "ReceiptHandle": "bad",
+                "Body": "invalid",
+                "Attributes": {"MessageGroupId": "another-group"},
+            }
 
             class Queue:
                 def receive_message(self, **kwargs):

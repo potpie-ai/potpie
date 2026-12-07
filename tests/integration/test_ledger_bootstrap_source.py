@@ -49,6 +49,10 @@ def test_managed_recovery_check_rejects_five_minutes_or_the_wrong_worker():
         "Target": target,
     }
     assert check(schedule, "cluster", task)
+    assert not check(schedule, "cluster", task, queue_url="ingress.fifo")
+    container = task["containerDefinitions"][0]
+    container["environment"] = [{"name": "SQS_QUEUE_URL", "value": "ingress.fifo"}]
+    assert check(schedule, "cluster", task, queue_url="ingress.fifo")
     assert not check(
         dict(schedule, ScheduleExpression="rate(5 minutes)"), "cluster", task
     )
@@ -182,3 +186,149 @@ def test_upgrade_gates_priority_one_and_enables_consumers_after_migration(
     if mode == "success":
         expected += ["MigrationPause=false", "PauseTraffic=false"]
     assert calls == (["MigrationPause=true preview"] if mode == "preview" else expected)
+
+
+@pytest.mark.parametrize(
+    "failed", ["different-head", "quarantine-send", "access-change", "none"]
+)
+def test_operator_quarantine_only_releases_the_exact_head_after_copy(failed):
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "deploy/github-ingestion/quarantine_head.py"
+    )
+    quarantine = runpy.run_path(str(path))["quarantine"]
+    calls = []
+
+    body = (
+        '{"transport":"github-access-v1","allowed":false}'
+        if failed == "access-change"
+        else '{"schema_version":1,"access":"event","raw_payload":"{}"}'
+    )
+
+    class Queue:
+        def get_queue_attributes(self, *, QueueUrl, AttributeNames):
+            return {
+                "Attributes": {
+                    "QueueArn": "arn:aws:sqs:test:123:" + QueueUrl,
+                    "FifoQueue": "true",
+                    "SqsManagedSseEnabled": "true",
+                }
+            }
+
+        def receive_message(self, **kwargs):
+            return {
+                "Messages": [
+                    {
+                        "MessageId": "head",
+                        "ReceiptHandle": "receipt",
+                        "Body": body,
+                        "Attributes": {"MessageGroupId": "group"},
+                    }
+                ]
+            }
+
+        def change_message_visibility(self, **kwargs):
+            calls.append("release")
+
+        def delete_message(self, **kwargs):
+            calls.append("delete")
+
+        def send_message(self, **kwargs):
+            calls.append("copy")
+            assert (
+                kwargs["MessageBody"],
+                kwargs["MessageGroupId"],
+                kwargs["MessageDeduplicationId"],
+            ) == (body, "group", "head")
+            if failed == "quarantine-send":
+                raise TimeoutError
+            return {"MessageId": "copy"}
+
+    queue = Queue()
+    if failed == "different-head":
+        with pytest.raises(RuntimeError, match="another head"):
+            quarantine(queue, "in.fifo", "out.fifo", "someone-else", "group")
+        assert calls == ["release"]
+    elif failed == "access-change":
+        with pytest.raises(ValueError, match="repair the failed access change"):
+            quarantine(queue, "in.fifo", "out.fifo", "head", "group")
+        assert calls == ["release"]
+    elif failed == "quarantine-send":
+        with pytest.raises(TimeoutError):
+            quarantine(queue, "in.fifo", "out.fifo", "head", "group")
+        assert calls == ["copy"]
+    else:
+        assert (
+            quarantine(queue, "in.fifo", "out.fifo", "head", "group")[
+                "quarantine_message_id"
+            ]
+            == "copy"
+        )
+        assert calls == ["copy", "delete"]
+
+
+def test_quarantine_only_releases_known_delivery_types():
+    import json
+
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "deploy/github-ingestion/quarantine_head.py"
+    )
+    ordinary = runpy.run_path(str(path))["is_ordinary_delivery"]
+    for access, permitted in (("event", True), ("revoke", False)):
+        envelope = {"schema_version": 1, "access": access}
+        assert ordinary(json.dumps(envelope)) is permitted
+        for transport in ("deflate-v1", "s3-v1"):
+            assert (
+                ordinary(json.dumps({"transport": transport, "envelope": envelope}))
+                is permitted
+            )
+    for unknown in (
+        "invalid",
+        "null",
+        "{}",
+        '{"transport":"future-v2","access":"event","schema_version":1}',
+    ):
+        assert not ordinary(unknown)
+
+
+def test_cutover_checks_visible_inflight_delayed_and_dead_letters():
+    import json
+    import sys
+    from unittest.mock import patch
+
+    directory = Path(__file__).resolve().parents[2] / "deploy/github-ingestion"
+    with patch.object(sys, "path", [str(directory), *sys.path]):
+        check = runpy.run_path(str(directory / "upgrade_staging.py"))[
+            "check_legacy_queue"
+        ]
+    empty = {
+        k: "0"
+        for k in (
+            "ApproximateNumberOfMessages",
+            "ApproximateNumberOfMessagesNotVisible",
+            "ApproximateNumberOfMessagesDelayed",
+        )
+    }
+
+    def read(*args):
+        if args[1] == "get-queue-url":
+            return {"QueueUrl": "legacy-dlq"}
+        return {"Attributes": state[args[3]]}
+
+    for key in empty:
+        for url in ("legacy", "legacy-dlq"):
+            state = {
+                "legacy": {
+                    **empty,
+                    "RedrivePolicy": json.dumps(
+                        {"deadLetterTargetArn": "arn:aws:sqs:x:1:old"}
+                    ),
+                },
+                "legacy-dlq": empty.copy(),
+            }
+            state[url][key] = "1"
+            with pytest.raises(RuntimeError, match="contains work"):
+                check(read, "legacy")
+            state[url][key] = "0"
+            check(read, "legacy")

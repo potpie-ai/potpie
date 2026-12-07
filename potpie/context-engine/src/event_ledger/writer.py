@@ -9,7 +9,8 @@ from pathlib import Path
 import tempfile
 from threading import Lock
 
-from event_ledger.transport import aws_client, overflow_bucket, unpack
+from event_ledger.envelope import AccessCheck
+from event_ledger.transport import aws_client, overflow_bucket, stream_group, unpack
 from event_ledger.store import Binding, Store, connection_pool
 
 logger = logging.getLogger(__name__)
@@ -73,7 +74,11 @@ def persist(envelope):
     try:
         binding = Binding(envelope.feed_id, envelope.account_id, envelope.source_id)
         dsn = runtime_dsn()
-        Store(dsn, binding, pool=writer_pool(dsn)).append_delivery(envelope)
+        store = Store(dsn, binding, pool=writer_pool(dsn))
+        if isinstance(envelope, AccessCheck):
+            store.apply_access_check(envelope)
+        else:
+            store.append_delivery(envelope)
     except psycopg.OperationalError:
         runtime_dsn.cache_clear()
         raise
@@ -84,21 +89,31 @@ def overflow_client():
     return aws_client("s3")
 
 
-def write_message(body):
+def write_message(body, group):
     bucket = overflow_bucket()
-    persist(unpack(body, bucket=bucket, s3=overflow_client() if bucket else None))
+    item = unpack(body, bucket=bucket, s3=overflow_client() if bucket else None)
+    if stream_group(item) != group:
+        raise ValueError("message group does not match ledger stream")
+    persist(item)
 
 
 def handler(event, context):
     failures = []
+    blocked = set()
     for record in event["Records"]:
+        group = record["attributes"]["MessageGroupId"]
+        if group in blocked:
+            failures.append({"itemIdentifier": record["messageId"]})
+            continue
         try:
-            write_message(record["body"])
+            write_message(record["body"], group)
         except Exception as exc:
+            blocked.add(group)
             logger.warning(
-                "Ledger write failed (%s), message %s",
+                "ledger_dispatch_failed error=%s message=%s group=%s",
                 type(exc).__name__,
                 record["messageId"],
+                group,
             )
             failures.append({"itemIdentifier": record["messageId"]})
     return {"batchItemFailures": failures}

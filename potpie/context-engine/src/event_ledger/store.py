@@ -6,7 +6,13 @@ import psycopg
 from psycopg_pool import ConnectionPool
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
-from event_ledger.envelope import CursorExpired, Envelope, ReplayGap, redact_revocation
+from event_ledger.envelope import (
+    AccessCheck,
+    CursorExpired,
+    Envelope,
+    ReplayGap,
+    redact_revocation,
+)
 from event_ledger.payloads import payload_keys
 
 
@@ -203,6 +209,36 @@ class Store:
             if row is None:
                 raise RuntimeError("binding has not been provisioned")
             return row[0]
+
+    def apply_access_check(self, check: AccessCheck):
+        if (check.feed_id, check.account_id, check.source_id) != self.key:
+            raise ValueError("access check belongs to another binding")
+        with self.connect() as db:
+            row = db.execute(
+                """SELECT active,grant_version,erased_at FROM ledger_binding
+                                WHERE (pot,account_id,source_id)=(%s,%s,%s) FOR UPDATE""",
+                self.key,
+            ).fetchone()
+            if row is None:
+                raise ValueError("unprovisioned feed")
+            active, version, erased_at = row
+            if erased_at is not None:
+                return
+            # Commit the receipt and access decision together, including stale decisions.
+            receipt = db.execute(
+                """INSERT INTO ledger_delivery(pot,account_id,source_id,delivery,disposition)
+                                    VALUES (%s,%s,%s,%s,'recovery_check') ON CONFLICT DO NOTHING RETURNING 1""",
+                (*self.key, check.event_id),
+            ).fetchone()
+            if receipt and active and version == check.grant_version:
+                # Provider webhook / operator changes invalidate outstanding checks. Consecutive
+                # recovery observations in that same authorization epoch follow FIFO order.
+                db.execute(
+                    """UPDATE ledger_binding SET capture_paused=%s,
+                              recovery_state=CASE WHEN %s THEN recovery_state ELSE NULL END
+                              WHERE (pot,account_id,source_id)=(%s,%s,%s) AND capture_paused<>%s""",
+                    (not check.allowed, check.allowed, *self.key, not check.allowed),
+                )
 
     def append_delivery(self, envelope: Envelope):
         if (envelope.feed_id, envelope.account_id, envelope.source_id) != self.key:

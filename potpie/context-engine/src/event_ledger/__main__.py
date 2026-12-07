@@ -88,8 +88,10 @@ def main():
             if "github" not in enabled_providers():
                 return
             from event_ledger.store import Store
+            from event_ledger.transport import QueueTransport
             from event_ledger.writer import runtime_dsn
 
+            send = QueueTransport.from_env().send
             failed = 0
             for binding in bindings_for("github"):
                 try:
@@ -98,6 +100,7 @@ def main():
                         Store(runtime_dsn(), binding),
                         setting("GITHUB_APP_ID", "app_id"),
                         setting("GITHUB_APP_PRIVATE_KEY", "private_key"),
+                        send,
                     )
                 except Exception as exc:
                     failed += 1

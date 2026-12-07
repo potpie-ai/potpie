@@ -526,8 +526,12 @@ def test_recovery_restarts_at_throttled_page_and_revokes_a_missing_installation(
     ):
         db.autocommit = True
 
+        pending = []
+
         def run():
-            recovery.recover_binding(http, db, current.key, "github-app:17", "17", None)
+            recovery.recover_binding(
+                http, db, current.key, "github-app:17", "17", None, pending.append
+            )
 
         run()
         state = db.execute(
@@ -555,11 +559,19 @@ def test_recovery_restarts_at_throttled_page_and_revokes_a_missing_installation(
         phase = "uninstalled"
         run()
         assert current.page(0, 10)["next_cursor"] == "0"
+        assert not db.execute(
+            "SELECT capture_paused FROM ledger_binding WHERE account_id='github:10'"
+        ).fetchone()[0]
+        for check in pending:
+            current.apply_access_check(check)
+        pending.clear()
         assert db.execute(
             "SELECT capture_paused FROM ledger_binding WHERE account_id='github:10'"
         ).fetchone() == (True,)
         phase = "restored"
         run()
+        assert len(pending) == 1
+        current.apply_access_check(pending[0])
         assert db.execute(
             "SELECT active, capture_paused FROM ledger_binding WHERE account_id='github:10'"
         ).fetchone() == (True, False)
@@ -590,11 +602,17 @@ def test_shared_receiver_grants_queue_readiness_and_scoped_erasure(
         available = True
 
         def get_queue_attributes(self, *, QueueUrl, AttributeNames):
-            assert (QueueUrl, AttributeNames) == ("fixture", ["QueueArn"])
+            assert (QueueUrl, AttributeNames) == (
+                "fixture",
+                ["FifoQueue", "RedrivePolicy"],
+            )
             if not self.available:
                 raise TimeoutError
+            return {"Attributes": {"FifoQueue": "true"}}
 
-        def send_message(self, *, QueueUrl, MessageBody):
+        def send_message(
+            self, *, QueueUrl, MessageBody, MessageGroupId, MessageDeduplicationId
+        ):
             queued.append(json.loads(MessageBody))
 
     queue = Queue()
@@ -810,3 +828,187 @@ def test_expired_cursor_requires_consent_and_deduplicates_late_retries(
         assert local.execute("SELECT event_id FROM inbox").fetchall() == [
             (second.event_id,)
         ]
+
+
+def test_fifo_access_checks_preserve_accepted_events_and_do_not_revive_stale_grants(
+    store, monkeypatch
+):
+    import json
+    from event_ledger import writer
+    from event_ledger.envelope import AccessCheck, Envelope
+    from event_ledger.store import Binding, Store
+    from event_ledger.transport import QueueTransport
+
+    binding = Binding("one", "github:17", "github:99")
+    target = Store(store.dsn, binding)
+    target.migrate()
+    pending = []
+
+    class Queue:
+        def send_message(self, **kwargs):
+            pending.append((kwargs["MessageBody"], kwargs["MessageGroupId"]))
+
+    queue = QueueTransport(Queue(), "ingress.fifo")
+    monkeypatch.setattr(writer, "runtime_dsn", lambda: store.dsn)
+    route = dict(
+        feed_id=binding.feed_id, account_id=binding.account, source_id=binding.source
+    )
+    merge = Envelope(
+        **route,
+        provider="github",
+        delivery_id="merge",
+        event_type="pull_request",
+        raw_payload='{"test":"public"}',
+    )
+    pause = AccessCheck(**route, allowed=False, grant_version=1)
+    resume = AccessCheck(**route, allowed=True, grant_version=1)
+    held = merge.model_copy(update={"delivery_id": "while-paused"})
+    after = merge.model_copy(update={"delivery_id": "after-resume"})
+    revoke = merge.model_copy(
+        update={
+            "delivery_id": "remove",
+            "event_type": "installation",
+            "access": "revoke",
+            "raw_payload": "{}",
+        }
+    )
+    # All these requests arrive while the writer is offline, including both recovery observations.
+    for item in [
+        merge,
+        pause,
+        held,
+        resume,
+        after,
+        revoke,
+        resume.model_copy(update={"check_id": uuid4()}),
+    ]:
+        queue.send(item)
+    assert target.captured_position() == 0
+    for body, group in pending:
+        writer.write_message(body, group)
+        writer.write_message(body, group)
+    rows = target.page(0, 10)["events"]
+    assert [e["delivery_id"] for e in rows] == ["merge", "after-resume", "remove"]
+    assert target.captured_position() == 3
+    with target.connect() as db:
+        assert db.execute(
+            "SELECT capture_paused FROM ledger_binding WHERE pot='one'"
+        ).fetchone() == (True,)
+        assert db.execute(
+            "SELECT disposition FROM ledger_delivery WHERE delivery=%s",
+            (json.dumps(["github", "while-paused"], separators=(",", ":")),),
+        ).fetchone() == ("capture_paused",)
+        assert db.execute(
+            "SELECT count(*) FROM ledger_delivery WHERE pot='one' AND disposition='recovery_check'"
+        ).fetchone() == (3,)
+
+
+@pytest.mark.skipif(
+    not os.getenv("POTPIE_TEST_SQS_ENDPOINT"),
+    reason="requires a disposable SQS emulator",
+)
+def test_signed_merge_precedes_queued_pause_after_dispatcher_outage(store, monkeypatch):
+    import hashlib
+    import hmac
+    import json
+    from threading import Event
+    from time import monotonic
+    import boto3
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from event_ledger import dispatcher, writer
+    from event_ledger.envelope import AccessCheck
+    from event_ledger.receiver import github_routes
+    from event_ledger.store import Binding, Store
+    from event_ledger.transport import QueueTransport
+
+    sqs = boto3.client(
+        "sqs",
+        endpoint_url=os.environ["POTPIE_TEST_SQS_ENDPOINT"],
+        region_name="us-east-1",
+        aws_access_key_id="testing",
+        aws_secret_access_key="testing",  # noqa: S106 -- local emulator
+    )
+    url = sqs.create_queue(
+        QueueName="ordered-" + uuid4().hex + ".fifo",
+        Attributes={"FifoQueue": "true", "SqsManagedSseEnabled": "true"},
+    )["QueueUrl"]
+    try:
+        transport = QueueTransport(sqs, url)
+        transport.check()
+        b = Binding("signed", "github:17", "github:99")
+        target = Store(store.dsn, b)
+        target.migrate()
+        monkeypatch.setattr(writer, "runtime_dsn", lambda: store.dsn)
+        secret = uuid4().hex
+        app = FastAPI()
+        app.include_router(github_routes(b, secret, transport.send))
+        with TestClient(app) as client:
+
+            def post(kind, body):
+                raw = json.dumps(
+                    {
+                        "installation": {"id": 17},
+                        "repository": {"id": 99, "private": False},
+                        **body,
+                    }
+                ).encode()
+                response = client.post(
+                    "/webhooks/github",
+                    content=raw,
+                    headers={
+                        "x-github-event": kind,
+                        "x-github-delivery": str(uuid4()),
+                        "x-hub-signature-256": "sha256="
+                        + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest(),
+                    },
+                )
+                assert response.status_code == 204
+
+            post("pull_request", {"action": "closed", "pull_request": {"merged": True}})
+            transport.send(
+                AccessCheck(
+                    feed_id=b.feed_id,
+                    account_id=b.account,
+                    source_id=b.source,
+                    grant_version=1,
+                    allowed=False,
+                )
+            )
+            post("push", {})
+        assert target.captured_position() == 0
+        batch = []
+
+        class Consumer:
+            def receive_message(self, **kwargs):
+                reply = sqs.receive_message(**{**kwargs, "WaitTimeSeconds": 1})
+                batch.extend(reply.get("Messages", []))
+                return reply
+
+            delete_message = sqs.delete_message
+
+        def unavailable(*_):
+            raise TimeoutError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(dispatcher, "write_message", unavailable)
+            dispatcher.dispatch_batch(Consumer(), url, Event())
+        assert batch and target.captured_position() == 0
+        for m in batch:
+            sqs.change_message_visibility(
+                QueueUrl=url, ReceiptHandle=m["ReceiptHandle"], VisibilityTimeout=0
+            )
+        deadline = monotonic() + 10
+        with target.connect() as db:
+            db.autocommit = True
+            while not db.execute(
+                "SELECT count(*) FROM ledger_delivery WHERE pot='signed' AND disposition='capture_paused'"
+            ).fetchone()[0]:
+                assert monotonic() < deadline
+                dispatcher.dispatch_batch(Consumer(), url, Event())
+        assert [e["event_type"] for e in target.page(0, 10)["events"]] == [
+            "pull_request"
+        ]
+        assert target.captured_position() == 1
+    finally:
+        sqs.delete_queue(QueueUrl=url)

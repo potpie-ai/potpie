@@ -6,10 +6,50 @@ from pathlib import Path
 import re
 import subprocess
 import shutil
+import time
 
 from run_bootstrap import wait_for_bootstrap
 
 HERE = Path(__file__).resolve().parent
+
+
+def check_legacy_queue(read, queue_url):
+    def attributes(url):
+        return read(
+            "sqs",
+            "get-queue-attributes",
+            "--queue-url",
+            url,
+            "--attribute-names",
+            "All",
+        )["Attributes"]
+
+    def require_empty(attrs):
+        if any(
+            int(attrs[key])
+            for key in (
+                "ApproximateNumberOfMessages",
+                "ApproximateNumberOfMessagesNotVisible",
+                "ApproximateNumberOfMessagesDelayed",
+            )
+        ):
+            raise RuntimeError(
+                "legacy queue still contains work; keep ingress gated and drain or reconcile it before cutover"
+            )
+
+    attrs = attributes(queue_url)
+    require_empty(attrs)
+    if policy := attrs.get("RedrivePolicy"):
+        arn = json.loads(policy)["deadLetterTargetArn"].split(":")
+        old_dlq = read(
+            "sqs",
+            "get-queue-url",
+            "--queue-name",
+            arn[-1],
+            "--queue-owner-aws-account-id",
+            arn[-2],
+        )["QueueUrl"]
+        require_empty(attributes(old_dlq))
 
 
 def main():
@@ -84,7 +124,9 @@ def main():
             command.append("--no-execute-changeset")
         subprocess.run(command, check=True)  # noqa: S603 - argv only, fixed deployment command
 
-    existing, _ = stack(args.stack)
+    existing, old_outputs = stack(args.stack)
+    old_queue = old_outputs.get("QueueUrl")
+    from_standard = bool(old_queue and not old_queue.endswith(".fifo"))
     if "CandidateImage" in existing:
         parser.error(
             "this stack uses the managed ECS release phases; use its existing composite template"
@@ -107,6 +149,8 @@ def main():
         "EnableCollector=true",
         f"RecoveryHours={args.recovery_hours}",
     ]
+    if from_standard:
+        params.append("KeepLegacyQueues=true")
     if args.overflow is not None:
         params.append(f"EnableOverflow={args.overflow}")
     if args.payload_keyring_arn:
@@ -146,9 +190,35 @@ def main():
 
     if pause_params:
         deploy(args.routing_stack, "staging-routing.yaml", pause_params)
+    if from_standard:
+        if not target:
+            parser.error(
+                "gate every old webhook producer before the Standard to FIFO cutover"
+            )
+        # Old writers remain live while the gate is closed. SQS counts take at least
+        # a minute to converge after producers stop. Inspect the old DLQ as well.
+        time.sleep(65)
+        check_legacy_queue(read, old_queue)
     deploy(args.stack, "staging.yaml", prepare)
     settings, outputs = stack(args.stack)
     cluster = settings["Cluster"]
+    if old_collector := old_outputs.get("CollectorTaskDefinition"):
+        family = old_collector.split("/")[-1].split(":")[0]
+        running = read("ecs", "list-tasks", "--cluster", cluster, "--family", family)[
+            "taskArns"
+        ]
+        if running:
+            read(
+                "ecs",
+                "wait",
+                "tasks-stopped",
+                "--cluster",
+                cluster,
+                "--tasks",
+                *running,
+            )
+    if legacy := outputs.get("LegacyQueueUrl"):
+        check_legacy_queue(read, legacy)
     network = {
         "awsvpcConfiguration": {
             "subnets": settings["PrivateSubnets"].split(","),

@@ -4,7 +4,7 @@ import argparse
 import json
 
 
-def recovery_target(schedule, cluster_arn, task):
+def recovery_target(schedule, cluster_arn, task, *, queue_url=None):
     target = schedule["Target"]
     if (
         schedule["State"] != "ENABLED"
@@ -14,14 +14,24 @@ def recovery_target(schedule, cluster_arn, task):
     if target["Arn"] != cluster_arn or target["EcsParameters"].get("TaskCount", 1) != 1:
         return False
     overrides = json.loads(target.get("Input") or "{}").get("containerOverrides", [])
-    commands = {
-        entry["name"]: entry["command"] for entry in overrides if "command" in entry
-    }
-    return any(
-        commands.get(c["name"], c.get("command")) in (["collector"], ["recover"])
-        for c in task["containerDefinitions"]
-        if c.get("essential", True)
-    )
+    by_name = {entry["name"]: entry for entry in overrides}
+    for container in task["containerDefinitions"]:
+        override = by_name.get(container["name"], {})
+        if not container.get("essential", True) or override.get(
+            "command", container.get("command")
+        ) not in (["collector"], ["recover"]):
+            continue
+        env = {
+            v["name"]: v["value"]
+            for config in (container, override)
+            for v in config.get("environment", [])
+        }
+        if (
+            queue_url is None
+            or (env.get("LEDGER_QUEUE_URL") or env.get("SQS_QUEUE_URL")) == queue_url
+        ):
+            return True
+    return False
 
 
 def encrypted(attrs):
@@ -34,7 +44,14 @@ def main():
     import boto3
 
     parser = argparse.ArgumentParser(description=__doc__)
-    for option in ("region", "schedule", "cluster", "queue-url", "db-instance"):
+    for option in (
+        "region",
+        "schedule",
+        "cluster",
+        "queue-url",
+        "quarantine-url",
+        "db-instance",
+    ):
         parser.add_argument("--" + option, required=True)
     parser.add_argument("--group", default="default")
     args = parser.parse_args()
@@ -61,15 +78,7 @@ def main():
         ]
 
     ingress = attributes(args.queue_url)
-    redrive = json.loads(ingress.get("RedrivePolicy", "{}"))
-    dlq = {}
-    if arn := redrive.get("deadLetterTargetArn"):
-        parts = arn.split(":")
-        url = sqs.get_queue_url(QueueName=parts[-1], QueueOwnerAWSAccountId=parts[-2])[
-            "QueueUrl"
-        ]
-        dlq = attributes(url)
-
+    dlq = attributes(args.quarantine_url)
     db = session.client("rds").describe_db_instances(
         DBInstanceIdentifier=args.db_instance
     )["DBInstances"][0]
@@ -85,13 +94,21 @@ def main():
             for mapping in page["EventSourceMappings"]
         ),
         "enabled_six_hour_ecs_collector": bool(
-            task and recovery_target(schedule, cluster, task)
+            task and recovery_target(schedule, cluster, task, queue_url=args.queue_url)
         ),
         "ingress_encrypted": encrypted(ingress),
         "dlq_encrypted": encrypted(dlq),
         "ingress_four_days": ingress.get("MessageRetentionPeriod") == "345600",
         "dlq_fourteen_days": dlq.get("MessageRetentionPeriod") == "1209600",
-        "redrive_after_five_receives": str(redrive.get("maxReceiveCount")) == "5",
+        "ordered_ingress": ingress.get("FifoQueue") == "true"
+        and not ingress.get("RedrivePolicy"),
+        "operator_quarantine": (
+            dlq.get("FifoQueue") == "true"
+            and not dlq.get("RedrivePolicy")
+            and dlq["QueueArn"] != ingress["QueueArn"]
+            and dlq["QueueArn"].rsplit(":", 1)[0]
+            == ingress["QueueArn"].rsplit(":", 1)[0]
+        ),
         "rds_storage_encrypted": db["StorageEncrypted"],
     }
     print(

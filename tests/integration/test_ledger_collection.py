@@ -200,17 +200,18 @@ def test_overflow_survives_duplicate_reads_and_rejects_corrupt_body():
         unpack(sqs.body, bucket="private-test", s3=s3)
 
 
-@pytest.mark.parametrize("override", [None, "override-queue"])
+@pytest.mark.parametrize("override", [None, "override-queue.fifo"])
 def test_receiver_and_dispatcher_use_the_same_queue(monkeypatch, override):
     pytest.importorskip("botocore")
     from event_ledger import dispatcher, transport
 
-    monkeypatch.setenv("SQS_QUEUE_URL", "managed-queue")
+    monkeypatch.setenv("SQS_QUEUE_URL", "managed-queue.fifo")
     monkeypatch.delenv("LEDGER_QUEUE_URL", raising=False)
     if override:
         monkeypatch.setenv("LEDGER_QUEUE_URL", override)
     monkeypatch.setattr(transport, "aws_client", lambda *a, **kw: None)
     monkeypatch.setattr(dispatcher, "aws_client", lambda *a, **kw: None)
+    monkeypatch.setattr(dispatcher, "check_ingress", lambda *_: None)
     monkeypatch.setattr(dispatcher.signal, "signal", lambda *args: None)
     calls = []
 
@@ -223,7 +224,7 @@ def test_receiver_and_dispatcher_use_the_same_queue(monkeypatch, override):
     assert (
         calls
         == [transport.QueueTransport.from_env().url]
-        == [override or "managed-queue"]
+        == [override or "managed-queue.fifo"]
     )
 
 
@@ -233,10 +234,10 @@ def test_managed_queue_and_bucket_require_explicit_overflow_opt_in(monkeypatch):
     monkeypatch.setattr(transport, "aws_client", lambda service: service)
     for key in ("LEDGER_QUEUE_URL", "LEDGER_OVERFLOW_BUCKET", "LEDGER_ENABLE_OVERFLOW"):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv("SQS_QUEUE_URL", "managed-queue")
+    monkeypatch.setenv("SQS_QUEUE_URL", "managed-queue.fifo")
     monkeypatch.setenv("PAYLOAD_S3_BUCKET", "available-bucket")
     default = transport.QueueTransport.from_env()
-    assert default.url == "managed-queue"
+    assert default.url == "managed-queue.fifo"
     assert default.bucket is None and default.s3 is None
     monkeypatch.setenv("LEDGER_ENABLE_OVERFLOW", "true")
     assert transport.QueueTransport.from_env().bucket == "available-bucket"
@@ -337,3 +338,120 @@ def test_github_rechecks_installation_membership_and_visibility(
                 recovery.installation_allows(client, "17", None, 10, 99)
         else:
             assert recovery.installation_allows(client, "17", None, 10, 99) is allowed
+
+
+@pytest.mark.parametrize("failure", ["write", "delete"])
+def test_ecs_holds_failed_group_while_another_stream_commits(monkeypatch, failure):
+    from threading import Event
+    from event_ledger import dispatcher
+
+    messages = [
+        {
+            "MessageId": key,
+            "Body": key,
+            "ReceiptHandle": key,
+            "Attributes": {"MessageGroupId": group},
+        }
+        for key, group in (("head", "a"), ("pause", "a"), ("other", "b"))
+    ]
+    writes, deletes = [], []
+
+    class Queue:
+        def receive_message(self, **kwargs):
+            assert kwargs["MessageSystemAttributeNames"] == ["MessageGroupId"]
+            return {"Messages": messages}
+
+        def delete_message(self, *, QueueUrl, ReceiptHandle):
+            if ReceiptHandle == "head" and failure == "delete":
+                raise TimeoutError
+            deletes.append(ReceiptHandle)
+
+    def write(body, group):
+        writes.append(body)
+        if body == "head" and failure == "write":
+            raise TimeoutError
+
+    monkeypatch.setattr(dispatcher, "write_message", write)
+    dispatcher.dispatch_batch(Queue(), "ingress.fifo", Event())
+    assert writes == ["head", "other"] and deletes == ["other"]
+
+
+def test_lambda_reports_unprocessed_tail_as_failed(monkeypatch):
+    from event_ledger import writer
+
+    attempts = []
+
+    def write(body, group):
+        attempts.append(body)
+        if body == "head":
+            raise TimeoutError
+
+    monkeypatch.setattr(writer, "write_message", write)
+    records = [
+        {"messageId": key, "body": key, "attributes": {"MessageGroupId": group}}
+        for key, group in (("head", "a"), ("later", "a"), ("other", "b"))
+    ]
+    assert writer.handler({"Records": records}, None) == {
+        "batchItemFailures": [{"itemIdentifier": "head"}, {"itemIdentifier": "later"}]
+    }
+    assert attempts == ["head", "other"]
+
+
+def test_fifo_identity_and_queue_policy(monkeypatch):
+    from event_ledger.envelope import AccessCheck, Envelope
+    from event_ledger.transport import QueueTransport, queue_url
+    from event_ledger.writer import write_message
+
+    requests = []
+
+    class Queue:
+        attributes = {"FifoQueue": "true"}
+
+        def send_message(self, **kwargs):
+            requests.append(kwargs)
+
+        def get_queue_attributes(self, **kwargs):
+            return {"Attributes": self.attributes}
+
+    queue = Queue()
+    sender = QueueTransport(queue, "test.fifo")
+    event = Envelope(
+        feed_id="feed",
+        account_id="github:1",
+        source_id="github:2",
+        provider="github",
+        delivery_id="a",
+        event_type="pull_request",
+        raw_payload="{}",
+    )
+    check = AccessCheck(
+        feed_id=event.feed_id,
+        account_id=event.account_id,
+        source_id=event.source_id,
+        grant_version=1,
+        allowed=False,
+    )
+    for item in (
+        event,
+        event.model_copy(update={"raw_payload": "{ }"}),
+        check,
+        check,
+        event.model_copy(update={"feed_id": "another"}),
+        event.model_copy(update={"account_id": "github:3"}),
+    ):
+        sender.send(item)
+    groups = [r["MessageGroupId"] for r in requests]
+    dedup = [r["MessageDeduplicationId"] for r in requests]
+    assert len(set(groups[:4])) == 1 and len(set(groups)) == 3
+    assert dedup[0] == dedup[1] and dedup[2] == dedup[3] and len(set(dedup)) == 4
+    with pytest.raises(ValueError, match="group"):
+        write_message(requests[0]["MessageBody"], groups[-1])
+    sender.check()
+    for attrs in ({}, {"FifoQueue": "true", "RedrivePolicy": '{"maxReceiveCount":5}'}):
+        queue.attributes = attrs
+        with pytest.raises(ValueError, match="FIFO"):
+            sender.check()
+    monkeypatch.delenv("LEDGER_QUEUE_URL", raising=False)
+    monkeypatch.setenv("SQS_QUEUE_URL", "standard")
+    with pytest.raises(ValueError, match="FIFO"):
+        queue_url()

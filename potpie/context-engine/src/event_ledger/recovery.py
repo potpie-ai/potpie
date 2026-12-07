@@ -1,5 +1,6 @@
 """One pass over the GitHub App delivery history. New attempts re-enter the signed receiver."""
 
+import json
 import logging
 import time
 from datetime import UTC, datetime, timedelta
@@ -8,6 +9,7 @@ from urllib.parse import urlsplit
 import httpx
 import jwt
 from psycopg.types.json import Jsonb
+from event_ledger.envelope import AccessCheck
 
 logger = logging.getLogger(__name__)
 DELIVERIES = "/app/hook/deliveries"
@@ -191,14 +193,14 @@ def rate_limit_until(response, now):
     return now + timedelta(seconds=max(1, max(waits, default=60)))
 
 
-def run(binding, store, app_id, private_key):
+def run(binding, store, app_id, private_key, send):
     # Scheduler, an outage alarm and the recovery edge may arrive together.
     # A session-scoped advisory lock releases on task exit, including crashes.
     with store.connect() as db:
         db.autocommit = True
         locked = db.execute(
             "SELECT pg_try_advisory_lock(hashtextextended(%s, 0))",
-            ("ledger-redelivery:" + binding.account + "/" + binding.source,),
+            ("ledger-redelivery:" + json.dumps(store.key, separators=(",", ":")),),
         ).fetchone()[0]
         if not locked:
             return
@@ -214,18 +216,18 @@ def run(binding, store, app_id, private_key):
                 "Accept": "application/vnd.github+json",
             },
         ) as http:
-            recover_binding(http, db, store.key, quota_key, app_id, private_key)
+            recover_binding(http, db, store.key, quota_key, app_id, private_key, send)
 
 
-def recover_binding(http, db, key, quota_key, app_id, private_key):
+def recover_binding(http, db, key, quota_key, app_id, private_key, send):
     installation, repository = (int(value.split(":")[1]) for value in key[1:])
     deadline = time.monotonic() + 65 * 60
 
     def save(state):
         db.execute(
             """UPDATE ledger_binding SET recovery_state=%s
-                      WHERE (pot,account_id,source_id)=(%s,%s,%s) AND active AND NOT capture_paused""",
-            (Jsonb(state) if state is not None else None, *key),
+                      WHERE (pot,account_id,source_id)=(%s,%s,%s) AND active AND grant_version=%s""",
+            (Jsonb(state) if state is not None else None, *key, grant_version),
         )
 
     while True:
@@ -243,38 +245,40 @@ def recover_binding(http, db, key, quota_key, app_id, private_key):
                 continue
         try:
             # A webhook can pause capture while the provider check is in flight.
-            version = db.execute(
-                "SELECT grant_version FROM ledger_binding WHERE (pot,account_id,source_id)=(%s,%s,%s) AND active",
+            row = db.execute(
+                """SELECT grant_version,recovery_state FROM ledger_binding
+                   WHERE (pot,account_id,source_id)=(%s,%s,%s) AND active""",
                 key,
             ).fetchone()
-            if version is None:
+            if row is None:
                 return
+            grant_version, checkpoint = row
             allowed = installation_allows(
                 http, app_id, private_key, installation, repository
             )
-            row = db.execute(
-                """UPDATE ledger_binding SET capture_paused=NOT %s,
-                       grant_version=grant_version + (capture_paused <> (NOT %s))::int,
-                       accept_from=CASE WHEN capture_paused AND %s THEN clock_timestamp() ELSE accept_from END,
-                       recovery_state=CASE WHEN %s THEN recovery_state ELSE NULL END
-                   WHERE (pot,account_id,source_id)=(%s,%s,%s) AND active AND grant_version=%s
-                   RETURNING recovery_state""",
-                (allowed, allowed, allowed, allowed, *key, version[0]),
-            ).fetchone()
-            if not allowed:
-                logger.warning("ledger_recovery_capture_paused")
-                return
-            if row:
-                recover(
-                    http,
-                    app_id,
-                    private_key,
-                    installation,
-                    repository,
-                    checkpoint=row[0],
-                    save=save,
+            # Queue every observation: a previous pause or resume may still be in flight.
+            send(
+                AccessCheck(
+                    feed_id=key[0],
+                    account_id=key[1],
+                    source_id=key[2],
+                    grant_version=grant_version,
+                    allowed=allowed,
                 )
-                logger.info("ledger_recovery_succeeded")
+            )
+            if not allowed:
+                logger.warning("ledger_recovery_pause_enqueued")
+                return
+            recover(
+                http,
+                app_id,
+                private_key,
+                installation,
+                repository,
+                checkpoint=checkpoint,
+                save=save,
+            )
+            logger.info("ledger_recovery_succeeded")
             return
         except httpx.HTTPStatusError as exc:
             until = rate_limit_until(exc.response, datetime.now(UTC))
