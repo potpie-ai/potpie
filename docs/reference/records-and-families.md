@@ -16,7 +16,7 @@ This page lists the values that `potpie record`, `potpie resolve`, and `potpie s
 | `decision` | `rationale` | `decisions` |
 | `fix` | none | `prior_bugs` |
 | `bug_pattern` | `kind` | `prior_bugs` |
-| `verification` | `target_ref`, `outcome` | `prior_bugs` |
+| `verification` | `target_ref`, and `outcome`, which is `worked`, `didnt_work`, or `partial` | `prior_bugs` |
 | `preference` | `policy_kind` | `coding_preferences` |
 | `policy` | `policy_kind` | `coding_preferences` |
 

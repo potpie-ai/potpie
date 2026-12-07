@@ -39,7 +39,7 @@ token, secret, password, API key, or credential.
 | `graph.protocols` | `on` or `off` (default). Turns on the optional protocol ontology. |
 | `ledger.binding`, `ledger.org`, `ledger.url` | Event Ledger binding. `potpie ledger use` sets these keys. |
 
-The daemon reads the embedding and document index keys when it starts. After you change one of them, run `potpie daemon restart`. The `profile`, `backend`, and `home` keys record the choices made at setup. The daemon does not read them. The daemon takes its graph backend from `CONTEXT_ENGINE_BACKEND`, or from the platform default, and `potpie daemon restart` keeps the backend of the running daemon. To change the backend, stop the daemon, set `CONTEXT_ENGINE_BACKEND`, and start the daemon again.
+The daemon reads the embedding, document index, and `graph.protocols` keys when it starts. After you change one of them, run `potpie daemon restart`. The `profile`, `backend`, and `home` keys record the choices made at setup. The daemon does not read them. The daemon takes its graph backend from `CONTEXT_ENGINE_BACKEND`, or from the platform default, and `potpie daemon restart` keeps the backend of the running daemon. To change the backend, stop the daemon, set `CONTEXT_ENGINE_BACKEND`, and start the daemon again.
 
 ## Environment variables
 
@@ -59,7 +59,7 @@ that starts the daemon, then restart the daemon.
 | `CONTEXT_ENGINE_QDRANT_URL` | Qdrant URL. Default `http://127.0.0.1:6333`. |
 | `CONTEXT_ENGINE_QDRANT_API_KEY` | Qdrant API key, if the service requires one. |
 | `CONTEXT_ENGINE_LOG_LEVEL` | Daemon log level. Default `INFO`. |
-| `POTPIE_MANAGED_URL`, `POTPIE_MANAGED_TOKEN` | Managed host URL and API key. They take precedence over the host saved by `potpie host set`. |
+| `POTPIE_MANAGED_URL`, `POTPIE_MANAGED_TOKEN` | Managed host URL and API key. They take precedence over the host saved by `potpie host set`. `POTPIE_MANAGED_TOKEN` applies only when `POTPIE_MANAGED_URL` is set. |
 | `POTPIE_ALLOW_INSECURE_HOST` | One `host[:port]` for which `POTPIE_MANAGED_URL` may use plain `http://`. |
 | `GITBUCKET_TOKEN`, `POTPIE_GITBUCKET_TOKEN` | GitBucket token for a non-interactive `potpie gitbucket login`. |
 | `POTPIE_HARNESS_HOME` | Directory that replaces your home directory as the root for coding agent skill directories. |

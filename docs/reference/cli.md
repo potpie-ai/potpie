@@ -165,7 +165,7 @@ Skills use these commands to read and write the graph directly.
 | `potpie graph commit-show <commit-id>` | Show one commit. |
 | `potpie graph revert <commit-id> --expected-head <id> --preview` | Preview a revert of one commit. |
 | `potpie graph rollback --to <commit-id> --expected-head <id> --preview` | Preview a rollback of every commit after the target. |
-| `potpie graph apply-preview <preview-id>` | Apply a revert or rollback preview. |
+| `potpie graph apply-preview <preview-id>` | Apply a revert or rollback preview. Option: `--yes`. Without `--yes`, the command asks for confirmation. |
 | `potpie graph journal-status` | Show change journal coverage and limits. |
 | `potpie graph disable-rollback` | Turn off rollback and keep the change journal. Admin only. |
 | `potpie graph rebuild-commits` | Rebuild the commit listing index. Admin only. |

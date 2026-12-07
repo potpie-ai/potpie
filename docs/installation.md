@@ -50,7 +50,7 @@ The base install includes the CLI, the daemon, the embedded graph database, and 
 | `ingest` | The GitHub client library and the reconciliation agent dependencies. |
 | `telemetry` | Sentry error reporting and OpenTelemetry export. |
 | `ui` | Pillow, which renders the animated logo in the setup wizard. |
-| `all` | Every extra in this table, plus every optional backend of the context engine, such as Neo4j and Postgres. |
+| `all` | Every extra in this table, plus the Neo4j and Postgres backends and the observability packages of the context engine. |
 
 The `daemon` and `local` extras add nothing to a standard install, because the base install already includes their packages. The `auth` extra installs `keyring`, which only the end-to-end auth tests use.
 
