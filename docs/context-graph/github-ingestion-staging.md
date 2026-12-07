@@ -3,50 +3,25 @@ title: Event Ledger staging
 description: "Capture and replay provider deliveries with an ECS receiver, an ECS queue writer, and incident-driven recovery."
 ---
 
-The Event Ledger captures signed deliveries for an authorized source and lets consumers replay them by cursor. One receiver can follow a public GitHub repository, a Slack channel and a Linear team together. Each provider is opt-in. The first consumer is the Potpie daemon. The cloud image runs independently of Potpie and its graph engine. An installation can use the feed directly over HTTPS.
+When a pull request merges, a Slack message arrives, or a Linear issue changes, the connected provider sends an event to the Event Ledger. AWS keeps collecting these events while the developer’s laptop is off. When Potpie reconnects, it asks for everything since its last saved position. It saves those events in SQLite and adds merged GitHub pull requests to the local context graph.
 
 ```mermaid
-flowchart TB
-  gh[GitHub App]
-  sl[Slack Events API]
-  li[Linear issue webhook]
-  subgraph aws[Hosted Event Ledger on AWS]
-    rx["Webhook receiver on ECS"]
-    q[(SQS ingress)]
-    dlq[(Dead-letter queue)]
-    s3[(Private S3 overflow)]
-    writer["Event writer on ECS"]
-    pg[(RDS PostgreSQL)]
-    api["Ledger API on ECS"]
-    schedule["EventBridge Scheduler"]
-    recovery["One-shot ECS recovery task"]
-    rx -->|Enqueue verified delivery| q
-    rx -.->|Oversized body when enabled| s3
-    q -->|Long poll| writer
-    s3 -.->|Fetch and verify referenced body| writer
-    q -.->|Repeated failure| dlq
-    writer -->|TLS 5432 · commit receipt and event| pg
-    api -->|Read authorized page| pg
-    schedule -->|Every six hours| recovery
-    recovery -->|Save recovery checkpoint| pg
-  end
-  gh -->|Signed HTTPS POST| rx
-  sl -->|Signed HTTPS POST| rx
-  li -->|Signed HTTPS POST| rx
-  recovery -->|Check access and request redelivery over HTTPS| gh
-  subgraph local[Developer machine]
-    follower[Potpie follower]
-    journal[(SQLite inbox and cursor)]
-    project[GitHub merge projector]
-    cg[(Local context graph)]
-    follower -->|Save page and cursor together| journal
-    journal --> project -->|Commit and verify| cg
-  end
-  follower -->|HTTPS GET after saved cursor| api
-  other[Other authorized consumers] -->|Same feed API| api
+flowchart TD
+  accTitle: How an event reaches Potpie
+  accDescr: Connected providers send events to AWS. Potpie downloads saved events when it reconnects and adds merged GitHub pull requests to its local graph.
+  sources["GitHub, Slack, Linear"] --> receiver["Webhook receiver on AWS"]
+  receiver --> queue["Event queue (SQS)"] --> writer["Event writer"]
+  receiver -.-> large["Large events<br/>Optional S3 storage"]
+  large -.-> writer
+  queue -.-> failed["After repeated failures<br/>Dead-letter queue"]
+  writer --> history[("Event history<br/>PostgreSQL")] --> api["Ledger API"]
+  api --> sync["Potpie on the laptop<br/>Saves events in SQLite"]
+  sync --> cg[("Local context graph<br/>Merged pull requests")]
 ```
 
-The receiver and the read API share one ECS service behind the HTTPS listener on port 443. The load balancer connects to the container over HTTPS on port 8443. The dispatcher runs in a separate ECS service and deletes each queue message after the database commits. If the laptop is off, capture continues in AWS. Local ingestion resumes when the follower reconnects.
+The arrows follow the event. For a large event, the receiver can put its body in private S3 storage and send a reference through the queue. The writer fetches the body before saving it to PostgreSQL. If the writer repeatedly fails to save a delivery, SQS moves it to the dead-letter queue. Separately, a scheduled job checks GitHub every six hours and asks it to resend failed deliveries. Other authorized applications can read the same Ledger API.
+
+**Network details.** Providers send webhooks and consumers read events over HTTPS on port 443. The load balancer forwards requests to the receiver and API over HTTPS on port 8443. The event writer uses an encrypted PostgreSQL connection (TLS, port 5432 by default).
 
 ## Capture and replay
 
