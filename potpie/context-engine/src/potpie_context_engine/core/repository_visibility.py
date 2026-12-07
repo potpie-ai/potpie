@@ -21,7 +21,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 from typing import Any
 
-from .graph_journal import CommitReceipt, RecordChange
+from .graph_journal import CommitReceipt, FieldValue, RecordChange
 from .ports.claim_query import (
     ClaimQueryFilter,
     ClaimQueryPort,
@@ -37,6 +37,9 @@ REPOSITORIES_PROPERTY = "prov_repositories"
 #: say). It is never a hidden repository, so what carries it is never hidden.
 #: Upper case, so no normalized repository can equal it.
 NO_REPOSITORY = "NONE"
+
+#: Stands in for a previous value a reader may not see.
+WITHHELD = FieldValue(True, "[redacted]")
 
 _WRITING: ContextVar[bool] = ContextVar("potpie_repository_write", default=False)
 
@@ -230,11 +233,15 @@ def visible_receipt(
     }
     # Each element's repositories in the states this commit recorded.
     recorded: dict[str, list[tuple[str, ...]]] = {}
+    # And in the state just before it, where the commit recorded that.
+    previous: dict[str, tuple[str, ...]] = {}
     for change in changes:
         states = recorded.setdefault(change.record_id, [])
         for record in (change.before_record, change.after_record):
             if record is not None:
                 states.append(repositories_of(record.fields.get("properties")))
+        if change.before_record is not None:
+            previous[change.record_id] = states[0]
         for field in change.fields:
             if field.path == ("properties", REPOSITORIES_PROPERTY):
                 states.extend(
@@ -242,18 +249,27 @@ def visible_receipt(
                     for side in (field.before, field.after)
                     if side.present
                 )
+                previous[change.record_id] = (
+                    repositories_of({REPOSITORIES_PROPERTY: field.before.value})
+                    if field.before.present
+                    else ()
+                )
 
-    def shown(record_id: str, kind: str, logical_key: str, last: Any) -> bool:
+    def stored_of(record_id: str, kind: str, logical_key: str, last: Any) -> Any:
         # A missing entity reads as empty on some backends.
         stored = (
             entities.get(logical_key) or None
             if kind == "entity"
             else claims.get(record_id)
         )
-        if stored is None:
-            if last is None:
-                return False
+        if stored is None and last is not None:
             stored = last.fields.get("properties")
+        return stored
+
+    def shown(record_id: str, kind: str, logical_key: str, last: Any) -> bool:
+        stored = stored_of(record_id, kind, logical_key, last)
+        if stored is None:
+            return False
         states = recorded.get(record_id)
         if not states:
             return not any(repo in hidden for repo in repositories_of(stored))
@@ -285,12 +301,57 @@ def visible_receipt(
             None,
         )
     )
+    # A previous value came from whoever last wrote it, which the journal
+    # does not record. It is withheld unless no hidden repository knew the
+    # element then; the current repositories stand in where the commit
+    # recorded none.
+    withheld = {
+        c.record_id
+        for c in (*semantic, *audit)
+        if any(
+            repo in hidden
+            for repo in previous.get(c.record_id)
+            or repositories_of(
+                stored_of(
+                    c.record_id,
+                    c.kind,
+                    c.logical_key,
+                    c.after_record or c.before_record,
+                )
+            )
+        )
+    }
+    renamed = {
+        c.record_id
+        for c in semantic
+        for field in c.fields
+        if field.path == ("properties", "name")
+    } | {c.record_id for c in semantic if c.action == "create"}
+
+    def withhold(change: RecordChange) -> RecordChange:
+        if change.record_id not in withheld:
+            return change
+        return replace(
+            change,
+            fields=tuple(
+                replace(field, before=WITHHELD) if field.before.present else field
+                for field in change.fields
+            ),
+            before_record=None,
+        )
+
+    def context(item: Mapping[str, Any]) -> Mapping[str, Any]:
+        # A name this commit did not write may be an earlier one.
+        if item["record_id"] in withheld and item["record_id"] not in renamed:
+            return {**item, "name": WITHHELD.value}
+        return item
+
     return replace(
         receipt,
-        semantic_changes=semantic,
-        audit_changes=audit,
+        semantic_changes=tuple(withhold(c) for c in semantic),
+        audit_changes=tuple(withhold(c) for c in audit),
         display_context=tuple(
-            c for c in receipt.display_context if c["record_id"] in kept
+            context(c) for c in receipt.display_context if c["record_id"] in kept
         ),
     )
 

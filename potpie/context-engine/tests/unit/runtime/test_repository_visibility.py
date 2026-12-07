@@ -251,6 +251,36 @@ async def test_a_hidden_repository_commit_on_a_visible_record_is_left_out(tmp_pa
     assert "secret from a" not in journal_json([page, details])
 
 
+async def test_a_visible_commit_withholds_a_previous_value_from_a_hidden_one(
+    tmp_path,
+):
+    host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
+    host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
+    # B names b, A renames it, then a third repository renames it again:
+    # that last commit records A's name as the previous value.
+    host.write(REPO_B, "service:b", name="first from b")
+    host.write(REPO_A, "service:b", name="secret from a")
+    host.write("github.com/acme/c", "service:b", name="public from c")
+    commits = host.runtime.commit_service
+
+    async def shown(*hidden: str) -> str:
+        host.hidden = list(hidden)
+        page = await commits.commits_async(pot_id=POT)
+        details = [
+            await commits.commit_show_async(header["commit_id"], pot_id=POT)
+            for header in page["headers"]
+        ]
+        assert page["ok"] and all(detail["ok"] for detail in details)
+        return journal_json(details)
+
+    with_a_hidden = await shown(REPO_A)
+    assert "secret from a" not in with_a_hidden
+    assert "public from c" in with_a_hidden and "[redacted]" in with_a_hidden
+    # Nothing hidden wrote b, or nothing is hidden: previous values stay.
+    assert "secret from a" in await shown("github.com/other/repo")
+    assert "secret from a" in await shown()
+
+
 def test_a_rejected_proposal_is_hidden_with_its_repository():
     host = _Host()
     host.source = REPO_A
