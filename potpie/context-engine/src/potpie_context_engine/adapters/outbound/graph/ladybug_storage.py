@@ -102,11 +102,9 @@ def read_payload(conn) -> dict[str, Any]:
     from potpie_context_engine.core.graph_journal import decode_journal, encode_journal
 
     def read(operation, query):
-        with statement("ladybug", operation, query) as span:
-            rows = execute(conn, query)
-            if span:
-                span.set_attribute("rows_returned", len(rows))
-            return rows
+        # Snapshot reads span all pots. A pot-scoped trace must not count them.
+        with statement("ladybug", operation, query):
+            return execute(conn, query)
 
     entities = read(
         "snapshot_entities",

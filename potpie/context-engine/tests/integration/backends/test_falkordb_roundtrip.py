@@ -169,6 +169,14 @@ def test_search_profile_reports_the_actual_reads_without_replaying_them(
         s["parent_id"] == lookup["id"] and s["bindings"].get("subjects") == 1
         for s in statements
     )
+    # The shared parameter map includes Python-side filters and false flags.
+    # Only a non-null parameter used by this statement belongs in its shape.
+    first_match = next(s for s in statements if s["operation"] == "claim_match")
+    _, _, _, params = observed[first_match["statement_number"] - 1]
+    assert params["include_retired"] is False and params["include_invalid"] is True
+    bindings = first_match["bindings"]
+    assert bindings["include_retired"] is True  # presence, not the bound value
+    assert {"include_invalid", "query_time", "objects"}.isdisjoint(bindings)
     assert "private" not in json.dumps(profile)
 
     # Rescoring uses the same Cypher as the first hop, but different bindings.

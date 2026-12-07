@@ -42,6 +42,9 @@ potpie search "authentication flow"
 potpie record --type decision --summary "Prefer the Potpie CLI for graph work"
 ```
 
+To search passages in one document, use `potpie search "phrase" --include resources --scope doc:alpha`.
+Document scope requires `--include resources` alone because the summary reader does not support it.
+
 ### Profile a search
 
 ```bash
@@ -61,17 +64,19 @@ by each statement's `template_id`. `start_ms` is relative to the search start.
 Statement `duration_ms` includes the driver fetching results; `db_ms` is nested
 server-reported time when the driver supplies a positive measurement. Do not
 sum parent and child times. Compare a lookup's requested `filters` with its
-Cypher statement's active `bindings`: `true` means a scalar was set, and a
-number is a list length. This can show that a filter ran in Python rather than
-in the database. The trace includes retrieval modes and fallback reasons, not
-bound values, embeddings or result text. The **rest of the search response
-still contains evidence**.
+Cypher statement's `bindings`. Only non-null inputs referenced by the query
+appear. The marker `true` means a scalar was supplied, even if its value was
+`false`. A number gives the list length. This can show that a filter ran in
+Python rather than in the database. The trace includes retrieval modes and
+fallback reasons, not bound values, embeddings or result text. The **rest of
+the search response still contains evidence**.
 
 The statement count covers instrumented retrieval calls (FalkorDB, Neo4j,
 Ladybug snapshot reads, SQLite passage reads and Qdrant search pages), not
 connection setup, health checks, or transactions. In-memory lookups aren't DB
 statements; custom adapters that don't instrument their calls won't report
-them. At most 128 spans are retained; `dropped_spans` reports truncation
+them. Ladybug snapshot spans omit row counts because a snapshot can span
+multiple pots. At most 128 spans are retained; `dropped_spans` reports truncation
 and `statement_count` still includes later calls. The profile is returned to the
 caller separately from the evidence byte budget. It isn't persisted. Plain
 `--profile` does not run `EXPLAIN` or replay a query.

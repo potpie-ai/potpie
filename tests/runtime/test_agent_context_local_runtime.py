@@ -85,6 +85,29 @@ def test_bare_search_includes_documents(runtime) -> None:
     assert "docs" in {report.include for report in env.coverage}
 
 
+@pytest.mark.parametrize(
+    ("scope", "include"),
+    [
+        ("doc:alpha", ()),
+        ("doc:alpha", ("--include", "docs")),
+        ("document:alpha", ("--include", "resources,docs")),
+        ("doc:alpha", ("--include", "resources")),
+    ],
+)
+def test_cli_search_document_scope_requires_passage_search(runtime, scope, include):
+    result = CliRunner().invoke(
+        cli_main.app,
+        ["--json", "search", "checkout", "--scope", scope, "--pot", _POT, *include],
+    )
+    payload = json.loads(result.stdout)
+    if include == ("--include", "resources"):
+        assert result.exit_code == 0, result.stdout
+        assert payload["metadata"]["searched_families"] == ["resources"]
+    else:
+        assert result.exit_code != 0 and payload["code"] == "validation_error"
+        assert "--include resources" in payload["message"]
+
+
 def test_cli_search_profile_explains_the_walk_without_changing_evidence(
     runtime,
 ) -> None:

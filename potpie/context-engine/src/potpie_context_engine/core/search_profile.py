@@ -8,6 +8,7 @@ hooks. Once the detail budget is full we still count every statement attempt.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
@@ -195,7 +196,7 @@ def statement(
     bindings: Mapping[str, Any] | None = None,
     **attributes: Any,
 ):
-    """Time execution *and fetch* of one retrieval call, never a plan replay."""
+    """Time one retrieval call, including fetch. Named bindings are for Cypher."""
     profile = _PROFILE.get()
     if profile is None:
         return _OFF
@@ -205,7 +206,13 @@ def statement(
         profile.templates[fingerprint] = template
         attributes["template_id"] = fingerprint
         if bindings is not None:
-            attributes["bindings"] = _active_shape(bindings)
+            # Adapters can pass a shared parameter map with Python-side filters.
+            referenced = set(re.findall(r"\$(\w+)", template))
+            attributes["bindings"] = {
+                key: len(value) if isinstance(value, (list, tuple)) else True
+                for key, value in bindings.items()
+                if key in referenced and value is not None
+            }
     return profile.span(
         "statement",
         kind="client",

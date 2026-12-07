@@ -288,7 +288,7 @@ def register(root: typer.Typer) -> None:
         scope: str = typer.Option(
             None,
             "--scope",
-            help="Reader scope, e.g. service:checkout for a topology walk.",
+            help="Reader scope, e.g. service:checkout. Document scope requires --include resources.",
         ),
         profile: bool = typer.Option(
             False,
@@ -326,6 +326,14 @@ def register(root: typer.Typer) -> None:
                         "--profile-plan must be a positive statement number from --profile"
                     )
                 includes = _split(include, pot=pot)
+                search_scope = parse_scope_pairs(scope)
+                if {"doc", "document"} & search_scope.keys() and set(includes) != {
+                    "resources"
+                }:
+                    raise ValueError(
+                        "Document scope is supported only with --include resources. "
+                        "Remove the document scope to search summaries or other families."
+                    )
                 client = get_engine_client(pot)
                 env = run_engine_operation(
                     client.search(
@@ -334,7 +342,7 @@ def register(root: typer.Typer) -> None:
                             include=includes,
                             intent=intent,
                             max_items=limit,
-                            scope=parse_scope_pairs(scope),
+                            scope=search_scope,
                             profile=profile,
                             profile_plan=profile_plan,
                         )
