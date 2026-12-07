@@ -1,11 +1,10 @@
 """The managed ECS writer long-polls its SQS queue and acknowledges committed deliveries."""
 
 import logging
-import os
 import signal
 from threading import Event
 
-from event_ledger.transport import aws_client
+from event_ledger.transport import aws_client, queue_url
 from event_ledger.writer import write_message
 
 logger = logging.getLogger(__name__)
@@ -33,7 +32,7 @@ def dispatch_batch(sqs, url, stop):
 def run():
     from botocore.exceptions import BotoCoreError, ClientError
 
-    url = os.environ.get("SQS_QUEUE_URL") or os.environ["LEDGER_QUEUE_URL"]
+    url = queue_url()
     sqs = aws_client("sqs", read_timeout=30)
     stop = Event()
     for sig in (signal.SIGTERM, signal.SIGINT):

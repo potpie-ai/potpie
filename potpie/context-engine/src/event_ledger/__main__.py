@@ -19,7 +19,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "command",
-        choices=["api", "collector", "dispatcher", "migrate", "serve", "recover"],
+        choices=[
+            "api",
+            "collector",
+            "dispatcher",
+            "migrate",
+            "check-existing",
+            "migrate-existing",
+            "serve",
+            "recover",
+        ],
         default="api",
         nargs="?",
     )
@@ -30,6 +39,11 @@ def main():
             ca_file = directory / "rds-ca.pem"
             ca_file.write_text(ca)
             os.environ["PGSSLROOTCERT"] = str(ca_file)
+        if args.command in {"check-existing", "migrate-existing"}:
+            from event_ledger.existing_schema import run
+
+            run(apply=args.command == "migrate-existing")
+            return
         if args.command == "migrate":
             if admin := os.environ.get("DATABASE_ADMIN_SECRET_ARN"):
                 runtime_user = conninfo_to_dict(

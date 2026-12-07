@@ -299,3 +299,102 @@ def test_older_revocations_drop_provider_content_on_write_and_replay(store):
         )
         db.execute("UPDATE ledger_binding SET active=true")
     assert store.page(0, 1)["events"] == [record]
+
+
+def test_existing_schema_owner_preflight_and_replay(monkeypatch, ledger_keyring):
+    import secrets
+
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+    from event_ledger.existing_schema import run
+    from event_ledger.store import Binding, Store
+
+    dsn = os.environ["POTPIE_TEST_LEDGER_DSN"]
+    target = conninfo_to_dict(dsn)
+    if not os.environ.get("PGSSLROOTCERT") or target.get("sslmode") != "verify-full":
+        pytest.skip("requires the integration job's verified TLS PostgreSQL server")
+    schema = "upgrade_" + uuid4().hex
+    owner, reader = schema + "_owner", schema + "_reader"
+    password = secrets.token_urlsafe(24)
+    binding = Binding("original", "github:1", "github:2")
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        for role in (owner, reader):
+            admin.execute(
+                sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+                    sql.Identifier(role), sql.Literal(password)
+                )
+            )
+        try:
+            admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+            for role, permissions in ((owner, "CREATE, USAGE"), (reader, "USAGE")):
+                admin.execute(
+                    sql.SQL("GRANT {} ON SCHEMA {} TO {}").format(
+                        sql.SQL(permissions),
+                        sql.Identifier(schema),
+                        sql.Identifier(role),
+                    )
+                )
+            schema_dsn = make_conninfo(
+                dsn, password=password, options=f"-c search_path={schema}"
+            )
+            owner_dsn = make_conninfo(schema_dsn, user=owner)
+            store = Store(owner_dsn, binding)
+            store.migrate()
+            with store.connect() as db:
+                db.execute(
+                    "ALTER TABLE ledger_event DROP CONSTRAINT ledger_event_sealed"
+                )
+                db.execute(
+                    "INSERT INTO ledger_event(pot,account_id,source_id,position,event_id,event) VALUES (%s,%s,%s,1,'one','{}')",
+                    store.key,
+                )
+                db.execute("UPDATE ledger_binding SET position=1")
+                db.execute("DROP TABLE ledger_reader_grant")
+            for name, value in {
+                "DATABASE_URL": owner_dsn,
+                "PGHOST": target["host"],
+                "PGPORT": target.get("port", "5432"),
+                "PGDATABASE": target["dbname"],
+                "LEDGER_DB_SCHEMA": schema,
+                "LEDGER_RUNTIME_ROLE": reader,
+                "LEDGER_PROVIDERS": "github",
+                "LEDGER_FEED_ID": "wrong-feed",
+                "LEDGER_ACCOUNT_ID": binding.account,
+                "LEDGER_SOURCE_ID": binding.source,
+            }.items():
+                monkeypatch.setenv(name, value)
+            with pytest.raises(RuntimeError, match="active legacy binding"):
+                run(apply=True)
+            monkeypatch.setenv("LEDGER_FEED_ID", binding.feed_id)
+            run(apply=False)
+            with store.connect() as db:
+                assert db.execute(
+                    "SELECT event IS NOT NULL, to_regclass('ledger_reader_grant') FROM ledger_event"
+                ).fetchone() == (True, None)
+            run(apply=True)
+            run(apply=True)
+            runtime = Store(make_conninfo(schema_dsn, user=reader), binding)
+            assert runtime.page(0, 10) == {
+                "events": [{}],
+                "next_cursor": "1",
+                "has_more": False,
+            }
+            with runtime.connect() as db:
+                assert db.execute(
+                    "SELECT count(*) FROM ledger_event WHERE event IS NULL AND payload_ciphertext IS NOT NULL"
+                ).fetchone() == (1,)
+                assert db.execute(
+                    "SELECT has_table_privilege(current_user,'ledger_reader_grant','INSERT')"
+                ).fetchone() == (False,)
+        finally:
+            admin.execute(
+                sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(
+                    sql.Identifier(schema)
+                )
+            )
+            admin.execute(
+                sql.SQL("DROP ROLE {}, {}").format(
+                    sql.Identifier(owner), sql.Identifier(reader)
+                )
+            )

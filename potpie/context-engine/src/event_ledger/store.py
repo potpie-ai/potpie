@@ -80,6 +80,25 @@ CREATE OR REPLACE VIEW ledger_capture_log AS
 """
 
 
+def grant_runtime_tables(db, role: sql.Identifier):
+    db.execute(sql.SQL("GRANT SELECT,UPDATE ON ledger_binding TO {}").format(role))
+    db.execute(
+        sql.SQL("GRANT SELECT,INSERT ON ledger_delivery,ledger_event TO {}").format(
+            role
+        )
+    )
+    db.execute(
+        sql.SQL("GRANT SELECT,INSERT,UPDATE ON ledger_provider_quota TO {}").format(
+            role
+        )
+    )
+    db.execute(
+        sql.SQL("GRANT SELECT ON ledger_capture_log,ledger_reader_grant TO {}").format(
+            role
+        )
+    )
+
+
 class Store:
     def __init__(self, dsn: str, binding: Binding):
         self.dsn = dsn
@@ -113,24 +132,7 @@ class Store:
                 db.execute(
                     sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(schema, role)
                 )
-                db.execute(
-                    sql.SQL("GRANT SELECT,UPDATE ON ledger_binding TO {}").format(role)
-                )
-                db.execute(
-                    sql.SQL(
-                        "GRANT SELECT,INSERT ON ledger_delivery,ledger_event TO {}"
-                    ).format(role)
-                )
-                db.execute(
-                    sql.SQL(
-                        "GRANT SELECT,INSERT,UPDATE ON ledger_provider_quota TO {}"
-                    ).format(role)
-                )
-                db.execute(
-                    sql.SQL(
-                        "GRANT SELECT ON ledger_capture_log,ledger_reader_grant TO {}"
-                    ).format(role)
-                )
+                grant_runtime_tables(db, role)
         self._seal_history(keys)
 
     def _seal_history(self, keys):

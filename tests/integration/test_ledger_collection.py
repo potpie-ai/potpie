@@ -200,6 +200,33 @@ def test_overflow_survives_duplicate_reads_and_rejects_corrupt_body():
         unpack(sqs.body, bucket="private-test", s3=s3)
 
 
+@pytest.mark.parametrize("override", [None, "override-queue"])
+def test_receiver_and_dispatcher_use_the_same_queue(monkeypatch, override):
+    pytest.importorskip("botocore")
+    from event_ledger import dispatcher, transport
+
+    monkeypatch.setenv("SQS_QUEUE_URL", "managed-queue")
+    monkeypatch.delenv("LEDGER_QUEUE_URL", raising=False)
+    if override:
+        monkeypatch.setenv("LEDGER_QUEUE_URL", override)
+    monkeypatch.setattr(transport, "aws_client", lambda *a, **kw: None)
+    monkeypatch.setattr(dispatcher, "aws_client", lambda *a, **kw: None)
+    monkeypatch.setattr(dispatcher.signal, "signal", lambda *args: None)
+    calls = []
+
+    def one_batch(client, url, stop):
+        calls.append(url)
+        stop.set()
+
+    monkeypatch.setattr(dispatcher, "dispatch_batch", one_batch)
+    dispatcher.run()
+    assert (
+        calls
+        == [transport.QueueTransport.from_env().url]
+        == [override or "managed-queue"]
+    )
+
+
 def test_managed_queue_and_bucket_require_explicit_overflow_opt_in(monkeypatch):
     from event_ledger import transport
 

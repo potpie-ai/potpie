@@ -1,0 +1,330 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Prepare a private AMD64 Event Ledger on an existing ECS, SQS and PostgreSQL installation.
+Parameters:
+  CandidateImage: {Type: String, AllowedPattern: '.+@sha256:[a-f0-9]{64}'}
+  NamePrefix: {Type: String, AllowedPattern: '[a-zA-Z][a-zA-Z0-9-]{0,39}'}
+  ClusterArn: {Type: String}
+  PrivateSubnets: {Type: 'List<AWS::EC2::Subnet::Id>'}
+  TaskSecurityGroup: {Type: 'AWS::EC2::SecurityGroup::Id'}
+  WorkerSecurityGroup: {Type: 'AWS::EC2::SecurityGroup::Id'}
+  IngressQueueUrl: {Type: String}
+  DatabaseHost: {Type: String}
+  DatabasePort: {Type: String, Default: '5432'}
+  DatabaseName: {Type: String}
+  DatabaseSchema: {Type: String, AllowedPattern: '[a-z][a-z0-9_]{0,62}'}
+  RuntimeDatabaseArn: {Type: String}
+  RuntimeDatabaseRole: {Type: String}
+  MigrationDsnSecret: {Type: String, Description: ECS secret reference for the existing table owner DSN.}
+  PayloadKeyringArn: {Type: String}
+  ProviderSecretPrefix: {Type: String}
+  ApiExecutionRole: {Type: String}
+  CollectorExecutionRole: {Type: String}
+  MigrationExecutionRole: {Type: String}
+  DispatcherExecutionRole: {Type: String}
+  ApiTaskRole: {Type: String}
+  CollectorTaskRole: {Type: String}
+  DispatcherTaskRole: {Type: String}
+  SchedulerRole: {Type: String}
+  CollectorFamily: {Type: String, Description: Task family allowed by the existing scheduler role.}
+  ScheduleName: {Type: String}
+  LogGroup: {Type: String}
+  DispatcherLogGroup: {Type: String}
+  CollectorLogGroup: {Type: String}
+  MigrationLogGroup: {Type: String}
+  FeedId: {Type: String}
+  InstallationId: {Type: String, AllowedPattern: '[1-9][0-9]*'}
+  RepositoryId: {Type: String, AllowedPattern: '[1-9][0-9]*'}
+  GitHubAppId: {Type: String, AllowedPattern: '[1-9][0-9]*'}
+  WebhookSecret: {Type: String}
+  GitHubAppKeySecret: {Type: String}
+  LedgerProviders: {Type: String, Default: github, AllowedValues: [github, 'github,slack', 'github,linear', 'github,slack,linear']}
+  SlackFeedId: {Type: String, Default: ''}
+  SlackWorkspaceId: {Type: String, Default: ''}
+  SlackChannelId: {Type: String, Default: ''}
+  LinearFeedId: {Type: String, Default: ''}
+  LinearOrganizationId: {Type: String, Default: ''}
+  LinearTeamId: {Type: String, Default: ''}
+Rules:
+  SlackBindings:
+    RuleCondition:
+      Fn::Contains:
+      - - github,slack
+        - github,slack,linear
+      - !Ref LedgerProviders
+    Assertions:
+    - Assert:
+        Fn::Not:
+        - Fn::Equals:
+          - !Ref SlackFeedId
+          - ''
+      AssertDescription: SlackFeedId must be configured for this provider.
+    - Assert:
+        Fn::Not:
+        - Fn::Equals:
+          - !Ref SlackWorkspaceId
+          - ''
+      AssertDescription: SlackWorkspaceId must be configured for this provider.
+    - Assert:
+        Fn::Not:
+        - Fn::Equals:
+          - !Ref SlackChannelId
+          - ''
+      AssertDescription: SlackChannelId must be configured for this provider.
+  LinearBindings:
+    RuleCondition:
+      Fn::Contains:
+      - - github,linear
+        - github,slack,linear
+      - !Ref LedgerProviders
+    Assertions:
+    - Assert:
+        Fn::Not:
+        - Fn::Equals:
+          - !Ref LinearFeedId
+          - ''
+      AssertDescription: LinearFeedId must be configured for this provider.
+    - Assert:
+        Fn::Not:
+        - Fn::Equals:
+          - !Ref LinearOrganizationId
+          - ''
+      AssertDescription: LinearOrganizationId must be configured for this provider.
+    - Assert:
+        Fn::Not:
+        - Fn::Equals:
+          - !Ref LinearTeamId
+          - ''
+      AssertDescription: LinearTeamId must be configured for this provider.
+Resources:
+  CandidateApiTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${NamePrefix}-api
+      RequiresCompatibilities:
+      - FARGATE
+      NetworkMode: awsvpc
+      Cpu: '256'
+      Memory: '512'
+      RuntimePlatform:
+        OperatingSystemFamily: LINUX
+        CpuArchitecture: X86_64
+      ExecutionRoleArn: !Ref ApiExecutionRole
+      ContainerDefinitions:
+      - Name: api
+        Image: !Ref CandidateImage
+        Essential: true
+        Command:
+        - api
+        Environment:
+        - {Name: PGHOST, Value: !Ref DatabaseHost}
+        - {Name: PGPORT, Value: !Ref DatabasePort}
+        - {Name: PGDATABASE, Value: !Ref DatabaseName}
+        - {Name: PGSSLMODE, Value: verify-full}
+        - {Name: LEDGER_DB_SCHEMA, Value: !Ref DatabaseSchema}
+        - {Name: DATABASE_SECRET_ARN, Value: !Ref RuntimeDatabaseArn}
+        - {Name: LEDGER_FEED_ID, Value: !Ref FeedId}
+        - {Name: LEDGER_ACCOUNT_ID, Value: !Sub 'github:${InstallationId}'}
+        - {Name: LEDGER_SOURCE_ID, Value: !Sub 'github:${RepositoryId}'}
+        - {Name: LEDGER_PROVIDERS, Value: !Ref LedgerProviders}
+        - {Name: SLACK_FEED_ID, Value: !Ref SlackFeedId}
+        - {Name: SLACK_WORKSPACE_ID, Value: !Ref SlackWorkspaceId}
+        - {Name: SLACK_CHANNEL_ID, Value: !Ref SlackChannelId}
+        - {Name: LINEAR_FEED_ID, Value: !Ref LinearFeedId}
+        - {Name: LINEAR_ORGANIZATION_ID, Value: !Ref LinearOrganizationId}
+        - {Name: LINEAR_TEAM_ID, Value: !Ref LinearTeamId}
+        - {Name: SQS_QUEUE_URL, Value: !Ref IngressQueueUrl}
+        - {Name: LEDGER_PAYLOAD_KEYRING_ARN, Value: !Ref PayloadKeyringArn}
+        - {Name: LEDGER_READER_AUTH, Value: grants}
+        - {Name: PROVIDER_SECRET_PREFIX, Value: !Ref ProviderSecretPrefix}
+        LogConfiguration:
+          LogDriver: awslogs
+          Options:
+            awslogs-group: !Ref LogGroup
+            awslogs-region: !Ref AWS::Region
+            awslogs-stream-prefix: api
+        Secrets:
+        - {Name: GITHUB_WEBHOOK_SECRET, ValueFrom: !Ref WebhookSecret}
+        PortMappings:
+        - ContainerPort: 8443
+          Protocol: tcp
+      TaskRoleArn: !Ref ApiTaskRole
+  CandidateDispatcherTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${NamePrefix}-dispatcher
+      RequiresCompatibilities:
+      - FARGATE
+      NetworkMode: awsvpc
+      Cpu: '256'
+      Memory: '512'
+      RuntimePlatform:
+        OperatingSystemFamily: LINUX
+        CpuArchitecture: X86_64
+      ExecutionRoleArn: !Ref DispatcherExecutionRole
+      ContainerDefinitions:
+      - Name: dispatcher
+        Image: !Ref CandidateImage
+        Essential: true
+        Command:
+        - dispatcher
+        Environment:
+        - {Name: PGHOST, Value: !Ref DatabaseHost}
+        - {Name: PGPORT, Value: !Ref DatabasePort}
+        - {Name: PGDATABASE, Value: !Ref DatabaseName}
+        - {Name: PGSSLMODE, Value: verify-full}
+        - {Name: LEDGER_DB_SCHEMA, Value: !Ref DatabaseSchema}
+        - {Name: DATABASE_SECRET_ARN, Value: !Ref RuntimeDatabaseArn}
+        - {Name: SQS_QUEUE_URL, Value: !Ref IngressQueueUrl}
+        - {Name: LEDGER_PAYLOAD_KEYRING_ARN, Value: !Ref PayloadKeyringArn}
+        LogConfiguration:
+          LogDriver: awslogs
+          Options:
+            awslogs-group: !Ref DispatcherLogGroup
+            awslogs-region: !Ref AWS::Region
+            awslogs-stream-prefix: dispatcher
+      TaskRoleArn: !Ref DispatcherTaskRole
+  CandidateRecoveryTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Ref CollectorFamily
+      RequiresCompatibilities:
+      - FARGATE
+      NetworkMode: awsvpc
+      Cpu: '256'
+      Memory: '512'
+      RuntimePlatform:
+        OperatingSystemFamily: LINUX
+        CpuArchitecture: X86_64
+      ExecutionRoleArn: !Ref CollectorExecutionRole
+      ContainerDefinitions:
+      - Name: collector
+        Image: !Ref CandidateImage
+        Essential: true
+        Command:
+        - collector
+        Environment:
+        - {Name: PGHOST, Value: !Ref DatabaseHost}
+        - {Name: PGPORT, Value: !Ref DatabasePort}
+        - {Name: PGDATABASE, Value: !Ref DatabaseName}
+        - {Name: PGSSLMODE, Value: verify-full}
+        - {Name: LEDGER_DB_SCHEMA, Value: !Ref DatabaseSchema}
+        - {Name: DATABASE_SECRET_ARN, Value: !Ref RuntimeDatabaseArn}
+        - {Name: LEDGER_FEED_ID, Value: !Ref FeedId}
+        - {Name: LEDGER_ACCOUNT_ID, Value: !Sub 'github:${InstallationId}'}
+        - {Name: LEDGER_SOURCE_ID, Value: !Sub 'github:${RepositoryId}'}
+        - {Name: LEDGER_PROVIDERS, Value: github}
+        - {Name: GITHUB_APP_ID, Value: !Ref GitHubAppId}
+        LogConfiguration:
+          LogDriver: awslogs
+          Options:
+            awslogs-group: !Ref CollectorLogGroup
+            awslogs-region: !Ref AWS::Region
+            awslogs-stream-prefix: collector
+        Secrets:
+        - {Name: GITHUB_APP_PRIVATE_KEY, ValueFrom: !Ref GitHubAppKeySecret}
+      TaskRoleArn: !Ref CollectorTaskRole
+  CandidateMigrationTask:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${NamePrefix}-migrate
+      RequiresCompatibilities:
+      - FARGATE
+      NetworkMode: awsvpc
+      Cpu: '256'
+      Memory: '512'
+      RuntimePlatform:
+        OperatingSystemFamily: LINUX
+        CpuArchitecture: X86_64
+      ExecutionRoleArn: !Ref MigrationExecutionRole
+      ContainerDefinitions:
+      - Name: migration
+        Image: !Ref CandidateImage
+        Essential: true
+        Command:
+        - check-existing
+        Environment:
+        - {Name: PGHOST, Value: !Ref DatabaseHost}
+        - {Name: PGPORT, Value: !Ref DatabasePort}
+        - {Name: PGDATABASE, Value: !Ref DatabaseName}
+        - {Name: PGSSLMODE, Value: verify-full}
+        - {Name: LEDGER_DB_SCHEMA, Value: !Ref DatabaseSchema}
+        - {Name: LEDGER_FEED_ID, Value: !Ref FeedId}
+        - {Name: LEDGER_ACCOUNT_ID, Value: !Sub 'github:${InstallationId}'}
+        - {Name: LEDGER_SOURCE_ID, Value: !Sub 'github:${RepositoryId}'}
+        - {Name: LEDGER_PROVIDERS, Value: !Ref LedgerProviders}
+        - {Name: SLACK_FEED_ID, Value: !Ref SlackFeedId}
+        - {Name: SLACK_WORKSPACE_ID, Value: !Ref SlackWorkspaceId}
+        - {Name: SLACK_CHANNEL_ID, Value: !Ref SlackChannelId}
+        - {Name: LINEAR_FEED_ID, Value: !Ref LinearFeedId}
+        - {Name: LINEAR_ORGANIZATION_ID, Value: !Ref LinearOrganizationId}
+        - {Name: LINEAR_TEAM_ID, Value: !Ref LinearTeamId}
+        - {Name: LEDGER_RUNTIME_ROLE, Value: !Ref RuntimeDatabaseRole}
+        LogConfiguration:
+          LogDriver: awslogs
+          Options:
+            awslogs-group: !Ref MigrationLogGroup
+            awslogs-region: !Ref AWS::Region
+            awslogs-stream-prefix: migration
+        Secrets:
+        - {Name: DATABASE_URL, ValueFrom: !Ref MigrationDsnSecret}
+        - {Name: LEDGER_PAYLOAD_KEYRING, ValueFrom: !Ref PayloadKeyringArn}
+  CandidateApiService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub ${NamePrefix}-api
+      Cluster: !Ref ClusterArn
+      LaunchType: FARGATE
+      DesiredCount: 0
+      TaskDefinition: !Ref CandidateApiTask
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref PrivateSubnets
+          SecurityGroups:
+          - !Ref TaskSecurityGroup
+  DispatcherService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub ${NamePrefix}-dispatcher
+      Cluster: !Ref ClusterArn
+      LaunchType: FARGATE
+      DesiredCount: 0
+      TaskDefinition: !Ref CandidateDispatcherTask
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref PrivateSubnets
+          SecurityGroups:
+          - !Ref WorkerSecurityGroup
+  ScheduledRecovery:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Ref ScheduleName
+      ScheduleExpression: rate(6 hours)
+      State: DISABLED
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      Target:
+        Arn: !Ref ClusterArn
+        RoleArn: !Ref SchedulerRole
+        RetryPolicy:
+          MaximumRetryAttempts: 2
+          MaximumEventAgeInSeconds: 3600
+        EcsParameters:
+          TaskDefinitionArn: !Ref CandidateRecoveryTask
+          LaunchType: FARGATE
+          TaskCount: 1
+          NetworkConfiguration:
+            AwsvpcConfiguration:
+              AssignPublicIp: DISABLED
+              Subnets: !Ref PrivateSubnets
+              SecurityGroups:
+              - !Ref WorkerSecurityGroup

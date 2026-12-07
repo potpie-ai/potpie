@@ -20,6 +20,10 @@ class PayloadTooLarge(ValueError):
     pass
 
 
+def queue_url():
+    return os.environ.get("LEDGER_QUEUE_URL") or os.environ["SQS_QUEUE_URL"]
+
+
 def overflow_bucket():
     if configured := os.environ.get("LEDGER_OVERFLOW_BUCKET"):
         return configured
@@ -65,7 +69,7 @@ class QueueTransport:
         bucket = overflow_bucket()
         return cls(
             aws_client("sqs"),
-            os.environ.get("LEDGER_QUEUE_URL") or os.environ["SQS_QUEUE_URL"],
+            queue_url(),
             bucket=bucket,
             s3=aws_client("s3") if bucket else None,
         )
