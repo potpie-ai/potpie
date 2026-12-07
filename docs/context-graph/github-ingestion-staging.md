@@ -6,20 +6,61 @@ description: "Capture and replay provider deliveries with an ECS receiver, an EC
 When a pull request merges, a Slack message arrives, or a Linear issue changes, the connected provider sends an event to the Event Ledger. AWS keeps collecting these events while the developer’s laptop is off. When Potpie reconnects, it asks for everything since its last saved position. It saves those events in SQLite and adds merged GitHub pull requests to the local context graph.
 
 ```mermaid
+---
+config:
+  flowchart:
+    nodeSpacing: 22
+    rankSpacing: 32
+    padding: 10
+    subGraphTitleMargin:
+      top: 4
+      bottom: 10
+---
 flowchart TD
-  accTitle: How an event reaches Potpie
-  accDescr: Connected providers send events to AWS. Potpie downloads saved events when it reconnects and adds merged GitHub pull requests to its local graph.
-  sources["GitHub, Slack, Linear"] --> receiver["Webhook receiver on AWS"]
-  receiver --> queue["Event queue (SQS)"] --> writer["Event writer"]
-  receiver -.-> large["Large events<br/>Optional S3 storage"]
-  large -.-> writer
-  queue -.-> failed["After repeated failures<br/>Dead-letter queue"]
-  writer --> history[("Event history<br/>PostgreSQL")] --> api["Ledger API"]
-  api --> sync["Potpie on the laptop<br/>Saves events in SQLite"]
-  sync --> cg[("Local context graph<br/>Merged pull requests")]
+  accTitle: Event Ledger capture, recovery and local sync
+  accDescr: GitHub, Slack and Linear send signed webhooks to AWS. An ECS dispatcher writes queued events to PostgreSQL. EventBridge schedules GitHub recovery. After reconnecting, Potpie pulls events into SQLite and projects GitHub merges into the local context graph.
+  sl["Slack Events API"]
+  li["Linear webhooks"]
+  gh["GitHub App"]
+  subgraph aws["AWS ledger"]
+    rx["Webhook receiver<br/>(ECS)"]
+    q[("Event queue<br/>(SQS)")]
+    dlq[("Dead-letter queue")]
+    s3[("Private S3<br/>(optional)")]
+    writer["Event writer<br/>(ECS dispatcher)"]
+    db[("Event store<br/>(RDS PostgreSQL)")]
+    api["Ledger API<br/>(ECS)"]
+    schedule["EventBridge<br/>Scheduler"]
+    recovery["GitHub recovery<br/>(ECS task)"]
+    rx -->|Enqueue| q
+    rx -.->|Large body| s3
+    q -->|Long poll| writer
+    q -.->|After retries| dlq
+    s3 -.->|Stored body| writer
+    writer -->|Save event| db
+    db -->|Event page| api
+    schedule -->|Every 6 hours| recovery
+    recovery -->|Save progress| db
+  end
+  sl -->|Signed webhook| rx
+  li -->|Signed webhook| rx
+  gh -->|Signed webhook| rx
+  gh <-->|Check + retry| recovery
+  subgraph local["Developer’s laptop"]
+    direction TB
+    follower["Potpie follower"]
+    inbox[("SQLite inbox")]
+    projector["GitHub merge projector"]
+    cg[("Local context graph")]
+    follower -->|Page + cursor| inbox
+    inbox -->|Merge events| projector
+    projector -->|Write + verify| cg
+  end
+  api -->|Cursor replay| local
+  api -->|Scoped replay| other["Other consumers"]
 ```
 
-The arrows follow the event. For a large event, the receiver can put its body in private S3 storage and send a reference through the queue. The writer fetches the body before saving it to PostgreSQL. If the writer repeatedly fails to save a delivery, SQS moves it to the dead-letter queue. Separately, a scheduled job checks GitHub every six hours and asks it to resend failed deliveries. Other authorized applications can read the same Ledger API.
+The dispatcher pulls batches from SQS. For a large event, the receiver can put its body in private S3 storage and send a reference through the queue. The dispatcher fetches the body before saving it to PostgreSQL. If a delivery repeatedly fails, SQS moves it to the dead-letter queue. Every six hours, the recovery task checks GitHub access and asks GitHub to resend failed deliveries through the same receiver. The follower and other authorized consumers request pages from the Ledger API using their last saved position (the cursor).
 
 **Network details.** Providers send webhooks and consumers read events over HTTPS on port 443. The load balancer forwards requests to the receiver and API over HTTPS on port 8443. The event writer uses an encrypted PostgreSQL connection (TLS, port 5432 by default).
 
