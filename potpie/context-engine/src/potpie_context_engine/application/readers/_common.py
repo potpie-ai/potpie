@@ -8,6 +8,7 @@ from datetime import datetime
 import re
 from typing import Any
 
+from potpie_context_engine.core.repository_identity import github_scope_name
 from potpie_context_engine.core.ports.claim_query import ClaimRow
 from potpie_context_engine.core.source_references import evidence_review_fields
 from potpie_context_engine.domain.ranking import (
@@ -281,6 +282,16 @@ def graph_read_scope(scope: Mapping[str, Any]) -> dict[str, str]:
 def scope_ref_matches(row: ClaimRow, scope: Mapping[str, str], key: str) -> bool:
     """Whether either endpoint of a claim row matches one requested scope key."""
     if key == "repo":
+        # URL-style scopes from older clients still identify a canonical GitHub PR exactly.
+        github = github_scope_name(scope["repo"])
+        if github and any(
+            re.fullmatch(
+                r"activity:github:pr:" + re.escape(github) + r":[0-9]+",
+                endpoint.lower(),
+            )
+            for endpoint in _endpoints(row)
+        ):
+            return True
         return any(
             _repo_key_matches(endpoint, scope["repo"]) for endpoint in _endpoints(row)
         )

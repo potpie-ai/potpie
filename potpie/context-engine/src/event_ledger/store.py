@@ -41,6 +41,8 @@ ALTER TABLE ledger_event ADD COLUMN IF NOT EXISTS captured_via text NOT NULL DEF
 ALTER TABLE ledger_event ADD COLUMN IF NOT EXISTS captured_at timestamptz;
 ALTER TABLE ledger_event ALTER COLUMN captured_at SET DEFAULT now();
 ALTER TABLE ledger_binding ADD COLUMN IF NOT EXISTS grant_version bigint NOT NULL DEFAULT 1;
+-- Resumable GitHub recovery holds only provider delivery IDs, statuses and a page cursor.
+ALTER TABLE ledger_binding ADD COLUMN IF NOT EXISTS recovery_state jsonb;
 CREATE TABLE IF NOT EXISTS ledger_provider_quota (
     account_id text PRIMARY KEY, retry_at timestamptz NOT NULL
 );
@@ -114,7 +116,7 @@ class Store:
             ).strip(),
         )
 
-    def migrate(self, *, managed_grant=None):
+    def migrate(self, *, managed_grant=None, runtime_role=None):
         keys = payload_keys()
         with self.connect() as db:
             db.execute("SET LOCAL statement_timeout = 0")
@@ -128,6 +130,13 @@ class Store:
                 "INSERT INTO ledger_binding (pot,account_id,source_id) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
                 self.key,
             )
+            if runtime_role:
+                if db.execute(
+                    "SELECT current_user = %s OR has_schema_privilege(%s,current_schema(),'CREATE') OR NOT has_schema_privilege(%s,current_schema(),'USAGE')",
+                    (runtime_role, runtime_role, runtime_role),
+                ).fetchone()[0]:
+                    raise ValueError("expected a restricted runtime login")
+                grant_runtime_tables(db, sql.Identifier(runtime_role))
             if managed_grant:
                 db.execute(
                     sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(schema, role)
@@ -258,6 +267,13 @@ class Store:
             high_water = row[1]
             if (
                 (not rows and after < high_water)
+                or (
+                    cursor < high_water
+                    and not db.execute(
+                        "SELECT 1 FROM ledger_event WHERE (pot,account_id,source_id,position)=(%s,%s,%s,%s)",
+                        (*self.key, cursor + 1),
+                    ).fetchone()
+                )
                 or cursor > high_water
                 or any(
                     record[0] != expected

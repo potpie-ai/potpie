@@ -1,6 +1,10 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: Prepare a private AMD64 Event Ledger on an existing ECS, SQS and PostgreSQL installation.
 Parameters:
+  ReleasePhase: {Type: String, Default: prepare, AllowedValues: [prepare, writer, serve, live]}
+  OverflowBucketName: {Type: String, Default: '', Description: Existing private S3 bucket for oversized deliveries. Enables dispatcher reads.}
+  WriteOverflow: {Type: String, Default: 'false', AllowedValues: ['true','false'], Description: Enable only after the dispatcher can read the bucket.}
+  ReceiverTargetGroupArn: {Type: String, Default: '', Description: Existing HTTPS target group on the dedicated ledger route.}
   CandidateImage: {Type: String, AllowedPattern: '.+@sha256:[a-f0-9]{64}'}
   NamePrefix: {Type: String, AllowedPattern: '[a-zA-Z][a-zA-Z0-9-]{0,39}'}
   ClusterArn: {Type: String}
@@ -45,6 +49,16 @@ Parameters:
   LinearOrganizationId: {Type: String, Default: ''}
   LinearTeamId: {Type: String, Default: ''}
 Rules:
+  ConfiguredOverflow:
+    RuleCondition: !Equals [!Ref WriteOverflow, 'true']
+    Assertions:
+      - Assert: !Not [!Equals [!Ref OverflowBucketName, '']]
+        AssertDescription: Supply a private bucket before enabling receiver uploads.
+  RoutedService:
+    RuleCondition: {Fn::Contains: [[serve, live], !Ref ReleasePhase]}
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ReceiverTargetGroupArn, '']]
+        AssertDescription: Supply the existing target group before starting the receiver.
   SlackBindings:
     RuleCondition:
       Fn::Contains:
@@ -95,6 +109,13 @@ Rules:
           - !Ref LinearTeamId
           - ''
       AssertDescription: LinearTeamId must be configured for this provider.
+Conditions:
+  ReadOverflow: !Not [!Equals [!Ref OverflowBucketName, '']]
+  UploadOverflow: !Equals [!Ref WriteOverflow, 'true']
+  RunWriter: !Not [!Equals [!Ref ReleasePhase, prepare]]
+  RunReceiver: !Or [!Equals [!Ref ReleasePhase, serve], !Equals [!Ref ReleasePhase, live]]
+  RunRecovery: !Equals [!Ref ReleasePhase, live]
+  RoutedTarget: !Not [!Equals [!Ref ReceiverTargetGroupArn, '']]
 Resources:
   CandidateApiTask:
     Type: AWS::ECS::TaskDefinition
@@ -133,6 +154,7 @@ Resources:
         - {Name: LINEAR_ORGANIZATION_ID, Value: !Ref LinearOrganizationId}
         - {Name: LINEAR_TEAM_ID, Value: !Ref LinearTeamId}
         - {Name: SQS_QUEUE_URL, Value: !Ref IngressQueueUrl}
+        - !If [UploadOverflow, {Name: LEDGER_OVERFLOW_BUCKET, Value: !Ref OverflowBucketName}, !Ref 'AWS::NoValue']
         - {Name: LEDGER_PAYLOAD_KEYRING_ARN, Value: !Ref PayloadKeyringArn}
         - {Name: LEDGER_READER_AUTH, Value: grants}
         - {Name: PROVIDER_SECRET_PREFIX, Value: !Ref ProviderSecretPrefix}
@@ -175,6 +197,7 @@ Resources:
         - {Name: LEDGER_DB_SCHEMA, Value: !Ref DatabaseSchema}
         - {Name: DATABASE_SECRET_ARN, Value: !Ref RuntimeDatabaseArn}
         - {Name: SQS_QUEUE_URL, Value: !Ref IngressQueueUrl}
+        - !If [ReadOverflow, {Name: LEDGER_OVERFLOW_BUCKET, Value: !Ref OverflowBucketName}, !Ref 'AWS::NoValue']
         - {Name: LEDGER_PAYLOAD_KEYRING_ARN, Value: !Ref PayloadKeyringArn}
         LogConfiguration:
           LogDriver: awslogs
@@ -274,7 +297,11 @@ Resources:
       ServiceName: !Sub ${NamePrefix}-api
       Cluster: !Ref ClusterArn
       LaunchType: FARGATE
-      DesiredCount: 0
+      DesiredCount: !If [RunReceiver, 1, 0]
+      LoadBalancers: !If
+        - RoutedTarget
+        - [{ContainerName: api, ContainerPort: 8443, TargetGroupArn: !Ref ReceiverTargetGroupArn}]
+        - !Ref AWS::NoValue
       TaskDefinition: !Ref CandidateApiTask
       DeploymentConfiguration:
         DeploymentCircuitBreaker:
@@ -292,7 +319,7 @@ Resources:
       ServiceName: !Sub ${NamePrefix}-dispatcher
       Cluster: !Ref ClusterArn
       LaunchType: FARGATE
-      DesiredCount: 0
+      DesiredCount: !If [RunWriter, 1, 0]
       TaskDefinition: !Ref CandidateDispatcherTask
       DeploymentConfiguration:
         DeploymentCircuitBreaker:
@@ -309,7 +336,7 @@ Resources:
     Properties:
       Name: !Ref ScheduleName
       ScheduleExpression: rate(6 hours)
-      State: DISABLED
+      State: !If [RunRecovery, ENABLED, DISABLED]
       FlexibleTimeWindow:
         Mode: 'OFF'
       Target:

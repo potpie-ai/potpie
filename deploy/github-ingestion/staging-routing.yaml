@@ -5,13 +5,7 @@ Parameters:
     Type: String
     Default: 'false'
     AllowedValues: ['true', 'false']
-    Description: Return 503 on the dedicated webhook route during a mixed-version update.
-  PausePriority:
-    Type: Number
-    Default: 1
-    MinValue: 1
-    MaxValue: 50000
-    Description: Unused listener priority before the existing host rule. Used only during pause.
+    Description: Return 503 on the dedicated ledger hostname during a mixed-version update.
   VpcId:
     Type: AWS::EC2::VPC::Id
   HttpsListenerArn:
@@ -88,18 +82,10 @@ Resources:
         - Field: host-header
           HostHeaderConfig: {Values: [!Ref LedgerHostname]}
       Actions:
-        - {Type: forward, TargetGroupArn: !Ref ReceiverTargetGroup}
-  WebhookMaintenance:
-    Type: AWS::ElasticLoadBalancingV2::ListenerRule
-    Condition: Paused
-    Properties:
-      ListenerArn: !If [CreateHttpsListener, !Ref ReceiverListener, !Ref HttpsListenerArn]
-      Priority: !Ref PausePriority
-      Conditions:
-        - {Field: host-header, HostHeaderConfig: {Values: [!Ref LedgerHostname]}}
-        - {Field: path-pattern, PathPatternConfig: {Values: [/webhooks/github, /webhooks/slack, /webhooks/linear]}}
-      Actions:
-        - {Type: fixed-response, FixedResponseConfig: {StatusCode: '503', ContentType: text/plain}}
+        - !If
+          - Paused
+          - {Type: fixed-response, FixedResponseConfig: {StatusCode: '503', ContentType: text/plain}}
+          - {Type: forward, TargetGroupArn: !Ref ReceiverTargetGroup}
 Outputs:
   TargetGroup:
     Description: Pass this ARN as TargetGroup to the ECS staging stack.

@@ -21,35 +21,28 @@ def runtime_dsn():
         from event_ledger.managed import database_dsn
 
         return database_dsn(secret)
-    import boto3
-    from botocore.config import Config
+    client = aws_client("secretsmanager")
+    dsn_arn, ca_arn = (
+        os.environ["LEDGER_DB_SECRET_ARN"],
+        os.environ["LEDGER_CA_SECRET_ARN"],
+    )
+    secret = client.get_secret_value(SecretId=dsn_arn)["SecretString"]
+    ca_secret = (
+        secret
+        if ca_arn == dsn_arn
+        else client.get_secret_value(SecretId=ca_arn)["SecretString"]
+    )
 
-    client = boto3.client(
-        "secretsmanager",
-        config=Config(
-            connect_timeout=2,
-            read_timeout=3,
-            retries={"total_max_attempts": 2, "mode": "standard"},
-        ),
-    )
-    config = json.loads(
-        client.get_secret_value(SecretId=os.environ["LEDGER_DB_SECRET_ARN"])[
-            "SecretString"
-        ]
-    )
-    ca_arn = os.environ["LEDGER_CA_SECRET_ARN"]
-    ca_config = (
-        config
-        if ca_arn == os.environ["LEDGER_DB_SECRET_ARN"]
-        else json.loads(client.get_secret_value(SecretId=ca_arn)["SecretString"])
-    )
+    def field(raw, name):
+        return json.loads(raw)[name] if raw.lstrip().startswith("{") else raw
+
     # Reuse the existing ECS database secret and RDS CA. Each execution environment has private /tmp.
     with tempfile.NamedTemporaryFile(mode="w", dir="/tmp", delete=False) as ca:
-        ca.write(ca_config["ca"])
+        ca.write(field(ca_secret, "ca"))
     target = Path(tempfile.gettempdir()) / "event-ledger-rds-ca.pem"
     Path(ca.name).replace(target)
     os.environ["PGSSLROOTCERT"] = str(target)
-    return config["dsn"]
+    return field(secret, "dsn")
 
 
 def persist(envelope):

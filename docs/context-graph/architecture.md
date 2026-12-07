@@ -529,7 +529,7 @@ flowchart LR
 > ledger pull/query/status` exists but is non-functional against any real
 > provider today.
 
-The independent [Event Ledger](./github-ingestion-staging.md) receives signed provider deliveries on ECS. SQS buffers the original envelope until a Lambda writer commits it to PostgreSQL. Receiver incidents and a configurable six-hour safety schedule run a short-lived recovery task. The Potpie daemon is the first consumer. It pulls authorized events after its cursor, commits them to local SQLite, and projects supported events into its graph. The initial ingress adapter handles a public GitHub repository.
+The [Event Ledger](./github-ingestion-staging.md) receives signed GitHub, Slack and Linear deliveries on ECS. SQS buffers them until a separate ECS dispatcher commits each receipt and encrypted event to PostgreSQL. EventBridge runs GitHub recovery every six hours. The Potpie follower replays authorized cursor pages into SQLite and projects supported GitHub merges into the local context graph.
 
 The internal store, ingestion entry points, connectors (github/notion only —
 scanners are deleted), windowed batching, and the nudge trigger model are owned

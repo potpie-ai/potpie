@@ -242,3 +242,98 @@ def test_managed_queue_and_bucket_require_explicit_overflow_opt_in(monkeypatch):
     assert transport.QueueTransport.from_env().bucket == "available-bucket"
     monkeypatch.setenv("LEDGER_OVERFLOW_BUCKET", "existing-stack-bucket")
     assert transport.overflow_bucket() == "existing-stack-bucket"
+
+
+@pytest.mark.parametrize("shape", ["raw", "two-json", "shared-json"])
+def test_standalone_writer_accepts_ecs_database_secret_formats(
+    monkeypatch, tmp_path, shape
+):
+    import json
+    from pathlib import Path
+    from event_ledger import writer
+
+    dsn, pem = "dbname=ledger sslmode=verify-full", "fixture certificate"
+    values = {"db": dsn, "ca": pem}
+    if shape != "raw":
+        values = {
+            "db": json.dumps({"dsn": dsn, "ca": pem}),
+            "ca": json.dumps({"ca": pem}),
+        }
+
+    class Client:
+        def get_secret_value(self, *, SecretId):
+            return {"SecretString": values[SecretId]}
+
+    monkeypatch.setattr(writer, "aws_client", lambda _: Client())
+    monkeypatch.setattr(writer.tempfile, "gettempdir", lambda: str(tmp_path))
+    for name in ("DATABASE_URL", "DATABASE_SECRET_ARN"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LEDGER_DB_SECRET_ARN", "db")
+    monkeypatch.setenv("LEDGER_CA_SECRET_ARN", "db" if shape == "shared-json" else "ca")
+    monkeypatch.setenv("PGSSLROOTCERT", "")
+    writer.runtime_dsn.cache_clear()
+    try:
+        assert writer.runtime_dsn() == dsn
+        assert Path(writer.os.environ["PGSSLROOTCERT"]).read_text() == pem
+    finally:
+        writer.runtime_dsn.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("state", "allowed"),
+    [
+        ("missing", False),
+        ("suspended", False),
+        ("removed", False),
+        ("private", False),
+        ("visible", True),
+        ("outage", None),
+    ],
+)
+def test_github_rechecks_installation_membership_and_visibility(
+    monkeypatch, state, allowed
+):
+    from event_ledger import recovery
+
+    monkeypatch.setattr(
+        recovery, "app_headers", lambda *_: {"Authorization": "Bearer app"}
+    )
+
+    def provider(req):
+        if req.url.path == "/app/installations/10":
+            return (
+                httpx.Response(404)
+                if state == "missing"
+                else httpx.Response(
+                    200, json={"suspended_at": "date" if state == "suspended" else None}
+                )
+            )
+        if req.method == "POST":
+            return httpx.Response(201, json={"token": "install"})
+        if state == "outage":
+            return httpx.Response(503)
+        if not req.url.params.get("page"):
+            return httpx.Response(
+                200,
+                json={"repositories": [{"id": 12, "private": False}]},
+                headers={
+                    "Link": '<https://api.github.com/installation/repositories?page=2>; rel="next"'
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "repositories": []
+                if state == "removed"
+                else [{"id": 99, "private": state == "private"}]
+            },
+        )
+
+    with httpx.Client(
+        base_url="https://api.github.com", transport=httpx.MockTransport(provider)
+    ) as client:
+        if allowed is None:
+            with pytest.raises(httpx.HTTPStatusError):
+                recovery.installation_allows(client, "17", None, 10, 99)
+        else:
+            assert recovery.installation_allows(client, "17", None, 10, 99) is allowed

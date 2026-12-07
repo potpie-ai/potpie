@@ -66,7 +66,7 @@ def main():
                     )
                 for provider in enabled_providers():
                     _, store = configured_store(name=provider)
-                    store.migrate()
+                    store.migrate(runtime_role=os.getenv("LEDGER_RUNTIME_ROLE") or None)
             return
         if args.command == "dispatcher":
             from event_ledger.dispatcher import run as dispatch

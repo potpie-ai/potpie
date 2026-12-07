@@ -23,6 +23,10 @@ def main():
         "--payload-keyring-arn",
         help="Secrets Manager ARN, required on first encryption rollout",
     )
+    parser.add_argument(
+        "--runtime-role",
+        help="Existing restricted database login to receive the ledger table grants.",
+    )
     overflow = parser.add_mutually_exclusive_group()
     overflow.add_argument(
         "--with-overflow",
@@ -81,6 +85,10 @@ def main():
         subprocess.run(command, check=True)  # noqa: S603 - argv only, fixed deployment command
 
     existing, _ = stack(args.stack)
+    if "CandidateImage" in existing:
+        parser.error(
+            "this stack uses the managed ECS release phases; use its existing composite template"
+        )
     registry, sep, digest = args.image.partition("@sha256:")
     account = read("sts", "get-caller-identity")["Account"]
     if not (
@@ -105,6 +113,12 @@ def main():
         params.append(f"PayloadKeyringSecret={args.payload_keyring_arn}")
     elif not existing.get("PayloadKeyringSecret"):
         parser.error("supply --payload-keyring-arn for the first encryption rollout")
+    role = args.runtime_role or existing.get("RuntimeDatabaseRole")
+    if not role or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_$]{0,62}", role):
+        parser.error(
+            "supply --runtime-role with the existing restricted PostgreSQL login"
+        )
+    params.append(f"RuntimeDatabaseRole={role}")
     target = existing.get("TargetGroup")
     pause_params = None
     if target:
@@ -121,69 +135,52 @@ def main():
         if outputs.get("TargetGroup") != target:
             parser.error("routing stack points at a different target group")
         if routing.get("PauseTraffic") != "true":
-            listeners = read(
-                "elbv2", "describe-listeners", "--load-balancer-arn", lbs[0]
-            )["Listeners"]
-            listener = routing.get("HttpsListenerArn") or next(
-                v["ListenerArn"] for v in listeners if v["Port"] == 443
-            )
-            rules = read("elbv2", "describe-rules", "--listener-arn", listener)["Rules"]
-            used = {int(r["Priority"]) for r in rules if r["Priority"] != "default"}
-            priority = next(
-                (
-                    n
-                    for n in range(int(routing["RulePriority"]) - 1, 0, -1)
-                    if n not in used
-                ),
-                None,
-            )
-            if priority is None:
-                parser.error(
-                    "reserve an unused priority before the staging host rule for the temporary webhook gate"
-                )
-            pause_params = ["PauseTraffic=true", f"PausePriority={priority}"]
+            pause_params = ["PauseTraffic=true"]
+    # Keep the running image while disabling consumers. Only the one-off migration uses the candidate.
+    prepare = [p for p in params if not p.startswith("Image=")] + [
+        "MigrationPause=true"
+    ]
     if not args.apply:
-        deploy(args.stack, "staging.yaml", params, preview=True)
+        deploy(args.stack, "staging.yaml", prepare, preview=True)
         return
 
     if pause_params:
         deploy(args.routing_stack, "staging-routing.yaml", pause_params)
-    try:
-        deploy(args.stack, "staging.yaml", params)
-        settings, outputs = stack(args.stack)
-        cluster = settings["Cluster"]
-        network = {
-            "awsvpcConfiguration": {
-                "subnets": settings["PrivateSubnets"].split(","),
-                "securityGroups": [settings["TaskSecurityGroup"]],
-                "assignPublicIp": "DISABLED",
-            }
+    deploy(args.stack, "staging.yaml", prepare)
+    settings, outputs = stack(args.stack)
+    cluster = settings["Cluster"]
+    network = {
+        "awsvpcConfiguration": {
+            "subnets": settings["PrivateSubnets"].split(","),
+            "securityGroups": [settings["TaskSecurityGroup"]],
+            "assignPublicIp": "DISABLED",
         }
-        run = read(
-            "ecs",
-            "run-task",
-            "--cluster",
-            cluster,
-            "--launch-type",
-            "FARGATE",
-            "--task-definition",
-            outputs["MigrationTaskDefinition"],
-            "--network-configuration",
-            json.dumps(network),
+    }
+    run = read(
+        "ecs",
+        "run-task",
+        "--cluster",
+        cluster,
+        "--launch-type",
+        "FARGATE",
+        "--task-definition",
+        outputs["MigrationTaskDefinition"],
+        "--network-configuration",
+        json.dumps(network),
+    )
+    if run.get("failures") or not run["tasks"]:
+        raise RuntimeError("could not start the ledger migration task")
+    final = wait_for_bootstrap(read, cluster, run["tasks"][0]["taskArn"])
+    if not any(
+        c.get("name") == "migrate" and c.get("exitCode") == 0
+        for c in final["containers"]
+    ):
+        raise RuntimeError(
+            "ledger migration failed, inspect the migration task logs before replay"
         )
-        if run.get("failures") or not run["tasks"]:
-            raise RuntimeError("could not start the ledger migration task")
-        final = wait_for_bootstrap(read, cluster, run["tasks"][0]["taskArn"])
-        if not any(
-            c.get("name") == "migrate" and c.get("exitCode") == 0
-            for c in final["containers"]
-        ):
-            raise RuntimeError(
-                "ledger migration failed, inspect the migration task logs before replay"
-            )
-    finally:
-        if pause_params:
-            deploy(args.routing_stack, "staging-routing.yaml", ["PauseTraffic=false"])
+    deploy(args.stack, "staging.yaml", [*params, "MigrationPause=false"])
+    if pause_params:
+        deploy(args.routing_stack, "staging-routing.yaml", ["PauseTraffic=false"])
 
 
 if __name__ == "__main__":

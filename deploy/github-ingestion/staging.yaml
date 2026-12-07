@@ -28,6 +28,8 @@ Parameters:
   InstallationId: {Type: String, AllowedPattern: '[1-9][0-9]*'}
   RepositoryId: {Type: String, AllowedPattern: '[1-9][0-9]*'}
   EnableService: {Type: String, Default: 'false', AllowedValues: ['false', 'true']}
+  RuntimeDatabaseRole: {Type: String, Default: '', Description: Existing restricted PostgreSQL login granted access by the migration.}
+  MigrationPause: {Type: String, Default: 'false', AllowedValues: ['false','true']}
   EnableCollector: {Type: String, Default: 'false', AllowedValues: ['false', 'true']}
   EnableOverflow: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: Opt in to temporary private S3 for deliveries that exceed the compressed SQS limit}
   RecoveryHours: {Type: String, Default: '6', AllowedPattern: '([1-9]|1[0-9]|2[0-4])'}
@@ -70,6 +72,8 @@ Conditions:
   HasMigrationImage: !Not [!Equals [!Ref MigrationImage, '']]
   HasCollectorRole: !Not [!Equals [!Ref CollectorExecutionRole, '']]
   Collect: !Equals [!Ref EnableCollector, 'true']
+  Paused: !Equals [!Ref MigrationPause, 'true']
+  Running: !And [!Condition Serve, !Not [!Condition Paused]]
   RunCollector: !And [!Condition Collect, !Condition Serve]
   Serve: !Equals [!Ref EnableService, 'true']
 Resources:
@@ -88,6 +92,7 @@ Resources:
           Essential: true
           Command: [migrate]
           Environment:
+            - {Name: LEDGER_RUNTIME_ROLE, Value: !Ref RuntimeDatabaseRole}
             - {Name: LEDGER_FEED_ID, Value: !If [HasFeedId, !Ref FeedId, !Ref PotId]}
             - {Name: LEDGER_ACCOUNT_ID, Value: !Sub 'github:${InstallationId}'}
             - {Name: LEDGER_SOURCE_ID, Value: !Sub 'github:${RepositoryId}'}
@@ -164,7 +169,7 @@ Resources:
     Properties:
       Cluster: !Ref Cluster
       LaunchType: FARGATE
-      DesiredCount: 1
+      DesiredCount: !If [Paused, 0, 1]
       TaskDefinition: !Ref Receiver
       HealthCheckGracePeriodSeconds: !If [HasTargetGroup, 60, !Ref 'AWS::NoValue']
       DeploymentConfiguration:
@@ -287,7 +292,7 @@ Resources:
   WriterSubscription:
     Type: AWS::Lambda::EventSourceMapping
     Properties:
-      Enabled: !If [Serve, true, false]
+      Enabled: !If [Running, true, false]
       EventSourceArn: !GetAtt IngressQueue.Arn
       FunctionName: !Ref Writer
       BatchSize: 5
@@ -331,6 +336,7 @@ Resources:
     Type: AWS::Scheduler::Schedule
     Condition: RunCollector
     Properties:
+      State: !If [Paused, DISABLED, ENABLED]
       ScheduleExpression: !If [Hourly, 'rate(1 hour)', !Sub 'rate(${RecoveryHours} hours)']
       FlexibleTimeWindow: {Mode: 'OFF'}
       Target:
@@ -399,6 +405,7 @@ Resources:
     Type: AWS::Events::Rule
     Condition: RunCollector
     Properties:
+      State: !If [Paused, DISABLED, ENABLED]
       EventPattern:
         source: [aws.cloudwatch]
         detail-type: [CloudWatch Alarm State Change]
@@ -428,6 +435,7 @@ Resources:
     Type: AWS::Events::Rule
     Condition: RunCollector
     Properties:
+      State: !If [Paused, DISABLED, ENABLED]
       EventPattern:
         source: [aws.ecs]
         detail-type: [ECS Task State Change]

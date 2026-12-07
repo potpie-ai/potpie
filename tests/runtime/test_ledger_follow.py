@@ -131,7 +131,7 @@ def test_rebuilt_journal_can_verify_a_committed_graph_plan():
         lambda outcome: outcome,
     )
     assert publisher.propose("same-event", {"op": "append_event"}) == "original"
-    for status in ("expired", "conflict"):
+    for status in ("expired", "conflict", "error"):
         plan.status, plan.ok = status, False
         assert publisher.propose("same-event", {"op": "append_event"}) == "original"
     plan.status = "review_required"
@@ -463,3 +463,60 @@ async def test_daemon_increases_empty_poll_interval_and_resets_on_activity(
                     http, "events", db, lambda page, cursor: (0, page["has_more"])
                 )
     assert sleeps == [30, 60, 120, 240, 300, 30]
+
+
+def test_merge_projection_uses_backfill_entity_keys_and_provider_citation():
+    from potpie.runtime.ledger_follow import merge_operation
+
+    record = event()
+    op = merge_operation(record, record["source_id"])
+    assert op["subject"]["key"] == "activity:github:pr:example/payments:42"
+    assert op["targets"][0]["key"] == "repo:example-payments"
+    assert op["evidence"][0]["source_ref"] == record["payload"]["citation"]
+
+
+def test_rebuilt_journal_reconciles_a_pre_upgrade_merge_plan(monkeypatch):
+    from types import SimpleNamespace
+    from potpie.runtime import ledger_publish
+    from potpie.runtime.ledger_follow import merge_operation
+
+    fact = event()
+    identity = fact["event_id"]
+    requested = []
+
+    def propose(req):
+        assert req.mutation["idempotency_key"] == identity
+        op = req.mutation["operations"][0]
+        requested.append(op["subject"]["key"])
+        if op["targets"][0]["key"] == "repo:github.com/example/payments":
+            return SimpleNamespace(
+                ok=True,
+                value=SimpleNamespace(ok=False, status="error", plan_id="original"),
+            )
+        return SimpleNamespace(
+            ok=True,
+            value=SimpleNamespace(
+                status="invalid", issues=[{"code": "idempotency_key_reused"}]
+            ),
+        )
+
+    def commit(engine, *, plan_id, verify, **options):
+        assert plan_id == "original" and verify
+        return SimpleNamespace(
+            ok=True, verification=SimpleNamespace(ok=True), mutation_id="first-write"
+        )
+
+    monkeypatch.setattr(ledger_publish, "commit_with_recovery", commit)
+    publisher = ledger_publish.MergePublisher(
+        SimpleNamespace(propose=propose), "pot", lambda x: x
+    )
+    plan = publisher.propose(identity, merge_operation(fact, fact["source_id"]))
+    assert publisher.verify(plan) == {
+        "plan_id": "original",
+        "mutation_id": "first-write",
+        "verified": True,
+    }
+    assert requested == [
+        "activity:github:pr:example/payments:42",
+        "activity:" + identity,
+    ]

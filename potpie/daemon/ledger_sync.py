@@ -10,7 +10,7 @@ import re
 import httpx
 
 from potpie.runtime.ledger_follow import (
-    journal_cursor,
+    page_request,
     open_journal,
     publish_page,
     stream_directory,
@@ -114,8 +114,9 @@ class DaemonLedgerSync:
         idle_seconds = 30
         while True:
             try:
-                cursor = journal_cursor(reader)
-                response = await http.get(route, params={"after": cursor, "limit": 100})
+                params = page_request(reader)
+                cursor = params["after"]
+                response = await http.get(route, params=params)
                 response.raise_for_status()
                 page = response.json()
                 batch = asyncio.create_task(asyncio.to_thread(apply, page, cursor))

@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import httpx
+from potpie_context_engine.core.repository_identity import github_repository_entity
 
 
 class UnexecutedPlanError(ValueError):
@@ -46,7 +47,8 @@ def open_journal(path: Path) -> sqlite3.Connection:
     db = sqlite3.connect(path, timeout=10)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS progress (id INTEGER PRIMARY KEY CHECK(id=1), cursor TEXT NOT NULL);
-        INSERT OR IGNORE INTO progress VALUES (1, '0');
+        INSERT OR IGNORE INTO progress(id,cursor) VALUES (1, '0');
+        CREATE TABLE IF NOT EXISTS stream_instance (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS inbox (
             event_id TEXT PRIMARY KEY, envelope TEXT NOT NULL, routed INTEGER NOT NULL DEFAULT 0
         );
@@ -77,14 +79,16 @@ def merge_operation(event: dict, source: str) -> dict:
     ref = f"https://github.com/{p['repository']}/pull/{p['number']}"
     if p["citation"] != ref:
         raise ValueError("unexpected pull-request citation")
+    repo = p["repository"].lower()
     return {
         "op": "append_event",
         "verb": "merged_pr",
         "occurred_at": event["occurred_at"],
-        "subject": {"key": f"activity:{expected}", "type": "Activity"},
-        "targets": [
-            {"key": "repo:github.com/" + p["repository"], "type": "Repository"}
-        ],
+        "subject": {
+            "key": f"activity:github:pr:{repo}:{p['number']}",
+            "type": "Activity",
+        },
+        "targets": [{"key": github_repository_entity(repo), "type": "Repository"}],
         "description": f"PR #{p['number']} merged in {p['repository']}",
         "evidence": [{"source_ref": ref, "authority": "external_system"}],
     }
@@ -151,6 +155,15 @@ def journal_cursor(db):
     return db.execute("SELECT cursor FROM progress WHERE id=1").fetchone()[0]
 
 
+def page_request(db):
+    row = db.execute("SELECT value FROM stream_instance WHERE id=1").fetchone()
+    return {
+        "after": journal_cursor(db),
+        "after_instance": row[0] if row else "",
+        "limit": 100,
+    }
+
+
 def journal_progress(path: Path) -> dict:
     if not path.exists():
         return {"downloaded_cursor": "0", "downloaded": 0, "pending": 0, "verified": 0}
@@ -177,18 +190,31 @@ def journal_progress(path: Path) -> dict:
 
 def sync_page(db, http: httpx.Client, pot: str, source: str, propose, verify):
     """Obtain a fresh scoped page before publishing any saved backlog."""
-    cursor = journal_cursor(db)
+    params = page_request(db)
     url = stream_path(pot, source) + "/events"
-    response = http.get(url, params={"after": cursor, "limit": 100})
+    response = http.get(url, params=params)
     response.raise_for_status()
     return publish_page(
-        db, response.json(), cursor, source, propose, verify, feed_id=pot
+        db, response.json(), params["after"], source, propose, verify, feed_id=pot
     )
 
 
 def publish_page(
     db, page, cursor, source, propose, verify, *, stopping=None, feed_id=None
 ):
+    checkpoint = page_request(db)
+    if checkpoint["after"] != cursor:
+        raise ValueError("journal cursor changed during download")
+    instance = page.get("stream_instance")
+    if instance is None and checkpoint["after_instance"]:
+        raise ValueError("ledger omitted the saved stream identity")
+    if instance is not None and not (
+        isinstance(instance, str) and re.fullmatch("[0-9a-f]{64}", instance)
+    ):
+        raise ValueError("invalid ledger stream identity")
+    reset = instance is not None and instance != checkpoint["after_instance"]
+    if reset:
+        cursor = "0"
     events = page["events"]
     next_cursor = page["next_cursor"]
     if (
@@ -200,6 +226,13 @@ def publish_page(
     ):
         raise ValueError("invalid ledger page")
     with db:
+        if reset:
+            # Work from an unknown or superseded grant must be authorized again by replay.
+            db.execute("DELETE FROM work WHERE receipt IS NULL")
+            db.execute("DELETE FROM inbox")
+            db.execute(
+                "INSERT OR REPLACE INTO stream_instance VALUES(1,?)", (instance,)
+            )
         for event in events:
             if "schema_version" in event:
                 from event_ledger.envelope import Envelope

@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+import json
 from typing import Annotated
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -36,7 +37,7 @@ def build_app(binding, store, token, *, other_stores=()):
         allowed = authenticate(request)
         if (feed_id, source) != (allowed.feed_id, allowed.source):
             raise HTTPException(403, "unbound stream")
-        return stores[allowed]
+        return allowed
 
     @app.get("/healthz")
     def ready():
@@ -57,7 +58,7 @@ def build_app(binding, store, token, *, other_stores=()):
     def status(feed_id: str, source: str, request: Request):
         selected = authorize(feed_id, source, request)
         try:
-            return {"captured_position": selected.captured_position()}
+            return {"captured_position": stores[selected].captured_position()}
         except PermissionError as exc:
             raise HTTPException(403, "binding revoked") from exc
 
@@ -69,10 +70,20 @@ def build_app(binding, store, token, *, other_stores=()):
         request: Request,
         after: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0,
         limit: Annotated[int, Query(ge=1, le=200)] = 100,
+        after_instance: Annotated[str | None, Query(max_length=64)] = None,
     ):
         selected = authorize(feed_id, source, request)
         try:
-            return selected.page(after, limit)
+            if after_instance is None:
+                return stores[selected].page(after, limit)
+            identity = json.dumps(
+                [selected.feed_id, selected.account, selected.source]
+            ).encode()
+            instance = hashlib.sha256(identity).hexdigest()
+            result = stores[selected].page(
+                after if after_instance == instance else 0, limit
+            )
+            return {**result, "stream_instance": instance}
         except PermissionError as exc:
             raise HTTPException(403, "binding revoked") from exc
         except ReplayGap as exc:

@@ -374,7 +374,19 @@ def test_existing_schema_owner_preflight_and_replay(monkeypatch, ledger_keyring)
                 ).fetchone() == (True, None)
             run(apply=True)
             run(apply=True)
+            # Exercise the standalone migration path with the same existing schema and separate logins.
+            with store.connect() as db:
+                db.execute(
+                    sql.SQL("REVOKE SELECT ON ledger_reader_grant FROM {}").format(
+                        sql.Identifier(reader)
+                    )
+                )
+            store.migrate(runtime_role=reader)
             runtime = Store(make_conninfo(schema_dsn, user=reader), binding)
+            with runtime.connect() as db:
+                assert db.execute(
+                    "SELECT count(*) FROM ledger_reader_grant"
+                ).fetchone() == (0,)
             assert runtime.page(0, 10) == {
                 "events": [{}],
                 "next_cursor": "1",
@@ -398,3 +410,139 @@ def test_existing_schema_owner_preflight_and_replay(monkeypatch, ledger_keyring)
                     sql.Identifier(owner), sql.Identifier(reader)
                 )
             )
+
+
+def test_reinstall_replays_every_event_even_with_a_plausible_old_cursor(
+    store, tmp_path
+):
+    from contextlib import closing
+    import secrets
+    from fastapi.testclient import TestClient
+    from event_ledger.app import build_app
+    from event_ledger.store import Binding, Store
+    from potpie.runtime.ledger_follow import open_journal, sync_page
+
+    feed, _, source = store.key
+    token = secrets.token_urlsafe(32)
+    second = Store(store.dsn, Binding(feed, "reinstalled", source))
+    second.migrate()
+    with closing(open_journal(tmp_path / "journal")) as local:
+        for current, ids in [(store, [1, 2, 3]), (second, [4, 5, 6, 7])]:
+            for number in ids:
+                current.append_delivery(webhook(current, str(number)))
+            app = build_app(Binding(*current.key), current, token)
+            with TestClient(app, headers={"Authorization": "Bearer " + token}) as http:
+                for _ in range(2):
+                    assert sync_page(
+                        local, http, feed, source, pytest.fail, pytest.fail
+                    ) == (0, False)
+            assert local.execute("SELECT cursor FROM progress").fetchone() == (
+                str(len(ids)),
+            )
+            assert [
+                r[0]
+                for r in local.execute(
+                    "SELECT json_extract(envelope,'$.delivery_id') FROM inbox ORDER BY rowid"
+                )
+            ] == list(map(str, ids))
+
+
+def test_recovery_restarts_at_throttled_page_and_revokes_a_missing_installation(
+    store, monkeypatch
+):
+    from event_ledger import recovery
+    from event_ledger.store import Binding, Store
+    import httpx
+
+    binding = Binding("feed", "github:10", "github:99")
+    current = Store(store.dsn, binding)
+    current.migrate()
+    monkeypatch.setattr(
+        recovery, "app_headers", lambda *_: {"Authorization": "Bearer fixture"}
+    )
+    phase = "throttle"
+    history = []
+
+    def provider(req):
+        path = req.url.path
+        if path == "/app/installations/10":
+            return (
+                httpx.Response(404)
+                if phase == "uninstalled"
+                else httpx.Response(200, json={"suspended_at": None})
+            )
+        if path.endswith("/access_tokens"):
+            return httpx.Response(201, json={"token": "installation-token"})
+        if path == "/installation/repositories":
+            assert req.headers["Authorization"] == "Bearer installation-token"
+            return httpx.Response(
+                200, json={"repositories": [{"id": 99, "private": False}]}
+            )
+        history.append((req.method, req.url.query))
+        if req.method == "POST":
+            assert req.url.path.endswith("/73/attempts")
+            return httpx.Response(202)
+        if "cursor" in req.url.params:
+            return (
+                httpx.Response(429, headers={"Retry-After": "6000"})
+                if phase == "throttle"
+                else httpx.Response(200, json=[])
+            )
+        return httpx.Response(
+            200,
+            headers={
+                "Link": '<https://api.github.com/app/hook/deliveries?cursor=next>; rel="next"'
+            },
+            json=[
+                {
+                    "guid": "retry",
+                    "id": 73,
+                    "status_code": 503,
+                    "installation_id": 10,
+                    "repository_id": 99,
+                    "delivered_at": (
+                        datetime.now(UTC) - timedelta(hours=71)
+                    ).isoformat(),
+                }
+            ],
+        )
+
+    with (
+        current.connect() as db,
+        httpx.Client(
+            base_url="https://api.github.com", transport=httpx.MockTransport(provider)
+        ) as http,
+    ):
+        db.autocommit = True
+
+        def run():
+            recovery.recover_binding(http, db, current.key, "github-app:17", "17", None)
+
+        run()
+        state = db.execute(
+            "SELECT recovery_state FROM ledger_binding WHERE account_id='github:10'"
+        ).fetchone()[0]
+        assert state["attempts"]["retry"][1] == 73 and state["url"].endswith(
+            "cursor=next"
+        )
+        run()
+        assert (
+            len(history) == 2
+        )  # The persisted cooldown prevents another provider call.
+        db.execute("UPDATE ledger_provider_quota SET retry_at=now()")
+        phase = "resume"
+        run()
+        assert history == [
+            ("GET", b"per_page=100"),
+            ("GET", b"cursor=next"),
+            ("GET", b"cursor=next"),
+            ("POST", b""),
+        ]
+        assert db.execute(
+            "SELECT recovery_state FROM ledger_binding WHERE account_id='github:10'"
+        ).fetchone() == (None,)
+        phase = "uninstalled"
+        run()
+        with pytest.raises(PermissionError):
+            current.page(0, 10)
+        assert store.status()  # Other bindings remain authorized.

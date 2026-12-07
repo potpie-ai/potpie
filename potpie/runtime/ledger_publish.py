@@ -12,7 +12,7 @@ class MergePublisher:
         self.pot_id = pot_id
         self.run = run
 
-    def propose(self, key, operation):
+    def _request_plan(self, key, operation):
         outcome = self.run(
             self.engine.propose(
                 ProposeRequest(
@@ -22,7 +22,30 @@ class MergePublisher:
         )
         if not outcome.ok:
             raise EngineClientError(outcome.error)
-        plan = outcome.value
+        return outcome.value
+
+    def propose(self, key, operation):
+        plan = self._request_plan(key, operation)
+        if plan.status == "invalid" and any(
+            i.get("code") == "idempotency_key_reused" for i in plan.issues
+        ):
+            # A pre-upgrade graph may reserve this key under the original operation fingerprint.
+            # Ask for exactly that payload so the workbench can return its original plan.
+            citation = operation["evidence"][0]["source_ref"]
+            repo = citation.removeprefix("https://github.com/").rsplit("/pull/", 1)[0]
+            plan = self._request_plan(
+                key,
+                {
+                    **operation,
+                    "subject": {
+                        "key": "activity:" + key.split(":after:", 1)[0],
+                        "type": "Activity",
+                    },
+                    "targets": [
+                        {"key": "repo:github.com/" + repo, "type": "Repository"}
+                    ],
+                },
+            )
         # A rebuilt journal can rediscover a previous attempt by its key.
         # The commit path reconciles the old receipt before selecting a replacement.
         if plan.status not in {
@@ -30,6 +53,7 @@ class MergePublisher:
             "committing",
             "expired",
             "conflict",
+            "error",
         } and not (plan.ok and plan.auto_applicable):
             raise ValueError("graph policy did not approve this automatic merge")
         return plan.plan_id

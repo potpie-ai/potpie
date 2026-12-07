@@ -13,7 +13,7 @@ from pathlib import Path
 import psycopg
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
-from event_ledger.store import DDL
+from event_ledger.store import DDL, grant_runtime_tables
 
 
 def provision(schema, database, host, admin, migration_dsn, runtime_dsn, ca_file, port):
@@ -109,21 +109,7 @@ def provision(schema, database, host, admin, migration_dsn, runtime_dsn, ca_file
         db.execute("SET LOCAL lock_timeout = '60s'")
         db.execute("SELECT pg_advisory_xact_lock(40531562077233)")
         db.execute(DDL)
-        for privileges, tables in [
-            (
-                "SELECT",
-                "ledger_binding,ledger_delivery,ledger_event,ledger_provider_quota,ledger_reader_grant,ledger_capture_log",
-            ),
-            ("INSERT", "ledger_delivery,ledger_event,ledger_provider_quota"),
-            ("UPDATE", "ledger_binding,ledger_provider_quota"),
-        ]:
-            db.execute(
-                sql.SQL("GRANT {} ON {} TO {}").format(
-                    sql.SQL(privileges),
-                    sql.SQL(",").join(map(ident, tables.split(","))),
-                    ident(runtime),
-                )
-            )
+        grant_runtime_tables(db, ident(runtime))
     with psycopg.connect(runtime_dsn, sslrootcert=ca_file, connect_timeout=10) as db:
         current, can_create = db.execute(
             "SELECT current_schema(), has_schema_privilege(current_user,%s,'CREATE')",
