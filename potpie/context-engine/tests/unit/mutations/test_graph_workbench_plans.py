@@ -1605,3 +1605,29 @@ def test_empty_prepared_commit_gets_authoritative_receipt_without_revision() -> 
     assert (
         workbench.commit(record.plan_id, pot_id=POT).mutation_id == result.mutation_id
     )
+
+
+def test_proposals_read_only_the_claims_they_name(monkeypatch) -> None:
+    from potpie_context_engine.adapters.outbound.graph.in_memory_reader import (
+        InMemoryClaimQueryStore,
+    )
+
+    workbench, _backend, _store = _service()
+    seeded = workbench.propose(_link_payload(), pot_id=POT)
+    assert workbench.commit(seeded.plan_id, pot_id=POT).ok
+    filters: list[ClaimQueryFilter] = []
+    find_claims = InMemoryClaimQueryStore.find_claims
+
+    def recording(self, filter_):
+        filters.append(filter_)
+        return find_claims(self, filter_)
+
+    monkeypatch.setattr(InMemoryClaimQueryStore, "find_claims", recording)
+
+    proposal = workbench.propose(_end_relation_payload(), pot_id=POT)
+
+    assert proposal.ok is True
+    assert filters
+    axes = ("predicate_in", "subject_key_in", "object_key_in", "claim_key_in")
+    axes += ("record_id_in",)
+    assert all(any(getattr(f, axis) for axis in axes) for f in filters)
