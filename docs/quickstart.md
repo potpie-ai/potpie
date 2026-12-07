@@ -1,73 +1,78 @@
 ---
 title: Quickstart
-description: Set up Potpie for a repository and a coding harness, then read and record your first context.
+description: Set up Potpie for a repository and a coding agent, then read and record your first context.
 sidebar:
   order: 2
 ---
 
+In this tutorial, you set up Potpie for one repository and one coding agent. You then record a decision and read it back from the context graph.
+
 ## Before you start
 
-Open a terminal in the repository you want agents to work on. Install the CLI
-with `uv tool install potpie` if you haven't already. See [Installation](/products/potpie/getting-started/installation/)
-for prerequisites and other install methods.
+You need the Potpie CLI. If `potpie --version` fails, install the CLI with `uv tool install potpie`. For prerequisites and other install methods, see [Installation](/products/potpie/getting-started/installation/).
+
+Open a terminal in the repository that you want your coding agent to work on.
 
 ## 1. Run setup
+
+Start the setup wizard:
 
 ```bash
 potpie setup
 ```
 
-In an interactive terminal, the setup wizard asks which coding harness and
-integrations to configure. It then:
+The wizard shows a checklist and marks each step as it completes. It creates the Potpie home directory (`~/.potpie`) and its `config.json` file. It then provisions the local graph backend and the state store, and starts the daemon.
 
-1. creates the Potpie home directory and `config.json`,
-2. provisions the local graph backend,
-3. creates and activates a pot named `default`,
-4. starts the background daemon,
-5. registers the current repository as a source of that pot, and
-6. installs Potpie skills into your harness.
+![The Potpie setup wizard with its checklist of setup steps](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/wiz_screen.png)
 
-![Potpie setup wizard](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/wiz_screen.png)
+After the checklist, the wizard asks four questions in this order:
 
-To skip the prompts, pass the choices as flags:
+1. Whether to log in to GitHub now. The wizard skips this question if GitHub is already connected.
+2. Which integrations to connect: Linear, Atlassian, or neither.
+3. Which coding agents get Potpie skills: Claude, Cursor, OpenCode, or Codex. Claude is selected by default.
+4. What to name your first pot. Press Enter to accept the name `default`.
 
-```bash
-potpie setup --repo . --agent codex --yes
-```
+The wizard then creates the pot and makes it the active pot. It also registers the current repository as a source of that pot. When setup is done, the wizard prints that the pot is ready.
 
-`--agent` accepts `claude` (the default), `codex`, `cursor`, or `opencode`. Run
-`potpie setup --dry-run` to list the steps without changing anything. Setup is
-idempotent, so you can run it again at any time to repair a missing step.
+You can run `potpie setup` again at any time. A second run does not register the same repository twice, so you can rerun it to repair a step that failed.
 
 ## 2. Check readiness
+
+Check that the daemon, the pot, and the graph backend are ready:
 
 ```bash
 potpie status
 ```
 
-`status` reports whether the daemon is up, which pot is active, whether the
-graph backend is ready, how many facts the graph holds, and which skills are
-missing or outdated. For a deeper check, run `potpie doctor`.
+The first line of the output names the host, the daemon state, the active pot, and the backend state:
 
-`status` reports skills for the `claude` harness unless you pass
-`--harness <name>`.
+```text
+profile=local daemon=up pot=default backend_ready=True
+```
 
-## 3. Work in your harness
+More lines follow when there is more to report. A `graph:` line shows the counts of what the graph holds. A `skills:` line lists missing or outdated skills and the command that installs them. A `next:` line suggests the next command to run.
 
-Open the harness you chose during setup and ask it to use Potpie for the
-repository, for example:
+`potpie status` checks the skills for Claude Code. If you chose another coding agent, pass its name, for example `potpie status --harness codex`. If a check fails, run `potpie doctor` for details.
 
-> Use Potpie to learn this repository's baseline, then fix the failing login test.
+## 3. Ask your coding agent to learn the repository
 
-![Potpie in OpenAI Codex](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/codex_potpie.png)
+Open the coding agent that you chose in step 1, in the same repository. Paste this prompt:
 
-You do not run a separate ingestion step. The installed skills teach the agent
-to pull context before a task, add what it discovers about the repository, and
-record decisions, fixes, and preferences when it finishes.
+> Use Potpie to build a baseline for this repository.
 
-## 4. Try the core commands yourself
+![Codex running Potpie commands for a repository](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/codex_potpie.png)
 
-Record a decision:
+The `potpie-repo-baseline` skill tells the agent how to do this task. The agent reads the repository and its documentation, then writes what it finds to the graph with `potpie` commands. In its answer, the agent lists the `potpie` commands that it ran.
+
+You do not run a separate ingestion command. Registering the repository in step 1 stored only its location. The agent reads the repository and writes the facts.
+
+When the agent finishes, run `potpie status` again. The counts on the `graph:` line are higher than before.
+
+On later tasks, the skills tell the agent to run `potpie resolve` before non-trivial work. The skills also tell it to record decisions, fixes, and preferences that later tasks can use.
+
+## 4. Record and read a decision
+
+Record a decision. The `decision` type needs a `rationale` detail:
 
 ```bash
 potpie record --type decision \
@@ -75,31 +80,45 @@ potpie record --type decision \
   --detail rationale="One lockfile for every workspace package"
 ```
 
-Pull context for a task:
+The output shows the status of the write, the record ID, and the number of graph changes applied.
+
+Ask for the context that a task needs:
 
 ```bash
 potpie resolve "how do we manage dependencies?"
 ```
 
-Look up something specific:
+The first line shows the pot, the inferred intent, the overall confidence, and the number of results. Each result line starts with its evidence family in brackets, such as `[decisions]`, followed by the fact and a relevance score. Your decision appears in the results.
+
+Look up a specific phrase:
 
 ```bash
 potpie search "dependency management"
 ```
 
-Each result names the fact, its source, its confidence, and a follow-up command
-to explore the facts around it.
+The output has the same format as `potpie resolve`.
 
 ## 5. Explore the graph
+
+Open the graph explorer:
 
 ```bash
 potpie ui
 ```
 
-This opens the graph explorer, served by the local daemon, in your browser.
-Pass `--no-open` to print the URL instead.
+The CLI prints the explorer URL and opens it in your browser. The daemon serves the explorer. To print the URL without opening a browser, run `potpie ui --no-open`.
 
-![Potpie web UI](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/web_ui.png)
+![The Potpie graph explorer showing project entities and the links between them](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/web_ui.png)
+
+## Set up without prompts
+
+In scripts and CI, pass your choices as flags and add `--yes`:
+
+```bash
+potpie setup --repo . --agent codex --yes
+```
+
+With `--yes`, setup asks no questions. It creates a pot named `default`, or the name you pass with `--pot`. It registers the repository from `--repo` and installs skills for the agent from `--agent`. `--agent` accepts `claude`, `codex`, `cursor`, or `opencode`. The default is `claude`. To list the setup steps without running them, add `--dry-run`.
 
 ## Next steps
 

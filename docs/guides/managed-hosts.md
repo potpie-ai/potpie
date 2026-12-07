@@ -5,34 +5,39 @@ sidebar:
   order: 34
 ---
 
-## Overview
+Connect the Potpie CLI to a managed host, switch between hosts, and give teammates access to a pot.
 
-By default every command runs against the **local** host, the daemon on your
-machine. A **managed** host is a hosted context-graph service that serves the
-same commands from a shared graph, so a team can read and write the same pots.
+By default, every command runs against the **local host**, which is the daemon on your machine. A **managed host** is a hosted context graph service that accepts the same commands. A team can read and write the same pots on a managed host.
 
-Setup, skills, the daemon, and integration logins always stay on your machine,
-whichever host is active.
+Setup, skills, the daemon, and integration logins stay on your machine when a managed host is active.
 
 ## Connect a managed host
 
-```bash
-printf '%s\n' "$POTPIE_KEY" | potpie host set https://your-host.example --token -
-```
+1. Pipe the API key to `host set` on standard input:
 
-`--token -` reads the API key from standard input. The CLI refuses a key typed
-on the command line, because other processes could see it. The URL and key are
-stored in `cli_hosts.json` in the Potpie home directory with owner-only
-permissions.
+   ```bash
+   printf '%s\n' "$POTPIE_KEY" | potpie host set https://your-host.example --token -
+   ```
 
-`host set` checks that the endpoint answers before saving; pass `--no-check` to
-skip that. Plain `http://` is accepted only for loopback addresses unless you
-pass `--allow-insecure`.
+   `--token -` reads the key from standard input. The CLI refuses a key typed on the command line, because other processes can read the process list.
 
-To use a managed host for one session without storing it, set
-`POTPIE_MANAGED_URL` and `POTPIE_MANAGED_TOKEN`.
+2. Make the managed host active:
+
+   ```bash
+   potpie host use managed
+   ```
+
+   `host set` does not change the active host.
+
+`host set` checks that the endpoint answers before it saves anything. To skip the check, add `--no-check`. The CLI accepts plain `http://` only for loopback addresses. To accept `http://` for one other host, add `--allow-insecure`. The API key then travels unencrypted.
+
+The CLI stores the URL and the key in `cli_hosts.json` in the Potpie home directory (`~/.potpie`). Only your user can read or write the file.
+
+To use a managed host without storing it, set `POTPIE_MANAGED_URL` and `POTPIE_MANAGED_TOKEN`, and pass `--host managed` to each command. While `POTPIE_MANAGED_URL` is set, it overrides the URL in `cli_hosts.json`.
 
 ## Choose a host
+
+Use these commands to list hosts, switch the active host, and remove the managed host:
 
 ```bash
 potpie host list
@@ -41,16 +46,17 @@ potpie host use local
 potpie host clear
 ```
 
-`host clear` forgets the managed host and falls back to the local daemon.
+`host clear` removes the managed host from `cli_hosts.json`. Commands then run against the local host.
 
-Each command picks its host in this order:
+Each command selects its host in this order:
 
-1. the prefix of a qualified pot reference, `managed:<ref>` or `local:<ref>`,
-2. the global `--host local|managed` option,
-3. the active host.
+1. The prefix of a qualified pot reference, `managed:<ref>` or `local:<ref>`.
+2. The global `--host local|managed` option.
+3. The active host.
 
-A bare pot reference is looked up on the selected host only. When it is not
-there, the error names the matching pot on the other host.
+The CLI looks up a bare pot reference on the selected host only. If the pot is not there, the error message names the matching pot on the other host.
+
+These examples target a host for one command:
 
 ```bash
 potpie pot list --managed
@@ -61,8 +67,7 @@ potpie ui --pot managed:api
 
 ## Share a pot
 
-These commands work on managed hosts only and require the admin role on the
-pot:
+To share a pot, you need the admin role on that pot. These commands work on managed hosts only:
 
 ```bash
 potpie pot grant api <actor-id> --role writer
@@ -70,8 +75,6 @@ potpie pot grants api
 potpie pot revoke api <actor-id>
 ```
 
-Roles are `reader`, `writer`, and `admin`. `potpie whoami` shows the identity
-the current host sees.
+The roles are `reader`, `writer`, and `admin`. `--role` defaults to `writer`. To see the identity that the current host has for you, run `potpie whoami`.
 
-A host older than your CLI answers `not_implemented` (exit code 2) for commands
-it does not support; everything else keeps working.
+If a managed host is older than your CLI, a command that the host does not support fails with `not_implemented` and exit code `2`. Other commands continue to work.

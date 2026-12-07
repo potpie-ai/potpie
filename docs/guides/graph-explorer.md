@@ -13,14 +13,22 @@ From your repository, run:
 potpie ui
 ```
 
-The local daemon opens a browser view of the resolved pot. Use it to inspect the entities in your project and the relationships between them. If you just completed setup, the graph can be empty: registering the repository does not add facts. Ask your coding agent to use Potpie to learn the repository, then open the explorer again.
+The command opens the graph explorer in your browser for the pot that the command resolves. The local daemon serves the explorer, even when the pot is on a managed host. The explorer shows the entities in the context graph and the relationships between them.
+
+Right after setup, the graph can be empty, because registering a repository does not add facts. Ask your coding agent to use Potpie to learn the repository, and then open the explorer again.
 
 ## Inspect a different pot
 
-Run `potpie pot list` to find its name or ID, then pass it explicitly:
+1. Find the name or ID of the pot:
 
-```bash
-potpie ui --pot payments
-```
+   ```bash
+   potpie pot list
+   ```
 
-Use `--no-open` to print the explorer URL without launching a browser.
+2. Open the explorer for that pot:
+
+   ```bash
+   potpie ui --pot payments
+   ```
+
+To print the explorer URL without opening a browser, add `--no-open`. The URL contains a single-use sign-in code, so open it once and do not share it.

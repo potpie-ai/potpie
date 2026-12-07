@@ -5,81 +5,145 @@ sidebar:
   order: 41
 ---
 
-Sign in to let the Potpie CLI read from your source-control provider. Sign-in
-is separate from [installing coding agent skills](/products/potpie/integrations/coding-agents/) and from
-registering a repository in a pot. You can also connect providers during
-[interactive setup](/products/potpie/quickstart/).
+Sign in to a source-control provider so the Potpie CLI can read from it.
+Sign-in is separate from
+[installing skills for your coding agent](/products/potpie/integrations/coding-agents/)
+and from registering a repository in a pot. You can also sign in during
+[interactive setup in the quickstart](/products/potpie/quickstart/).
 
 ## GitHub
 
-```bash
-potpie github login
-potpie github repos
-```
+GitHub sign-in uses the GitHub device flow.
 
-Enter the displayed device code in your browser and authorize access on
-GitHub. Then check that `repos` lists the repository you want to use.
+1. Run the login command:
+
+   ```bash
+   potpie github login
+   ```
+
+   The CLI prints a one-time code and opens the GitHub verification page in
+   your browser.
+
+2. Enter the code on GitHub and authorize access.
+3. List the repositories that you can access:
+
+   ```bash
+   potpie github repos
+   ```
+
+   Check that the output includes the repository that you want to use.
 
 ## GitLab
 
-```bash
-potpie gitlab login --instance https://gitlab.example.com
-potpie gitlab repos --instance gitlab.example.com
-potpie gitlab select --instance gitlab.example.com --project group/repo
-```
+GitLab sign-in uses a personal access token with the `read_api` scope.
 
-Replace the example URL and host with your GitLab instance. At the login
-prompts, confirm the instance URL and enter a personal access token with the
-`read_api` scope. `repos` lists accessible projects; `select` fetches open
-merge requests and issues for the named project.
+1. Run the login command. Replace the URL with your GitLab instance:
 
-To connect multiple instances, log in to each one. Use `potpie gitlab ls` to
-list connections and `potpie gitlab logout --instance gitlab.example.com` to
-disconnect one. Read commands use the active instance if you omit `--instance`.
+   ```bash
+   potpie gitlab login --instance https://gitlab.example.com
+   ```
+
+2. At the prompt, confirm the instance URL. The CLI opens the token page for
+   that instance in your browser.
+3. Create a token with the `read_api` scope and paste it at the prompt.
+   The CLI refuses a token that lacks `read_api`.
+4. List the projects that you can access:
+
+   ```bash
+   potpie gitlab repos --instance gitlab.example.com
+   ```
+
+5. Fetch open merge requests and issues for one project:
+
+   ```bash
+   potpie gitlab select --instance gitlab.example.com --project group/repo
+   ```
+
+If you omit `--instance` from `login`, the prompt suggests `gitlab.com` or the
+GitLab host in the current repository's `origin` remote. For a
+non-interactive login, pass both `--instance` and `--token`.
+
+You can connect more than one GitLab instance. Run `login` once for each
+instance. To list the connected instances and see which one is active, run
+`potpie gitlab ls`. If you omit `--instance` from `repos` or `select`, the CLI
+uses the active instance.
+
+To disconnect one instance, run
+`potpie gitlab logout --instance gitlab.example.com`. Without `--instance`,
+`logout` removes every GitLab instance.
 
 ## GitBucket
 
-```bash
-potpie gitbucket login --host https://gitbucket.example.com
-potpie gitbucket repos
-```
+GitBucket sign-in uses a personal access token.
 
-Replace the example URL with your GitBucket host and enter a personal access
-token when prompted. Check that `repos` lists the repository you want to use.
-For non-interactive login, use `--host` and supply the token through
-`GITBUCKET_TOKEN` or standard input.
+1. Run the login command. Replace the URL with your GitBucket host:
+
+   ```bash
+   potpie gitbucket login --host https://gitbucket.example.com
+   ```
+
+2. Press Enter, then enter your GitBucket username. The CLI opens the token
+   page for that account in your browser.
+3. Create a personal access token and paste it at the prompt.
+4. List the repositories that you can access:
+
+   ```bash
+   potpie gitbucket repos
+   ```
+
+   Check that the output includes the repository that you want to use.
+
+For a non-interactive login, pass `--host` and supply the token in one of these
+ways:
+
+- Set `GITBUCKET_TOKEN` or `POTPIE_GITBUCKET_TOKEN`.
+- Pipe the token on standard input.
+- Pass `--token`.
 
 ## Check or disconnect a provider
 
+To show which providers have stored credentials, run this command:
+
 ```bash
 potpie auth status
+```
+
+To also make a read-only API call to each connected provider, add `--verify`:
+
+```bash
 potpie auth status --verify
 ```
 
-`status` shows which providers have local credentials. `--verify` also makes
-a read-only API check for authenticated providers. Use the repository or project
-listing above to verify access to a specific target.
+To check access to one repository or project, use the `repos` or `select`
+commands above.
 
-Credentials are stored in owner-only files under `~/.config/potpie/` (or
-`$XDG_CONFIG_HOME/potpie/`). Use `potpie github logout`, `potpie gitlab logout`,
-or `potpie gitbucket logout` to disconnect.
+The CLI stores credentials in `~/.config/potpie/`, or in
+`$XDG_CONFIG_HOME/potpie/` when `XDG_CONFIG_HOME` is set. Only your user
+account can read the credential files.
+
+To disconnect a provider, run `potpie github logout`, `potpie gitlab logout`,
+or `potpie gitbucket logout`.
 
 ## Register a repository with a pot
 
-After setting up Potpie, register a
-repository as a `repo` source, regardless of which provider hosts it:
+Register a repository as a `repo` source. The kind is `repo` for every
+provider. Run these commands inside the repository after you set up Potpie:
 
 ```bash
 potpie source add repo . --pot default
 potpie source list --pot default
 ```
 
-Run this inside the repository and replace `default` with your pot name if
-needed. To register a repository without a local checkout, supply its clone
-URL instead of `.`. For GitHub, `owner/repo` also works; use the full URL for
-a self-hosted provider to include its host.
+Replace `default` with the name of your pot. For `.`, the CLI stores the
+repository's `origin` remote, or the absolute path if the repository has no
+remote. Registration also makes the pot the default for this repository. To
+skip that, add `--no-default`.
 
-`source list` confirms registration in the named pot, not provider access.
-Registration records the source without scanning or ingesting it. See
-[Manage pots and sources](/products/potpie/guides/pots-and-sources/) for repository defaults
-and how agents add facts from sources.
+To register a repository without a local checkout, pass its git remote instead
+of `.`. Use the clone URL or the `host/owner/repo` form, such as
+`github.com/acme/shop`.
+
+`source list` shows the sources registered in the pot. It doesn't check
+provider access. Registration stores the source and doesn't scan or read the
+repository. To learn how a coding agent adds facts from a source, see
+[Manage pots and sources](/products/potpie/guides/pots-and-sources/).

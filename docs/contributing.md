@@ -5,14 +5,22 @@ sidebar:
   order: 60
 ---
 
-## Development setup
+## Set up a development checkout
 
-Fork and clone [potpie-ai/potpie](https://github.com/potpie-ai/potpie). Follow the [development setup instructions](https://github.com/potpie-ai/potpie/blob/main/.github/CONTRIBUTING.md#getting-started) for prerequisites, workspace dependencies, and the graph explorer build. Run the CLI from your checkout with `uv run potpie --help`.
+1. Fork and clone [the potpie-ai/potpie repository](https://github.com/potpie-ai/potpie).
+2. Install the prerequisites and dependencies, and build the graph explorer. Follow [Getting started in the contributing guide](https://github.com/potpie-ai/potpie/blob/main/.github/CONTRIBUTING.md#getting-started).
+3. Run the Potpie CLI from your checkout:
 
-## Running tests
+   ```bash
+   uv run potpie --help
+   ```
 
-From the repository root, run `make test-root` for the CLI, daemon, integrations, parser, UI, and docs. Run `make test-context-engine` for changes to the engine itself. The [testing guide](https://github.com/potpie-ai/potpie/blob/main/.github/CONTRIBUTING.md#testing) lists focused checks and the services required by recovery tests.
+## Run the tests
 
-## Reporting issues and proposing changes
+From the repository root, run `make test-root` to test the CLI, authentication, daemon, UI, documentation, parsing, and integrations. If you change the context engine, also run `make test-context-engine`. For focused test targets and the services that the recovery tests need, see [Testing in the contributing guide](https://github.com/potpie-ai/potpie/blob/main/.github/CONTRIBUTING.md#testing).
 
-[Open an issue](https://github.com/potpie-ai/potpie/issues/new/choose) with the affected command, the steps to reproduce the problem, and what you expected to happen. Discuss changes to public behavior or multiple packages before starting a large implementation. When submitting a fix, follow the [pull request guidelines](https://github.com/potpie-ai/potpie/blob/main/.github/CONTRIBUTING.md#submitting-pull-requests) and describe how you tested it.
+## Report an issue or propose a change
+
+To report a problem, [open a GitHub issue](https://github.com/potpie-ai/potpie/issues/new/choose). Include the affected command, the steps to reproduce the problem, and the result you expected.
+
+Before you start a large change to public behavior or to more than one package, discuss it in an issue. When you submit a fix, follow [Submitting pull requests in the contributing guide](https://github.com/potpie-ai/potpie/blob/main/.github/CONTRIBUTING.md#submitting-pull-requests), and describe how you tested the change.

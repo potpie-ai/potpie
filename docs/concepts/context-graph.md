@@ -5,50 +5,46 @@ sidebar:
   order: 20
 ---
 
-Suppose you find a check in the payments service that skips webhook events it has already seen. The code tells you **what** it skips. To decide whether you can remove the check, you need to know **why** someone put it there.
+The **context graph** stores what a project knows as entities and claims about those entities. An **entity** is a thing in the project, such as a service, a team, or a decision. A **claim** is one statement about an entity, linked to the sources that support it. Code shows what a system does. The graph keeps the reasons and the evidence that the code does not show.
+
+For example, the payments service has a check that skips webhook events it has already processed. The code shows what the check skips. Before you remove the check, you need to know why someone added it.
 
 ## Follow a decision back to its source
 
-In this example the **entity** is the payments service. The **claim** is that it must skip duplicate webhook events. Two sources help you judge that claim, but they answer different questions.
+In this example, the entity is the payments service. The claim is that the service must skip duplicate webhook events. Two sources support the claim, and each one answers a different question.
 
-![The payments service has a decision to skip duplicate events. The pull request explains why; the replay test checks whether the guard still works.](../assets/webhook-claim.svg)
+![Graph of one decision: the payments service has the decision "Skip duplicate events" because a retry can deliver the same event twice. A pull request explains why the guard was added. A replay test checks whether the guard still works.](../assets/webhook-claim.svg)
 
-The same service can have many claims: who owns it, where it runs, or which change fixed a bug. Keeping the service separate from the statements about it means a new owner needn’t erase the reason for the webhook check. A claim can carry an observation time and confidence score. When a later claim supersedes it, the old one can remain as history.
+One entity can have many claims, such as who owns it, where it runs, or which change fixed a bug. The graph stores the service separately from the claims about it. When the owner changes, the claim about the webhook check stays. A claim can carry an observation time and a confidence value. When a later claim supersedes an earlier one, the graph marks the earlier claim invalid from that time and keeps it as history.
 
-See [Graph ontology](/products/potpie/concepts/ontology/) for how entity keys
-work and which relationships can connect different types of entities.
+See [Graph ontology](/products/potpie/concepts/ontology/) for how entity keys work and which relationships can connect different types of entities.
 
-## What should you record?
+## What to record
 
-“Investigated webhooks today” won’t help the next person decide anything. “Keep the duplicate-event check because delivery can be retried” gives them a decision and a reason to look up. Include enough scope to tell which handler you mean, and keep a reference to the code, test, or discussion that supports it.
+A record is useful when it states a decision and its reason. "Investigated webhooks today" does not help the next person decide anything. "Keep the duplicate-event check because the provider can retry a delivery" gives them a decision and a reason to look up. Name the handler that the record applies to. Keep a reference to the code, test, or discussion that supports it.
 
-A **record** is a durable learning written with `potpie record`. Structured
-records such as `decision`, `fix`, `bug_pattern`, `preference`, `policy`, and
-`verification` are validated and retrievable through the relevant evidence
-families. Supported free-form records such as `workflow` and `runbook_note`
-are stored as notes.
+A **record** is a durable learning that you write with `potpie record`. Structured record types are `decision`, `fix`, `bug_pattern`, `preference`, `policy`, and `verification`. `potpie` validates their required details, and a dedicated reader returns them through the matching evidence family. Free-form record types, such as `workflow` and `runbook_note`, store the summary and details as a note.
 
 ## Evidence families
 
-Potpie groups evidence into named families so a task can look for the kinds
-of context it needs. These are common built-in families:
+Potpie groups evidence into named families. A task can then ask for only the kinds of context that it needs. Potpie has these built-in families:
 
 | Family | What it returns |
 | --- | --- |
-| `decisions` | Decisions and their rationale. |
-| `prior_bugs` | Bug patterns, past fixes, and verification history. |
-| `coding_preferences` | Conventions and policies for writing code. |
-| `owners` | Who owns what. |
-| `infra_topology` | Services, environments, datastores, and dependencies. |
-| `features` | Product features and where they live. |
-| `timeline` | Recent changes, pull requests, tickets, and incidents. |
-| `docs` | Document summaries and matching passages. |
-| `resources` | Matching text from imported documents. |
+| `decisions` | Decisions, their rationale, and what they affect. |
+| `prior_bugs` | Bug patterns, fixes that worked, fixes that failed, and verification outcomes. |
+| `coding_preferences` | Coding preferences and policies that apply to the task scope. |
+| `owners` | Owners of services and repositories, and team membership. |
+| `infra_topology` | Services, environments, deployments, and dependencies. |
+| `features` | Features that a repository or service provides, and where they are implemented. |
+| `timeline` | Activities that mention the scope, such as pull requests, tickets, deploys, and alerts. |
+| `docs` | Documents and document sections, matched on their summaries and text. |
+| `resources` | Matching passages from the text of imported documents. |
+
+Enabled extensions can add more families. `potpie graph catalog` lists them.
 
 ## Evidence, not answers
 
-`resolve` gathers context for a task; `search` narrows the lookup to a specific
-topic or identifier. Both return ranked evidence rather than a generated
-answer. The caller interprets the evidence and can inspect its sources.
+`potpie resolve` gathers context for a task. `potpie search` looks up a specific phrase or entity. Both commands return ranked evidence, not a generated answer. The caller reads the evidence and can open its sources.
 
-For a worked example of deciding what a result actually proves, see [Reading evidence](/products/potpie/concepts/reading-evidence/). To browse the connections in your own pot, [open the graph explorer](/products/potpie/guides/graph-explorer/).
+For a worked example of what a result proves, see [Reading evidence](/products/potpie/concepts/reading-evidence/). To browse the connections in your own pot, [open the graph explorer](/products/potpie/guides/graph-explorer/).

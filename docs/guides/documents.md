@@ -5,23 +5,19 @@ sidebar:
   order: 33
 ---
 
-## Overview
+Import a long document, such as a spec, runbook, report, or spreadsheet, so that coding agents can search and cite it. Potpie stores a document as chunks of text grouped into sections. The context graph points at the chunks. The document index makes the chunk text searchable through the `docs` and `resources` families of `resolve` and `search`.
 
-Potpie stores long documents, such as specs, runbooks, reports, and
-spreadsheets, as **resources**: chunks of text grouped into sections. The graph
-points at the chunks, and the resource index makes their text searchable
-through the `docs` and `resources` families of `resolve` and `search`.
+## Ask your coding agent
 
-The easiest path is to ask your agent. The `potpie-resource-pdf`,
-`potpie-resource-spreadsheet`, and `potpie-resource-markdown` skills teach it
-to write an extraction script, import the result, write section summaries, and
-link the document to what it covers:
+Ask your coding agent to import the file:
 
 > Import docs/oncall-runbook.pdf into Potpie.
 
-## Chunk directory format
+The `potpie-resource-pdf`, `potpie-resource-spreadsheet`, and `potpie-resource-markdown` skills tell the agent how to import a document. The agent writes an extraction script, imports the result, writes section summaries, and links the document to the entities it covers.
 
-`potpie resource import` reads a directory:
+## Prepare a chunk directory
+
+`potpie resource import` reads a directory with this layout:
 
 ```text
 out/
@@ -51,16 +47,20 @@ out/
 }
 ```
 
+The import checks each field against these rules:
+
 | Field | Rule |
 | --- | --- |
-| Chunk file | UTF-8 text, at most 8,000 characters; aim for about 4,000. |
-| Section | One to five chunks; more produces a warning. |
-| `label` | Required for every chunk, at most 200 characters. |
+| Chunk file | UTF-8 text, at most 8,000 characters. Aim for about 4,000. |
+| Section | One to five chunks. More than five produces a warning. |
+| `label` | Required for every chunk. At most 200 characters. |
 | `title` | At most 200 characters. |
-| `summary` | At most 2,000 characters; empty marks the section as pending. |
-| `slug` | Lowercase letters, digits, and hyphens. Keep it stable across re-imports. |
+| `summary` | At most 2,000 characters. An empty summary marks the section as pending. |
+| `slug` | Lowercase letters, digits, and single hyphens. Keep it the same across re-imports. |
 
-## Commands
+## Import and read a document
+
+Use these commands to import, list, read, and remove a document:
 
 ```bash
 potpie resource import out/ --doc oncall-runbook --source-kind pdf
@@ -69,16 +69,13 @@ potpie resource get potpie://res/oncall-runbook/rollback-procedure/0000@rev1
 potpie resource rm oncall-runbook --confirm
 ```
 
-Chunk IDs have the form `potpie://res/<doc>/<section>/<seq>`, with a
-four-digit sequence number and an optional `@rev<N>` revision. `resource list`
-and search results print them.
+A chunk ID has the form `potpie://res/<doc>/<section>/<seq>`. The sequence number has four digits, and an optional `@rev<N>` suffix names a revision. `resource list` and search results print chunk IDs.
 
-Importing the same `--doc` again replaces the document atomically. Sections
-whose content did not change keep their existing summaries.
+If you import the same `--doc` again, the import replaces the whole document in one step. If a section's content did not change and its new `summary` is empty, the section keeps the summary from the previous import.
 
-## Search index
+## Build the search index
 
-Import returns before embeddings exist; a background worker fills them in.
+The import command returns before the embeddings exist. The daemon creates them in the background. Use these commands to check the index or build it now:
 
 ```bash
 potpie resource index status
@@ -86,8 +83,6 @@ potpie resource index build --wait
 potpie resource index rebuild --confirm
 ```
 
-`build --wait` embeds pending chunks now, which is useful in CI. `rebuild`
-re-derives the index from the stored files and never loses data.
+`build --wait` embeds all pending chunks before it returns. Use it in CI or when you need search to work before the next command. `rebuild` drops the index and builds it again from the stored chunk files. It does not change the stored files.
 
-The default index uses Qdrant for vectors. To set it up or switch to text-only
-search, see [Resource search index](/products/potpie/reference/configuration/#resource-search-index).
+The default index stores vectors in Qdrant. To set up Qdrant or switch to text-only search, see [Resource search index in the configuration reference](/products/potpie/reference/configuration/#resource-search-index).

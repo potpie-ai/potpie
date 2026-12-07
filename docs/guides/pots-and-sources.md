@@ -5,10 +5,11 @@ sidebar:
   order: 32
 ---
 
-## Pots
+## Create and switch pots
 
-A pot is an isolated graph. Use one per project, or one per team when several
-repositories share context.
+A pot holds one isolated context graph. Create one pot per project, or one pot per team when several repositories share context.
+
+Use these commands to list, create, select, inspect, and rename pots:
 
 ```bash
 potpie pot list
@@ -18,15 +19,13 @@ potpie pot info
 potpie pot rename payments billing
 ```
 
-`pot create --repo <path>` registers a repository source and makes the new pot
-that repository's default. `--use` also makes it the active pot. `potpie use
-<ref>` is a shortcut for `potpie pot use <ref>`.
+`pot create --repo <path>` registers the repository as a source of the new pot and makes the new pot the repository's default. To skip the default, add `--no-default`. `--use` makes the new pot the active pot. `potpie use <ref>` does the same as `potpie pot use <ref>`.
 
-## How commands choose a pot
+## Route a repository to a pot
 
-An explicit `--pot <ref>` overrides repository routing. See [Pots and sources](/products/potpie/concepts/pots-and-sources/) for how repository defaults, links, and the active pot determine the destination.
+An explicit `--pot <ref>` overrides repository routing. For how repository defaults, links, and the active pot decide the destination, see [Pots and sources](/products/potpie/concepts/pots-and-sources/).
 
-Inspect and change repository routing with:
+Use these commands to inspect and change repository routing:
 
 ```bash
 potpie pot linked
@@ -35,10 +34,11 @@ potpie pot default set payments
 potpie pot default clear
 ```
 
-All three `default` commands accept `--repo <path>`; they use the current
-repository otherwise.
+The three `default` commands act on the current repository. To act on another repository, add `--repo <path>`.
 
-## Sources
+## Register sources
+
+Use these commands to register, list, check, and remove sources:
 
 ```bash
 potpie source add <kind> <location>
@@ -46,6 +46,8 @@ potpie source list
 potpie source status
 potpie source remove <source-id>
 ```
+
+Each source kind takes a different location:
 
 | Kind | Location |
 | --- | --- |
@@ -56,20 +58,19 @@ potpie source remove <source-id>
 | `notion` | A Notion workspace, database, or page. |
 | `url` | A web page. |
 
-Registering a source does not scan or ingest it. Agents add facts from it as
-tasks need them, or when you ask them to ingest it.
+Registering a source does not scan or ingest it. Coding agents add facts from a source when a task needs them, or when you ask them to ingest the source.
 
-Repository sources set the pot as that repository's default. Pass
-`--no-default` to skip that, and `--pot <ref>` to register into a pot other
-than the active one.
+When you register a repository source, Potpie makes the pot that repository's default. To skip the default, add `--no-default`. To register the source in a pot other than the resolved pot, add `--pot <ref>`.
 
-## Reset and archive
+## Reset or archive a pot
+
+Both commands need `--confirm`:
 
 ```bash
 potpie pot reset payments --confirm
 potpie pot archive payments --confirm
 ```
 
-`reset` clears a pot's graph and stored documents and keeps the pot.
-`archive` clears them and retires the pot; archived pots cannot be used and are hidden from `pot list` unless
-you pass `--archived`. Both are permanent, so [back up the pot](/products/potpie/guides/backup-and-restore/) first if you may need the data.
+`reset` deletes the pot's graph and stored documents and keeps the pot. `archive` deletes the same data and retires the pot. You cannot use an archived pot. `pot list` hides archived pots unless you add `--archived`.
+
+You cannot undo either command. If you may need the data, [back up the pot](/products/potpie/guides/backup-and-restore/) first.

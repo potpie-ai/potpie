@@ -7,20 +7,34 @@ sidebar:
 
 ## Export a snapshot
 
-Run `potpie pot info` to confirm which pot you are backing up, then export it:
+1. Confirm which pot you are backing up:
 
-```bash
-potpie graph export backup.json
-```
+   ```bash
+   potpie pot info
+   ```
 
-The snapshot includes the graph and imported document text. Use `--graph-only` to omit document text. Store the snapshot somewhere suitable for the project data it contains.
+2. Export the pot to a JSON file:
+
+   ```bash
+   potpie graph export backup.json
+   ```
+
+The snapshot contains the context graph and the text of imported documents. To leave out the document text, add `--graph-only`. To replace an existing export file, add `--overwrite`. The file holds your project's data, so store it where only people with access to the project can read it.
 
 ## Restore into another pot
 
-Use `potpie pot list` to confirm the destination name. For example, to restore into an existing pot named `payments`:
+1. Find the name of the destination pot:
 
-```bash
-potpie graph import backup.json --pot payments --yes
-```
+   ```bash
+   potpie pot list
+   ```
 
-Import merges the snapshot into the destination; it does not replace the destination with an exact copy. To inspect the result, open `potpie ui --pot payments`.
+2. Import the snapshot into that pot. This example uses an existing pot named `payments`:
+
+   ```bash
+   potpie graph import backup.json --pot payments --yes
+   ```
+
+The import merges the snapshot into the destination pot. It does not make the destination an exact copy of the snapshot. `--yes` confirms the import without a prompt.
+
+To inspect the result, run `potpie ui --pot payments`.
