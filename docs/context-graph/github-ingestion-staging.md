@@ -18,9 +18,10 @@ config:
 ---
 flowchart TD
   accTitle: Event Ledger capture, recovery and local sync
-  accDescr: GitHub, Slack and Linear send signed webhooks to AWS. An ECS dispatcher writes queued events to PostgreSQL. EventBridge schedules GitHub recovery. After reconnecting, Potpie pulls events into SQLite and projects GitHub merges into the local context graph.
+  accDescr: GitHub, Slack and Linear send signed webhooks to AWS. A dashed arrow shows where other providers can connect through new adapters. An ECS dispatcher writes queued events to PostgreSQL. EventBridge schedules GitHub recovery. After reconnecting, Potpie pulls events into SQLite and projects GitHub merges into the local context graph.
   sl["Slack Events API"]
   li["Linear webhooks"]
+  more["Other webhook<br/>providers"]
   gh["GitHub App"]
   subgraph aws["AWS ledger"]
     rx["Webhook receiver<br/>(ECS)"]
@@ -44,6 +45,8 @@ flowchart TD
   end
   sl -->|Signed webhook| rx
   li -->|Signed webhook| rx
+  more -.->|Future adapter| rx
+  style more stroke-dasharray: 5 4
   gh -->|Signed webhook| rx
   gh <-->|Check + retry| recovery
   subgraph local["Developer’s laptop"]
@@ -59,6 +62,8 @@ flowchart TD
   api -->|Cursor replay| local
   api -->|Scoped replay| other["Other consumers"]
 ```
+
+Each additional provider needs an adapter that verifies its webhook signature and matches the event to an authorized source.
 
 The dispatcher pulls batches from SQS. For a large event, the receiver can put its body in private S3 storage and send a reference through the queue. The dispatcher fetches the body before saving it to PostgreSQL. If a delivery repeatedly fails, SQS moves it to the dead-letter queue. Every six hours, the recovery task checks GitHub access and asks GitHub to resend failed deliveries through the same receiver. The follower and other authorized consumers request pages from the Ledger API using their last saved position (the cursor).
 
