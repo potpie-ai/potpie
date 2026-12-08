@@ -27,12 +27,14 @@ flowchart TD
     rx["Webhook receiver<br/>(ECS)"]
     q[("Event queue<br/>(SQS FIFO)")]
     dlq[("FIFO quarantine")]
-    s3[("Private S3<br/>(optional)")]
+    reg[("Capture registry<br/>(S3)")]
+    s3[("S3 overflow<br/>(optional)")]
     writer["Event writer<br/>(ECS dispatcher)"]
     db[("Event store<br/>(RDS PostgreSQL)")]
     api["Ledger API<br/>(ECS)"]
     schedule["EventBridge<br/>Scheduler"]
     recovery["GitHub recovery<br/>(ECS task)"]
+    rx -->|Check source| reg
     rx -->|Enqueue| q
     rx -.->|Large body| s3
     q -->|Long poll| writer
@@ -82,6 +84,10 @@ The DevOps-managed release runs one writer implementation in the ECS dispatcher 
 
 The receiver and API share one existing ECS task to keep the pilot small. The API implements bearer authentication, scoped feed discovery, cursor reads and cursor status. Each ingress adapter verifies the signature and source scope for its provider. The graph projection lives in the consumer.
 
+### Install the service
+
+The server lives in `services/event-ledger/` and builds with its own manifest and lockfile. Copy that directory to a clean host and run `uv sync --locked --no-editable` from it. The entry point is `.venv/bin/event-ledger`. The Potpie reader ships only the event contract and GitHub signature helper. CI checks those two files against the server originals. The standalone setup guide is in `services/event-ledger/README.md`.
+
 ### Connect a source
 
 Use `LEDGER_PROVIDERS=github,slack,linear` on the API, migration task and scheduled collector, set `LEDGER_READER_AUTH=grants`, then run `migrate`. The default provider is GitHub. Create a reader grant for each stream you want to read. One token grants one stream. Operators can register multiple streams behind the same receiver. For example, set this on the API, migration and GitHub recovery tasks:
@@ -93,7 +99,7 @@ Use `LEDGER_PROVIDERS=github,slack,linear` on the API, migration task and schedu
 ]
 ```
 
-Use `GITHUB_BINDINGS`, `SLACK_BINDINGS` or `LINEAR_BINDINGS` for the JSON array. The managed template exposes the corresponding `GitHubBindings`, `SlackBindings` and `LinearBindings` parameters. Single-source settings still work. Apply the migration before rolling out the receiver. One provider app can serve many authorized sources. The receiver looks up the account and source in the signed body and queues each matching feed. Unknown sources produce no queue record. Registration is loaded at process start, so roll the tasks when the list changes. Multiple Linear organizations require separate keys in the provider secret’s `signing_secrets` map, keyed by `linear:<organization-id>`. Each organization’s key must belong to the subscribed webhook that serves its registered teams.
+Use `GITHUB_BINDINGS`, `SLACK_BINDINGS` or `LINEAR_BINDINGS` for the JSON array. The managed template exposes the corresponding `GitHubBindings`, `SlackBindings` and `LinearBindings` parameters. Single-source settings still work. Apply the migration before rolling out the receiver. One provider app can serve many authorized sources. The receiver finds candidate feeds from the signed account and source, then reads the shared capture registration before uploading or queueing each delivery. New routing entries require a rollout. A stop takes effect on running replicas on their next admission check. Multiple Linear organizations require separate keys in the provider secret’s `signing_secrets` map, keyed by `linear:<organization-id>`. Each organization’s key must belong to the subscribed webhook that serves its registered teams.
 
 | Provider | Subscription and scope | Required Secrets Manager fields under `PROVIDER_SECRET_PREFIX` |
 | --- | --- | --- |
@@ -147,7 +153,8 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS ledger_delivery_alternate_event
 | PostgreSQL event log | One committed position per feed, provider account, source and event ID. The encrypted record contains the provider, delivery ID, event type, receipt time, access action and original webhook body. Depending on the subscribed event, the body can contain usernames, email addresses, PR text, comments or commit messages. | Keep GitHub and Slack payloads for **7 days in staging**. The **production default is 30 days**. A daily `admin expire` run enforces the configured window for each stream and keeps metadata-only deduplication receipts. Until expiry runs, the payloads remain available. |
 | PostgreSQL operational data | Delivery receipts for deduplication, binding status and revocation version, reader identifiers and token hashes in grants mode, and provider rate-limit deadlines. The `ledger_capture_log` view exposes feed, account, source, position, event ID, receive time, database capture time and capture method. Some old rows have incomplete timestamps. | Shares the database lifecycle. A rate-limit deadline stops affecting recovery when it passes. Removing a reader grant stops new reads. |
 | SQS FIFO ingress and operator quarantine | Ingress stores the envelope with its body or S3 reference, and internal recovery checks. Both queues use server-side encryption. | Standalone ingress retains messages for **4 days**. Quarantine retains an explicitly copied message for **14 days** starting at the copy. The writer deletes an ingress message after commit. Messages still queued after four days expire, including any waiting behind a blocked head. Alert and intervene before then. |
-| Optional S3 and RDS backups | S3 overflow objects use server-side encryption. RDS snapshots and automated backups have their own retention. Historical backups and WAL can contain pre-migration row contents. | Standalone S3 expiry is **21 days**. Check the managed bucket lifecycle, RDS backup settings and any manual snapshots separately. |
+| Capture registrations | S3 stores a hashed stream identifier and its active or stopped flag. | Keep these records for the lifetime of the deployment. Exclude the registration prefix from expiry and preserve stops during restore. |
+| Optional S3 overflow and RDS backups | S3 overflow objects use server-side encryption. RDS snapshots and automated backups have their own retention. Historical backups and WAL can contain pre-migration row contents. | Standalone S3 expiry is **21 days**. Check the managed bucket lifecycle, RDS backup settings and any manual snapshots separately. |
 
 To change a stream’s replay window, update the scheduled command’s `--days` value. The next successful run uses the new cutoff, measured from database capture time. A shorter window can immediately expire older events a follower still needs. A longer window preserves more of the history still in PostgreSQL. Events already expired stay outside the replayable range.
 
@@ -203,15 +210,23 @@ python -m event_ledger admin revoke --feed engineering --account github:12 --sou
 - **Rotate a token.** Issue a fresh token file for the same reader and binding. The previous token stops working.
 - **Resume an old disabled binding.** After confirming renewed provider consent, run `admin resume --confirm-reauthorized` with the stream flags and issue new reader grants. On GitHub, recovery must confirm access before new capture starts. A previously erased stream cannot be resumed.
 - **Expire raw payloads.** Schedule `admin expire --days N` with the stream flags and the approved number of days. It removes the expired prefix using database capture time. A historical row with unknown capture time requires an operator decision. A reader behind the retained range receives HTTP 410 `cursor_expired` with the earliest available cursor. The daemon pauses. After reviewing the gap, run `potpie ledger follow --once --accept-expired` with the normal pot, feed and source flags to consume the remaining history. The hosted API never invents replacements for expired events.
-- **Erase a stream.** Disconnect the provider, then run `admin erase --confirm-erase` with the stream flags. One transaction deletes its grants, payloads and receipts and leaves a disabled binding to fence delayed SQS messages. The primary database operation does not remove S3 overflow, queue copies, backups or data readers already downloaded. Apply each store’s retention and deletion process separately.
+- **Stop capture.** Run `admin stop-capture` with the stream flags. `admin capture-status` then returns `{"capture_enabled":false}`. A later signed callback is acknowledged and discarded before overflow storage or SQS. This operation works during a PostgreSQL outage. Other registered sources continue capturing. Use a new feed identity for a later authorization of a permanently stopped source.
+- **Erase a stream.** Run `admin erase --confirm-erase` with the same flags. It verifies the shared stop before deleting grants, receipts and events in one PostgreSQL transaction. If the database step fails, capture stays stopped and erasure can be retried. A request admitted before the stop might already be in flight. The database fence discards delayed writes. Queue messages, overflow objects, backups and downloaded copies follow their separate retention policies.
 
-### Oversized deliveries and optional S3
+
+### Capture registry permissions
+
+All API replicas and the operator must use the same registry and namespace. On AWS, point `RegistrationBucketName` at an existing private bucket. Each candidate delivery makes one S3 HEAD request against `registrations/v1/<namespace>/<stream-hash>`; the registry stores only a flag. The API and recovery task roles need `s3:GetObject` on that prefix. Pass an existing ECS application role as `RegistrationAdminTaskRole` with `s3:GetObject` and `s3:PutObject` on the same prefix. On the managed stack the namespace is `NamePrefix`. On the standalone stack it is the stack name. Grant the managed API and recovery roles access through their existing IAM owner. The collector skips stopped streams before contacting GitHub. Keep the prefix out of deletion and lifecycle rules. Missing records or a registry outage cause HTTP 503 before any payload write.
+
+For self-hosting, set `LEDGER_REGISTRY_DIR` to a durable POSIX directory shared by all receivers and the operator, with the same `LEDGER_REGISTRY_NAMESPACE`. Mount it read-only in the receiver and read-write in the operator. Provision registrations through `migrate` or `migrate-existing`, roll all API tasks, and drain older replicas before enabling removal. Migrations create missing registrations conditionally and preserve previously stopped ones. [S3 conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
+
+### Oversized deliveries and optional payload storage
 
 S3 overflow is off by default. The managed deployment can supply `PAYLOAD_S3_BUCKET` before enabling it. The receiver tries the original envelope, then lossless compression. Both are measured against SQS’s 1 MiB limit **including encoding and metadata**. If neither fits, the receiver returns **HTTP 413** and logs `ledger_payload_too_large_for_queue`. That event never enters the queue or the feed. Our sandbox merge fixture was 26.3 KiB. Large pushes can exceed the limit. [SQS message limits](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html) · [GitHub payload limits](https://docs.github.com/en/webhooks/webhook-events-and-payloads)
 
 To accept larger deliveries in the managed environment, grant the receiver write access and the dispatcher read access on the existing private bucket’s `overflow/v1/` prefix. Confirm encryption, blocked public access, and retention covering ingress retries and time in quarantine (21 days in the standalone template). With the managed template, set `OverflowBucketName` to enable dispatcher reads, verify the rollout, then set `WriteOverflow=true` to enable receiver uploads. An externally managed task definition can instead use `PAYLOAD_S3_BUCKET` and `LEDGER_ENABLE_OVERFLOW=true`. An independent CloudFormation installation can opt in using `EnableOverflow=true` or the helper’s `--with-overflow` flag. The receiver uploads the body and queues a reference. The writer verifies its byte count and SHA-256 before committing the original payload. The feed API, clients and database schema stay the same.
 
-After enabling S3, request provider redelivery for recent 413s while the original deliveries are still available. Enabling it alone cannot restore a rejected body. A retry during which the event still exceeds the configured limit will fail again. Before intentionally disabling overflow, reconcile all queued S3 references, including quarantined copies.
+After enabling payload overflow, request provider redelivery for recent 413s while the original deliveries are still available. Enabling it alone cannot restore a rejected body. A retry during which the event still exceeds the configured limit will fail again. Before intentionally disabling overflow, reconcile all queued S3 references, including quarantined copies.
 
 ## Recovery and the six-hour interval
 
@@ -241,7 +256,7 @@ In 30 days, five-minute scheduling means **8,640 starts** and six-hour schedulin
 | Read in CloudWatch | Decision it informs |
 | --- | --- |
 | SQS `NumberOfMessagesSent`, `ApproximateAgeOfOldestMessage`, quarantine depth and dispatcher write errors | Whether ingress and persistence keep up, including bursts |
-| Receiver logs `ledger_payload_too_large_for_queue` and `ledger_payload_overflow` | Count rejected oversized deliveries before S3 is enabled and accepted overflow deliveries afterwards |
+| Receiver logs `ledger_payload_too_large_for_queue` and `ledger_payload_overflow` | Count rejected oversized deliveries before overflow is enabled and accepted overflow deliveries afterwards |
 | Recovery log `ledger_recovery` with pages, scoped attempts, redelivery requests and request errors | How often a safety scan actually repairs a delivery and how many GitHub calls it costs |
 | Outage duration, time to replay, and age of oldest failed provider delivery | Whether enough margin remains inside GitHub’s three-day window |
 | `RecoveryStale`, ordered ingress age and quarantine depth | Inspect missed recovery runs and blocked streams before any message expires. |
@@ -275,7 +290,7 @@ The CloudFormation template `deploy/github-ingestion/managed-prepare.yaml` stage
 | Managed release contract | Integration point |
 | --- | --- |
 | GitHub Actions environment and deploy role | Publish from the authorized upstream environment using GitHub OIDC. Keep account-specific resource identifiers in environment variables. |
-| Image and API | Build for `linux/amd64` (`LEDGER_IMAGE_ARCH=amd64` in the publish helper). `api` runs the receiver and feed API over HTTPS on port 8443. The ALB checks `GET /healthz`. The API calls SQS `GetQueueAttributes` on its ingress queue and returns 503 if that call fails. Grant the managed API task role `sqs:GetQueueAttributes` and `sqs:SendMessage` on that queue before rollout. Verify send permission with a signed delivery. `GET /livez` reports process liveness. The managed API generates its own temporary target certificate inside the container unless a certificate and key are injected. |
+| Image and API | Build for `linux/amd64` (`LEDGER_IMAGE_ARCH=amd64` in the publish helper). `api` runs the receiver and feed API over HTTPS on port 8443. The ALB checks `GET /healthz`. Capture health checks the queue and reads a registration. Use `/healthz/capture` for capture availability and `/healthz/replay` for the database read path. Grant the managed API task role `sqs:GetQueueAttributes` and `sqs:SendMessage` on that queue before rollout. Verify send permission with a signed delivery. `GET /livez` reports process liveness. The managed API generates its own temporary target certificate inside the container unless a certificate and key are injected. |
 | Collector and dispatcher | The one-shot collector needs `sqs:SendMessage` for recovery observations. The dispatcher needs `sqs:GetQueueAttributes`, `sqs:ReceiveMessage` and `sqs:DeleteMessage` on ingress. Both use the same FIFO queue as the receiver. Only the dispatcher consumes it. |
 | Database and secrets | The handoff supplies `PGHOST`, `PGPORT`, `PGDATABASE`, `PGSSLMODE=verify-full` and secret ARNs. The image includes the public RDS us-east-1 CA bundle from the [AWS trust store](https://truststore.pki.rds.amazonaws.com/us-east-1/us-east-1-bundle.pem). Populate the runtime and migration secrets with `username` and `password` for separate existing database logins (a `dsn` containing those fields is also supported). Only `migrate` reads `DATABASE_ADMIN_SECRET_ARN`. It creates or upgrades the dedicated schema and grants table access to the runtime role. `LEDGER_DB_SCHEMA` defaults to `potpie_ledger_staging`; preserve the existing schema on upgrade. |
 | Queue and bucket | Provide a FIFO `SQS_QUEUE_URL`, with automatic redrive disabled, and a separate encrypted FIFO quarantine for operators. A supplied `PAYLOAD_S3_BUCKET` identifies a bucket available for later use. Set `LEDGER_ENABLE_OVERFLOW=true` on the receiver and writer to opt in. |
@@ -285,7 +300,7 @@ For the single-source pilot, store a JSON object at `<PROVIDER_SECRET_PREFIX>/gi
 ## Release acceptance
 
 1. **Exercise delivery failures in isolation.** Run the signed callback, recovery, writer and follower integration tests against a disposable PostgreSQL database. Cover stale signatures, other workspaces and teams, duplicate deliveries, a failed queue send, a database commit followed by a failed SQS delete, and resume from SQLite after a restart.
-2. **Run the private AWS path.** Use a dedicated encrypted FIFO queue named `ledger-qa-<id>.fifo` and a scratch schema in staging RDS. Give the migration login create access and the runtime login usage on that schema. In a private task with the ledger extras installed, run `python tests/integration/ledger_provider_probe.py`. The probe checks its queue and schema names, starts the real HTTPS receiver, submits nine signed synthetic requests with the writer stopped, then starts the dispatcher. The expected result is six encrypted events, two readable by each scoped token. The script's module docstring lists its inputs. Remove the scratch resources afterwards.
+2. **Run the private AWS path.** Use a dedicated encrypted FIFO queue named `ledger-qa-<id>.fifo` and a scratch schema in staging RDS. Give the migration login create access and the runtime login usage on that schema. In a private task with the standalone ledger installed, run `python tests/integration/ledger_provider_probe.py`. The probe checks its queue and schema names, starts the real HTTPS receiver, submits nine signed synthetic requests with the writer stopped, then starts the dispatcher. The expected result is six encrypted events, two readable by each scoped token. The script's module docstring lists its inputs. Remove the scratch resources afterwards.
 3. **Verify the public subscriptions.** Activate the managed AMD64 API and dispatcher. Confirm the listener has a healthy target and the agreed staging DNS name has a trusted certificate. With the follower stopped, post one message in the test Slack channel, update one issue in the test Linear team, and merge one test GitHub PR. Record the provider delivery IDs and corresponding feed positions using metadata only. Confirm repeat delivery leaves each cursor unchanged. Restart the follower and check its SQLite inbox against all three IDs. Only the merged PR currently has a local graph projection.
 4. **Verify recovery and scale separately.** Observe two successful GitHub recovery tasks about six hours apart. For a 3,000-user rollout, measure the expected concurrent subscriptions, peak deliveries per second and payload sizes, then replay that traffic mix. Measure provider acknowledgement latency, oldest queued event, time to drain after a writer outage, PostgreSQL connections and any missing or cross-stream deliveries. The small correctness probe establishes no capacity estimate.
 
@@ -301,7 +316,7 @@ For an independent installation that uses Lambda as the writer, reuse the stagin
 4. Only a zero exit from the migration enables the upgraded services. A failed migration leaves the gate in place. Fix the cause and retry. A route that was already paused at the start stays paused until the operator restores it. Verify a real webhook, cursor advance, local replay and FIFO backlog after reopening.
 
 ```sh
-python deploy/github-ingestion/upgrade_staging.py --image "$image_digest" --runtime-role "$runtime_role" --payload-keyring-arn "$keyring_arn"
+python deploy/github-ingestion/upgrade_staging.py --image "$image_digest" --runtime-role "$runtime_role" --payload-keyring-arn "$keyring_arn" --registry-bucket "$registry_bucket" --registry-admin-role "$registry_admin_role"
 ```
 
 For the consumer, set the existing scoped `POTPIE_LEDGER_URL`, `POTPIE_LEDGER_TOKEN`, `LEDGER_POT_ID` and `LEDGER_SOURCE`. Start the Potpie daemon and use `potpie ledger progress --pot <pot> --source <source>`. One operator can grant several readers access to the same hosted feed. Set `POTPIE_LEDGER_FEED_ID` to that feed ID and `LEDGER_POT_ID` to the destination pot. The standalone `potpie ledger follow` and `potpie ledger progress` commands also accept `--feed <feed-id>`. Each feed, source and destination pot has its own SQLite cursor and ownership lock. When the feed ID defaults to the pot ID, the follower reuses its existing journal. Readers share storage only within the same authorized stream.

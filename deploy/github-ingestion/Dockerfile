@@ -2,18 +2,14 @@ FROM ghcr.io/astral-sh/uv:0.11.31 AS uv
 FROM python:3.13-slim AS build
 COPY --from=uv /uv /usr/local/bin/uv
 WORKDIR /source
-COPY uv.lock pyproject.toml ./
-COPY potpie/context-engine/pyproject.toml potpie/context-engine/
-COPY potpie/integrations/pyproject.toml potpie/integrations/
-COPY potpie/parsing/pyproject.toml potpie/parsing/
-COPY scripts/packaging/falkordblite/pyproject.toml scripts/packaging/falkordblite/
-RUN uv export --frozen --package potpie-context-engine --extra http --extra postgres --extra ledger-github --extra ledger-aws --no-dev --no-emit-workspace --format requirements-txt --output-file /tmp/requirements.txt \
-    && uv venv /opt/ledger \
-    && uv --no-config pip install --python /opt/ledger/bin/python --require-hashes -r /tmp/requirements.txt
+COPY services/event-ledger/pyproject.toml services/event-ledger/uv.lock services/event-ledger/README.md services/event-ledger/LICENSE ./
+ENV UV_PROJECT_ENVIRONMENT=/opt/ledger UV_COMPILE_BYTECODE=1
+RUN uv sync --locked --no-dev --extra lambda --no-install-project
+COPY services/event-ledger/src ./src
+RUN uv sync --locked --no-dev --extra lambda --no-editable
 FROM python:3.13-slim
 COPY --from=build /opt/ledger /opt/ledger
 WORKDIR /app
-COPY potpie/context-engine/src/event_ledger /app/event_ledger
 COPY --chmod=0444 deploy/github-ingestion/rds-us-east-1-bundle.crt /opt/ledger/rds-us-east-1-bundle.pem
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PGSSLMODE=verify-full
 ENV PGSSLROOTCERT=/opt/ledger/rds-us-east-1-bundle.pem

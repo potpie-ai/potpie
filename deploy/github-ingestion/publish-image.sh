@@ -46,10 +46,9 @@ lookup_digest() {
 
 build_context() {
     local -a inputs
-    inputs=(deploy/github-ingestion/Dockerfile deploy/github-ingestion/rds-us-east-1-bundle.crt pyproject.toml uv.lock
-        potpie/context-engine/pyproject.toml potpie/integrations/pyproject.toml
-        potpie/parsing/pyproject.toml scripts/packaging/falkordblite/pyproject.toml
-        potpie/context-engine/src/event_ledger)
+    inputs=(deploy/github-ingestion/Dockerfile deploy/github-ingestion/rds-us-east-1-bundle.crt
+        services/event-ledger/pyproject.toml services/event-ledger/uv.lock services/event-ledger/README.md
+        services/event-ledger/LICENSE services/event-ledger/src)
     if [[ -f SOURCE_REVISION ]]; then
         tar -cf - "${inputs[@]}"
     else

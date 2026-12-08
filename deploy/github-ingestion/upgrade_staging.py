@@ -67,6 +67,13 @@ def main():
         "--runtime-role",
         help="Existing restricted database login to receive the ledger table grants.",
     )
+    parser.add_argument(
+        "--registry-bucket", help="Existing private capture registration bucket."
+    )
+    parser.add_argument(
+        "--registry-admin-role",
+        help="Existing registration operator ECS task role ARN.",
+    )
     overflow = parser.add_mutually_exclusive_group()
     overflow.add_argument(
         "--with-overflow",
@@ -151,6 +158,18 @@ def main():
     ]
     if from_standard:
         params.append("KeepLegacyQueues=true")
+    for name, value, option in (
+        ("RegistrationBucketName", args.registry_bucket, "--registry-bucket"),
+        (
+            "RegistrationAdminTaskRole",
+            args.registry_admin_role,
+            "--registry-admin-role",
+        ),
+    ):
+        if value:
+            params.append(f"{name}={value}")
+        elif not existing.get(name):
+            parser.error(f"supply {option} for the first capture registry rollout")
     if args.overflow is not None:
         params.append(f"EnableOverflow={args.overflow}")
     if args.payload_keyring_arn:

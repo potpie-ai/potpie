@@ -9,6 +9,7 @@ from event_ledger.app import build_app
 from event_ledger.managed import github_id, provider, setting
 from event_ledger.provider_webhooks import linear_routes, slack_routes
 from event_ledger.receiver import github_routes
+from event_ledger.registry import configured_registry, registration_id
 from event_ledger.store import Binding, Store, connection_pool
 from event_ledger.transport import QueueTransport
 from event_ledger.writer import runtime_dsn
@@ -92,6 +93,16 @@ def create_app():
         else None
     )
     transport = QueueTransport.from_env()
+    registry = configured_registry()
+
+    def send(envelope):
+        # Signature and static route have already been checked. Read fresh state before
+        # either an overflow upload or an SQS send. A registry error propagates as 503.
+        if registry.enabled(
+            registration_id(envelope.feed_id, envelope.account_id, envelope.source_id)
+        ):
+            transport.send(envelope)
+
     dsn = runtime_dsn()
     pool = connection_pool(dsn)
     stores = [
@@ -105,11 +116,15 @@ def create_app():
         finally:
             pool.close()
 
+    def check_ingress():
+        transport.check()
+        registry.enabled(registration_id(*stores[0][1].key))
+
     app = build_app(
         *stores[0],
         token,
         other_stores=stores[1:],
-        queue_check=transport.check,
+        queue_check=check_ingress,
         lifespan=lifespan,
     )
     for name, bindings in groups.items():
@@ -117,14 +132,14 @@ def create_app():
             router = github_routes(
                 bindings,
                 setting("GITHUB_WEBHOOK_SECRET", "webhook_secret"),
-                transport.send,
+                send,
             )
         elif name == "slack":
             router = slack_routes(
                 bindings,
                 setting("SLACK_APP_ID", "app_id", name),
                 setting("SLACK_SIGNING_SECRET", "signing_secret", name),
-                transport.send,
+                send,
             )
         else:
             if os.getenv("LINEAR_SIGNING_SECRET"):
@@ -132,6 +147,6 @@ def create_app():
             else:
                 config = provider(name)
                 secret = config.get("signing_secrets") or config["signing_secret"]
-            router = linear_routes(bindings, secret, transport.send)
+            router = linear_routes(bindings, secret, send)
         app.include_router(router)
     return app

@@ -1,6 +1,8 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: Prepare a private AMD64 Event Ledger on an existing ECS, SQS and PostgreSQL installation.
 Parameters:
+  RegistrationBucketName: {Type: String, MinLength: 3, Description: Existing private S3 bucket for durable capture registrations. Exclude registrations/v1/ from expiry.}
+  RegistrationAdminTaskRole: {Type: String, Description: Existing ECS application role with GetObject and PutObject on this deployment's registration prefix.}
   ReleasePhase: {Type: String, Default: prepare, AllowedValues: [prepare, writer, serve, live]}
   OverflowBucketName: {Type: String, Default: '', Description: Existing private S3 bucket for oversized deliveries. Enables dispatcher reads.}
   WriteOverflow: {Type: String, Default: 'false', AllowedValues: ['true','false'], Description: Enable only after the dispatcher can read the bucket.}
@@ -205,6 +207,8 @@ Resources:
         Command:
         - api
         Environment:
+        - {Name: LEDGER_REGISTRY_BUCKET, Value: !Ref RegistrationBucketName}
+        - {Name: LEDGER_REGISTRY_NAMESPACE, Value: !Ref NamePrefix}
         - {Name: PGHOST, Value: !Ref DatabaseHost}
         - {Name: PGPORT, Value: !Ref DatabasePort}
         - {Name: PGDATABASE, Value: !Ref DatabaseName}
@@ -297,6 +301,8 @@ Resources:
         Command:
         - collector
         Environment:
+        - {Name: LEDGER_REGISTRY_BUCKET, Value: !Ref RegistrationBucketName}
+        - {Name: LEDGER_REGISTRY_NAMESPACE, Value: !Ref NamePrefix}
         - {Name: PGHOST, Value: !Ref DatabaseHost}
         - {Name: PGPORT, Value: !Ref DatabasePort}
         - {Name: PGDATABASE, Value: !Ref DatabaseName}
@@ -331,6 +337,7 @@ Resources:
       RuntimePlatform:
         OperatingSystemFamily: LINUX
         CpuArchitecture: X86_64
+      TaskRoleArn: !Ref RegistrationAdminTaskRole
       ExecutionRoleArn: !Ref MigrationExecutionRole
       ContainerDefinitions:
       - Name: migration
@@ -339,6 +346,8 @@ Resources:
         Command:
         - check-existing
         Environment:
+        - {Name: LEDGER_REGISTRY_BUCKET, Value: !Ref RegistrationBucketName}
+        - {Name: LEDGER_REGISTRY_NAMESPACE, Value: !Ref NamePrefix}
         - {Name: PGHOST, Value: !Ref DatabaseHost}
         - {Name: PGPORT, Value: !Ref DatabasePort}
         - {Name: PGDATABASE, Value: !Ref DatabaseName}

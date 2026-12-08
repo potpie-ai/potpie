@@ -1,6 +1,6 @@
 """Exercise the release entry points against a dedicated queue and disposable PostgreSQL schema.
 
-Requires ledger extras, SQS_QUEUE_URL ending in /ledger-qa-<id>.fifo, PGSSLROOTCERT,
+Requires the standalone ledger, SQS_QUEUE_URL ending in /ledger-qa-<id>.fifo, PGSSLROOTCERT,
 LEDGER_DB_SCHEMA=ledger_qa_<id>, QA_MIGRATION_DSN and QA_RUNTIME_DSN. Both logins
 must have access only as appropriate to that schema. All webhook fixtures are synthetic.
 """
@@ -19,6 +19,7 @@ import ssl
 import subprocess
 import sys
 import time
+from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -118,6 +119,11 @@ def main():
             db.execute("SELECT current_schema()").fetchone()[0] == schema,
             "unexpected migration schema",
         )
+        if not common.get("LEDGER_REGISTRY_BUCKET") and not common.get(
+            "LEDGER_REGISTRY_DIR"
+        ):
+            common["LEDGER_REGISTRY_DIR"] = cleanup.enter_context(TemporaryDirectory())
+        common["LEDGER_REGISTRY_NAMESPACE"] = schema
         subprocess.run(
             [*cmd, "migrate"],
             env={**common, "DATABASE_URL": dsns["MIGRATION"]},

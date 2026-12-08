@@ -300,7 +300,7 @@ def publish_page(
             )
         for event in events:
             if "schema_version" in event:
-                from event_ledger.envelope import Envelope
+                from potpie_context_engine.ledger_contract.wire import Envelope
 
                 key = event["event_id"]
                 envelope = Envelope.model_validate(

@@ -655,6 +655,10 @@ def test_shared_receiver_grants_queue_readiness_and_scoped_erasure(
         )
         tokens.append(token)
 
+    from event_ledger.registry import provision_registrations
+
+    provision_registrations([Store(store.dsn, b) for b in bindings])
+
     with TestClient(service.create_app()) as client:
 
         def post(installation, repository, kind="push", **fields):
@@ -736,7 +740,15 @@ def test_shared_receiver_grants_queue_readiness_and_scoped_erasure(
             assert db.execute(
                 "SELECT count(*) FROM ledger_delivery WHERE disposition='prior_authorization'"
             ).fetchone() == (1,)
+        with monkeypatch.context() as wrong:
+            wrong.setenv("LEDGER_REGISTRY_NAMESPACE", "wrong-registry")
+            with pytest.raises(FileNotFoundError):
+                admin.main(["erase", *flags, "--confirm-erase"])
+        assert Store(store.dsn, bindings[0]).status()
         admin.main(["erase", *flags, "--confirm-erase"])
+        before = len(queued)
+        assert post(1, 10).status_code == 204 and len(queued) == before
+        assert post(1, 11).status_code == 204 and len(queued) == before + 1
         erased = Store(store.dsn, bindings[0])
         erased.migrate()
         erased.append_delivery(Envelope.model_validate(queued[0]))

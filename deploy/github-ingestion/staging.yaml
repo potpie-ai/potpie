@@ -1,6 +1,8 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: Event Ledger ingress, durable delivery queue, PostgreSQL writer and bounded recovery.
 Parameters:
+  RegistrationBucketName: {Type: String, MinLength: 3, Description: Existing private S3 bucket for durable capture registrations. Exclude registrations/v1/ from expiry.}
+  RegistrationAdminTaskRole: {Type: String, Description: Existing ECS application role with GetObject and PutObject on this deployment's registration prefix.}
   Image: {Type: String, AllowedPattern: '.+@sha256:[a-f0-9]{64}'}
   MigrationImage: {Type: String, Default: '', AllowedPattern: '(.+@sha256:[a-f0-9]{64})?', Description: Optional migration digest for upgrading a running stack before changing its services}
   Architecture: {Type: String, Default: ARM64, AllowedValues: [ARM64, X86_64]}
@@ -87,6 +89,7 @@ Resources:
       RuntimePlatform: {CpuArchitecture: !Ref Architecture, OperatingSystemFamily: LINUX}
       Cpu: '256'
       Memory: '512'
+      TaskRoleArn: !Ref RegistrationAdminTaskRole
       ExecutionRoleArn: !Ref MigrationExecutionRole
       ContainerDefinitions:
         - Name: migrate
@@ -94,6 +97,8 @@ Resources:
           Essential: true
           Command: [migrate]
           Environment:
+            - {Name: LEDGER_REGISTRY_BUCKET, Value: !Ref RegistrationBucketName}
+            - {Name: LEDGER_REGISTRY_NAMESPACE, Value: !Ref 'AWS::StackName'}
             - {Name: LEDGER_RUNTIME_ROLE, Value: !Ref RuntimeDatabaseRole}
             - {Name: LEDGER_FEED_ID, Value: !If [HasFeedId, !Ref FeedId, !Ref PotId]}
             - {Name: LEDGER_ACCOUNT_ID, Value: !Sub 'github:${InstallationId}'}
@@ -121,6 +126,8 @@ Resources:
           Essential: true
           PortMappings: [{ContainerPort: 8443, Protocol: tcp}]
           Environment:
+            - {Name: LEDGER_REGISTRY_BUCKET, Value: !Ref RegistrationBucketName}
+            - {Name: LEDGER_REGISTRY_NAMESPACE, Value: !Ref 'AWS::StackName'}
             - {Name: LEDGER_QUEUE_URL, Value: !Ref OrderedIngress}
             - {Name: LEDGER_READER_AUTH, Value: !Ref ReaderAuth}
             - !If [UseOverflow, {Name: LEDGER_OVERFLOW_BUCKET, Value: !Ref OverflowBodies}, !Ref 'AWS::NoValue']
@@ -155,6 +162,8 @@ Resources:
           Essential: true
           Command: [recover]
           Environment:
+            - {Name: LEDGER_REGISTRY_BUCKET, Value: !Ref RegistrationBucketName}
+            - {Name: LEDGER_REGISTRY_NAMESPACE, Value: !Ref 'AWS::StackName'}
             - {Name: LEDGER_FEED_ID, Value: !If [HasFeedId, !Ref FeedId, !Ref PotId]}
             - {Name: LEDGER_ACCOUNT_ID, Value: !Sub 'github:${InstallationId}'}
             - {Name: LEDGER_SOURCE_ID, Value: !Sub 'github:${RepositoryId}'}
@@ -265,6 +274,7 @@ Resources:
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
+              - {Effect: Allow, Action: 's3:GetObject', Resource: !Sub 'arn:${AWS::Partition}:s3:::${RegistrationBucketName}/registrations/v1/${AWS::StackName}/*'}
               - {Effect: Allow, Action: 'sqs:SendMessage', Resource: !GetAtt OrderedIngress.Arn}
   ReceiverRole:
     Type: AWS::IAM::Role
@@ -277,6 +287,7 @@ Resources:
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
+              - {Effect: Allow, Action: 's3:GetObject', Resource: !Sub 'arn:${AWS::Partition}:s3:::${RegistrationBucketName}/registrations/v1/${AWS::StackName}/*'}
               - {Effect: Allow, Action: ['sqs:SendMessage', 'sqs:GetQueueAttributes'], Resource: !GetAtt OrderedIngress.Arn}
               - !If [UseOverflow, {Effect: Allow, Action: 's3:PutObject', Resource: !Sub '${OverflowBodies.Arn}/overflow/v1/*'}, !Ref 'AWS::NoValue']
   WriterRole:

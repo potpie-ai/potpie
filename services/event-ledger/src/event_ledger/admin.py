@@ -2,12 +2,14 @@
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 
 from psycopg import sql
 
 from event_ledger.managed import database_dsn
+from event_ledger.registry import configured_registry, registration_id, stop_capture
 from event_ledger.store import Binding, Store
 
 
@@ -18,6 +20,13 @@ def admin_dsn():
 
 
 def run(args):
+    key = registration_id(args.feed, args.account, args.source)
+    if args.action in {"stop-capture", "capture-status"}:
+        registry = configured_registry()
+        if args.action == "stop-capture":
+            stop_capture(registry, key)
+        print(json.dumps({"capture_enabled": registry.enabled(key)}))
+        return
     store = Store(admin_dsn(), Binding(args.feed, args.account, args.source))
     with store.connect() as db:
         row = db.execute(
@@ -27,6 +36,7 @@ def run(args):
         if not row:
             raise ValueError("unknown binding")
         if args.action == "erase":
+            stop_capture(configured_registry(), key)
             # Keep a disabled binding as a fence against already-queued and retried deliveries.
             db.execute(
                 "UPDATE ledger_binding SET active=false, erased_at=COALESCE(erased_at,now()), recovery_state=NULL, grant_version=grant_version+1 WHERE (pot,account_id,source_id)=(%s,%s,%s)",
@@ -96,7 +106,15 @@ def run(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
-    for name in ("issue", "revoke", "resume", "expire", "erase"):
+    for name in (
+        "issue",
+        "revoke",
+        "resume",
+        "expire",
+        "erase",
+        "stop-capture",
+        "capture-status",
+    ):
         command = actions.add_parser(name)
         for field in ("feed", "account", "source"):
             command.add_argument("--" + field, required=True)
@@ -106,9 +124,9 @@ def main(argv=None):
             command.add_argument(
                 "--confirm-reauthorized", required=True, action="store_true"
             )
-        elif name != "erase":
+        elif name in {"issue", "revoke"}:
             command.add_argument("--reader", required=True)
-        else:
+        elif name == "erase":
             command.add_argument(
                 "--confirm-erase",
                 required=True,

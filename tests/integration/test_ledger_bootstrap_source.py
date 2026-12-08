@@ -93,6 +93,10 @@ def test_upgrade_gates_priority_one_and_enables_consumers_after_migration(
             digest,
             "--runtime-role",
             "ledger_reader",
+            "--registry-bucket",
+            "private-capture",
+            "--registry-admin-role",
+            "arn:aws:iam::000000000000:role/registry",
             *(["--apply"] if mode != "preview" else []),
         ],
     )

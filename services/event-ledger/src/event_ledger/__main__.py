@@ -9,6 +9,11 @@ from pathlib import Path
 import uvicorn
 from psycopg.conninfo import conninfo_to_dict
 
+from event_ledger.registry import (
+    configured_registry,
+    provision_registrations,
+    registration_id,
+)
 from event_ledger.managed import database_dsn, database_schema, setting
 from event_ledger.service import bindings_for, configured_stores, enabled_providers
 
@@ -76,6 +81,7 @@ def main():
                 stores = configured_stores()
                 options = {"runtime_role": os.getenv("LEDGER_RUNTIME_ROLE") or None}
             stores[0].migrate(other_keys=[s.key for s in stores[1:]], **options)
+            provision_registrations(stores)
             return
         if args.command == "dispatcher":
             from event_ledger.dispatcher import run as dispatch
@@ -92,9 +98,16 @@ def main():
             from event_ledger.writer import runtime_dsn
 
             send = QueueTransport.from_env().send
+            registry = configured_registry()
             failed = 0
             for binding in bindings_for("github"):
                 try:
+                    if not registry.enabled(
+                        registration_id(
+                            binding.feed_id, binding.account, binding.source
+                        )
+                    ):
+                        continue
                     run(
                         binding,
                         Store(runtime_dsn(), binding),
@@ -120,12 +133,12 @@ def main():
         uvicorn.run(
             "event_ledger.service:create_app",
             factory=True,
-            host="0.0.0.0",
+            host="0.0.0.0",  # noqa: S104 -- private ECS target
             port=8443,
             ssl_certfile=str(cert),
             ssl_keyfile=str(key),
             access_log=False,
-        )  # noqa: S104 -- ECS task target
+        )
 
 
 if __name__ == "__main__":

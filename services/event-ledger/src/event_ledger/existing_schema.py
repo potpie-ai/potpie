@@ -6,6 +6,7 @@ import os
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
+from event_ledger.registry import provision_registrations
 from event_ledger.managed import database_schema
 from event_ledger.service import configured_stores
 from event_ledger.store import grant_runtime_tables
@@ -89,3 +90,4 @@ def run(*, apply):
         if sealed != (True,):
             raise RuntimeError("ledger encryption constraint is unverified")
         grant_runtime_tables(db, sql.Identifier(role))
+    provision_registrations(stores)

@@ -6,9 +6,8 @@ on:
       - '.github/workflows/ledger-image.yml'
       - 'deploy/github-ingestion/Dockerfile'
       - 'deploy/github-ingestion/rds-us-east-1-bundle.crt'
-      - 'potpie/context-engine/src/event_ledger/**'
-      - '**/pyproject.toml'
-      - 'uv.lock'
+      - 'services/event-ledger/**'
+      - 'potpie/context-engine/src/potpie_context_engine/ledger_contract/**'
 
 permissions:
   contents: read
@@ -22,6 +21,22 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - uses: astral-sh/setup-uv@v4
+        with:
+          version: "0.11.31"
+      - name: Install the standalone server from its own source distribution
+        run: |
+          for file in wire.py github_signature.py; do
+            cmp "services/event-ledger/src/event_ledger/$file" "potpie/context-engine/src/potpie_context_engine/ledger_contract/$file"
+          done
+          cp -R services/event-ledger "$RUNNER_TEMP/standalone"
+          cd "$RUNNER_TEMP/standalone"
+          uv lock --check
+          uv build --python 3.13
+          uv sync --python 3.13 --locked --no-install-project
+          uv pip install --no-deps dist/*.whl
+          .venv/bin/event-ledger --help
+          .venv/bin/python -I -c 'from importlib.util import find_spec; from event_ledger import service; assert all(find_spec(p) is None for p in ("potpie","potpie_context_engine","potpie_parsing","falkordblite"))'
       - name: Build the managed ECS runtime
         run: |
           docker build --platform linux/amd64 --file deploy/github-ingestion/Dockerfile --tag ledger-smoke .
@@ -45,7 +60,7 @@ jobs:
             -e LEDGER_TLS_CERT_PEM -e LEDGER_TLS_KEY_PEM \
             -e LEDGER_FEED_ID=smoke -e LEDGER_ACCOUNT_ID=github:1 -e LEDGER_SOURCE_ID=github:2 \
             -e LEDGER_READ_TOKEN -e GITHUB_WEBHOOK_SECRET \
-            -e DATABASE_URL=postgresql://localhost/ledger -e AWS_DEFAULT_REGION=us-east-1 \
+            -e LEDGER_REGISTRY_BUCKET=smoke-registry -e DATABASE_URL=postgresql://localhost/ledger -e AWS_DEFAULT_REGION=us-east-1 \
             -e AWS_EC2_METADATA_DISABLED=true -e SQS_QUEUE_URL=http://localhost/queue.fifo ledger-smoke api
           for _ in {1..20}; do
             if docker exec ledger-api /opt/ledger/bin/python -c 'import os, ssl, urllib.request; c=ssl.create_default_context(cadata=os.environ["LEDGER_TLS_CERT_PEM"]); assert urllib.request.urlopen("https://localhost:8443/livez", context=c, timeout=2).status == 200' 2>/dev/null; then

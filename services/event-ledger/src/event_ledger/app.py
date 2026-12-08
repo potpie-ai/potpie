@@ -46,13 +46,22 @@ def build_app(
         return {"live": True}
 
     @app.get("/healthz")
+    @app.get("/healthz/capture")
     def ready():
         try:
             if queue_check is None:
                 raise RuntimeError("queue check unavailable")
             queue_check()
         except Exception:
-            raise HTTPException(503, "ingress queue unavailable") from None
+            raise HTTPException(503, "capture unavailable") from None
+        return {"ready": True}
+
+    @app.get("/healthz/replay")
+    def replay_ready():
+        try:
+            store.status()
+        except Exception:
+            raise HTTPException(503, "replay unavailable") from None
         return {"ready": True}
 
     @app.get("/v1/feeds")

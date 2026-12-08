@@ -30,7 +30,7 @@ def test_revocations_from_an_older_ledger_keep_only_metadata_locally(tmp_path):
     from contextlib import closing
     import json
 
-    from event_ledger.envelope import Envelope
+    from potpie_context_engine.ledger_contract.wire import Envelope
     from potpie.runtime.ledger_follow import merge_from_envelope, publish_page
 
     record = Envelope(
@@ -277,7 +277,7 @@ def test_slack_deliveries_reset_cli_poll_interval(tmp_path, monkeypatch):
     import time
     import typer
     from typer.testing import CliRunner
-    from event_ledger.envelope import Envelope
+    from potpie_context_engine.ledger_contract.wire import Envelope
     from potpie.cli.commands import _common, ledger
 
     waits = []
@@ -477,7 +477,7 @@ def test_terminal_plan_replacement_survives_lost_proposal_response(
 
 def test_raw_deliveries_survive_restart_without_blocking_unsupported_events(tmp_path):
     import json
-    from event_ledger.envelope import Envelope
+    from potpie_context_engine.ledger_contract.wire import Envelope
     from potpie.runtime.ledger_follow import publish_page
 
     path = tmp_path / "journal"

@@ -228,7 +228,7 @@ jobs:
           "$RUNNER_TEMP/root-tests/bin/python" scripts/test_distributions.py \
             --artifacts artifacts --commit "$GITHUB_SHA" --target linux-x86_64 --profile full --install-only
           engine_wheels=(artifacts/distributions/engine/*.whl)
-          "$RUNNER_TEMP/root-tests/bin/python" -m pip install pytest pytest-asyncio build hatchling packaging "${engine_wheels[0]}[ledger-aws,ledger-github,postgres]"
+          "$RUNNER_TEMP/root-tests/bin/python" -m pip install pytest pytest-asyncio build hatchling packaging "${engine_wheels[0]}[postgres]" ./services/event-ledger
       - name: Enable certificate-verified connections to the test ledger
         env:
           POSTGRES_CONTAINER: ${{ job.services.ledger-postgres.id }}
