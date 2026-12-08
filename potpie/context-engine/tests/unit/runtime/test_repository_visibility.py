@@ -403,6 +403,7 @@ class _AsyncOnlyPlans:
 
     def __init__(self, inner) -> None:
         self._inner = inner
+        self.lists = 0
 
     async def reserve_idempotency_async(self, **kwargs):
         return self._inner.reserve_idempotency(**kwargs)
@@ -417,6 +418,7 @@ class _AsyncOnlyPlans:
         return self._inner.compare_and_set(**kwargs)
 
     async def list_async(self, **kwargs):
+        self.lists += 1
         return self._inner.list(**kwargs)
 
 
@@ -457,11 +459,13 @@ async def test_hidden_history_reads_async_only_host_stores(tmp_path):
     mirror = LocalCommitMirror(tmp_path / "commits.sqlite")
     host = _Host(mirror)
     host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
-    host.write(REPO_B, "service:b")
+    for key in ("service:b", "service:c", "service:d"):
+        host.write(REPO_B, key)
     backend, plans, inbox = host.stores
+    plans = _AsyncOnlyPlans(plans)
     served = build_graph_runtime(
         _AsyncOnlyClaimsBackend(backend),
-        _AsyncOnlyPlans(plans),
+        plans,
         inbox,
         hidden_repositories=lambda pot_id: ["github.com/other/repo"],
         commit_mirror=mirror,
@@ -469,11 +473,14 @@ async def test_hidden_history_reads_async_only_host_stores(tmp_path):
     )
 
     page = await served.commit_service.commits_async(pot_id=POT)
-    assert page["ok"] and len(page["headers"]) == 1, page
+    assert page["ok"] and len(page["headers"]) == 3, page
+    # The page's commits are matched to their plans in one store read.
+    assert plans.lists == 1
     detail = await served.commit_service.commit_show_async(
         page["headers"][0]["commit_id"], pot_id=POT
     )
     assert detail["ok"], detail
+    assert plans.lists == 2
 
 
 def test_a_rejected_proposal_is_hidden_with_its_repository():

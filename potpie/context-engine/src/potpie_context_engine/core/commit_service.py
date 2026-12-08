@@ -120,14 +120,20 @@ class GraphCommitService:
         if not hidden or self.claim_query is None:
             return None
         claim_query, plan_store = self.claim_query, self.plan_store
+        # Each plan's repository by its mutation, read once per call.
+        sources: dict[str, set[str | None]] | None = None
 
         def redact(receipt: CommitReceipt) -> CommitReceipt | None:
-            plans = (
-                plan_store.list(pot_id=pot_id, mutation_id=receipt.commit_id)
-                if plan_store is not None
-                else ()
-            )
-            if any(plan.source_repository in hidden for plan in plans):
+            nonlocal sources
+            if sources is None:
+                sources = {}
+                for plan in plan_store.list(pot_id=pot_id) if plan_store else ():
+                    if plan.mutation_id:
+                        sources.setdefault(plan.mutation_id, set()).add(
+                            plan.source_repository
+                        )
+            plans = sources.get(receipt.commit_id, set())
+            if any(source in hidden for source in plans):
                 return None
             return visible_receipt(
                 receipt, hidden=hidden, query=claim_query, planned=bool(plans)
