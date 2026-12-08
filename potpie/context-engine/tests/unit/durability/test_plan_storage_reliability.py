@@ -319,17 +319,23 @@ def test_stored_plan_with_a_duplicated_key_is_invalid(tmp_path):
 
 
 def test_every_connection_requests_full_sync(tmp_path, monkeypatch):
-    statements = []
+    connections = []
     connect = sqlite3.connect
 
     def tracing(*args, **kwargs):
         conn = connect(*args, **kwargs)
-        conn.set_trace_callback(statements.append)
+        connections.append([])
+        conn.set_trace_callback(connections[-1].append)
         return conn
 
-    store = LocalSqliteGraphPlanStore(tmp_path)
-    store.list(pot_id="p")
     monkeypatch.setattr(sqlite3, "connect", tracing)
+    store = LocalSqliteGraphPlanStore(tmp_path)
+    # The first connection creates the store and persists this reservation.
+    _proposal(store)
     store.list(pot_id="p")
-    store.list(pot_id="p")
-    assert statements.count("PRAGMA synchronous=FULL") == 2
+    assert len(connections) > 1
+    for statements in connections:
+        first_transaction = next(
+            index for index, sql in enumerate(statements) if sql.startswith("BEGIN")
+        )
+        assert "PRAGMA synchronous=FULL" in statements[:first_transaction]
