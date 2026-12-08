@@ -37,6 +37,8 @@ from potpie.runtime.commit_access import (
     commit_access_for,
     current_commit_actor,
     scoped_hidden_repositories,
+    scoped_hidden_source_ids,
+    scoped_source_id,
     scoped_source_repository,
 )
 from potpie.runtime.request_policy import RemoteRequestPolicy
@@ -677,12 +679,20 @@ def test_scope_names_source_and_hidden_repositories_for_its_own_pot_only():
         attributes={
             "source_repository": "github.com/acme/a",
             "hidden_repositories": ["github.com/acme/b"],
+            "source_id": 7,
+            "hidden_source_ids": [8, 9],
         },
     )
     assert scoped_source_repository("pot_a") is None
     assert scoped_hidden_repositories("pot_a") == frozenset()
+    assert scoped_source_id("pot_a") is None
+    assert scoped_hidden_source_ids("pot_a") == frozenset()
     with authorization_scope(scope):
         assert scoped_source_repository("pot_a") == "github.com/acme/a"
         assert scoped_hidden_repositories("pot_a") == {"github.com/acme/b"}
+        assert scoped_source_id("pot_a") == 7
+        assert scoped_hidden_source_ids("pot_a") == {8, 9}
         assert scoped_source_repository("pot_b") is None
         assert scoped_hidden_repositories("pot_b") == frozenset()
+        assert scoped_source_id("pot_b") is None
+        assert scoped_hidden_source_ids("pot_b") == frozenset()

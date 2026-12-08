@@ -23,6 +23,7 @@ class MutationWorkflow(Protocol):
     default_plan_ttl_seconds: int
     commit_claim_timeout_seconds: int
     source_repository: Callable[[str], str | None] | None
+    source_id: Callable[[str], int | None] | None
 
     def verify_commit(
         self, plan_id: str, *, pot_id: str

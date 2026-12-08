@@ -6,7 +6,7 @@ import hashlib
 import logging
 import uuid
 from collections import defaultdict
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
@@ -93,7 +93,8 @@ from .mutation_execution_service import (
     verify_commit as verify_committed_mutation,
 )
 from .mutation_preparation import propose_mutation
-from .repository_visibility import hidden_for_read
+from .ports.claim_query import HiddenSources
+from .repository_visibility import hidden_for_read, plan_hidden
 from .mutation_state import (
     _claim_keys_from_record,
     _dedupe_claim_rows,
@@ -168,11 +169,13 @@ class GraphWorkbenchService(GraphCommitSurface):
         default_plan_ttl_seconds: int | None = None,
         commit_claim_timeout_seconds: int = _DEFAULT_COMMIT_CLAIM_TIMEOUT_SECONDS,
         source_repository: Callable[[str], str | None] | None = None,
-        hidden_repositories: Callable[[str], Collection[str]] | None = None,
+        source_id: Callable[[str], int | None] | None = None,
+        hidden_sources: Callable[[str], HiddenSources] | None = None,
     ) -> None:
         self.backend = backend
         self.source_repository = source_repository
-        self.hidden_repositories = hidden_repositories
+        self.source_id = source_id
+        self.hidden_sources = hidden_sources
         self.plan_store = plan_store
         self.inbox_store = inbox_store
         self.definition = definition
@@ -284,7 +287,7 @@ class GraphWorkbenchService(GraphCommitSurface):
             until=until,
             limit=max(1, min(int(limit or 50), 500)),
         )
-        hidden = hidden_for_read(self.hidden_repositories, pot_id)
+        hidden = hidden_for_read(self.hidden_sources, pot_id)
         fetch = request.limit
         while True:
             found = self.plan_store.list(
@@ -299,7 +302,7 @@ class GraphWorkbenchService(GraphCommitSurface):
                 record
                 for record in found
                 if _record_matches_history_filter(record, request)
-                and record.source_repository not in hidden
+                and not plan_hidden(hidden, record.source_id, record.source_repository)
             )
             # Hidden plans do not count toward the limit: read further back.
             if not hidden or len(records) >= request.limit or len(found) < fetch:

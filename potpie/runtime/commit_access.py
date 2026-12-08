@@ -194,6 +194,40 @@ def scoped_hidden_repositories(pot_id: str) -> frozenset[str]:
     return frozenset(str(repository) for repository in hidden)
 
 
+def scoped_source_id(pot_id: str) -> int | None:
+    """The source id the running operation writes from in ``pot_id``, if any.
+
+    The ``source_id`` callback for an embedding host's graph runtime, read
+    from the scope's ``source_id`` attribute.
+    """
+
+    scope = _SCOPE.get()
+    if scope is None or scope.context.value != pot_id:
+        return None
+    source_id = scope.attributes.get("source_id")
+    if isinstance(source_id, bool) or not isinstance(source_id, int):
+        return None
+    return source_id
+
+
+def scoped_hidden_source_ids(pot_id: str) -> frozenset[int]:
+    """The source ids the running operation's scope hides in ``pot_id``.
+
+    The ``hidden_source_ids`` callback for an embedding host's graph runtime,
+    read from the scope's ``hidden_source_ids`` attribute; a scope for another
+    pot, or no scope, hides nothing here. The engine rejects ids that are not
+    positive integers.
+    """
+
+    scope = _SCOPE.get()
+    if scope is None or scope.context.value != pot_id:
+        return frozenset()
+    hidden = scope.attributes.get("hidden_source_ids")
+    if not isinstance(hidden, (set, frozenset, list, tuple)):
+        return frozenset()
+    return frozenset(hidden)
+
+
 def local_commit_actor() -> str:
     return LOCAL_COMMIT_ACTOR
 
@@ -237,6 +271,8 @@ __all__ = [
     "authorize_local_commit",
     "authorize_scoped_commit",
     "scoped_hidden_repositories",
+    "scoped_hidden_source_ids",
+    "scoped_source_id",
     "scoped_source_repository",
     "commit_access_for",
     "commit_grant",

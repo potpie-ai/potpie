@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -36,10 +36,11 @@ from potpie_context_engine.core.ports.graph.preview_store import (
 )
 
 
-from potpie_context_engine.core.ports.claim_query import ClaimQueryPort
+from potpie_context_engine.core.ports.claim_query import ClaimQueryPort, HiddenSources
 from potpie_context_engine.core.ports.graph.plan_store import GraphPlanStorePort
 from potpie_context_engine.core.repository_visibility import (
     hidden_for_read,
+    plan_hidden,
     visible_receipt,
     visible_restore,
 )
@@ -99,14 +100,14 @@ class GraphCommitService:
         authorize: Callable[[str, str], Awaitable[object]],
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         claim_query: ClaimQueryPort | None = None,
-        hidden_repositories: Callable[[str], Collection[str]] | None = None,
+        hidden_sources: Callable[[str], HiddenSources] | None = None,
         plan_store: GraphPlanStorePort | None = None,
         plan_ttl: timedelta = timedelta(hours=1),
     ):
         self.claim_query = claim_query
         self.plan_store = plan_store
         self.plan_ttl = plan_ttl
-        self.hidden_repositories = hidden_repositories
+        self.hidden_sources = hidden_sources
         self.journal = journal
         self.mirror = mirror
         self.previews = previews
@@ -118,11 +119,11 @@ class GraphCommitService:
     def _redact(self, pot_id: str) -> Redact | None:
         """History leaves out changes to elements hidden for this read.
 
-        A commit made for a hidden repository shows nothing, whatever else
-        knows the elements it changed. Its repository is the one stored on
-        the plan it applied; a commit is identified by that plan's mutation.
+        A commit made for a hidden source shows nothing, whatever else knows
+        the elements it changed. Its source is the one stored on the plan it
+        applied; a commit is identified by that plan's mutation.
         """
-        hidden = hidden_for_read(self.hidden_repositories, pot_id)
+        hidden = hidden_for_read(self.hidden_sources, pot_id)
         if not hidden or self.claim_query is None:
             return None
         claim_query, plan_store = self.claim_query, self.plan_store
@@ -131,7 +132,7 @@ class GraphCommitService:
         # A commit whose plan lies outside it (a longer-lived plan, or no
         # plan at all) is looked up alone by its mutation.
         before = self.plan_ttl + _CLOCK_SKEW
-        sources: dict[str, set[str | None]] = {}
+        sources: dict[str, set[tuple[int | None, str | None]]] = {}
         covered: list[datetime] = []  # [earliest, latest] read so far
 
         def read(**window: Any) -> None:
@@ -140,7 +141,7 @@ class GraphCommitService:
             for plan in plan_store.list(pot_id=pot_id, **window):
                 if plan.mutation_id:
                     sources.setdefault(plan.mutation_id, set()).add(
-                        plan.source_repository
+                        (plan.source_id, plan.source_repository)
                     )
 
         def redact(receipt: CommitReceipt) -> CommitReceipt | None:
@@ -164,7 +165,7 @@ class GraphCommitService:
                 read(mutation_id=receipt.commit_id)
                 sources.setdefault(receipt.commit_id, set())
             plans = sources.get(receipt.commit_id, set())
-            if any(source in hidden for source in plans):
+            if any(plan_hidden(hidden, *source) for source in plans):
                 return None
             return visible_receipt(
                 receipt, hidden=hidden, query=claim_query, planned=bool(plans)
@@ -341,7 +342,7 @@ class GraphCommitService:
             changes = visible_restore(
                 (*semantic, *audit),
                 plan.records,
-                hidden=hidden_for_read(self.hidden_repositories, pot_id),
+                hidden=hidden_for_read(self.hidden_sources, pot_id),
             )
             page = changes[: min(100, state.limits.max_detail_records)]
             result = {

@@ -22,6 +22,7 @@ from typing import Any
 from potpie_context_engine.core.ports.claim_query import (
     ClaimQueryFilter,
     ClaimQueryPort,
+    HiddenSources,
 )
 from potpie_context_engine.core.ports.graph.inspection import (
     GraphEdge,
@@ -29,6 +30,11 @@ from potpie_context_engine.core.ports.graph.inspection import (
     GraphSlice,
 )
 
+from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
+    hidden_params,
+    visible_cypher,
+    visible_only,
+)
 from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
     _records_from_result,
     build_falkordb_graph,
@@ -102,7 +108,13 @@ def _clean_props(props: Any) -> dict[str, Any]:
 
 
 class FalkorDBInspection:
-    """:class:`GraphInspectionPort` over canonical ``:RELATES_TO`` edges in FalkorDB."""
+    """:class:`GraphInspectionPort` over canonical ``:RELATES_TO`` edges in FalkorDB.
+
+    Given ``hidden`` sources, every query leaves out the nodes and edges known
+    only from them, and edges whose endpoints are hidden.
+    """
+
+    hides_in_query = True
 
     def __init__(
         self,
@@ -132,15 +144,25 @@ class FalkorDBInspection:
             )
         return self._graph
 
-    def _query(self, cypher: str, params: Mapping[str, Any]) -> list[dict[str, Any]]:
-        return _records_from_result(
-            self._get_graph().query(cypher, params=dict(params))
-        )
+    def _query(
+        self,
+        cypher: str,
+        params: Mapping[str, Any],
+        hidden: HiddenSources | None = None,
+        *elements: str,
+    ) -> list[dict[str, Any]]:
+        params = dict(params)
+        if hidden:
+            params.update(hidden_params(hidden))
+            cypher = visible_only(cypher, *elements)
+        return _records_from_result(self._get_graph().query(cypher, params=params))
 
-    def _hydrate_nodes(self, pot_id: str, keys: list[str]) -> tuple[GraphNode, ...]:
+    def _hydrate_nodes(
+        self, pot_id: str, keys: list[str], hidden: HiddenSources | None = None
+    ) -> tuple[GraphNode, ...]:
         if not keys:
             return ()
-        recs = self._query(_HYDRATE_CYPHER, {"gid": pot_id, "keys": keys})
+        recs = self._query(_HYDRATE_CYPHER, {"gid": pot_id, "keys": keys}, hidden, "e")
         return tuple(
             GraphNode(
                 key=rec["key"],
@@ -159,6 +181,7 @@ class FalkorDBInspection:
         direction: str = "both",
         predicates: tuple[str, ...] = (),
         limit: int | None = None,
+        hidden: HiddenSources | None = None,
     ) -> GraphSlice:
         depth = max(1, min(int(depth), _MAX_DEPTH))
         max_edges = (
@@ -177,6 +200,10 @@ class FalkorDBInspection:
             recs = self._query(
                 _INCIDENT_CYPHER,
                 {"gid": pot_id, "frontier": list(frontier), "include_invalid": False},
+                hidden,
+                "r",
+                "a",
+                "b",
             )
             new: set[str] = set()
             for rec in recs:
@@ -213,7 +240,7 @@ class FalkorDBInspection:
                 break
             visited |= new
             frontier = new
-        nodes = self._hydrate_nodes(pot_id, list(visited)[:_MAX_NODES])
+        nodes = self._hydrate_nodes(pot_id, list(visited)[:_MAX_NODES], hidden)
         return GraphSlice(
             pot_id=pot_id,
             nodes=nodes,
@@ -221,11 +248,21 @@ class FalkorDBInspection:
             truncated=truncated or len(visited) > _MAX_NODES,
         )
 
-    def slice(self, *, pot_id: str, filter_: ClaimQueryFilter) -> GraphSlice:
+    def slice(
+        self,
+        *,
+        pot_id: str,
+        filter_: ClaimQueryFilter,
+        hidden: HiddenSources | None = None,
+    ) -> GraphSlice:
         if self._claim_query is not None and self._requires_filtered_slice(filter_):
-            return self._filtered_slice(pot_id=pot_id, filter_=filter_)
+            return self._filtered_slice(
+                pot_id=pot_id, filter_=replace(filter_, hidden=hidden or None)
+            )
         preds = list(filter_.predicate_in) or None
-        node_recs = self._query(_NODES_CYPHER, {"gid": pot_id, "limit": _MAX_NODES + 1})
+        node_recs = self._query(
+            _NODES_CYPHER, {"gid": pot_id, "limit": _MAX_NODES + 1}, hidden, "e"
+        )
         edge_recs = self._query(
             _EDGES_CYPHER,
             {
@@ -234,6 +271,10 @@ class FalkorDBInspection:
                 "include_invalid": bool(filter_.include_invalidated),
                 "limit": _MAX_EDGES + 1,
             },
+            hidden,
+            "r",
+            "a",
+            "b",
         )
         nodes = tuple(
             GraphNode(
@@ -275,9 +316,18 @@ class FalkorDBInspection:
         if truncated and requested_limit is not None:
             rows = rows[:requested_limit]
         node_keys = {k for row in rows for k in (row.subject_key, row.object_key)}
+        nodes = self._hydrate_nodes(pot_id, sorted(node_keys), filter_.hidden)
+        if filter_.hidden:
+            # A claim between hidden entities is no edge the caller may see.
+            shown = {node.key for node in nodes}
+            rows = [
+                row
+                for row in rows
+                if row.subject_key in shown and row.object_key in shown
+            ]
         return GraphSlice(
             pot_id=pot_id,
-            nodes=self._hydrate_nodes(pot_id, sorted(node_keys)),
+            nodes=nodes,
             edges=tuple(
                 GraphEdge(
                     predicate=row.predicate,
@@ -313,31 +363,52 @@ class FalkorDBInspection:
         )
 
     def labels(
-        self, *, pot_id: str, entity_keys: Iterable[str]
+        self,
+        *,
+        pot_id: str,
+        entity_keys: Iterable[str],
+        hidden: HiddenSources | None = None,
     ) -> Mapping[str, tuple[str, ...]]:
         keys = list(entity_keys)
         if not keys:
             return {}
-        recs = self._query(_HYDRATE_CYPHER, {"gid": pot_id, "keys": keys})
+        recs = self._query(_HYDRATE_CYPHER, {"gid": pot_id, "keys": keys}, hidden, "e")
         return {
             rec["key"]: tuple(lbl for lbl in (rec.get("labels") or [])) for rec in recs
         }
 
     def path(
-        self, *, pot_id: str, from_key: str, to_key: str, max_depth: int = 4
+        self,
+        *,
+        pot_id: str,
+        from_key: str,
+        to_key: str,
+        max_depth: int = 4,
+        hidden: HiddenSources | None = None,
     ) -> GraphSlice:
         max_depth = max(1, min(int(max_depth), _MAX_DEPTH))
+        # A path with a hidden step is no path the caller may see.
+        visible = (
+            f"AND all(n IN nodes(p) WHERE {visible_cypher('n')}) "
+            f"AND all(r IN relationships(p) WHERE {visible_cypher('r')}) "
+            if hidden
+            else ""
+        )
         cypher = (
             "MATCH (a:Entity {group_id: $gid}), (b:Entity {group_id: $gid}), "
             f"p = shortestPath((a)-[:RELATES_TO*1..{max_depth}]-(b)) "
             "WHERE a.entity_key = $from AND b.entity_key = $to AND coalesce(a.retired,false)=false AND coalesce(b.retired,false)=false "
             "AND all(n IN nodes(p) WHERE coalesce(n.retired,false)=false) "
             "AND all(r IN relationships(p) WHERE coalesce(r.retired,false)=false AND r.invalid_at IS NULL) "
+            f"{visible}"
             "RETURN [n IN nodes(p) | n.entity_key] AS keys, "
             "[r IN relationships(p) | [startNode(r).entity_key, r.name, endNode(r).entity_key]] AS rels "
             "LIMIT 1"
         )
-        recs = self._query(cypher, {"gid": pot_id, "from": from_key, "to": to_key})
+        params = {"gid": pot_id, "from": from_key, "to": to_key}
+        if hidden:
+            params.update(hidden_params(hidden))
+        recs = self._query(cypher, params)
         if not recs:
             return GraphSlice(pot_id=pot_id, nodes=(), edges=())
         rec = recs[0]

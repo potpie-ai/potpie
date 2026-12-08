@@ -1,15 +1,17 @@
-"""Which repositories an element came from, and hiding the ones a host names.
+"""Which sources an element came from, and hiding the ones a host names.
 
-A host that fills a pot from repositories can lose the right to read one of
-them. It then names that repository as hidden for a request, and the read
-surface leaves out what is known only from hidden repositories. The engine
-stores no hiding decision: it records, on every node and claim, the list of
-repositories that contributed to it, and applies the host's answer on read.
+A host that fills a pot from repositories, or other sources, can lose the
+right to read one of them. It then names that source as hidden for a request,
+and the read surface leaves out what is known only from hidden sources. The
+engine stores no hiding decision: it records, on every node and claim, the
+sources that contributed to it, and applies the host's answer on read.
 
-An element is hidden only when every source it names is a hidden repository.
-Something also known from a visible repository stays visible, and so does
-something a write tied to no repository touched, or that was stored before
-repositories were recorded.
+A source is recorded two ways: as an opaque integer id the host assigns
+(``prov_sources``) and as a normalized repository name (``prov_repositories``).
+An element is hidden only when every source it records, by id and by name, is
+hidden. Something also known from a visible source stays visible, and so does
+something a write tied to no source touched, or that was stored before sources
+were recorded.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from .graph_journal import CommitReceipt, FieldValue, RecordChange
 from .ports.claim_query import (
     ClaimQueryFilter,
     ClaimQueryPort,
+    HiddenSources,
     entity_properties_many,
 )
 from .reconciliation import MutationBatch
@@ -33,29 +36,64 @@ from .repository_identity import normalize_repo_ref
 #: The stored list of contributing repositories, each ``host/owner/repo``.
 REPOSITORIES_PROPERTY = "prov_repositories"
 
-#: Recorded for a write the host ties to no repository (a person's own note,
+#: The stored list of contributing source ids, as the host assigned them.
+SOURCES_PROPERTY = "prov_sources"
+
+#: Recorded for a write the host ties to no source (a person's own note,
 #: say). It is never a hidden repository, so what carries it is never hidden.
 #: Upper case, so no normalized repository can equal it.
 NO_REPOSITORY = "NONE"
 
+#: The most source ids a host may hide for one read.
+MAX_HIDDEN_SOURCES = 10_000
+
 #: Stands in for a previous value a reader may not see.
 WITHHELD = FieldValue(True, "[redacted]")
+
+_PROVENANCE_PATHS = (
+    ("properties", REPOSITORIES_PROPERTY),
+    ("properties", SOURCES_PROPERTY),
+)
 
 _WRITING: ContextVar[bool] = ContextVar("potpie_repository_write", default=False)
 
 
-def repositories_of(properties: Mapping[str, Any] | None) -> tuple[str, ...]:
-    """The repositories stored on one element's properties."""
-    value = (properties or {}).get(REPOSITORIES_PROPERTY)
+def _stored_list(properties: Mapping[str, Any] | None, name: str) -> list:
+    value = (properties or {}).get(name)
     if isinstance(value, str):
         # Some backends keep a list property as its JSON text.
         try:
             value = json.loads(value)
         except ValueError:
-            return ()
-    if not isinstance(value, (list, tuple)):
-        return ()
-    return tuple(item for item in value if isinstance(item, str) and item)
+            return []
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
+def repositories_of(properties: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """The repositories stored on one element's properties."""
+    return tuple(
+        item
+        for item in _stored_list(properties, REPOSITORIES_PROPERTY)
+        if isinstance(item, str) and item
+    )
+
+
+def sources_of(properties: Mapping[str, Any] | None) -> tuple[int, ...]:
+    """The source ids stored on one element's properties."""
+    return tuple(
+        item
+        for item in _stored_list(properties, SOURCES_PROPERTY)
+        if isinstance(item, int) and not isinstance(item, bool)
+    )
+
+
+def checked_source_id(value: Any) -> int | None:
+    """A host's source id: ``None`` or a positive integer, else an error."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"a source id must be a positive integer, not {value!r}")
+    return value
 
 
 def merge_repositories(*groups: Iterable[str | None]) -> list[str]:
@@ -70,35 +108,36 @@ def merge_repositories(*groups: Iterable[str | None]) -> list[str]:
     return sorted(merged)
 
 
-def record_repositories(
+def record_sources(
     batch: MutationBatch,
     *,
     pot_id: str,
-    source: Callable[[str], str | None] | None,
+    repository: Callable[[str], str | None] | None,
+    source_id: Callable[[str], int | None] | None,
     query: ClaimQueryPort,
 ) -> None:
-    """Set each written element's repositories: those it has plus this write's.
+    """Set each written element's sources: those it has plus this write's.
 
     Runs inside the preparation's revision-checked read, after claim
-    assertions are resolved, so a concurrent write cannot drop a repository.
-    The stored list always replaces whatever the payload carried under the
-    same property: only the host's ``source`` can add to it. A host that names
-    no ``source`` records nothing.
+    assertions are resolved, so a concurrent write cannot drop a source.
+    The stored lists always replace whatever the payload carried under the
+    same properties: only the host's callbacks can add to them. A host that
+    names neither callback records nothing.
     """
-    if source is None:
-        for item in (*batch.entity_upserts, *batch.edge_upserts):
-            item.properties.pop(REPOSITORIES_PROPERTY, None)
+    for item in (*batch.entity_upserts, *batch.edge_upserts):
+        item.properties.pop(REPOSITORIES_PROPERTY, None)
+        item.properties.pop(SOURCES_PROPERTY, None)
+    if repository is None and source_id is None:
         return
-    incoming = normalize_repo_ref(source(pot_id) or "") or NO_REPOSITORY
+    name = normalize_repo_ref(repository(pot_id) or "") if repository else None
+    ident = checked_source_id(source_id(pot_id)) if source_id else None
     entities = entity_properties_many(
         query,
         pot_id=pot_id,
         entity_keys=[item.entity_key for item in batch.entity_upserts],
     )
     for item in batch.entity_upserts:
-        item.properties[REPOSITORIES_PROPERTY] = _extended(
-            entities.get(item.entity_key), incoming
-        )
+        item.properties.update(_extended(entities.get(item.entity_key), name, ident))
     kept = [
         edge.resolution.record_id
         for edge in batch.edge_upserts
@@ -121,28 +160,102 @@ def record_repositories(
     )
     for edge in batch.edge_upserts:
         row = stored.get(edge.resolution.record_id) if edge.resolution else None
-        edge.properties[REPOSITORIES_PROPERTY] = _extended(
-            row.properties if row else None, incoming
-        )
+        edge.properties.update(_extended(row.properties if row else None, name, ident))
 
 
-def _extended(stored: Mapping[str, Any] | None, incoming: str) -> list[str]:
-    """What a stored element already names, plus this write.
+def _extended(
+    stored: Mapping[str, Any] | None, name: str | None, ident: int | None
+) -> dict[str, list]:
+    """What a stored element already records, plus this write.
 
-    An element stored without a list predates recording, so it counts as
-    known outside any repository rather than as known only from this write.
+    An element stored without either list predates recording, so it counts
+    as known outside any source rather than as known only from this write.
+    A write with neither an id nor a name is tied to no source.
     """
-    if not stored:
-        return [incoming]
-    return merge_repositories(repositories_of(stored) or (NO_REPOSITORY,), (incoming,))
+    ids = set(sources_of(stored))
+    names = set(repositories_of(stored))
+    if stored and not ids and not names:
+        names.add(NO_REPOSITORY)
+    if ident is not None:
+        ids.add(ident)
+    if name:
+        names.add(name)
+    if ident is None and not name:
+        names.add(NO_REPOSITORY)
+    out: dict[str, list] = {}
+    if ids:
+        out[SOURCES_PROPERTY] = sorted(ids)
+    if names:
+        out[REPOSITORIES_PROPERTY] = merge_repositories(names)
+    return out
 
 
-def is_hidden(properties: Mapping[str, Any] | None, hidden: Collection[str]) -> bool:
-    """Whether an element is known only from hidden repositories."""
+def is_hidden(properties: Mapping[str, Any] | None, hidden: HiddenSources) -> bool:
+    """Whether an element is known only from hidden sources.
+
+    The one rule for every read: the element records at least one source,
+    none of them marks it as known outside sources, every id it records is
+    hidden and every repository it records is hidden. Backends that filter
+    in their own query apply the same rule.
+    """
     if not hidden:
         return False
-    repositories = repositories_of(properties)
-    return bool(repositories) and all(repo in hidden for repo in repositories)
+    ids = sources_of(properties)
+    names = repositories_of(properties)
+    return (
+        bool(ids or names)
+        and NO_REPOSITORY not in names
+        and all(item in hidden.ids for item in ids)
+        and all(name in hidden.repositories for name in names)
+    )
+
+
+def knows_hidden(properties: Mapping[str, Any] | None, hidden: HiddenSources) -> bool:
+    """Whether an element records any hidden source, by id or by name."""
+    return any(item in hidden.ids for item in sources_of(properties)) or any(
+        name in hidden.repositories for name in repositories_of(properties)
+    )
+
+
+def plan_hidden(
+    hidden: HiddenSources, source_id: int | None, repository: str | None
+) -> bool:
+    """Whether a plan, and the commit applying it, came from a hidden source.
+
+    Judged by its source id when it recorded one, else by its repository.
+    """
+    if source_id is not None:
+        return source_id in hidden.ids
+    return repository is not None and repository in hidden.repositories
+
+
+def hidden_lookup(
+    repositories: Callable[[str], Collection[str]] | None,
+    source_ids: Callable[[str], Collection[int]] | None,
+) -> Callable[[str], HiddenSources] | None:
+    """One lookup over a host's hidden repositories and hidden source ids.
+
+    A host answer that is not a positive integer id, or names more than
+    ``MAX_HIDDEN_SOURCES`` ids, fails the read rather than show anything.
+    """
+    if repositories is None and source_ids is None:
+        return None
+
+    def lookup(pot_id: str) -> HiddenSources:
+        ids = frozenset(source_ids(pot_id) or ()) if source_ids else frozenset()
+        if len(ids) > MAX_HIDDEN_SOURCES:
+            raise ValueError(f"a read may hide at most {MAX_HIDDEN_SOURCES} sources")
+        for item in ids:
+            if checked_source_id(item) is None:
+                raise ValueError("a hidden source id must be a positive integer")
+        names = frozenset(
+            repository
+            for item in ((repositories(pot_id) or ()) if repositories else ())
+            if item and (repository := normalize_repo_ref(item))
+        )
+        return HiddenSources(ids=ids, repositories=names)
+
+    return lookup
 
 
 @contextmanager
@@ -160,21 +273,19 @@ def writing() -> Iterator[None]:
         _WRITING.reset(token)
 
 
-def hidden_for_read(lookup: Any, pot_id: str) -> frozenset[str]:
-    """The repositories hidden for this read of ``pot_id``; none inside a write."""
+def hidden_for_read(
+    lookup: Callable[[str], HiddenSources] | None, pot_id: str
+) -> HiddenSources:
+    """The sources hidden for this read of ``pot_id``; none inside a write."""
     if lookup is None or _WRITING.get():
-        return frozenset()
-    return frozenset(
-        repository
-        for item in lookup(pot_id) or ()
-        if item and (repository := normalize_repo_ref(item))
-    )
+        return HiddenSources()
+    return lookup(pot_id)
 
 
 def visible_receipt(
     receipt: CommitReceipt,
     *,
-    hidden: Collection[str],
+    hidden: HiddenSources,
     query: ClaimQueryPort,
     planned: bool = False,
 ) -> CommitReceipt | None:
@@ -185,12 +296,11 @@ def visible_receipt(
     judged by the last state the commit recorded for it, and is left out when
     the commit recorded none.
 
-    The values a commit recorded are judged too, by the repositories the
-    element had then: a state known only from hidden repositories is left
-    out even when a visible repository touched the element later. The
-    journal keeps those repositories only where the commit changed them, so
-    where it did not, the element is shown only if none of its repositories
-    is hidden now.
+    The values a commit recorded are judged too, by the sources the element
+    had then: a state known only from hidden sources is left out even when a
+    visible source touched the element later. The journal keeps those sources
+    only where the commit changed them, so where it did not, the element is
+    shown only if none of its sources is hidden now.
     """
     changes = (*receipt.semantic_changes, *receipt.audit_changes)
     if not hidden:
@@ -238,20 +348,22 @@ def visible_receipt(
         for key, props in entities.items()
         if props and isinstance(props.get("record_id"), str)
     }
-    # Each element's repositories in the states this commit recorded.
-    recorded: dict[str, list[tuple[str, ...]]] = {}
+    # Each element's sources in the states this commit recorded.
+    recorded: dict[str, list[Mapping[str, Any]]] = {}
     for change in changes:
         states = recorded.setdefault(change.record_id, [])
         for record in (change.before_record, change.after_record):
             if record is not None:
-                states.append(repositories_of(record.fields.get("properties")))
-        for field in change.fields:
-            if field.path == ("properties", REPOSITORIES_PROPERTY):
-                states.extend(
-                    repositories_of({REPOSITORIES_PROPERTY: side.value})
-                    for side in (field.before, field.after)
-                    if side.present
-                )
+                states.append(record.fields.get("properties") or {})
+        for side in ("before", "after"):
+            # The source lists this side of a change set, as one state.
+            state = {
+                field.path[1]: getattr(field, side).value
+                for field in change.fields
+                if field.path in _PROVENANCE_PATHS and getattr(field, side).present
+            }
+            if state:
+                states.append(state)
 
     def stored_of(record_id: str, kind: str, logical_key: str, last: Any) -> Any:
         # A missing entity reads as empty on some backends.
@@ -270,9 +382,9 @@ def visible_receipt(
             return False
         states = recorded.get(record_id)
         if not states:
-            return not any(repo in hidden for repo in repositories_of(stored))
+            return not knows_hidden(stored, hidden)
         return not is_hidden(stored, hidden) and not any(
-            all(repo in hidden for repo in state) for state in states if state
+            is_hidden(state, hidden) for state in states
         )
 
     def change_shown(change: RecordChange) -> bool:
@@ -300,21 +412,19 @@ def visible_receipt(
         )
     )
     # A previous value came from whoever last wrote it, which the journal
-    # does not record. It is withheld if a hidden repository knew the
-    # element before or after the commit, or knows it now.
+    # does not record. It is withheld if a hidden source knew the element
+    # before or after the commit, or knows it now.
     withheld = {
         c.record_id
         for c in (*semantic, *audit)
         if hidden_knew(
             (
                 *recorded.get(c.record_id, ()),
-                repositories_of(
-                    stored_of(
-                        c.record_id,
-                        c.kind,
-                        c.logical_key,
-                        c.after_record or c.before_record,
-                    )
+                stored_of(
+                    c.record_id,
+                    c.kind,
+                    c.logical_key,
+                    c.after_record or c.before_record,
                 ),
             ),
             hidden,
@@ -353,12 +463,14 @@ def visible_receipt(
     )
 
 
-def hidden_knew(states: Iterable[Iterable[str]], hidden: Collection[str]) -> bool:
-    """Whether any of an element's repository lists names a hidden one.
+def hidden_knew(
+    states: Iterable[Mapping[str, Any] | None], hidden: HiddenSources
+) -> bool:
+    """Whether any of an element's recorded states names a hidden source.
 
     The one test for withholding values in commits and restore previews.
     """
-    return any(repo in hidden for state in states for repo in state)
+    return any(knows_hidden(state, hidden) for state in states)
 
 
 def withhold_values(change: RecordChange, *, keep_after: bool) -> RecordChange:
@@ -384,12 +496,12 @@ def visible_restore(
     changes: Iterable[RecordChange],
     records: Iterable[Any],
     *,
-    hidden: Collection[str],
+    hidden: HiddenSources,
 ) -> tuple[RecordChange, ...]:
     """A restore's changes as a reader may see them before it is applied.
 
     A restore writes values whose source is unknown, so for an element a
-    hidden repository knows, now or in the state restored, both its current
+    hidden source knows, now or in the state restored, both its current
     and its restored values are withheld. ``records`` are the restore's
     ``before``/``after`` record pairs.
     """
@@ -400,7 +512,7 @@ def visible_restore(
         for pair in records
         if hidden_knew(
             (
-                repositories_of(record.fields.get("properties"))
+                record.fields.get("properties")
                 for record in (pair.before, pair.after)
                 if record is not None
             ),
@@ -414,16 +526,24 @@ def visible_restore(
 
 
 __all__ = [
+    "MAX_HIDDEN_SOURCES",
     "NO_REPOSITORY",
     "REPOSITORIES_PROPERTY",
+    "SOURCES_PROPERTY",
+    "HiddenSources",
+    "checked_source_id",
     "hidden_for_read",
     "hidden_knew",
+    "hidden_lookup",
     "is_hidden",
+    "knows_hidden",
     "merge_repositories",
-    "record_repositories",
+    "plan_hidden",
+    "record_sources",
     "visible_receipt",
     "visible_restore",
     "withhold_values",
     "repositories_of",
+    "sources_of",
     "writing",
 ]

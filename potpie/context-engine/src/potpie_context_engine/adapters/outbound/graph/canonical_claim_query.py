@@ -8,7 +8,11 @@ import re
 from collections.abc import Iterable
 from datetime import datetime, timezone
 
-from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter, ClaimRow
+from potpie_context_engine.core.ports.claim_query import (
+    ClaimQueryFilter,
+    ClaimRow,
+    HiddenSources,
+)
 
 from potpie_context_engine.core.claim_codec import (
     CONTRACT_EDGE_KEYS,
@@ -216,6 +220,41 @@ def vector_filter_is_selective(filter_: ClaimQueryFilter) -> bool:
     return bool(filter_.predicate_in or filter_.subgraph_not_in)
 
 
+def visible_cypher(element: str) -> str:
+    """A predicate that holds unless ``element`` is known only from hidden sources.
+
+    The in-query form of ``repository_visibility.is_hidden``, over the
+    ``$hidden_ids`` and ``$hidden_repos`` parameters of ``hidden_params``.
+    The known-outside marker is never a hidden repository, so it keeps an
+    element visible here too.
+    """
+    ids = f"coalesce({element}.prov_sources, [])"
+    names = f"coalesce({element}.prov_repositories, [])"
+    return (
+        f"(size({ids}) + size({names}) = 0"
+        f" OR any(prov_id IN {ids} WHERE NOT prov_id IN $hidden_ids)"
+        f" OR any(prov_repo IN {names} WHERE NOT prov_repo IN $hidden_repos))"
+    )
+
+
+def hidden_params(hidden: HiddenSources) -> dict[str, list]:
+    return {
+        "hidden_ids": sorted(hidden.ids),
+        "hidden_repos": sorted(hidden.repositories),
+    }
+
+
+def visible_only(cypher: str, *elements: str) -> str:
+    """``cypher`` with its last ``WHERE`` also requiring each element visible.
+
+    Only called when something is hidden, so a read that hides nothing runs
+    its query unchanged.
+    """
+    head, _, tail = cypher.rpartition("\nRETURN ")
+    clauses = "".join(f"\n  AND {visible_cypher(e)}" for e in elements)
+    return f"{head}{clauses}\nRETURN {tail}"
+
+
 ENTITY_LABELS_CYPHER = """
 MATCH (e:Entity {group_id: $gid})
 WHERE e.entity_key IN $keys AND coalesce(e.retired,false)=false
@@ -230,6 +269,7 @@ __all__ = [
     "RESERVED_EDGE_KEYS",
     "claim_query_params",
     "embedding_score",
+    "hidden_params",
     "iso",
     "parse_dt",
     "row_from_record",
@@ -238,4 +278,6 @@ __all__ = [
     "vector_candidate_k",
     "vector_filter_is_selective",
     "vector_property",
+    "visible_cypher",
+    "visible_only",
 ]

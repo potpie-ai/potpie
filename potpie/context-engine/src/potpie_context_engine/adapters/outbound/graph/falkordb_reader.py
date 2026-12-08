@@ -17,17 +17,23 @@ from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
 from typing import Any
 
-from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter, ClaimRow
+from potpie_context_engine.core.ports.claim_query import (
+    ClaimQueryFilter,
+    ClaimRow,
+    HiddenSources,
+)
 
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
     FIND_CLAIMS_CYPHER,
     claim_matches_post_filter,
     claim_query_params,
+    hidden_params,
     row_from_record,
     stamp_scored_rows,
     stamp_similarity,
     vector_candidate_k,
     vector_filter_is_selective,
+    visible_only,
 )
 from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
     _records_from_result,
@@ -72,6 +78,44 @@ RETURN properties(e) AS props
 LIMIT 1
 """
 
+_ENTITY_PROPERTIES_MANY_CYPHER = """
+MATCH (e:Entity {group_id: $gid})
+WHERE e.entity_key IN $keys AND coalesce(e.retired,false)=false
+RETURN e.entity_key AS key, properties(e) AS props
+"""
+
+_ENTITY_LABELS_CYPHER = """
+MATCH (e:Entity {group_id: $gid})
+WHERE e.entity_key IN $keys AND ($include_retired OR coalesce(e.retired,false)=false)
+RETURN e.entity_key AS key, labels(e) AS labels
+"""
+
+#: With something hidden, the vector query asks for this many neighbours at
+#: most; see ``_hidden_candidate_k``.
+_VECTOR_K_HIDDEN_CAP = 5000
+
+
+def _hidden_candidate_k(k: int, hidden: HiddenSources) -> int:
+    """More neighbours when sources are hidden, since the index cuts its top
+    k before the query's filter runs.
+
+    Each hidden source is taken as one more share the size of what stays
+    visible: with 19 of 20 sources hidden, k grows twentyfold. Bounded, so a
+    pot hiding most of its sources may still return a short page.
+    """
+    shares = max(len(hidden.ids), len(hidden.repositories))
+    return min(max(k, _VECTOR_K_HIDDEN_CAP), k * (1 + shares)) if shares else k
+
+
+def _hiding(
+    cypher: str, params: dict[str, Any], hidden: HiddenSources | None, *elements: str
+) -> str:
+    """``cypher`` leaving out hidden elements when something is hidden."""
+    if not hidden:
+        return cypher
+    params.update(hidden_params(hidden))
+    return visible_only(cypher, *elements)
+
 
 def _distance_to_similarity(distance: float) -> float:
     """FalkorDB vector queries return distance; readers expect similarity."""
@@ -79,7 +123,12 @@ def _distance_to_similarity(distance: float) -> float:
 
 
 class FalkorDBClaimQueryStore:
-    """:class:`ClaimQueryPort` over canonical ``:RELATES_TO`` edges in FalkorDB."""
+    """:class:`ClaimQueryPort` over canonical ``:RELATES_TO`` edges in FalkorDB.
+
+    Leaves out what is known only from hidden sources inside its queries.
+    """
+
+    hides_in_query = True
 
     def __init__(
         self,
@@ -128,7 +177,7 @@ class FalkorDBClaimQueryStore:
 
         rows = [
             row
-            for row in self._find_claims_lexical(params)
+            for row in self._find_claims_lexical(params, filter_.hidden)
             if claim_matches_post_filter(row, filter_, query_time=query_time)
         ]
 
@@ -139,8 +188,12 @@ class FalkorDBClaimQueryStore:
             rows = rows[: filter_.limit]
         return rows
 
-    def _find_claims_lexical(self, params: Mapping[str, object]) -> list[ClaimRow]:
-        result = self._get_graph().query(FIND_CLAIMS_CYPHER, params=dict(params))
+    def _find_claims_lexical(
+        self, params: Mapping[str, object], hidden: HiddenSources | None = None
+    ) -> list[ClaimRow]:
+        params = dict(params)
+        cypher = _hiding(FIND_CLAIMS_CYPHER, params, hidden, "r")
+        result = self._get_graph().query(cypher, params=params)
         return [row_from_record(rec) for rec in _records_from_result(result)]
 
     def _find_claims_vector(
@@ -154,6 +207,8 @@ class FalkorDBClaimQueryStore:
         assert self._embedder is not None
         limit = filter_.limit if filter_.limit is not None and filter_.limit > 0 else 10
         k = vector_candidate_k(limit, selective=vector_filter_is_selective(filter_))
+        if filter_.hidden:
+            k = _hidden_candidate_k(k, filter_.hidden)
         label_filtered = bool(
             filter_.subject_label
             or filter_.object_label
@@ -168,9 +223,8 @@ class FalkorDBClaimQueryStore:
                 ],
                 "k": k,
             }
-            result = self._get_graph().query(
-                _VECTOR_CLAIMS_CYPHER, params=vector_params
-            )
+            cypher = _hiding(_VECTOR_CLAIMS_CYPHER, vector_params, filter_.hidden, "r")
+            result = self._get_graph().query(cypher, params=vector_params)
         except Exception:
             return []
         scored = []
@@ -220,9 +274,15 @@ class FalkorDBClaimQueryStore:
         return [(score, row) for score, row in scored if keep(row)]
 
     def entity_labels(
-        self, *, pot_id: str, entity_keys: Iterable[str]
+        self,
+        *,
+        pot_id: str,
+        entity_keys: Iterable[str],
+        hidden: HiddenSources | None = None,
     ) -> Mapping[str, tuple[str, ...]]:
-        return self._entity_labels(pot_id=pot_id, entity_keys=entity_keys)
+        return self._entity_labels(
+            pot_id=pot_id, entity_keys=entity_keys, hidden=hidden
+        )
 
     def _entity_labels(
         self,
@@ -230,38 +290,40 @@ class FalkorDBClaimQueryStore:
         pot_id: str,
         entity_keys: Iterable[str],
         include_retired: bool = False,
+        hidden: HiddenSources | None = None,
     ) -> Mapping[str, tuple[str, ...]]:
         keys = list(entity_keys)
         if not keys:
             return {}
-        result = self._get_graph().query(
-            "MATCH (e:Entity {group_id:$gid}) WHERE e.entity_key IN $keys "
-            "AND ($include_retired OR coalesce(e.retired,false)=false) "
-            "RETURN e.entity_key AS key,labels(e) AS labels",
-            params={"gid": pot_id, "keys": keys, "include_retired": include_retired},
-        )
+        params = {"gid": pot_id, "keys": keys, "include_retired": include_retired}
+        cypher = _hiding(_ENTITY_LABELS_CYPHER, params, hidden, "e")
+        result = self._get_graph().query(cypher, params=params)
         return {
             rec["key"]: tuple(lbl for lbl in (rec["labels"] or []))
             for rec in _records_from_result(result)
         }
 
     def entity_properties_many(
-        self, *, pot_id: str, entity_keys: Iterable[str]
+        self,
+        *,
+        pot_id: str,
+        entity_keys: Iterable[str],
+        hidden: HiddenSources | None = None,
     ) -> dict[str, dict[str, Any]]:
         keys = list(entity_keys)
         if not keys:
             return {}
-        query = "MATCH (e:Entity {group_id: $gid}) WHERE e.entity_key IN $keys AND coalesce(e.retired,false)=false RETURN e.entity_key AS key, properties(e) AS props"
-        records = _records_from_result(
-            self._get_graph().query(query, params={"gid": pot_id, "keys": keys})
-        )
+        params = {"gid": pot_id, "keys": keys}
+        cypher = _hiding(_ENTITY_PROPERTIES_MANY_CYPHER, params, hidden, "e")
+        records = _records_from_result(self._get_graph().query(cypher, params=params))
         return {rec["key"]: _public_entity_properties(rec["props"]) for rec in records}
 
-    def entity_properties(self, *, pot_id: str, entity_key: str) -> dict[str, Any]:
-        result = self._get_graph().query(
-            _ENTITY_PROPERTIES_CYPHER,
-            params={"gid": pot_id, "key": entity_key},
-        )
+    def entity_properties(
+        self, *, pot_id: str, entity_key: str, hidden: HiddenSources | None = None
+    ) -> dict[str, Any]:
+        params = {"gid": pot_id, "key": entity_key}
+        cypher = _hiding(_ENTITY_PROPERTIES_CYPHER, params, hidden, "e")
+        result = self._get_graph().query(cypher, params=params)
         records = _records_from_result(result)
         if not records:
             return {}
