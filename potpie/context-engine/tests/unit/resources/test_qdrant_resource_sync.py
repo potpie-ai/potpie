@@ -59,6 +59,11 @@ class FakeQdrant:
         self.lose_delete_ack = False
         self.upserts = []
         self.queries = []
+        self.optimizes = 0
+
+    def optimize(self):
+        self.check()
+        self.optimizes += 1
 
     def check(self):
         if self.offline:
@@ -93,16 +98,13 @@ class FakeQdrant:
             self.lose_delete_ack = False
             raise QdrantError("Qdrant request timed out")
 
-    def query(self, collection, vector, filter, limit, offset=0):
+    def query(self, collection, vector, match, limit, offset=0):
         self.check()
-        self.queries.append((filter, offset))
+        self.queries.append((match, offset))
         points = [
             p
             for p in self.collections[collection].values()
-            if all(
-                p["payload"].get(c["key"]) == c["match"]["value"]
-                for c in filter["must"]
-            )
+            if all(p["payload"].get(key) == value for key, value in match.items())
         ]
 
         def cosine(other):
@@ -437,11 +439,9 @@ def test_filters_and_namespaces_isolate_pots_documents_and_databases(tmp_path):
     assert result.semantic_candidates == 3
     assert {h.doc for h in result.hits} == {"first"}
     assert remote.queries[-1][0] == {
-        "must": [
-            {"key": "namespace", "match": {"value": index._namespace}},
-            {"key": "pot_id", "match": {"value": "p"}},
-            {"key": "doc", "match": {"value": "first"}},
-        ]
+        "namespace": index._namespace,
+        "pot_id": "p",
+        "doc": "first",
     }
     other = make_index(tmp_path / "two", remote)
     import_doc(other)
@@ -527,6 +527,20 @@ def test_drain_budget_bounds_embedding_and_publication(tmp_path):
     assert report.embedded == 2 and report.remaining == 3
     assert len(index.transport.collections[index.collection]) == 2
     assert index.drain(budget=0).remaining == 3
+
+
+def test_store_compacts_once_after_writes_settle(tmp_path):
+    index = make_index(tmp_path)
+    import_doc(index)
+    assert index.drain(budget=2).remaining == 3
+    assert index.transport.optimizes == 0
+    assert index.drain().remaining == 0
+    assert index.transport.optimizes == 1
+    index.drain()
+    assert index.transport.optimizes == 1
+    index.drop_document(pot_id="p", slug="guide")
+    index.drain()
+    assert index.transport.optimizes == 2
 
 
 def test_zero_and_invalid_vectors_do_not_publish_bad_cosine_points(tmp_path):

@@ -19,7 +19,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from typing import Any, Iterator, Sequence
 
-from .qdrant_http import QdrantError
+from .qdrant_store import QdrantError
 
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS qdrant_windows(

@@ -8,16 +8,14 @@ this layer reports success only after Qdrant confirms an applied write.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Sequence
 from urllib.parse import quote
 
+from .qdrant_store import QdrantError, VectorHit, VectorPoint
+
 if TYPE_CHECKING:
     import httpx
-
-
-class QdrantError(RuntimeError):
-    """A safe diagnostic: never includes credentials, request or response data."""
 
 
 class QdrantHttp:
@@ -192,7 +190,7 @@ class QdrantHttp:
         if not isinstance(result, dict) or result.get("status") != "completed":
             raise QdrantError("Qdrant did not confirm completion of the write")
 
-    def upsert(self, collection: str, points: Sequence[dict[str, Any]]) -> None:
+    def upsert(self, collection: str, points: Sequence[VectorPoint]) -> None:
         if points:
             self._write(
                 "PUT",
@@ -200,7 +198,7 @@ class QdrantHttp:
                 {"points": list(points)},
             )
 
-    def delete(self, collection: str, point_ids: Sequence[str | int]) -> None:
+    def delete(self, collection: str, point_ids: Sequence[str]) -> None:
         if point_ids:
             self._write(
                 "POST",
@@ -213,18 +211,19 @@ class QdrantHttp:
         self,
         collection: str,
         vector: Sequence[float],
-        filter: dict[str, Any],
+        match: Mapping[str, str],
         limit: int,
         offset: int = 0,
-    ) -> list[dict[str, Any]]:
+    ) -> list[VectorHit]:
         if type(limit) is not int or limit < 1 or type(offset) is not int or offset < 0:
             raise QdrantError("Qdrant query limit or offset is invalid")
+        must = [{"key": key, "match": {"value": value}} for key, value in match.items()]
         result = self._request(
             "POST",
             self._collection_path(collection) + "/points/query",
             body={
                 "query": list(vector),
-                "filter": filter,
+                "filter": {"must": must},
                 "limit": limit,
                 "offset": offset,
                 "with_payload": True,
@@ -258,12 +257,15 @@ class QdrantHttp:
                 raise QdrantError("Qdrant returned an invalid scored point")
             hits.append(
                 {
-                    "id": point["id"],
+                    "id": str(point["id"]),
                     "score": score,
                     "payload": point["payload"] or {},
                 }
             )
         return hits
+
+    def optimize(self) -> None:
+        """The service runs its own optimizers."""
 
     def close(self) -> None:
         if self._owns_client:

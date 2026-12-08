@@ -18,10 +18,21 @@ python3 -m pip install --user potpie
 > [!NOTE]
 > Use `uv tool install potpie` to isolate the CLI from other Python packages.
 
-## Step 2: start Qdrant for resource semantic search
+## Resource semantic search
 
 The default `qdrant_hybrid` resource index combines SQLite text search with
-vectors stored in a separate Qdrant service. Start a local service with Docker:
+vectors in Qdrant. Potpie runs Qdrant inside its own process (Qdrant Edge) and
+stores the vectors under `~/.potpie/index/qdrant`, so no service is needed.
+
+Only one Potpie process can open these vectors at a time, and that process is
+normally the daemon. Other processes, such as the CLI with
+`CONTEXT_ENGINE_HOST_MODE=in_process` while the daemon runs, fall back to text
+search, and `potpie resource index status` says why.
+
+### Use a Qdrant service instead
+
+Use a Qdrant service to share vectors between machines, or on Windows ARM64,
+where Qdrant Edge is not available. Start a local service with Docker:
 
 ```bash
 docker run -d --name potpie-qdrant -p 127.0.0.1:6333:6333 -v potpie-qdrant-data:/qdrant/storage qdrant/qdrant:v1.19.2
@@ -32,33 +43,34 @@ preserves vectors across container replacements; the port is bound to this
 machine only. Start an existing stopped container with
 `docker start potpie-qdrant` (or `podman start potpie-qdrant`).
 
-Potpie connects to `http://127.0.0.1:6333` by default. To use another service,
-set its URL before starting the Potpie daemon:
+Then set the service URL before starting the Potpie daemon:
 
 ```bash
-export CONTEXT_ENGINE_QDRANT_URL="https://your-qdrant-host.example"
+export CONTEXT_ENGINE_QDRANT_URL="http://127.0.0.1:6333"
 export CONTEXT_ENGINE_QDRANT_API_KEY="your-service-api-key"
 ```
 
 In PowerShell:
 
 ```powershell
-$env:CONTEXT_ENGINE_QDRANT_URL = "https://your-qdrant-host.example"
+$env:CONTEXT_ENGINE_QDRANT_URL = "http://127.0.0.1:6333"
 $env:CONTEXT_ENGINE_QDRANT_API_KEY = "your-service-api-key"
 ```
 
 Set the API key only when the Qdrant service requires one. These commands apply
 to the current shell; restart an already running daemon from that shell with
-`potpie daemon restart` to pick up changes.
+`potpie daemon restart` to pick up changes. Switching between embedded Qdrant
+and a service republishes cached embeddings without re-embedding.
+
+### What Qdrant stores
 
 Qdrant stores vectors and pot/document routing identifiers, including document
 slugs. Resource text stays in SQLite, along with cached embeddings and pending
 vector updates and deletions. If Qdrant is unavailable, text search continues
-and index status reports the reason. The background worker retries pending work after the
-service returns, reusing cached embeddings. Check it with
-`potpie resource index status`.
+and index status reports the reason. The background worker retries pending
+work, reusing cached embeddings. Check it with `potpie resource index status`.
 
-For text search without a Qdrant service, select `sqlite_fts`:
+For text search alone, select `sqlite_fts`:
 
 ```bash
 potpie config set resource_index sqlite_fts

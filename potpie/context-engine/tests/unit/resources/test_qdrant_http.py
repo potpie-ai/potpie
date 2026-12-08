@@ -235,9 +235,9 @@ def test_query_uses_exact_search_and_preserves_scope_pagination_payload(make_tra
 
     scope = {"must": [{"key": "index_id", "match": {"value": "local"}}]}
     transport = make_transport(handle)
-    hits = transport.query("resources", [1.0, 0.0, 0.0], scope, 2, offset=4)
+    hits = transport.query("resources", [1.0, 0.0, 0.0], {"index_id": "local"}, 2, 4)
     assert hits == [
-        {"id": 123, "score": 1.0, "payload": payload},
+        {"id": "123", "score": 1.0, "payload": payload},
         {"id": "a703461d-4c32-4c47-8387-8dbd2ccfb4cf", "score": 0.4, "payload": {}},
     ]
     request = requests[0]

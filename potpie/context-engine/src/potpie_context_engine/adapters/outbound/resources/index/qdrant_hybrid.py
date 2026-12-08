@@ -1,7 +1,9 @@
 """SQLite BM25 and durable embedding cache, with exact cosine search in Qdrant.
 
-The service receives vectors, an index namespace, and pot/document identifiers. SQLite owns
-source text, point lifetimes and the retry log, so an unavailable service leaves
+Qdrant is embedded Qdrant Edge by default, or a service when
+``CONTEXT_ENGINE_QDRANT_URL`` is set; both implement ``QdrantStore``. The store
+receives vectors, an index namespace, and pot/document identifiers. SQLite owns
+source text, point lifetimes and the retry log, so an unavailable store leaves
 lexical retrieval usable and publication resumes without re-embedding.
 """
 
@@ -24,7 +26,9 @@ from potpie_context_engine.core.ports.resource_index import (
 )
 from potpie_context_engine.core.search_profile import annotate, statement
 from . import qdrant_sync as sync
-from .qdrant_http import QdrantError, QdrantHttp
+from .qdrant_embedded import QdrantEmbedded
+from .qdrant_http import QdrantHttp
+from .qdrant_store import QdrantError, QdrantStore
 from .sqlite_fts import (
     ArmMatch,
     SqliteFtsResourceIndex,
@@ -50,15 +54,16 @@ class _EmbeddingBatch:
 @dataclass(slots=True)
 class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
     profile: str = "qdrant_hybrid"
-    qdrant_url: str = field(
-        default_factory=lambda: os.getenv(
-            "CONTEXT_ENGINE_QDRANT_URL", "http://127.0.0.1:6333"
+    qdrant_url: str | None = field(
+        default_factory=lambda: (
+            (os.getenv("CONTEXT_ENGINE_QDRANT_URL") or "").strip() or None
         )
     )
+    """A Qdrant service URL; ``None`` stores vectors in embedded Qdrant Edge."""
     qdrant_api_key: str | None = field(
         default_factory=lambda: os.getenv("CONTEXT_ENGINE_QDRANT_API_KEY"), repr=False
     )
-    transport: Any = field(default=None, repr=False)
+    transport: QdrantStore | None = field(default=None, repr=False)
     _namespace: str = field(default="", init=False, repr=False)
     _health_error: str | None = field(
         default="Qdrant has not been checked", init=False, repr=False
@@ -103,9 +108,12 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
         name, dimensions = self._embedder_identity()
         return sync.collection_name(self._namespace, name or "none", dimensions or 0)
 
-    def _client(self) -> Any:
+    def _client(self) -> QdrantStore:
         if self.transport is None:
-            self.transport = QdrantHttp(self.qdrant_url, self.qdrant_api_key)
+            if self.qdrant_url:
+                self.transport = QdrantHttp(self.qdrant_url, self.qdrant_api_key)
+            else:
+                self.transport = QdrantEmbedded(self.home / "index" / "qdrant")
             self._owns_transport = True
         return self.transport
 
@@ -227,12 +235,9 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             annotate(fallback_reason="embedding_error")
             self._failed(QdrantError("resource query embedding failed"))
             return {}
-        must = [
-            {"key": "namespace", "match": {"value": self._namespace}},
-            {"key": "pot_id", "match": {"value": pot_id}},
-        ]
+        match = {"namespace": self._namespace, "pot_id": pot_id}
         if doc:
-            must.append({"key": "doc", "match": {"value": doc}})
+            match["doc"] = doc
         # Every point we ever sent remains represented by current state or a
         # retained tombstone, including acknowledged deletes. This gives pagination a
         # finite upper bound without letting stale top hits hide live matches.
@@ -257,7 +262,7 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                     doc_filter=bool(doc),
                 ) as span:
                     hits = self._client().query(
-                        self.collection, vector, {"must": must}, page_size, offset
+                        self.collection, vector, match, page_size, offset
                     )
                     if span:
                         span.set_attribute("rows_returned", len(hits))
@@ -422,9 +427,11 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                         )
                 except QdrantError as exc:
                     error = self._failed(exc)
+            remaining = self.pending_count(pot_id=pot_id)
+            self._compact(processed, remaining, error)
             return DrainReport(
                 profile=self.profile,
-                remaining=self.pending_count(pot_id=pot_id),
+                remaining=remaining,
                 elapsed_ms=int((time.monotonic() - started) * 1000),
                 detail=error,
                 processed=processed,
@@ -490,15 +497,32 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                     processed += count
             except QdrantError as exc:
                 error = self._failed(exc)
+        remaining = self.pending_count(pot_id=pot_id)
+        self._compact(processed, remaining, error)
         return DrainReport(
             profile=self.profile,
             embedded=embedded,
-            remaining=self.pending_count(pot_id=pot_id),
+            remaining=remaining,
             batches=batches,
             elapsed_ms=int((time.monotonic() - started) * 1000),
             detail=error,
             processed=processed,
         )
+
+    def _compact(self, processed: int, remaining: int, error: str | None) -> None:
+        """Compact the vector store once a pass's writes have settled.
+
+        Only after a pass that did work and left nothing pending, so a large
+        import compacts once at its end instead of after every budget. A
+        compaction failure leaves vectors searchable, so it is logged, not
+        reported as unavailability.
+        """
+        if not processed or remaining or error:
+            return
+        try:
+            self._client().optimize()
+        except QdrantError as exc:
+            logger.warning("resource vector store compaction failed: %s", exc)
 
     def index_document(self, **kwargs: Any) -> Any:
         report = SqliteFtsResourceIndex.index_document(self, **kwargs)
