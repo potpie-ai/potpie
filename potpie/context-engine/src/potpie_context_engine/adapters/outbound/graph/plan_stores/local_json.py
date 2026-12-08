@@ -34,7 +34,7 @@ class LocalJsonGraphPlanStore:
     home: Path = field(default_factory=default_home)
     _observed_state: bool = field(default=False, init=False, repr=False)
     # Parsed plans for reads, with the file identity they were read from.
-    _cache: tuple[tuple[int, int, int], dict[str, dict[str, Any]]] | None = field(
+    _cache: tuple[tuple[int, ...], dict[str, dict[str, Any]]] | None = field(
         default=None, init=False, repr=False
     )
 
@@ -141,11 +141,19 @@ class LocalJsonGraphPlanStore:
         """Every plan by pot and id, parsed once while the file is unchanged.
 
         Callers get copies; a write here, or a new file identity (a write by
-        another process replaces the file), reads it again.
+        another process replaces the file), reads it again. The change time
+        and mode are part of it, so an edit in place that keeps the size and
+        modification time, or lost read access, is not answered from here.
         """
         try:
             stat = self._path.stat()
-            identity = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            identity = (
+                stat.st_ino,
+                stat.st_mtime_ns,
+                stat.st_ctime_ns,
+                stat.st_size,
+                stat.st_mode,
+            )
         except OSError:
             identity = None
         cached = self._cache

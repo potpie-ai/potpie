@@ -4,6 +4,7 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -185,6 +186,33 @@ def test_plan_reads_parse_the_file_once_until_it_changes(tmp_path, monkeypatch):
     data["plans"]["p"][record.plan_id]["detail"] = "written elsewhere"
     store._path.write_text(json.dumps(data))
     assert store.get(pot_id="p", plan_id=record.plan_id).detail == ("written elsewhere")
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0,
+    reason="needs POSIX permissions that bind the current user",
+)
+def test_a_warm_plan_cache_sees_lost_access_and_in_place_edits(tmp_path):
+    record = _proposal(LocalJsonGraphPlanStore(tmp_path))
+    store = LocalJsonGraphPlanStore(tmp_path)
+    assert store.get(pot_id="p", plan_id=record.plan_id) == record
+
+    # Read access removed: the store refuses, as a fresh one would.
+    store._path.chmod(0)
+    try:
+        with pytest.raises(MutationPersistenceError, match="unreadable"):
+            store.get(pot_id="p", plan_id=record.plan_id)
+    finally:
+        store._path.chmod(0o600)
+    assert store.get(pot_id="p", plan_id=record.plan_id) == record
+
+    # Rewritten in place to the same size, its modification time restored.
+    before = store._path.stat()
+    with store._path.open("r+b") as handle:
+        handle.write(b"{" * before.st_size)
+    os.utime(store._path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    with pytest.raises(MutationPersistenceError, match="invalid"):
+        store.get(pot_id="p", plan_id=record.plan_id)
 
 
 def test_memory_store_detaches_inputs_outputs_and_cas_state():
