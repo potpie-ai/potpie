@@ -524,12 +524,7 @@ def register(root: typer.Typer) -> None:
                         if embedded_servers and embedded_servers.get("detail")
                         else ""
                     )
-                    + (
-                        f"\npot integrity: {pot_integrity['status']}"
-                        + "".join(f"\n  {issue}" for issue in pot_integrity["issues"])
-                        if pot_integrity is not None
-                        else ""
-                    )
+                    + _pot_integrity_human(pot_integrity)
                     + "\n"
                     + _resource_doctor_human(resources, resource_index)
                     + f"\n{_document_parser_human(parser)}"
@@ -964,6 +959,14 @@ def _doctor_pot_integrity(pot_id: str) -> dict[str, object] | None:
     return {"status": "degraded" if issues else "ok", "issues": issues, "detail": None}
 
 
+def _pot_integrity_human(pot_integrity: dict[str, object] | None) -> str:
+    if pot_integrity is None:
+        return ""
+    return f"\npot integrity: {pot_integrity['status']}" + "".join(
+        f"\n  {issue}" for issue in pot_integrity["issues"]
+    )
+
+
 def _nudge_dict(nudge) -> dict[str, object] | None:
     if nudge is None:
         return None
@@ -1160,6 +1163,7 @@ def _managed_doctor(host) -> None:
     resources, resource_index = _resource_doctor_blocks(pot_id)
     parser = _document_parser_report()
     ledger, ledger_problem = _probe(lambda: get_ledger_service(host).status())
+    pot_integrity = _doctor_pot_integrity(pot_id)
     profile = getattr(data_plane, "backend_profile", None)
     ready = bool(getattr(data_plane, "backend_ready", False)) if data_plane else None
     readiness = {
@@ -1190,6 +1194,7 @@ def _managed_doctor(host) -> None:
             "backend_readiness": readiness,
             "backend_capabilities": [],
             "active_pot": pot_id or None,
+            "pot_integrity": pot_integrity,
             "effective_current_repo_pot": effective_current_repo_pot,
             "repo_default_pot": default_pot_id,
             "recommended_next_action": next_action,
@@ -1222,6 +1227,7 @@ def _managed_doctor(host) -> None:
                 if repo_identity
                 else ""
             )
+            + _pot_integrity_human(pot_integrity)
             + "\n"
             + _resource_doctor_human(resources, resource_index)
             + f"\n{_document_parser_human(parser)}"
