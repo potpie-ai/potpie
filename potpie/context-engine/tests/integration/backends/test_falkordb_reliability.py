@@ -667,3 +667,30 @@ def test_new_claim_cannot_take_a_uuid_alias_owned_by_an_untouched_record(graph, 
             provenance_context=prepared,
         )
     assert snapshot(graph) == before
+
+
+def test_upsert_refuses_an_existing_key_whose_node_lost_its_entity_label(graph):
+    store, seeded = backend(graph), batch()
+    store.mutation.compare_and_apply(
+        seeded,
+        expected_pot_id="p",
+        expected_version=0,
+        provenance_context=context(seeded),
+    )
+    graph.query(
+        "MATCH (e:Entity {group_id:'p',entity_key:'service:db'}) REMOVE e:Entity"
+    )
+    plan = MutationBatch(
+        entity_upserts=[
+            EntityUpsert("service:db", ("Entity", "Service"), {"description": "x"})
+        ]
+    )
+    with pytest.raises(ValueError, match="missing its Entity label"):
+        store.mutation.apply(
+            plan,
+            expected_pot_id="p",
+            provenance_context=ProvenanceContext(mutation_id="relabel"),
+        )
+    assert graph.ro_query(
+        "MATCH (e {group_id:'p',entity_key:'service:db'}) RETURN count(e)"
+    ).result_set == [[1]]

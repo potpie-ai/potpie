@@ -135,6 +135,24 @@ _CLAIM_OWNERS = (
 )
 
 
+_KEY_OWNERS = (
+    "MATCH (e) WHERE e.group_id = $pot AND e.entity_key IN $keys RETURN count(e)"
+)
+
+
+def _refuse_unlabeled_keys(graph, pipe, plan, staged, *, pot_id):
+    """A new entity cannot take a key a node without the Entity label holds.
+
+    Writes match and MERGE on the Entity label, so they would create a second
+    node for that key. Only keys the Entity read did not find are looked up.
+    """
+    keys = sorted({item.entity_key for item in plan.entity_upserts} - staged.keys())
+    if keys and _read(graph, pipe, _KEY_OWNERS, {"pot": pot_id, "keys": keys})[0][0]:
+        raise ValueError(
+            "invalid stored entity: existing entity is missing its Entity label"
+        )
+
+
 def _refuse_owned_identities(graph, pipe, plan, staged, *, pot_id):
     """A new entity cannot take an identity another record in the pot owns.
 
@@ -167,6 +185,7 @@ def prepare_entities(graph, pipe, plan, *, pot_id, mutation_id):
     records = touched_entities(graph, pipe, plan, pot_id=pot_id)
     validate_alias_ownership(tuple(records))
     staged = {record.key: record for record in records if record.kind == "entity"}
+    _refuse_unlabeled_keys(graph, pipe, plan, staged, pot_id=pot_id)
     _refuse_owned_identities(graph, pipe, plan, staged, pot_id=pot_id)
     counts = Counter(record.key for record in records if record.kind == "entity")
     for item in plan.entity_upserts:
