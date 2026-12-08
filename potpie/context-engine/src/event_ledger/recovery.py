@@ -14,6 +14,8 @@ from event_ledger.envelope import AccessCheckResult, AccessCheckStart
 
 logger = logging.getLogger(__name__)
 DELIVERIES = "/app/hook/deliveries"
+HISTORY_START = "https://api.github.com" + DELIVERIES + "?per_page=100"
+ACCESS_RECEIPT_WAIT_SECONDS = 5
 
 
 def app_headers(app_id, private_key):
@@ -86,18 +88,21 @@ def recover(
     *,
     checkpoint=None,
     save=None,
+    can_redeliver=None,
 ):
     # Retain a scoped summary, never provider bodies, between pages or task restarts.
-    state = (
-        checkpoint
-        if checkpoint is not None
-        else {
-            "url": "https://api.github.com" + DELIVERIES + "?per_page=100",
-            "attempts": {},
-        }
-    )
-    attempts = state["attempts"]
     cutoff = datetime.now(UTC) - timedelta(days=3)
+    state = checkpoint or {"url": HISTORY_START, "attempts": {}}
+    attempts = state["attempts"]
+    if state["url"] is None:
+        # A previous pass finished pagination. Revisit the head even if some POSTs failed.
+        state["url"] = HISTORY_START
+        attempts = state["attempts"] = {
+            guid: entry for guid, entry in attempts.items() if entry is not None
+        }
+    for guid, entry in list(attempts.items()):
+        if entry is not None and datetime.fromisoformat(entry[0]) < cutoff:
+            del attempts[guid]
     visited = set()
     scanned = 0
     while url := state["url"]:
@@ -146,6 +151,9 @@ def recover(
         (entry, guid) for guid, entry in attempts.items() if entry and not entry[2]
     )
     for (_, delivery_id, _), guid in failures:
+        if can_redeliver is not None and not can_redeliver():
+            logger.warning("ledger_recovery_access_changed")
+            return None
         response = http.post(
             f"{DELIVERIES}/{delivery_id}/attempts",
             headers=app_headers(app_id, private_key),
@@ -220,6 +228,21 @@ def run(binding, store, app_id, private_key, send):
             recover_binding(http, db, store.key, quota_key, app_id, private_key, send)
 
 
+def committed_access(db, key, result):
+    """Read the writer's decision and the current authorization from one snapshot."""
+    return db.execute(
+        """SELECT b.active AND NOT b.capture_paused AND
+                  b.grant_version IS NOT DISTINCT FROM marker.access_check_version,
+                  b.grant_version, b.recovery_state
+             FROM ledger_binding b
+             JOIN ledger_delivery marker USING (pot,account_id,source_id)
+             JOIN ledger_delivery outcome USING (pot,account_id,source_id)
+            WHERE (b.pot,b.account_id,b.source_id)=(%s,%s,%s)
+              AND marker.delivery=%s AND outcome.delivery=%s""",
+        (*key, result.start_receipt_id, result.event_id),
+    ).fetchone()
+
+
 def recover_binding(http, db, key, quota_key, app_id, private_key, send):
     installation, repository = (int(value.split(":")[1]) for value in key[1:])
     deadline = time.monotonic() + 65 * 60
@@ -247,24 +270,43 @@ def recover_binding(http, db, key, quota_key, app_id, private_key, send):
                 continue
         try:
             row = db.execute(
-                """SELECT grant_version,recovery_state,accept_from FROM ledger_binding
+                """SELECT accept_from FROM ledger_binding
                    WHERE (pot,account_id,source_id)=(%s,%s,%s) AND active""",
                 key,
             ).fetchone()
             if row is None:
                 return
-            grant_version, checkpoint, accept_from = row
+            (accept_from,) = row
             # The writer may be behind. Mark the start in FIFO before contacting GitHub.
             start = AccessCheckStart(**route, check_id=uuid4(), accept_from=accept_from)
             send(start)
             allowed = installation_allows(
                 http, app_id, private_key, installation, repository
             )
-            send(AccessCheckResult(**route, check_id=start.check_id, allowed=allowed))
+            result = AccessCheckResult(
+                **route, check_id=start.check_id, allowed=allowed
+            )
+            send(result)
             if not allowed:
                 logger.warning("ledger_recovery_pause_enqueued")
                 return
-            recover(
+            # SQS acknowledgement alone cannot authorize a redelivery. A signed pause
+            # can be ahead of the result, or the writer can still be down.
+            wait_until = time.monotonic() + ACCESS_RECEIPT_WAIT_SECONDS
+            decision = committed_access(db, key, result)
+            while decision is None and time.monotonic() < wait_until:
+                time.sleep(0.25)
+                decision = committed_access(db, key, result)
+            if not decision or not decision[0]:
+                logger.warning("ledger_recovery_resume_unconfirmed")
+                return
+            _, grant_version, checkpoint = decision
+
+            def can_redeliver(check=result):
+                current = committed_access(db, key, check)
+                return bool(current and current[0])
+
+            count = recover(
                 http,
                 app_id,
                 private_key,
@@ -272,8 +314,10 @@ def recover_binding(http, db, key, quota_key, app_id, private_key, send):
                 repository,
                 checkpoint=checkpoint,
                 save=save,
+                can_redeliver=can_redeliver,
             )
-            logger.info("ledger_recovery_succeeded")
+            if count is not None:
+                logger.info("ledger_recovery_succeeded")
             return
         except httpx.HTTPStatusError as exc:
             until = rate_limit_until(exc.response, datetime.now(UTC))

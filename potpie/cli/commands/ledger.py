@@ -9,9 +9,12 @@ from __future__ import annotations
 
 from datetime import datetime
 
+import httpx
 import typer
 
 from potpie.cli.commands._common import (
+    EXIT_AUTH,
+    EXIT_UNAVAILABLE,
     contract,
     emit,
     fail,
@@ -189,6 +192,50 @@ def ledger_pull(
 __all__ = ["ledger_app"]
 
 
+def _ledger_http_error(exc: httpx.HTTPError):
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        if status in {401, 403}:
+            fail(
+                code="unauthorized" if status == 401 else "forbidden",
+                message=f"Ledger access denied (HTTP {status}).",
+                next_action="Check your reader token and ask the feed owner to verify its stream grant.",
+                exit_code=EXIT_AUTH,
+            )
+        if status == 410:
+            try:
+                body = exc.response.json()
+            except ValueError:
+                body = None
+            detail = body.get("detail") if isinstance(body, dict) else None
+            floor = (
+                str(detail.get("earliest_cursor", ""))
+                if isinstance(detail, dict)
+                else ""
+            )
+            floor = (
+                floor
+                if floor.isascii() and floor.isdigit() and len(floor) <= 19
+                else None
+            )
+            fail(
+                code="cursor_expired",
+                message="The saved ledger cursor has expired."
+                + (f" Earliest available cursor is {floor}." if floor else ""),
+                detail={"earliest_cursor": floor},
+                next_action="Reconcile the missing history, then run ledger follow with --accept-expired to resume.",
+            )
+        message = f"The ledger returned HTTP {status}."
+    else:
+        message = "Could not connect to the ledger."
+    fail(
+        code="unavailable",
+        message=message,
+        next_action="Check the ledger endpoint and service health, then retry.",
+        exit_code=EXIT_UNAVAILABLE,
+    )
+
+
 @ledger_app.command("progress")
 def ledger_progress(
     pot: str = typer.Option(..., "--pot"),
@@ -202,7 +249,6 @@ def ledger_progress(
 ) -> None:
     """Show the hosted feed position, local download cursor and verified writes."""
     import os
-    import httpx
     from potpie.runtime.ledger_follow import (
         journal_progress,
         legacy_route,
@@ -230,10 +276,13 @@ def ledger_progress(
             timeout=15,
         ) as http:
             route = stream_path(feed_id, source) + "/status"
-            response = http.get(route)
-            if response.status_code == 404:
-                response = http.get(legacy_route(route))
-            response.raise_for_status()
+            try:
+                response = http.get(route)
+                if response.status_code == 404:
+                    response = http.get(legacy_route(route))
+                response.raise_for_status()
+            except httpx.HTTPError as exc:
+                _ledger_http_error(exc)
         position = response.json().get("captured_position")
         local = journal_progress(folder / "work.sqlite3")
         result = {
@@ -286,13 +335,12 @@ def ledger_follow(
     import time
     from contextlib import closing
 
-    import httpx
-
     from potpie.cli.commands._common import get_engine_client, run_engine_outcome
     from potpie.runtime.ledger_publish import MergePublisher
     from potpie.runtime.ledger_follow import (
         UnexecutedPlanError,
         open_journal,
+        page_request,
         stream_directory,
         sync_page,
     )
@@ -332,6 +380,7 @@ def ledger_follow(
                 total = 0
                 idle_seconds = 30
                 while True:
+                    previous_cursor = page_request(db)
                     try:
                         applied, more = sync_page(
                             db,
@@ -352,11 +401,14 @@ def ledger_follow(
                             and exc.response.status_code not in {408, 429}
                             and exc.response.status_code < 500
                         ):
+                            if isinstance(exc, httpx.HTTPError):
+                                _ledger_http_error(exc)
                             raise
                         time.sleep(30)
                         continue
                     total += applied
-                    if applied or more:
+                    activity = applied or more or page_request(db) != previous_cursor
+                    if activity:
                         idle_seconds = 30
                     if not more:
                         if once:
@@ -367,7 +419,7 @@ def ledger_follow(
                             return
                         # Desynchronize installations and reduce empty feed reads.
                         time.sleep(random.uniform(0.9, 1.0) * idle_seconds)  # noqa: S311
-                        if not applied:
+                        if not activity:
                             idle_seconds = min(max_idle_seconds, idle_seconds * 2)
         finally:
             lock.release()

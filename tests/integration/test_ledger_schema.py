@@ -528,9 +528,9 @@ def test_recovery_restarts_at_throttled_page_and_revokes_a_missing_installation(
 
         pending = []
 
-        def run():
+        def run(send=current.apply_access_check):
             recovery.recover_binding(
-                http, db, current.key, "github-app:17", "17", None, pending.append
+                http, db, current.key, "github-app:17", "17", None, send
             )
 
         run()
@@ -557,7 +557,7 @@ def test_recovery_restarts_at_throttled_page_and_revokes_a_missing_installation(
             "SELECT recovery_state FROM ledger_binding WHERE account_id='github:10'"
         ).fetchone() == (None,)
         phase = "uninstalled"
-        run()
+        run(pending.append)
         assert current.page(0, 10)["next_cursor"] == "0"
         assert not db.execute(
             "SELECT capture_paused FROM ledger_binding WHERE account_id='github:10'"
@@ -570,9 +570,6 @@ def test_recovery_restarts_at_throttled_page_and_revokes_a_missing_installation(
         ).fetchone() == (True,)
         phase = "restored"
         run()
-        assert len(pending) == 2
-        for check in pending:
-            current.apply_access_check(check)
         assert db.execute(
             "SELECT active, capture_paused FROM ledger_binding WHERE account_id='github:10'"
         ).fetchone() == (True, False)
@@ -942,7 +939,7 @@ def signed_fifo(store, monkeypatch):
         app.include_router(github_routes(b, secret, transport.send))
         with TestClient(app) as client:
 
-            def post(kind, body):
+            def post(kind, body, delivery_id=None):
                 raw = json.dumps(
                     {
                         "installation": {"id": 17},
@@ -950,7 +947,7 @@ def signed_fifo(store, monkeypatch):
                         **body,
                     }
                 ).encode()
-                delivery_id = str(uuid4())
+                delivery_id = delivery_id or str(uuid4())
                 response = client.post(
                     "/webhooks/github",
                     content=raw,
@@ -1039,6 +1036,7 @@ def test_signed_pause_and_recovery_before_writer_restart(
     from event_ledger.app import build_app
     from event_ledger.store import Binding
 
+    monkeypatch.setattr(recovery, "ACCESS_RECEIPT_WAIT_SECONDS", 0)
     transport, target, post = signed_fifo
 
     def pause():
@@ -1109,6 +1107,98 @@ def test_signed_pause_and_recovery_before_writer_restart(
     assert [e["delivery_id"] for e in events[1:]] == (
         [] if pause_during_check else [merge]
     )
+
+
+def test_failed_public_merge_redelivered_only_after_committed_resume(
+    signed_fifo, monkeypatch
+):
+    import httpx
+    from event_ledger import dispatcher, recovery
+    from event_ledger.envelope import AccessCheckResult
+
+    transport, target, post = signed_fifo
+    guid = str(uuid4())
+    attempts = []
+    inject_pause = True
+
+    def drain():
+        dispatcher.dispatch_batch(transport.sqs, transport.url, Event())
+
+    def send(control):
+        transport.send(control)
+        # Drain all messages up to the result, including the intervening signed pause.
+        if isinstance(control, AccessCheckResult):
+            deadline = time.monotonic() + 10
+            with target.connect() as check:
+                check.autocommit = True
+                while not check.execute(
+                    "SELECT 1 FROM ledger_delivery WHERE (pot,account_id,source_id,delivery)=(%s,%s,%s,%s)",
+                    (*target.key, control.event_id),
+                ).fetchone():
+                    assert time.monotonic() < deadline
+                    drain()
+
+    def provider(request):
+        if request.url.path == "/app/installations/17":
+            if inject_pause:
+                post(
+                    "repository",
+                    {"action": "privatized", "repository": {"id": 99, "private": True}},
+                )
+            return httpx.Response(200, json={"suspended_at": None})
+        if request.url.path.endswith("/access_tokens"):
+            return httpx.Response(201, json={"token": "fixture"})
+        if request.url.path == "/installation/repositories":
+            return httpx.Response(
+                200, json={"repositories": [{"id": 99, "private": False}]}
+            )
+        if request.url.path == recovery.DELIVERIES:
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 44,
+                        "guid": guid,
+                        "installation_id": 17,
+                        "repository_id": 99,
+                        "event": "pull_request",
+                        "status_code": 204 if attempts else 502,
+                        "delivered_at": datetime.now(UTC).isoformat(),
+                    }
+                ],
+            )
+        assert request.method == "POST" and request.url.path.endswith("/44/attempts")
+        attempts.append(
+            post(
+                "pull_request",
+                {"action": "closed", "pull_request": {"merged": True}},
+                guid,
+            )
+        )
+        drain()
+        return httpx.Response(202)
+
+    monkeypatch.setattr(recovery, "app_headers", lambda *_: {})
+    with (
+        target.connect() as db,
+        httpx.Client(
+            base_url="https://api.github.com", transport=httpx.MockTransport(provider)
+        ) as http,
+    ):
+        db.autocommit = True
+
+        def run():
+            recovery.recover_binding(
+                http, db, target.key, "github-app:17", "17", None, send
+            )
+
+        run()
+        assert attempts == []
+        inject_pause = False
+        run()
+        run()
+        assert attempts == [guid]
+        assert [e["delivery_id"] for e in target.page(1, 10)["events"]] == [guid]
 
 
 def test_access_check_receipts_survive_retries_and_fence_reauthorization(

@@ -84,6 +84,56 @@ def test_recovery_paginates_and_only_retries_latest_scoped_failure():
     }
 
 
+def test_failed_retry_does_not_hide_new_deliveries_or_retry_expired_ids(monkeypatch):
+    from copy import deepcopy
+    from event_ledger import recovery
+
+    monkeypatch.setattr(recovery, "app_headers", lambda *_: {})
+    now = datetime.now(UTC)
+    state = {
+        "url": None,
+        "attempts": {
+            "expired": [(now - timedelta(days=4)).isoformat(), 9, False],
+            "old": [now.isoformat(), 10, False],
+        },
+    }
+    seen = []
+    new_id = 11
+
+    def save(value):
+        nonlocal state
+        state = deepcopy(value)
+
+    def provider(request):
+        seen.append(request.url.path)
+        if request.method == "GET":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "installation_id": 10,
+                        "repository_id": 99,
+                        "id": new_id,
+                        "guid": str(new_id),
+                        "delivered_at": now.isoformat(),
+                        "status_code": 502,
+                    }
+                ],
+            )
+        return httpx.Response(502 if request.url.path.endswith("/10/attempts") else 202)
+
+    with httpx.Client(
+        base_url="https://api.github.com", transport=httpx.MockTransport(provider)
+    ) as http:
+        for new_id in (11, 12):
+            with pytest.raises(RuntimeError, match="redelivery"):
+                recover(http, "17", None, 10, 99, checkpoint=state, save=save)
+    assert seen.count(recovery.DELIVERIES) == 2
+    assert seen.count(recovery.DELIVERIES + "/10/attempts") == 2
+    assert all(recovery.DELIVERIES + f"/{i}/attempts" in seen for i in (11, 12))
+    assert all("/9/attempts" not in path for path in seen)
+
+
 def test_recovery_rejects_foreign_pagination_and_surfaces_rate_limit():
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     for response, error in [

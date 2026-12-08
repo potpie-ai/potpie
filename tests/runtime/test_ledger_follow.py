@@ -227,12 +227,127 @@ def test_follower_idle_budget_and_reset(tmp_path, monkeypatch, options, expected
     assert waits == expected
 
 
+@pytest.mark.parametrize(
+    ("command", "status", "expected", "exit_code"),
+    [
+        ("follow", 410, "cursor_expired", 1),
+        ("progress", 403, "forbidden", 4),
+        ("follow", 401, "unauthorized", 4),
+    ],
+)
+def test_reader_commands_explain_ledger_errors(
+    tmp_path, monkeypatch, command, status, expected, exit_code
+):
+    import json
+    from typer.testing import CliRunner
+    from potpie.cli.commands import _common, ledger
+
+    client = httpx.Client
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(
+            status, json={"detail": {"code": "cursor_expired", "earliest_cursor": "42"}}
+        )
+    )
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kwargs: client(transport=transport, **kwargs)
+    )
+    monkeypatch.setenv("POTPIE_LEDGER_URL", "https://example.test")
+    monkeypatch.setenv("POTPIE_LEDGER_TOKEN", "fixture")
+    monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
+    monkeypatch.setattr(ledger, "get_root_runtime", lambda: None)
+    monkeypatch.setattr(ledger, "resolve_pot_id", lambda host, pot: pot)
+    monkeypatch.setattr(_common, "get_engine_client", lambda pot: None)
+    monkeypatch.setattr(_common, "is_json", lambda: True)
+    args = [command, "--pot", "p", "--source", "slack:C"]
+    if command == "follow":
+        args.append("--once")
+    result = CliRunner().invoke(ledger.ledger_app, args)
+    assert result.exit_code == exit_code, result.output
+    error = json.loads(result.output)
+    assert error["code"] == expected
+    if status == 410:
+        assert error["detail"]["earliest_cursor"] == "42"
+        assert "--accept-expired" in error["recommended_next_action"]
+    else:
+        assert "grant" in error["recommended_next_action"]
+
+
+def test_slack_deliveries_reset_cli_poll_interval(tmp_path, monkeypatch):
+    import random
+    import time
+    import typer
+    from typer.testing import CliRunner
+    from event_ledger.envelope import Envelope
+    from potpie.cli.commands import _common, ledger
+
+    waits = []
+
+    def page(request):
+        cursor = int(request.url.params["after"])
+        event = Envelope(
+            feed_id="p",
+            account_id="slack:T",
+            source_id="slack:C",
+            delivery_id=str(cursor + 1),
+            event_type="message",
+            provider="slack",
+            raw_payload="{}",
+        )
+        events = [event.feed_record()] if len(waits) >= 4 else []
+        return httpx.Response(
+            200,
+            json={
+                "events": events,
+                "has_more": False,
+                "next_cursor": str(cursor + len(events)),
+            },
+        )
+
+    def wait(seconds):
+        waits.append(seconds)
+        if len(waits) == 10:
+            raise typer.Exit(0)
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kwargs: client(transport=httpx.MockTransport(page), **kwargs),
+    )
+    monkeypatch.setenv("POTPIE_LEDGER_URL", "https://example.test")
+    monkeypatch.setenv("POTPIE_LEDGER_TOKEN", "fixture")
+    monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
+    monkeypatch.setattr(ledger, "get_root_runtime", lambda: None)
+    monkeypatch.setattr(ledger, "resolve_pot_id", lambda host, pot: pot)
+    monkeypatch.setattr(_common, "get_engine_client", lambda pot: None)
+    monkeypatch.setattr(random, "uniform", lambda lo, hi: hi)
+    monkeypatch.setattr(time, "sleep", wait)
+    result = CliRunner().invoke(
+        ledger.ledger_app,
+        ["follow", "--pot", "p", "--source", "slack:C", "--max-idle-seconds", "300"],
+    )
+    assert result.exit_code == 0, result.exception
+    assert waits == [30, 60, 120, 240] + [30] * 6
+
+
 @pytest.mark.asyncio
-async def test_daemon_shutdown_waits_for_current_graph_write(tmp_path):
+async def test_daemon_shutdown_waits_for_current_graph_write(tmp_path, monkeypatch):
     import asyncio
     import threading
     from contextlib import closing
     from potpie.daemon.ledger_sync import DaemonLedgerSync
+
+    cancellation_seen = asyncio.Event()
+    shield = asyncio.shield
+
+    async def observe_cancellation(batch):
+        try:
+            return await shield(batch)
+        except asyncio.CancelledError:
+            cancellation_seen.set()
+            raise
+
+    monkeypatch.setattr(asyncio, "shield", observe_cancellation)
 
     sync = DaemonLedgerSync(tmp_path, None)
     entered = threading.Event()
@@ -255,8 +370,10 @@ async def test_daemon_shutdown_waits_for_current_graph_write(tmp_path):
             assert await asyncio.to_thread(entered.wait, 3)
             stop = asyncio.create_task(sync.stop())
             try:
-                await asyncio.sleep(0)
-                assert not stop.done()
+                await asyncio.wait_for(cancellation_seen.wait(), 2)
+                assert (
+                    not completed.is_set() and not sync.task.done() and not stop.done()
+                )
             finally:
                 release.set()
                 await stop
