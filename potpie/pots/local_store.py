@@ -21,6 +21,7 @@ from typing import Any
 
 from potpie.config.local_paths import default_home
 from potpie.config.local_state import local_json_transaction
+from potpie_context_engine.core.repository_identity import repo_identity_key
 
 
 def _empty_state() -> dict[str, Any]:
@@ -238,23 +239,10 @@ class LocalPotStore:
 
 
 def _repo_identity_key(value: str) -> str | None:
-    raw = (value or "").strip()
-    if not raw:
-        return None
-    if raw.startswith((".", "~")) or Path(raw).is_absolute():
-        return str(Path(raw).expanduser().resolve(strict=False))
-    if raw.endswith(".git"):
-        raw = raw[:-4]
-    if raw.startswith("git@") and ":" in raw:
-        host, path = raw[4:].split(":", 1)
-        return f"{host}/{path}".strip("/").lower()
-    if "://" in raw:
-        from urllib.parse import urlparse
-
-        parsed = urlparse(raw)
-        if parsed.netloc and parsed.path:
-            return f"{parsed.netloc}/{parsed.path.strip('/')}".lower()
-    return raw.strip("/").lower()
+    # Routing looks defaults up by the clone's normalized origin, so writes use
+    # the canonical normalizer too. A private copy kept the URL's user and any
+    # token (``git@`` in ``ssh://git@host/...``), storing keys no lookup matched.
+    return repo_identity_key(value)
 
 
 __all__ = ["LocalPotStore"]
