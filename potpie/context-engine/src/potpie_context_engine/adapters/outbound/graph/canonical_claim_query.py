@@ -221,6 +221,23 @@ def vector_filter_is_selective(filter_: ClaimQueryFilter) -> bool:
     return bool(filter_.predicate_in or filter_.subgraph_not_in)
 
 
+def _stored_list_cypher(value: str, *, ids: bool) -> str:
+    """``value`` as a list, also when an older engine stored its JSON text.
+
+    The in-query form of ``repository_visibility._stored_list``. String
+    functions fail on a list, and list functions on a string, so the text of
+    a flat JSON list is split only inside a comprehension that keeps strings.
+    """
+    text = "replace(replace(replace(text, '[', ''), ']', ''), '\"', '')"
+    item = "toInteger(trim(item))" if ids else "trim(item)"
+    parsed = f"[item IN split({text}, ',') WHERE trim(item) <> '' | {item}]"
+    return (
+        f"coalesce(head([text IN [{value}] WHERE typeOf(text) = 'String'"
+        f" | {parsed}]), CASE typeOf({value}) WHEN 'List' THEN {value}"
+        " ELSE [] END)"
+    )
+
+
 def visible_cypher(element: str) -> str:
     """A predicate that holds unless ``element`` is known only from hidden sources.
 
@@ -228,8 +245,8 @@ def visible_cypher(element: str) -> str:
     ``$hidden_ids`` and ``$hidden_repos`` parameters of ``hidden_params``.
     A kind of source with nothing hidden is not judged.
     """
-    ids = f"coalesce({element}.prov_sources, [])"
-    names = f"coalesce({element}.prov_repositories, [])"
+    ids = _stored_list_cypher(f"{element}.prov_sources", ids=True)
+    names = _stored_list_cypher(f"{element}.prov_repositories", ids=False)
     return (
         f"(NOT (size({ids}) + size({names}) > 0"
         f" AND NOT '{NO_REPOSITORY}' IN {names}"

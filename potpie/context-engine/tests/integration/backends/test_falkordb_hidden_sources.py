@@ -115,6 +115,12 @@ def test_the_in_query_rule_matches_the_shared_one(graph):
         {"prov_sources": [1], "prov_repositories": ["a/b/d"]},
         {"prov_sources": [3], "prov_repositories": ["a/b/c"]},
         {"prov_sources": [1], "prov_repositories": ["NONE"]},
+        # Lists an older engine stored as their JSON text.
+        {"prov_repositories": '["a/b/c"]'},
+        {"prov_repositories": '["a/b/c", "a/b/d"]'},
+        {"prov_sources": "[1, 2]", "prov_repositories": '["a/b/c"]'},
+        {"prov_sources": "[3]"},
+        {"prov_repositories": '["NONE"]'},
     ]
     for index, props in enumerate(cases):
         graph.query(
