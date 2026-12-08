@@ -144,6 +144,11 @@ class GraphCommitService:
                     )
 
         def redact(receipt: CommitReceipt) -> CommitReceipt | None:
+            # A revert or rollback applies no plan; the engine alone sets these.
+            if receipt.reverts_commit_id or receipt.rollback_target_commit_id:
+                return visible_receipt(
+                    receipt, hidden=hidden, query=claim_query, planned=False
+                )
             since = receipt.committed_at - before
             until = receipt.committed_at + _CLOCK_SKEW
             if not covered:

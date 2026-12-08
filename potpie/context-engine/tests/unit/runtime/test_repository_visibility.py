@@ -504,6 +504,40 @@ async def test_hidden_history_reads_async_only_host_stores(tmp_path):
     assert len(plans.lists) == 2
 
 
+async def test_history_does_not_look_up_plans_for_reverts(tmp_path):
+    mirror = LocalCommitMirror(tmp_path / "commits.sqlite")
+    host = _Host(mirror)
+    host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
+    commits = host.runtime.commit_service
+    commits.previews = LocalRollbackPreviews(tmp_path / "previews.sqlite")
+    host.write(REPO_B, "service:b")
+    for _ in range(3):
+        head = (await commits.commits_async(pot_id=POT))["headers"][0]["commit_id"]
+        preview = await commits.revert_preview_async(
+            head, pot_id=POT, expected_head=head
+        )
+        applied = await commits.apply_preview_async(
+            preview["preview"].preview_id, pot_id=POT
+        )
+        assert applied["ok"], applied
+    backend, plans, inbox = host.stores
+    plans = _AsyncOnlyPlans(plans)
+    served = build_graph_runtime(
+        backend,
+        plans,
+        inbox,
+        hidden_repositories=lambda pot_id: ["github.com/other/repo"],
+        commit_mirror=mirror,
+        commit_authorize=_allow,
+    )
+
+    page = await served.commit_service.commits_async(pot_id=POT)
+
+    assert page["ok"] and len(page["headers"]) == 4, page
+    # A revert applies no plan, so none is looked up for it.
+    assert not [window for window, _ in plans.lists if "mutation_id" in window]
+
+
 def test_a_rejected_proposal_is_hidden_with_its_repository():
     host = _Host()
     host.source = REPO_A
