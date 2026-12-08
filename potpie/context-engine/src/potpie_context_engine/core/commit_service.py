@@ -78,6 +78,8 @@ def failure(code: str, message: str) -> dict[str, Any]:
 
 #: Allowed clock difference between a plan's creation and its commit.
 _CLOCK_SKEW = timedelta(minutes=5)
+#: The most plans one history read loads by time to match commits to them.
+_MAX_PLAN_WINDOW_ROWS = 256
 
 
 def _bridged():
@@ -128,17 +130,27 @@ class GraphCommitService:
             return None
         claim_query, plan_store = self.claim_query, self.plan_store
         # A commit applies a plan created at most one plan lifetime earlier,
-        # so plans are read for the time span the commits seen so far cover.
-        # A commit whose plan lies outside it (a longer-lived plan, or no
+        # so plans are read for the time span the commits seen so far cover,
+        # up to a bound on the plans read that way. A commit whose plan is
+        # not among them (a longer-lived plan, one past the bound, or no
         # plan at all) is looked up alone by its mutation.
         before = self.plan_ttl + _CLOCK_SKEW
         sources: dict[str, set[tuple[int | None, str | None]]] = {}
         covered: list[datetime] = []  # [earliest, latest] read so far
+        window_rows = _MAX_PLAN_WINDOW_ROWS
 
         def read(**window: Any) -> None:
+            nonlocal window_rows
             if plan_store is None:
                 return
-            for plan in plan_store.list(pot_id=pot_id, **window):
+            if "mutation_id" not in window:
+                if window_rows <= 0:
+                    return
+                window["limit"] = window_rows
+            found = plan_store.list(pot_id=pot_id, **window)
+            if "mutation_id" not in window:
+                window_rows -= len(found)
+            for plan in found:
                 if plan.mutation_id:
                     sources.setdefault(plan.mutation_id, set()).add(
                         (plan.source_id, plan.source_repository)

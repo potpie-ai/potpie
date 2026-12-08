@@ -904,3 +904,69 @@ async def test_a_commit_page_reads_past_hidden_commits(tmp_path, monkeypatch):
         "potpie_context_engine.core.journal_history._MAX_REDACTED_SCAN", 3
     )
     assert await pages(limit=2) == [[], ["service:p1", "service:p0"]]
+
+
+class _CountingPlans:
+    """A plan store that counts the plans its reads return."""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self.rows = 0
+
+    def list(self, **kwargs):
+        found = self._inner.list(**kwargs)
+        self.rows += len(found)
+        return found
+
+    async def list_async(self, **kwargs):
+        return self.list(**kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+async def test_hidden_history_reads_a_bounded_number_of_plans(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "potpie_context_engine.core.workbench_service._MAX_HISTORY_PLAN_SCAN", 50
+    )
+    monkeypatch.setattr(
+        "potpie_context_engine.core.commit_service._MAX_PLAN_WINDOW_ROWS", 50
+    )
+    mirror = LocalCommitMirror(tmp_path / "commits.sqlite")
+    host = _Host(mirror)
+    host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
+    host.write(REPO_B, "service:b", source_id=2)
+    backend, plans, inbox = host.stores
+    # Many more plans in the same window, none of which commits.
+    newest = plans.list(pot_id=POT)[0]
+    for n in range(500):
+        plans.save(
+            replace(
+                newest,
+                plan_id=f"mutation-plan:other-{n}",
+                mutation_id=f"other-{n}",
+                created_at=newest.created_at + timedelta(milliseconds=n + 1),
+            )
+        )
+    counting = _CountingPlans(plans)
+    served = build_graph_runtime(
+        backend,
+        counting,
+        inbox,
+        hidden_source_ids=lambda pot_id: [99],
+        commit_mirror=mirror,
+        commit_authorize=_allow,
+    )
+
+    # No plan matches the filter: the page comes back short.
+    history = served.history(
+        pot_id=POT, limit=1, entity_key="service:none", include_claims=False
+    )
+    assert history.ok and history.entries == ()
+    assert counting.rows <= 2 * 50
+
+    counting.rows = 0
+    page = await served.commit_service.commits_async(pot_id=POT, limit=1)
+    assert page["ok"] and len(page["headers"]) == 1, page
+    # The commit's own plan is found by its mutation past the window bound.
+    assert counting.rows <= 50 + 1

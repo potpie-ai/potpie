@@ -127,6 +127,8 @@ _DEFAULT_INBOX_LEASE_SECONDS = 1800
 _MAX_INBOX_LEASE_SECONDS = 86400
 _LOG = logging.getLogger(__name__)
 _QUALITY_SCAN_MAX = 5000
+#: The most plans one history read inspects when sources are hidden.
+_MAX_HISTORY_PLAN_SCAN = 1_000
 _DEFAULT_LOW_CONFIDENCE_THRESHOLD = 0.5
 _QUALITY_SUMMARY_REPORTS = (
     "duplicate-candidates",
@@ -304,10 +306,16 @@ class GraphWorkbenchService(GraphCommitSurface):
                 if _record_matches_history_filter(record, request)
                 and not plan_hidden(hidden, record.source_id, record.source_repository)
             )
-            # Hidden plans do not count toward the limit: read further back.
-            if not hidden or len(records) >= request.limit or len(found) < fetch:
+            # Hidden plans do not count toward the limit: read further back,
+            # up to a bound past which the page comes back short.
+            if (
+                not hidden
+                or len(records) >= request.limit
+                or len(found) < fetch
+                or fetch >= _MAX_HISTORY_PLAN_SCAN
+            ):
                 break
-            fetch *= 4
+            fetch = min(fetch * 4, _MAX_HISTORY_PLAN_SCAN)
         records = records[: request.limit]
         entries = [_history_entry_from_plan(record) for record in records]
 
