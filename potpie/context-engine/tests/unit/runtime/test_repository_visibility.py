@@ -1,5 +1,8 @@
 """Knowledge known only from repositories the host hides is left out of reads."""
 
+from dataclasses import replace
+from datetime import datetime, timedelta
+
 import pytest
 
 from potpie_context_engine.adapters.outbound.graph.local_commit_mirror import (
@@ -403,7 +406,7 @@ class _AsyncOnlyPlans:
 
     def __init__(self, inner) -> None:
         self._inner = inner
-        self.lists = 0
+        self.lists: list[tuple[dict, tuple[str, ...]]] = []
 
     async def reserve_idempotency_async(self, **kwargs):
         return self._inner.reserve_idempotency(**kwargs)
@@ -418,8 +421,9 @@ class _AsyncOnlyPlans:
         return self._inner.compare_and_set(**kwargs)
 
     async def list_async(self, **kwargs):
-        self.lists += 1
-        return self._inner.list(**kwargs)
+        found = self._inner.list(**kwargs)
+        self.lists.append((kwargs, tuple(plan.plan_id for plan in found)))
+        return found
 
 
 class _AsyncOnlyClaims:
@@ -462,6 +466,16 @@ async def test_hidden_history_reads_async_only_host_stores(tmp_path):
     for key in ("service:b", "service:c", "service:d"):
         host.write(REPO_B, key)
     backend, plans, inbox = host.stores
+    # A plan from long before these commits, which history must not read.
+    newest = plans.list(pot_id=POT)[0]
+    plans.save(
+        replace(
+            newest,
+            plan_id="mutation-plan:old",
+            mutation_id="old",
+            created_at=newest.created_at - timedelta(days=30),
+        )
+    )
     plans = _AsyncOnlyPlans(plans)
     served = build_graph_runtime(
         _AsyncOnlyClaimsBackend(backend),
@@ -474,13 +488,20 @@ async def test_hidden_history_reads_async_only_host_stores(tmp_path):
 
     page = await served.commit_service.commits_async(pot_id=POT)
     assert page["ok"] and len(page["headers"]) == 3, page
-    # The page's commits are matched to their plans in one store read.
-    assert plans.lists == 1
+    # The page's commits are matched to their plans in one store read,
+    # bounded to the time their plans can have been created in.
+    assert len(plans.lists) == 1
+    window, found = plans.lists[0]
+    times = [
+        datetime.fromisoformat(header["committed_at"]) for header in page["headers"]
+    ]
+    assert window["since"] <= min(times) and window["until"] >= max(times)
+    assert "mutation-plan:old" not in found and len(found) == 3
     detail = await served.commit_service.commit_show_async(
         page["headers"][0]["commit_id"], pot_id=POT
     )
     assert detail["ok"], detail
-    assert plans.lists == 2
+    assert len(plans.lists) == 2
 
 
 def test_a_rejected_proposal_is_hidden_with_its_repository():

@@ -18,6 +18,7 @@ from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from potpie_context_engine.core.commit_service import (
@@ -1185,6 +1186,7 @@ def build_graph_runtime(
         claim_query=_ClaimQueryPortBridge(backend.claim_query),
         hidden_repositories=hidden_repositories,
         plan_store=runtime_plan_store,
+        plan_ttl=timedelta(seconds=workbench.default_plan_ttl_seconds),
     )
     workbench.commit_service = commits
     return GraphRuntime(

@@ -75,6 +75,10 @@ def failure(code: str, message: str) -> dict[str, Any]:
     }
 
 
+#: Allowed clock difference between a plan's creation and its commit.
+_CLOCK_SKEW = timedelta(minutes=5)
+
+
 def _bridged():
     """Redaction reads the plan and claim stores from worker threads; a
     host's store may be async-only, so those threads use this loop."""
@@ -97,9 +101,11 @@ class GraphCommitService:
         claim_query: ClaimQueryPort | None = None,
         hidden_repositories: Callable[[str], Collection[str]] | None = None,
         plan_store: GraphPlanStorePort | None = None,
+        plan_ttl: timedelta = timedelta(hours=1),
     ):
         self.claim_query = claim_query
         self.plan_store = plan_store
+        self.plan_ttl = plan_ttl
         self.hidden_repositories = hidden_repositories
         self.journal = journal
         self.mirror = mirror
@@ -120,18 +126,38 @@ class GraphCommitService:
         if not hidden or self.claim_query is None:
             return None
         claim_query, plan_store = self.claim_query, self.plan_store
-        # Each plan's repository by its mutation, read once per call.
-        sources: dict[str, set[str | None]] | None = None
+        # A commit applies a plan created at most one plan lifetime earlier,
+        # so plans are read for the time span the commits seen so far cover.
+        # A commit whose plan lies outside it (a longer-lived plan, or no
+        # plan at all) is looked up alone by its mutation.
+        before = self.plan_ttl + _CLOCK_SKEW
+        sources: dict[str, set[str | None]] = {}
+        covered: list[datetime] = []  # [earliest, latest] read so far
+
+        def read(**window: Any) -> None:
+            if plan_store is None:
+                return
+            for plan in plan_store.list(pot_id=pot_id, **window):
+                if plan.mutation_id:
+                    sources.setdefault(plan.mutation_id, set()).add(
+                        plan.source_repository
+                    )
 
         def redact(receipt: CommitReceipt) -> CommitReceipt | None:
-            nonlocal sources
-            if sources is None:
-                sources = {}
-                for plan in plan_store.list(pot_id=pot_id) if plan_store else ():
-                    if plan.mutation_id:
-                        sources.setdefault(plan.mutation_id, set()).add(
-                            plan.source_repository
-                        )
+            since = receipt.committed_at - before
+            until = receipt.committed_at + _CLOCK_SKEW
+            if not covered:
+                covered[:] = [until, until]
+            if until > covered[1]:
+                read(since=covered[1], until=until)
+                covered[1] = until
+            if since < covered[0]:
+                # Pages run newest first, so read one more lifetime back too.
+                read(since=since - before, until=covered[0])
+                covered[0] = since - before
+            if receipt.commit_id not in sources:
+                read(mutation_id=receipt.commit_id)
+                sources.setdefault(receipt.commit_id, set())
             plans = sources.get(receipt.commit_id, set())
             if any(source in hidden for source in plans):
                 return None
