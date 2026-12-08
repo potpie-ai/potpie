@@ -284,21 +284,28 @@ class GraphWorkbenchService(GraphCommitSurface):
             until=until,
             limit=max(1, min(int(limit or 50), 500)),
         )
-        records = self.plan_store.list(
-            pot_id=pot_id,
-            plan_id=request.plan_id,
-            mutation_id=request.mutation_id,
-            since=since,
-            until=until,
-            limit=request.limit,
-        )
         hidden = hidden_for_read(self.hidden_repositories, pot_id)
-        records = tuple(
-            record
-            for record in records
-            if _record_matches_history_filter(record, request)
-            and record.source_repository not in hidden
-        )
+        fetch = request.limit
+        while True:
+            found = self.plan_store.list(
+                pot_id=pot_id,
+                plan_id=request.plan_id,
+                mutation_id=request.mutation_id,
+                since=since,
+                until=until,
+                limit=fetch,
+            )
+            records = tuple(
+                record
+                for record in found
+                if _record_matches_history_filter(record, request)
+                and record.source_repository not in hidden
+            )
+            # Hidden plans do not count toward the limit: read further back.
+            if not hidden or len(records) >= request.limit or len(found) < fetch:
+                break
+            fetch *= 4
+        records = records[: request.limit]
         entries = [_history_entry_from_plan(record) for record in records]
 
         rows, unsupported = (
@@ -962,6 +969,9 @@ def _history_claim_rows(
     claim_keys = set()
     if request.claim_key:
         claim_keys.add(request.claim_key)
+    if request.plan_id and not records:
+        # The named plan is missing or hidden: no claims are its.
+        return (), ()
     if request.plan_id and not mutation_ids:
         for record in records:
             claim_keys.update(_claim_keys_from_record(record))

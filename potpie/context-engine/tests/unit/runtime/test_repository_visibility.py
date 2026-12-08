@@ -1,7 +1,7 @@
 """Knowledge known only from repositories the host hides is left out of reads."""
 
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -11,8 +11,9 @@ from potpie_context_engine.adapters.outbound.graph.local_commit_mirror import (
 from potpie_context_engine.adapters.outbound.graph.local_rollback_previews import (
     LocalRollbackPreviews,
 )
-from potpie_context_engine.core.graph_journal import journal_json
+from potpie_context_engine.core.graph_journal import CommitReceipt, journal_json
 from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter
+from potpie_context_engine.core.repository_visibility import visible_receipt
 from potpie_context_engine.core.runtime import build_graph_runtime
 from potpie_context_engine.testing import (
     InMemoryGraphInboxStore,
@@ -538,6 +539,46 @@ async def test_history_does_not_look_up_plans_for_reverts(tmp_path):
     assert not [window for window, _ in plans.lists if "mutation_id" in window]
 
 
+def test_plan_history_counts_and_scopes_only_visible_plans():
+    host = _Host()
+    host.write(REPO_B, "service:c")
+    host.write(REPO_A, "service:b")
+    hidden_plan = host.runtime.plan_store.list(pot_id=POT)[0].plan_id
+    host.hidden = [REPO_A]
+
+    # The newest plan is hidden; the limit still finds B's.
+    newest = host.runtime.history(pot_id=POT, limit=1, include_claims=False)
+    # Naming the hidden plan returns nothing, not other plans' claims.
+    scoped = host.runtime.history(
+        pot_id=POT, plan_id=hidden_plan, entity_key="service:a"
+    )
+
+    assert [entry.kind for entry in newest.entries] == ["plan"]
+    assert scoped.entries == ()
+
+
+def test_a_commit_with_no_changes_is_left_out_when_something_is_hidden():
+    host = _Host()
+    receipt = CommitReceipt(
+        "resource-complete:op",
+        POT,
+        "generation",
+        1,
+        None,
+        "fingerprint",
+        datetime.now(timezone.utc),
+        "actor",
+        "resource complete",
+        "resource",
+        "write",
+        False,
+    )
+    query = host.runtime.backend.claim_query
+
+    assert visible_receipt(receipt, hidden={REPO_A}, query=query) is None
+    assert visible_receipt(receipt, hidden=set(), query=query) is receipt
+
+
 def test_a_rejected_proposal_is_hidden_with_its_repository():
     host = _Host()
     host.source = REPO_A
@@ -625,11 +666,11 @@ async def test_a_commit_page_reads_past_hidden_commits(tmp_path, monkeypatch):
     host.hidden = [REPO_A]
     commits = host.runtime.commit_service
 
-    async def pages() -> list[list[str]]:
-        """Every page of one commit at a time: the subjects each one touched."""
+    async def pages(limit: int = 1) -> list[list[str]]:
+        """Every page of ``limit`` commits: the subjects each one touched."""
         out, cursor = [], None
         while True:
-            page = await commits.commits_async(pot_id=POT, cursor=cursor, limit=1)
+            page = await commits.commits_async(pot_id=POT, cursor=cursor, limit=limit)
             assert page["ok"], page
             out.append(
                 [
@@ -651,3 +692,9 @@ async def test_a_commit_page_reads_past_hidden_commits(tmp_path, monkeypatch):
         "potpie_context_engine.core.journal_history._MAX_REDACTED_SCAN", 2
     )
     assert await pages() == [[], ["service:p1"], ["service:p0"]]
+    # A batch never reads past the bound: two hidden commits, then only one
+    # more of the next batch.
+    monkeypatch.setattr(
+        "potpie_context_engine.core.journal_history._MAX_REDACTED_SCAN", 3
+    )
+    assert await pages(limit=2) == [[], ["service:p1", "service:p0"]]

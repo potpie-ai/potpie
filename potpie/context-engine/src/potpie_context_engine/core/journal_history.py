@@ -332,7 +332,8 @@ async def list_history(
             )
         for row in rows:
             verify_header(row)
-        batch = rows[:limit]
+        # Never read past the scan bound; the cursor resumes where it stops.
+        batch = rows[: min(limit, _MAX_REDACTED_SCAN - scanned)]
         more = len(rows) > len(batch)
         for index, header in enumerate(await shown(batch)):
             if len(page) == limit:

@@ -193,8 +193,11 @@ def visible_receipt(
     is hidden now.
     """
     changes = (*receipt.semantic_changes, *receipt.audit_changes)
-    if not hidden or not changes:
+    if not hidden:
         return receipt
+    if not changes:
+        # Nothing in it shows, like any commit whose changes are all hidden.
+        return None
     records = [(c.record_id, c.kind, c.logical_key) for c in changes] + [
         (c["record_id"], c["kind"], c["logical_key"]) for c in receipt.display_context
     ]
