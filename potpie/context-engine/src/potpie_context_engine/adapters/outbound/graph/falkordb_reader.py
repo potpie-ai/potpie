@@ -143,6 +143,7 @@ def _profile_operators(graph, cypher, params):
 
     return walk(graph.profile(cypher, params=params).structured_plan, 0)
 
+
 #: With something hidden, the vector query asks for this many neighbours at
 #: most; see ``_hidden_candidate_k``.
 _VECTOR_K_HIDDEN_CAP = 5000
