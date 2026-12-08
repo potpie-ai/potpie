@@ -51,6 +51,7 @@ from potpie.runtime.protocol import (
     ShutdownResult,
     SuccessResponse,
     TransportFailure,
+    REQUEST_TOO_LARGE,
     response_validation_error,
 )
 from potpie.runtime.resource_manager import (
@@ -1097,6 +1098,16 @@ async def _send_protocol_request(
     try:
         response = await transport.send(request)
     except TransportFailure as exc:
+        if exc.code == REQUEST_TOO_LARGE and not exc.dispatched:
+            return Failure(
+                ProtocolTransportError(
+                    code=exc.code,
+                    message="The encoded resource import exceeds the HTTP request limit.",
+                    details={"dispatched": False, "outcome_unknown": False},
+                    recommended_next_action="Split the source into smaller documents and retry.",
+                    retry_posture="safe",
+                )
+            )
         outcome_unknown = _outcome_may_be_unknown(safety, dispatched=exc.dispatched)
         return Failure(
             ProtocolTransportError(

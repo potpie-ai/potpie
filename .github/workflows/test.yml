@@ -94,40 +94,7 @@ jobs:
           if-no-files-found: error
 
   build-parsing:
-    name: Build parsing wheel (Linux, Python ${{ matrix.python }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ["3.12", "3.13", "3.14"]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
-      - uses: astral-sh/setup-uv@v4
-        with:
-          version: "0.10.7"
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
-        with:
-          toolchain: stable
-      - name: Build the interpreter-specific native wheel
-        run: >-
-          uvx --from 'maturin>=1.13,<2' maturin build --release
-          --manifest-path potpie/parsing/Cargo.toml --interpreter python
-          --compatibility linux --out dist/parsing
-      - name: Build the source distribution once
-        if: matrix.python == '3.13'
-        run: >-
-          uvx --from 'maturin>=1.13,<2' maturin sdist
-          --manifest-path potpie/parsing/Cargo.toml --out dist/parsing
-      - name: Record native artifact identity
-        run: python scripts/distribution_manifest.py create dist --commit "$GITHUB_SHA"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-parsing-${{ matrix.python }}
-          path: dist/
-          if-no-files-found: error
+    uses: ./.github/workflows/build_potpie_parsing.yml
 
   build-falkordblite:
     name: Build FalkorDB Lite (Linux ARM64, Python ${{ matrix.python }})
@@ -189,9 +156,8 @@ jobs:
           name: dist-distributions
           path: artifacts/distributions
       - uses: actions/download-artifact@v4
-        if: matrix.profile == 'parsing'
         with:
-          name: dist-parsing-${{ matrix.python }}
+          name: dist-parsing-${{ matrix.target }}
           path: artifacts/parsing
       - name: Install the exact local artifacts and exercise the product
         run: |
@@ -203,6 +169,16 @@ jobs:
           fi
           "$artifact_python" scripts/test_distributions.py --artifacts artifacts \
             --commit "$GITHUB_SHA" --target '${{ matrix.target }}' --profile '${{ matrix.profile }}'
+      - name: Benchmark parsing, memory, and lexical search
+        if: matrix.target == 'linux-x86_64' && matrix.python == '3.13' && matrix.profile == 'base'
+        run: >-
+          "$RUNNER_TEMP/artifact-smoke/bin/python" -I scripts/benchmark_document_ingestion.py
+          --output "$RUNNER_TEMP/document-ingestion-benchmark.json"
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.target == 'linux-x86_64' && matrix.python == '3.13' && matrix.profile == 'base'
+        with:
+          name: document-ingestion-benchmark
+          path: ${{ runner.temp }}/document-ingestion-benchmark.json
 
   test-root:
     name: Root suite (installed artifacts, Python 3.13)
@@ -225,6 +201,10 @@ jobs:
         with:
           name: dist-distributions
           path: artifacts/distributions
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-parsing-linux-x86_64
+          path: artifacts/parsing
       - name: Install the root and local engine wheel pair
         run: |
           python -m venv "$RUNNER_TEMP/root-tests"
@@ -304,6 +284,10 @@ jobs:
         with:
           name: dist-distributions
           path: artifacts/distributions
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-parsing-linux-x86_64
+          path: artifacts/parsing
       - name: Install the independent engine wheel with its test extras
         run: |
           python -m venv "$RUNNER_TEMP/engine-tests"
@@ -355,8 +339,8 @@ jobs:
           toolchain: stable
       - uses: actions/download-artifact@v4
         with:
-          pattern: dist-parsing-*
-          path: artifacts
+          name: dist-parsing-linux-x86_64
+          path: artifacts/parsing
       - name: Install the selected native wheel and test bindings and algorithms
         run: |
           python -m venv "$RUNNER_TEMP/parsing-tests"
@@ -381,6 +365,10 @@ jobs:
         with:
           name: dist-distributions
           path: artifacts/distributions
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-parsing-windows-amd64
+          path: artifacts/parsing
       - name: Install and exercise Windows runtime, persistence and Ladybug
         run: |
           python -m venv "$RUNNER_TEMP/windows-tests"
@@ -414,6 +402,10 @@ jobs:
         with:
           name: dist-distributions
           path: artifacts/distributions
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-parsing-linux-aarch64
+          path: artifacts/parsing
       - uses: actions/download-artifact@v4
         with:
           name: dist-falkordblite-${{ matrix.python }}
@@ -476,6 +468,10 @@ jobs:
         with:
           name: dist-distributions
           path: artifacts/distributions
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-parsing-windows-arm64
+          path: artifacts/parsing
       - name: Test installed artifacts on native Windows ARM
         run: |
           python -m venv "$RUNNER_TEMP/arm-tests"

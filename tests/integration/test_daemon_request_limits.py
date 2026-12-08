@@ -21,15 +21,20 @@ from potpie.runtime import (
     CanonicalDaemonRuntime,
     ContextSelector,
     DaemonEngineClient,
+    EngineOperation,
+    EngineOperationRequest,
     HttpDaemonTransport,
     OperationCoordinator,
+    PROTOCOL_VERSION,
     RuntimeEndpoint,
     generate_bearer_token,
 )
 from potpie.runtime.endpoint import DEFAULT_MAX_REQUEST_BYTES
+from potpie.runtime import codec
+from potpie.runtime.protocol import TransportFailure
 from potpie_context_engine import Success
 from potpie_context_engine.core.agent_envelope import AgentEnvelope
-from potpie_context_engine.requests import SearchRequest
+from potpie_context_engine.requests import ResourceImportRequest, SearchRequest
 from tests.conftest import free_port
 
 
@@ -71,6 +76,23 @@ async def _runtime(tmp_path: Path, **options):
 
 def test_the_default_limit_is_the_managed_host_limit() -> None:
     assert DEFAULT_MAX_REQUEST_BYTES == 64 * 1024 * 1024
+
+
+def test_resource_client_counts_json_escaping_before_dispatch(monkeypatch) -> None:
+    request = EngineOperationRequest(
+        request_id="escaped-import",
+        protocol_version=PROTOCOL_VERSION,
+        selector=ContextSelector(kind="explicit", value="pot_1"),
+        operation=EngineOperation.RESOURCE_IMPORT,
+        payload=ResourceImportRequest(doc="guide", files={"body/0000.txt": '"' * 256}),
+    )
+    wire = codec.encode_http_body(request)
+    assert wire.count(b'\\"') == 256
+    monkeypatch.setattr(codec, "DEFAULT_MAX_REQUEST_BYTES", len(wire) - 1)
+    with pytest.raises(TransportFailure) as exc:
+        codec.encode_http_body(request)
+    assert exc.value.code == "request_too_large"
+    assert exc.value.dispatched is False
 
 
 @pytest.mark.anyio

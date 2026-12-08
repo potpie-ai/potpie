@@ -13,6 +13,8 @@ adapters (no fakes).
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
+import json
 
 import pytest
 
@@ -84,6 +86,129 @@ def shared_graph(tmp_path):
     # several connections and redislite's own close() would leave the server up.
     with embedded_falkordb(tmp_path / "context_graph.db") as db:
         yield db.select_graph("context_graph")
+
+
+def test_search_profile_reports_the_actual_reads_without_replaying_them(
+    shared_graph, monkeypatch
+) -> None:
+    from potpie_context_engine.application.services.graph_service import (
+        DefaultGraphService,
+    )
+    from potpie_context_engine.core.ports.agent_context import SearchRequest
+
+    shared_graph.query(
+        "CREATE (src:Entity {group_id:$gid, entity_key:'service:private-api'}) "
+        "WITH src UNWIND $edges AS e CREATE (src)"
+        "-[:RELATES_TO {group_id:$gid, name:'DEPENDS_ON', subject_key:'service:private-api', "
+        "object_key:e.dst, claim_key:e.dst, subgraph:'infra_topology', valid_until:e.expiry}]->"
+        "(:Entity {group_id:$gid, entity_key:e.dst})",
+        params={
+            "gid": "private-pot",
+            "edges": [
+                {"dst": "private-live", "expiry": None},
+                {"dst": "private-old", "expiry": "2000-01-01T00:00:00Z"},
+            ],
+        },
+    )
+    service = DefaultGraphService(
+        FalkorDBGraphBackend(_Settings(), graph_provider=lambda: shared_graph)
+    )
+    request = SearchRequest(
+        pot_id="private-pot",
+        query="private question",
+        include=("infra_topology",),
+        scope={"service": "private-api"},
+    )
+    # Use the driver's own record sets and times as the oracle, not the
+    # counters in the profiler. A later predicate pushdown may fetch fewer.
+    observed = []
+    replays = []
+    query = shared_graph.query
+    native_profile = shared_graph.profile
+
+    def observe(cypher, *, params):
+        result = query(cypher, params=params)
+        observed.append(
+            (cypher.strip(), len(result.result_set), result.run_time_ms, params)
+        )
+        return result
+
+    def observe_replay(cypher, *, params):
+        replays.append((cypher.strip(), params, len(observed)))
+        return native_profile(cypher, params=params)
+
+    monkeypatch.setattr(shared_graph, "query", observe)
+    monkeypatch.setattr(shared_graph, "profile", observe_replay)
+    plain = service.search(request)
+    baseline = [(text, rows) for text, rows, _, _ in observed]
+    observed.clear()
+    traced = service.search(replace(request, profile=True))
+    assert traced.items == plain.items
+    assert [i.payload["object_key"] for i in traced.items] == ["private-live"]
+    profile = traced.metadata["search_profile"]
+    statements = [s for s in profile["spans"] if s["name"] == "statement"]
+    assert profile["statement_count"] == len(statements) == len(observed) > 0
+    assert not replays and "db_plan" not in profile
+    assert [s["statement_number"] for s in statements] == list(
+        range(1, len(observed) + 1)
+    )
+    assert (
+        [
+            (profile["templates"][s["template_id"]], s["rows_returned"])
+            for s in statements
+        ]
+        == baseline
+        == [(text, rows) for text, rows, _, _ in observed]
+    )
+    assert [s.get("db_ms", 0) for s in statements] == [ms for _, _, ms, _ in observed]
+    lookup = next(
+        s for s in profile["spans"] if s.get("filters", {}).get("subject_key_in")
+    )
+    assert lookup["rows_after_filter"] == lookup["rows_kept"] == 1
+    assert any(
+        s["parent_id"] == lookup["id"] and s["bindings"].get("subjects") == 1
+        for s in statements
+    )
+    # The shared parameter map includes Python-side filters and false flags.
+    # Only a non-null parameter used by this statement belongs in its shape.
+    first_match = next(s for s in statements if s["operation"] == "claim_match")
+    _, _, _, params = observed[first_match["statement_number"] - 1]
+    assert params["include_retired"] is False and params["include_invalid"] is True
+    bindings = first_match["bindings"]
+    assert bindings["include_retired"] is True  # presence, not the bound value
+    assert {"include_invalid", "query_time", "objects"}.isdisjoint(bindings)
+    assert "private" not in json.dumps(profile)
+
+    # Rescoring uses the same Cypher as the first hop, but different bindings.
+    number = next(
+        n for n, (_, _, _, binds) in enumerate(observed, 1) if binds.get("claim_keys")
+    )
+    assert number > 1 and observed[number - 1][0] == observed[0][0]
+    observed.clear()
+    diagnosed = service.search(replace(request, profile_plan=number))
+    assert diagnosed.items == plain.items
+    trace = diagnosed.metadata["search_profile"]
+    text, rows, _, binds = observed[number - 1]
+    assert replays == [(text, binds, len(baseline))]  # only after all retrievals
+    assert len(observed) == trace["statement_count"] == len(baseline)
+    plan = trace["db_plan"]
+    selected = next(s for s in trace["spans"] if s["id"] == plan["span_id"])
+    assert selected["statement_number"] == plan["statement_number"] == number
+    assert plan["kind"] == "replayed_actual" and plan["status"] == "ok"
+    assert plan["operators"][0]["rows"] == rows == 1
+    assert any(op["depth"] > 0 and op["db_ms"] >= 0 for op in plan["operators"])
+    assert "private" not in json.dumps(trace)
+
+    def denied(*args, **kwargs):
+        raise RuntimeError("private binding in DB error")
+
+    monkeypatch.setattr(shared_graph, "profile", denied)
+    unavailable = service.search(replace(request, profile_plan=number))
+    trace = unavailable.metadata["search_profile"]
+    assert (
+        unavailable.items == plain.items and trace["db_plan"]["status"] == "unavailable"
+    )
+    assert "private" not in json.dumps(trace)
 
 
 def test_write_read_reset_roundtrip(shared_graph) -> None:

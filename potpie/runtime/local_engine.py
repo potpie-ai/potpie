@@ -332,6 +332,8 @@ class ServiceEngineOperations:
                     max_items=request.max_items,
                     intent=request.intent,
                     metadata=request.metadata,
+                    profile=request.profile,
+                    profile_plan=request.profile_plan,
                 )
             )
         )
@@ -793,6 +795,7 @@ class ServiceEngineOperations:
                 files=dict(request.files),
                 source_ref=request.source_ref,
                 source_kind=request.source_kind,
+                allow_degraded=request.allow_degraded,
             )
         )
 

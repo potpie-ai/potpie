@@ -250,7 +250,10 @@ def visible_only(cypher: str, *elements: str) -> str:
     Only called when something is hidden, so a read that hides nothing runs
     its query unchanged.
     """
-    head, _, tail = cypher.rpartition("\nRETURN ")
+    # The last RETURN, however it is spaced: templates are written on one line
+    # or several.
+    *_, last = re.finditer(r"\sRETURN\s", cypher)
+    head, tail = cypher[: last.start()], cypher[last.end() :]
     clauses = "".join(f"\n  AND {visible_cypher(e)}" for e in elements)
     return f"{head}{clauses}\nRETURN {tail}"
 

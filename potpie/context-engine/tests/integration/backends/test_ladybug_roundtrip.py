@@ -14,6 +14,7 @@ from potpie_context_engine.adapters.outbound.graph import ladybug_storage
 from potpie_context_engine.adapters.outbound.graph.backends.ladybug_backend import (
     LadybugGraphBackend,
 )
+from potpie_context_engine.application.services.graph_service import DefaultGraphService
 from potpie_context_engine.core.graph_mutations import (
     EdgeUpsert,
     EntityUpsert,
@@ -21,6 +22,7 @@ from potpie_context_engine.core.graph_mutations import (
     ProvenanceContext,
 )
 from potpie_context_engine.core.mutation_execution import MutationPersistenceError
+from potpie_context_engine.core.ports.agent_context import SearchRequest
 from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter
 from potpie_context_engine.core.reconciliation import MutationBatch
 
@@ -104,6 +106,28 @@ def test_pots_with_identical_keys_remain_isolated(tmp_path):
     backend.mutation.reset_pot("a")
     assert not rows(backend, "a")
     assert len(rows(LadybugGraphBackend(home=tmp_path), "b")) == 1
+
+
+def test_search_profile_omits_shared_snapshot_row_counts(tmp_path):
+    backend = LadybugGraphBackend(home=tmp_path)
+    apply(backend, pot="a")
+    apply(backend, pot="b", plan=batch(fact="Other pot depends on DB"))
+    answer = DefaultGraphService(backend).search(
+        SearchRequest(
+            pot_id="a",
+            query="API dependencies",
+            include=("infra_topology",),
+            scope={"service": "api"},
+            profile=True,
+        )
+    )
+
+    assert [item.payload["fact"] for item in answer.items] == ["API depends on DB"]
+    spans = answer.metadata["search_profile"]["spans"]
+    statements = [span for span in spans if span.get("system") == "ladybug"]
+    assert any(span["operation"] == "snapshot_claims" for span in statements)
+    assert all("rows_returned" not in span for span in statements)
+    assert any(span.get("rows_kept") == 1 for span in spans)
 
 
 def test_write_failure_rolls_back_native_state_and_live_snapshot(tmp_path, monkeypatch):

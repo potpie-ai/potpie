@@ -22,6 +22,12 @@ from potpie_context_engine.core.ports.claim_query import (
     ClaimRow,
     HiddenSources,
 )
+from potpie_context_engine.core.search_profile import (
+    annotate,
+    defer_plan,
+    profile_claim_lookup,
+    statement,
+)
 
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
     FIND_CLAIMS_CYPHER,
@@ -77,18 +83,65 @@ WHERE e.entity_key = $key AND coalesce(e.retired,false)=false
 RETURN properties(e) AS props
 LIMIT 1
 """
+_ENTITY_LABELS_CYPHER = (
+    "MATCH (e:Entity {group_id:$gid}) WHERE e.entity_key IN $keys "
+    "AND ($include_retired OR coalesce(e.retired,false)=false) "
+    "RETURN e.entity_key AS key,labels(e) AS labels"
+)
+_ENTITY_PROPERTIES_MANY_CYPHER = "MATCH (e:Entity {group_id: $gid}) WHERE e.entity_key IN $keys AND coalesce(e.retired,false)=false RETURN e.entity_key AS key, properties(e) AS props"
 
-_ENTITY_PROPERTIES_MANY_CYPHER = """
-MATCH (e:Entity {group_id: $gid})
-WHERE e.entity_key IN $keys AND coalesce(e.retired,false)=false
-RETURN e.entity_key AS key, properties(e) AS props
-"""
+# GRAPH.PROFILE executes even writes. Only these exact reader templates can
+# be replayed; neither the caller nor an exported trace supplies Cypher.
+_PROFILE_READS = frozenset(
+    (
+        FIND_CLAIMS_CYPHER,
+        _VECTOR_CLAIMS_CYPHER,
+        _ENTITY_LABELS_CYPHER,
+        _ENTITY_PROPERTIES_CYPHER,
+        _ENTITY_PROPERTIES_MANY_CYPHER,
+    )
+)
+_READ_OPERATORS = frozenset(
+    (
+        "Results",
+        "Project",
+        "Filter",
+        "All Node Scan",
+        "Node By Label Scan",
+        "Node By Index Scan",
+        "Edge By Index Scan",
+        "Conditional Traverse",
+        "Conditional Variable Length Traverse",
+        "Expand Into",
+        "ProcedureCall",
+        "Cartesian Product",
+        "Apply",
+        "Argument",
+        "Aggregate",
+        "Limit",
+        "Sort",
+        "Semi Apply",
+        "Distinct",
+        "Unwind",
+    )
+)
 
-_ENTITY_LABELS_CYPHER = """
-MATCH (e:Entity {group_id: $gid})
-WHERE e.entity_key IN $keys AND ($include_retired OR coalesce(e.retired,false)=false)
-RETURN e.entity_key AS key, labels(e) AS labels
-"""
+
+def _profile_operators(graph, cypher, params):
+    def walk(op, depth):
+        # Operator arguments can contain literal binding values. Unknown
+        # labels retain their place and counters, never their raw text.
+        node = {
+            "depth": depth,
+            "operator": op.name if op.name in _READ_OPERATORS else "Other",
+        }
+        if op.profile_stats is not None:
+            node.update(rows=op.records_produced, db_ms=op.execution_time)
+        yield node
+        for child in op.children:
+            yield from walk(child, depth + 1)
+
+    return walk(graph.profile(cypher, params=params).structured_plan, 0)
 
 #: With something hidden, the vector query asks for this many neighbours at
 #: most; see ``_hidden_candidate_k``.
@@ -159,6 +212,31 @@ class FalkorDBClaimQueryStore:
     def close(self) -> None:
         self._graph = None
 
+    def _query(self, operation: str, cypher: str, params: dict[str, Any]) -> Any:
+        graph = self._get_graph()
+        with statement("falkordb", operation, cypher, bindings=params) as span:
+            result = graph.query(cypher, params=params)
+            if span:
+                span.set_attribute(
+                    "rows_returned", len(getattr(result, "result_set", None) or ())
+                )
+                # run_time_ms parses an optional statistics string and returns
+                # zero when absent. Neither missing nor malformed timing means
+                # the successful retrieval failed or took zero milliseconds.
+                try:
+                    db_ms = getattr(result, "run_time_ms", None)
+                except (IndexError, TypeError, ValueError):
+                    db_ms = None
+                if isinstance(db_ms, (int, float)) and db_ms > 0:
+                    span.set_attribute("db_ms", db_ms)
+                if cypher in _PROFILE_READS:
+                    defer_plan(
+                        "replayed_actual",
+                        lambda: _profile_operators(graph, cypher, params),
+                    )
+            return result
+
+    @profile_claim_lookup
     def find_claims(self, filter_: ClaimQueryFilter) -> list[ClaimRow]:
         if filter_.limit == 0:
             return []
@@ -180,7 +258,10 @@ class FalkorDBClaimQueryStore:
             for row in self._find_claims_lexical(params, filter_.hidden)
             if claim_matches_post_filter(row, filter_, query_time=query_time)
         ]
-
+        annotate(
+            match_mode="lexical" if filter_.fact_query else "filter",
+            rows_after_filter=len(rows),
+        )
         if filter_.fact_query:
             rows = stamp_similarity(rows, filter_.fact_query)
 
@@ -193,7 +274,7 @@ class FalkorDBClaimQueryStore:
     ) -> list[ClaimRow]:
         params = dict(params)
         cypher = _hiding(FIND_CLAIMS_CYPHER, params, hidden, "r")
-        result = self._get_graph().query(cypher, params=params)
+        result = self._query("claim_match", cypher, params)
         return [row_from_record(rec) for rec in _records_from_result(result)]
 
     def _find_claims_vector(
@@ -209,12 +290,14 @@ class FalkorDBClaimQueryStore:
         k = vector_candidate_k(limit, selective=vector_filter_is_selective(filter_))
         if filter_.hidden:
             k = _hidden_candidate_k(k, filter_.hidden)
+        annotate(candidate_k=k)
         label_filtered = bool(
             filter_.subject_label
             or filter_.object_label
             or filter_.endpoint_label
             or not filter_.include_retired
         )
+        reason = "embedding_error"
         try:
             vector_params = {
                 **dict(params),
@@ -223,12 +306,15 @@ class FalkorDBClaimQueryStore:
                 ],
                 "k": k,
             }
+            reason = "vector_query_error"
             cypher = _hiding(_VECTOR_CLAIMS_CYPHER, vector_params, filter_.hidden, "r")
-            result = self._get_graph().query(cypher, params=vector_params)
+            result = self._query("claim_vector", cypher, vector_params)
         except Exception:
+            annotate(fallback_reason=reason)
             return []
         scored = []
-        for rec in _records_from_result(result):
+        records = _records_from_result(result)
+        for rec in records:
             row = row_from_record(rec)
             if claim_matches_post_filter(row, filter_, query_time=query_time):
                 scored.append(
@@ -236,6 +322,12 @@ class FalkorDBClaimQueryStore:
                 )
         if label_filtered:
             scored = self._filter_by_entity_labels(filter_, scored)
+        if scored:
+            annotate(match_mode="vector", rows_after_filter=len(scored))
+        else:
+            annotate(
+                fallback_reason="vector_hits_filtered" if records else "no_vector_hits"
+            )
         return stamp_scored_rows(scored[:limit])
 
     def _filter_by_entity_labels(
@@ -297,7 +389,7 @@ class FalkorDBClaimQueryStore:
             return {}
         params = {"gid": pot_id, "keys": keys, "include_retired": include_retired}
         cypher = _hiding(_ENTITY_LABELS_CYPHER, params, hidden, "e")
-        result = self._get_graph().query(cypher, params=params)
+        result = self._query("entity_labels", cypher, params)
         return {
             rec["key"]: tuple(lbl for lbl in (rec["labels"] or []))
             for rec in _records_from_result(result)
@@ -315,7 +407,9 @@ class FalkorDBClaimQueryStore:
             return {}
         params = {"gid": pot_id, "keys": keys}
         cypher = _hiding(_ENTITY_PROPERTIES_MANY_CYPHER, params, hidden, "e")
-        records = _records_from_result(self._get_graph().query(cypher, params=params))
+        records = _records_from_result(
+            self._query("entity_properties_many", cypher, params)
+        )
         return {rec["key"]: _public_entity_properties(rec["props"]) for rec in records}
 
     def entity_properties(
@@ -323,7 +417,7 @@ class FalkorDBClaimQueryStore:
     ) -> dict[str, Any]:
         params = {"gid": pot_id, "key": entity_key}
         cypher = _hiding(_ENTITY_PROPERTIES_CYPHER, params, hidden, "e")
-        result = self._get_graph().query(cypher, params=params)
+        result = self._query("entity_properties", cypher, params)
         records = _records_from_result(result)
         if not records:
             return {}

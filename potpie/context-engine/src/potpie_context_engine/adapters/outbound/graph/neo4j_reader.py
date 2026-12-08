@@ -16,6 +16,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter, ClaimRow
+from potpie_context_engine.core.search_profile import (
+    annotate,
+    profile_claim_lookup,
+    statement,
+)
 
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
     ENTITY_LABELS_CYPHER as _ENTITY_LABELS_CYPHER,
@@ -114,6 +119,15 @@ class Neo4jClaimQueryStore:
             self._driver = None
 
     # -- ClaimQueryPort ----------------------------------------------------
+    def _query(self, operation: str, cypher: str, params: Mapping[str, Any]) -> list:
+        with self._get_driver().session() as session:
+            with statement("neo4j", operation, cypher, bindings=params) as span:
+                records = list(session.run(cypher, **params))
+                if span:
+                    span.set_attribute("rows_returned", len(records))
+                return records
+
+    @profile_claim_lookup
     def find_claims(self, filter_: ClaimQueryFilter) -> list[ClaimRow]:
         # Return before the vector path substitutes its default candidate limit.
         if filter_.limit == 0:
@@ -138,9 +152,7 @@ class Neo4jClaimQueryStore:
         *,
         query_time: datetime,
     ) -> list[ClaimRow]:
-        driver = self._get_driver()
-        with driver.session() as session:
-            records = list(session.run(_FIND_CLAIMS_CYPHER, **params))
+        records = self._query("claim_match", _FIND_CLAIMS_CYPHER, params)
         rows = [
             row
             for rec in records
@@ -148,6 +160,10 @@ class Neo4jClaimQueryStore:
                 row := _row_from_record(rec), filter_, query_time=query_time
             )
         ]
+        annotate(
+            match_mode="lexical" if filter_.fact_query else "filter",
+            rows_after_filter=len(rows),
+        )
         if filter_.fact_query:
             rows = stamp_similarity(rows, filter_.fact_query)
         return rows
@@ -162,6 +178,9 @@ class Neo4jClaimQueryStore:
         assert filter_.fact_query is not None
         assert self._embedder is not None
         limit = filter_.limit if filter_.limit is not None and filter_.limit > 0 else 10
+        k = vector_candidate_k(limit, selective=vector_filter_is_selective(filter_))
+        annotate(candidate_k=k)
+        reason = "embedding_error"
         try:
             vector_params = {
                 **dict(params),
@@ -169,14 +188,12 @@ class Neo4jClaimQueryStore:
                 "embedding": [
                     float(x) for x in self._embedder.embed(filter_.fact_query)
                 ],
-                "k": vector_candidate_k(
-                    limit, selective=vector_filter_is_selective(filter_)
-                ),
+                "k": k,
             }
-            driver = self._get_driver()
-            with driver.session() as session:
-                records = list(session.run(_VECTOR_CLAIMS_CYPHER, **vector_params))
+            reason = "vector_query_error"
+            records = self._query("claim_vector", _VECTOR_CLAIMS_CYPHER, vector_params)
         except Exception:
+            annotate(fallback_reason=reason)
             return []
         rows = [
             (float(rec.get("score", 0.0)), row)
@@ -185,6 +202,12 @@ class Neo4jClaimQueryStore:
                 row := _row_from_record(rec), filter_, query_time=query_time
             )
         ]
+        if rows:
+            annotate(match_mode="vector", rows_after_filter=len(rows))
+        else:
+            annotate(
+                fallback_reason="vector_hits_filtered" if records else "no_vector_hits"
+            )
         return stamp_scored_rows(rows[:limit])
 
     def entity_labels(
@@ -193,9 +216,9 @@ class Neo4jClaimQueryStore:
         keys = [k for k in entity_keys]
         if not keys:
             return {}
-        driver = self._get_driver()
-        with driver.session() as session:
-            records = list(session.run(_ENTITY_LABELS_CYPHER, gid=pot_id, keys=keys))
+        records = self._query(
+            "entity_labels", _ENTITY_LABELS_CYPHER, {"gid": pot_id, "keys": keys}
+        )
         return {
             rec["key"]: tuple(lbl for lbl in (rec["labels"] or [])) for rec in records
         }
@@ -207,20 +230,17 @@ class Neo4jClaimQueryStore:
         if not keys:
             return {}
         query = "MATCH (e:Entity {group_id: $gid}) WHERE e.entity_key IN $keys RETURN e.entity_key AS key, properties(e) AS props"
-        with self._get_driver().session() as session:
-            records = list(session.run(query, gid=pot_id, keys=keys))
+        records = self._query(
+            "entity_properties_many", query, {"gid": pot_id, "keys": keys}
+        )
         return {rec["key"]: _public_entity_properties(rec["props"]) for rec in records}
 
     def entity_properties(self, *, pot_id: str, entity_key: str) -> dict[str, Any]:
-        driver = self._get_driver()
-        with driver.session() as session:
-            records = list(
-                session.run(
-                    _ENTITY_PROPERTIES_CYPHER,
-                    gid=pot_id,
-                    key=entity_key,
-                )
-            )
+        records = self._query(
+            "entity_properties",
+            _ENTITY_PROPERTIES_CYPHER,
+            {"gid": pot_id, "key": entity_key},
+        )
         if not records:
             return {}
         props = records[0].get("props")
