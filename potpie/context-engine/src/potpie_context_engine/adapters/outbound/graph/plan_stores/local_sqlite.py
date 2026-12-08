@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from io import StringIO
 import json
+import os
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -167,6 +168,8 @@ class LocalSqliteGraphPlanStore:
             raise MutationPersistenceError("previously observed plan store is missing")
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
+            if not self._observed_state:
+                _make_private(self._path)
             conn = sqlite3.connect(self._path, timeout=30, isolation_level=None)
         except (OSError, sqlite3.Error) as exc:
             raise MutationPersistenceError(
@@ -226,6 +229,19 @@ class LocalSqliteGraphPlanStore:
 def _timestamp(value: datetime) -> float:
     """An offset-free bound means UTC, as the CLI parses it, not the host zone."""
     return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).timestamp()
+
+
+def _make_private(path: Path) -> None:
+    """Keep the store owner-only, as the JSON store's files were.
+
+    SQLite creates the WAL and shared-memory files with the database's mode.
+    """
+    os.close(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))
+    for name in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
+        try:
+            name.chmod(0o600)
+        except FileNotFoundError:
+            pass
 
 
 def _upsert(conn: sqlite3.Connection, record: GraphMutationPlanRecord) -> None:

@@ -4,7 +4,9 @@ from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import json
+import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -359,3 +361,23 @@ def test_offset_free_history_bounds_are_utc(tmp_path, monkeypatch):
     finally:
         monkeypatch.undo()
         time.tzset()
+
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_store_files_are_owner_only(tmp_path):
+    old_umask = os.umask(0o022)
+    try:
+        store = LocalSqliteGraphPlanStore(tmp_path)
+        with store._transaction(write=True) as conn:
+            conn.execute("DELETE FROM plans WHERE pot='none'")
+            for suffix in ("", "-wal", "-shm"):
+                path = tmp_path / f"graph_plans.sqlite{suffix}"
+                assert stat.S_IMODE(path.stat().st_mode) == 0o600, suffix
+        # A store an earlier build left readable is narrowed on open.
+        (tmp_path / "graph_plans.sqlite").chmod(0o644)
+        LocalSqliteGraphPlanStore(tmp_path).list(pot_id="p")
+        mode = (tmp_path / "graph_plans.sqlite").stat().st_mode
+        assert stat.S_IMODE(mode) == 0o600
+    finally:
+        os.umask(old_umask)
