@@ -211,6 +211,25 @@ def main() -> None:
                 package, python=args.python, profile=args.profile, tier=args.tier
             )
         )
+        if (
+            args.suite == "engine"
+            and args.profile == "local"
+            and os.environ.get("POTPIE_JOURNAL_CRASH_CONTAINER")
+        ):
+            # These cases kill and restart one shared container, so parallel
+            # workers would interrupt each other. Run them alone afterwards.
+            (crash,) = resolve_tests(package, ("test_journal_crash.py",))
+            calls[-1].append(f"--ignore={crash}")
+            calls.append(
+                pytest_command(
+                    package,
+                    python=args.python,
+                    profile=args.profile,
+                    selectors=("test_journal_crash.py",),
+                    tier=args.tier,
+                )
+                + ["-n", "0"]
+            )
     if args.suite == "parsing" and args.profile == "installed":
         calls.append(pytest_command(package, python=args.python, profile="source"))
     if args.suite == "parsing" and args.checks == "all":
