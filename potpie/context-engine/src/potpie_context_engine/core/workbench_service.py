@@ -316,6 +316,12 @@ class GraphWorkbenchService(GraphCommitSurface):
             ):
                 break
             fetch = min(fetch * 4, _MAX_HISTORY_PLAN_SCAN)
+        # A short page that stopped at the bound may have more plans behind it.
+        next_until = (
+            found[-1].created_at
+            if hidden and len(records) < request.limit and len(found) >= fetch
+            else None
+        )
         records = records[: request.limit]
         entries = [_history_entry_from_plan(record) for record in records]
 
@@ -331,7 +337,13 @@ class GraphWorkbenchService(GraphCommitSurface):
 
         detail = None
         recommended = None
-        if not entries and unsupported:
+        warnings: tuple[str, ...] = ()
+        if next_until is not None:
+            warnings = (
+                f"history read stopped after {fetch} plans; older plans were not read",
+            )
+            recommended = "Read older history with until set to next_until."
+        elif not entries and unsupported:
             detail = "claim history is unavailable for the active backend"
             recommended = "Use graph status to inspect backend capabilities."
         elif not entries:
@@ -343,10 +355,12 @@ class GraphWorkbenchService(GraphCommitSurface):
             pot_id=pot_id,
             filters=request.filters(),
             entries=tuple(entries),
+            warnings=warnings,
             unsupported=unsupported,
             detail=detail,
             recommended_next_action=recommended,
             subgraph_versions=_subgraph_versions(self.backend, pot_id),
+            next_until=next_until,
         )
 
     def quality(

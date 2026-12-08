@@ -820,6 +820,45 @@ def test_plan_history_counts_and_scopes_only_visible_plans():
     assert scoped.entries == ()
 
 
+def test_plan_history_says_when_its_scan_stops_and_where_to_continue():
+    host = _Host()
+    host.write(REPO_B, "service:b")
+    visible = host.runtime.plan_store.list(pot_id=POT)[0]
+    host.hidden = [REPO_A]
+
+    def hide_newer(start: int, stop: int) -> None:
+        for n in range(start, stop):
+            host.runtime.plan_store.save(
+                replace(
+                    visible,
+                    plan_id=f"mutation-plan:hidden-{n}",
+                    mutation_id=f"hidden-{n}",
+                    source_repository=REPO_A,
+                    created_at=visible.created_at + timedelta(milliseconds=n + 1),
+                )
+            )
+
+    def history(**filters):
+        return host.runtime.history(
+            pot_id=POT, limit=1, include_claims=False, **filters
+        )
+
+    # The visible plan is the last the scan reads.
+    hide_newer(0, 999)
+    last = history()
+    # One more hidden plan moves it past the scan.
+    hide_newer(999, 1000)
+    stopped = history()
+    resumed = history(until=stopped.next_until)
+
+    assert [entry.plan_id for entry in last.entries] == [visible.plan_id]
+    assert last.next_until is None and last.warnings == ()
+    assert stopped.entries == () and stopped.next_until is not None
+    assert stopped.warnings and "no graph history matched" not in str(stopped.to_dict())
+    assert stopped.to_dict()["next_until"] == stopped.next_until.isoformat()
+    assert [entry.plan_id for entry in resumed.entries] == [visible.plan_id]
+
+
 def test_a_commit_with_no_changes_is_left_out_when_something_is_hidden():
     host = _Host()
     receipt = CommitReceipt(
