@@ -2573,7 +2573,12 @@ def graph_repair(
         _emit_graph_result(
             ctx,
             result,
-            human=report.detail or f"repaired {dict(report.repaired)}",
+            human=(report.detail or f"repaired {dict(report.repaired)}")
+            + "".join(
+                f"\n{finding.target}: {finding.recommended_next_action}"
+                for finding in report.findings
+                if finding.recommended_next_action
+            ),
         )
 
 
