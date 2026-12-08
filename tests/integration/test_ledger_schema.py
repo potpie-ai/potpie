@@ -570,8 +570,9 @@ def test_recovery_restarts_at_throttled_page_and_revokes_a_missing_installation(
         ).fetchone() == (True,)
         phase = "restored"
         run()
-        assert len(pending) == 1
-        current.apply_access_check(pending[0])
+        assert len(pending) == 2
+        for check in pending:
+            current.apply_access_check(check)
         assert db.execute(
             "SELECT active, capture_paused FROM ledger_binding WHERE account_id='github:10'"
         ).fetchone() == (True, False)
@@ -903,25 +904,21 @@ def test_fifo_access_checks_preserve_accepted_events_and_do_not_revive_stale_gra
         ).fetchone() == (3,)
 
 
-@pytest.mark.skipif(
-    not os.getenv("POTPIE_TEST_SQS_ENDPOINT"),
-    reason="requires a disposable SQS emulator",
-)
-def test_signed_merge_precedes_queued_pause_after_dispatcher_outage(store, monkeypatch):
+@pytest.fixture
+def signed_fifo(store, monkeypatch):
     import hashlib
     import hmac
     import json
-    from threading import Event
-    from time import monotonic
     import boto3
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
-    from event_ledger import dispatcher, writer
-    from event_ledger.envelope import AccessCheck
+    from event_ledger import writer
     from event_ledger.receiver import github_routes
     from event_ledger.store import Binding, Store
     from event_ledger.transport import QueueTransport
 
+    if not os.getenv("POTPIE_TEST_SQS_ENDPOINT"):
+        pytest.skip("requires a disposable SQS emulator")
     sqs = boto3.client(
         "sqs",
         endpoint_url=os.environ["POTPIE_TEST_SQS_ENDPOINT"],
@@ -953,62 +950,230 @@ def test_signed_merge_precedes_queued_pause_after_dispatcher_outage(store, monke
                         **body,
                     }
                 ).encode()
+                delivery_id = str(uuid4())
                 response = client.post(
                     "/webhooks/github",
                     content=raw,
                     headers={
                         "x-github-event": kind,
-                        "x-github-delivery": str(uuid4()),
+                        "x-github-delivery": delivery_id,
                         "x-hub-signature-256": "sha256="
                         + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest(),
                     },
                 )
                 assert response.status_code == 204
+                return delivery_id
 
-            post("pull_request", {"action": "closed", "pull_request": {"merged": True}})
-            transport.send(
-                AccessCheck(
-                    feed_id=b.feed_id,
-                    account_id=b.account,
-                    source_id=b.source,
-                    grant_version=1,
-                    allowed=False,
-                )
-            )
-            post("push", {})
-        assert target.captured_position() == 0
-        batch = []
-
-        class Consumer:
-            def receive_message(self, **kwargs):
-                reply = sqs.receive_message(**{**kwargs, "WaitTimeSeconds": 1})
-                batch.extend(reply.get("Messages", []))
-                return reply
-
-            delete_message = sqs.delete_message
-
-        def unavailable(*_):
-            raise TimeoutError
-
-        with monkeypatch.context() as patch:
-            patch.setattr(dispatcher, "write_message", unavailable)
-            dispatcher.dispatch_batch(Consumer(), url, Event())
-        assert batch and target.captured_position() == 0
-        for m in batch:
-            sqs.change_message_visibility(
-                QueueUrl=url, ReceiptHandle=m["ReceiptHandle"], VisibilityTimeout=0
-            )
-        deadline = monotonic() + 10
-        with target.connect() as db:
-            db.autocommit = True
-            while not db.execute(
-                "SELECT count(*) FROM ledger_delivery WHERE pot='signed' AND disposition='capture_paused'"
-            ).fetchone()[0]:
-                assert monotonic() < deadline
-                dispatcher.dispatch_batch(Consumer(), url, Event())
-        assert [e["event_type"] for e in target.page(0, 10)["events"]] == [
-            "pull_request"
-        ]
-        assert target.captured_position() == 1
+            yield transport, target, post
     finally:
         sqs.delete_queue(QueueUrl=url)
+
+
+def test_signed_merge_precedes_queued_pause_after_dispatcher_outage(
+    signed_fifo, monkeypatch
+):
+    from threading import Event
+    from time import monotonic
+    from event_ledger import dispatcher
+    from event_ledger.envelope import AccessCheck
+
+    transport, target, post = signed_fifo
+    sqs, url = transport.sqs, transport.url
+    post("pull_request", {"action": "closed", "pull_request": {"merged": True}})
+    transport.send(
+        AccessCheck(
+            feed_id=target.key[0],
+            account_id=target.key[1],
+            source_id=target.key[2],
+            grant_version=1,
+            allowed=False,
+        )
+    )
+    post("push", {})
+    assert target.captured_position() == 0
+    batch = []
+
+    class Consumer:
+        def receive_message(self, **kwargs):
+            reply = sqs.receive_message(**{**kwargs, "WaitTimeSeconds": 1})
+            batch.extend(reply.get("Messages", []))
+            return reply
+
+        delete_message = sqs.delete_message
+
+    def unavailable(*_):
+        raise TimeoutError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dispatcher, "write_message", unavailable)
+        dispatcher.dispatch_batch(Consumer(), url, Event())
+    assert batch and target.captured_position() == 0
+    for m in batch:
+        sqs.change_message_visibility(
+            QueueUrl=url, ReceiptHandle=m["ReceiptHandle"], VisibilityTimeout=0
+        )
+    deadline = monotonic() + 10
+    with target.connect() as db:
+        db.autocommit = True
+        while not db.execute(
+            "SELECT count(*) FROM ledger_delivery WHERE pot='signed' AND disposition='capture_paused'"
+        ).fetchone()[0]:
+            assert monotonic() < deadline
+            dispatcher.dispatch_batch(Consumer(), url, Event())
+    assert [e["event_type"] for e in target.page(0, 10)["events"]] == ["pull_request"]
+    assert target.captured_position() == 1
+
+
+@pytest.mark.parametrize(
+    "pause_during_check", [False, True], ids=["fresh-resume", "stale-resume"]
+)
+def test_signed_pause_and_recovery_before_writer_restart(
+    signed_fifo, monkeypatch, pause_during_check
+):
+    import json
+    from threading import Event
+    from time import monotonic
+    import httpx
+    from fastapi.testclient import TestClient
+    from event_ledger import dispatcher, recovery
+    from event_ledger.app import build_app
+    from event_ledger.store import Binding
+
+    transport, target, post = signed_fifo
+
+    def pause():
+        post(
+            "repository",
+            {"action": "privatized", "repository": {"id": 99, "private": True}},
+        )
+
+    if not pause_during_check:
+        pause()
+
+    def provider(request):
+        if request.url.path == "/app/installations/17":
+            if pause_during_check:
+                pause()
+            return httpx.Response(200, json={"suspended_at": None})
+        if request.url.path == "/app/installations/17/access_tokens":
+            return httpx.Response(201, json={"token": "fixture"})
+        if request.url.path == "/installation/repositories":
+            return httpx.Response(
+                200, json={"repositories": [{"id": 99, "private": False}]}
+            )
+        assert request.url.path == recovery.DELIVERIES and request.method == "GET"
+        return httpx.Response(200, json=[])
+
+    monkeypatch.setattr(recovery, "app_headers", lambda *_: {})
+    with (
+        target.connect() as db,
+        httpx.Client(
+            base_url="https://api.github.com", transport=httpx.MockTransport(provider)
+        ) as http,
+    ):
+        db.autocommit = True
+        recovery.recover_binding(
+            http, db, target.key, "github-app:17", "17", None, transport.send
+        )
+        merge = post(
+            "pull_request", {"action": "closed", "pull_request": {"merged": True}}
+        )
+        assert target.captured_position() == 0
+        # Resume the real dispatcher only after the signed merge has returned 204.
+        deadline = monotonic() + 10
+        while not (
+            receipt := db.execute(
+                "SELECT disposition FROM ledger_delivery WHERE (pot,account_id,source_id,delivery)=(%s,%s,%s,%s)",
+                (*target.key, json.dumps(["github", merge], separators=(",", ":"))),
+            ).fetchone()
+        ):
+            assert monotonic() < deadline
+            dispatcher.dispatch_batch(transport.sqs, transport.url, Event())
+        assert receipt == ("capture_paused" if pause_during_check else "captured",)
+        assert db.execute(
+            "SELECT capture_paused FROM ledger_binding WHERE pot='signed'"
+        ).fetchone() == (pause_during_check,)
+    reader = uuid4().hex
+    feed = build_app(Binding(*target.key), target, reader)
+    with TestClient(feed, headers={"Authorization": "Bearer " + reader}) as client:
+        path = "/v1/feeds/signed/streams/github:99/events"
+        replay = client.get(path)
+        assert replay.status_code == 200
+        page = replay.json()
+        events = page["events"]
+        assert (
+            client.get(path, params={"after": page["next_cursor"]}).json()["events"]
+            == []
+        )
+    assert events[0]["access"] == "revoke" and events[0]["raw_payload"] == "{}"
+    assert [e["delivery_id"] for e in events[1:]] == (
+        [] if pause_during_check else [merge]
+    )
+
+
+def test_access_check_receipts_survive_retries_and_fence_reauthorization(
+    store, monkeypatch
+):
+    from event_ledger import admin
+    from event_ledger.envelope import AccessCheckStart, AccessCheckResult
+    from event_ledger.store import Binding, Store
+
+    binding = Binding("team", "github:17", "github:99")
+    target = Store(store.dsn, binding)
+    target.migrate()
+    route = dict(
+        feed_id=binding.feed_id, account_id=binding.account, source_id=binding.source
+    )
+
+    def check_pair(accept_from):
+        check_id = uuid4()
+        return (
+            AccessCheckStart(**route, check_id=check_id, accept_from=accept_from),
+            AccessCheckResult(**route, check_id=check_id, allowed=True),
+        )
+
+    started, queued = check_pair(None), check_pair(None)
+    with pytest.raises(ValueError, match="missing start receipt"):
+        target.apply_access_check(started[1])
+    with target.connect() as db:
+        assert db.execute(
+            "SELECT count(*) FROM ledger_delivery WHERE pot='team'"
+        ).fetchone() == (0,)
+
+    target.apply_access_check(started[0])
+    with target.connect() as db:
+        db.execute("UPDATE ledger_binding SET active=false WHERE pot='team'")
+    monkeypatch.setenv("DATABASE_URL", target.dsn)
+    monkeypatch.delenv("DATABASE_ADMIN_SECRET_ARN", raising=False)
+    admin.main(
+        [
+            "resume",
+            "--feed",
+            binding.feed_id,
+            "--account",
+            binding.account,
+            "--source",
+            binding.source,
+            "--confirm-reauthorized",
+        ]
+    )
+
+    for start, result in (started, queued):
+        target.apply_access_check(start)
+        target.apply_access_check(result)
+        target.apply_access_check(result)
+    with target.connect() as db:
+        paused, accept_from = db.execute(
+            "SELECT capture_paused,accept_from FROM ledger_binding WHERE pot='team'"
+        ).fetchone()
+        assert paused and accept_from is not None
+        assert db.execute(
+            "SELECT count(*) FROM ledger_delivery WHERE pot='team'"
+        ).fetchone() == (4,)
+    for command in check_pair(accept_from):
+        target.apply_access_check(command)
+    with target.connect() as db:
+        assert db.execute(
+            "SELECT capture_paused FROM ledger_binding WHERE pot='team'"
+        ).fetchone() == (False,)
+    assert target.captured_position() == 0

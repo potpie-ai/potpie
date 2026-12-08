@@ -8,6 +8,8 @@ from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict
 from event_ledger.envelope import (
     AccessCheck,
+    AccessCheckResult,
+    AccessCheckStart,
     CursorExpired,
     Envelope,
     ReplayGap,
@@ -45,6 +47,7 @@ ALTER TABLE ledger_binding ADD COLUMN IF NOT EXISTS accept_from timestamptz;
 ALTER TABLE ledger_binding ADD COLUMN IF NOT EXISTS retained_after bigint NOT NULL DEFAULT 0;
 ALTER TABLE ledger_binding ADD COLUMN IF NOT EXISTS capture_paused boolean NOT NULL DEFAULT false;
 ALTER TABLE ledger_delivery ADD COLUMN IF NOT EXISTS disposition text NOT NULL DEFAULT 'captured';
+ALTER TABLE ledger_delivery ADD COLUMN IF NOT EXISTS access_check_version bigint;
 ALTER TABLE ledger_binding ADD COLUMN IF NOT EXISTS grant_version bigint NOT NULL DEFAULT 1;
 -- Resumable GitHub recovery holds only provider delivery IDs, statuses and a page cursor.
 ALTER TABLE ledger_binding ADD COLUMN IF NOT EXISTS recovery_state jsonb;
@@ -210,19 +213,34 @@ class Store:
                 raise RuntimeError("binding has not been provisioned")
             return row[0]
 
-    def apply_access_check(self, check: AccessCheck):
+    def apply_access_check(
+        self, check: AccessCheck | AccessCheckStart | AccessCheckResult
+    ):
         if (check.feed_id, check.account_id, check.source_id) != self.key:
             raise ValueError("access check belongs to another binding")
         with self.connect() as db:
             row = db.execute(
-                """SELECT active,grant_version,erased_at FROM ledger_binding
+                """SELECT active,grant_version,erased_at,accept_from FROM ledger_binding
                                 WHERE (pot,account_id,source_id)=(%s,%s,%s) FOR UPDATE""",
                 self.key,
             ).fetchone()
             if row is None:
                 raise ValueError("unprovisioned feed")
-            active, version, erased_at = row
+            active, version, erased_at, accept_from = row
             if erased_at is not None:
+                return
+            if isinstance(check, AccessCheckStart):
+                # Earlier queued pauses have been applied here. An operator may also
+                # have reauthorized the stream while this marker was still in transit.
+                start_version = (
+                    version if active and accept_from == check.accept_from else None
+                )
+                db.execute(
+                    """INSERT INTO ledger_delivery
+                       (pot,account_id,source_id,delivery,disposition,access_check_version)
+                       VALUES (%s,%s,%s,%s,'recovery_check_start',%s) ON CONFLICT DO NOTHING""",
+                    (*self.key, check.event_id, start_version),
+                )
                 return
             # Commit the receipt and access decision together, including stale decisions.
             receipt = db.execute(
@@ -230,7 +248,21 @@ class Store:
                                     VALUES (%s,%s,%s,%s,'recovery_check') ON CONFLICT DO NOTHING RETURNING 1""",
                 (*self.key, check.event_id),
             ).fetchone()
-            if receipt and active and version == check.grant_version:
+            if not receipt or not active:
+                return
+            if isinstance(check, AccessCheckResult):
+                start = db.execute(
+                    """SELECT access_check_version FROM ledger_delivery
+                       WHERE (pot,account_id,source_id,delivery)=(%s,%s,%s,%s)""",
+                    (*self.key, check.start_receipt_id),
+                ).fetchone()
+                if start is None:
+                    # Roll back the result receipt and leave the FIFO head for repair.
+                    raise ValueError("missing start receipt for GitHub access check")
+                expected_version = start[0]
+            else:
+                expected_version = check.grant_version
+            if version == expected_version:
                 # Provider webhook / operator changes invalidate outstanding checks. Consecutive
                 # recovery observations in that same authorization epoch follow FIFO order.
                 db.execute(

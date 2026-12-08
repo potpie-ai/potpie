@@ -5,11 +5,12 @@ import logging
 import time
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 import jwt
 from psycopg.types.json import Jsonb
-from event_ledger.envelope import AccessCheck
+from event_ledger.envelope import AccessCheckResult, AccessCheckStart
 
 logger = logging.getLogger(__name__)
 DELIVERIES = "/app/hook/deliveries"
@@ -222,6 +223,7 @@ def run(binding, store, app_id, private_key, send):
 def recover_binding(http, db, key, quota_key, app_id, private_key, send):
     installation, repository = (int(value.split(":")[1]) for value in key[1:])
     deadline = time.monotonic() + 65 * 60
+    route = dict(feed_id=key[0], account_id=key[1], source_id=key[2])
 
     def save(state):
         db.execute(
@@ -244,28 +246,21 @@ def recover_binding(http, db, key, quota_key, app_id, private_key, send):
                 time.sleep(wait)
                 continue
         try:
-            # A webhook can pause capture while the provider check is in flight.
             row = db.execute(
-                """SELECT grant_version,recovery_state FROM ledger_binding
+                """SELECT grant_version,recovery_state,accept_from FROM ledger_binding
                    WHERE (pot,account_id,source_id)=(%s,%s,%s) AND active""",
                 key,
             ).fetchone()
             if row is None:
                 return
-            grant_version, checkpoint = row
+            grant_version, checkpoint, accept_from = row
+            # The writer may be behind. Mark the start in FIFO before contacting GitHub.
+            start = AccessCheckStart(**route, check_id=uuid4(), accept_from=accept_from)
+            send(start)
             allowed = installation_allows(
                 http, app_id, private_key, installation, repository
             )
-            # Queue every observation: a previous pause or resume may still be in flight.
-            send(
-                AccessCheck(
-                    feed_id=key[0],
-                    account_id=key[1],
-                    source_id=key[2],
-                    grant_version=grant_version,
-                    allowed=allowed,
-                )
-            )
+            send(AccessCheckResult(**route, check_id=start.check_id, allowed=allowed))
             if not allowed:
                 logger.warning("ledger_recovery_pause_enqueued")
                 return

@@ -29,24 +29,50 @@ def redact_revocation(record):
     return record
 
 
-class AccessCheck(BaseModel):
+class GitHubAccessCommand(BaseModel):
     """Internal GitHub recovery command. Only provider envelopes appear in the public feed."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    transport: Literal["github-access-v1"] = "github-access-v1"
     feed_id: str = Field(min_length=1)
     account_id: str = Field(pattern=r"^github:[1-9][0-9]*$")
     source_id: str = Field(pattern=r"^github:[1-9][0-9]*$")
-    check_id: UUID = Field(default_factory=uuid4)
-    grant_version: int = Field(ge=1, strict=True)
-    allowed: bool = Field(strict=True)
+    check_id: UUID
+
+    @property
+    def start_receipt_id(self):
+        return json.dumps(
+            ["ledger.github-access-start", str(self.check_id)], separators=(",", ":")
+        )
 
     @property
     def event_id(self):
         return json.dumps(
             ["ledger.github-access", str(self.check_id)], separators=(",", ":")
         )
+
+
+class AccessCheck(GitHubAccessCommand):
+    """Previously queued v1 decisions retain their original version guard."""
+
+    transport: Literal["github-access-v1"] = "github-access-v1"
+    check_id: UUID = Field(default_factory=uuid4)
+    grant_version: int = Field(ge=1, strict=True)
+    allowed: bool = Field(strict=True)
+
+
+class AccessCheckStart(GitHubAccessCommand):
+    transport: Literal["github-access-start-v2"] = "github-access-start-v2"
+    accept_from: AwareDatetime | None
+
+    @property
+    def event_id(self):
+        return self.start_receipt_id
+
+
+class AccessCheckResult(GitHubAccessCommand):
+    transport: Literal["github-access-result-v2"] = "github-access-result-v2"
+    allowed: bool = Field(strict=True)
 
 
 class Envelope(BaseModel):

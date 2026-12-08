@@ -9,7 +9,7 @@ from pathlib import Path
 import tempfile
 from threading import Lock
 
-from event_ledger.envelope import AccessCheck
+from event_ledger.envelope import GitHubAccessCommand
 from event_ledger.transport import aws_client, overflow_bucket, stream_group, unpack
 from event_ledger.store import Binding, Store, connection_pool
 
@@ -75,7 +75,7 @@ def persist(envelope):
         binding = Binding(envelope.feed_id, envelope.account_id, envelope.source_id)
         dsn = runtime_dsn()
         store = Store(dsn, binding, pool=writer_pool(dsn))
-        if isinstance(envelope, AccessCheck):
+        if isinstance(envelope, GitHubAccessCommand):
             store.apply_access_check(envelope)
         else:
             store.append_delivery(envelope)

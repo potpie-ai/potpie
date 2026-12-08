@@ -9,7 +9,13 @@ import os
 import re
 import zlib
 
-from event_ledger.envelope import AccessCheck, Envelope
+from event_ledger.envelope import (
+    AccessCheck,
+    AccessCheckResult,
+    AccessCheckStart,
+    Envelope,
+    GitHubAccessCommand,
+)
 
 SQS_LIMIT = 1_048_576
 RAW_LIMIT = 25 * 1024 * 1024
@@ -105,8 +111,8 @@ class QueueTransport:
             MessageDeduplicationId=identity_hash([group, item.event_id]),
         )
 
-    def send(self, envelope: Envelope | AccessCheck):
-        if isinstance(envelope, AccessCheck):
+    def send(self, envelope: Envelope | GitHubAccessCommand):
+        if isinstance(envelope, GitHubAccessCommand):
             self._enqueue(envelope, envelope.model_dump_json())
             return
         raw = envelope.raw_payload.encode("utf-8")
@@ -162,6 +168,10 @@ def unpack(body, *, bucket=None, s3=None):
     transport = data.get("transport")
     if transport == "github-access-v1":
         return AccessCheck.model_validate(data)
+    if transport == "github-access-start-v2":
+        return AccessCheckStart.model_validate(data)
+    if transport == "github-access-result-v2":
+        return AccessCheckResult.model_validate(data)
     if transport == "deflate-v1":
         decoder = zlib.decompressobj()
         raw = decoder.decompress(
