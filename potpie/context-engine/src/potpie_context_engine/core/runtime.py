@@ -1132,9 +1132,11 @@ def build_graph_runtime(
       integers, or the read fails.
 
     A node or claim is hidden when it records at least one source, no write
-    tied to no source touched it, and every source id and every repository it
-    records is hidden. Backends that support it apply this inside their
-    queries; for the others it is applied after reading.
+    tied to no source touched it, and every source it records of a kind the
+    request hides (ids, repositories, or both) is hidden. A request that hides
+    only one kind also hides what records only the other. Backends that
+    support it apply this inside their queries; for the others it is applied
+    after reading.
 
     The commit actor and authorization belong to the host. When ``commit_authorize`` is omitted, commit
     history and rollback are refused; when ``commit_actor`` is omitted, restore

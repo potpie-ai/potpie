@@ -8,10 +8,10 @@ sources that contributed to it, and applies the host's answer on read.
 
 A source is recorded two ways: as an opaque integer id the host assigns
 (``prov_sources``) and as a normalized repository name (``prov_repositories``).
-An element is hidden only when every source it records, by id and by name, is
-hidden. Something also known from a visible source stays visible, and so does
-something a write tied to no source touched, or that was stored before sources
-were recorded.
+An element is hidden only when every source it records, of each kind the
+reader hides, is hidden. Something also known from a visible source stays
+visible, and so does something a write tied to no source touched, or that was
+stored before sources were recorded.
 """
 
 from __future__ import annotations
@@ -194,9 +194,11 @@ def is_hidden(properties: Mapping[str, Any] | None, hidden: HiddenSources) -> bo
     """Whether an element is known only from hidden sources.
 
     The one rule for every read: the element records at least one source,
-    none of them marks it as known outside sources, every id it records is
-    hidden and every repository it records is hidden. Backends that filter
-    in their own query apply the same rule.
+    none of them marks it as known outside sources, and every source it
+    records of a kind the reader hides is hidden. A reader that hides only
+    names, or only ids, judges only that kind, so an element recorded only
+    by the other kind is hidden: nothing shows it came from a visible source.
+    Backends that filter in their own query apply the same rule.
     """
     if not hidden:
         return False
@@ -205,8 +207,11 @@ def is_hidden(properties: Mapping[str, Any] | None, hidden: HiddenSources) -> bo
     return (
         bool(ids or names)
         and NO_REPOSITORY not in names
-        and all(item in hidden.ids for item in ids)
-        and all(name in hidden.repositories for name in names)
+        and (not hidden.ids or all(item in hidden.ids for item in ids))
+        and (
+            not hidden.repositories
+            or all(name in hidden.repositories for name in names)
+        )
     )
 
 
@@ -222,11 +227,17 @@ def plan_hidden(
 ) -> bool:
     """Whether a plan, and the commit applying it, came from a hidden source.
 
-    Judged by its source id when it recorded one, else by its repository.
+    Judged by its source id when the reader hides ids, else by its repository
+    when the reader hides names. A plan that recorded a source of neither
+    kind the reader judges is hidden, as ``is_hidden`` hides such an element.
     """
-    if source_id is not None:
+    if not hidden:
+        return False
+    if hidden.ids and source_id is not None:
         return source_id in hidden.ids
-    return repository is not None and repository in hidden.repositories
+    if hidden.repositories and repository is not None:
+        return repository in hidden.repositories
+    return source_id is not None or repository is not None
 
 
 def hidden_lookup(

@@ -8,6 +8,7 @@ import re
 from collections.abc import Iterable
 from datetime import datetime, timezone
 
+from potpie_context_engine.core.repository_visibility import NO_REPOSITORY
 from potpie_context_engine.core.ports.claim_query import (
     ClaimQueryFilter,
     ClaimRow,
@@ -225,15 +226,17 @@ def visible_cypher(element: str) -> str:
 
     The in-query form of ``repository_visibility.is_hidden``, over the
     ``$hidden_ids`` and ``$hidden_repos`` parameters of ``hidden_params``.
-    The known-outside marker is never a hidden repository, so it keeps an
-    element visible here too.
+    A kind of source with nothing hidden is not judged.
     """
     ids = f"coalesce({element}.prov_sources, [])"
     names = f"coalesce({element}.prov_repositories, [])"
     return (
-        f"(size({ids}) + size({names}) = 0"
-        f" OR any(prov_id IN {ids} WHERE NOT prov_id IN $hidden_ids)"
-        f" OR any(prov_repo IN {names} WHERE NOT prov_repo IN $hidden_repos))"
+        f"(NOT (size({ids}) + size({names}) > 0"
+        f" AND NOT '{NO_REPOSITORY}' IN {names}"
+        f" AND (size($hidden_ids) = 0 OR all(prov_id IN {ids}"
+        " WHERE prov_id IN $hidden_ids))"
+        f" AND (size($hidden_repos) = 0 OR all(prov_repo IN {names}"
+        " WHERE prov_repo IN $hidden_repos))))"
     )
 
 

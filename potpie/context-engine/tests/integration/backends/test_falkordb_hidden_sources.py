@@ -14,6 +14,7 @@ from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
     FalkorDBGraphWriter,
 )
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
+    hidden_params,
     visible_cypher,
 )
 from potpie_context_engine.core.ports.claim_query import (
@@ -98,7 +99,12 @@ def graph(request, tmp_path):
 
 
 def test_the_in_query_rule_matches_the_shared_one(graph):
-    hidden = HiddenSources(ids=frozenset({1, 2}), repositories=frozenset({"a/b/c"}))
+    readers = [
+        HiddenSources(ids=frozenset({1, 2}), repositories=frozenset({"a/b/c"})),
+        # Readers that hide by one kind of source only.
+        HiddenSources(repositories=frozenset({"a/b/c"})),
+        HiddenSources(ids=frozenset({1, 2})),
+    ]
     cases = [
         {},
         {"prov_sources": [1, 2]},
@@ -116,14 +122,16 @@ def test_the_in_query_rule_matches_the_shared_one(graph):
             {"props": props, "index": index},
         )
 
-    shown = graph.query(
-        f"MATCH (n:Case) WHERE {visible_cypher('n')} RETURN n.index ORDER BY n.index",
-        {"hidden_ids": sorted(hidden.ids), "hidden_repos": sorted(hidden.repositories)},
-    ).result_set
+    for hidden in readers:
+        shown = graph.query(
+            f"MATCH (n:Case) WHERE {visible_cypher('n')} "
+            "RETURN n.index ORDER BY n.index",
+            hidden_params(hidden),
+        ).result_set
 
-    assert [row[0] for row in shown] == [
-        index for index, props in enumerate(cases) if not is_hidden(props, hidden)
-    ]
+        assert [row[0] for row in shown] == [
+            index for index, props in enumerate(cases) if not is_hidden(props, hidden)
+        ], hidden
 
 
 def test_reads_fill_their_page_when_most_sources_are_hidden(graph):

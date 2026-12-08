@@ -19,6 +19,7 @@ from potpie_context_engine.core.ports.claim_query import (
 )
 from potpie_context_engine.core.repository_visibility import (
     is_hidden,
+    plan_hidden,
     visible_receipt,
 )
 from potpie_context_engine.core.runtime import build_graph_runtime
@@ -195,6 +196,51 @@ def test_an_element_is_hidden_only_when_every_source_it_records_is():
         expected for _, expected in cases
     ]
     assert not is_hidden({"prov_sources": [1]}, HiddenSources())
+
+
+def test_a_reader_judges_only_the_kinds_of_source_it_hides():
+    names_only = HiddenSources(repositories=frozenset({REPO_A}))
+    ids_only = HiddenSources(ids=frozenset({1}))
+    cases = [
+        # Written with both: a reader hiding either kind hides it.
+        ({"prov_sources": [7], "prov_repositories": [REPO_A]}, True, False),
+        ({"prov_sources": [1], "prov_repositories": [REPO_B]}, False, True),
+        # Recorded only by a kind the reader does not judge: hidden, as it
+        # cannot be shown to come from a visible source.
+        ({"prov_sources": [7]}, True, False),
+        ({"prov_repositories": [REPO_B]}, False, True),
+        # Known outside sources, or no source recorded: never hidden.
+        ({"prov_sources": [7], "prov_repositories": ["NONE"]}, False, False),
+        ({"name": "x"}, False, False),
+    ]
+
+    assert [
+        (is_hidden(props, names_only), is_hidden(props, ids_only))
+        for props, _, _ in cases
+    ] == [(by_name, by_id) for _, by_name, by_id in cases]
+    assert [
+        plan_hidden(names_only, 7, REPO_A),
+        plan_hidden(ids_only, 7, REPO_A),
+        plan_hidden(names_only, 7, None),
+        plan_hidden(ids_only, None, REPO_B),
+        plan_hidden(ids_only, None, None),
+    ] == [True, False, True, True, False]
+
+
+def test_a_reader_hiding_by_name_hides_what_was_written_with_an_id_too():
+    host = _Host()
+    host.write(REPO_A, "service:b", source_id=7)
+    host.write(REPO_B, "service:c", source_id=8)
+
+    assert host.seen(REPO_A) == (
+        {"service:c"},
+        {"service:a", "service:c"},
+        {"service:a", "service:c"},
+    )
+    assert [entry.kind for entry in host.runtime.history(pot_id=POT).entries] == [
+        "plan",
+        "claim",
+    ]
 
 
 def test_source_ids_merge_on_every_write_and_only_the_host_sets_them():
