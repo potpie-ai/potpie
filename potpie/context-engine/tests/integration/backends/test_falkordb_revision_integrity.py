@@ -81,8 +81,10 @@ def test_regressed_revision_is_caught_by_its_receipts_and_whole_pot_checks(
         store.snapshot.export_data(pot_id="p")
     (issue,) = store.analytics.integrity("p")
     assert "durable execution floor 2" in issue
-    report = store.analytics.repair("p")
-    assert [finding.target for finding in report.findings] == ["pot_integrity"]
+    (finding,) = store.analytics.repair("p").findings
+    assert finding.target == "pot_integrity"
+    # Export refuses this pot, so repair must not point to it as the backup.
+    assert "`potpie graph export` refuses this pot" in finding.recommended_next_action
     assert snapshot(graph) == before
 
 

@@ -694,3 +694,8 @@ def test_upsert_refuses_an_existing_key_whose_node_lost_its_entity_label(graph):
     assert graph.ro_query(
         "MATCH (e {group_id:'p',entity_key:'service:db'}) RETURN count(e)"
     ).result_set == [[1]]
+    (finding,) = store.analytics.repair("p").findings
+    assert (
+        "Export the pot with `potpie graph export`" in finding.recommended_next_action
+    )
+    assert store.snapshot.export_data(pot_id="p")
