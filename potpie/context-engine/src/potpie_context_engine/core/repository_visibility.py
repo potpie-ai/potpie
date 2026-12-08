@@ -227,9 +227,23 @@ def is_hidden(properties: Mapping[str, Any] | None, hidden: HiddenSources) -> bo
 
 
 def knows_hidden(properties: Mapping[str, Any] | None, hidden: HiddenSources) -> bool:
-    """Whether an element records any hidden source, by id or by name."""
-    return any(item in hidden.ids for item in sources_of(properties)) or any(
-        name in hidden.repositories for name in repositories_of(properties)
+    """Whether a hidden source may have known an element.
+
+    True when it records a hidden source, by id or by name, or, as
+    ``is_hidden`` judges, records sources only of kinds the reader does not
+    judge: nothing shows those are visible.
+    """
+    ids = sources_of(properties)
+    names = [name for name in repositories_of(properties) if name != NO_REPOSITORY]
+    return (
+        any(item in hidden.ids for item in ids)
+        or any(name in hidden.repositories for name in names)
+        or (
+            bool(hidden)
+            and bool(ids or names)
+            and not (hidden.ids and ids)
+            and not (hidden.repositories and names)
+        )
     )
 
 

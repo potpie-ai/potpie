@@ -603,6 +603,60 @@ async def test_a_revert_that_brings_a_hidden_repository_back_withholds_its_value
     assert "secret from a" in await shown()
 
 
+@pytest.mark.parametrize(
+    ("written", "hidden", "hidden_ids", "shown"),
+    [
+        # Recorded only by a kind the reader does not judge: reads hide it.
+        ({"source": None, "source_id": 7}, [REPO_A], [], False),
+        ({"source": REPO_B, "source_id": None}, [], [1], False),
+        # Recorded by both kinds, neither hidden: reads show it.
+        ({"source": REPO_B, "source_id": 7}, [REPO_A], [1], True),
+    ],
+    ids=["names-only reader, ids recorded", "ids-only reader, names recorded", "both"],
+)
+async def test_restores_and_their_commits_hide_what_reads_hide(
+    tmp_path, written, hidden, hidden_ids, shown
+):
+    host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
+    host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
+    commits = host.runtime.commit_service
+    commits.previews = LocalRollbackPreviews(tmp_path / "previews.sqlite")
+    host.write(object_="service:b", name="first name", **written)
+    host.write(object_="service:b", name="second name", **written)
+    listed = (await commits.commits_async(pot_id=POT))["headers"]
+    head, first = listed[0]["commit_id"], listed[-1]["commit_id"]
+
+    def read(*results) -> bool:
+        text = journal_json(results)
+        return "first name" in text or "second name" in text
+
+    host.hidden, host.hidden_ids = hidden, hidden_ids
+    graph = host.seen(*hidden, ids=tuple(hidden_ids))
+    revert = await commits.revert_preview_async(head, pot_id=POT, expected_head=head)
+    rollback = await commits.rollback_preview_async(
+        first, pot_id=POT, expected_head=head
+    )
+    assert revert["ok"] and rollback["ok"], (revert, rollback)
+    # A restore the host authorizes without hiding anything.
+    host.hidden, host.hidden_ids = [], []
+    unhidden = await commits.revert_preview_async(head, pot_id=POT, expected_head=head)
+    applied = await commits.apply_preview_async(
+        unhidden["preview"].preview_id, pot_id=POT
+    )
+    assert applied["ok"], applied
+    restore = (await commits.commits_async(pot_id=POT))["headers"][0]["commit_id"]
+    host.hidden, host.hidden_ids = hidden, hidden_ids
+    page = await commits.commits_async(pot_id=POT)
+    detail = await commits.commit_show_async(restore, pot_id=POT)
+
+    assert ("service:b" in graph[0]) == shown
+    assert read(revert["changes"]) == shown
+    assert read(rollback["changes"]) == shown
+    assert read(detail) == shown
+    # A change on what reads hide is left out, not only redacted.
+    assert bool(page["headers"]) == shown
+
+
 class _AsyncOnlyPlans:
     """A plan store with only async methods, as a host's database store has."""
 
