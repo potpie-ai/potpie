@@ -344,11 +344,13 @@ def test_every_connection_requests_full_sync(tmp_path, monkeypatch):
         assert "PRAGMA synchronous=FULL" in statements[:first_transaction]
 
 
-@pytest.mark.skipif(not hasattr(time, "tzset"), reason="needs time.tzset")
 def test_offset_free_history_bounds_are_utc(tmp_path, monkeypatch):
     # A host west of UTC would read a local bound as later, east as earlier.
-    monkeypatch.setenv("TZ", "America/New_York")
-    time.tzset()
+    # Windows cannot switch zones in process; its strict run may not skip.
+    zoned = hasattr(time, "tzset")
+    if zoned:
+        monkeypatch.setenv("TZ", "America/New_York")
+        time.tzset()
     try:
         store = LocalSqliteGraphPlanStore(tmp_path)
         record = _proposal(store)
@@ -359,11 +361,14 @@ def test_offset_free_history_bounds_are_utc(tmp_path, monkeypatch):
         assert store.list(pot_id="p", since=later) == ()
     finally:
         monkeypatch.undo()
-        time.tzset()
+        if zoned:
+            time.tzset()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
 def test_store_files_are_owner_only(tmp_path):
+    # Windows has no owner-only mode bits, but the store must still open and
+    # write there; its strict run may not skip.
+    posix = os.name != "nt"
     old_umask = os.umask(0o022)
     try:
         store = LocalSqliteGraphPlanStore(tmp_path)
@@ -371,12 +376,15 @@ def test_store_files_are_owner_only(tmp_path):
             conn.execute("DELETE FROM plans WHERE pot='none'")
             for suffix in ("", "-wal", "-shm"):
                 path = tmp_path / f"graph_plans.sqlite{suffix}"
-                assert stat.S_IMODE(path.stat().st_mode) == 0o600, suffix
+                if posix:
+                    assert stat.S_IMODE(path.stat().st_mode) == 0o600, suffix
         # A store an earlier build left readable is narrowed on open.
         (tmp_path / "graph_plans.sqlite").chmod(0o644)
-        LocalSqliteGraphPlanStore(tmp_path).list(pot_id="p")
-        mode = (tmp_path / "graph_plans.sqlite").stat().st_mode
-        assert stat.S_IMODE(mode) == 0o600
+        record = _proposal(LocalSqliteGraphPlanStore(tmp_path))
+        assert LocalSqliteGraphPlanStore(tmp_path).list(pot_id="p") == (record,)
+        if posix:
+            mode = (tmp_path / "graph_plans.sqlite").stat().st_mode
+            assert stat.S_IMODE(mode) == 0o600
     finally:
         os.umask(old_umask)
 
