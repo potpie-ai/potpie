@@ -220,6 +220,32 @@ def test_pot_source_and_repo_defaults_survive_runtime_reconstruction(
     )
 
 
+@pytest.mark.parametrize(
+    "remote",
+    [
+        pytest.param("ssh://git@github.com/acme/shop.git", id="ssh-url"),
+        pytest.param("https://alice@github.com/acme/shop", id="https-user"),
+        pytest.param(
+            "https://oauth2:glpat-secret@github.com/acme/shop.git",
+            id="https-credentials",
+        ),
+    ],
+)
+def test_repo_default_set_from_remote_url_matches_normalized_lookup(
+    runtime, tmp_path, remote
+) -> None:
+    pot = runtime.root.pots.create_pot(name="shop", use=True)
+
+    runtime.root.pots.set_repo_default(repo=remote, pot_id=pot.pot_id)
+
+    # Routing looks the default up by the clone's normalized origin remote.
+    assert runtime.root.pots.repo_default(repo="github.com/acme/shop") == pot.pot_id
+    assert runtime.root.pots.repo_default(repo=remote) == pot.pot_id
+    stored = (tmp_path / "pots.json").read_text()
+    assert "@github.com" not in stored
+    assert "glpat-secret" not in stored
+
+
 def test_local_identity_remains_no_auth(runtime) -> None:
     identity = runtime.root.auth.whoami()
 
