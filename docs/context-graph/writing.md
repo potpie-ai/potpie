@@ -273,13 +273,17 @@ row per plan keyed by pot and plan_id, with a unique permanent idempotency reser
 pot). Its first open imports a former `graph_plans.json` and renames that file to
 `graph_plans.json.migrated`.
 
-Writes check only the records they touch: the entities a batch upserts, the claims it reads
-as candidates, and its own receipt. A `record_id` or `uuid` the batch supplies for a new
-entity is also looked up across the pot, and the write is refused if any other entity or
-claim already owns it. Whole-pot checks (duplicated entity keys or record
+On FalkorDB and FalkorDB Lite, writes check only the records they touch: the entities a
+batch upserts, the claims it reads as candidates, and its own receipt. A few lookups still
+cover the whole pot. A write is refused when a new entity key is held by a node that lost
+its `Entity` label, when a `record_id` or `uuid` the batch supplies for a new entity is
+owned by any other entity or claim, or when a new claim's identity is another entity's or
+claim's `record_id` or `uuid`. Whole-pot checks (duplicated entity keys or record
 identities, malformed or duplicated receipts, a revision below its receipts) run in
 `potpie doctor` (`pot_integrity`), `graph repair` (a `pot_integrity` finding) and snapshot
-export. A pot whose revision node is missing while receipts exist still refuses every write.
+export. On these backends a pot whose revision node is missing while any receipt exists
+still refuses every write. Neo4j writes still check the whole pot, so on Neo4j `potpie
+doctor` reports `pot_integrity` as unsupported.
 
 ### 5.2 Optimistic concurrency and receipts
 
