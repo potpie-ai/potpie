@@ -374,3 +374,23 @@ def test_receipt_from_the_earlier_engine_does_not_block_later_writes(graph) -> N
     assert result.ok and backend.mutation.current_version("p") == 2
     props = backend.claim_query.entity_properties(pot_id="p", entity_key="service:web")
     assert props["description"] == "after upgrade"
+
+
+def test_replaying_a_reset_recorded_before_execution_metadata_fails_typed(
+    graph,
+) -> None:
+    from potpie_context_engine.core.mutation_execution import (
+        MutationPersistenceError,
+    )
+
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    backend.mutation.reset_pot("p", mutation_id="reset-1")
+    # Rewrite its receipt as the earlier engine stored receipts.
+    graph.query(
+        "MATCH (r:PotpieMutationReceipt {mutation_id:'reset-1'}) "
+        'SET r.payload=\'{"mutation_summary": {}}\', '
+        "r.affected_claim_record_ids=NULL"
+    )
+
+    with pytest.raises(MutationPersistenceError):
+        backend.mutation.reset_pot("p", mutation_id="reset-1")

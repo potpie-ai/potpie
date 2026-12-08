@@ -95,6 +95,9 @@ def reset_pot(graph, pot_id: str, *, mutation_id: str | None = None) -> dict:
             mutation_id=mutation_id or uuid.uuid4().hex
         ),
     )
+    if result.execution is None:
+        # A replay of a reset stored before execution metadata existed.
+        raise MutationPersistenceError("reset receipt has no execution metadata")
     return {
         "ok": result.ok,
         **result.administrative_summary,
