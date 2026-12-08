@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -188,30 +189,42 @@ def test_plan_reads_parse_the_file_once_until_it_changes(tmp_path, monkeypatch):
     assert store.get(pot_id="p", plan_id=record.plan_id).detail == ("written elsewhere")
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32" or os.geteuid() == 0,
-    reason="needs POSIX permissions that bind the current user",
+@pytest.mark.parametrize(
+    "changed",
+    # Lost read access changes the mode; an edit in place that keeps the size
+    # and restores the modification time still changes the change time.
+    [{"st_mode": 0o100000}, {"st_ctime_ns": 1}],
+    ids=["access", "in-place-edit"],
 )
-def test_a_warm_plan_cache_sees_lost_access_and_in_place_edits(tmp_path):
+def test_a_warm_plan_cache_sees_lost_access_and_in_place_edits(
+    tmp_path, monkeypatch, changed
+):
     record = _proposal(LocalJsonGraphPlanStore(tmp_path))
     store = LocalJsonGraphPlanStore(tmp_path)
     assert store.get(pot_id="p", plan_id=record.plan_id) == record
+    real = store._path.stat()
+    original_stat, original_read = Path.stat, Path.read_text
 
-    # Read access removed: the store refuses, as a fresh one would.
-    store._path.chmod(0)
-    try:
-        with pytest.raises(MutationPersistenceError, match="unreadable"):
-            store.get(pot_id="p", plan_id=record.plan_id)
-    finally:
-        store._path.chmod(0o600)
-    assert store.get(pot_id="p", plan_id=record.plan_id) == record
+    def stat(path, *args, **kwargs):
+        if path != store._path:
+            return original_stat(path, *args, **kwargs)
+        fields = {
+            name: getattr(real, name)
+            for name in ("st_ino", "st_mtime_ns", "st_ctime_ns", "st_size", "st_mode")
+        }
+        return SimpleNamespace(**{**fields, **changed})
 
-    # Rewritten in place to the same size, its modification time restored.
-    before = store._path.stat()
-    with store._path.open("r+b") as handle:
-        handle.write(b"{" * before.st_size)
-    os.utime(store._path, ns=(before.st_atime_ns, before.st_mtime_ns))
-    with pytest.raises(MutationPersistenceError, match="invalid"):
+    def denied(path, *args, **kwargs):
+        if path == store._path:
+            raise PermissionError("denied")
+        return original_read(path, *args, **kwargs)
+
+    # Only the mode or the change time differs, and the file can no longer be
+    # read: the warm cache must not answer, so the store refuses as a fresh
+    # one would.
+    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(Path, "read_text", denied)
+    with pytest.raises(MutationPersistenceError, match="unreadable"):
         store.get(pot_id="p", plan_id=record.plan_id)
 
 
