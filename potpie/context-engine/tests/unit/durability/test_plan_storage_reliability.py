@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from contextlib import closing
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import sqlite3
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -339,3 +340,22 @@ def test_every_connection_requests_full_sync(tmp_path, monkeypatch):
             index for index, sql in enumerate(statements) if sql.startswith("BEGIN")
         )
         assert "PRAGMA synchronous=FULL" in statements[:first_transaction]
+
+
+
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="needs time.tzset")
+def test_offset_free_history_bounds_are_utc(tmp_path, monkeypatch):
+    # A host west of UTC would read a local bound as later, east as earlier.
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    try:
+        store = LocalSqliteGraphPlanStore(tmp_path)
+        record = _proposal(store)
+        created = record.created_at.astimezone(timezone.utc).replace(tzinfo=None)
+        assert store.list(pot_id="p", since=created) == (record,)
+        assert store.list(pot_id="p", until=created) == (record,)
+        later = created + timedelta(seconds=1)
+        assert store.list(pot_id="p", since=later) == ()
+    finally:
+        monkeypatch.undo()
+        time.tzset()

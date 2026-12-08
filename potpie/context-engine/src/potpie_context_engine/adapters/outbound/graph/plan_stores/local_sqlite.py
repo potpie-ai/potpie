@@ -15,7 +15,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from io import StringIO
 import json
 import sqlite3
@@ -146,10 +146,10 @@ class LocalSqliteGraphPlanStore:
                 bounds = [f"{column} IS NOT NULL"]
                 if since is not None:
                     bounds.append(f"{column} >= ?")
-                    params.append(since.timestamp())
+                    params.append(_timestamp(since))
                 if until is not None:
                     bounds.append(f"{column} <= ?")
-                    params.append(until.timestamp())
+                    params.append(_timestamp(until))
                 windows.append("(" + " AND ".join(bounds) + ")")
             query += " AND (" + " OR ".join(windows) + ")"
         # Newest first; ties keep the order plans were first stored in.
@@ -221,6 +221,11 @@ class LocalSqliteGraphPlanStore:
                 self._legacy_path.replace(
                     self._legacy_path.with_name("graph_plans.json.migrated")
                 )
+
+
+def _timestamp(value: datetime) -> float:
+    """An offset-free bound means UTC, as the CLI parses it, not the host zone."""
+    return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).timestamp()
 
 
 def _upsert(conn: sqlite3.Connection, record: GraphMutationPlanRecord) -> None:
