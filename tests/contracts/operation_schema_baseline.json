@@ -3170,6 +3170,21 @@
      }
     },
     {
+     "default": null,
+     "name": "next_until",
+     "schema": {
+      "kind": "union",
+      "options": [
+       {
+        "kind": "datetime"
+       },
+       {
+        "kind": "null"
+       }
+      ]
+     }
+    },
+    {
      "default": "v2",
      "name": "graph_contract_version",
      "schema": {
