@@ -344,7 +344,6 @@ def test_every_connection_requests_full_sync(tmp_path, monkeypatch):
         assert "PRAGMA synchronous=FULL" in statements[:first_transaction]
 
 
-
 @pytest.mark.skipif(not hasattr(time, "tzset"), reason="needs time.tzset")
 def test_offset_free_history_bounds_are_utc(tmp_path, monkeypatch):
     # A host west of UTC would read a local bound as later, east as earlier.
@@ -361,7 +360,6 @@ def test_offset_free_history_bounds_are_utc(tmp_path, monkeypatch):
     finally:
         monkeypatch.undo()
         time.tzset()
-
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
@@ -381,3 +379,23 @@ def test_store_files_are_owner_only(tmp_path):
         assert stat.S_IMODE(mode) == 0o600
     finally:
         os.umask(old_umask)
+
+
+def test_emptied_store_next_to_the_import_archive_is_refused(tmp_path):
+    proposed = _proposal(InMemoryGraphPlanStore())
+    legacy = {
+        "schema_version": 1,
+        "plans": {"p": {proposed.plan_id: proposed.to_dict()}},
+    }
+    (tmp_path / "graph_plans.json").write_text(json.dumps(legacy))
+    LocalSqliteGraphPlanStore(tmp_path).list(pot_id="p")
+    database = tmp_path / "graph_plans.sqlite"
+    database.write_bytes(b"")
+    with pytest.raises(MutationPersistenceError, match="graph_plans.json.migrated"):
+        LocalSqliteGraphPlanStore(tmp_path).get_reservation(
+            pot_id="p", idempotency_key="reserved"
+        )
+    assert database.read_bytes() == b""
+    archive = tmp_path / "graph_plans.json.migrated"
+    assert json.loads(archive.read_text()) == legacy
+    assert not (tmp_path / "graph_plans.json").exists()

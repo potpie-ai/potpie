@@ -210,6 +210,14 @@ class LocalSqliteGraphPlanStore:
                 raise MutationPersistenceError(
                     f"unsupported graph plan store schema {version}: {self._path}"
                 )
+            archive = self._legacy_path.with_name("graph_plans.json.migrated")
+            if archive.exists():
+                # The archive may predate later plans, so it is not imported.
+                raise MutationPersistenceError(
+                    f"graph plan store is empty, but {archive.name} shows its "
+                    f"plans were imported into it: restore {self._path} from a "
+                    "backup, or move the archive aside to start an empty store"
+                )
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("BEGIN IMMEDIATE")
             # executescript would commit the open transaction first.
