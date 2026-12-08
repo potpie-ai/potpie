@@ -44,6 +44,9 @@ SOURCES_PROPERTY = "prov_sources"
 #: Upper case, so no normalized repository can equal it.
 NO_REPOSITORY = "NONE"
 
+#: The largest source id: graph stores keep ids as signed 64-bit integers.
+MAX_SOURCE_ID = 2**63 - 1
+
 #: The most source ids a host may hide for one read.
 MAX_HIDDEN_SOURCES = 10_000
 
@@ -88,11 +91,19 @@ def sources_of(properties: Mapping[str, Any] | None) -> tuple[int, ...]:
 
 
 def checked_source_id(value: Any) -> int | None:
-    """A host's source id: ``None`` or a positive integer, else an error."""
+    """A host's source id: ``None`` or a positive integer the stores can hold,
+    else an error."""
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(f"a source id must be a positive integer, not {value!r}")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 0 < value <= MAX_SOURCE_ID
+    ):
+        raise ValueError(
+            f"a source id must be a positive integer up to {MAX_SOURCE_ID}, "
+            f"not {value!r}"
+        )
     return value
 
 
@@ -252,18 +263,26 @@ def hidden_lookup(
     if repositories is None and source_ids is None:
         return None
 
+    def answer(callback: Callable[[str], Collection] | None, pot_id: str) -> list:
+        found = callback(pot_id) if callback else None
+        if isinstance(found, (str, bytes)):
+            raise ValueError("hidden sources must be a collection, not one value")
+        return list(found or ())
+
     def lookup(pot_id: str) -> HiddenSources:
-        ids = frozenset(source_ids(pot_id) or ()) if source_ids else frozenset()
-        if len(ids) > MAX_HIDDEN_SOURCES:
+        # Checked before the set is built, which would merge True into 1.
+        found = answer(source_ids, pot_id)
+        if len(found) > MAX_HIDDEN_SOURCES:
             raise ValueError(f"a read may hide at most {MAX_HIDDEN_SOURCES} sources")
-        for item in ids:
+        for item in found:
             if checked_source_id(item) is None:
                 raise ValueError("a hidden source id must be a positive integer")
         names = frozenset(
             repository
-            for item in ((repositories(pot_id) or ()) if repositories else ())
+            for item in answer(repositories, pot_id)
             if item and (repository := normalize_repo_ref(item))
         )
+        ids = frozenset(found)
         return HiddenSources(ids=ids, repositories=names)
 
     return lookup
@@ -604,6 +623,7 @@ def visible_restore(
 
 __all__ = [
     "MAX_HIDDEN_SOURCES",
+    "MAX_SOURCE_ID",
     "NO_REPOSITORY",
     "REPOSITORIES_PROPERTY",
     "SOURCES_PROPERTY",

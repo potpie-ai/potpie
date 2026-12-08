@@ -277,12 +277,16 @@ def test_source_ids_merge_on_every_write_and_only_the_host_sets_them():
 def test_host_source_ids_must_be_positive_integers():
     host = _Host()
     host.write(None, "service:b", source_id=1)
-    for bad in ([0], [-1], ["1"], [True], range(1, 10_002)):
+    # Ids past the store's signed 64-bit range, and bools in any position.
+    for bad in ([0], [-1], ["1"], [True], [1, True], [2**63], range(1, 10_002)):
         host.hidden_ids = list(bad)
         with pytest.raises(ValueError):
             host.runtime.backend.claim_query.find_claims(ClaimQueryFilter(pot_id=POT))
-    with pytest.raises(ValueError):
-        host.write(None, "service:c", source_id=0)
+    for bad in (0, True, 2**63):
+        with pytest.raises(ValueError):
+            host.write(None, "service:c", source_id=bad)
+    host.write(None, "service:c", source_id=2**63 - 1)
+    assert host.seen(ids=(2**63 - 1,))[0] == {"service:b"}
 
 
 async def test_history_commits_and_previews_judge_by_source_ids(tmp_path):

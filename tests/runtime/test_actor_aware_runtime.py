@@ -696,3 +696,29 @@ def test_scope_names_source_and_hidden_repositories_for_its_own_pot_only():
         assert scoped_hidden_repositories("pot_b") == frozenset()
         assert scoped_source_id("pot_b") is None
         assert scoped_hidden_source_ids("pot_b") == frozenset()
+
+
+def test_scope_refuses_malformed_sources_rather_than_dropping_them():
+    def scoped(**attributes):
+        return authorization_scope(
+            AuthorizationScope(
+                actor_id="alice",
+                operation="graph.read",
+                context=ContextIdentity("pot_a"),
+                attributes=attributes,
+            )
+        )
+
+    # A write source that is present but malformed refuses the write.
+    for bad in ("7", True, 0, 2**63):
+        with scoped(source_id=bad), pytest.raises(ValueError):
+            scoped_source_id("pot_a")
+    # A malformed mask fails the read instead of hiding nothing.
+    for bad in (8, "8", [True, 1], [1, True], [2**63]):
+        with scoped(hidden_source_ids=bad), pytest.raises(ValueError):
+            scoped_hidden_source_ids("pot_a")
+    with scoped(hidden_repositories="github.com/acme/b"), pytest.raises(ValueError):
+        scoped_hidden_repositories("pot_a")
+    with scoped(source_id=2**63 - 1, hidden_source_ids=[2**63 - 1]):
+        assert scoped_source_id("pot_a") == 2**63 - 1
+        assert scoped_hidden_source_ids("pot_a") == {2**63 - 1}

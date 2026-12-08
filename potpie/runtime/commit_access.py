@@ -41,6 +41,7 @@ from potpie_context_engine.core.commit_service import (
     UNNAMED_COMMIT_ACTOR,
     CommitAccessDenied,
 )
+from potpie_context_engine.core.repository_visibility import checked_source_id
 
 #: The principal recorded on restore receipts and bound to rollback previews.
 #: The same for the CLI, the daemon and the explorer, so a preview made in the
@@ -188,9 +189,7 @@ def scoped_hidden_repositories(pot_id: str) -> frozenset[str]:
     scope = _SCOPE.get()
     if scope is None or scope.context.value != pot_id:
         return frozenset()
-    hidden = scope.attributes.get("hidden_repositories")
-    if not isinstance(hidden, (set, frozenset, list, tuple)):
-        return frozenset()
+    hidden = _scoped_collection(scope, "hidden_repositories")
     return frozenset(str(repository) for repository in hidden)
 
 
@@ -204,10 +203,7 @@ def scoped_source_id(pot_id: str) -> int | None:
     scope = _SCOPE.get()
     if scope is None or scope.context.value != pot_id:
         return None
-    source_id = scope.attributes.get("source_id")
-    if isinstance(source_id, bool) or not isinstance(source_id, int):
-        return None
-    return source_id
+    return checked_source_id(scope.attributes.get("source_id"))
 
 
 def scoped_hidden_source_ids(pot_id: str) -> frozenset[int]:
@@ -215,17 +211,28 @@ def scoped_hidden_source_ids(pot_id: str) -> frozenset[int]:
 
     The ``hidden_source_ids`` callback for an embedding host's graph runtime,
     read from the scope's ``hidden_source_ids`` attribute; a scope for another
-    pot, or no scope, hides nothing here. The engine rejects ids that are not
-    positive integers.
+    pot, or no scope, hides nothing here. A malformed attribute fails the
+    read rather than hide nothing.
     """
 
     scope = _SCOPE.get()
     if scope is None or scope.context.value != pot_id:
         return frozenset()
-    hidden = scope.attributes.get("hidden_source_ids")
-    if not isinstance(hidden, (set, frozenset, list, tuple)):
-        return frozenset()
+    hidden = _scoped_collection(scope, "hidden_source_ids")
+    # Checked before the set is built, which would merge True into 1.
+    for source_id in hidden:
+        checked_source_id(source_id)
     return frozenset(hidden)
+
+
+def _scoped_collection(scope: AuthorizationScope, name: str) -> Iterable:
+    """The scope's ``name`` attribute: a collection, or nothing when absent."""
+    value = scope.attributes.get(name)
+    if value is None:
+        return ()
+    if not isinstance(value, (set, frozenset, list, tuple)):
+        raise ValueError(f"the scope's {name} must be a collection")
+    return value
 
 
 def local_commit_actor() -> str:
