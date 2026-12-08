@@ -276,9 +276,9 @@ async def test_history_commits_and_previews_judge_by_source_ids(tmp_path):
 async def test_history_and_commits_leave_out_hidden_repositories(tmp_path):
     host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
     host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
-    # a→b from A, a→c from B, and x→y from A alone. B knows service:a too,
-    # but A's commit created it and B's commit records its state from before:
-    # both states are known only from A, so neither commit shows service:a.
+    # a→b from A, a→c from B, and x→y from A alone. B's commit makes
+    # service:a known from B too, so that commit shows it, with A's earlier
+    # values withheld; A's own commits stay hidden.
     host.write(REPO_A, "service:b")
     host.write(REPO_B, "service:c")
     host.write(REPO_A, "service:y", subject="service:x")
@@ -314,12 +314,14 @@ async def test_history_and_commits_leave_out_hidden_repositories(tmp_path):
     assert await seen("github.com/other/repo") == everything
     assert await seen(REPO_A) == (
         ["claim", "plan"],
-        [["service:c"]],
-        {"service:c"},
+        [["service:a", "service:c"]],
+        {"service:a", "service:c"},
     )
-    # A key filter matches what the reader sees: B's commit no longer shows
-    # service:a, so it is not listed for it.
+    # A key filter matches what the reader sees: only B's commit shows
+    # service:a, and x→y, known only from A, is listed for no key.
     filtered = await commits.commits_async(pot_id=POT, logical_key="service:a")
+    assert filtered["ok"] and len(filtered["headers"]) == 1
+    filtered = await commits.commits_async(pot_id=POT, logical_key="service:x")
     assert filtered["ok"] and not filtered["headers"]
     # A commit with nothing left to show cannot be opened by its id either.
     host.hidden = []
@@ -402,6 +404,39 @@ async def test_a_visible_commit_withholds_a_previous_value_from_a_hidden_one(
     # Nothing hidden wrote b, or nothing is hidden: previous values stay.
     assert "secret from a" in await shown("github.com/other/repo")
     assert "secret from a" in await shown()
+
+
+@pytest.mark.parametrize("by_id", [False, True])
+async def test_a_visible_commit_on_what_a_hidden_source_wrote_first_stays_listed(
+    tmp_path, by_id
+):
+    host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
+    host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
+    # A creates b; B later renames it, so b is known from both.
+    if by_id:
+        host.write(None, "service:b", name="secret from a", source_id=17)
+        host.write(None, "service:b", name="public from b", source_id=42)
+        host.hidden_ids = [17]
+    else:
+        host.write(REPO_A, "service:b", name="secret from a")
+        host.write(REPO_B, "service:b", name="public from b")
+        host.hidden = [REPO_A]
+    commits = host.runtime.commit_service
+
+    page = await commits.commits_async(pot_id=POT)
+    assert page["ok"] and len(page["headers"]) == 1, page
+    detail = await commits.commit_show_async(
+        page["headers"][0]["commit_id"], pot_id=POT
+    )
+    # B's commit is listed and opens, with A's earlier value withheld.
+    assert detail["ok"], detail
+    shown = journal_json([detail])
+    assert "public from b" in shown and "[redacted]" in shown
+    assert "secret from a" not in shown and REPO_A not in shown
+    for change in detail["changes"]:
+        for field in change.fields:
+            if field.path[-1] == "prov_sources" and field.after.present:
+                assert 17 not in field.after.value
 
 
 async def test_a_revert_withholds_the_hidden_value_it_restores(tmp_path):

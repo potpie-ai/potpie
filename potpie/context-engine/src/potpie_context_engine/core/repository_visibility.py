@@ -23,7 +23,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 from typing import Any
 
-from .graph_journal import CommitReceipt, FieldValue, RecordChange
+from .graph_journal import CommitReceipt, FieldValue, JournalRecord, RecordChange
 from .ports.claim_query import (
     ClaimQueryFilter,
     ClaimQueryPort,
@@ -348,13 +348,27 @@ def visible_receipt(
         for key, props in entities.items()
         if props and isinstance(props.get("record_id"), str)
     }
-    # Each element's sources in the states this commit recorded.
+    # Each element's sources in the states this commit recorded, and those it
+    # left: what a commit wrote is judged by the state it produced, while an
+    # earlier state only decides whether previous values are withheld.
     recorded: dict[str, list[Mapping[str, Any]]] = {}
+    produced: dict[str, list[Mapping[str, Any]]] = {}
     for change in changes:
         states = recorded.setdefault(change.record_id, [])
-        for record in (change.before_record, change.after_record):
+        results = produced.setdefault(change.record_id, [])
+        # A deletion leaves no state, so it is judged by the one it removed.
+        # A patch records only its changed fields, on both sides.
+        deleted = change.after_record is None and change.before_record is not None
+        result_side = "before" if deleted else "after"
+        for side, record in (
+            ("before", change.before_record),
+            ("after", change.after_record),
+        ):
             if record is not None:
-                states.append(record.fields.get("properties") or {})
+                state = record.fields.get("properties") or {}
+                states.append(state)
+                if side == result_side:
+                    results.append(state)
         for side in ("before", "after"):
             # The source lists this side of a change set, as one state.
             state = {
@@ -364,6 +378,8 @@ def visible_receipt(
             }
             if state:
                 states.append(state)
+                if side == result_side:
+                    results.append(state)
 
     def stored_of(record_id: str, kind: str, logical_key: str, last: Any) -> Any:
         # A missing entity reads as empty on some backends.
@@ -380,11 +396,12 @@ def visible_receipt(
         stored = stored_of(record_id, kind, logical_key, last)
         if stored is None:
             return False
-        states = recorded.get(record_id)
-        if not states:
+        if not recorded.get(record_id):
             return not knows_hidden(stored, hidden)
+        # A visible commit on an element a hidden source knew earlier stays
+        # listed; its previous values are withheld below.
         return not is_hidden(stored, hidden) and not any(
-            is_hidden(state, hidden) for state in states
+            is_hidden(state, hidden) for state in produced.get(record_id, ())
         )
 
     def change_shown(change: RecordChange) -> bool:
@@ -455,8 +472,10 @@ def visible_receipt(
 
     return replace(
         receipt,
-        semantic_changes=tuple(withhold(c) for c in semantic),
-        audit_changes=tuple(withhold(c) for c in audit),
+        semantic_changes=tuple(
+            without_hidden_sources(withhold(c), hidden) for c in semantic
+        ),
+        audit_changes=tuple(without_hidden_sources(withhold(c), hidden) for c in audit),
         display_context=tuple(
             context(c) for c in receipt.display_context if c["record_id"] in kept
         ),
@@ -471,6 +490,53 @@ def hidden_knew(
     The one test for withholding values in commits and restore previews.
     """
     return any(knows_hidden(state, hidden) for state in states)
+
+
+def without_hidden_sources(change: RecordChange, hidden: HiddenSources) -> RecordChange:
+    """``change`` with hidden sources left out of the source lists it shows.
+
+    A shown change may record an element known from a hidden source too; its
+    lists name only the visible ones.
+    """
+
+    def kept(path: tuple[str, ...], value: Any) -> Any:
+        if not isinstance(value, (list, tuple)):
+            return value
+        if path[-1] == SOURCES_PROPERTY:
+            return [item for item in value if item not in hidden.ids]
+        return [item for item in value if item not in hidden.repositories]
+
+    def record(item: JournalRecord | None) -> JournalRecord | None:
+        properties = item.fields.get("properties") if item else None
+        if not isinstance(properties, Mapping):
+            return item
+        cleaned = {
+            name: kept(("properties", name), value)
+            if ("properties", name) in _PROVENANCE_PATHS
+            else value
+            for name, value in properties.items()
+        }
+        return replace(item, fields={**item.fields, "properties": cleaned})
+
+    return replace(
+        change,
+        fields=tuple(
+            replace(
+                field,
+                before=FieldValue(True, kept(field.path, field.before.value))
+                if field.before.present
+                else field.before,
+                after=FieldValue(True, kept(field.path, field.after.value))
+                if field.after.present
+                else field.after,
+            )
+            if field.path in _PROVENANCE_PATHS
+            else field
+            for field in change.fields
+        ),
+        before_record=record(change.before_record),
+        after_record=record(change.after_record),
+    )
 
 
 def withhold_values(change: RecordChange, *, keep_after: bool) -> RecordChange:
