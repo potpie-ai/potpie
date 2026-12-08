@@ -44,7 +44,7 @@ All six are in `GraphWrite.cfg`. The code keeps them.
 - `ReplayIsStable`. The same mutation id and body returns the stored receipt and writes nothing. A reset that is sent again does not wipe the pot again.
 - `DifferentBodyRejected`. The same mutation id and a different body is rejected and writes nothing.
 - `ReceiptsStick`. A stored fingerprint is not replaced or deleted, not even by a reset.
-- `ResetShape`. A reset that lands adds one to the revision, clears live claims, and stores no receipt but its own.
+- `ResetShape`. A reset that lands adds one to the revision, clears live claims, and stores its own receipt and no other.
 - `CorrectionPrecision`. A correction that lands closes only the claims that were frozen when it was prepared.
 
 ## Tell a bug from a modeling error

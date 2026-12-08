@@ -186,8 +186,8 @@ ReceiptsStick ==
     \A m \in Mids: receipts[m] # NULL => receipts'[m] = receipts[m]
   ]_vars
 
-\* A reset that lands bumps the revision, clears live claims, and stores no
-\* receipt but its own.
+\* A reset that lands bumps the revision, clears live claims, and stores its
+\* own receipt and no other. A generated id (GEN) has no tracked receipt.
 ResetShape ==
   [][
     \A w \in Writers:
@@ -196,6 +196,7 @@ ResetShape ==
         /\ live' = {}
         /\ slot' = "none"
         /\ \A m \in Mids \ {mid[w]}: receipts'[m] = receipts[m]
+        /\ mid[w] # GEN => receipts'[mid[w]] = body[w]
   ]_vars
 
 \* A correction that lands closes only the claims frozen when it was prepared.

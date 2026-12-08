@@ -81,7 +81,7 @@ A correction's effect is the frozen closure list. `prepare_claim_closures` in `c
 - `ReplayIsStable`. The same mutation id and body returns the stored receipt and writes nothing. A reset that is sent again does not wipe the pot again.
 - `DifferentBodyRejected`. The same mutation id and a different body is rejected and writes nothing.
 - `ReceiptsStick`. A stored fingerprint is not replaced or deleted, not even by a reset.
-- `ResetShape`. A reset that lands adds one to the revision, clears live claims, and stores no receipt but its own.
+- `ResetShape`. A reset that lands adds one to the revision, clears live claims, and stores its own receipt and no other. A reset with a generated id has no tracked receipt.
 - `CorrectionPrecision`. A correction that lands closes only the claims that were frozen when it was prepared.
 
 Bounds: revision `0..2`, writers `{w1, w2}`, mutation ids `{m1, m2}` plus one generated id, bodies `{A, B}` plus the reset body, claims `{c1, c2}`. The search visits 72546 distinct states and finishes in about a second.
@@ -90,7 +90,7 @@ Bounds: revision `0..2`, writers `{w1, w2}`, mutation ids `{m1, m2}` plus one ge
 
 Set `SkipRevisionCheck` to `TRUE` in `GraphWrite.cfg`: TLC violates `StaleCompareRejected`. Set `SkipReceiptLookup` to `TRUE`: TLC stops at the first violation, which is `DifferentBodyRejected`. `ReplayIsStable` and `ReceiptsStick` also fail when a config lists one of them alone. Put the constants back.
 
-`CorrectionPrecision` and `ResetShape` have no constant. Edit a scratch copy of the model: change `live \ Frozen` to `live \ Claims` in `CompareAndApply`, or change `live' = {}` to `live' = live` in `ResetApply`.
+`CorrectionPrecision` and `ResetShape` have no constant. Edit a scratch copy of the model: change `live \ Frozen` to `live \ Claims` in `CompareAndApply`, or, in `ResetApply`, change `live' = {}` to `live' = live` or change `StoreReceipt(w)` to `receipts' = receipts`.
 
 ### What the graph write model does not cover
 
