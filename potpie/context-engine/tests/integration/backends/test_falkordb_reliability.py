@@ -623,3 +623,47 @@ def test_new_entity_cannot_take_an_identity_owned_by_an_untouched_record(
             provenance_context=ProvenanceContext(mutation_id="collide"),
         )
     assert snapshot(graph) == before
+
+
+@pytest.mark.parametrize("owner", ("entity", "claim"))
+def test_new_claim_cannot_take_a_uuid_alias_owned_by_an_untouched_record(graph, owner):
+    # The owner keeps a different record_id, so only its uuid alias collides,
+    # and a claim-only batch reads neither the owner nor its scope.
+    store, seeded = backend(graph), batch()
+    store.mutation.compare_and_apply(
+        seeded,
+        expected_pot_id="p",
+        expected_version=0,
+        provenance_context=context(seeded),
+    )
+    plan = MutationBatch(
+        edge_upserts=[
+            EdgeUpsert(
+                "DEPENDS_ON",
+                "service:db",
+                "service:web",
+                {
+                    "claim_key": "reverse",
+                    "source_ref": "config",
+                    "truth": "source_observation",
+                },
+            )
+        ]
+    )
+    prepared = context(plan, "m2", version=1, query=store.claim_query)
+    identity = plan.edge_upserts[0].resolution.record_id
+    graph.query(
+        "MATCH (e:Entity {group_id:'p',entity_key:'service:db'}) SET e.uuid=$id"
+        if owner == "entity"
+        else "MATCH ()-[r:RELATES_TO {group_id:'p'}]->() SET r.uuid=$id",
+        params={"id": identity},
+    )
+    before = snapshot(graph)
+    with pytest.raises(ValueError, match="identity"):
+        store.mutation.compare_and_apply(
+            plan,
+            expected_pot_id="p",
+            expected_version=1,
+            provenance_context=prepared,
+        )
+    assert snapshot(graph) == before
