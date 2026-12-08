@@ -158,3 +158,22 @@ def test_duplicate_nested_json_key_cannot_lower_modern_receipt_revision_floor(gr
     (issue,) = store.analytics.integrity("p")
     assert "malformed native execution receipt" in issue
     assert snapshot(graph) == before
+
+
+def test_integrity_report_survives_the_missing_revision_it_reports(graph, tmp_path):
+    from potpie_context_engine.adapters.outbound.graph.plan_stores import (
+        LocalSqliteGraphPlanStore,
+    )
+    from potpie_context_engine.core.workbench_service import GraphWorkbenchService
+
+    store, _, _ = _two_receipts(graph)
+    graph.query("MATCH (v:PotpieRevision {pot_id:'p'}) DELETE v")
+    workbench = GraphWorkbenchService(
+        backend=store, plan_store=LocalSqliteGraphPlanStore(home=tmp_path)
+    )
+    report = workbench.quality(pot_id="p", report="integrity")
+    assert [finding.kind for finding in report.findings] == ["pot_integrity"]
+    assert "durable execution" in report.findings[0].summary
+    assert report.subgraph_versions == {}
+    with pytest.raises(MutationPersistenceError, match="durable execution"):
+        workbench.quality(pot_id="p", report="stale-facts")

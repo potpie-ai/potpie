@@ -103,6 +103,7 @@ from .mutation_state import (
     _subgraph_versions,
     _unsupported_from_exception,
 )
+from .mutation_execution import MutationPersistenceError
 from .mutation_execution import request_fingerprint as _request_fingerprint  # noqa: F401
 from .mutation_verification import _verify_ingestion_commit as _verify_prepared_commit
 
@@ -371,6 +372,14 @@ class GraphWorkbenchService(GraphCommitSurface):
                 "Review findings, then use graph propose/commit for semantic "
                 "fact corrections or graph inbox add for uncertain work."
             )
+        try:
+            versions = _subgraph_versions(self.backend, pot_id)
+        except MutationPersistenceError:
+            # The integrity report diagnoses an unreadable revision; return
+            # its findings instead of failing on the same revision.
+            if clean_report != "integrity":
+                raise
+            versions = {}
         return GraphQualityResult(
             ok=True,
             pot_id=pot_id,
@@ -382,7 +391,7 @@ class GraphWorkbenchService(GraphCommitSurface):
             unsupported=unsupported,
             detail=detail,
             recommended_next_action=recommended,
-            subgraph_versions=_subgraph_versions(self.backend, pot_id),
+            subgraph_versions=versions,
         )
 
     def inbox_add(
