@@ -15,7 +15,9 @@ From the repo root:
 make check-graph-write
 ```
 
-That is `scripts/check-graph-write.sh`. It needs Java. It uses `$JAVA` if you set it, then `java` on `PATH`, then Homebrew's `openjdk`, and takes the first one that runs. On first run it downloads `tla2tools.jar` from the TLA+ `v1.8.0` release into `spec/graph-write/.tools/` and checks sha256 `15d103b7e5617780bcc904c0af12f1ad242e2b345c0301136c5be4588f17edac`. The jar reports itself as TLC `2026.10.15.145915`. Nothing else is installed.
+That is `scripts/check-graph-write.sh`. It needs Java. It uses `$JAVA` if you set it, then `java` on `PATH`, then Homebrew's `openjdk`, and takes the first one that runs. On first run it downloads `tla2tools.jar` from the TLA+ `v1.7.4` release into `spec/graph-write/.tools/` and checks sha256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`. The jar reports itself as TLC `2.19`. Nothing else is installed.
+
+The pin is `v1.7.4` because the `v1.8.0` release is rebuilt from `master`, and its jar changes without notice. To move the pin, pick a release that is not rebuilt, and update the URL and the checksum in the script together.
 
 The script runs two checks and takes about 30 seconds:
 
