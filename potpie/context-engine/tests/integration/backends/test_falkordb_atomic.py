@@ -388,7 +388,7 @@ def test_replaying_a_reset_recorded_before_execution_metadata_fails_typed(
     # Rewrite its receipt as the earlier engine stored receipts.
     graph.query(
         "MATCH (r:PotpieMutationReceipt {mutation_id:'reset-1'}) "
-        'SET r.payload=\'{"mutation_summary": {}}\', '
+        "SET r.payload='{\"mutation_summary\": {}}', "
         "r.affected_claim_record_ids=NULL"
     )
 
