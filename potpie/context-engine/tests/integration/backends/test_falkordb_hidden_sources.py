@@ -121,6 +121,22 @@ def test_the_in_query_rule_matches_the_shared_one(graph):
         {"prov_sources": "[1, 2]", "prov_repositories": '["a/b/c"]'},
         {"prov_sources": "[3]"},
         {"prov_repositories": '["NONE"]'},
+        {"prov_repositories": "[]", "prov_sources": "[]"},
+        {"prov_repositories": '["", "a/b/d"]'},
+        {"prov_repositories": '[" a/b/c"]'},
+        # Text the in-query reader cannot read as JSON does: JSON escapes,
+        # punctuation inside a name, an id that is not an integer, or no JSON
+        # at all. Hidden whenever anything is.
+        {"prov_repositories": '["a\\/b\\/c"]'},
+        {"prov_repositories": '["a/b/c", "a/b/\\u0064"]'},
+        {"prov_repositories": '["a/b/\\"d"]'},
+        {"prov_repositories": '["a/b/d", "a/b/c,d"]'},
+        {"prov_repositories": '["a/b/[d]"]'},
+        {"prov_repositories": '["a/b/d"]', "prov_sources": '["1"]'},
+        {"prov_sources": "[3.0]"},
+        {"prov_sources": "[true]"},
+        {"prov_repositories": "[a/b/d]"},
+        {"prov_repositories": '["NONE"]', "prov_sources": '[3, "x"]'},
     ]
     for index, props in enumerate(cases):
         graph.query(

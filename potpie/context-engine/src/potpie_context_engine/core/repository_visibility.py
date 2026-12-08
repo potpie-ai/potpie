@@ -58,6 +58,9 @@ _PROVENANCE_PATHS = (
     ("properties", SOURCES_PROPERTY),
 )
 
+#: What a name kept as JSON text may not hold for graph queries to read it.
+_SPLIT = frozenset(',[]"')
+
 _WRITING: ContextVar[bool] = ContextVar("potpie_repository_write", default=False)
 
 
@@ -70,6 +73,30 @@ def _stored_list(properties: Mapping[str, Any] | None, name: str) -> list:
         except ValueError:
             return []
     return list(value) if isinstance(value, (list, tuple)) else []
+
+
+def _unreadable(properties: Mapping[str, Any] | None) -> bool:
+    """Whether an element keeps its sources as text graph queries misread.
+
+    Graph queries read a list kept as JSON text by splitting it, so they read
+    alike only a list of integer ids, or of names with no escape and none of
+    ``,[]"``. Other text leaves the sources unknown, and the element is
+    hidden whenever anything is.
+    """
+    for name, plain in (
+        (SOURCES_PROPERTY, lambda i: isinstance(i, int) and not isinstance(i, bool)),
+        (REPOSITORIES_PROPERTY, lambda i: isinstance(i, str) and not set(i) & _SPLIT),
+    ):
+        value = (properties or {}).get(name)
+        if not isinstance(value, str):
+            continue
+        try:
+            items = json.loads(value)
+        except ValueError:
+            return True
+        if "\\" in value or not isinstance(items, list) or not all(map(plain, items)):
+            return True
+    return False
 
 
 def repositories_of(properties: Mapping[str, Any] | None) -> tuple[str, ...]:
@@ -208,11 +235,14 @@ def is_hidden(properties: Mapping[str, Any] | None, hidden: HiddenSources) -> bo
     none of them marks it as known outside sources, and every source it
     records of a kind the reader hides is hidden. A reader that hides only
     names, or only ids, judges only that kind, so an element recorded only
-    by the other kind is hidden: nothing shows it came from a visible source.
+    by the other kind is hidden: nothing shows it came from a visible source,
+    as is one whose sources are kept as text graph queries misread.
     Backends that filter in their own query apply the same rule.
     """
     if not hidden:
         return False
+    if _unreadable(properties):
+        return True
     ids = sources_of(properties)
     names = repositories_of(properties)
     return (
@@ -236,7 +266,8 @@ def knows_hidden(properties: Mapping[str, Any] | None, hidden: HiddenSources) ->
     ids = sources_of(properties)
     names = [name for name in repositories_of(properties) if name != NO_REPOSITORY]
     return (
-        any(item in hidden.ids for item in ids)
+        (bool(hidden) and _unreadable(properties))
+        or any(item in hidden.ids for item in ids)
         or any(name in hidden.repositories for name in names)
         or (
             bool(hidden)

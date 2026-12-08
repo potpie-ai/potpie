@@ -228,13 +228,50 @@ def _stored_list_cypher(value: str, *, ids: bool) -> str:
     functions fail on a list, and list functions on a string, so the text of
     a flat JSON list is split only inside a comprehension that keeps strings.
     """
-    text = "replace(replace(replace(text, '[', ''), ']', ''), '\"', '')"
-    item = "toInteger(trim(item))" if ids else "trim(item)"
-    parsed = f"[item IN split({text}, ',') WHERE trim(item) <> '' | {item}]"
+    items = "split(replace(replace(text, '[', ''), ']', ''), ',')"
+    parsed = (
+        f"[item IN {items} WHERE trim(item) <> '' | toInteger(trim(item))]"
+        if ids
+        # A name keeps its own spaces: quotes are dropped after trimming.
+        else f"[name IN [item IN {items} | replace(trim(item), '\"', '')]"
+        " WHERE name <> '']"
+    )
     return (
         f"coalesce(head([text IN [{value}] WHERE typeOf(text) = 'String'"
         f" | {parsed}]), CASE typeOf({value}) WHEN 'List' THEN {value}"
         " ELSE [] END)"
+    )
+
+
+def _unreadable_cypher(value: str, *, ids: bool) -> str:
+    """Whether ``value`` is JSON text ``_stored_list_cypher`` cannot read.
+
+    The in-query form of ``repository_visibility._unreadable``: text with an
+    escape, with ``,[]"`` inside a name, or with an id that is not an integer.
+    """
+
+    def count(char: str) -> str:
+        return f"(size(text) - size(replace(text, '{char}', '')))"
+
+    inner = "trim(replace(replace(text, '[', ''), ']', ''))"
+    quotes = count('"')
+    if ids:
+        listed = (
+            f"{quotes} = 0 AND ({inner} = '' OR all(item IN split({inner},"
+            " ',') WHERE toString(toInteger(trim(item))) = trim(item)))"
+        )
+    else:
+        listed = (
+            f"({quotes} = 2 * ({count(',')} + 1) OR ({quotes} = 0 AND {inner} = ''))"
+        )
+    readable = (
+        "NOT text CONTAINS '\\\\' AND trim(text) STARTS WITH '['"
+        f" AND trim(text) ENDS WITH ']' AND {count('[')} = 1"
+        f" AND {count(']')} = 1 AND {listed}"
+    )
+    return (
+        f"(false IN [text IN [{value}] WHERE typeOf(text) = 'String'"
+        f" | coalesce({readable}, false)])"
     )
 
 
@@ -247,8 +284,12 @@ def visible_cypher(element: str) -> str:
     """
     ids = _stored_list_cypher(f"{element}.prov_sources", ids=True)
     names = _stored_list_cypher(f"{element}.prov_repositories", ids=False)
+    unreadable = " OR ".join(
+        _unreadable_cypher(f"{element}.{name}", ids=name == "prov_sources")
+        for name in ("prov_sources", "prov_repositories")
+    )
     return (
-        f"(NOT (size({ids}) + size({names}) > 0"
+        f"(NOT ({unreadable}) AND NOT (size({ids}) + size({names}) > 0"
         f" AND NOT '{NO_REPOSITORY}' IN {names}"
         f" AND (size($hidden_ids) = 0 OR all(prov_id IN {ids}"
         " WHERE prov_id IN $hidden_ids))"
