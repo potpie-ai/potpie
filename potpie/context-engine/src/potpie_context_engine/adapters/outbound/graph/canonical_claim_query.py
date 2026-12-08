@@ -12,7 +12,7 @@ from potpie_context_engine.core.repository_visibility import NO_REPOSITORY
 from potpie_context_engine.core.ports.claim_query import (
     ClaimQueryFilter,
     ClaimRow,
-    HiddenSources,
+    AllowedSources,
 )
 
 from potpie_context_engine.core.claim_codec import (
@@ -276,11 +276,11 @@ def _unreadable_cypher(value: str, *, ids: bool) -> str:
 
 
 def visible_cypher(element: str) -> str:
-    """A predicate that holds unless ``element`` is known only from hidden sources.
+    """A predicate that holds when every source ``element`` records is allowed.
 
     The in-query form of ``repository_visibility.is_hidden``, over the
-    ``$hidden_ids`` and ``$hidden_repos`` parameters of ``hidden_params``.
-    A kind of source with nothing hidden is not judged.
+    ``$allowed_ids`` and ``$allowed_repos`` parameters of ``allowed_params``:
+    an element marked known outside sources, or recording none, holds too.
     """
     ids = _stored_list_cypher(f"{element}.prov_sources", ids=True)
     names = _stored_list_cypher(f"{element}.prov_repositories", ids=False)
@@ -289,27 +289,24 @@ def visible_cypher(element: str) -> str:
         for name in ("prov_sources", "prov_repositories")
     )
     return (
-        f"(NOT ({unreadable}) AND NOT (size({ids}) + size({names}) > 0"
-        f" AND NOT '{NO_REPOSITORY}' IN {names}"
-        f" AND (size($hidden_ids) = 0 OR all(prov_id IN {ids}"
-        " WHERE prov_id IN $hidden_ids))"
-        f" AND (size($hidden_repos) = 0 OR all(prov_repo IN {names}"
-        " WHERE prov_repo IN $hidden_repos))))"
+        f"(NOT ({unreadable}) AND ('{NO_REPOSITORY}' IN {names}"
+        f" OR (all(prov_id IN {ids} WHERE prov_id IN $allowed_ids)"
+        f" AND all(prov_repo IN {names} WHERE prov_repo IN $allowed_repos))))"
     )
 
 
-def hidden_params(hidden: HiddenSources) -> dict[str, list]:
+def allowed_params(allowed: AllowedSources) -> dict[str, list]:
     return {
-        "hidden_ids": sorted(hidden.ids),
-        "hidden_repos": sorted(hidden.repositories),
+        "allowed_ids": sorted(allowed.ids),
+        "allowed_repos": sorted(allowed.repositories),
     }
 
 
 def visible_only(cypher: str, *elements: str) -> str:
     """``cypher`` with its last ``WHERE`` also requiring each element visible.
 
-    Only called when something is hidden, so a read that hides nothing runs
-    its query unchanged.
+    Called on every read that filters, even one that allows nothing; a read
+    that filters nothing runs its query unchanged.
     """
     # The last RETURN, however it is spaced: templates are written on one line
     # or several.
@@ -331,9 +328,9 @@ __all__ = [
     "ENTITY_LABELS_CYPHER",
     "FIND_CLAIMS_CYPHER",
     "RESERVED_EDGE_KEYS",
+    "allowed_params",
     "claim_query_params",
     "embedding_score",
-    "hidden_params",
     "iso",
     "parse_dt",
     "row_from_record",

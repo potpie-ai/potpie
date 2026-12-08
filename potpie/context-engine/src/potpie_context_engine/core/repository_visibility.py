@@ -1,17 +1,19 @@
-"""Which sources an element came from, and hiding the ones a host names.
+"""Which sources an element came from, and showing only the ones a host allows.
 
-A host that fills a pot from repositories, or other sources, can lose the
-right to read one of them. It then names that source as hidden for a request,
-and the read surface leaves out what is known only from hidden sources. The
-engine stores no hiding decision: it records, on every node and claim, the
-sources that contributed to it, and applies the host's answer on read.
+A host that fills a pot from repositories, or other sources, may let a reader
+see only some of them. It names the sources allowed for a request, and the
+read surface leaves out everything else. The engine stores no visibility
+decision: it records, on every node and claim, the sources that contributed
+to it, and applies the host's answer on read.
 
 A source is recorded two ways: as an opaque integer id the host assigns
 (``prov_sources``) and as a normalized repository name (``prov_repositories``).
-An element is hidden only when every source it records, of each kind the
-reader hides, is hidden. Something also known from a visible source stays
-visible, and so does something a write tied to no source touched, or that was
-stored before sources were recorded.
+When a read filters, an element is shown only when every source it records,
+of both kinds, is allowed: a source nobody allowed, such as one added after
+the host built its answer, hides what it knows. What a write tied to no
+source touched stays visible, and so does what was stored before sources were
+recorded. A read for which the host allows nothing of either kind (``None``
+from both callbacks) is not filtered at all.
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ from .graph_journal import CommitReceipt, FieldValue, JournalRecord, RecordChang
 from .ports.claim_query import (
     ClaimQueryFilter,
     ClaimQueryPort,
-    HiddenSources,
+    AllowedSources,
     entity_properties_many,
 )
 from .reconciliation import MutationBatch
@@ -40,15 +42,15 @@ REPOSITORIES_PROPERTY = "prov_repositories"
 SOURCES_PROPERTY = "prov_sources"
 
 #: Recorded for a write the host ties to no source (a person's own note,
-#: say). It is never a hidden repository, so what carries it is never hidden.
+#: say). What carries it is known outside sources, so it is never hidden.
 #: Upper case, so no normalized repository can equal it.
 NO_REPOSITORY = "NONE"
 
 #: The largest source id: graph stores keep ids as signed 64-bit integers.
 MAX_SOURCE_ID = 2**63 - 1
 
-#: The most source ids a host may hide for one read.
-MAX_HIDDEN_SOURCES = 10_000
+#: The most source ids, and the most repositories, a host may allow for one read.
+MAX_ALLOWED_SOURCES = 10_000
 
 #: Stands in for a previous value a reader may not see.
 WITHHELD = FieldValue(True, "[redacted]")
@@ -81,7 +83,7 @@ def _unreadable(properties: Mapping[str, Any] | None) -> bool:
     Graph queries read a list kept as JSON text by splitting it, so they read
     alike only a list of integer ids, or of names with no escape and none of
     ``,[]"``. Other text leaves the sources unknown, and the element is
-    hidden whenever anything is.
+    hidden whenever a read filters.
     """
     for name, plain in (
         (SOURCES_PROPERTY, lambda i: isinstance(i, int) and not isinstance(i, bool)),
@@ -228,118 +230,128 @@ def _extended(
     return out
 
 
-def is_hidden(properties: Mapping[str, Any] | None, hidden: HiddenSources) -> bool:
-    """Whether an element is known only from hidden sources.
+def is_hidden(
+    properties: Mapping[str, Any] | None, allowed: AllowedSources | None
+) -> bool:
+    """Whether a read that allows only ``allowed`` must leave an element out.
 
-    The one rule for every read: the element records at least one source,
-    none of them marks it as known outside sources, and every source it
-    records of a kind the reader hides is hidden. A reader that hides only
-    names, or only ids, judges only that kind, so an element recorded only
-    by the other kind is hidden: nothing shows it came from a visible source,
-    as is one whose sources are kept as text graph queries misread.
-    Backends that filter in their own query apply the same rule.
+    The one rule for every read: with ``allowed`` set, an element is shown
+    when it is marked known outside sources, or when every source id and
+    every repository it records is allowed. One that records no source at
+    all, stored before sources were recorded, is shown too; one whose
+    sources are kept as text graph queries misread is not. ``None`` filters
+    nothing. Backends that filter in their own query apply the same rule.
     """
-    if not hidden:
+    if allowed is None:
         return False
     if _unreadable(properties):
         return True
-    ids = sources_of(properties)
     names = repositories_of(properties)
-    return (
-        bool(ids or names)
-        and NO_REPOSITORY not in names
-        and (not hidden.ids or all(item in hidden.ids for item in ids))
-        and (
-            not hidden.repositories
-            or all(name in hidden.repositories for name in names)
-        )
+    if NO_REPOSITORY in names:
+        return False
+    return not (
+        all(item in allowed.ids for item in sources_of(properties))
+        and all(name in allowed.repositories for name in names)
     )
 
 
-def knows_hidden(properties: Mapping[str, Any] | None, hidden: HiddenSources) -> bool:
-    """Whether a hidden source may have known an element.
+def knows_disallowed(
+    properties: Mapping[str, Any] | None, allowed: AllowedSources | None
+) -> bool:
+    """Whether a source the read does not allow may have known an element.
 
-    True when it records a hidden source, by id or by name, or, as
-    ``is_hidden`` judges, records sources only of kinds the reader does not
-    judge: nothing shows those are visible.
+    True when it records such a source, by id or by name, even if it is also
+    marked known outside sources, or keeps its sources as text graph queries
+    misread.
     """
-    ids = sources_of(properties)
-    names = [name for name in repositories_of(properties) if name != NO_REPOSITORY]
+    if allowed is None:
+        return False
     return (
-        (bool(hidden) and _unreadable(properties))
-        or any(item in hidden.ids for item in ids)
-        or any(name in hidden.repositories for name in names)
-        or (
-            bool(hidden)
-            and bool(ids or names)
-            and not (hidden.ids and ids)
-            and not (hidden.repositories and names)
+        _unreadable(properties)
+        or any(item not in allowed.ids for item in sources_of(properties))
+        or any(
+            name != NO_REPOSITORY and name not in allowed.repositories
+            for name in repositories_of(properties)
         )
     )
 
 
 def plan_hidden(
-    hidden: HiddenSources, source_id: int | None, repository: str | None
+    allowed: AllowedSources | None, source_id: int | None, repository: str | None
 ) -> bool:
-    """Whether a plan, and the commit applying it, came from a hidden source.
+    """Whether a plan, and the commit applying it, came from a source not allowed.
 
-    Judged by its source id when the reader hides ids, else by its repository
-    when the reader hides names. A plan that recorded a source of neither
-    kind the reader judges is hidden, as ``is_hidden`` hides such an element.
+    Its source id, when it has one, must be allowed, and so must its
+    repository, when it has one. A plan tied to no source stays visible.
     """
-    if not hidden:
+    if allowed is None:
         return False
-    if hidden.ids and source_id is not None:
-        return source_id in hidden.ids
-    if hidden.repositories and repository is not None:
-        return repository in hidden.repositories
-    return source_id is not None or repository is not None
+    return (source_id is not None and source_id not in allowed.ids) or (
+        repository is not None and repository not in allowed.repositories
+    )
 
 
-def hidden_lookup(
-    repositories: Callable[[str], Collection[str]] | None,
-    source_ids: Callable[[str], Collection[int]] | None,
-) -> Callable[[str], HiddenSources] | None:
-    """One lookup over a host's hidden repositories and hidden source ids.
+def allowed_lookup(
+    repositories: Callable[[str], Collection[str] | None] | None,
+    source_ids: Callable[[str], Collection[int] | None] | None,
+) -> Callable[[str], AllowedSources | None] | None:
+    """One lookup over a host's allowed repositories and allowed source ids.
 
-    A host answer that is not a positive integer id, or names more than
-    ``MAX_HIDDEN_SOURCES`` ids, fails the read rather than show anything.
+    A read filters when either callback answers something other than
+    ``None``; the kind answered ``None`` then allows nothing. An answer that
+    is not a collection, holds an id that is not a positive integer or a
+    name that is not a repository, or names more than
+    ``MAX_ALLOWED_SOURCES`` of a kind, fails the read rather than show
+    anything.
     """
     if repositories is None and source_ids is None:
         return None
 
-    def answer(callback: Callable[[str], Collection] | None, pot_id: str) -> list:
+    def answer(
+        callback: Callable[[str], Collection | None] | None, pot_id: str
+    ) -> list | None:
         found = callback(pot_id) if callback else None
-        if isinstance(found, (str, bytes)):
-            raise ValueError("hidden sources must be a collection, not one value")
-        return list(found or ())
+        if found is None:
+            return None
+        if isinstance(found, (str, bytes)) or not isinstance(found, Collection):
+            raise ValueError("allowed sources must be a collection, not one value")
+        found = list(found)
+        if len(found) > MAX_ALLOWED_SOURCES:
+            raise ValueError(
+                f"a read may allow at most {MAX_ALLOWED_SOURCES} sources of a kind"
+            )
+        return found
 
-    def lookup(pot_id: str) -> HiddenSources:
+    def repository(item: Any) -> str:
+        name = normalize_repo_ref(item) if isinstance(item, str) else None
+        if not name:
+            raise ValueError(f"an allowed repository must be a name, not {item!r}")
+        return name
+
+    def lookup(pot_id: str) -> AllowedSources | None:
+        ids = answer(source_ids, pot_id)
+        names = answer(repositories, pot_id)
+        if ids is None and names is None:
+            return None
         # Checked before the set is built, which would merge True into 1.
-        found = answer(source_ids, pot_id)
-        if len(found) > MAX_HIDDEN_SOURCES:
-            raise ValueError(f"a read may hide at most {MAX_HIDDEN_SOURCES} sources")
-        for item in found:
+        for item in ids or ():
             if checked_source_id(item) is None:
-                raise ValueError("a hidden source id must be a positive integer")
-        names = frozenset(
-            repository
-            for item in answer(repositories, pot_id)
-            if item and (repository := normalize_repo_ref(item))
+                raise ValueError("an allowed source id must be a positive integer")
+        return AllowedSources(
+            ids=frozenset(ids or ()),
+            repositories=frozenset(repository(item) for item in names or ()),
         )
-        ids = frozenset(found)
-        return HiddenSources(ids=ids, repositories=names)
 
     return lookup
 
 
 @contextmanager
 def writing() -> Iterator[None]:
-    """Run a write: it reads every element, hidden or not.
+    """Run a write: it reads every element, allowed or not.
 
     A write must see what is stored to extend it rather than duplicate it, so
-    ingestion of a hidden repository can resume. Its answer carries only the
-    caller's own content.
+    ingestion of a source the reader is not allowed can resume. Its answer
+    carries only the caller's own content.
     """
     token = _WRITING.set(True)
     try:
@@ -348,37 +360,38 @@ def writing() -> Iterator[None]:
         _WRITING.reset(token)
 
 
-def hidden_for_read(
-    lookup: Callable[[str], HiddenSources] | None, pot_id: str
-) -> HiddenSources:
-    """The sources hidden for this read of ``pot_id``; none inside a write."""
+def allowed_for_read(
+    lookup: Callable[[str], AllowedSources | None] | None, pot_id: str
+) -> AllowedSources | None:
+    """The sources allowed for this read of ``pot_id``, or ``None`` when it
+    filters nothing, as inside a write."""
     if lookup is None or _WRITING.get():
-        return HiddenSources()
+        return None
     return lookup(pot_id)
 
 
 def visible_receipt(
     receipt: CommitReceipt,
     *,
-    hidden: HiddenSources,
+    allowed: AllowedSources | None,
     query: ClaimQueryPort,
     planned: bool = False,
 ) -> CommitReceipt | None:
     """A commit without its changes to hidden elements; ``None`` if none is left.
 
     An element is judged as it is stored now, like every other read, so a
-    commit shows again once its repository does. One that no longer exists is
-    judged by the last state the commit recorded for it, and is left out when
-    the commit recorded none.
+    commit shows again once its sources are allowed. One that no longer
+    exists is judged by the last state the commit recorded for it, and is
+    left out when the commit recorded none.
 
-    The values a commit recorded are judged too, by the sources the element
-    had then: a state known only from hidden sources is left out even when a
-    visible source touched the element later. The journal keeps those sources
-    only where the commit changed them, so where it did not, the element is
-    shown only if none of its sources is hidden now.
+    The state a commit produced is judged too, by the sources the element
+    had then: a state hidden by the rule is left out even when an allowed
+    source touched the element later. The journal keeps those sources only
+    where the commit changed them, so where it did not, the element is shown
+    only if every source it records now is allowed.
     """
     changes = (*receipt.semantic_changes, *receipt.audit_changes)
-    if not hidden:
+    if allowed is None:
         return receipt
     if not changes:
         # Nothing in it shows, like any commit whose changes are all hidden.
@@ -472,11 +485,11 @@ def visible_receipt(
         if stored is None:
             return False
         if not recorded.get(record_id):
-            return not knows_hidden(stored, hidden)
-        # A visible commit on an element a hidden source knew earlier stays
-        # listed; its previous values are withheld below.
-        return not is_hidden(stored, hidden) and not any(
-            is_hidden(state, hidden) for state in produced.get(record_id, ())
+            return not knows_disallowed(stored, allowed)
+        # A visible commit on an element a source not allowed knew earlier
+        # stays listed; its previous values are withheld below.
+        return not is_hidden(stored, allowed) and not any(
+            is_hidden(state, allowed) for state in produced.get(record_id, ())
         )
 
     def change_shown(change: RecordChange) -> bool:
@@ -504,12 +517,12 @@ def visible_receipt(
         )
     )
     # A previous value came from whoever last wrote it, which the journal
-    # does not record. It is withheld if a hidden source knew the element
-    # before or after the commit, or knows it now.
+    # does not record. It is withheld if a source not allowed knew the
+    # element before or after the commit, or knows it now.
     withheld = {
         c.record_id
         for c in (*semantic, *audit)
-        if hidden_knew(
+        if disallowed_knew(
             (
                 *recorded.get(c.record_id, ()),
                 stored_of(
@@ -519,7 +532,7 @@ def visible_receipt(
                     c.after_record or c.before_record,
                 ),
             ),
-            hidden,
+            allowed,
         )
     }
     renamed = {
@@ -548,38 +561,42 @@ def visible_receipt(
     return replace(
         receipt,
         semantic_changes=tuple(
-            without_hidden_sources(withhold(c), hidden) for c in semantic
+            only_allowed_sources(withhold(c), allowed) for c in semantic
         ),
-        audit_changes=tuple(without_hidden_sources(withhold(c), hidden) for c in audit),
+        audit_changes=tuple(only_allowed_sources(withhold(c), allowed) for c in audit),
         display_context=tuple(
             context(c) for c in receipt.display_context if c["record_id"] in kept
         ),
     )
 
 
-def hidden_knew(
-    states: Iterable[Mapping[str, Any] | None], hidden: HiddenSources
+def disallowed_knew(
+    states: Iterable[Mapping[str, Any] | None], allowed: AllowedSources | None
 ) -> bool:
-    """Whether any of an element's recorded states names a hidden source.
+    """Whether any of an element's recorded states names a source not allowed.
 
     The one test for withholding values in commits and restore previews.
     """
-    return any(knows_hidden(state, hidden) for state in states)
+    return any(knows_disallowed(state, allowed) for state in states)
 
 
-def without_hidden_sources(change: RecordChange, hidden: HiddenSources) -> RecordChange:
-    """``change`` with hidden sources left out of the source lists it shows.
+def only_allowed_sources(change: RecordChange, allowed: AllowedSources) -> RecordChange:
+    """``change`` with only allowed sources left in the source lists it shows.
 
-    A shown change may record an element known from a hidden source too; its
-    lists name only the visible ones.
+    A shown change may record an element known from a source not allowed
+    too; its lists name only the allowed ones.
     """
 
     def kept(path: tuple[str, ...], value: Any) -> Any:
         if not isinstance(value, (list, tuple)):
             return value
         if path[-1] == SOURCES_PROPERTY:
-            return [item for item in value if item not in hidden.ids]
-        return [item for item in value if item not in hidden.repositories]
+            return [item for item in value if item in allowed.ids]
+        return [
+            item
+            for item in value
+            if item == NO_REPOSITORY or item in allowed.repositories
+        ]
 
     def record(item: JournalRecord | None) -> JournalRecord | None:
         properties = item.fields.get("properties") if item else None
@@ -637,27 +654,27 @@ def visible_restore(
     changes: Iterable[RecordChange],
     records: Iterable[Any],
     *,
-    hidden: HiddenSources,
+    allowed: AllowedSources | None,
 ) -> tuple[RecordChange, ...]:
     """A restore's changes as a reader may see them before it is applied.
 
     A restore writes values whose source is unknown, so for an element a
-    hidden source knows, now or in the state restored, both its current
+    source not allowed knows, now or in the state restored, both its current
     and its restored values are withheld. ``records`` are the restore's
     ``before``/``after`` record pairs.
     """
-    if not hidden:
+    if allowed is None:
         return tuple(changes)
     knew = {
         (pair.after or pair.before).record_id
         for pair in records
-        if hidden_knew(
+        if disallowed_knew(
             (
                 record.fields.get("properties")
                 for record in (pair.before, pair.after)
                 if record is not None
             ),
-            hidden,
+            allowed,
         )
     }
     return tuple(
@@ -667,18 +684,18 @@ def visible_restore(
 
 
 __all__ = [
-    "MAX_HIDDEN_SOURCES",
+    "MAX_ALLOWED_SOURCES",
     "MAX_SOURCE_ID",
     "NO_REPOSITORY",
     "REPOSITORIES_PROPERTY",
     "SOURCES_PROPERTY",
-    "HiddenSources",
+    "AllowedSources",
+    "allowed_for_read",
+    "allowed_lookup",
     "checked_source_id",
-    "hidden_for_read",
-    "hidden_knew",
-    "hidden_lookup",
+    "disallowed_knew",
     "is_hidden",
-    "knows_hidden",
+    "knows_disallowed",
     "merge_repositories",
     "plan_hidden",
     "record_sources",

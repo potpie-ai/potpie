@@ -67,18 +67,16 @@ class ClaimRow:
 
 
 @dataclass(frozen=True, slots=True)
-class HiddenSources:
-    """The sources a host hides for one read: integer ids and repository names.
+class AllowedSources:
+    """The sources a host allows for one read: integer ids and repository names.
 
-    An element is hidden when every source it records is hidden; see
-    ``repository_visibility.is_hidden``. Empty hides nothing.
+    An element is shown only when every source it records is allowed; see
+    ``repository_visibility.is_hidden``. Empty allows nothing: a read that
+    filters nothing passes ``None`` instead.
     """
 
     ids: frozenset[int] = frozenset()
     repositories: frozenset[str] = frozenset()
-
-    def __bool__(self) -> bool:
-        return bool(self.ids or self.repositories)
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,9 +120,9 @@ class ClaimQueryFilter:
     environment_in: tuple[str, ...] = ()
     truth_in: tuple[str, ...] = ()
     endpoint_label: str | None = None
-    # Set only for a port that declares ``hides_in_query``: it leaves out
-    # claims known only from these sources inside its own query.
-    hidden: HiddenSources | None = None
+    # Set only for a port that declares ``hides_in_query``: it leaves out,
+    # inside its own query, claims these sources do not show.
+    allowed: AllowedSources | None = None
 
 
 @runtime_checkable
@@ -165,11 +163,11 @@ class AsyncClaimQueryPort(Protocol):
 
 
 __all__ = [
+    "AllowedSources",
     "AsyncClaimQueryPort",
     "ClaimQueryFilter",
     "ClaimQueryPort",
     "ClaimRow",
-    "HiddenSources",
 ]
 
 

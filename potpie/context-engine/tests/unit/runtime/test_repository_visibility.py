@@ -1,4 +1,4 @@
-"""Knowledge known only from repositories the host hides is left out of reads."""
+"""Reads that filter show only knowledge every source of which the host allows."""
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -14,8 +14,8 @@ from potpie_context_engine.adapters.outbound.graph.local_rollback_previews impor
 from potpie_context_engine.core.graph_journal import CommitReceipt, journal_json
 from potpie_context_engine.core.graph_plans import GraphMutationPlanRecord
 from potpie_context_engine.core.ports.claim_query import (
+    AllowedSources,
     ClaimQueryFilter,
-    HiddenSources,
 )
 from potpie_context_engine.core.repository_visibility import (
     is_hidden,
@@ -47,8 +47,9 @@ class _Host:
     def __init__(self, commit_mirror=None) -> None:
         self.source: str | None = None
         self.source_id: int | None = None
-        self.hidden: list[str] = []
-        self.hidden_ids: list[int] = []
+        # ``None`` from both: the read is not filtered.
+        self.allowed: list[str] | None = None
+        self.allowed_ids: list[int] | None = None
         self.stores = stores = (
             build_test_backend(),
             InMemoryGraphPlanStore(),
@@ -57,9 +58,9 @@ class _Host:
         self.runtime = build_graph_runtime(
             *stores,
             source_repository=lambda pot_id: self.source,
-            hidden_repositories=lambda pot_id: self.hidden,
+            allowed_repositories=lambda pot_id: self.allowed,
             source_id=lambda pot_id: self.source_id,
-            hidden_source_ids=lambda pot_id: self.hidden_ids,
+            allowed_source_ids=lambda pot_id: self.allowed_ids,
             commit_mirror=commit_mirror,
             commit_authorize=_allow,
         )
@@ -98,11 +99,12 @@ class _Host:
         assert runtime.commit(proposal.plan_id, pot_id=POT, verify=True).ok
 
     def seen(
-        self, *hidden: str, ids: tuple[int, ...] = ()
+        self, names: list[str] | None = None, ids: list[int] | None = None
     ) -> tuple[set[str], set[str], set[str]]:
-        """What a reader gets: claim objects, entities, neighbourhood nodes."""
-        self.hidden = list(hidden)
-        self.hidden_ids = list(ids)
+        """What a reader allowed ``names`` and ``ids`` gets: claim objects,
+        entities, neighbourhood nodes."""
+        self.allowed = names
+        self.allowed_ids = ids
         backend = self.runtime.backend
         claims = backend.claim_query.find_claims(ClaimQueryFilter(pot_id=POT))
         entities = backend.claim_query.entity_properties_many(
@@ -119,7 +121,7 @@ class _Host:
         )
 
 
-def test_reads_leave_out_what_is_known_only_from_hidden_repositories():
+def test_reads_show_only_what_allowed_repositories_alone_know():
     host = _Host()
     # a→b is known from both repositories (given in two spellings), a→c from B
     # only. The payload's own claim to another repository is not believed.
@@ -130,25 +132,26 @@ def test_reads_leave_out_what_is_known_only_from_hidden_repositories():
     known = {"service:a", "service:b", "service:c"}
     everything = ({"service:b", "service:c"}, known, known)
     assert host.seen() == everything
-    assert host.seen(REPO_A) == everything
-    assert host.seen("github.com/other/repo") == everything
-    assert host.seen(REPO_B) == (
-        {"service:b"},
-        {"service:a", "service:b"},
-        {"service:a", "service:b"},
-    )
-    assert host.seen(REPO_A, REPO_B) == (set(), set(), set())
+    assert host.seen(["git@github.com:acme/a.git", REPO_B]) == everything
+    # What A also knows is hidden from a reader allowed only B: a and a→b.
+    assert host.seen([REPO_B]) == ({"service:c"},) * 3
+    assert host.seen([REPO_A]) == (set(), set(), set())
+    assert host.seen(["github.com/other/repo"]) == (set(), set(), set())
+    assert host.seen([]) == (set(), set(), set())
 
 
-def test_a_write_extends_hidden_knowledge_instead_of_duplicating_it():
+def test_a_write_extends_knowledge_a_reader_may_not_see_instead_of_duplicating_it():
     host = _Host()
     host.write(REPO_A, "service:b")
-    host.hidden = [REPO_A]
-    # Written again while hidden, from another repository: the same claim
-    # gains that repository and becomes visible, and nothing is duplicated.
+    host.allowed = [REPO_B]
+    # Written again while A is not allowed, from B: the same claim gains B,
+    # and nothing is duplicated. It stays hidden from a reader allowed B
+    # alone, as A knows it too.
     host.write(REPO_B, "service:b")
 
-    assert host.seen(REPO_A)[0] == {"service:b"}
+    assert host.seen([REPO_B])[0] == set()
+    assert host.seen([REPO_A, REPO_B])[0] == {"service:b"}
+    host.allowed = None
     claims = host.runtime.backend.claim_query.find_claims(ClaimQueryFilter(pot_id=POT))
     assert len(claims) == 1
     assert claims[0].properties["prov_repositories"] == [REPO_A, REPO_B]
@@ -167,48 +170,55 @@ def test_knowledge_also_known_outside_repositories_is_never_hidden():
     for known in ("service:b", "service:c", "service:d"):
         host.write(REPO_A, known)
 
-    assert host.seen(REPO_A) == (
+    assert host.seen([]) == (
         {"service:b", "service:c", "service:d"},
-        {"service:a", *KEYS[1:], "service:d"},
-        {"service:a", *KEYS[1:], "service:d"},
+        set(KEYS),
+        set(KEYS),
     )
 
 
-def test_an_element_is_hidden_only_when_every_source_it_records_is():
-    hidden = HiddenSources(ids=frozenset({1, 2}), repositories=frozenset({REPO_A}))
+def test_an_element_is_shown_only_when_every_source_it_records_is_allowed():
+    allowed = AllowedSources(ids=frozenset({1, 2}), repositories=frozenset({REPO_A}))
     cases = [
-        ({"prov_sources": [1, 2]}, True),
-        ({"prov_sources": [1, 3]}, False),
-        ({"prov_sources": "[1]"}, True),  # a list kept as JSON text
-        ({"prov_repositories": [REPO_A]}, True),
-        ({"prov_repositories": [REPO_A, REPO_B]}, False),
-        ({"prov_sources": [1], "prov_repositories": [REPO_A]}, True),
-        ({"prov_sources": [1], "prov_repositories": [REPO_B]}, False),
-        ({"prov_sources": [3], "prov_repositories": [REPO_A]}, False),
+        ({"prov_sources": [1, 2]}, False),
+        # Known from an allowed source and one nobody allowed.
+        ({"prov_sources": [1, 3]}, True),
+        ({"prov_sources": "[1]"}, False),  # a list kept as JSON text
+        ({"prov_repositories": [REPO_A]}, False),
+        ({"prov_repositories": [REPO_A, REPO_B]}, True),
+        ({"prov_sources": [1], "prov_repositories": [REPO_A]}, False),
+        ({"prov_sources": [1], "prov_repositories": [REPO_B]}, True),
+        ({"prov_sources": [3], "prov_repositories": [REPO_A]}, True),
         # Known outside sources: a write tied to none touched it.
-        ({"prov_sources": [1], "prov_repositories": ["NONE"]}, False),
+        ({"prov_sources": [3], "prov_repositories": ["NONE"]}, False),
         # No source recorded, as before recording began.
         ({"name": "x"}, False),
         ({"prov_sources": [], "prov_repositories": []}, False),
+        # Sources kept as text graph queries misread.
+        ({"prov_sources": '[1, "x"]'}, True),
+        ({"prov_repositories": '["NONE"]', "prov_sources": "[1.0]"}, True),
     ]
 
-    assert [is_hidden(props, hidden) for props, _ in cases] == [
+    assert [is_hidden(props, allowed) for props, _ in cases] == [
         expected for _, expected in cases
     ]
-    assert not is_hidden({"prov_sources": [1]}, HiddenSources())
+    # A read that allows nothing still shows what no source, or no source
+    # alone, knows; one that does not filter shows everything.
+    assert [
+        is_hidden(props, AllowedSources())
+        for props in ({"prov_sources": [1]}, {"name": "x"}, cases[8][0])
+    ] == [True, False, False]
+    assert not is_hidden({"prov_sources": [3]}, None)
 
 
-def test_a_reader_judges_only_the_kinds_of_source_it_hides():
-    names_only = HiddenSources(repositories=frozenset({REPO_A}))
-    ids_only = HiddenSources(ids=frozenset({1}))
+def test_a_kind_the_host_did_not_answer_allows_nothing():
+    names_only = AllowedSources(repositories=frozenset({REPO_A}))
+    ids_only = AllowedSources(ids=frozenset({7}))
     cases = [
-        # Written with both: a reader hiding either kind hides it.
-        ({"prov_sources": [7], "prov_repositories": [REPO_A]}, True, False),
-        ({"prov_sources": [1], "prov_repositories": [REPO_B]}, False, True),
-        # Recorded only by a kind the reader does not judge: hidden, as it
-        # cannot be shown to come from a visible source.
+        # Written with both: neither reader allows both.
+        ({"prov_sources": [7], "prov_repositories": [REPO_A]}, True, True),
+        ({"prov_repositories": [REPO_A]}, False, True),
         ({"prov_sources": [7]}, True, False),
-        ({"prov_repositories": [REPO_B]}, False, True),
         # Known outside sources, or no source recorded: never hidden.
         ({"prov_sources": [7], "prov_repositories": ["NONE"]}, False, False),
         ({"name": "x"}, False, False),
@@ -218,25 +228,25 @@ def test_a_reader_judges_only_the_kinds_of_source_it_hides():
         (is_hidden(props, names_only), is_hidden(props, ids_only))
         for props, _, _ in cases
     ] == [(by_name, by_id) for _, by_name, by_id in cases]
+    # A plan is judged the same way, by the source id and repository it has.
     assert [
         plan_hidden(names_only, 7, REPO_A),
+        plan_hidden(names_only, None, REPO_A),
+        plan_hidden(ids_only, 7, None),
         plan_hidden(ids_only, 7, REPO_A),
-        plan_hidden(names_only, 7, None),
-        plan_hidden(ids_only, None, REPO_B),
         plan_hidden(ids_only, None, None),
-    ] == [True, False, True, True, False]
+        plan_hidden(None, 7, REPO_A),
+    ] == [True, False, False, True, False, False]
 
 
-def test_a_reader_hiding_by_name_hides_what_was_written_with_an_id_too():
+def test_a_reader_allowing_only_names_hides_what_was_written_with_an_id_too():
     host = _Host()
     host.write(REPO_A, "service:b", source_id=7)
     host.write(REPO_B, "service:c", source_id=8)
 
-    assert host.seen(REPO_A) == (
-        {"service:c"},
-        {"service:a", "service:c"},
-        {"service:a", "service:c"},
-    )
+    assert host.seen([REPO_A, REPO_B]) == (set(), set(), set())
+    assert host.runtime.history(pot_id=POT).entries == ()
+    assert host.seen([REPO_A, REPO_B], ids=[7])[0] == {"service:b"}
     assert [entry.kind for entry in host.runtime.history(pot_id=POT).entries] == [
         "plan",
         "claim",
@@ -267,26 +277,37 @@ def test_source_ids_merge_on_every_write_and_only_the_host_sets_them():
     assert "prov_sources" not in claims["service:c"]
     assert claims["service:d"]["prov_sources"] == [3]
     assert claims["service:d"]["prov_repositories"] == [REPO_A]
-    assert host.seen(ids=(1,))[0] == {"service:b", "service:c", "service:d"}
-    # d is known from id 3 and A: both must be hidden.
-    assert host.seen(REPO_A, ids=(1, 2))[0] == {"service:c", "service:d"}
-    # a is now known only from hidden sources; c from none recorded.
-    assert host.seen(REPO_A, ids=(1, 2, 3)) == ({"service:c"},) * 3
+    # b needs ids 1 and 2; d needs id 3 and A; c records no source.
+    assert host.seen(ids=[1])[0] == {"service:c"}
+    assert host.seen(ids=[1, 2])[0] == {"service:b", "service:c"}
+    assert host.seen([REPO_A], ids=[1, 2])[0] == {"service:b", "service:c"}
+    assert host.seen([REPO_A], ids=[1, 2, 3])[0] == {
+        "service:b",
+        "service:c",
+        "service:d",
+    }
+    assert host.seen([], ids=[]) == ({"service:c"},) * 3
 
 
-def test_host_source_ids_must_be_positive_integers():
+def test_host_allow_lists_must_be_well_formed():
     host = _Host()
     host.write(None, "service:b", source_id=1)
-    # Ids past the store's signed 64-bit range, and bools in any position.
-    for bad in ([0], [-1], ["1"], [True], [1, True], [2**63], range(1, 10_002)):
-        host.hidden_ids = list(bad)
+    # Ids past the store's signed 64-bit range, bools in any position, too
+    # many ids, or one id rather than a collection.
+    for bad in ([0], [-1], ["1"], [True], [1, True], [2**63], range(1, 10_002), 1):
+        host.allowed_ids = bad
+        with pytest.raises(ValueError):
+            host.runtime.backend.claim_query.find_claims(ClaimQueryFilter(pot_id=POT))
+    host.allowed_ids = None
+    for bad in ([REPO_A, 7], [""], ["/"], REPO_A, [REPO_A] * 10_001):
+        host.allowed = bad
         with pytest.raises(ValueError):
             host.runtime.backend.claim_query.find_claims(ClaimQueryFilter(pot_id=POT))
     for bad in (0, True, 2**63):
         with pytest.raises(ValueError):
             host.write(None, "service:c", source_id=bad)
     host.write(None, "service:c", source_id=2**63 - 1)
-    assert host.seen(ids=(2**63 - 1,))[0] == {"service:b"}
+    assert host.seen(ids=[2**63 - 1])[0] == {"service:c"}
 
 
 async def test_history_commits_and_previews_judge_by_source_ids(tmp_path):
@@ -294,13 +315,14 @@ async def test_history_commits_and_previews_judge_by_source_ids(tmp_path):
     host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
     commits = host.runtime.commit_service
     commits.previews = LocalRollbackPreviews(tmp_path / "previews.sqlite")
-    # Source 2 names b, 1 renames it and adds c, then 3 renames b again.
+    # Source 2 names b, 1 renames it and adds c, then a note tied to no
+    # source renames b again, so b is known outside sources.
     host.write(None, "service:b", source_id=2, name="first from 2")
+    first = host.runtime.plan_store.list(pot_id=POT)[0]
     host.write(None, "service:b", source_id=1, name="secret from 1")
     host.write(None, "service:c", source_id=1)
-    host.write(None, "service:b", source_id=3, name="public from 3")
-    newest = host.runtime.plan_store.list(pot_id=POT)[0]
-    host.hidden_ids = [1]
+    host.write(None, "service:b", name="public note")
+    host.allowed_ids = [2]
 
     page = await commits.commits_async(pot_id=POT)
     details = [
@@ -311,32 +333,35 @@ async def test_history_commits_and_previews_judge_by_source_ids(tmp_path):
     head = page["headers"][0]["commit_id"]
     preview = await commits.revert_preview_async(head, pot_id=POT, expected_head=head)
 
-    assert newest.source_id == 3
-    assert GraphMutationPlanRecord.from_dict(newest.to_dict()).source_id == 3
+    assert first.source_id == 2
+    assert GraphMutationPlanRecord.from_dict(first.to_dict()).source_id == 2
     # Both commits from source 1 are left out, with its plans.
     assert page["ok"] and len(page["headers"]) == 2
     assert len(plans) == 2
     shown = journal_json([page, details])
-    assert "secret from 1" not in shown and "public from 3" in shown
-    # Reverting 3's rename would restore 1's name: the preview withholds it.
+    assert "secret from 1" not in shown and "public note" in shown
+    # Reverting the note's rename would restore 1's name: the preview
+    # withholds it.
     assert preview["ok"], preview
     assert "secret from 1" not in journal_json(preview["changes"])
 
 
-async def test_history_and_commits_leave_out_hidden_repositories(tmp_path):
+async def test_history_and_commits_show_only_allowed_repositories(tmp_path):
     host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
     host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
-    # a→b from A, a→c from B, and x→y from A alone. B's commit makes
-    # service:a known from B too, so that commit shows it, with A's earlier
-    # values withheld; A's own commits stay hidden.
+    # a→b from A, a→c from B, and x→y from A alone. service:a is known from
+    # A too, so a reader allowed only B sees B's commit without it; A's own
+    # commits stay hidden.
     host.write(REPO_A, "service:b")
     host.write(REPO_B, "service:c")
     host.write(REPO_A, "service:y", subject="service:x")
     commits = host.runtime.commit_service
 
-    async def seen(*hidden: str) -> tuple[list[str], list[list[str]], set[str]]:
+    async def seen(
+        allowed: list[str] | None = None,
+    ) -> tuple[list[str], list[list[str]], set[str]]:
         """History's entry kinds, each listed commit's keys, keys in commit details."""
-        host.hidden = list(hidden)
+        host.allowed = allowed
         history = sorted(e.kind for e in host.runtime.history(pot_id=POT).entries)
         page = await commits.commits_async(pot_id=POT)
         assert page["ok"], page
@@ -361,36 +386,37 @@ async def test_history_and_commits_leave_out_hidden_repositories(tmp_path):
         ],
         {"service:a", "service:b", "service:c", "service:x", "service:y"},
     )
-    assert await seen("github.com/other/repo") == everything
-    assert await seen(REPO_A) == (
-        ["claim", "plan"],
-        [["service:a", "service:c"]],
-        {"service:a", "service:c"},
-    )
-    # A key filter matches what the reader sees: only B's commit shows
-    # service:a, and x→y, known only from A, is listed for no key.
-    filtered = await commits.commits_async(pot_id=POT, logical_key="service:a")
+    assert await seen([REPO_A, REPO_B]) == everything
+    assert await seen(["github.com/other/repo"]) == ([], [], set())
+    assert await seen([REPO_B]) == (["claim", "plan"], [["service:c"]], {"service:c"})
+    # A key filter matches what the reader sees: no commit shows service:a,
+    # known from A too, and x→y, known only from A, is listed for no key.
+    filtered = await commits.commits_async(pot_id=POT, logical_key="service:c")
     assert filtered["ok"] and len(filtered["headers"]) == 1
-    filtered = await commits.commits_async(pot_id=POT, logical_key="service:x")
-    assert filtered["ok"] and not filtered["headers"]
+    for key in ("service:a", "service:x"):
+        filtered = await commits.commits_async(pot_id=POT, logical_key=key)
+        assert filtered["ok"] and not filtered["headers"]
     # A commit with nothing left to show cannot be opened by its id either.
-    host.hidden = []
+    host.allowed = None
     hidden_commit = (await commits.commits_async(pot_id=POT))["headers"][0]
-    host.hidden = [REPO_A]
+    host.allowed = [REPO_B]
     refused = await commits.commit_show_async(hidden_commit["commit_id"], pot_id=POT)
     assert not refused["ok"]
 
 
-async def test_commit_details_withhold_values_a_hidden_repository_supplied(tmp_path):
+async def test_commit_details_withhold_values_a_source_not_allowed_supplied(
+    tmp_path,
+):
     host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
     host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
-    # A names b. B then also states a->b, links b->c while b still has A's
-    # name, and renames b. Only B's name is current; A's must not show.
+    # A names b. B then also states a->b and links b->c while b still has A's
+    # name, and a note tied to no source renames b. Only the note's name is
+    # current; A's must not show.
     host.write(REPO_A, "service:b", name="secret from a")
     host.write(REPO_B, "service:b")
     host.write(REPO_B, "service:c", subject="service:b")
-    host.write(REPO_B, "service:b", name="public from b")
-    host.hidden = [REPO_A]
+    host.write(None, "service:b", name="public note")
+    host.allowed = [REPO_B]
     commits = host.runtime.commit_service
 
     page = await commits.commits_async(pot_id=POT)
@@ -404,17 +430,20 @@ async def test_commit_details_withhold_values_a_hidden_repository_supplied(tmp_p
     # Not as an earlier value, an endpoint's name, or A's own name.
     assert "secret from a" not in shown
     assert REPO_A not in shown
-    assert "service:c" in shown
+    assert "service:c" in shown and "public note" in shown
 
 
-async def test_a_hidden_repository_commit_on_a_visible_record_is_left_out(tmp_path):
+async def test_a_commit_from_a_source_not_allowed_on_a_visible_record_is_left_out(
+    tmp_path,
+):
     host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
     host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
-    # B creates a->b and names b; A later restates it and renames b.
-    host.write(REPO_B, "service:b", name="public from b")
+    # A note tied to no source creates a->b and names b; A later restates it
+    # and renames b.
+    host.write(None, "service:b", name="public note")
     host.write(REPO_A, "service:b", name="secret from a")
     host.write(REPO_B, "service:c")
-    host.hidden = [REPO_A]
+    host.allowed = [REPO_B]
     commits = host.runtime.commit_service
 
     page = await commits.commits_async(pot_id=POT)
@@ -431,15 +460,15 @@ async def test_a_visible_commit_withholds_a_previous_value_from_a_hidden_one(
 ):
     host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
     host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
-    # B names b, A renames it, then a third repository renames it again:
-    # that last commit records A's name as the previous value.
+    # B names b, A renames it, then a note tied to no source renames it
+    # again: that last commit records A's name as the previous value.
     host.write(REPO_B, "service:b", name="first from b")
     host.write(REPO_A, "service:b", name="secret from a")
-    host.write("github.com/acme/c", "service:b", name="public from c")
+    host.write(None, "service:b", name="public note")
     commits = host.runtime.commit_service
 
-    async def shown(*hidden: str) -> str:
-        host.hidden = list(hidden)
+    async def shown(allowed: list[str] | None = None) -> str:
+        host.allowed = allowed
         page = await commits.commits_async(pot_id=POT)
         details = [
             await commits.commit_show_async(header["commit_id"], pot_id=POT)
@@ -448,11 +477,12 @@ async def test_a_visible_commit_withholds_a_previous_value_from_a_hidden_one(
         assert page["ok"] and all(detail["ok"] for detail in details)
         return journal_json(details)
 
-    with_a_hidden = await shown(REPO_A)
-    assert "secret from a" not in with_a_hidden
-    assert "public from c" in with_a_hidden and "[redacted]" in with_a_hidden
-    # Nothing hidden wrote b, or nothing is hidden: previous values stay.
-    assert "secret from a" in await shown("github.com/other/repo")
+    with_b_only = await shown([REPO_B])
+    assert "secret from a" not in with_b_only
+    assert "public note" in with_b_only and "[redacted]" in with_b_only
+    # Every source that wrote b is allowed, or nothing is filtered: previous
+    # values stay.
+    assert "secret from a" in await shown([REPO_A, REPO_B])
     assert "secret from a" in await shown()
 
 
@@ -462,15 +492,15 @@ async def test_a_visible_commit_on_what_a_hidden_source_wrote_first_stays_listed
 ):
     host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
     host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
-    # A creates b; B later renames it, so b is known from both.
+    # A creates b; a note tied to no source later renames it, so b is known
+    # from A and outside sources.
     if by_id:
         host.write(None, "service:b", name="secret from a", source_id=17)
-        host.write(None, "service:b", name="public from b", source_id=42)
-        host.hidden_ids = [17]
+        host.allowed_ids = [42]
     else:
         host.write(REPO_A, "service:b", name="secret from a")
-        host.write(REPO_B, "service:b", name="public from b")
-        host.hidden = [REPO_A]
+        host.allowed = [REPO_B]
+    host.write(None, "service:b", name="public from b")
     commits = host.runtime.commit_service
 
     page = await commits.commits_async(pot_id=POT)
@@ -478,7 +508,7 @@ async def test_a_visible_commit_on_what_a_hidden_source_wrote_first_stays_listed
     detail = await commits.commit_show_async(
         page["headers"][0]["commit_id"], pot_id=POT
     )
-    # B's commit is listed and opens, with A's earlier value withheld.
+    # The note's commit is listed and opens, with A's earlier value withheld.
     assert detail["ok"], detail
     shown = journal_json([detail])
     assert "public from b" in shown and "[redacted]" in shown
@@ -494,11 +524,11 @@ async def test_a_revert_withholds_the_hidden_value_it_restores(tmp_path):
     host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
     commits = host.runtime.commit_service
     commits.previews = LocalRollbackPreviews(tmp_path / "previews.sqlite")
-    # A renames b, then C renames it; reverting C's commit restores A's name.
-    # y is only ever known from B.
+    # A renames b, then a note renames it; reverting the note's commit
+    # restores A's name. y is only ever known from B.
     host.write(REPO_B, "service:b", name="first from b")
     host.write(REPO_A, "service:b", name="secret from a")
-    host.write("github.com/acme/c", "service:b", name="public from c")
+    host.write(None, "service:b", name="public note")
     host.write(REPO_B, "service:y", subject="service:x", name="first y")
     host.write(REPO_B, "service:y", subject="service:x", name="second y")
 
@@ -516,7 +546,7 @@ async def test_a_revert_withholds_the_hidden_value_it_restores(tmp_path):
     listed = (await commits.commits_async(pot_id=POT))["headers"]
     await revert(listed[0]["commit_id"])
     await revert(listed[2]["commit_id"])
-    host.hidden = [REPO_A]
+    host.allowed = [REPO_B]
     page = await commits.commits_async(pot_id=POT)
     details = [
         await commits.commit_show_async(header["commit_id"], pot_id=POT)
@@ -537,11 +567,11 @@ async def test_a_revert_preview_withholds_the_hidden_value_it_would_restore(
     commits.previews = LocalRollbackPreviews(tmp_path / "previews.sqlite")
     host.write(REPO_B, "service:b", name="first from b")
     host.write(REPO_A, "service:b", name="secret from a")
-    host.write("github.com/acme/c", "service:b", name="public from c")
+    host.write(None, "service:b", name="public note")
     head = (await commits.commits_async(pot_id=POT))["headers"][0]["commit_id"]
 
-    async def preview(*hidden: str):
-        host.hidden = list(hidden)
+    async def preview(allowed: list[str] | None = None):
+        host.allowed = allowed
         result = await commits.revert_preview_async(
             head, pot_id=POT, expected_head=head
         )
@@ -549,7 +579,7 @@ async def test_a_revert_preview_withholds_the_hidden_value_it_would_restore(
         return result
 
     assert "secret from a" in journal_json((await preview())["changes"])
-    withheld = await preview(REPO_A)
+    withheld = await preview([REPO_B])
     assert "secret from a" not in journal_json(withheld["changes"])
     applied = await commits.apply_preview_async(
         withheld["preview"].preview_id, pot_id=POT
@@ -557,14 +587,14 @@ async def test_a_revert_preview_withholds_the_hidden_value_it_would_restore(
 
     # Applying it still restores the real value.
     assert applied["ok"], applied
-    host.hidden = []
+    host.allowed = None
     restored = host.runtime.backend.claim_query.entity_properties(
         pot_id=POT, entity_key="service:b"
     )
     assert restored["name"] == "secret from a"
 
 
-async def test_a_revert_that_brings_a_hidden_repository_back_withholds_its_value(
+async def test_a_revert_that_brings_a_source_back_withholds_its_value(
     tmp_path,
 ):
     host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
@@ -588,8 +618,8 @@ async def test_a_revert_that_brings_a_hidden_repository_back_withholds_its_value
     await revert_head()
     await revert_head()
 
-    async def shown(*hidden: str) -> str:
-        host.hidden = list(hidden)
+    async def shown(allowed: list[str] | None = None) -> str:
+        host.allowed = allowed
         page = await commits.commits_async(pot_id=POT)
         return journal_json(
             [
@@ -598,24 +628,31 @@ async def test_a_revert_that_brings_a_hidden_repository_back_withholds_its_value
             ]
         )
 
-    assert "secret from a" not in await shown(REPO_A)
-    assert "secret from a" in await shown("github.com/other/repo")
+    assert "secret from a" not in await shown([REPO_B])
+    assert "secret from a" in await shown([REPO_A, REPO_B])
     assert "secret from a" in await shown()
 
 
 @pytest.mark.parametrize(
-    ("written", "hidden", "hidden_ids", "shown"),
+    ("written", "allowed", "allowed_ids", "shown"),
     [
-        # Recorded only by a kind the reader does not judge: reads hide it.
-        ({"source": None, "source_id": 7}, [REPO_A], [], False),
-        ({"source": REPO_B, "source_id": None}, [], [1], False),
-        # Recorded by both kinds, neither hidden: reads show it.
-        ({"source": REPO_B, "source_id": 7}, [REPO_A], [1], True),
+        # Recorded by a kind the host did not answer: reads hide it.
+        ({"source": None, "source_id": 7}, [REPO_A], None, False),
+        ({"source": REPO_B, "source_id": None}, None, [7], False),
+        # Recorded by both kinds, one not allowed: reads hide it.
+        ({"source": REPO_B, "source_id": 7}, [REPO_B], [8], False),
+        # Recorded by both kinds, both allowed: reads show it.
+        ({"source": REPO_B, "source_id": 7}, [REPO_B], [7], True),
     ],
-    ids=["names-only reader, ids recorded", "ids-only reader, names recorded", "both"],
+    ids=[
+        "names-only reader, ids recorded",
+        "ids-only reader, names recorded",
+        "id not allowed",
+        "both allowed",
+    ],
 )
 async def test_restores_and_their_commits_hide_what_reads_hide(
-    tmp_path, written, hidden, hidden_ids, shown
+    tmp_path, written, allowed, allowed_ids, shown
 ):
     host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
     host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
@@ -630,22 +667,21 @@ async def test_restores_and_their_commits_hide_what_reads_hide(
         text = journal_json(results)
         return "first name" in text or "second name" in text
 
-    host.hidden, host.hidden_ids = hidden, hidden_ids
-    graph = host.seen(*hidden, ids=tuple(hidden_ids))
+    graph = host.seen(allowed, allowed_ids)
     revert = await commits.revert_preview_async(head, pot_id=POT, expected_head=head)
     rollback = await commits.rollback_preview_async(
         first, pot_id=POT, expected_head=head
     )
     assert revert["ok"] and rollback["ok"], (revert, rollback)
-    # A restore the host authorizes without hiding anything.
-    host.hidden, host.hidden_ids = [], []
+    # A restore the host authorizes without filtering anything.
+    host.allowed, host.allowed_ids = None, None
     unhidden = await commits.revert_preview_async(head, pot_id=POT, expected_head=head)
     applied = await commits.apply_preview_async(
         unhidden["preview"].preview_id, pot_id=POT
     )
     assert applied["ok"], applied
     restore = (await commits.commits_async(pot_id=POT))["headers"][0]["commit_id"]
-    host.hidden, host.hidden_ids = hidden, hidden_ids
+    host.allowed, host.allowed_ids = allowed, allowed_ids
     page = await commits.commits_async(pot_id=POT)
     detail = await commits.commit_show_async(restore, pot_id=POT)
 
@@ -716,19 +752,24 @@ class _AsyncOnlyClaimsBackend:
 
 
 @pytest.mark.parametrize(
-    "hiding",
+    ("written", "allowing"),
     [
-        {"hidden_repositories": lambda pot_id: ["github.com/other/repo"]},
-        {"hidden_source_ids": lambda pot_id: [99]},
+        ({"source": REPO_B}, {"allowed_repositories": lambda pot_id: [REPO_B]}),
+        (
+            {"source": None, "source_id": 2},
+            {"allowed_source_ids": lambda pot_id: [2]},
+        ),
     ],
     ids=["by name", "by id"],
 )
-async def test_hidden_history_reads_async_only_host_stores(tmp_path, hiding):
+async def test_filtered_history_reads_async_only_host_stores(
+    tmp_path, written, allowing
+):
     mirror = LocalCommitMirror(tmp_path / "commits.sqlite")
     host = _Host(mirror)
     host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
     for key in ("service:b", "service:c", "service:d"):
-        host.write(REPO_B, key, source_id=2)
+        host.write(object_=key, **written)
     backend, plans, inbox = host.stores
     # A plan from long before these commits, which history must not read.
     newest = plans.list(pot_id=POT)[0]
@@ -745,7 +786,7 @@ async def test_hidden_history_reads_async_only_host_stores(tmp_path, hiding):
         _AsyncOnlyClaimsBackend(backend),
         plans,
         inbox,
-        **hiding,
+        **allowing,
         commit_mirror=mirror,
         commit_authorize=_allow,
     )
@@ -790,7 +831,7 @@ async def test_history_does_not_look_up_plans_for_reverts(tmp_path):
         backend,
         plans,
         inbox,
-        hidden_repositories=lambda pot_id: ["github.com/other/repo"],
+        allowed_repositories=lambda pot_id: [REPO_B],
         commit_mirror=mirror,
         commit_authorize=_allow,
     )
@@ -807,7 +848,7 @@ def test_plan_history_counts_and_scopes_only_visible_plans():
     host.write(REPO_B, "service:c")
     host.write(REPO_A, "service:b")
     hidden_plan = host.runtime.plan_store.list(pot_id=POT)[0].plan_id
-    host.hidden = [REPO_A]
+    host.allowed = [REPO_B]
 
     # The newest plan is hidden; the limit still finds B's.
     newest = host.runtime.history(pot_id=POT, limit=1, include_claims=False)
@@ -824,7 +865,7 @@ def test_plan_history_says_when_its_scan_stops_and_where_to_continue():
     host = _Host()
     host.write(REPO_B, "service:b")
     visible = host.runtime.plan_store.list(pot_id=POT)[0]
-    host.hidden = [REPO_A]
+    host.allowed = [REPO_B]
 
     def hide_newer(start: int, stop: int) -> None:
         for n in range(start, stop):
@@ -859,7 +900,7 @@ def test_plan_history_says_when_its_scan_stops_and_where_to_continue():
     assert [entry.plan_id for entry in resumed.entries] == [visible.plan_id]
 
 
-def test_a_commit_with_no_changes_is_left_out_when_something_is_hidden():
+def test_a_commit_with_no_changes_is_left_out_when_a_read_filters():
     host = _Host()
     receipt = CommitReceipt(
         "resource-complete:op",
@@ -877,12 +918,12 @@ def test_a_commit_with_no_changes_is_left_out_when_something_is_hidden():
     )
     query = host.runtime.backend.claim_query
 
-    hidden = HiddenSources(repositories=frozenset({REPO_A}))
-    assert visible_receipt(receipt, hidden=hidden, query=query) is None
-    assert visible_receipt(receipt, hidden=HiddenSources(), query=query) is receipt
+    for allowed in (AllowedSources(repositories=frozenset({REPO_A})), AllowedSources()):
+        assert visible_receipt(receipt, allowed=allowed, query=query) is None
+    assert visible_receipt(receipt, allowed=None, query=query) is receipt
 
 
-def test_a_rejected_proposal_is_hidden_with_its_repository():
+def test_a_rejected_proposal_is_hidden_unless_its_repository_is_allowed():
     host = _Host()
     host.source = REPO_A
     for description in ("first", "second"):
@@ -896,7 +937,7 @@ def test_a_rejected_proposal_is_hidden_with_its_repository():
             pot_id=POT,
         )
     # The second reuses the key with other content and is refused.
-    host.hidden = [REPO_A]
+    host.allowed = [REPO_B]
 
     assert host.runtime.history(pot_id=POT).entries == ()
 
@@ -912,7 +953,7 @@ async def test_an_entity_only_commit_does_not_read_every_claim(tmp_path):
     }
     proposal = host.runtime.propose({"operations": [operation]}, pot_id=POT)
     assert host.runtime.commit(proposal.plan_id, pot_id=POT, verify=True).ok
-    host.hidden = [REPO_A]
+    host.allowed = [REPO_B]
     commits = host.runtime.commit_service
     filters = []
     find_claims = commits.claim_query.find_claims
@@ -949,7 +990,7 @@ async def test_a_commit_shows_an_endpoint_whose_key_the_journal_shortened(tmp_pa
     long_key = "service:" + "x" * 300
     host.write(REPO_B, "service:c", subject=long_key)
     host.write(REPO_B, "service:d", subject=long_key)
-    host.hidden = [REPO_A]
+    host.allowed = [REPO_B]
     commits = host.runtime.commit_service
     commits.claim_query = _ServerReads(commits.claim_query)
 
@@ -966,7 +1007,7 @@ async def test_a_commit_page_reads_past_hidden_commits(tmp_path, monkeypatch):
     # Two visible commits, then the three newest from A alone.
     for n, source in enumerate((REPO_B, REPO_B, REPO_A, REPO_A, REPO_A)):
         host.write(source, f"service:q{n}", subject=f"service:p{n}")
-    host.hidden = [REPO_A]
+    host.allowed = [REPO_B]
     commits = host.runtime.commit_service
 
     async def pages(limit: int = 1) -> list[list[str]]:
@@ -1022,7 +1063,7 @@ class _CountingPlans:
         return getattr(self._inner, name)
 
 
-async def test_hidden_history_reads_a_bounded_number_of_plans(tmp_path, monkeypatch):
+async def test_filtered_history_reads_a_bounded_number_of_plans(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "potpie_context_engine.core.workbench_service._MAX_HISTORY_PLAN_SCAN", 50
     )
@@ -1050,7 +1091,8 @@ async def test_hidden_history_reads_a_bounded_number_of_plans(tmp_path, monkeypa
         backend,
         counting,
         inbox,
-        hidden_source_ids=lambda pot_id: [99],
+        allowed_repositories=lambda pot_id: [REPO_B],
+        allowed_source_ids=lambda pot_id: [2],
         commit_mirror=mirror,
         commit_authorize=_allow,
     )

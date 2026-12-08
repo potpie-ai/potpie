@@ -1,4 +1,4 @@
-"""FalkorDB leaves out knowledge from hidden sources inside its own queries."""
+"""FalkorDB shows only knowledge from allowed sources, inside its own queries."""
 
 import os
 import uuid
@@ -14,12 +14,12 @@ from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
     FalkorDBGraphWriter,
 )
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
-    hidden_params,
+    allowed_params,
     visible_cypher,
 )
 from potpie_context_engine.core.ports.claim_query import (
+    AllowedSources,
     ClaimQueryFilter,
-    HiddenSources,
 )
 from potpie_context_engine.core.repository_visibility import is_hidden
 from potpie_context_engine.core.runtime import build_graph_runtime
@@ -34,7 +34,7 @@ pytestmark = pytest.mark.integration
 
 POT = "pot"
 SOURCES = range(1, 21)
-PER_SOURCE = 10
+PER_SOURCE = 12
 
 
 class Settings:
@@ -42,7 +42,7 @@ class Settings:
         return True
 
     def falkordb_graph_name(self):
-        return "hidden_sources"
+        return "allowed_sources"
 
 
 class _Embedder:
@@ -76,8 +76,8 @@ class _Recording:
 @pytest.fixture(params=("lite", "server"))
 def graph(request, tmp_path):
     if request.param == "lite":
-        with embedded_falkordb(tmp_path / "hidden.db") as database:
-            yield database.select_graph("hidden_sources")
+        with embedded_falkordb(tmp_path / "allowed.db") as database:
+            yield database.select_graph("allowed_sources")
         return
     endpoint = os.getenv("PROTOCOL_TEST_FALKORDB_URL")
     if not endpoint:
@@ -86,7 +86,7 @@ def graph(request, tmp_path):
 
     parsed = urlparse(endpoint)
     database = FalkorDB(host=parsed.hostname, port=parsed.port or 6379)
-    native = database.select_graph(f"hidden_{uuid.uuid4().hex}")
+    native = database.select_graph(f"allowed_{uuid.uuid4().hex}")
     try:
         yield native
     finally:
@@ -100,10 +100,11 @@ def graph(request, tmp_path):
 
 def test_the_in_query_rule_matches_the_shared_one(graph):
     readers = [
-        HiddenSources(ids=frozenset({1, 2}), repositories=frozenset({"a/b/c"})),
-        # Readers that hide by one kind of source only.
-        HiddenSources(repositories=frozenset({"a/b/c"})),
-        HiddenSources(ids=frozenset({1, 2})),
+        AllowedSources(ids=frozenset({1, 2}), repositories=frozenset({"a/b/c"})),
+        # Readers the host answered one kind for: the other allows nothing.
+        AllowedSources(repositories=frozenset({"a/b/c"})),
+        AllowedSources(ids=frozenset({1, 2})),
+        AllowedSources(),
     ]
     cases = [
         {},
@@ -114,7 +115,8 @@ def test_the_in_query_rule_matches_the_shared_one(graph):
         {"prov_sources": [1], "prov_repositories": ["a/b/c"]},
         {"prov_sources": [1], "prov_repositories": ["a/b/d"]},
         {"prov_sources": [3], "prov_repositories": ["a/b/c"]},
-        {"prov_sources": [1], "prov_repositories": ["NONE"]},
+        {"prov_sources": [3], "prov_repositories": ["NONE"]},
+        {"prov_sources": [], "prov_repositories": []},
         # Lists an older engine stored as their JSON text.
         {"prov_repositories": '["a/b/c"]'},
         {"prov_repositories": '["a/b/c", "a/b/d"]'},
@@ -122,21 +124,21 @@ def test_the_in_query_rule_matches_the_shared_one(graph):
         {"prov_sources": "[3]"},
         {"prov_repositories": '["NONE"]'},
         {"prov_repositories": "[]", "prov_sources": "[]"},
-        {"prov_repositories": '["", "a/b/d"]'},
+        {"prov_repositories": '["", "a/b/c"]'},
         {"prov_repositories": '[" a/b/c"]'},
         # Text the in-query reader cannot read as JSON does: JSON escapes,
         # punctuation inside a name, an id that is not an integer, or no JSON
-        # at all. Hidden whenever anything is.
+        # at all. Hidden whenever a read filters.
         {"prov_repositories": '["a\\/b\\/c"]'},
         {"prov_repositories": '["a/b/c", "a/b/\\u0064"]'},
         {"prov_repositories": '["a/b/\\"d"]'},
-        {"prov_repositories": '["a/b/d", "a/b/c,d"]'},
+        {"prov_repositories": '["a/b/c", "a/b/c,d"]'},
         {"prov_repositories": '["a/b/[d]"]'},
-        {"prov_repositories": '["a/b/d"]', "prov_sources": '["1"]'},
-        {"prov_sources": "[3.0]"},
+        {"prov_repositories": '["a/b/c"]', "prov_sources": '["1"]'},
+        {"prov_sources": "[1.0]"},
         {"prov_sources": "[true]"},
-        {"prov_repositories": "[a/b/d]"},
-        {"prov_repositories": '["NONE"]', "prov_sources": '[3, "x"]'},
+        {"prov_repositories": "[a/b/c]"},
+        {"prov_repositories": '["NONE"]', "prov_sources": '[1, "x"]'},
     ]
     for index, props in enumerate(cases):
         graph.query(
@@ -144,54 +146,64 @@ def test_the_in_query_rule_matches_the_shared_one(graph):
             {"props": props, "index": index},
         )
 
-    for hidden in readers:
+    for allowed in readers:
         shown = graph.query(
             f"MATCH (n:Case) WHERE {visible_cypher('n')} "
             "RETURN n.index ORDER BY n.index",
-            hidden_params(hidden),
+            allowed_params(allowed),
         ).result_set
 
         assert [row[0] for row in shown] == [
-            index for index, props in enumerate(cases) if not is_hidden(props, hidden)
-        ], hidden
+            index for index, props in enumerate(cases) if not is_hidden(props, allowed)
+        ], allowed
+    # Only what records every source allowed, no source, or the NONE marker.
+    assert [
+        index for index, props in enumerate(cases) if not is_hidden(props, readers[0])
+    ] == [0, 1, 3, 5, 8, 9, 10, 12, 14, 15, 16]
+    assert [
+        index for index, props in enumerate(cases) if not is_hidden(props, readers[3])
+    ] == [0, 8, 9, 14, 15]
 
 
-def test_reads_fill_their_page_when_most_sources_are_hidden(graph):
+def test_reads_fill_their_page_from_the_one_allowed_source(graph):
     recording = _Recording(graph)
     backend = FalkorDBGraphBackend(
         Settings(), graph_provider=lambda: recording, embedder=_Embedder()
     )
     FalkorDBGraphWriter._ensure_indexes_sync(graph, _Embedder.dimensions)
     writing: dict[str, int | None] = {"id": None}
-    hidden: list[int] = []
+    allowed: dict[str, list[int] | None] = {"ids": None}
+    stores = (backend, InMemoryGraphPlanStore(), InMemoryGraphInboxStore())
     runtime = build_graph_runtime(
-        backend,
-        InMemoryGraphPlanStore(),
-        InMemoryGraphInboxStore(),
+        *stores,
         source_id=lambda pot_id: writing["id"],
-        hidden_source_ids=lambda pot_id: hidden,
+        allowed_source_ids=lambda pot_id: allowed["ids"],
     )
-    for source in SOURCES:
+
+    def write(runtime, source: int | None, subject: str, count: int) -> None:
         writing["id"] = source
         operations = [
             {
                 "op": "link_entities",
                 "subgraph": "infra_topology",
-                "subject": {"key": f"service:s{source}", "type": "Service"},
+                "subject": {"key": f"service:{subject}", "type": "Service"},
                 "predicate": "DEPENDS_ON",
-                "object": {"key": f"service:o{source}x{n}", "type": "Service"},
+                "object": {"key": f"service:o{subject}x{n}", "type": "Service"},
                 "truth": "source_observation",
                 "evidence": [{"source_ref": "repo:manifest"}],
-                "description": f"s{source} depends on o{source}x{n}",
+                "description": f"{subject} depends on o{subject}x{n}",
             }
-            for n in range(PER_SOURCE)
+            for n in range(count)
         ]
         proposal = runtime.propose({"operations": operations}, pot_id=POT)
         assert proposal.ok, proposal
         assert runtime.commit(proposal.plan_id, pot_id=POT, verify=True).ok
+
+    for source in SOURCES:
+        write(runtime, source, f"s{source}", PER_SOURCE)
     reads = runtime.backend
 
-    def read() -> dict[str, set[str]]:
+    def read(page: int = 10) -> dict[str, set[str]]:
         """Each read path's subjects, from a fresh query log."""
         recording.queries.clear()
         claims = reads.claim_query.find_claims(ClaimQueryFilter(pot_id=POT, limit=10))
@@ -204,9 +216,10 @@ def test_reads_fill_their_page_when_most_sources_are_hidden(graph):
         )
         around = reads.inspection.neighborhood(pot_id=POT, entity_key="service:s2")
         entities = reads.claim_query.entity_properties_many(
-            pot_id=POT, entity_keys=("service:s1", "service:s2")
+            pot_id=POT,
+            entity_keys=("service:s1", "service:s2", "service:n", "service:m"),
         )
-        assert len(claims) == len(found) == len(sliced.edges) == 10
+        assert len(claims) == len(found) == len(sliced.edges) == page
         return {
             "claims": {row.subject_key for row in claims},
             "search": {row.subject_key for row in found},
@@ -216,12 +229,12 @@ def test_reads_fill_their_page_when_most_sources_are_hidden(graph):
         }
 
     everything = read()
-    # Nothing hidden: no query carries a visibility predicate.
+    # Not filtering: no query carries a visibility predicate.
     assert not any("prov_" in query for query in recording.queries)
-    assert everything["around"] >= {"service:s2", "service:o2x0"}
+    assert everything["around"] >= {"service:s2", "service:os2x0"}
 
-    # 19 of 20 sources hidden: every page is still full, from source 1 alone.
-    hidden[:] = [source for source in SOURCES if source != 1]
+    # One source of 20 allowed: every page is still full, from it alone.
+    allowed["ids"] = [1]
     assert read() == {
         "claims": {"service:s1"},
         "search": {"service:s1"},
@@ -237,3 +250,17 @@ def test_reads_fill_their_page_when_most_sources_are_hidden(graph):
         "queryRelationships" in q and "prov_sources" in q for q in recording.queries
     )
     assert not any("RELATES_TO]->(b:Entity" in q for q in recording.queries)
+
+    # Then a write tied to no source, and one stored before sources were
+    # recorded: allowing nothing shows only those.
+    write(runtime, None, "n", 1)
+    write(build_graph_runtime(*stores), None, "m", 1)
+    allowed["ids"] = []
+    shown = read(page=2)
+    assert shown == {
+        "claims": {"service:n", "service:m"},
+        "search": {"service:n", "service:m"},
+        "slice": {"service:n", "service:m"},
+        "around": set(),
+        "entities": {"service:n", "service:m"},
+    }

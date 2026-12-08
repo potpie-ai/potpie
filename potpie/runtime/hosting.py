@@ -17,11 +17,11 @@ A managed host provides five things and gets the rest from this kit:
   :class:`HostExtension` operations of its own;
 * :class:`EngineServices` over one graph runtime built with
   ``commit_actor=current_commit_actor``,
-  ``commit_authorize=authorize_scoped_commit`` and, when sources can be
-  hidden, ``source_repository=scoped_source_repository``,
-  ``hidden_repositories=scoped_hidden_repositories``,
+  ``commit_authorize=authorize_scoped_commit`` and, when reads are limited
+  to allowed sources, ``source_repository=scoped_source_repository``,
+  ``allowed_repositories=scoped_allowed_repositories``,
   ``source_id=scoped_source_id`` and
-  ``hidden_source_ids=scoped_hidden_source_ids``, its agent door being
+  ``allowed_source_ids=scoped_allowed_source_ids``, its agent door being
   ``AgentContextService.for_graph_runtime(runtime)``.
 
 Plan and inbox stores may be async only (an async database pool): the kit
@@ -73,8 +73,8 @@ from potpie.runtime.commit_access import (
     commit_access_for,
     current_authorization_scope,
     current_commit_actor,
-    scoped_hidden_repositories,
-    scoped_hidden_source_ids,
+    scoped_allowed_repositories,
+    scoped_allowed_source_ids,
     scoped_source_id,
     scoped_source_repository,
 )
@@ -274,8 +274,8 @@ __all__ = [
     "current_commit_actor",
     "operation_spec",
     "run_in_worker_thread",
-    "scoped_hidden_repositories",
-    "scoped_hidden_source_ids",
+    "scoped_allowed_repositories",
+    "scoped_allowed_source_ids",
     "scoped_source_id",
     "scoped_source_repository",
 ]

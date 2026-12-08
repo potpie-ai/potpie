@@ -93,8 +93,8 @@ from .mutation_execution_service import (
     verify_commit as verify_committed_mutation,
 )
 from .mutation_preparation import propose_mutation
-from .ports.claim_query import HiddenSources
-from .repository_visibility import hidden_for_read, plan_hidden
+from .ports.claim_query import AllowedSources
+from .repository_visibility import allowed_for_read, plan_hidden
 from .mutation_state import (
     _claim_keys_from_record,
     _dedupe_claim_rows,
@@ -127,7 +127,7 @@ _DEFAULT_INBOX_LEASE_SECONDS = 1800
 _MAX_INBOX_LEASE_SECONDS = 86400
 _LOG = logging.getLogger(__name__)
 _QUALITY_SCAN_MAX = 5000
-#: The most plans one history read inspects when sources are hidden.
+#: The most plans one history read inspects when it filters by source.
 _MAX_HISTORY_PLAN_SCAN = 1_000
 _DEFAULT_LOW_CONFIDENCE_THRESHOLD = 0.5
 _QUALITY_SUMMARY_REPORTS = (
@@ -172,12 +172,12 @@ class GraphWorkbenchService(GraphCommitSurface):
         commit_claim_timeout_seconds: int = _DEFAULT_COMMIT_CLAIM_TIMEOUT_SECONDS,
         source_repository: Callable[[str], str | None] | None = None,
         source_id: Callable[[str], int | None] | None = None,
-        hidden_sources: Callable[[str], HiddenSources] | None = None,
+        allowed_sources: Callable[[str], AllowedSources | None] | None = None,
     ) -> None:
         self.backend = backend
         self.source_repository = source_repository
         self.source_id = source_id
-        self.hidden_sources = hidden_sources
+        self.allowed_sources = allowed_sources
         self.plan_store = plan_store
         self.inbox_store = inbox_store
         self.definition = definition
@@ -289,7 +289,7 @@ class GraphWorkbenchService(GraphCommitSurface):
             until=until,
             limit=max(1, min(int(limit or 50), 500)),
         )
-        hidden = hidden_for_read(self.hidden_sources, pot_id)
+        allowed = allowed_for_read(self.allowed_sources, pot_id)
         fetch = request.limit
         while True:
             found = self.plan_store.list(
@@ -304,12 +304,12 @@ class GraphWorkbenchService(GraphCommitSurface):
                 record
                 for record in found
                 if _record_matches_history_filter(record, request)
-                and not plan_hidden(hidden, record.source_id, record.source_repository)
+                and not plan_hidden(allowed, record.source_id, record.source_repository)
             )
             # Hidden plans do not count toward the limit: read further back,
             # up to a bound past which the page comes back short.
             if (
-                not hidden
+                allowed is None
                 or len(records) >= request.limit
                 or len(found) < fetch
                 or fetch >= _MAX_HISTORY_PLAN_SCAN
@@ -319,7 +319,9 @@ class GraphWorkbenchService(GraphCommitSurface):
         # A short page that stopped at the bound may have more plans behind it.
         next_until = (
             found[-1].created_at
-            if hidden and len(records) < request.limit and len(found) >= fetch
+            if allowed is not None
+            and len(records) < request.limit
+            and len(found) >= fetch
             else None
         )
         records = records[: request.limit]

@@ -29,7 +29,7 @@ the local owner and this Potpie home without naming the account or the machine.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -41,7 +41,11 @@ from potpie_context_engine.core.commit_service import (
     UNNAMED_COMMIT_ACTOR,
     CommitAccessDenied,
 )
-from potpie_context_engine.core.repository_visibility import checked_source_id
+from potpie_context_engine.core.repository_identity import normalize_repo_ref
+from potpie_context_engine.core.repository_visibility import (
+    MAX_ALLOWED_SOURCES,
+    checked_source_id,
+)
 
 #: The principal recorded on restore receipts and bound to rollback previews.
 #: The same for the CLI, the daemon and the explorer, so a preview made in the
@@ -178,19 +182,26 @@ def scoped_source_repository(pot_id: str) -> str | None:
     return repository if isinstance(repository, str) and repository else None
 
 
-def scoped_hidden_repositories(pot_id: str) -> frozenset[str]:
-    """The repositories the running operation's scope hides in ``pot_id``.
+def scoped_allowed_repositories(pot_id: str) -> frozenset[str] | None:
+    """The repositories, as ``host/owner/repo``, the running operation's scope
+    may read in ``pot_id``.
 
-    The ``hidden_repositories`` callback for an embedding host's graph runtime.
-    The Resource Manager names them in the scope's ``hidden_repositories``
-    attribute; a scope for another pot, or no scope, hides nothing here.
+    The ``allowed_repositories`` callback for an embedding host's graph
+    runtime, read from the scope's ``allowed_repositories`` attribute. A scope
+    without it, a scope for another pot, or no scope answers ``None``. A
+    malformed attribute fails the read rather than allow nothing.
     """
 
-    scope = _SCOPE.get()
-    if scope is None or scope.context.value != pot_id:
-        return frozenset()
-    hidden = _scoped_collection(scope, "hidden_repositories")
-    return frozenset(str(repository) for repository in hidden)
+    names = _scoped_collection(pot_id, "allowed_repositories")
+    if names is None:
+        return None
+    normalized = set()
+    for name in names:
+        repository = normalize_repo_ref(name) if isinstance(name, str) else None
+        if not repository:
+            raise ValueError(f"an allowed repository must be a name, not {name!r}")
+        normalized.add(repository)
+    return frozenset(normalized)
 
 
 def scoped_source_id(pot_id: str) -> int | None:
@@ -206,32 +217,38 @@ def scoped_source_id(pot_id: str) -> int | None:
     return checked_source_id(scope.attributes.get("source_id"))
 
 
-def scoped_hidden_source_ids(pot_id: str) -> frozenset[int]:
-    """The source ids the running operation's scope hides in ``pot_id``.
+def scoped_allowed_source_ids(pot_id: str) -> frozenset[int] | None:
+    """The source ids the running operation's scope may read in ``pot_id``.
 
-    The ``hidden_source_ids`` callback for an embedding host's graph runtime,
-    read from the scope's ``hidden_source_ids`` attribute; a scope for another
-    pot, or no scope, hides nothing here. A malformed attribute fails the
-    read rather than hide nothing.
+    The ``allowed_source_ids`` callback for an embedding host's graph runtime,
+    read from the scope's ``allowed_source_ids`` attribute. A scope without
+    it, a scope for another pot, or no scope answers ``None``. A malformed
+    attribute fails the read rather than allow nothing.
     """
 
+    ids = _scoped_collection(pot_id, "allowed_source_ids")
+    if ids is None:
+        return None
+    # Checked before the set is built, which would merge True into 1.
+    for source_id in ids:
+        if checked_source_id(source_id) is None:
+            raise ValueError("an allowed source id must be a positive integer")
+    return frozenset(ids)
+
+
+def _scoped_collection(pot_id: str, name: str) -> Collection | None:
+    """The scope's ``name`` attribute for ``pot_id``: a bounded collection,
+    or ``None`` when absent or the scope is for another pot."""
     scope = _SCOPE.get()
     if scope is None or scope.context.value != pot_id:
-        return frozenset()
-    hidden = _scoped_collection(scope, "hidden_source_ids")
-    # Checked before the set is built, which would merge True into 1.
-    for source_id in hidden:
-        checked_source_id(source_id)
-    return frozenset(hidden)
-
-
-def _scoped_collection(scope: AuthorizationScope, name: str) -> Iterable:
-    """The scope's ``name`` attribute: a collection, or nothing when absent."""
+        return None
     value = scope.attributes.get(name)
     if value is None:
-        return ()
+        return None
     if not isinstance(value, (set, frozenset, list, tuple)):
         raise ValueError(f"the scope's {name} must be a collection")
+    if len(value) > MAX_ALLOWED_SOURCES:
+        raise ValueError(f"the scope's {name} may name at most {MAX_ALLOWED_SOURCES}")
     return value
 
 
@@ -277,8 +294,8 @@ __all__ = [
     "authorization_scope",
     "authorize_local_commit",
     "authorize_scoped_commit",
-    "scoped_hidden_repositories",
-    "scoped_hidden_source_ids",
+    "scoped_allowed_repositories",
+    "scoped_allowed_source_ids",
     "scoped_source_id",
     "scoped_source_repository",
     "commit_access_for",

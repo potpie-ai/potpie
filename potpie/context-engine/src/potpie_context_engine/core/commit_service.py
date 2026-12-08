@@ -36,10 +36,10 @@ from potpie_context_engine.core.ports.graph.preview_store import (
 )
 
 
-from potpie_context_engine.core.ports.claim_query import ClaimQueryPort, HiddenSources
+from potpie_context_engine.core.ports.claim_query import AllowedSources, ClaimQueryPort
 from potpie_context_engine.core.ports.graph.plan_store import GraphPlanStorePort
 from potpie_context_engine.core.repository_visibility import (
-    hidden_for_read,
+    allowed_for_read,
     plan_hidden,
     visible_receipt,
     visible_restore,
@@ -102,14 +102,14 @@ class GraphCommitService:
         authorize: Callable[[str, str], Awaitable[object]],
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         claim_query: ClaimQueryPort | None = None,
-        hidden_sources: Callable[[str], HiddenSources] | None = None,
+        allowed_sources: Callable[[str], AllowedSources | None] | None = None,
         plan_store: GraphPlanStorePort | None = None,
         plan_ttl: timedelta = timedelta(hours=1),
     ):
         self.claim_query = claim_query
         self.plan_store = plan_store
         self.plan_ttl = plan_ttl
-        self.hidden_sources = hidden_sources
+        self.allowed_sources = allowed_sources
         self.journal = journal
         self.mirror = mirror
         self.previews = previews
@@ -121,12 +121,13 @@ class GraphCommitService:
     def _redact(self, pot_id: str) -> Redact | None:
         """History leaves out changes to elements hidden for this read.
 
-        A commit made for a hidden source shows nothing, whatever else knows
-        the elements it changed. Its source is the one stored on the plan it
-        applied; a commit is identified by that plan's mutation.
+        A commit made for a source the read does not allow shows nothing,
+        whatever else knows the elements it changed. Its source is the one
+        stored on the plan it applied; a commit is identified by that plan's
+        mutation.
         """
-        hidden = hidden_for_read(self.hidden_sources, pot_id)
-        if not hidden or self.claim_query is None:
+        allowed = allowed_for_read(self.allowed_sources, pot_id)
+        if allowed is None or self.claim_query is None:
             return None
         claim_query, plan_store = self.claim_query, self.plan_store
         # A commit applies a plan created at most one plan lifetime earlier,
@@ -160,7 +161,7 @@ class GraphCommitService:
             # A revert or rollback applies no plan; the engine alone sets these.
             if receipt.reverts_commit_id or receipt.rollback_target_commit_id:
                 return visible_receipt(
-                    receipt, hidden=hidden, query=claim_query, planned=False
+                    receipt, allowed=allowed, query=claim_query, planned=False
                 )
             since = receipt.committed_at - before
             until = receipt.committed_at + _CLOCK_SKEW
@@ -177,10 +178,10 @@ class GraphCommitService:
                 read(mutation_id=receipt.commit_id)
                 sources.setdefault(receipt.commit_id, set())
             plans = sources.get(receipt.commit_id, set())
-            if any(plan_hidden(hidden, *source) for source in plans):
+            if any(plan_hidden(allowed, *source) for source in plans):
                 return None
             return visible_receipt(
-                receipt, hidden=hidden, query=claim_query, planned=bool(plans)
+                receipt, allowed=allowed, query=claim_query, planned=bool(plans)
             )
 
         return redact
@@ -349,12 +350,12 @@ class GraphCommitService:
             )
             state = await asyncio.to_thread(self.journal.journal_state, pot_id)
             # A preview is bounded even when the permitted atomic restore is larger.
-            # It shows no value a hidden repository may have supplied; applying
-            # it plans the restore again from the journal.
+            # It shows no value a source not allowed may have supplied;
+            # applying it plans the restore again from the journal.
             changes = visible_restore(
                 (*semantic, *audit),
                 plan.records,
-                hidden=hidden_for_read(self.hidden_sources, pot_id),
+                allowed=allowed_for_read(self.allowed_sources, pot_id),
             )
             page = changes[: min(100, state.limits.max_detail_records)]
             result = {

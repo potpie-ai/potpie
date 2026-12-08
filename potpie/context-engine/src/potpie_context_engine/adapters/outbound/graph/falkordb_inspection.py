@@ -20,9 +20,9 @@ from dataclasses import replace
 from typing import Any
 
 from potpie_context_engine.core.ports.claim_query import (
+    AllowedSources,
     ClaimQueryFilter,
     ClaimQueryPort,
-    HiddenSources,
 )
 from potpie_context_engine.core.ports.graph.inspection import (
     GraphEdge,
@@ -31,7 +31,7 @@ from potpie_context_engine.core.ports.graph.inspection import (
 )
 
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
-    hidden_params,
+    allowed_params,
     visible_cypher,
     visible_only,
 )
@@ -110,8 +110,8 @@ def _clean_props(props: Any) -> dict[str, Any]:
 class FalkorDBInspection:
     """:class:`GraphInspectionPort` over canonical ``:RELATES_TO`` edges in FalkorDB.
 
-    Given ``hidden`` sources, every query leaves out the nodes and edges known
-    only from them, and edges whose endpoints are hidden.
+    Given ``allowed`` sources, every query leaves out the nodes and edges they
+    do not show, and edges whose endpoints are hidden.
     """
 
     hides_in_query = True
@@ -148,21 +148,21 @@ class FalkorDBInspection:
         self,
         cypher: str,
         params: Mapping[str, Any],
-        hidden: HiddenSources | None = None,
+        allowed: AllowedSources | None = None,
         *elements: str,
     ) -> list[dict[str, Any]]:
         params = dict(params)
-        if hidden:
-            params.update(hidden_params(hidden))
+        if allowed is not None:
+            params.update(allowed_params(allowed))
             cypher = visible_only(cypher, *elements)
         return _records_from_result(self._get_graph().query(cypher, params=params))
 
     def _hydrate_nodes(
-        self, pot_id: str, keys: list[str], hidden: HiddenSources | None = None
+        self, pot_id: str, keys: list[str], allowed: AllowedSources | None = None
     ) -> tuple[GraphNode, ...]:
         if not keys:
             return ()
-        recs = self._query(_HYDRATE_CYPHER, {"gid": pot_id, "keys": keys}, hidden, "e")
+        recs = self._query(_HYDRATE_CYPHER, {"gid": pot_id, "keys": keys}, allowed, "e")
         return tuple(
             GraphNode(
                 key=rec["key"],
@@ -181,7 +181,7 @@ class FalkorDBInspection:
         direction: str = "both",
         predicates: tuple[str, ...] = (),
         limit: int | None = None,
-        hidden: HiddenSources | None = None,
+        allowed: AllowedSources | None = None,
     ) -> GraphSlice:
         depth = max(1, min(int(depth), _MAX_DEPTH))
         max_edges = (
@@ -200,7 +200,7 @@ class FalkorDBInspection:
             recs = self._query(
                 _INCIDENT_CYPHER,
                 {"gid": pot_id, "frontier": list(frontier), "include_invalid": False},
-                hidden,
+                allowed,
                 "r",
                 "a",
                 "b",
@@ -240,7 +240,7 @@ class FalkorDBInspection:
                 break
             visited |= new
             frontier = new
-        nodes = self._hydrate_nodes(pot_id, list(visited)[:_MAX_NODES], hidden)
+        nodes = self._hydrate_nodes(pot_id, list(visited)[:_MAX_NODES], allowed)
         return GraphSlice(
             pot_id=pot_id,
             nodes=nodes,
@@ -253,15 +253,15 @@ class FalkorDBInspection:
         *,
         pot_id: str,
         filter_: ClaimQueryFilter,
-        hidden: HiddenSources | None = None,
+        allowed: AllowedSources | None = None,
     ) -> GraphSlice:
         if self._claim_query is not None and self._requires_filtered_slice(filter_):
             return self._filtered_slice(
-                pot_id=pot_id, filter_=replace(filter_, hidden=hidden or None)
+                pot_id=pot_id, filter_=replace(filter_, allowed=allowed)
             )
         preds = list(filter_.predicate_in) or None
         node_recs = self._query(
-            _NODES_CYPHER, {"gid": pot_id, "limit": _MAX_NODES + 1}, hidden, "e"
+            _NODES_CYPHER, {"gid": pot_id, "limit": _MAX_NODES + 1}, allowed, "e"
         )
         edge_recs = self._query(
             _EDGES_CYPHER,
@@ -271,7 +271,7 @@ class FalkorDBInspection:
                 "include_invalid": bool(filter_.include_invalidated),
                 "limit": _MAX_EDGES + 1,
             },
-            hidden,
+            allowed,
             "r",
             "a",
             "b",
@@ -316,8 +316,8 @@ class FalkorDBInspection:
         if truncated and requested_limit is not None:
             rows = rows[:requested_limit]
         node_keys = {k for row in rows for k in (row.subject_key, row.object_key)}
-        nodes = self._hydrate_nodes(pot_id, sorted(node_keys), filter_.hidden)
-        if filter_.hidden:
+        nodes = self._hydrate_nodes(pot_id, sorted(node_keys), filter_.allowed)
+        if filter_.allowed is not None:
             # A claim between hidden entities is no edge the caller may see.
             shown = {node.key for node in nodes}
             rows = [
@@ -367,12 +367,12 @@ class FalkorDBInspection:
         *,
         pot_id: str,
         entity_keys: Iterable[str],
-        hidden: HiddenSources | None = None,
+        allowed: AllowedSources | None = None,
     ) -> Mapping[str, tuple[str, ...]]:
         keys = list(entity_keys)
         if not keys:
             return {}
-        recs = self._query(_HYDRATE_CYPHER, {"gid": pot_id, "keys": keys}, hidden, "e")
+        recs = self._query(_HYDRATE_CYPHER, {"gid": pot_id, "keys": keys}, allowed, "e")
         return {
             rec["key"]: tuple(lbl for lbl in (rec.get("labels") or [])) for rec in recs
         }
@@ -384,14 +384,14 @@ class FalkorDBInspection:
         from_key: str,
         to_key: str,
         max_depth: int = 4,
-        hidden: HiddenSources | None = None,
+        allowed: AllowedSources | None = None,
     ) -> GraphSlice:
         max_depth = max(1, min(int(max_depth), _MAX_DEPTH))
         # A path with a hidden step is no path the caller may see.
         visible = (
             f"AND all(n IN nodes(p) WHERE {visible_cypher('n')}) "
             f"AND all(r IN relationships(p) WHERE {visible_cypher('r')}) "
-            if hidden
+            if allowed is not None
             else ""
         )
         cypher = (
@@ -406,8 +406,8 @@ class FalkorDBInspection:
             "LIMIT 1"
         )
         params = {"gid": pot_id, "from": from_key, "to": to_key}
-        if hidden:
-            params.update(hidden_params(hidden))
+        if allowed is not None:
+            params.update(allowed_params(allowed))
         recs = self._query(cypher, params)
         if not recs:
             return GraphSlice(pot_id=pot_id, nodes=(), edges=())
