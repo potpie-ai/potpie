@@ -11,6 +11,7 @@ from potpie_context_engine.core.mutation_execution import (
     request_fingerprint as _request_fingerprint,
 )
 
+from copy import deepcopy
 from io import StringIO
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -32,6 +33,10 @@ from potpie_context_engine.core.mutation_execution import MutationPersistenceErr
 class LocalJsonGraphPlanStore:
     home: Path = field(default_factory=default_home)
     _observed_state: bool = field(default=False, init=False, repr=False)
+    # Parsed plans for reads, with the file identity they were read from.
+    _cache: tuple[tuple[int, int, int], dict[str, dict[str, Any]]] | None = field(
+        default=None, init=False, repr=False
+    )
 
     @property
     def _path(self) -> Path:
@@ -77,10 +82,8 @@ class LocalJsonGraphPlanStore:
             return record, True
 
     def get(self, *, pot_id: str, plan_id: str) -> GraphMutationPlanRecord | None:
-        raw = self._load().get("plans", {}).get(pot_id, {}).get(plan_id)
-        if not isinstance(raw, dict):
-            return None
-        return GraphMutationPlanRecord.from_dict(raw)
+        record = self._plans().get(pot_id, {}).get(plan_id)
+        return deepcopy(record)
 
     def compare_and_set(
         self,
@@ -113,10 +116,7 @@ class LocalJsonGraphPlanStore:
         until: datetime | None = None,
         limit: int | None = None,
     ) -> tuple[GraphMutationPlanRecord, ...]:
-        by_pot = self._load().get("plans", {}).get(pot_id, {})
-        if not isinstance(by_pot, dict):
-            return ()
-        records = [GraphMutationPlanRecord.from_dict(raw) for raw in by_pot.values()]
+        records = list(self._plans().get(pot_id, {}).values())
         if plan_id:
             records = [record for record in records if record.plan_id == plan_id]
         if mutation_id:
@@ -135,7 +135,32 @@ class LocalJsonGraphPlanStore:
         )
         if limit is not None and limit >= 0:
             records = records[:limit]
-        return tuple(records)
+        return deepcopy(tuple(records))
+
+    def _plans(self) -> dict[str, dict[str, GraphMutationPlanRecord]]:
+        """Every plan by pot and id, parsed once while the file is unchanged.
+
+        Callers get copies; a write here, or a new file identity (a write by
+        another process replaces the file), reads it again.
+        """
+        try:
+            stat = self._path.stat()
+            identity = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            identity = None
+        cached = self._cache
+        if identity is not None and cached is not None and cached[0] == identity:
+            return cached[1]
+        plans = {
+            pot_id: {
+                plan_id: GraphMutationPlanRecord.from_dict(raw)
+                for plan_id, raw in by_pot.items()
+            }
+            for pot_id, by_pot in self._load()["plans"].items()
+        }
+        if identity is not None:
+            self._cache = (identity, plans)
+        return plans
 
     def _load(self) -> dict[str, Any]:
         try:
@@ -187,6 +212,7 @@ class LocalJsonGraphPlanStore:
             ) from exc
 
     def _save(self, data: dict[str, Any]) -> None:
+        self._cache = None
         durable_json_replace(self._path, data)
         self._observed_state = True
 

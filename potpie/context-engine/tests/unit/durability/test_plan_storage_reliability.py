@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -153,6 +154,37 @@ def test_unreadable_store_is_not_absence(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "read_text", denied)
     with pytest.raises(MutationPersistenceError, match="unreadable"):
         store.save(record)
+
+
+def test_plan_reads_parse_the_file_once_until_it_changes(tmp_path, monkeypatch):
+    record = _proposal(LocalJsonGraphPlanStore(tmp_path))
+    store = LocalJsonGraphPlanStore(tmp_path)
+    reads = []
+    original = Path.read_text
+
+    def counted(path, *args, **kwargs):
+        if path == store._path:
+            reads.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counted)
+    for _ in range(5):
+        assert store.list(pot_id="p", mutation_id=record.mutation_id) == (record,)
+        assert store.get(pot_id="p", plan_id=record.plan_id) == record
+    assert len(reads) == 1
+
+    # A caller cannot change what later reads return.
+    store.list(pot_id="p")[0].original_payload["operations"].clear()
+    assert store.get(pot_id="p", plan_id=record.plan_id) == record
+
+    # A write through the store, and one by another process, are both seen.
+    renamed = replace(record, detail="saved here")
+    store.save(renamed)
+    assert store.get(pot_id="p", plan_id=record.plan_id) == renamed
+    data = json.loads(original(store._path))
+    data["plans"]["p"][record.plan_id]["detail"] = "written elsewhere"
+    store._path.write_text(json.dumps(data))
+    assert store.get(pot_id="p", plan_id=record.plan_id).detail == ("written elsewhere")
 
 
 def test_memory_store_detaches_inputs_outputs_and_cas_state():
