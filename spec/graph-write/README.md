@@ -75,13 +75,14 @@ A correction's effect is the frozen closure list. `prepare_claim_closures` in `c
 
 ### Properties
 
-`GraphWrite.cfg` checks six properties. The code keeps all of them.
+`GraphWrite.cfg` checks seven properties. The code keeps all of them.
 
 - `StaleCompareRejected`. A prepared write whose receipt is absent commits only at the revision it was prepared on.
+- `FreshWriteLands`. A prepared write whose receipt is absent, at the revision it was prepared on, lands: it adds one to the revision and stores its receipt. A commit puts its body in the slot. A correction closes every claim that it froze.
 - `ReplayIsStable`. The same mutation id and body returns the stored receipt and writes nothing. A reset that is sent again does not wipe the pot again.
 - `DifferentBodyRejected`. The same mutation id and a different body is rejected and writes nothing.
 - `ReceiptsStick`. A stored fingerprint is not replaced or deleted, not even by a reset.
-- `ResetShape`. A reset that lands adds one to the revision, clears live claims, and stores its own receipt and no other. A reset with a generated id has no tracked receipt.
+- `ResetShape`. A reset whose receipt is absent lands: it adds one to the revision, clears live claims, and stores its own receipt and no other. A reset with a generated id has no tracked receipt.
 - `CorrectionPrecision`. A correction that lands closes only the claims that were frozen when it was prepared.
 
 Bounds: revision `0..2`, writers `{w1, w2}`, mutation ids `{m1, m2}` plus one generated id, bodies `{A, B}` plus the reset body, claims `{c1, c2}`. The search visits 72546 distinct states and finishes in about a second.
@@ -90,13 +91,18 @@ Bounds: revision `0..2`, writers `{w1, w2}`, mutation ids `{m1, m2}` plus one ge
 
 Set `SkipRevisionCheck` to `TRUE` in `GraphWrite.cfg`: TLC violates `StaleCompareRejected`. Set `SkipReceiptLookup` to `TRUE`: TLC stops at the first violation, which is `DifferentBodyRejected`. `ReplayIsStable` and `ReceiptsStick` also fail when a config lists one of them alone. Put the constants back.
 
-`CorrectionPrecision` and `ResetShape` have no constant. Edit a scratch copy of the model: change `live \ Frozen` to `live \ Claims` in `CompareAndApply`, or, in `ResetApply`, change `live' = {}` to `live' = live` or change `StoreReceipt(w)` to `receipts' = receipts`.
+`CorrectionPrecision`, `FreshWriteLands`, and `ResetShape` have no constant. Edit a scratch copy of the model, one change at a time:
+
+- `CorrectionPrecision`: change `live \ Frozen` to `live \ Claims` in `CompareAndApply`.
+- `FreshWriteLands`: in the branch of `CompareAndApply` that writes, change `revision + 1` to `revision`, change `StoreReceipt(w)` to `receipts' = receipts`, or change `live \ Frozen` to `live`.
+- `ResetShape`: in the branch of `ResetApply` that writes, change `revision + 1` to `revision`, change `live' = {}` to `live' = live`, or change `StoreReceipt(w)` to `receipts' = receipts`.
 
 ### What the graph write model does not cover
 
 - An active graph journal: `FalkorJournal`, `MemoryJournal`, and `EmbeddedJournal`, including restore and the resource guard. A reset refuses while a journal is active.
 - `mutation.invalidate`. It applies an unprepared invalidation batch with no planned revision. No product code calls it at this commit. `testing/conformance.py` does.
 - Snapshot import and the repair paths (`memory_admin`, `falkordb_repair`, `falkordb_snapshot`). They call `compare_and_apply` with the revision that they read.
+- A prepared batch with no work. The door stores its receipt and does not move the revision (`batch_has_work` in `core/mutation_execution.py`). Every body in the model has work.
 - The contents of a batch beyond "the fresh body lands" and "a correction closes only the frozen claims".
 - A FalkorDB or Neo4j writer without native atomic execution (`atomic_mutations_supported` false). `_apply_if_current` refuses such a backend.
 - Anything past revision 2, or more than two writers, two mutation ids, or two claim keys. A pass covers this model inside those bounds.

@@ -38,13 +38,14 @@ Read every TLC result with the `/statechart` skill. It tells each violation as i
 
 ## Properties
 
-All six are in `GraphWrite.cfg`. The code keeps them.
+All seven are in `GraphWrite.cfg`. The code keeps them.
 
 - `StaleCompareRejected`. A prepared write whose receipt is absent commits only at the revision it was prepared on. This covers `commit`, `mutate`, `record`, and corrections.
+- `FreshWriteLands`. A prepared write whose receipt is absent, at the revision it was prepared on, lands: it adds one to the revision and stores its receipt. A commit puts its body in the slot. A correction closes every claim that it froze.
 - `ReplayIsStable`. The same mutation id and body returns the stored receipt and writes nothing. A reset that is sent again does not wipe the pot again.
 - `DifferentBodyRejected`. The same mutation id and a different body is rejected and writes nothing.
 - `ReceiptsStick`. A stored fingerprint is not replaced or deleted, not even by a reset.
-- `ResetShape`. A reset that lands adds one to the revision, clears live claims, and stores its own receipt and no other.
+- `ResetShape`. A reset whose receipt is absent lands: it adds one to the revision, clears live claims, and stores its own receipt and no other.
 - `CorrectionPrecision`. A correction that lands closes only the claims that were frozen when it was prepared.
 
 ## Tell a bug from a modeling error
@@ -61,7 +62,7 @@ To confirm a trace on the real code, use `InMemoryGraphBackend`: prepare a plan 
 1. Read the diff of every covered file. Map each changed branch to an action in `GraphWrite.tla`.
 2. Change the action so that it matches the new code. Change a property only when the promise changed on purpose. Cite the doc comment, test, or commit message that says so, and write down the old wording and the new wording.
 3. Run `make check-graph-write`.
-4. Show that TLC can still fail. Set `SkipRevisionCheck = TRUE` in `GraphWrite.cfg` and confirm that TLC violates `StaleCompareRejected`. Set `SkipReceiptLookup = TRUE` and confirm that TLC violates `DifferentBodyRejected`. Set both back to `FALSE` and run the command again.
+4. Show that TLC can still fail. Set `SkipRevisionCheck = TRUE` in `GraphWrite.cfg` and confirm that TLC violates `StaleCompareRejected`. Set `SkipReceiptLookup = TRUE` and confirm that TLC violates `DifferentBodyRejected`. Set both back to `FALSE` and run the command again. `FreshWriteLands`, `ResetShape`, and `CorrectionPrecision` have no constant. The README section "How to show that a property can fail" lists the scratch edit for each.
 5. Move the sync commit below to the commit you checked. Move it only after step 3 ran on that commit.
 
 The last scratch change that was checked and reverted: the revision comparison was removed from `memory_transaction.apply_transaction` and from `complete_execution`. The real in-memory door then let a write that was prepared at revision 0 land after a reset had moved the pot to revision 1. `SkipRevisionCheck = TRUE` mirrors that change, and TLC violated `StaleCompareRejected`.

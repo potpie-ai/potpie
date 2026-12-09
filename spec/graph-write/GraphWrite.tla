@@ -186,12 +186,29 @@ ReceiptsStick ==
     \A m \in Mids: receipts[m] # NULL => receipts'[m] = receipts[m]
   ]_vars
 
-\* A reset that lands bumps the revision, clears live claims, and stores its
-\* own receipt and no other. A generated id (GEN) has no tracked receipt.
+\* A fresh prepared write at the revision it was prepared on lands: it bumps
+\* the revision and stores its receipt. A commit puts its body in the slot. A
+\* correction closes every claim that it froze.
+FreshWriteLands ==
+  [][
+    \A w \in Writers:
+      /\ op[w] \in {"commit", "correct"}
+      /\ op'[w] = "none"
+      /\ Receipt(w) = NULL
+      /\ revision = snap[w]
+      => /\ revision' = revision + 1
+         /\ receipts'[mid[w]] = body[w]
+         /\ op[w] = "commit" => slot' = body[w]
+         /\ op[w] = "correct" => live' \cap Frozen = {}
+  ]_vars
+
+\* A reset whose receipt is absent lands: it bumps the revision, clears live
+\* claims, and stores its own receipt and no other. A generated id (GEN) has
+\* no tracked receipt.
 ResetShape ==
   [][
     \A w \in Writers:
-      op[w] = "reset" /\ op'[w] = "none" /\ revision' # revision =>
+      op[w] = "reset" /\ op'[w] = "none" /\ Receipt(w) = NULL =>
         /\ revision' = revision + 1
         /\ live' = {}
         /\ slot' = "none"
