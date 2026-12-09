@@ -4,6 +4,10 @@ version: "3"
 description: "Use when establishing, refreshing, or deeply understanding a repository's baseline memory in Potpie: purpose, application type, features, services/modules, environments, deploy shape, dependencies, API contracts, datastores, integrations, ownership, and explicit preferences. The harness reads authored and code-adjacent sources, then writes graph workbench mutations."
 ---
 
+Use `potpie code outline` and `potpie code search` for file and line evidence.
+Use `potpie resource discover` to identify repository documents the user wants
+available through durable search and citations.
+
 # Potpie Repo Baseline
 
 Use this skill when the user asks to ingest, refresh, establish, or deeply

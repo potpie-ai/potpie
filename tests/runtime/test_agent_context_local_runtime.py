@@ -20,6 +20,7 @@ from potpie_context_engine.adapters.outbound.graph.backends.in_memory_backend im
 )
 from potpie_context_engine.core.agent_context_port import DEFAULT_INTENT_INCLUDES
 from potpie_context_engine.core.ports.agent_context import StatusRequest
+from potpie_context_engine.core.ports.claim_query import ClaimRow
 from potpie_context_engine.requests import (
     RecordRequest,
     ResolveRequest,
@@ -82,6 +83,90 @@ def test_bare_search_includes_documents(runtime) -> None:
 
     assert env.intent == "unknown"
     assert "docs" in {report.include for report in env.coverage}
+
+
+@pytest.mark.parametrize(
+    ("scope", "include"),
+    [
+        ("doc:alpha", ()),
+        ("doc:alpha", ("--include", "docs")),
+        ("document:alpha", ("--include", "resources,docs")),
+        ("doc:alpha", ("--include", "resources")),
+    ],
+)
+def test_cli_search_document_scope_requires_passage_search(runtime, scope, include):
+    result = CliRunner().invoke(
+        cli_main.app,
+        ["--json", "search", "checkout", "--scope", scope, "--pot", _POT, *include],
+    )
+    payload = json.loads(result.stdout)
+    if include == ("--include", "resources"):
+        assert result.exit_code == 0, result.stdout
+        assert payload["metadata"]["searched_families"] == ["resources"]
+    else:
+        assert result.exit_code != 0 and payload["code"] == "validation_error"
+        assert "--include resources" in payload["message"]
+
+
+def test_cli_search_profile_explains_the_walk_without_changing_evidence(
+    runtime,
+) -> None:
+    pot_id = runtime.engine.pots.active_pot().pot_id
+    runtime.engine.backend.claim_query.add(
+        ClaimRow(
+            pot_id=pot_id,
+            predicate="DEPENDS_ON",
+            subject_key="service:private-api",
+            object_key="service:private-db",
+            claim_key="private-claim",
+            fact="private fact",
+            # Fits the evidence budget alone, but not with the trace attached.
+            description="x" * 29_000,
+        )
+    )
+    argv = [
+        "search",
+        "private query",
+        "--include",
+        "infra_topology",
+        "--scope",
+        "service:private-api",
+        "--pot",
+        _POT,
+    ]
+    runner = CliRunner()
+    plain = runner.invoke(cli_main.app, ["--json", *argv])
+    traced = runner.invoke(cli_main.app, ["--json", *argv, "--profile"])
+    assert plain.exit_code == traced.exit_code == 0, traced.stdout
+    answer = json.loads(traced.stdout)
+    profile = answer["metadata"].pop("search_profile")
+    assert answer == json.loads(plain.stdout)
+    assert [item["payload"]["fact"] for item in answer["items"]] == ["private fact"]
+    assert "private" not in json.dumps(profile) and pot_id not in json.dumps(profile)
+    assert profile["statement_count"] == 0  # in-memory lookups are not physical reads
+    hops = [span for span in profile["spans"] if span["name"] == "hop"]
+    assert [
+        (s["frontier"], s["new_edges"], s["duplicates"], s["next_frontier"])
+        for s in hops
+    ] == [(1, 1, 0, 1), (1, 0, 1, 0)]
+    for hop in hops:
+        lookups = [span for span in profile["spans"] if span["parent_id"] == hop["id"]]
+        assert any(s["filters"].get("subject_key_in") == 1 for s in lookups)
+        assert any(s["filters"].get("object_key_in") == 1 for s in lookups)
+    human = runner.invoke(cli_main.app, [*argv, "--profile"])
+    assert human.exit_code == 0, human.stdout
+    assert "hop 2" in human.stdout and "0 retrieval statements" in human.stdout
+
+    missing = runner.invoke(cli_main.app, ["--json", *argv, "--profile-plan", "1"])
+    assert missing.exit_code == 0, missing.stdout
+    payload = json.loads(missing.stdout)
+    plan = payload["metadata"].pop("search_profile")["db_plan"]
+    assert payload == answer and plan == {"statement_number": 1, "status": "not_found"}
+    invalid = runner.invoke(cli_main.app, ["--json", *argv, "--profile-plan", "0"])
+    assert (
+        invalid.exit_code != 0
+        and json.loads(invalid.stdout)["code"] == "validation_error"
+    )
 
 
 def test_resolve_infers_the_intent_from_the_task(runtime) -> None:

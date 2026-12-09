@@ -213,6 +213,42 @@ def test_build_wait_stops_when_a_batch_embeds_nothing():
     assert _json(result)["detail"] == "embedder down"
 
 
+def test_build_wait_retries_while_the_background_worker_has_pending_work(monkeypatch):
+    class BackgroundWorker(FakeResources):
+        def index_build(self, *, pot_id=None, budget=256, wait=False):
+            self.builds.append({"pot_id": pot_id, "wait": wait})
+            return DrainReport(profile="qdrant_hybrid", remaining=self.backlog.pop(0))
+
+    pauses = []
+    monkeypatch.setattr(resource, "sleep", pauses.append)
+    resources = BackgroundWorker(backlog=(9, 9, 3, 0))
+
+    result = runner.invoke(_app(resources), ["index", "build", "--wait"])
+
+    assert result.exit_code == 0, result.stdout
+    assert len(resources.builds) == 4
+    assert len(pauses) == 3
+    assert _json(result)["remaining"] == 0
+
+
+def test_build_wait_stops_after_the_idle_timeout(monkeypatch):
+    class Stalled(FakeResources):
+        def index_build(self, *, pot_id=None, budget=256, wait=False):
+            self.builds.append({"pot_id": pot_id, "wait": wait})
+            return DrainReport(profile="qdrant_hybrid", remaining=9)
+
+    readings = iter((0.0, 0.0, resource._INDEX_IDLE_TIMEOUT_SECONDS))
+    monkeypatch.setattr(resource, "monotonic", lambda: next(readings))
+    monkeypatch.setattr(resource, "sleep", lambda _: None)
+    resources = Stalled()
+
+    result = runner.invoke(_app(resources), ["index", "build", "--wait"])
+
+    assert result.exit_code == 0, result.stdout
+    assert len(resources.builds) == 2
+    assert _json(result)["remaining"] == 9
+
+
 def test_build_wait_continues_after_non_embedding_progress():
     class Publishing(FakeResources):
         def index_build(self, *, pot_id=None, budget=256, wait=False):

@@ -8,6 +8,7 @@ from potpie_context_engine.core.mutation_plan_store import (
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from functools import partial
 import threading
 from pathlib import Path
 from typing import Callable
@@ -40,10 +41,14 @@ from potpie_context_engine.adapters.outbound.resources import (
     section_not_found,
 )
 from potpie_context_engine.adapters.outbound.resources.local_resource_store import (
+    SourceDocument,
     _document_fingerprint,
     _with_pending_review,
 )
-from potpie_context_engine.core.ports.resource_store import ResourceStoreError
+from potpie_context_engine.core.ports.resource_store import (
+    PreparedResourceImport,
+    ResourceStoreError,
+)
 from potpie_context_engine.testing.conformance import (
     GraphBackendConformanceMixin,
     ResourceStoreConformanceMixin,
@@ -128,6 +133,7 @@ class InMemoryGraphInboxStore:
 class _StoredResource:
     manifest: DocumentManifest
     texts: dict[tuple[str, int], str]
+    skipped_pages: tuple[int, ...] = ()
 
 
 @dataclass(slots=True)
@@ -154,10 +160,51 @@ class InMemoryResourceStore:
         files: ImportFiles | None = None,
         source_ref: str | None = None,
         source_kind: str | None = None,
+        allow_degraded: bool = True,
     ) -> DocumentManifest:
+        return self.prepare_import(
+            pot_id=pot_id,
+            slug=slug,
+            source_dir=source_dir,
+            files=files,
+            source_ref=source_ref,
+            source_kind=source_kind,
+            allow_degraded=allow_degraded,
+        )()
+
+    def prepare_import(
+        self,
+        *,
+        pot_id: str,
+        slug: str,
+        source_dir: Path | None = None,
+        files: ImportFiles | None = None,
+        source_ref: str | None = None,
+        source_kind: str | None = None,
+        allow_degraded: bool = True,
+    ) -> PreparedResourceImport:
         doc = require_resource_slug(slug, kind="document")
         with import_source(source_dir, files) as root:
-            source = read_source_document(root)
+            source = read_source_document(root, allow_degraded=allow_degraded)
+        publish = partial(
+            self._import_validated,
+            pot_id=pot_id,
+            doc=doc,
+            source=source,
+            source_ref=source_ref,
+            source_kind=source_kind,
+        )
+        return PreparedResourceImport(source.texts, publish)
+
+    def _import_validated(
+        self,
+        *,
+        pot_id: str,
+        doc: str,
+        source: SourceDocument,
+        source_ref: str | None,
+        source_kind: str | None,
+    ) -> DocumentManifest:
         with self._lock:
             stored = self._documents.get((pot_id, doc))
             manifest = build_import_manifest(
@@ -168,6 +215,7 @@ class InMemoryResourceStore:
                 source_ref=source_ref,
                 source_kind=source_kind,
             )
+            skipped_pages = source.skipped_pages
             if stored is not None and stored.manifest.pending_review_refs:
                 manifest = replace(
                     manifest,
@@ -178,8 +226,11 @@ class InMemoryResourceStore:
             if (
                 stored is not None
                 and manifest.revision == stored.manifest.revision
-                and _document_fingerprint(manifest, source.texts)
-                != _document_fingerprint(stored.manifest, stored.texts)
+                and (
+                    skipped_pages != stored.skipped_pages
+                    or _document_fingerprint(manifest, source.texts)
+                    != _document_fingerprint(stored.manifest, stored.texts)
+                )
             ):
                 manifest = replace(
                     manifest,
@@ -209,6 +260,7 @@ class InMemoryResourceStore:
                     pending_review_reason=manifest.pending_review_reason,
                 ),
                 texts=dict(source.texts),
+                skipped_pages=skipped_pages,
             )
             self._revision_counters[(pot_id, doc)] = manifest.revision
         return manifest
@@ -408,9 +460,7 @@ class InMemoryResourceStore:
                 pending_review_sections=tuple(dict.fromkeys(sections)),
                 pending_review_reason=reason,
             )
-            self._documents[(pot_id, doc)] = _StoredResource(
-                manifest=manifest, texts=stored.texts
-            )
+            self._documents[(pot_id, doc)] = replace(stored, manifest=manifest)
             return manifest
 
     def delete(

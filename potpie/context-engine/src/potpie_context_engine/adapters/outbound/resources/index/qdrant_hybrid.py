@@ -22,6 +22,7 @@ from potpie_context_engine.core.ports.resource_index import (
     IndexCapabilities,
     ResourceIndexStatus,
 )
+from potpie_context_engine.core.search_profile import annotate, statement
 from . import qdrant_sync as sync
 from .qdrant_http import QdrantError, QdrantHttp
 from .sqlite_fts import (
@@ -168,15 +169,13 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
         )
 
     def search(self, **kwargs: Any) -> Any:
-        # A deferred read snapshot keeps lexical results and hydration consistent
-        # while allowing other connections to publish or import during paging.
-        self._vector_error()
+        if self._vector_error():
+            annotate(fallback_reason="vector_unavailable")
         conn = self._try_connect()
         if conn is None:
             return SqliteFtsResourceIndex.search(self, **kwargs)
         with self._lock:
-            with sync.read_transaction(conn):
-                result = SqliteFtsResourceIndex.search(self, **kwargs)
+            result = SqliteFtsResourceIndex.search(self, **kwargs)
             self._rearm_stale_points(conn)
             if self._health_error:
                 result = dataclasses.replace(
@@ -222,8 +221,10 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                 or not all(math.isfinite(v) for v in vector)
                 or not any(vector)
             ):
+                annotate(fallback_reason="invalid_embedding")
                 return {}
         except Exception:  # A model error must not prevent lexical retrieval.
+            annotate(fallback_reason="embedding_error")
             self._failed(QdrantError("resource query embedding failed"))
             return {}
         must = [
@@ -235,23 +236,37 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
         # Every point we ever sent remains represented by current state or a
         # retained tombstone, including acknowledged deletes. This gives pagination a
         # finite upper bound without letting stale top hits hide live matches.
-        max_points = conn.execute(
+        max_points = self._search_rows(
+            conn,
+            "point_count",
             "SELECT (SELECT COUNT(*) FROM qdrant_points WHERE collection=? AND pot_id=?)"
             "+(SELECT COUNT(*) FROM qdrant_deletes WHERE collection=? AND pot_id=?)",
             (self.collection, pot_id, self.collection, pot_id),
-        ).fetchone()[0]
+        )[0][0]
         best: dict[int, ArmMatch] = {}
         page_size = max(64, limit * 4)
         offset = 0
         try:
             while offset < max_points and len(best) < limit:
-                hits = self._client().query(
-                    self.collection, vector, {"must": must}, page_size, offset
-                )
+                with statement(
+                    "qdrant",
+                    "vector_page",
+                    "POST /collections/{collection}/points/query",
+                    limit=page_size,
+                    offset=offset,
+                    doc_filter=bool(doc),
+                ) as span:
+                    hits = self._client().query(
+                        self.collection, vector, {"must": must}, page_size, offset
+                    )
+                    if span:
+                        span.set_attribute("rows_returned", len(hits))
                 if not hits:
                     break
                 for hit in hits:
-                    row = conn.execute(
+                    rows = self._search_rows(
+                        conn,
+                        "resolve_point",
                         "SELECT w.*,c.text AS body FROM qdrant_points p "
                         "JOIN windows w ON w.id=p.window_id JOIN chunks c ON c.id=w.chunk_id "
                         "WHERE p.point_id=? AND p.collection=? AND p.synced=1 "
@@ -263,13 +278,14 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                             pot_id,
                             *self._embedder_identity(),
                         ),
-                    ).fetchone()
-                    if row is None:
+                    )
+                    if not rows:
                         # A timed-out upsert may complete after a deletion ACK.
                         # Retained identities keep paging complete and let a
                         # later sighting durably request another delete.
                         self._stale_point_ids.add(str(hit["id"]))
                         continue
+                    row = rows[0]
                     if doc and row["doc"] != doc:
                         continue
                     chunk_id = int(row["chunk_id"])
@@ -292,6 +308,7 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                 if len(hits) < page_size:
                     break
         except QdrantError as exc:
+            annotate(fallback_reason="vector_query_error")
             self._failed(exc)
             return {}
         return best
@@ -485,9 +502,18 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
 
     def index_document(self, **kwargs: Any) -> Any:
         report = SqliteFtsResourceIndex.index_document(self, **kwargs)
-        if self.embedder is not None:
+        if self.embedder is not None and report.windows:
             return dataclasses.replace(report, pending_embeddings=report.windows)
         return report
+
+    def _pending_document_windows(
+        self, conn: sqlite3.Connection, pot_id: str, doc: str
+    ) -> int:
+        if self.embedder is None:
+            return 0
+        return sync.pending_window_count(
+            conn, collection=self.collection, pot_id=pot_id, doc=doc
+        )
 
     def pending_count(self, *, pot_id: str | None = None) -> int:
         conn = self._try_connect()

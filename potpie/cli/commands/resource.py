@@ -1,11 +1,11 @@
 """``potpie resource`` — document payloads through the typed engine boundary.
 
-Document payloads are the bytes the graph only points at. An agent writes an
-extraction script, the script emits a chunk directory, and ``resource import``
-absorbs it; ``resource get`` resolves a chunk id straight to its text with no
-graph query on the path.
+Document payloads are the bytes the graph only points at. ``resource import``
+accepts a local document or a prepared chunk directory. ``resource parse``
+prepares a chunk directory for review and summaries. ``resource get`` resolves
+a chunk id straight to its text.
 
-Every command is one typed operation (``resource_import``, ``resource_get``,
+Store commands use one typed operation (``resource_import``, ``resource_get``,
 ``resource_list``, ``resource_rm``, ``resource_index_*``) dispatched through
 ``get_engine_client``, so the in-process runtime and the local daemon answer
 identically. The store's failures keep their own stable codes
@@ -20,6 +20,8 @@ from contextlib import contextmanager
 from dataclasses import asdict
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
 from typing import Any, Iterator, Sequence
 
 import typer
@@ -36,9 +38,11 @@ from potpie.cli.commands._common import (
     resolve_pot_id,
     run_engine_operation,
 )
+from potpie.cli.repo_location import document_source_ref
 from potpie_context_engine.core.cli_commands import join_command
 from potpie_context_engine.core.ports.resource_store import (
     RESOURCE_GET_MAX_IDS,
+    RESOURCE_MANIFEST_INVALID,
     Chunk,
     ResourceStoreError,
     SectionManifest,
@@ -62,10 +66,12 @@ from potpie_context_engine.requests import (
 )
 
 resource_app = typer.Typer(
-    help="Document payloads: import a chunk directory, read chunks, list, remove."
+    help="Parse and import documents, read chunks, list, remove."
 )
 
 _RESOURCE_OUTPUT_BUDGET_BYTES = 32_768
+_INDEX_IDLE_TIMEOUT_SECONDS = 5.0
+_INDEX_RETRY_INTERVAL_SECONDS = 0.25
 
 # A nested sub-app, the shape ``pot default`` already uses. The index is an
 # implementation detail of ``resource``, not a peer of it: nothing here is
@@ -102,11 +108,155 @@ def _target_pot(pot: str | None) -> str:
     return resolve_pot_id(get_root_runtime(), pot)
 
 
+def _parse_document(
+    source: Path, output: Path, *, allow_degraded: bool, record_origin: bool = True
+) -> dict[str, Any]:
+    from potpie_parsing import ParsingError, parse_to_directory
+
+    def reference_for(digest: str) -> str | None:
+        return document_source_ref(source, digest)
+
+    try:
+        receipt = parse_to_directory(
+            source,
+            output,
+            allow_degraded=allow_degraded,
+            reference_resolver=reference_for if record_origin else None,
+        )
+    except ParsingError as exc:
+        detail = {"skipped_pages": exc.skipped_pages} if exc.skipped_pages else None
+        fail(code=exc.code, message=str(exc), detail=detail)
+    report = {
+        "source_kind": receipt.source_kind,
+        "sections": receipt.sections,
+        "chunks": receipt.chunks,
+    }
+    granularity = {
+        "pdf": "page",
+        "xlsx": "labeled-row-range",
+        "csv": "labeled-row-range",
+        "tsv": "labeled-row-range",
+        "jsonl": "labeled-row-range",
+        "html": "section",
+        "docx": "section",
+        "pptx": "labeled-slide",
+        "epub": "section",
+        "odt": "section",
+        "ods": "section",
+        "odp": "section",
+        "doc": "section",
+        "ppt": "section",
+        "xls": "section",
+        "xlsb": "section",
+        "rtf": "section",
+    }
+    if location := granularity.get(receipt.source_kind):
+        report["citation_granularity"] = location
+    if receipt.skipped_pages:
+        report.update(status="partial", skipped_pages=receipt.skipped_pages)
+    if receipt.source_ref:
+        report["source_ref"] = receipt.source_ref
+    return report
+
+
+def _ocr_warning(report: dict[str, Any]) -> str:
+    pages = report.get("skipped_pages", ())
+    if not pages:
+        return ""
+    return "Pages requiring OCR were skipped: " + ", ".join(map(str, pages))
+
+
+def _staged_parse_report(
+    files: dict[str, str], *, source_kind: str | None, allow_degraded: bool
+) -> dict[str, Any] | None:
+    try:
+        metadata = json.loads(files.get("meta.json", ""))
+    except (ValueError, RecursionError):
+        return None  # The receiving validator owns manifest errors.
+    if not isinstance(metadata, dict):
+        return None
+    manifest_kind = metadata.get("source_kind")
+    is_pdf = manifest_kind == "pdf" or source_kind == "pdf"
+    if not is_pdf and "skipped_pages" not in metadata:
+        return None
+    pages = metadata.get("skipped_pages", [])
+    if (
+        not isinstance(pages, list)
+        or len(pages) > 2_000
+        or not all(type(page) is int and 0 < page <= 2_000 for page in pages)
+        or len(set(pages)) != len(pages)
+    ):
+        fail(
+            code=RESOURCE_MANIFEST_INVALID,
+            message="PDF skipped_pages must be a list of distinct page numbers from 1 to 2000.",
+            next_action="Run 'resource parse' again to regenerate the PDF staging directory.",
+        )
+    if not pages:
+        return None
+    pages = sorted(pages)
+    if not allow_degraded:
+        fail(
+            code="resource_document_degraded",
+            message=f"Pages {pages} need OCR.",
+            detail={"skipped_pages": pages},
+            next_action="Use --allow-degraded to import only the readable pages.",
+        )
+    report = {
+        "source_kind": "pdf" if is_pdf else source_kind or manifest_kind or "document",
+        "status": "partial",
+        "skipped_pages": pages,
+    }
+    if is_pdf:
+        report["citation_granularity"] = "page"
+    return report
+
+
+@resource_app.command("discover")
+def resource_discover(
+    root: Path = typer.Argument(Path("."), exists=True, file_okay=False),
+    limit: int = typer.Option(200, "--limit", min=1, max=2_000),
+) -> None:
+    """List candidate documents in a local workspace."""
+    from potpie_parsing.workspace import discover_documents
+
+    with _resource_contract():
+        candidates = discover_documents(root.expanduser(), limit + 1)
+        paths = candidates[:limit]
+        emit(
+            {"paths": paths, "truncated": len(candidates) > limit},
+            human="\n".join(paths) or "No matching documents.",
+        )
+
+
+@resource_app.command("parse")
+def resource_parse(
+    source: Path = typer.Argument(..., help="Local document file."),
+    output: Path = typer.Option(..., "--out", help="New chunk output directory."),
+    allow_degraded: bool = typer.Option(
+        False,
+        "--allow-degraded",
+        help="Allow staging only the readable pages of a PDF.",
+    ),
+) -> None:
+    """Prepare a chunk directory for review, summaries, and later import."""
+    with _resource_contract():
+        output = output.expanduser()
+        source = source.expanduser()
+        report = _parse_document(source, output, allow_degraded=allow_degraded)
+        human = f"Wrote {report['chunks']} chunks to {output}"
+        if warning := _ocr_warning(report):
+            human += f"\n{warning}"
+        emit(
+            {**report, "output": str(output)},
+            human=human,
+        )
+
+
 @resource_app.command("import")
 def resource_import(
-    directory: Path = typer.Argument(
+    source: Path = typer.Argument(
         ...,
-        help="Directory an extraction script produced: <section>/<seq>.txt + meta.json.",
+        help="Local document or chunk directory containing meta.json.",
     ),
     doc: str = typer.Option(..., "--doc", help="Document slug, e.g. q3-review."),
     source_ref: str = typer.Option(
@@ -116,8 +266,13 @@ def resource_import(
         None, "--source-kind", help="Format tag (pdf, spreadsheet, …)."
     ),
     pot: str = typer.Option(None, "--pot"),
+    allow_degraded: bool = typer.Option(
+        False,
+        "--allow-degraded",
+        help="Allow replacing a document with only readable PDF pages.",
+    ),
 ) -> None:
-    """Absorb a chunk directory as one document (atomic; replaces on re-import)."""
+    """Import a document or chunk directory as one resource."""
     with _resource_contract():
         pot_id = _target_pot(pot)
         # The directory is read here, on the caller's side, and its contents
@@ -125,7 +280,29 @@ def resource_import(
         # working directory, so a path would be resolved somewhere else; and
         # the operation deliberately never reads the executing host's
         # filesystem on a caller's behalf.
-        files = read_import_files(Path(directory).expanduser().resolve())
+        path = source.expanduser()
+        report = None
+        if path.is_file():
+            with TemporaryDirectory(prefix="potpie-resource-") as staging:
+                output = Path(staging) / "document"
+                report = _parse_document(
+                    path,
+                    output,
+                    allow_degraded=allow_degraded,
+                    record_origin=source_ref is None,
+                )
+                files = read_import_files(output)
+                if report.get("skipped_pages") and not allow_degraded:
+                    _staged_parse_report(
+                        files, source_kind=source_kind, allow_degraded=False
+                    )
+                if source_ref is None:
+                    source_ref = report.pop("source_ref", None)
+        else:
+            files = read_import_files(path.resolve())
+            report = _staged_parse_report(
+                files, source_kind=source_kind, allow_degraded=allow_degraded
+            )
         result = run_engine_operation(
             get_engine_client(pot_id).resource_import(
                 ResourceImportRequest(
@@ -133,10 +310,15 @@ def resource_import(
                     files=files,
                     source_ref=source_ref,
                     source_kind=source_kind,
+                    allow_degraded=allow_degraded,
                 )
             )
         )
         payload = _import_payload(result)
+        if report is not None:
+            payload["parsing"] = report
+            if warning := _ocr_warning(report):
+                payload["warnings"].append(warning)
         emit(payload, human=_import_human(payload))
 
 
@@ -403,9 +585,8 @@ def resource_index_build(
     that cannot wait for a background loop: a CI step, a post-deploy hook, or a
     human who wants search working before the next command.
 
-    ``--wait`` drains one bounded batch per call until nothing is pending (or a
-    batch makes no progress), so no single call outlives the client's request
-    deadline however large the backlog is.
+    ``--wait`` drains one bounded batch per call. It gives the background worker
+    a short chance to advance the index when a batch leaves work pending.
     """
     with _resource_contract():
         pot_id = _target_pot(pot)
@@ -421,10 +602,22 @@ def resource_index_build(
             report.batches,
             report.elapsed_ms,
         )
-        while wait and report.remaining and (report.embedded or report.processed):
+        idle_deadline = monotonic() + _INDEX_IDLE_TIMEOUT_SECONDS
+        while wait and report.remaining:
+            if not (report.embedded or report.processed):
+                if report.detail or monotonic() >= idle_deadline:
+                    break
+                sleep(_INDEX_RETRY_INTERVAL_SECONDS)
+            previous_remaining = report.remaining
             report = run_engine_operation(
                 client.resource_index_build(ResourceIndexBuildRequest())
             )
+            if (
+                report.embedded
+                or report.processed
+                or report.remaining < previous_remaining
+            ):
+                idle_deadline = monotonic() + _INDEX_IDLE_TIMEOUT_SECONDS
             embedded += report.embedded
             batches += report.batches
             elapsed_ms += report.elapsed_ms

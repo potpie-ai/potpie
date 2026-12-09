@@ -28,6 +28,7 @@ import time
 import uuid
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Mapping
 
 try:  # pragma: no cover - platform selected at import time
@@ -53,6 +54,7 @@ from potpie_context_engine.core.ports.resource_store import (
     Chunk,
     ChunkRef,
     DocumentManifest,
+    PreparedResourceImport,
     ResourceId,
     ResourceStoreError,
     ResourceStoreStatus,
@@ -112,9 +114,12 @@ class SourceDocument:
     sections: tuple[SectionManifest, ...]
     texts: Mapping[tuple[str, int], str]
     warnings: tuple[str, ...] = ()
+    skipped_pages: tuple[int, ...] = ()
 
 
-def read_source_document(source_dir: Path) -> SourceDocument:
+def read_source_document(
+    source_dir: Path, *, stored_manifest: bool = False, allow_degraded: bool = True
+) -> SourceDocument:
     """Read and fully validate the directory an extraction script produced.
 
     Everything that can be refused is refused here, before a store touches its
@@ -129,6 +134,19 @@ def read_source_document(source_dir: Path) -> SourceDocument:
     """
     root = Path(source_dir)
     raw = _read_json(root / META_FILENAME)
+    skipped_pages = (
+        _canonical_skipped_pages(raw.get("skipped_pages"))
+        if stored_manifest
+        else _source_skipped_pages(raw)
+    )
+    if skipped_pages and allow_degraded is not True:
+        pages = list(skipped_pages)
+        raise ResourceStoreError(
+            "resource_document_degraded",
+            f"Pages {pages} need OCR.",
+            detail={"skipped_pages": pages},
+            recommended_next_action="Use --allow-degraded or set allow_degraded=true to import only the readable pages.",
+        )
     raw_sections = raw.get("sections")
     if not isinstance(raw_sections, list) or not raw_sections:
         raise ResourceStoreError(
@@ -187,8 +205,9 @@ def read_source_document(source_dir: Path) -> SourceDocument:
         source_ref=_optional_text(raw, "source_ref"),
         source_kind=_optional_text(raw, "source_kind"),
         sections=tuple(sections),
-        texts=texts,
+        texts=MappingProxyType(texts),
         warnings=tuple(warnings),
+        skipped_pages=skipped_pages,
     )
 
 
@@ -434,25 +453,51 @@ class LocalResourceStore:
         files: ImportFiles | None = None,
         source_ref: str | None = None,
         source_kind: str | None = None,
+        allow_degraded: bool = True,
     ) -> DocumentManifest:
+        return self.prepare_import(
+            pot_id=pot_id,
+            slug=slug,
+            source_dir=source_dir,
+            files=files,
+            source_ref=source_ref,
+            source_kind=source_kind,
+            allow_degraded=allow_degraded,
+        )()
+
+    def prepare_import(
+        self,
+        *,
+        pot_id: str,
+        slug: str,
+        source_dir: Path | None = None,
+        files: ImportFiles | None = None,
+        source_ref: str | None = None,
+        source_kind: str | None = None,
+        allow_degraded: bool = True,
+    ) -> PreparedResourceImport:
+        """Validate and capture the input before the caller begins publication."""
         doc = require_resource_slug(slug, kind="document")
-        # Everything that can fail, fails before the first rename: a rejected
-        # import must leave the prior revision exactly as it was. The texts are
-        # read into memory here, so a scratch directory behind ``files`` is gone
-        # before the store touches its own state.
+        # Validate before touching the stored revision. The texts are read into
+        # memory here, so a scratch directory behind ``files`` is gone before
+        # the store touches its own state.
         with import_source(source_dir, files) as root:
-            source = read_source_document(root)
-        pot_root = self._pot_root(pot_id)
-        pot_root.mkdir(parents=True, exist_ok=True)
-        with _pot_lock(pot_root, exclusive=False):
-            with _document_lock(pot_root, doc):
+            source = read_source_document(root, allow_degraded=allow_degraded)
+
+        def publish() -> DocumentManifest:
+            pot_root = self._pot_root(pot_id)
+            pot_root.mkdir(parents=True, exist_ok=True)
+            with _pot_lock(pot_root, exclusive=False), _document_lock(pot_root, doc):
                 return self._import_validated(
                     pot_id=pot_id,
                     doc=doc,
                     source=source,
                     source_ref=source_ref,
                     source_kind=source_kind,
+                    skipped_pages=source.skipped_pages,
                 )
+
+        return PreparedResourceImport(source.texts, publish)
 
     def _import_validated(
         self,
@@ -462,6 +507,7 @@ class LocalResourceStore:
         source: SourceDocument,
         source_ref: str | None,
         source_kind: str | None,
+        skipped_pages: tuple[int, ...],
     ) -> DocumentManifest:
         pot_root = self._pot_root(pot_id)
         final = pot_root / doc
@@ -478,11 +524,17 @@ class LocalResourceStore:
             source_ref=source_ref,
             source_kind=source_kind,
         )
+        prior_skipped: tuple[int, ...] = ()
+        if prior is not None and manifest.revision == prior.revision:
+            prior_skipped = _read_skipped_pages(final / META_FILENAME)
         if (
             prior is not None
             and manifest.revision == prior.revision
-            and _document_fingerprint(manifest, source.texts)
-            != _document_fingerprint(prior, _read_document_texts(final, prior))
+            and (
+                skipped_pages != prior_skipped
+                or _document_fingerprint(manifest, source.texts)
+                != _document_fingerprint(prior, _read_document_texts(final, prior))
+            )
         ):
             # The extractor's content_hash is advisory.  When the actual bytes
             # or citation-visible metadata differ, no section may be reported
@@ -494,18 +546,28 @@ class LocalResourceStore:
             )
         counter = _read_revision_counter(pot_root, doc)
         if manifest.revision <= counter and (
-            not final.exists()
-            or manifest.revision
-            != _load_manifest(final, pot_id=pot_id, doc=doc).revision
+            prior is None or manifest.revision != prior.revision
         ):
             manifest = replace(manifest, revision=counter + 1)
         manifest = _with_pending_review(prior, manifest)
+        if (
+            prior is not None
+            and manifest.revision == prior.revision
+            and _manifest_to_json(manifest) == _manifest_to_json(prior)
+        ):
+            # Older imports could publish before persisting the counter. Repair
+            # that state so the facade can index the already published revision.
+            if counter < manifest.revision:
+                _write_revision_counter(pot_root, doc, manifest.revision)
+            return manifest
 
         # mkdtemp inside the pot root keeps staging on the same filesystem, so
         # the swap below is a rename and not a copy.
         staging = Path(tempfile.mkdtemp(dir=pot_root, prefix=f".{doc}.staging."))
         try:
-            _write_document(staging, manifest, source.texts)
+            _write_document(
+                staging, manifest, source.texts, skipped_pages=skipped_pages
+            )
             if final.exists():
                 _carry_revision_history(
                     final=final,
@@ -514,8 +576,12 @@ class LocalResourceStore:
                     doc=doc,
                     new_revision=manifest.revision,
                 )
+            # Reserve the revision before making its contents visible so a
+            # counter failure leaves search in sync with the stored document.
+            # A later swap failure can leave a gap in revision numbers.
+            if counter < manifest.revision:
+                _write_revision_counter(pot_root, doc, manifest.revision)
             _swap_into_place(staging=staging, final=final, doc=doc)
-            _write_revision_counter(pot_root, doc, manifest.revision)
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
             raise
@@ -1089,8 +1155,39 @@ def _manifest_to_json(manifest: DocumentManifest) -> dict[str, Any]:
 # --- atomic write -----------------------------------------------------------
 
 
+def _read_skipped_pages(path: Path) -> tuple[int, ...]:
+    return _canonical_skipped_pages(_read_json(path).get("skipped_pages"))
+
+
+def _source_skipped_pages(raw: dict[str, Any]) -> tuple[int, ...]:
+    if "skipped_pages" not in raw:
+        return ()
+    pages = raw["skipped_pages"]
+    canonical = _canonical_skipped_pages(pages)
+    if not isinstance(pages, list) or len(canonical) != len(pages):
+        raise ResourceStoreError(
+            RESOURCE_MANIFEST_INVALID,
+            "skipped_pages must be a list of distinct page numbers from 1 to 2000.",
+        )
+    return canonical
+
+
+def _canonical_skipped_pages(pages: object) -> tuple[int, ...]:
+    if (
+        not isinstance(pages, list)
+        or len(pages) > 2_000
+        or not all(type(page) is int and 0 < page <= 2_000 for page in pages)
+    ):
+        return ()
+    return tuple(sorted(set(pages)))
+
+
 def _write_document(
-    staging: Path, manifest: DocumentManifest, texts: Mapping[tuple[str, int], str]
+    staging: Path,
+    manifest: DocumentManifest,
+    texts: Mapping[tuple[str, int], str],
+    *,
+    skipped_pages: tuple[int, ...] = (),
 ) -> None:
     for section in manifest.sections:
         section_dir = staging / section.slug
@@ -1100,9 +1197,12 @@ def _write_document(
                 section_dir / chunk_filename(ref.seq), texts[(section.slug, ref.seq)]
             )
         _sync_dir(section_dir)
+    payload = _manifest_to_json(manifest)
+    if skipped_pages:
+        payload["skipped_pages"] = list(skipped_pages)
     _write_text(
         staging / META_FILENAME,
-        json.dumps(_manifest_to_json(manifest), indent=2, sort_keys=True),
+        json.dumps(payload, indent=2, sort_keys=True),
     )
     _sync_dir(staging)
 
@@ -1110,9 +1210,12 @@ def _write_document(
 def _write_manifest_atomic(path: Path, manifest: DocumentManifest) -> None:
     scratch = path.with_suffix(f".tmp.{uuid.uuid4().hex}")
     try:
+        payload = _manifest_to_json(manifest)
+        if pages := _read_skipped_pages(path):
+            payload["skipped_pages"] = list(pages)
         _write_text(
             scratch,
-            json.dumps(_manifest_to_json(manifest), indent=2, sort_keys=True),
+            json.dumps(payload, indent=2, sort_keys=True),
         )
         os.replace(scratch, path)
         _sync_dir(path.parent)

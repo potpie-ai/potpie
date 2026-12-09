@@ -38,6 +38,7 @@ import re
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -63,6 +64,7 @@ from potpie_context_engine.core.ports.resource_store import (
     require_resource_slug,
 )
 from potpie_context_engine.core.resource_to_semantic import document_key, section_key
+from potpie_context_engine.core.search_profile import annotate, defer_plan, statement
 from potpie_context_engine.adapters.outbound.local_paths import default_home
 from potpie_context_engine.adapters.outbound.resources.index._unimplemented import (
     UnimplementedSemanticArm,
@@ -75,6 +77,52 @@ logger = logging.getLogger(__name__)
 #: is always ``WHERE pot_id = ?`` and never opens a second handle, so the
 #: hardest invariant is enforced in one place instead of by filesystem layout.
 INDEX_FILENAME = "resources.sqlite3"
+
+
+def _plan_operator(detail: str) -> str:
+    """Keep known access paths, never arbitrary schema names or FTS details."""
+    for label in (
+        "USE TEMP B-TREE FOR ORDER BY",
+        "SCAN CONSTANT ROW",
+        "SCALAR SUBQUERY",
+    ):
+        if detail.startswith(label):
+            return label
+    match = re.match(r"^(SCAN|SEARCH) (?:TABLE )?(\w+)", detail)
+    if not match:
+        return "Other"
+    label, table = match.groups()
+    if table in {
+        "chunks",
+        "chunks_fts",
+        "qdrant_points",
+        "qdrant_deletes",
+        "c",
+        "p",
+        "w",
+    }:
+        label += " " + table
+    for path in (
+        "VIRTUAL TABLE INDEX",
+        "USING INTEGER PRIMARY KEY",
+        "USING COVERING INDEX",
+        "USING INDEX",
+        "USING AUTOMATIC COVERING INDEX",
+    ):
+        if path in detail:
+            label += " " + path
+            index = detail.partition(path)[2].strip().split(" ", 1)[0]
+            if index in {
+                "chunks_doc",
+                "chunks_resource",
+                "qdrant_pending",
+                "windows_doc",
+                "windows_chunk",
+            }:
+                label += " " + index
+            break
+    return label
+
 
 #: Windows of a chunk (embedded in slices) versus a section's agent-authored
 #: summary (embedded whole). Sections give paraphrase recall at ~25x fewer
@@ -530,12 +578,40 @@ class SqliteFtsResourceIndex:
 
     # --- writes -------------------------------------------------------------
 
+    def ensure_document(
+        self, *, pot_id: str, manifest: DocumentManifest, chunks: tuple[Chunk, ...]
+    ) -> IndexReport:
+        """Index a stored revision if the index has not already published it."""
+        return self.index_document(
+            pot_id=pot_id, manifest=manifest, chunks=chunks, force=False
+        )
+
+    def sync_document(
+        self,
+        *,
+        pot_id: str,
+        manifest: DocumentManifest,
+        chunks: tuple[Chunk, ...],
+        current_revision: Callable[[], int | None],
+        rebuild: bool = False,
+    ) -> IndexReport:
+        """Project a store-owned revision, allowing an explicit rebuild to repair drift."""
+        return self.index_document(
+            pot_id=pot_id,
+            manifest=manifest,
+            chunks=chunks,
+            force=rebuild,
+            current_revision=current_revision,
+        )
+
     def index_document(
         self,
         *,
         pot_id: str,
         manifest: DocumentManifest,
         chunks: tuple[Chunk, ...],
+        force: bool = True,
+        current_revision: Callable[[], int | None] | None = None,
     ) -> IndexReport:
         """Replace one document's rows with this revision's.
 
@@ -557,6 +633,43 @@ class SqliteFtsResourceIndex:
         with self._lock:
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                # Validate after taking the writer lock, so a delayed rebuild
+                # or import cannot undo a projection already written by a peer.
+                if (
+                    current_revision is not None
+                    and current_revision() != manifest.revision
+                ):
+                    conn.commit()
+                    return IndexReport(
+                        doc=doc,
+                        profile=self.profile,
+                        detail="stored revision changed before indexing",
+                    )
+                current = conn.execute(
+                    "SELECT revision FROM documents WHERE pot_id=? AND doc=?",
+                    (pot_id, doc),
+                ).fetchone()
+                if current is not None:
+                    indexed_revision = int(current["revision"])
+                    if indexed_revision > manifest.revision and not (
+                        force and current_revision is not None
+                    ):
+                        conn.commit()
+                        return IndexReport(
+                            doc=doc,
+                            profile=self.profile,
+                            detail=f"newer revision {indexed_revision} is already indexed",
+                        )
+                    if not force and indexed_revision == manifest.revision:
+                        pending = self._pending_document_windows(conn, pot_id, doc)
+                        conn.commit()
+                        return IndexReport(
+                            doc=doc,
+                            profile=self.profile,
+                            sections=len(manifest.sections),
+                            chunks=len(chunks),
+                            pending_embeddings=pending,
+                        )
                 removed = self._delete_document_rows(conn, pot_id=pot_id, doc=doc)
                 first_chunk_of_section: dict[str, int] = {}
                 for chunk in chunks:
@@ -637,6 +750,19 @@ class SqliteFtsResourceIndex:
             # drain that will never run.
             pending_embeddings=windows_written if self.capabilities().semantic else 0,
             removed_chunks=removed,
+        )
+
+    def _pending_document_windows(
+        self, conn: sqlite3.Connection, pot_id: str, doc: str
+    ) -> int:
+        if self.embedder is None:
+            return 0
+        return int(
+            conn.execute(
+                "SELECT COUNT(*) FROM windows "
+                "WHERE pot_id=? AND doc=? AND embedding IS NULL",
+                (pot_id, doc),
+            ).fetchone()[0]
         )
 
     def _write_chunk_windows(
@@ -784,6 +910,35 @@ class SqliteFtsResourceIndex:
 
     # --- reads --------------------------------------------------------------
 
+    def _search_rows(
+        self,
+        conn: sqlite3.Connection,
+        operation: str,
+        sql: str,
+        params: Sequence[Any],
+        *,
+        template: str | None = None,
+    ) -> list[sqlite3.Row]:
+        with statement(
+            "sqlite", operation, template or sql, bind_count=len(params)
+        ) as span:
+            rows = conn.execute(sql, params).fetchall()
+            if span:
+                span.set_attribute("rows_returned", len(rows))
+                defer_plan("estimated", lambda: self._explain(conn, sql, params))
+            return rows
+
+    def _explain(self, conn, sql, params):
+        # The original search lock/transaction has ended. The shared handle is
+        # also used by the drain thread. Explain the actual SQL (including IN
+        # placeholders), not its display template, without fetching data again.
+        with self._lock:
+            rows = conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
+        depths: dict[int, int] = {}
+        for node, parent, _, detail in rows:
+            depth = depths[node] = depths.get(parent, -1) + 1
+            yield {"depth": depth, "operator": _plan_operator(detail)}
+
     def search(
         self,
         *,
@@ -801,6 +956,27 @@ class SqliteFtsResourceIndex:
                 match_mode=MATCH_MODE_DISABLED,
                 detail=self._open_error or "resource index is unavailable",
             )
+        with self._lock:
+            # A deferred read transaction keeps ranking and citation lookup
+            # on the same revision while other connections replace documents.
+            conn.execute("BEGIN")
+            try:
+                return self._search_snapshot(
+                    conn, caps, pot_id=pot_id, query=query, limit=limit, doc=doc
+                )
+            finally:
+                conn.rollback()
+
+    def _search_snapshot(
+        self,
+        conn: sqlite3.Connection,
+        caps: IndexCapabilities,
+        *,
+        pot_id: str,
+        query: str,
+        limit: int,
+        doc: str | None,
+    ) -> IndexSearchResult:
         pool = max(limit * ARM_CANDIDATE_MULTIPLIER, ARM_CANDIDATE_MINIMUM)
         lexical = self._lexical_arm(
             conn, pot_id=pot_id, query=query, limit=pool, doc=doc
@@ -902,11 +1078,12 @@ class SqliteFtsResourceIndex:
         params.append(limit)
         with self._lock:
             try:
-                rows = conn.execute(sql, params).fetchall()
+                rows = self._search_rows(conn, "bm25", sql, params)
             except sqlite3.OperationalError as exc:
                 # A malformed MATCH is a defect in :func:`fts_match_expression`,
                 # not the caller's problem, and a search that raises would fail
                 # a whole envelope. Log it and answer with the other arm.
+                annotate(fallback_reason="fts_error")
                 logger.warning("resource index lexical arm failed: %s", exc)
                 return {}
         return {
@@ -941,23 +1118,25 @@ class SqliteFtsResourceIndex:
             return ()
         ids = [row_id for row_id, _ in ordered]
         placeholders = ",".join("?" * len(ids))
+        template = (
+            "SELECT id, doc, section, seq, resource_id, section_title, label, "
+            "text, chars, revision, source_ref FROM chunks WHERE id IN ({ids})"
+        )
         with self._lock:
             rows = {
                 int(row["id"]): row
-                for row in conn.execute(
-                    f"SELECT id, doc, section, seq, resource_id, section_title, label, "
-                    f"text, chars, revision, source_ref FROM chunks "
-                    f"WHERE id IN ({placeholders})",
+                for row in self._search_rows(
+                    conn,
+                    "hydrate_chunks",
+                    template.format(ids=placeholders),
                     ids,
-                ).fetchall()
+                    template=template,
+                )
             }
         hits: list[ChunkHit] = []
         for rank, (row_id, (score, arm_ranks)) in enumerate(ordered, start=1):
             row = rows.get(row_id)
             if row is None:
-                # The document was dropped between the arms and the hydrate.
-                # Skipping is right: the chunk id no longer resolves, so
-                # returning it would hand an agent a dead ``resource get``.
                 continue
             lexical_match = lexical.get(row_id)
             semantic_match = semantic.get(row_id)

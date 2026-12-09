@@ -378,6 +378,72 @@ def test_cited_protocol_resource_requires_explicit_reconciliation(runtime):
     )
 
 
+@pytest.mark.parametrize("as_files", [False, True])
+@pytest.mark.parametrize("captured_matches", [False, True])
+@pytest.mark.parametrize("import_only", [False, True])
+def test_protocol_refresh_checks_the_chunks_captured_for_publication(
+    runtime, tmp_path, monkeypatch, as_files, captured_matches, import_only
+):
+    from potpie_context_engine.application.services import protocol_resources
+    from potpie_context_engine.application.services.resource_facade import (
+        ResourceFacade,
+    )
+    from potpie_context_engine.core.ports.resource_store import (
+        ResourceStoreError,
+        read_import_files,
+    )
+
+    store = runtime.graph.resource_store
+
+    class ImportOnlyStore:
+        prepare_import = None
+
+        def __getattr__(self, name):
+            return getattr(store, name)
+
+    facade = ResourceFacade.from_runtime(
+        runtime, store=ImportOnlyStore() if import_only else store
+    )
+    resource_id = FIXTURE["source_ref"]
+    slug = resource_id.split("/")[3]
+    directory = tmp_path / "import"
+    chunk_name = "contract/0000.txt"
+    files = read_import_files(directory)
+    original = files[chunk_name]
+    changed = "Changed protocol evidence"
+
+    def edit_input(text):
+        if as_files:
+            files[chunk_name] = text
+        else:
+            (directory / chunk_name).write_text(text, encoding="utf-8")
+
+    edit_input(original if captured_matches else changed)
+    protect = protocol_resources.protect_protocol_source
+
+    def edit_then_protect(*args, **kwargs):
+        edit_input(changed if captured_matches else original)
+        return protect(*args, **kwargs)
+
+    monkeypatch.setattr(
+        protocol_resources, "protect_protocol_source", edit_then_protect
+    )
+    options = {"files": files} if as_files else {"source_dir": directory}
+    if captured_matches:
+        assert (
+            facade.import_dir(
+                pot_id="protocol-test", slug=slug, **options
+            ).manifest.revision
+            == 1
+        )
+    else:
+        with pytest.raises(ResourceStoreError) as error:
+            facade.import_dir(pot_id="protocol-test", slug=slug, **options)
+        assert error.value.code == "protocol_source_in_use"
+    assert store.current_manifest(pot_id="protocol-test", slug=slug).revision == 1
+    assert store.get(pot_id="protocol-test", resource_id=resource_id).text == original
+
+
 def test_missing_or_changed_source_is_not_complete(runtime):
     graph = runtime.graph
     store = graph.resource_store
@@ -575,14 +641,14 @@ def test_correction_only_source_is_protected_and_message_correction_is_verified(
             runtime.backend.claim_query,
             pot_id="protocol-test",
             slug=slug,
-            files={"contract/0000.txt": "changed"},
+            incoming_chunks={("contract", 0): "changed"},
         )
     protect_protocol_source(
         store,
         runtime.backend.claim_query,
         pot_id="protocol-test",
         slug=slug,
-        source_dir=directory,
+        incoming_chunks={("contract", 0): text},
     )
     # Simulate out-of-band byte loss; the new message completeness check must catch it.
     store.delete(pot_id="protocol-test", slug=slug)

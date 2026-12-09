@@ -22,6 +22,7 @@ EXPECTED_CLI_COMMANDS = {
     "auth",
     "backend",
     "cloud",
+    "code",
     "config",
     "confluence",
     "daemon",
@@ -77,7 +78,7 @@ def test_root_distribution_exposes_cli_and_daemon_processes() -> None:
         _load_script(name)
 
 
-def test_cli_top_level_command_surface_is_unchanged() -> None:
+def test_cli_top_level_command_surface_matches_the_public_contract() -> None:
     module, _main = _load_script("potpie")
     command = get_command(module.app)
     assert set(command.commands) == EXPECTED_CLI_COMMANDS

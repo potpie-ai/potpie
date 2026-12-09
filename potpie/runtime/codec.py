@@ -15,6 +15,7 @@ managed hosts alike):
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import MISSING, Field, fields, is_dataclass
 from datetime import date, datetime
@@ -31,6 +32,8 @@ from potpie.runtime.operations import (
     EngineOperation,
 )
 from potpie.runtime.protocol import (
+    DEFAULT_MAX_REQUEST_BYTES,
+    REQUEST_TOO_LARGE,
     DaemonBuild,
     DaemonInternalError,
     DaemonStatusPayload,
@@ -52,6 +55,7 @@ from potpie.runtime.protocol import (
     ShutdownRequest,
     ShutdownResult,
     SuccessResponse,
+    TransportFailure,
 )
 from potpie.runtime.resource_manager import (
     AuthenticationError,
@@ -76,6 +80,24 @@ from potpie_context_engine.typed_serialization import unknown_field_paths
 
 DecodeRequestOutcome: TypeAlias = Success[ProtocolRequest] | Failure[ProtocolError]
 DecodeResponseOutcome: TypeAlias = Success[ProtocolResponse] | Failure[ProtocolError]
+
+
+def encode_http_body(request: ProtocolRequest) -> bytes:
+    """Measure the actual JSON body, including escaping and envelope fields."""
+    body = json.dumps(
+        encode_request(request),
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    if (
+        isinstance(request, EngineOperationRequest)
+        and request.operation == EngineOperation.RESOURCE_IMPORT
+        and len(body) > DEFAULT_MAX_REQUEST_BYTES
+    ):
+        raise TransportFailure(code=REQUEST_TOO_LARGE, dispatched=False)
+    return body
+
 
 _RETRY_POSTURES = frozenset({"safe", "unsafe", "unknown", "not_applicable"})
 _LIFECYCLE_STATES = frozenset({"starting", "ready", "draining", "failed", "stopped"})

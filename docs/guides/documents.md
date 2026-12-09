@@ -13,30 +13,38 @@ Ask your coding agent to import the file:
 
 > Import docs/oncall-runbook.pdf into Potpie.
 
-The `potpie-resource-pdf`, `potpie-resource-spreadsheet`, and `potpie-resource-markdown` skills tell the agent how to do this task. The agent writes an extraction script, imports the result, writes section summaries, and links the document to the entities it covers.
+The `potpie-resource-document` skill tells the agent how to do this task. The agent parses the file with the local parser, writes section summaries, imports the result, and links the document to the entities it covers. For a format the parser can't read, the agent writes an extraction script that produces a chunk directory.
 
 ## Import a document yourself
 
-1. Write a chunk directory that follows the [document import format](/products/potpie/reference/document-format/).
-2. Import the directory as one document:
+1. To import a file in one step, pass it to `potpie resource import`. The section summaries stay pending:
 
    ```bash
-   potpie resource import out/ --doc oncall-runbook --source-kind pdf
+   potpie resource import docs/oncall-runbook.pdf --doc oncall-runbook
    ```
 
-3. List the sections and chunk IDs of the document:
+   To review the chunks and add section summaries first, parse the file into a chunk directory, edit its `meta.json`, then import the directory:
+
+   ```bash
+   potpie resource parse docs/oncall-runbook.pdf --out out/
+   potpie resource import out/ --doc oncall-runbook
+   ```
+
+   A chunk directory from your own extractor must follow the [document import format](/products/potpie/reference/document-format/). To find documents in a repository, run `potpie resource discover`.
+
+2. List the sections and chunk IDs of the document:
 
    ```bash
    potpie resource list --doc oncall-runbook
    ```
 
-4. Read one chunk by its ID:
+3. Read one chunk by its ID:
 
    ```bash
    potpie resource get potpie://res/oncall-runbook/rollback-procedure/0000@rev1
    ```
 
-To update the document, import a new chunk directory with the same `--doc` slug. To remove the document, run `potpie resource rm oncall-runbook --confirm`.
+To update the document, import the new version with the same `--doc` slug. To remove the document, run `potpie resource rm oncall-runbook --confirm`.
 
 ## Build the search index
 

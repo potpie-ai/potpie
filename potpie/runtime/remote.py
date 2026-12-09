@@ -51,7 +51,7 @@ from potpie.runtime.clients import (
     _build_operation_request,
     _send_protocol_request,
 )
-from potpie.runtime.codec import decode_response, encode_request
+from potpie.runtime.codec import decode_response, encode_http_body
 from potpie.runtime.host_operations import (
     HOST_OPERATION_CATALOG,
     GrantRevokeRequest,
@@ -253,7 +253,7 @@ class HttpsHostTransport:
         try:
             response = await client.post(
                 self.endpoint.operations_url,
-                json=encode_request(request),
+                content=encode_http_body(request),
                 headers=headers,
             )
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:

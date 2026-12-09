@@ -10,7 +10,7 @@ from typing import Literal
 
 import httpx
 
-from potpie.runtime.codec import decode_response, encode_request
+from potpie.runtime.codec import decode_response, encode_http_body
 from potpie.runtime.protocol import (
     ProtocolRequest,
     ProtocolResponse,
@@ -74,8 +74,11 @@ class HttpDaemonTransport:
         try:
             response = await client.post(
                 "/v1/operations",
-                json=encode_request(request),
-                headers={"Authorization": f"Bearer {self._bearer_token}"},
+                content=encode_http_body(request),
+                headers={
+                    "Authorization": f"Bearer {self._bearer_token}",
+                    "Content-Type": "application/json",
+                },
             )
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
             raise TransportFailure(code="daemon_unavailable", dispatched=False) from exc

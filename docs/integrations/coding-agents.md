@@ -68,9 +68,7 @@ The bundle contains these skills.
 | `potpie-change-timeline` | Use recent changes, pull requests, tickets, and incidents. |
 | `potpie-infra-architecture` | Use services, environments, deployments, and ownership. |
 | `potpie-source-ingestion` | Add facts from a repository, pull request, ticket, or document when you ask. |
-| `potpie-resource-markdown` | Import Markdown and HTML documents. |
-| `potpie-resource-pdf` | Import PDF files. |
-| `potpie-resource-spreadsheet` | Import spreadsheets and CSV files. |
+| `potpie-resource-document` | Import documents, summarize their sections, and link them to the graph. |
 
 To install one skill, pass its ID:
 
@@ -113,7 +111,7 @@ locally. To replace an edited skill with the packaged version, run
 To remove one skill, pass its ID:
 
 ```bash
-potpie skills remove potpie-resource-pdf --agent claude
+potpie skills remove potpie-resource-document --agent claude
 ```
 
 Potpie marks a skill removed by ID as disabled. Later bundle installs skip it.
