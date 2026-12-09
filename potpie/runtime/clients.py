@@ -821,6 +821,17 @@ class DaemonEngineClient(EngineClient):
         )
 
 
+#: Operation catalogs of released daemons that speak an earlier protocol
+#: version, keyed by that version. Such a daemon refuses every request at this
+#: client's version, and it issues a ticket only to a client presenting its own
+#: catalog, so status and shutdown reach it only by presenting that catalog at
+#: its version. The ticket serves nothing but status and shutdown, whose wire
+#: shape protocol 3 kept. Protocol 2 is potpie 2.0.1, which pins its engine.
+_LEGACY_CONTROL_CATALOGS: dict[int, tuple[str, ...]] = {
+    2: ("7265390c883e2004a1615a7cdc39e1f1dc2895feff0ac5f7d04570d0884c2a50",),
+}
+
+
 class DaemonControlClient:
     """Finite typed client for live daemon handshake and shutdown control.
 
@@ -828,7 +839,8 @@ class DaemonControlClient:
     means for this client. A daemon whose operation catalog differs still
     answers with a ticket scoped to daemon control; the client keeps it, so
     :meth:`status` and :meth:`shutdown` reach a daemon from another build
-    while every context operation stays refused.
+    while every context operation stays refused. A released daemon on an
+    earlier protocol version is reached the same way, at its own version.
     """
 
     def __init__(
@@ -843,6 +855,7 @@ class DaemonControlClient:
         self._request_id_factory = request_id_factory or (lambda: str(uuid4()))
         self._handshake_result: HandshakeResult | None = None
         self._control_result: HandshakeResult | None = None
+        self._control_protocol_version = PROTOCOL_VERSION
 
     @property
     def handshake_result(self) -> HandshakeResult | None:
@@ -898,11 +911,18 @@ class DaemonControlClient:
         if held is not None:
             return Success(held)
         exchanged = await self._exchange_handshake()
+        if (
+            isinstance(exchanged, Failure)
+            and exchanged.error.code == "protocol_version_incompatible"
+        ):
+            exchanged = await self._exchange_legacy_control_handshake(exchanged)
         if isinstance(exchanged, Failure):
             return exchanged
         result = exchanged.value
         validation_error = _validate_control_handshake_result(
-            result, expected_instance_id=self._expected_instance_id
+            result,
+            expected_instance_id=self._expected_instance_id,
+            protocol_version=self._control_protocol_version,
         )
         if validation_error is not None:
             return Failure(validation_error)
@@ -917,17 +937,38 @@ class DaemonControlClient:
             self._control_result = result
         return Success(result)
 
+    async def _exchange_legacy_control_handshake(
+        self, refusal: Failure[RuntimeBoundaryError]
+    ) -> Success[HandshakeResult] | Failure[RuntimeBoundaryError]:
+        """Handshake at a released daemon's earlier protocol, for control only."""
+
+        details = refusal.error.details or {}
+        version = details.get("supported_max")
+        for fingerprint in _LEGACY_CONTROL_CATALOGS.get(version, ()):
+            exchanged = await self._exchange_handshake(
+                protocol_version=version, catalog_fingerprint=fingerprint
+            )
+            if isinstance(exchanged, Success):
+                self._control_protocol_version = version
+                return exchanged
+        return refusal
+
     async def _exchange_handshake(
         self,
+        *,
+        protocol_version: int = PROTOCOL_VERSION,
+        catalog_fingerprint: str | None = None,
     ) -> Success[HandshakeResult] | Failure[RuntimeBoundaryError]:
         request = HandshakeRequest(
-            protocol_version=PROTOCOL_VERSION,
+            protocol_version=protocol_version,
             request_id=self._request_id_factory(),
             payload=HandshakePayload(
-                client_protocol_min=PROTOCOL_MIN_VERSION,
+                client_protocol_min=min(protocol_version, PROTOCOL_MIN_VERSION),
                 client_protocol_max=PROTOCOL_MAX_VERSION,
                 expected_instance_id=self._expected_instance_id,
-                client_operation_catalog_fingerprint=(operation_catalog_fingerprint()),
+                client_operation_catalog_fingerprint=(
+                    catalog_fingerprint or operation_catalog_fingerprint()
+                ),
             ),
         )
         response_or_error = await _send_protocol_request(
@@ -964,7 +1005,7 @@ class DaemonControlClient:
                 )
             )
         request = ShutdownRequest(
-            protocol_version=PROTOCOL_VERSION,
+            protocol_version=self._control_protocol_version,
             request_id=self._request_id_factory(),
             payload=ShutdownPayload(reason=reason),
             compatibility_ticket=handshake.compatibility_ticket,
@@ -1003,7 +1044,7 @@ class DaemonControlClient:
                 )
             )
         request = DaemonStatusRequest(
-            protocol_version=PROTOCOL_VERSION,
+            protocol_version=self._control_protocol_version,
             request_id=self._request_id_factory(),
             payload=DaemonStatusPayload(),
             compatibility_ticket=handshake.compatibility_ticket,
@@ -1195,6 +1236,7 @@ def _validate_control_handshake_result(
     result: HandshakeResult,
     *,
     expected_instance_id: str | None,
+    protocol_version: int = PROTOCOL_VERSION,
 ) -> ProtocolError | None:
     """Enough for daemon status and shutdown, whatever the catalog.
 
@@ -1203,7 +1245,9 @@ def _validate_control_handshake_result(
     """
 
     identity_error = _validate_handshake_identity(
-        result, expected_instance_id=expected_instance_id
+        result,
+        expected_instance_id=expected_instance_id,
+        protocol_version=protocol_version,
     )
     if identity_error is not None:
         return identity_error
@@ -1231,6 +1275,7 @@ def _validate_handshake_identity(
     result: HandshakeResult,
     *,
     expected_instance_id: str | None,
+    protocol_version: int = PROTOCOL_VERSION,
 ) -> ProtocolError | None:
     if expected_instance_id is not None and result.instance_id != expected_instance_id:
         return ProtocolError(
@@ -1246,12 +1291,12 @@ def _validate_handshake_identity(
             recommended_next_action="wait for daemon readiness",
             retry_posture="safe",
         )
-    if not result.protocol_min <= PROTOCOL_VERSION <= result.protocol_max:
+    if not result.protocol_min <= protocol_version <= result.protocol_max:
         return ProtocolError(
             code="protocol_version_incompatible",
             message="daemon and client protocol versions are incompatible",
             details={
-                "client_version": PROTOCOL_VERSION,
+                "client_version": protocol_version,
                 "daemon_min": result.protocol_min,
                 "daemon_max": result.protocol_max,
             },
