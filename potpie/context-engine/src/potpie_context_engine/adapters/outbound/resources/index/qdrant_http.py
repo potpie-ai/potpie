@@ -60,11 +60,17 @@ class QdrantHttp:
             raise QdrantError("Qdrant timeout must be a finite positive number")
         self._url = str(parsed).rstrip("/")
         self._timeout = seconds
+        # A closed loopback port can take seconds to refuse a connection on
+        # Windows. Bound the handshake, not the time a live query may take.
+        connect = (
+            min(seconds, 0.1)
+            if parsed.host in {"127.0.0.1", "::1", "localhost"}
+            else seconds
+        )
+        self._http_timeout = httpx.Timeout(seconds, connect=connect)
         self._headers = {"api-key": api_key} if api_key else {}
         self._owns_client = client is None
-        self._client = client or httpx.Client(
-            timeout=self._timeout, follow_redirects=False, trust_env=False
-        )
+        self._client = client or httpx.Client(follow_redirects=False, trust_env=False)
 
     @staticmethod
     def _collection_path(name: str) -> str:
@@ -92,7 +98,7 @@ class QdrantHttp:
                 headers=self._headers,
                 json=body,
                 params=params,
-                timeout=self._timeout,
+                timeout=self._http_timeout,
                 follow_redirects=False,
             )
         except httpx.TimeoutException:
