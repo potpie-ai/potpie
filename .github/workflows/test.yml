@@ -108,7 +108,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.12", "3.13", "3.14"]
+        # Only Linux ARM acceptance installs this wheel; build what it runs.
+        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12"]' || '["3.12", "3.13", "3.14"]') }}
     steps:
       - uses: actions/checkout@v4
       - name: Install native build prerequisites
@@ -130,7 +131,7 @@ jobs:
 
   artifact-smoke:
     name: Artifact smoke (${{ matrix.target }}, Python ${{ matrix.python }}, ${{ matrix.profile }})
-    needs: [build-distributions, build-parsing, build-falkordblite]
+    needs: [build-distributions, build-parsing]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -181,7 +182,7 @@ jobs:
 
   test-root:
     name: Root suite (installed artifacts, Python 3.13)
-    needs: [build-distributions, build-parsing, build-falkordblite]
+    needs: [build-distributions, build-parsing]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -224,7 +225,7 @@ jobs:
 
   test-context-engine:
     name: Engine suite (installed artifact, Python 3.13)
-    needs: [build-distributions, build-parsing, build-falkordblite]
+    needs: [build-distributions, build-parsing]
     runs-on: ubuntu-latest
     env:
       POTPIE_RELIABILITY_PROFILES: in_memory,embedded,falkordb_lite,falkordb,neo4j
@@ -326,7 +327,7 @@ jobs:
 
   test-parsing:
     name: Parsing Python and Rust suite (Python 3.13)
-    needs: [build-distributions, build-parsing, build-falkordblite]
+    needs: [build-distributions, build-parsing]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -350,7 +351,7 @@ jobs:
 
   test-windows:
     name: Windows product contracts (installed artifacts, Python 3.13)
-    needs: [build-distributions, build-parsing, build-falkordblite]
+    needs: [build-distributions, build-parsing]
     runs-on: windows-latest
     defaults:
       run:
@@ -394,7 +395,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.12", "3.13", "3.14"]
+        # PRs cover 3.12 here, 3.13 in the suites and 3.14 on Windows ARM; main runs all three.
+        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12"]' || '["3.12", "3.13", "3.14"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -446,14 +448,15 @@ jobs:
 
   test-native-arm-windows:
     name: Windows ARM64 acceptance (Python ${{ matrix.python }})
-    needs: [build-distributions, build-parsing, build-falkordblite]
+    needs: [build-distributions, build-parsing]
     runs-on: windows-11-arm
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         # Later 3.12 security releases do not have a setup-python ARM64 binary.
-        python: ["3.12.10", "3.13", "3.14"]
+        # PRs cover 3.14 here (3.12 runs on Linux ARM); main runs all three.
+        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.14"]' || '["3.12.10", "3.13", "3.14"]') }}
     defaults:
       run:
         shell: bash
