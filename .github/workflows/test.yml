@@ -95,6 +95,9 @@ jobs:
 
   build-parsing:
     uses: ./.github/workflows/build_potpie_parsing.yml
+    with:
+      # No PR job installs the Intel macOS wheel; main and releases still build it.
+      skip-intel-macos: ${{ github.event_name == 'pull_request' }}
 
   build-falkordblite:
     name: Build FalkorDB Lite (Linux ARM64, Python ${{ matrix.python }})
@@ -139,9 +142,6 @@ jobs:
           - {runner: windows-latest, target: windows-amd64, python: "3.13", profile: base}
           - {runner: macos-latest, target: macos-arm64, python: "3.13", profile: base}
           - {runner: ubuntu-latest, target: linux-x86_64, python: "3.13", profile: engine}
-          - {runner: ubuntu-latest, target: linux-x86_64, python: "3.12", profile: parsing}
-          - {runner: ubuntu-latest, target: linux-x86_64, python: "3.13", profile: parsing}
-          - {runner: ubuntu-latest, target: linux-x86_64, python: "3.14", profile: parsing}
     defaults:
       run:
         shell: bash
@@ -151,7 +151,6 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - uses: actions/download-artifact@v4
-        if: matrix.profile != 'parsing'
         with:
           name: dist-distributions
           path: artifacts/distributions
