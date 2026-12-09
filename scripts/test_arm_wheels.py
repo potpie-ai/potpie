@@ -172,9 +172,9 @@ def main() -> None:
                 "[pytest]\nasyncio_mode = auto\nmarkers =\n    integration: native acceptance\n",
                 encoding="utf-8",
             )
-        # Qdrant is a separate service. Linux exercises the real service;
-        # Windows exercises its REST adapter without requiring Docker or
-        # changing the native Ladybug graph/daemon acceptance.
+        # Linux exercises embedded Qdrant Edge and the real service. Windows
+        # ARM64 has no Edge wheel, so it exercises the REST adapter without
+        # requiring Docker or changing the native Ladybug graph/daemon acceptance.
         resource_tests = [
             "tests/unit/test_qdrant_http.py",
             "tests/unit/test_qdrant_resource_sync.py",

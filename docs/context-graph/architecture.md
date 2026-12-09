@@ -442,13 +442,15 @@ limits        import 64 MiB of UTF-8 per call; get at most 128 ids per call
   `CONTEXT_ENGINE_RESOURCE_INDEX` takes precedence over the `resource_index`
   config key. Import writes lexical rows inline. SQLite retains text, cached
   embeddings and a durable queue of Qdrant updates and deletions; vectors drain
-  in the background in the daemon or an in-process engine host. Qdrant stores
+  in the background in the daemon or an in-process engine host. Qdrant runs
+  embedded (Qdrant Edge, one owning process per home) unless
+  `CONTEXT_ENGINE_QDRANT_URL` names a service. Qdrant stores
   vectors and pot/document routing identifiers, including document slugs;
   resource text remains in SQLite. If Qdrant is
   unavailable, retrieval remains lexical and reports a reason. The worker
   retries failures with a five-second backoff and resumes pending publication
   from cached embeddings, without re-embedding them. See the
-  [Qdrant service setup](../getting-started/installation.md#step-2-start-qdrant-for-resource-semantic-search).
+  [Qdrant setup](../getting-started/installation.md#resource-semantic-search).
   Similarity bands are calibrated for
   `all-MiniLM-L6-v2` only: other embedders get rank-and-coverage relevance and
   refuse an explicit passage `--query-threshold`.
