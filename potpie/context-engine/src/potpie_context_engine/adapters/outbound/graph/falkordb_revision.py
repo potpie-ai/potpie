@@ -110,7 +110,7 @@ def read_revision(
     ):
         raise MutationPersistenceError("invalid native pot revision")
     version = versions[0] if count else None
-    receipts, floor = {}, None
+    receipts, floor, advanced = {}, None, {}
     for mutation_id, *row in stored:
         fingerprint = row[0]
         if (
@@ -129,6 +129,16 @@ def read_revision(
         if result.execution is not None:
             after = result.execution.version_after
             floor = after if floor is None else max(floor, after)
+            if after > result.execution.version_before:
+                # Writes check only their own receipt, so a regressed revision
+                # lets new writes reuse versions. That survives the revision
+                # catching up again, unlike the floor check below.
+                if after in advanced:
+                    raise MutationPersistenceError(
+                        f"native revision {after} was produced by more than one "
+                        "execution receipt"
+                    )
+                advanced[after] = mutation_id
     if floor is not None and (version is None or version < floor):
         raise MutationPersistenceError(
             f"native pot revision is missing or regressed below durable execution floor {floor}"

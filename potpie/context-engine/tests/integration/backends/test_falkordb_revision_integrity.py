@@ -88,6 +88,41 @@ def test_regressed_revision_is_caught_by_its_receipts_and_whole_pot_checks(
     assert snapshot(graph) == before
 
 
+def test_versions_reused_after_a_regression_stay_reported_once_writes_catch_up(
+    graph,
+):
+    # Writes check only their own receipt, so after the revision regresses to 1
+    # they reuse version 2. The floor check passes again once the revision is
+    # back at 2, so whole-pot checks must catch the reused version itself.
+    store, _, _ = _two_receipts(graph)
+    graph.query("MATCH (v:PotpieRevision {pot_id:'p'}) SET v.version=1")
+    third = batch("third")
+    store.mutation.compare_and_apply(
+        third,
+        expected_pot_id="p",
+        expected_version=1,
+        provenance_context=context(third, "m3", version=1, query=store.claim_query),
+    )
+    assert store.mutation.current_version("p") == 2
+    with pytest.raises(MutationPersistenceError, match="more than one"):
+        store.snapshot.export_data(pot_id="p")
+    (issue,) = store.analytics.integrity("p")
+    assert issue.startswith("receipts:")
+    assert "revision 2 was produced by more than one execution receipt" in issue
+
+
+def test_no_op_receipts_may_share_a_version(graph):
+    store, empty = backend(graph), MutationBatch()
+    for mutation_id in ("m1", "m2"):
+        store.mutation.compare_and_apply(
+            empty,
+            expected_pot_id="p",
+            expected_version=0,
+            provenance_context=context(empty, mutation_id),
+        )
+    assert store.analytics.integrity("p") == ()
+
+
 def test_modern_empty_receipt_requires_revision_even_when_floor_is_zero(graph):
     store, empty = backend(graph), MutationBatch()
     store.mutation.compare_and_apply(

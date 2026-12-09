@@ -280,7 +280,7 @@ its `Entity` label, when a `record_id` or `uuid` the batch supplies for a new en
 owned by any other entity or claim, or when a new claim's identity is another entity's or
 claim's `record_id` or `uuid`. Whole-pot checks (duplicated entity keys or record
 identities, entities missing their `Entity` label, malformed or duplicated receipts, a
-revision below its receipts) run in `potpie doctor` (`pot_integrity`) and `graph repair` (a
+revision below its receipts, two receipts that produced the same revision) run in `potpie doctor` (`pot_integrity`) and `graph repair` (a
 `pot_integrity` finding). Snapshot export checks only receipts, the revision, and duplicated
 entity keys or claim identities among the records it exports. It does not check entity
 `record_id` or `uuid` uniqueness, and it leaves out entities without the `Entity` label, so
