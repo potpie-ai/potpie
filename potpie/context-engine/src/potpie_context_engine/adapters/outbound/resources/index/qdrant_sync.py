@@ -21,6 +21,9 @@ from typing import Any, Iterator, Sequence
 
 from .qdrant_store import QdrantError
 
+EMBEDDED = "embedded"
+"""The destination of embedded Qdrant Edge; a service is named by its URL."""
+
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS qdrant_windows(
         window_id INTEGER PRIMARY KEY REFERENCES windows(id) ON DELETE CASCADE,
@@ -35,6 +38,10 @@ _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS qdrant_deletes(
         point_id TEXT PRIMARY KEY, collection TEXT NOT NULL, pot_id TEXT NOT NULL,
         completed INTEGER NOT NULL DEFAULT 0)""",
+    # The store each collection was published to. A tombstone can only be
+    # acknowledged by the store that holds its vector.
+    """CREATE TABLE IF NOT EXISTS qdrant_collections(
+        collection TEXT PRIMARY KEY, destination TEXT NOT NULL)""",
     """CREATE TRIGGER IF NOT EXISTS qdrant_window_insert AFTER INSERT ON windows
         BEGIN INSERT INTO qdrant_windows(window_id,token)
         VALUES(NEW.id,lower(hex(randomblob(16)))); END""",
@@ -110,6 +117,20 @@ def collection_name(
     return f"potpie_resources_{namespace}_{digest}"
 
 
+def _owned_by(destination: str) -> tuple[str, list[Any]]:
+    """Restrict ``qdrant_deletes`` to collections held by ``destination``.
+
+    Collections recorded before destinations were tracked could only live in a
+    service, so any service destination takes them.
+    """
+    clause = (
+        "collection IN (SELECT collection FROM qdrant_collections WHERE destination=?)"
+    )
+    if destination != EMBEDDED:
+        clause += " OR collection NOT IN (SELECT collection FROM qdrant_collections)"
+    return f"({clause})", [destination]
+
+
 def pack_vector(values: Sequence[float]) -> bytes:
     """Keep the existing SQLite float32 representation for offline recovery."""
     return array("f", [float(value) for value in values]).tobytes()
@@ -139,6 +160,7 @@ def prepare_points(
     conn: sqlite3.Connection,
     *,
     collection: str,
+    destination: str,
     model: str,
     dimensions: int,
     pot_id: str | None,
@@ -153,6 +175,11 @@ def prepare_points(
     with write_transaction(conn):
         if not model_matches(conn, model, dimensions):
             raise QdrantError("resource embedder changed; reopen the index")
+        conn.execute(
+            "INSERT OR IGNORE INTO qdrant_collections(collection,destination) "
+            "VALUES(?,?)",
+            (collection, destination),
+        )
         rows = conn.execute(
             "SELECT w.id,w.pot_id,w.embedding FROM windows w "
             "JOIN qdrant_windows i ON i.window_id=w.id "
@@ -239,14 +266,28 @@ def publish(
 
 
 def delete_pending(
-    conn: sqlite3.Connection, transport: Any, *, pot_id: str | None, size: int
+    conn: sqlite3.Connection,
+    transport: Any,
+    *,
+    destination: str,
+    pot_id: str | None,
+    size: int,
 ) -> int:
+    """Delete tombstones held by ``destination``; others wait for their store.
+
+    ``transport`` must be ``destination``'s store: a store without the
+    collection reports success, so sending another store's tombstone here
+    would acknowledge a deletion that never happened.
+    """
+    owned, params = _owned_by(destination)
     scope = " AND pot_id=?" if pot_id else ""
-    params: list[Any] = [pot_id] if pot_id else []
+    if pot_id:
+        params.append(pot_id)
     params.append(size)
     with write_transaction(conn):
         rows = conn.execute(
-            "SELECT * FROM qdrant_deletes WHERE completed=0"
+            "SELECT * FROM qdrant_deletes WHERE completed=0 AND "
+            + owned
             + scope
             + " ORDER BY rowid LIMIT ?",
             params,
@@ -289,13 +330,29 @@ def pending_window_count(
     )
 
 
+def pending_delete_count(
+    conn: sqlite3.Connection, *, destination: str, pot_id: str | None
+) -> int:
+    """Deletions ``destination`` can process; other stores' wait uncounted."""
+    owned, params = _owned_by(destination)
+    if pot_id:
+        params.append(pot_id)
+    return int(
+        conn.execute(
+            "SELECT COUNT(*) FROM qdrant_deletes WHERE completed=0 AND "
+            + owned
+            + (" AND pot_id=?" if pot_id else ""),
+            params,
+        ).fetchone()[0]
+    )
+
+
 def pending_count(
-    conn: sqlite3.Connection, *, collection: str, pot_id: str | None
+    conn: sqlite3.Connection,
+    *,
+    collection: str,
+    destination: str,
+    pot_id: str | None,
 ) -> int:
     windows = pending_window_count(conn, collection=collection, pot_id=pot_id)
-    deletes = conn.execute(
-        "SELECT COUNT(*) FROM qdrant_deletes WHERE completed=0"
-        + (" AND pot_id=?" if pot_id else ""),
-        (pot_id,) if pot_id else (),
-    ).fetchone()[0]
-    return windows + int(deletes)
+    return windows + pending_delete_count(conn, destination=destination, pot_id=pot_id)

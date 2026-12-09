@@ -19,6 +19,7 @@ from __future__ import annotations
 import math
 import os
 import shutil
+import stat
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -80,6 +81,23 @@ def _lock(path: Path) -> int:
     return descriptor
 
 
+def _has_config(path: Path) -> bool:
+    """Whether a shard exists at ``path``; unreadable storage is a store failure.
+
+    An unreadable shard directory must leave lexical search and status working,
+    so its ``OSError`` becomes a ``QdrantError`` instead of escaping. ``stat``
+    distinguishes it from absence, which ``Path.is_file`` may not.
+    """
+    try:
+        return stat.S_ISREG(os.stat(path / _CONFIG_FILE).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise QdrantError(
+            f"embedded Qdrant storage cannot be read ({exc.strerror})"
+        ) from None
+
+
 def _unlock(descriptor: int) -> None:
     try:
         if fcntl is not None:
@@ -130,7 +148,7 @@ class QdrantEmbedded:
     def _shard(self, held: _Shards, name: str) -> Any | None:
         """The open shard, loading it from disk; ``None`` when it does not exist."""
         shard = held.shards.get(name)
-        if shard is None and (self._path(name) / _CONFIG_FILE).is_file():
+        if shard is None and _has_config(self._path(name)):
             shard = _call(_edge().EdgeShard.load, str(self._path(name)))
             held.shards[name] = shard
         return shard
@@ -149,11 +167,22 @@ class QdrantEmbedded:
         ):
             raise QdrantError("Qdrant vector dimensions must be a positive integer")
         held = self._acquire()
+        path = self._path(name)
+        with held.mutex:
+            if name in held.shards:
+                return False
+            missing = not _has_config(path)
+        if missing and on_missing is not None:
+            # on_missing writes SQLite. Run it outside the shard mutex: cleanup
+            # holds the SQLite writer lock while it waits for this mutex, so
+            # every caller must take SQLite first. If another index creates the
+            # shard meanwhile, it is loaded below and the extra republish
+            # obligation costs only a redundant upsert.
+            on_missing()
         with held.mutex:
             if name in held.shards:
                 return False
             edge = _edge()
-            path = self._path(name)
             config = edge.EdgeConfig(
                 vectors=edge.EdgeVectorParams(
                     size=dimensions, distance=edge.Distance.Cosine
@@ -163,12 +192,10 @@ class QdrantEmbedded:
                 # 0.21s instead of 0.68s for 12k 384-d points.
                 optimizers=edge.EdgeOptimizersConfig(indexing_threshold=0),
             )
-            if (path / _CONFIG_FILE).is_file():
+            if _has_config(path):
                 # Passing the config makes Edge reject other dimensions/distance.
                 held.shards[name] = _call(edge.EdgeShard.load, str(path), config)
                 return False
-            if on_missing is not None:
-                on_missing()
             # A crash during create can leave segments without a config; the
             # republication obligation is already durable, so start clean.
             shutil.rmtree(path, ignore_errors=True)

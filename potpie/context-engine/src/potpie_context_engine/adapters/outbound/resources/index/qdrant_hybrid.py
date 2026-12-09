@@ -97,18 +97,23 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             return False
         with self._lock:
             return bool(
-                conn.execute(
-                    "SELECT EXISTS(SELECT 1 FROM qdrant_points) OR "
-                    "EXISTS(SELECT 1 FROM qdrant_deletes WHERE completed=0)"
-                ).fetchone()[0]
+                conn.execute("SELECT EXISTS(SELECT 1 FROM qdrant_points)").fetchone()[0]
+            ) or bool(
+                sync.pending_delete_count(
+                    conn, destination=self.destination, pot_id=None
+                )
             )
+
+    @property
+    def destination(self) -> str:
+        """The active store: ``embedded`` or the service URL."""
+        return self.qdrant_url.rstrip("/") if self.qdrant_url else sync.EMBEDDED
 
     @property
     def collection(self) -> str:
         name, dimensions = self._embedder_identity()
-        destination = self.qdrant_url.rstrip("/") if self.qdrant_url else "embedded"
         return sync.collection_name(
-            self._namespace, name or "none", dimensions or 0, destination
+            self._namespace, name or "none", dimensions or 0, self.destination
         )
 
     def _client(self) -> QdrantStore:
@@ -420,13 +425,18 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
         if self.embedder is None:
             # Removing a document must remove its remote projection even after
             # embedding has been disabled. No health probe/collection creation is
-            # necessary: each durable tombstone already names its collection.
+            # necessary: each durable tombstone already names its collection and,
+            # through it, the store that must confirm the removal.
             error = None
             if conn is not None and budget > 0:
                 try:
                     with self._lock:
                         processed += sync.delete_pending(
-                            conn, self._client(), pot_id=pot_id, size=budget
+                            conn,
+                            self._client(),
+                            destination=self.destination,
+                            pot_id=pot_id,
+                            size=budget,
                         )
                 except QdrantError as exc:
                     error = self._failed(exc)
@@ -447,7 +457,11 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                 # starve embedding or make a pass run indefinitely.
                 with self._lock:
                     processed += sync.delete_pending(
-                        conn, self._client(), pot_id=pot_id, size=budget
+                        conn,
+                        self._client(),
+                        destination=self.destination,
+                        pot_id=pot_id,
+                        size=budget,
                     )
                 attempted = after_id = 0
                 while attempted < budget:
@@ -479,6 +493,7 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                         sync.prepare_points(
                             conn,
                             collection=self.collection,
+                            destination=self.destination,
                             model=name,
                             dimensions=dimensions,
                             pot_id=pot_id,
@@ -548,14 +563,15 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             return 0
         with self._lock:
             if self.embedder is None:
-                return int(
-                    conn.execute(
-                        "SELECT COUNT(*) FROM qdrant_deletes WHERE completed=0"
-                        + (" AND pot_id=?" if pot_id else ""),
-                        (pot_id,) if pot_id else (),
-                    ).fetchone()[0]
+                return sync.pending_delete_count(
+                    conn, destination=self.destination, pot_id=pot_id
                 )
-            return sync.pending_count(conn, collection=self.collection, pot_id=pot_id)
+            return sync.pending_count(
+                conn,
+                collection=self.collection,
+                destination=self.destination,
+                pot_id=pot_id,
+            )
 
     def status(self, *, pot_id: str | None = None) -> ResourceIndexStatus:
         report = SqliteFtsResourceIndex.status(self, pot_id=pot_id)
