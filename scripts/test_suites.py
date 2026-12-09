@@ -215,6 +215,8 @@ def main() -> None:
             args.suite == "engine"
             and args.profile == "local"
             and os.environ.get("POTPIE_JOURNAL_CRASH_CONTAINER")
+            # Crash cases are restart tier; other tiers already exclude them.
+            and args.tier in (None, "restart")
         ):
             # These cases kill and restart one shared container, so parallel
             # workers would interrupt each other. Run them alone afterwards.
