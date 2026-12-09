@@ -196,7 +196,11 @@ class LocalSqliteGraphPlanStore:
 
     def _open(self, conn: sqlite3.Connection) -> None:
         """Create the schema and import the JSON store, once per store file."""
+        # Outlives the database's contents, so an emptied store is refused
+        # instead of starting over and reusing permanent idempotency keys.
+        marker = self._path.with_name(f"{self._path.name}.initialized")
         if conn.execute("PRAGMA user_version").fetchone()[0] == _SCHEMA_VERSION:
+            marker.touch(mode=0o600)
             return
         # The JSON store's lock serializes first opens across processes, since
         # SQLite fails rather than waits when two switch to WAL at once, and it
@@ -205,19 +209,21 @@ class LocalSqliteGraphPlanStore:
         with locked_json_store(self._legacy_path):
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version == _SCHEMA_VERSION:
+                marker.touch(mode=0o600)
                 return
             if version != 0:
                 raise MutationPersistenceError(
                     f"unsupported graph plan store schema {version}: {self._path}"
                 )
             archive = self._legacy_path.with_name("graph_plans.json.migrated")
-            if archive.exists():
-                # The archive may predate later plans, so it is not imported.
-                raise MutationPersistenceError(
-                    f"graph plan store is empty, but {archive.name} shows its "
-                    f"plans were imported into it: restore {self._path} from a "
-                    "backup, or move the archive aside to start an empty store"
-                )
+            for evidence in (archive, marker):
+                if evidence.exists():
+                    # An archive may predate later plans, so it is not imported.
+                    raise MutationPersistenceError(
+                        f"graph plan store is empty, but {evidence.name} shows "
+                        f"it held plans: restore {self._path} from a backup, or "
+                        f"move {evidence.name} aside to start an empty store"
+                    )
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("BEGIN IMMEDIATE")
             # executescript would commit the open transaction first.
@@ -228,6 +234,7 @@ class LocalSqliteGraphPlanStore:
                 _upsert(conn, record)
             conn.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
             conn.execute("COMMIT")
+            marker.touch(mode=0o600)
             if self._legacy_path.exists():
                 self._legacy_path.replace(
                     self._legacy_path.with_name("graph_plans.json.migrated")

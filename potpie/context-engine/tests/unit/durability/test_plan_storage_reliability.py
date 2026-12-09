@@ -407,3 +407,20 @@ def test_emptied_store_next_to_the_import_archive_is_refused(tmp_path):
     archive = tmp_path / "graph_plans.json.migrated"
     assert json.loads(archive.read_text()) == legacy
     assert not (tmp_path / "graph_plans.json").exists()
+
+
+def test_emptied_native_store_is_refused(tmp_path):
+    database = tmp_path / "graph_plans.sqlite"
+    # A first open interrupted before its schema committed leaves an empty
+    # file, and the next open still creates the store.
+    database.write_bytes(b"")
+    store = LocalSqliteGraphPlanStore(tmp_path)
+    assert _proposal(store) is not None
+    database.write_bytes(b"")
+    for sidecar in ("graph_plans.sqlite-wal", "graph_plans.sqlite-shm"):
+        (tmp_path / sidecar).unlink(missing_ok=True)
+    with pytest.raises(MutationPersistenceError, match="initialized"):
+        LocalSqliteGraphPlanStore(tmp_path).get_reservation(
+            pot_id="p", idempotency_key="reserved"
+        )
+    assert database.read_bytes() == b""
