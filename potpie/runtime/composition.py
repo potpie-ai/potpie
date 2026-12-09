@@ -28,7 +28,7 @@ from potpie_context_engine.adapters.outbound.graph.inbox_stores import (
     LocalJsonGraphInboxStore,
 )
 from potpie_context_engine.adapters.outbound.graph.plan_stores import (
-    LocalJsonGraphPlanStore,
+    LocalSqliteGraphPlanStore,
 )
 from potpie_context_engine.adapters.outbound.resources import LocalResourceStore
 from potpie_context_engine.adapters.outbound.resources.index import (
@@ -222,7 +222,7 @@ def build_local_runtime(
             definition = _configured_definition(config)
         graph_runtime = build_graph_runtime(
             selected_backend,
-            LocalJsonGraphPlanStore(),
+            LocalSqliteGraphPlanStore(),
             LocalJsonGraphInboxStore(),
             definition,
             reconciliation_config=reconciliation,

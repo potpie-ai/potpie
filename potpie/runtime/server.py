@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
-import secrets
 import signal
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -34,7 +33,7 @@ from potpie.runtime.operations import operation_catalog_fingerprint
 from potpie.runtime.ownership import RuntimeOwnershipLock
 from potpie.runtime.protocol import DaemonBuild, EngineOperationRequest
 from potpie.runtime.resource_manager import AuthenticatedActor
-from potpie.runtime.transport import RuntimeEndpoint
+from potpie.runtime.transport import RuntimeEndpoint, generate_bearer_token
 from potpie_context_engine import Failure
 
 
@@ -71,12 +70,6 @@ def _catalog_fingerprint() -> str:
     """This build's catalog fingerprint, looked up when it is needed."""
 
     return operation_catalog_fingerprint()
-
-
-def generate_bearer_token() -> str:
-    """Generate one 256-bit local bearer secret for a daemon boot."""
-
-    return secrets.token_urlsafe(32)
 
 
 class CanonicalDaemonRuntime:

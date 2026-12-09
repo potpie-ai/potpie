@@ -268,8 +268,29 @@ receipt. Skills always commit with `--verify`.
 `GraphMutationPlanStatus` (`domain/graph_plans.py`): `validated`, `invalid`, `conflict`,
 `review_required`, `approved`, `committed`, `expired`, `abandoned`, `error`.
 `TERMINAL_PLAN_STATUSES` blocks re-commit. Plans persist in
-`adapters/outbound/graph/plan_stores/local_json.py` (`~/.potpie/graph_plans.json`, atomic
-tmp-replace, keyed pot → plan_id).
+`adapters/outbound/graph/plan_stores/local_sqlite.py` (`~/.potpie/graph_plans.sqlite`, one
+row per plan keyed by pot and plan_id, with a unique permanent idempotency reservation per
+pot). Its first open imports a former `graph_plans.json` and renames that file to
+`graph_plans.json.migrated`.
+
+On FalkorDB and FalkorDB Lite, writes check only the records they touch: the entities a
+batch upserts, the claims it reads as candidates, and its own receipt. A few lookups still
+cover the whole pot. A write is refused when a new entity key is held by a node that lost
+its `Entity` label, when a `record_id` or `uuid` the batch supplies for a new entity is
+owned by any other entity or claim, or when a new claim's identity is another entity's or
+claim's `record_id` or `uuid`. The `Entity` label lookup cannot use an index: when a batch
+creates a new entity key, the write scans every node in the graph, across all pots, so that
+write's cost still grows with the graph (about 1 ms at 10k nodes and 13 ms at 150k on
+FalkorDB Lite). Writes that only update existing keys skip it. The direct entity writer
+refuses the same case. Whole-pot checks (duplicated entity keys or record
+identities, entities missing their `Entity` label, malformed or duplicated receipts, a
+revision below its receipts, two receipts that produced the same revision) run in `potpie doctor` (`pot_integrity`) and `graph repair` (a
+`pot_integrity` finding). Snapshot export checks only receipts, the revision, and duplicated
+entity keys or claim identities among the records it exports. It does not check entity
+`record_id` or `uuid` uniqueness, and it leaves out entities without the `Entity` label, so
+a successful export does not show that a pot is intact. On these backends a pot whose revision node is missing while any receipt exists
+still refuses every write. Neo4j writes still check the whole pot, so on Neo4j `potpie
+doctor` reports `pot_integrity` as unsupported.
 
 ### 5.2 Optimistic concurrency and receipts
 

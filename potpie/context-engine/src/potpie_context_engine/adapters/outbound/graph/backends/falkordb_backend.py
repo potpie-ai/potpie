@@ -449,7 +449,9 @@ class FalkorDBGraphBackend:
     def __post_init__(self) -> None:
         if self.force_mode is not None:
             self.settings = _FalkorDBModeSettings(self.settings, self.force_mode)
-        provider = self.graph_provider or FalkorDBGraphProvider(self.settings)
+        provider = self.graph_provider or FalkorDBGraphProvider(
+            self.settings, ensure_indexes=True
+        )
         writer = self.writer or FalkorDBGraphWriter(
             self.settings,
             graph_provider=provider,

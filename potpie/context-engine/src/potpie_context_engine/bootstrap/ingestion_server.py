@@ -33,7 +33,7 @@ from potpie_context_engine.adapters.outbound.graph.inbox_stores import (
     LocalJsonGraphInboxStore,
 )
 from potpie_context_engine.adapters.outbound.graph.plan_stores import (
-    LocalJsonGraphPlanStore,
+    LocalSqliteGraphPlanStore,
 )
 from potpie_context_engine.adapters.outbound.reconciliation.context_graph_tools import (
     ContextGraphReconciliationTools,
@@ -281,7 +281,7 @@ def build_ingestion_server(
     backend = build_backend(backend_kind, settings=s)
     graph_runtime = build_graph_runtime(
         backend,
-        LocalJsonGraphPlanStore(),
+        LocalSqliteGraphPlanStore(),
         LocalJsonGraphInboxStore(),
         reconciliation_config=reconciliation,
     )

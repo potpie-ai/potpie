@@ -7576,22 +7576,22 @@
     {
       "old": "unit/test_graph_workbench_plans.py::test_local_json_plan_store_compare_and_set_is_process_safe",
       "status": "retained",
-      "new": "unit/mutations/test_graph_workbench_plans.py::test_local_json_plan_store_compare_and_set_is_process_safe"
+      "new": "unit/mutations/test_graph_workbench_plans.py::test_local_sqlite_plan_store_compare_and_set_is_process_safe"
     },
     {
       "old": "unit/test_graph_workbench_plans.py::test_local_json_plan_store_lists_history_records",
       "status": "retained",
-      "new": "unit/mutations/test_graph_workbench_plans.py::test_local_json_plan_store_lists_history_records"
+      "new": "unit/mutations/test_graph_workbench_plans.py::test_local_sqlite_plan_store_lists_history_records"
     },
     {
       "old": "unit/test_graph_workbench_plans.py::test_local_json_plan_store_rejects_a_stale_state_transition",
       "status": "retained",
-      "new": "unit/mutations/test_graph_workbench_plans.py::test_local_json_plan_store_rejects_a_stale_state_transition"
+      "new": "unit/mutations/test_graph_workbench_plans.py::test_local_sqlite_plan_store_rejects_a_stale_state_transition"
     },
     {
       "old": "unit/test_graph_workbench_plans.py::test_local_json_plan_store_round_trips_lowered_plan",
       "status": "retained",
-      "new": "unit/mutations/test_graph_workbench_plans.py::test_local_json_plan_store_round_trips_lowered_plan"
+      "new": "unit/mutations/test_graph_workbench_plans.py::test_local_sqlite_plan_store_round_trips_lowered_plan"
     },
     {
       "old": "unit/test_graph_workbench_plans.py::test_medium_risk_plan_requires_approval_before_commit",

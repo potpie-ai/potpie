@@ -328,3 +328,38 @@ def test_graph_capability_failures_come_from_the_executing_backend(
     assert f"graph.neo4j.{capability}.{method}" in emitted["error"]["message"]
     assert emitted["recommended_next_action"]
     assert backend.accessed_ports == []
+
+
+def test_graph_repair_human_output_shows_each_finding_action() -> None:
+    from potpie_context_engine.core.ports.graph.analytics import (
+        RepairFinding,
+        RepairReport,
+    )
+
+    class _Findings:
+        def repair(self, pot_id, *, targets):
+            finding = RepairFinding(
+                target="pot_integrity",
+                count=1,
+                samples=("receipts: damaged",),
+                detail="1 pot integrity issue(s): receipts: damaged",
+                recommended_next_action="Copy the FalkorDB data first.",
+            )
+            return RepairReport(
+                pot_id=pot_id,
+                targets=tuple(targets),
+                repaired={},
+                detail=finding.detail,
+                findings=(finding,),
+            )
+
+    backend = _Backend()
+    backend.analytics = _Findings()
+    _common.set_runtime(_Host(_Graph(), backend=backend))
+
+    result = CliRunner().invoke(
+        graph.graph_app, ["repair", "--entity-summaries", "--yes"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "pot_integrity: Copy the FalkorDB data first." in result.output

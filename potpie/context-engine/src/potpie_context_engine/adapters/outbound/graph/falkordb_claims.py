@@ -156,17 +156,23 @@ def _validate_write_identities(graph, pipe, pot_id, writes, existing, entity_ups
 
     identities = [item["record_id"] for item in writes]
     params = {"pot": pot_id, "identities": identities}
+    # A record can own an identity through its uuid alias while keeping a
+    # different record_id, so both aliases are matched and compared.
     rows = _read(
         graph,
         pipe,
         "MATCH ()-[r:RELATES_TO {group_id:$pot}]->() "
-        "WHERE coalesce(r.record_id,r.uuid) IN $identities "
-        "RETURN coalesce(r.record_id,r.uuid),count(r)",
+        "WHERE r.record_id IN $identities OR r.uuid IN $identities "
+        "RETURN id(r),r.record_id,r.uuid",
         params,
     )
-    counts = dict(rows)
+    owners: dict[str, set[int]] = {}
+    for locator, *aliases in rows:
+        for alias in aliases:
+            owners.setdefault(alias, set()).add(locator)
     if any(
-        counts.get(identity, 0) != int(identity in existing) for identity in identities
+        len(owners.get(identity, ())) != int(identity in existing)
+        for identity in identities
     ):
         raise ClaimLifecycleConflict(
             "missing or ambiguous native claim record identity"
@@ -188,8 +194,9 @@ def _validate_write_identities(graph, pipe, pot_id, writes, existing, entity_ups
         else:
             staged.append((item.entity_key, dict(item.properties)))
     if any(
-        (props.get("record_id") or props.get("uuid")) in identities
+        props.get(name) in identities
         for _, props in staged
+        for name in ("record_id", "uuid")
     ):
         raise ClaimLifecycleConflict(
             "claim incarnation collides with an entity identity"
