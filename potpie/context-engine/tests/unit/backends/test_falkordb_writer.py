@@ -208,7 +208,7 @@ async def test_ensure_indexes_best_effort_swallows_errors() -> None:
     w = FalkorDBGraphWriter(_FakeSettings(), graph=graph)
     # Even though every CREATE INDEX raises, ensure_indexes must not propagate.
     assert await w.ensure_indexes() is True
-    assert sum("CREATE INDEX" in q for q, _ in graph.queries) == 5
+    assert sum("CREATE INDEX" in q for q, _ in graph.queries) == 9
 
 
 async def test_ensure_indexes_uses_unnamed_form() -> None:
@@ -782,6 +782,6 @@ def test_backend_graph_provider_creates_range_indexes_on_open(monkeypatch) -> No
     assert provider() is graph
     index_qs = [q for q, _ in graph.queries if "CREATE" in q and "INDEX" in q]
     # Once per process, receipts included, and never the vector index.
-    assert len(index_qs) == 5
+    assert len(index_qs) == 9
     assert any("PotpieMutationReceipt" in q for q in index_qs)
     assert not any("VECTOR" in q for q in index_qs)

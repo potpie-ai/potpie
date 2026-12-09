@@ -153,11 +153,21 @@ def _refuse_unlabeled_keys(graph, pipe, plan, staged, *, pot_id):
         )
 
 
+# The same ownership check by range index, cheap enough for every new entity.
+_INDEXED_OWNERS = tuple(
+    f"MATCH {pattern} WHERE {var}.{name} IN $ids AND {var}.group_id = $pot "
+    f"RETURN count({var})"
+    for pattern, var in (("(e:Entity)", "e"), ("()-[r:RELATES_TO]->()", "r"))
+    for name in ("record_id", "uuid")
+)
+
+
 def _refuse_owned_identities(graph, pipe, plan, staged, *, pot_id):
     """A new entity cannot take an identity another record in the pot owns.
 
-    Identities the write generates derive from its mutation ID, which receipts
-    keep unique, so only identities the batch supplies are looked up.
+    Identities the batch supplies are matched under any label and edge type.
+    Generated identities are checked after resolution by
+    :func:`_refuse_indexed_owners`.
     """
     supplied = sorted(
         {
@@ -176,6 +186,28 @@ def _refuse_owned_identities(graph, pipe, plan, staged, *, pot_id):
             raise ValueError("physical identity is shared by multiple records")
 
 
+def _refuse_indexed_owners(graph, pipe, plan, new_keys, *, pot_id):
+    """Check every new entity's final identities, generated ones included.
+
+    A generated identity is a uuid5 of the pot, mutation and key, so an earlier
+    batch could have supplied the same value for another record.
+    """
+    ids = sorted(
+        {
+            item.properties[name]
+            for item in plan.entity_upserts
+            if item.entity_key in new_keys
+            for name in ("record_id", "uuid")
+        }
+    )
+    if not ids:
+        return
+    params = {"pot": pot_id, "ids": ids}
+    for query in _INDEXED_OWNERS:
+        if _read(graph, pipe, query, params)[0][0]:
+            raise ValueError("physical identity is shared by multiple records")
+
+
 def prepare_entities(graph, pipe, plan, *, pot_id, mutation_id):
     """Resolve the identities of the entities a batch upserts.
 
@@ -185,6 +217,7 @@ def prepare_entities(graph, pipe, plan, *, pot_id, mutation_id):
     records = touched_entities(graph, pipe, plan, pot_id=pot_id)
     validate_alias_ownership(tuple(records))
     staged = {record.key: record for record in records if record.kind == "entity"}
+    new_keys = {item.entity_key for item in plan.entity_upserts} - staged.keys()
     _refuse_unlabeled_keys(graph, pipe, plan, staged, pot_id=pot_id)
     _refuse_owned_identities(graph, pipe, plan, staged, pot_id=pot_id)
     counts = Counter(record.key for record in records if record.kind == "entity")
@@ -207,6 +240,7 @@ def prepare_entities(graph, pipe, plan, *, pot_id, mutation_id):
                 pot_id, "entity", item.entity_key, properties, labels=tuple(item.labels)
             )
         )
+    _refuse_indexed_owners(graph, pipe, plan, new_keys, pot_id=pot_id)
     return records
 
 
