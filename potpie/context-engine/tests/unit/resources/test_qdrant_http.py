@@ -55,6 +55,18 @@ def test_existing_collection_validates_without_mutation(make_transport):
     assert set(request.extensions["timeout"].values()) == {1.5}
 
 
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "[::1]"])
+def test_loopback_connection_budget_does_not_shorten_live_reads(host):
+    def handle(request):
+        budgets = request.extensions["timeout"]
+        assert 0 < budgets["connect"] < 0.5
+        assert budgets["read"] == 5
+        return collection()
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        QdrantHttp(f"http://{host}:6333", client=client).ensure_collection("docs", 3)
+
+
 @pytest.mark.parametrize("create_status", [200, 409])
 def test_missing_collection_creates_and_verifies_even_after_race(
     make_transport, create_status
