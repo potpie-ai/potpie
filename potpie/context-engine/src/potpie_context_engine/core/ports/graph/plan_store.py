@@ -48,8 +48,15 @@ class GraphPlanStorePort(Protocol):
         since: datetime | None = None,
         until: datetime | None = None,
         limit: int | None = None,
+        older_than: tuple[datetime, str] | None = None,
     ) -> tuple[GraphMutationPlanRecord, ...]:
-        """Return plan records for history and operator inspection."""
+        """Return plan records for history and operator inspection.
+
+        Newest first by commit time, or creation time before a commit; plans
+        with the same time list by plan ID, highest first. ``older_than`` is a
+        ``(time, plan_id)`` position in that order: only plans after it are
+        returned, so a scan can resume past plans that share a time.
+        """
         ...
 
 
@@ -85,6 +92,7 @@ class AsyncGraphPlanStorePort(Protocol):
         since: datetime | None = None,
         until: datetime | None = None,
         limit: int | None = None,
+        older_than: tuple[datetime, str] | None = None,
     ) -> tuple[GraphMutationPlanRecord, ...]: ...
 
 

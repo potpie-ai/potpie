@@ -11,6 +11,9 @@ from potpie_context_engine.adapters.outbound.graph.local_commit_mirror import (
 from potpie_context_engine.adapters.outbound.graph.local_rollback_previews import (
     LocalRollbackPreviews,
 )
+from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+    LocalSqliteGraphPlanStore,
+)
 from potpie_context_engine.core.graph_journal import CommitReceipt, journal_json
 from potpie_context_engine.core.graph_plans import GraphMutationPlanRecord
 from potpie_context_engine.core.ports.claim_query import (
@@ -44,7 +47,7 @@ async def _allow(pot_id: str, access: str) -> None:
 class _Host:
     """The embedding host's answers for the running request."""
 
-    def __init__(self, commit_mirror=None) -> None:
+    def __init__(self, commit_mirror=None, plan_store=None) -> None:
         self.source: str | None = None
         self.source_id: int | None = None
         # ``None`` from both: the read is not filtered.
@@ -52,7 +55,7 @@ class _Host:
         self.allowed_ids: list[int] | None = None
         self.stores = stores = (
             build_test_backend(),
-            InMemoryGraphPlanStore(),
+            plan_store or InMemoryGraphPlanStore(),
             InMemoryGraphInboxStore(),
         )
         self.runtime = build_graph_runtime(
@@ -890,7 +893,9 @@ def test_plan_history_says_when_its_scan_stops_and_where_to_continue():
     # One more hidden plan moves it past the scan.
     hide_newer(999, 1000)
     stopped = history()
-    resumed = history(until=stopped.next_until)
+    resumed = history(
+        until=stopped.next_until, until_plan_id=stopped.next_until_plan_id
+    )
 
     assert [entry.plan_id for entry in last.entries] == [visible.plan_id]
     assert last.next_until is None and last.warnings == ()
@@ -898,6 +903,49 @@ def test_plan_history_says_when_its_scan_stops_and_where_to_continue():
     assert stopped.warnings and "no graph history matched" not in str(stopped.to_dict())
     assert stopped.to_dict()["next_until"] == stopped.next_until.isoformat()
     assert [entry.plan_id for entry in resumed.entries] == [visible.plan_id]
+
+
+@pytest.mark.parametrize("store", ["memory", "sqlite"])
+def test_plan_history_continues_past_hidden_plans_that_share_a_time(tmp_path, store):
+    plans = (
+        LocalSqliteGraphPlanStore(tmp_path)
+        if store == "sqlite"
+        else InMemoryGraphPlanStore()
+    )
+    host = _Host(plan_store=plans)
+    host.write(REPO_B, "service:b")
+    visible = plans.list(pot_id=POT)[0]
+    host.allowed = [REPO_B]
+    # More hidden plans than one scan reads, all newer than the visible plan
+    # and all at the same time.
+    tied = visible.committed_at + timedelta(seconds=1)
+    for n in range(1200):
+        plans.save(
+            replace(
+                visible,
+                plan_id=f"mutation-plan:hidden-{n:04d}",
+                source_repository=REPO_A,
+                created_at=tied,
+                committed_at=tied,
+            )
+        )
+
+    pages, cursor = [], {}
+    for _ in range(3):
+        page = host.runtime.history(pot_id=POT, limit=1, include_claims=False, **cursor)
+        pages.append(page)
+        if page.next_until is None:
+            break
+        assert page.entries == () and page.next_until == tied
+        cursor = {
+            "until": page.next_until,
+            "until_plan_id": page.next_until_plan_id,
+        }
+
+    # The first page stops inside the tie; the next one reads past it.
+    assert len(pages) == 2
+    assert pages[0].to_dict()["next_until_plan_id"] == "mutation-plan:hidden-0200"
+    assert [entry.plan_id for entry in pages[1].entries] == [visible.plan_id]
 
 
 def test_a_commit_with_no_changes_is_left_out_when_a_read_filters():

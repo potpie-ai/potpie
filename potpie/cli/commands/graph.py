@@ -1969,6 +1969,9 @@ def graph_history(
     mutation: str = typer.Option(None, "--mutation"),
     since: str = typer.Option(None, "--since"),
     until: str = typer.Option(None, "--until"),
+    until_plan: str = typer.Option(
+        None, "--until-plan", help="Continue after this plan (next_until_plan_id)."
+    ),
     limit: int = typer.Option(50, "--limit"),
     pot: str = typer.Option(None, "--pot"),
 ) -> None:
@@ -1988,6 +1991,7 @@ def graph_history(
                     mutation_id=mutation,
                     since=since_dt,
                     until=until_dt,
+                    until_plan_id=until_plan,
                     limit=limit,
                 )
             )

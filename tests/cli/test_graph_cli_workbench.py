@@ -503,6 +503,7 @@ def test_graph_history_plan_returns_envelope() -> None:
             "mutation_id": None,
             "since": None,
             "until": None,
+            "until_plan_id": None,
             "limit": 50,
             "include_claims": True,
         }

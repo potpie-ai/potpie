@@ -239,6 +239,9 @@ class HistoryRequest(EngineRequest):
     until: datetime | None = None
     limit: int = 50
     include_claims: bool = True
+    # With until, continues after this plan (a history result's
+    # next_until_plan_id).
+    until_plan_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

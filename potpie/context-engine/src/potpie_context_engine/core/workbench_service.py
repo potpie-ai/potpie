@@ -275,10 +275,15 @@ class GraphWorkbenchService(GraphCommitSurface):
         mutation_id: str | None = None,
         since: datetime | None = None,
         until: datetime | None = None,
+        until_plan_id: str | None = None,
         limit: int = 50,
         include_claims: bool = True,
     ) -> GraphHistoryResult:
-        """Return read-only plan and claim history for a bounded filter."""
+        """Return read-only plan and claim history for a bounded filter.
+
+        ``until_plan_id`` continues a stopped scan: with ``until``, it skips
+        the plans already read at that time (see ``next_until_plan_id``).
+        """
         request = GraphHistoryRequest(
             pot_id=pot_id,
             entity_key=_clean_str(entity_key),
@@ -292,6 +297,13 @@ class GraphWorkbenchService(GraphCommitSurface):
         )
         allowed = allowed_for_read(self.allowed_sources, pot_id)
         fetch = request.limit
+        until_plan_id = _clean_str(until_plan_id)
+        # Passed only when set, so a store without the argument still lists.
+        resume = (
+            {"older_than": (until, until_plan_id)}
+            if until is not None and until_plan_id
+            else {}
+        )
         while True:
             found = self.plan_store.list(
                 pot_id=pot_id,
@@ -300,6 +312,7 @@ class GraphWorkbenchService(GraphCommitSurface):
                 since=since,
                 until=until,
                 limit=fetch,
+                **resume,
             )
             records = tuple(
                 record
@@ -317,14 +330,16 @@ class GraphWorkbenchService(GraphCommitSurface):
             ):
                 break
             fetch = min(fetch * 4, _MAX_HISTORY_PLAN_SCAN)
-        # A short page that stopped at the bound may have more plans behind it.
-        next_until = (
-            found[-1].created_at
+        # A short page that stopped at the bound may have more plans behind it:
+        # continue from the last plan read, past others that share its time.
+        last = (
+            found[-1]
             if allowed is not None
             and len(records) < request.limit
             and len(found) >= fetch
             else None
         )
+        next_until = (last.committed_at or last.created_at) if last else None
         records = records[: request.limit]
         entries = [_history_entry_from_plan(record) for record in records]
 
@@ -345,7 +360,10 @@ class GraphWorkbenchService(GraphCommitSurface):
             warnings = (
                 f"history read stopped after {fetch} plans; older plans were not read",
             )
-            recommended = "Read older history with until set to next_until."
+            recommended = (
+                "Read older history with until set to next_until and "
+                "until_plan_id set to next_until_plan_id."
+            )
         elif not entries and unsupported:
             detail = "claim history is unavailable for the active backend"
             recommended = "Use graph status to inspect backend capabilities."
@@ -364,6 +382,7 @@ class GraphWorkbenchService(GraphCommitSurface):
             recommended_next_action=recommended,
             subgraph_versions=_subgraph_versions(self.backend, pot_id),
             next_until=next_until,
+            next_until_plan_id=last.plan_id if last else None,
         )
 
     def quality(
