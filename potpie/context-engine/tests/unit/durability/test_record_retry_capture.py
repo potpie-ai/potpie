@@ -10,8 +10,8 @@ from potpie_context_engine.core.ports.graph_service import GraphReadRequest
 from potpie_context_engine.adapters.outbound.graph.backends.embedded_backend import (
     EmbeddedGraphBackend,
 )
-from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-    LocalJsonGraphPlanStore,
+from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+    LocalSqliteGraphPlanStore,
 )
 from potpie_context_engine.application.services.graph_service import DefaultGraphService
 from potpie_context_engine.testing import build_test_graph_runtime
@@ -54,7 +54,7 @@ def test_retry_survives_runtime_and_backend_reconstruction(tmp_path):
     def open_runtime():
         return build_graph_runtime(
             EmbeddedGraphBackend(home=tmp_path / "graph"),
-            LocalJsonGraphPlanStore(home=tmp_path / "plans"),
+            LocalSqliteGraphPlanStore(home=tmp_path / "plans"),
         )
 
     first = open_runtime().record(request())

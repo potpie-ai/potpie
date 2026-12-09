@@ -109,7 +109,9 @@ def reset_pot(graph, pot_id: str, *, mutation_id: str | None = None) -> dict:
 
 def lookup_execution(graph, plan, *, expected_pot_id, mutation_id):
     fingerprint = mutation_batch_fingerprint(plan)
-    applied = read_revision(graph, expected_pot_id).execution(mutation_id, fingerprint)
+    applied = read_revision(graph, expected_pot_id, mutation_id=mutation_id).execution(
+        mutation_id, fingerprint
+    )
     return MutationExecutionLookup(
         MutationExecutionState.completed.value
         if applied is not None
@@ -296,7 +298,7 @@ def _apply_watched(
     pipe = transaction_client(graph).pipeline()
     try:
         pipe.watch(graph.name)
-        revision = read_revision(graph, expected_pot_id, pipe)
+        revision = read_revision(graph, expected_pot_id, pipe, mutation_id=mutation_id)
         current = revision.version if revision.version is not None else 0
         result = revision.execution(mutation_id, fingerprint)
         if result is not None:
@@ -394,8 +396,16 @@ def _apply_watched(
                 original_claims,
                 final_rows,
             )
+            from .falkordb_inventory import touched_claims
+
             validate_final_aliases(
-                inventory, plan, params["claim_writes"], pot_id=expected_pot_id
+                [
+                    *inventory,
+                    *touched_claims(original_claims, pot_id=expected_pot_id),
+                ],
+                plan,
+                params["claim_writes"],
+                pot_id=expected_pot_id,
             )
             params["journal_generated_event"] = (
                 plan.event_ref is None and provenance_context.source_event_id is None

@@ -101,6 +101,13 @@ _INDEX_STATEMENTS = (
     "CREATE INDEX FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.name)",
     "CREATE INDEX FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.invalid_at)",
     "CREATE INDEX FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.name, r.valid_at)",
+    # Writes look up only their own receipt.
+    "CREATE INDEX FOR (r:PotpieMutationReceipt) ON (r.pot_id, r.mutation_id)",
+    # Writes check a new entity's identities against existing owners.
+    "CREATE INDEX FOR (n:Entity) ON (n.record_id)",
+    "CREATE INDEX FOR (n:Entity) ON (n.uuid)",
+    "CREATE INDEX FOR ()-[r:RELATES_TO]-() ON (r.record_id)",
+    "CREATE INDEX FOR ()-[r:RELATES_TO]-() ON (r.uuid)",
 )
 
 # reset_pot batch size for the client-side delete loop.
@@ -113,6 +120,22 @@ def _index_statements(embedding_dim: int) -> tuple[str, ...]:
         "CREATE VECTOR INDEX FOR ()-[r:RELATES_TO]->() ON (r.fact_embedding) "
         f"OPTIONS {{dimension:{int(embedding_dim)}, similarityFunction:'cosine'}}",
     )
+
+
+def _create_index(graph: Any, stmt: str) -> None:
+    """Create one index, best-effort.
+
+    Re-running a statement fails with "already indexed", which is expected.
+    Any other failure leaves the lookups that need the index scanning instead,
+    so it is logged at warning.
+    """
+    try:
+        graph.query(stmt)
+    except Exception as exc:  # noqa: BLE001
+        if "already indexed" in str(exc).lower():
+            logger.debug("falkordb index exists (%s)", stmt)
+        else:
+            logger.warning("falkordb index not created (%s): %s", stmt, exc)
 
 
 def _records_from_result(result: Any) -> list[dict[str, Any]]:
@@ -609,13 +632,28 @@ class FalkorDBGraphProvider:
     a redis-server). Lazy so ``build_container`` never connects at wiring time.
     """
 
-    def __init__(self, settings: ContextEngineSettingsPort) -> None:
+    def __init__(
+        self,
+        settings: ContextEngineSettingsPort,
+        *,
+        ensure_indexes: bool = False,
+    ) -> None:
         self._settings = settings
         self._graph: Any | None = None
+        self._ensure_indexes = ensure_indexes
 
     def __call__(self) -> Any:
         if self._graph is None:
-            self._graph = build_falkordb_graph(self._settings)
+            graph = build_falkordb_graph(self._settings)
+            if self._ensure_indexes:
+                # Writes look entities and receipts up by these range indexes,
+                # but only `potpie setup` created them, and it does not run
+                # again when a release adds one. Existing indexes make each
+                # statement a fast no-op. The vector index stays with setup:
+                # it changes how reads rank claims.
+                for stmt in _INDEX_STATEMENTS:
+                    _create_index(graph, stmt)
+            self._graph = graph
         return self._graph
 
 
@@ -714,11 +752,7 @@ class FalkorDBGraphWriter(GraphWriterPort):
     @staticmethod
     def _ensure_indexes_sync(graph: Any, embedding_dim: int = 1536) -> None:
         for stmt in _index_statements(embedding_dim):
-            try:
-                graph.query(stmt)
-            except Exception as exc:  # noqa: BLE001
-                # Re-running creates an "already indexed" error; best-effort.
-                logger.debug("falkordb index skipped (%s): %s", stmt, exc)
+            _create_index(graph, stmt)
 
     async def upsert_entities(
         self, pot_id: str, items: list[EntityUpsert], provenance: ProvenanceRef

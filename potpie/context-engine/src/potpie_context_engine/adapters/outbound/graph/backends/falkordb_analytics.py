@@ -13,11 +13,14 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timezone
 from typing import Any
 
-from potpie_context_engine.core.ports.graph.analytics import RepairReport
+from potpie_context_engine.core.ports.graph.analytics import (
+    RepairFinding,
+    RepairReport,
+)
 
 from potpie_context_engine.adapters.outbound.graph.backends.claim_query_analytics import (
     ClaimQueryAnalytics,
@@ -108,8 +111,51 @@ class FalkorDBAnalytics:
             "claim_count": claim_count,
         }
 
+    def integrity(self, pot_id: str) -> tuple[str, ...]:
+        """Whole-pot integrity issues; writes check only what they touch."""
+        from potpie_context_engine.adapters.outbound.graph.falkordb_inventory import (
+            pot_integrity_issues,
+        )
+
+        return pot_integrity_issues(self.graph_provider(), pot_id)
+
     def repair(self, pot_id: str, *, targets: Sequence[str] = ()) -> RepairReport:
-        return self.fallback.repair(pot_id, targets=targets)
+        report = self.fallback.repair(pot_id, targets=targets)
+        issues = self.integrity(pot_id)
+        if not issues:
+            return report
+        # Snapshot export refuses a pot whose receipts or revision fail, and
+        # reads only Entity-labeled nodes, so it cannot back up either case.
+        raw_copy = (
+            "Stop the daemon with `potpie daemon stop` and copy the FalkorDB data "
+            "(for FalkorDB Lite, the context_graph directory in the Potpie home); "
+            "`potpie graph export` "
+        )
+        if any(issue.startswith("receipts:") for issue in issues):
+            backup = raw_copy + (
+                "refuses this pot until its receipts and revision are fixed."
+            )
+        elif any("missing their Entity label" in issue for issue in issues):
+            backup = raw_copy + (
+                "leaves out entities without the Entity label and their claims."
+            )
+        else:
+            backup = "Export the pot with `potpie graph export`."
+        finding = RepairFinding(
+            target="pot_integrity",
+            count=len(issues),
+            samples=issues[:5],
+            detail=f"{len(issues)} pot integrity issue(s): " + "; ".join(issues),
+            recommended_next_action=(
+                f"{backup} Then repair these records by hand; writes no longer "
+                "check them."
+            ),
+        )
+        return replace(
+            report,
+            findings=(*report.findings, finding),
+            detail="; ".join(part for part in (report.detail, finding.detail) if part),
+        )
 
 
 __all__ = ["FalkorDBAnalytics"]

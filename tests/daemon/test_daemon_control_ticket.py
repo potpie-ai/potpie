@@ -21,9 +21,11 @@ from potpie.runtime import (
     DaemonStatusPayload,
     DaemonStatusRequest,
     DaemonStatusResult,
+    FailureResponse,
     HandshakePayload,
     HandshakeRequest,
     HandshakeResult,
+    ProtocolError,
     ShutdownPayload,
     ShutdownRequest,
     ShutdownResult,
@@ -188,6 +190,115 @@ async def test_control_handshake_still_requires_identity_protocol_and_control(
     assert isinstance(handshake, Failure)
     assert handshake.error.code == expected_code
     assert client.control_result is None
+    assert isinstance(status, Failure)
+    assert status.error.code == "handshake_required"
+    assert _sent(daemon, DaemonStatusRequest) == []
+
+
+_POTPIE_2_0_1_CATALOG = (
+    "7265390c883e2004a1615a7cdc39e1f1dc2895feff0ac5f7d04570d0884c2a50"
+)
+
+
+class _ReleasedDaemon:
+    """Answers the way a potpie 2.0.1 daemon does, on protocol ``version``.
+
+    It refuses every request at another protocol version, issues a ticket only
+    to a client presenting its own catalog, and serves status and shutdown
+    only with that ticket.
+    """
+
+    def __init__(self, *, version: int, catalog: str) -> None:
+        self.version = version
+        self.catalog = catalog
+        self.requests: list[object] = []
+
+    async def send(self, request):
+        self.requests.append(request)
+        if request.protocol_version != self.version:
+            return self._refuse(
+                request,
+                "protocol_version_incompatible",
+                {"supported_min": self.version, "supported_max": self.version},
+            )
+        value: object
+        if isinstance(request, HandshakeRequest):
+            if request.payload.client_operation_catalog_fingerprint != self.catalog:
+                return self._refuse(request, "operation_catalog_mismatch")
+            value = _handshake_result(
+                protocol_min=self.version,
+                protocol_max=self.version,
+                capabilities=("daemon.handshake", "daemon.shutdown", "daemon.status"),
+                operation_catalog_fingerprint=self.catalog,
+                compatibility_ticket="released-ticket",
+            )
+        elif request.compatibility_ticket != "released-ticket":
+            return self._refuse(request, "compatibility_ticket_invalid")
+        elif isinstance(request, DaemonStatusRequest):
+            value = DaemonStatusResult(
+                instance_id="instance-1",
+                pid=4242,
+                lifecycle_state="ready",
+                backend_profile="falkordb_lite",
+                ui_url="http://127.0.0.1:8765",
+            )
+        else:
+            value = ShutdownResult(accepted=True)
+        return SuccessResponse(
+            protocol_version=request.protocol_version,
+            request_id=request.request_id,
+            outcome=Success(value),
+        )
+
+    @staticmethod
+    def _refuse(request, code: str, details: dict[str, object] | None = None):
+        return FailureResponse(
+            protocol_version=request.protocol_version,
+            request_id=request.request_id,
+            outcome=Failure(
+                ProtocolError(code=code, message=code, details=details or {})
+            ),
+        )
+
+
+@pytest.mark.anyio
+async def test_control_client_reaches_a_released_daemon_on_an_earlier_protocol() -> (
+    None
+):
+    """An upgrade leaves the 2.0.1 daemon running; restart must reach it."""
+
+    daemon = _ReleasedDaemon(version=2, catalog=_POTPIE_2_0_1_CATALOG)
+    client = DaemonControlClient(transport=daemon, expected_instance_id="instance-1")
+
+    readiness = await client.handshake()
+    control = await client.control_handshake()
+    status = await client.status()
+    shutdown = await client.shutdown(reason="upgrade")
+
+    assert isinstance(readiness, Failure)
+    assert readiness.error.code == "protocol_version_incompatible"
+    assert isinstance(control, Success)
+    assert isinstance(status, Success)
+    assert status.value.backend_profile == "falkordb_lite"
+    assert isinstance(shutdown, Success)
+    assert client.catalog_compatible is False
+    sent = [*_sent(daemon, DaemonStatusRequest), *_sent(daemon, ShutdownRequest)]
+    assert [(r.protocol_version, r.compatibility_ticket) for r in sent] == [
+        (2, "released-ticket"),
+        (2, "released-ticket"),
+    ]
+
+
+@pytest.mark.anyio
+async def test_control_client_does_not_reach_an_unknown_earlier_daemon() -> None:
+    daemon = _ReleasedDaemon(version=2, catalog=_OTHER_CATALOG)
+    client = DaemonControlClient(transport=daemon, expected_instance_id="instance-1")
+
+    handshake = await client.control_handshake()
+    status = await client.status()
+
+    assert isinstance(handshake, Failure)
+    assert handshake.error.code == "protocol_version_incompatible"
     assert isinstance(status, Failure)
     assert status.error.code == "handshake_required"
     assert _sent(daemon, DaemonStatusRequest) == []

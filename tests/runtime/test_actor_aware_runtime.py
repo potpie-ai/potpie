@@ -471,14 +471,14 @@ def _journal_runtime(home: Path):
     from potpie_context_engine.adapters.outbound.graph.local_rollback_previews import (
         LocalRollbackPreviews,
     )
-    from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-        LocalJsonGraphPlanStore,
+    from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+        LocalSqliteGraphPlanStore,
     )
     from potpie_context_engine.api import build_graph_runtime
 
     return build_graph_runtime(
         EmbeddedGraphBackend(home=home),
-        LocalJsonGraphPlanStore(home=home),
+        LocalSqliteGraphPlanStore(home=home),
         commit_mirror=LocalCommitMirror(home / "graph_commits.sqlite"),
         preview_store=LocalRollbackPreviews(home / "rollback_previews.sqlite"),
         commit_host="host:test",

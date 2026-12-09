@@ -1486,6 +1486,8 @@
         "test_control_handshake_reaches_a_daemon_from_another_build",
         "test_control_handshake_with_this_catalog_is_full_readiness",
         "test_control_handshake_still_requires_identity_protocol_and_control",
+        "test_control_client_reaches_a_released_daemon_on_an_earlier_protocol",
+        "test_control_client_does_not_reach_an_unknown_earlier_daemon",
         "test_control_ticket_reaches_only_status_and_shutdown",
         "test_daemon_control_wire_shape_changes_only_with_the_protocol_version"
       ]

@@ -352,6 +352,27 @@ def test_entity_upsert_rejects_canonical_labels_conflicting_with_key(
     }
 
 
+def test_direct_upsert_refuses_a_key_whose_node_lost_its_entity_label(
+    shared_graph,
+) -> None:
+    writer = FalkorDBGraphWriter(_Settings(), graph=shared_graph)
+    pot = "potUnlabeled"
+    prov = ProvenanceRef(pot_id=pot, source_event_id="e1", source_system="agent")
+    item = EntityUpsert("service:db", ("Entity", "Service"), {"name": "db"})
+
+    asyncio.run(writer.upsert_entities(pot, [item], prov))
+    shared_graph.query(
+        "MATCH (e:Entity {group_id:$pot,entity_key:'service:db'}) REMOVE e:Entity",
+        params={"pot": pot},
+    )
+    with pytest.raises(ValueError, match="missing its Entity label"):
+        asyncio.run(writer.upsert_entities(pot, [item], prov))
+    assert shared_graph.ro_query(
+        "MATCH (e {group_id:$pot,entity_key:'service:db'}) RETURN count(e)",
+        params={"pot": pot},
+    ).result_set == [[1]]
+
+
 def test_entity_label_repair_cleans_existing_pollution(shared_graph) -> None:
     settings = _Settings()
     backend = FalkorDBGraphBackend(

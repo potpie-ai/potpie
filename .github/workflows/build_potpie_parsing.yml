@@ -2,6 +2,11 @@ name: Build Potpie Parsing artifacts
 
 on:
   workflow_call:
+    inputs:
+      skip-intel-macos:
+        description: Skip the macos-x86_64 wheel. Pull requests set this; main and releases build all six.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -9,17 +14,18 @@ permissions:
 jobs:
   wheels:
     name: Build parsing wheel (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
+    # Runners are looked up from the target: an `include` entry for an excluded
+    # target would be added back as a new combination.
+    runs-on: >-
+      ${{ fromJSON('{"linux-x86_64":"ubuntu-latest","linux-aarch64":"ubuntu-24.04-arm",
+      "windows-amd64":"windows-latest","windows-arm64":"windows-11-arm",
+      "macos-arm64":"macos-latest","macos-x86_64":"macos-15-intel"}')[matrix.target] }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {runner: ubuntu-latest, target: linux-x86_64, rust-target: x86_64-unknown-linux-gnu}
-          - {runner: ubuntu-24.04-arm, target: linux-aarch64, rust-target: aarch64-unknown-linux-gnu}
-          - {runner: windows-latest, target: windows-amd64}
-          - {runner: windows-11-arm, target: windows-arm64, architecture: arm64}
-          - {runner: macos-latest, target: macos-arm64}
-          - {runner: macos-15-intel, target: macos-x86_64}
+        target: [linux-x86_64, linux-aarch64, windows-amd64, windows-arm64, macos-arm64, macos-x86_64]
+        exclude:
+          - target: ${{ inputs.skip-intel-macos && 'macos-x86_64' || 'none' }}
     defaults:
       run:
         shell: bash
@@ -28,7 +34,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-          architecture: ${{ matrix.architecture }}
+          architecture: ${{ matrix.target == 'windows-arm64' && 'arm64' || '' }}
       - uses: astral-sh/setup-uv@v4
         with:
           version: "0.10.7"
@@ -44,7 +50,7 @@ jobs:
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           command: build
-          target: ${{ matrix.rust-target }}
+          target: ${{ matrix.target == 'linux-aarch64' && 'aarch64-unknown-linux-gnu' || 'x86_64-unknown-linux-gnu' }}
           manylinux: '2_28'
           args: >-
             --release --locked --manifest-path potpie/parsing/Cargo.toml

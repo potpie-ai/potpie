@@ -23,8 +23,8 @@ from potpie_context_engine.adapters.outbound.graph.backends.embedded_backend imp
 from potpie_context_engine.adapters.outbound.graph.backends.in_memory_backend import (
     InMemoryGraphBackend,
 )
-from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-    LocalJsonGraphPlanStore,
+from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+    LocalSqliteGraphPlanStore,
 )
 
 
@@ -150,7 +150,7 @@ class _RacingPlanStore(_MemoryPlanStore):
         return claimed
 
 
-class _ProcessRacingLocalStore(LocalJsonGraphPlanStore):
+class _ProcessRacingLocalStore(LocalSqliteGraphPlanStore):
     __slots__ = ("loaded",)
 
     def __init__(self, *, home, loaded) -> None:
@@ -190,7 +190,7 @@ def _local_json_cas_worker(
 def _embedded_commit_worker(home, plans_home, plan_id, ready, results) -> None:
     service = GraphWorkbenchService(
         backend=EmbeddedGraphBackend(home=home),
-        plan_store=LocalJsonGraphPlanStore(home=plans_home),
+        plan_store=LocalSqliteGraphPlanStore(home=plans_home),
     )
     ready.wait(timeout=5)
     result = service.commit(plan_id, pot_id=POT)
@@ -200,7 +200,7 @@ def _embedded_commit_worker(home, plans_home, plan_id, ready, results) -> None:
 def _idempotency_propose_worker(home, seconds, ready, results) -> None:
     service = GraphWorkbenchService(
         backend=InMemoryGraphBackend(),
-        plan_store=LocalJsonGraphPlanStore(home=home),
+        plan_store=LocalSqliteGraphPlanStore(home=home),
     )
     ready.wait(timeout=5)
     proposal = service.propose(
@@ -859,7 +859,7 @@ def test_embedded_competing_processes_atomically_compare_and_apply(tmp_path) -> 
     plans_home = tmp_path / "plans"
     service = GraphWorkbenchService(
         backend=EmbeddedGraphBackend(home=graph_home),
-        plan_store=LocalJsonGraphPlanStore(home=plans_home),
+        plan_store=LocalSqliteGraphPlanStore(home=plans_home),
     )
     first = service.propose(_timeout_payload(20), pot_id=POT)
     second = service.propose(_timeout_payload(30), pot_id=POT)
@@ -946,14 +946,14 @@ def test_idempotency_key_replay_reuses_plan_and_changed_body_is_rejected() -> No
 def test_idempotency_key_binding_survives_plan_store_restart(tmp_path) -> None:
     backend = InMemoryGraphBackend()
     first_service = GraphWorkbenchService(
-        backend=backend, plan_store=LocalJsonGraphPlanStore(home=tmp_path)
+        backend=backend, plan_store=LocalSqliteGraphPlanStore(home=tmp_path)
     )
     first = first_service.propose(
         _timeout_payload(10, idempotency_key="request:persisted"), pot_id=POT
     )
 
     restarted = GraphWorkbenchService(
-        backend=backend, plan_store=LocalJsonGraphPlanStore(home=tmp_path)
+        backend=backend, plan_store=LocalSqliteGraphPlanStore(home=tmp_path)
     )
     replay = restarted.propose(
         _timeout_payload(10, idempotency_key="request:persisted"), pot_id=POT
@@ -970,7 +970,7 @@ def test_conflicted_idempotent_request_requires_new_identity_after_restart(
     tmp_path,
 ) -> None:
     backend = InMemoryGraphBackend()
-    store = LocalJsonGraphPlanStore(home=tmp_path)
+    store = LocalSqliteGraphPlanStore(home=tmp_path)
     service = GraphWorkbenchService(backend=backend, plan_store=store)
     stale = service.propose(
         _timeout_payload(20, idempotency_key="request:roll-forward"), pot_id=POT
@@ -982,7 +982,7 @@ def test_conflicted_idempotent_request_requires_new_identity_after_restart(
     assert service.commit(stale.plan_id, pot_id=POT).status == "conflict"
 
     restarted = GraphWorkbenchService(
-        backend=backend, plan_store=LocalJsonGraphPlanStore(home=tmp_path)
+        backend=backend, plan_store=LocalSqliteGraphPlanStore(home=tmp_path)
     )
     fresh = restarted.propose(
         _timeout_payload(20, idempotency_key="request:roll-forward"), pot_id=POT
@@ -1022,7 +1022,11 @@ def test_idempotency_key_different_bodies_race_atomically_across_processes(
         ("invalid", False),
         ("validated", True),
     ]
-    assert len(LocalJsonGraphPlanStore(home=tmp_path).list(pot_id=POT)) == 1
+    # The loser either lost the atomic reservation and stored nothing, or saw
+    # the winner's plan first and stored a refused audit plan. Either way only
+    # one plan owns the key.
+    stored = LocalSqliteGraphPlanStore(home=tmp_path).list(pot_id=POT)
+    assert [record.reserves_idempotency for record in stored].count(True) == 1
 
 
 def test_medium_risk_plan_requires_approval_before_commit() -> None:
@@ -1182,15 +1186,15 @@ def test_merge_duplicate_entities_requires_approval_and_writes_merge_record() ->
     assert any(entry.plan_id == proposal.plan_id for entry in history.entries)
 
 
-def test_local_json_plan_store_round_trips_lowered_plan(tmp_path) -> None:
-    store = LocalJsonGraphPlanStore(home=tmp_path)
+def test_local_sqlite_plan_store_round_trips_lowered_plan(tmp_path) -> None:
+    store = LocalSqliteGraphPlanStore(home=tmp_path)
     workbench = GraphWorkbenchService(
         backend=InMemoryGraphBackend(),
         plan_store=store,
     )
     proposal = workbench.propose(_link_payload(), pot_id=POT)
 
-    reloaded = LocalJsonGraphPlanStore(home=tmp_path).get(
+    reloaded = LocalSqliteGraphPlanStore(home=tmp_path).get(
         pot_id=POT,
         plan_id=proposal.plan_id,
     )
@@ -1199,12 +1203,10 @@ def test_local_json_plan_store_round_trips_lowered_plan(tmp_path) -> None:
     assert reloaded.plan_id == proposal.plan_id
     assert reloaded.lowered_batch is not None
     assert reloaded.lowered_batch.edge_upserts[0].edge_type == "DEPENDS_ON"
-    raw = json.loads((tmp_path / "graph_plans.json").read_text(encoding="utf-8"))
-    assert proposal.plan_id in raw["plans"][POT]
 
 
-def test_local_json_plan_store_rejects_a_stale_state_transition(tmp_path) -> None:
-    first_store = LocalJsonGraphPlanStore(home=tmp_path)
+def test_local_sqlite_plan_store_rejects_a_stale_state_transition(tmp_path) -> None:
+    first_store = LocalSqliteGraphPlanStore(home=tmp_path)
     workbench = GraphWorkbenchService(
         backend=InMemoryGraphBackend(),
         plan_store=first_store,
@@ -1221,7 +1223,7 @@ def test_local_json_plan_store_rejects_a_stale_state_transition(tmp_path) -> Non
         commit_attempt_started_at=attempt_started_at,
     )
 
-    second_store = LocalJsonGraphPlanStore(home=tmp_path)
+    second_store = LocalSqliteGraphPlanStore(home=tmp_path)
     assert second_store.compare_and_set(
         expected=expected,
         replacement=claimed,
@@ -1237,8 +1239,8 @@ def test_local_json_plan_store_rejects_a_stale_state_transition(tmp_path) -> Non
     assert reloaded.commit_attempt_started_at == attempt_started_at
 
 
-def test_local_json_plan_store_compare_and_set_is_process_safe(tmp_path) -> None:
-    store = LocalJsonGraphPlanStore(home=tmp_path)
+def test_local_sqlite_plan_store_compare_and_set_is_process_safe(tmp_path) -> None:
+    store = LocalSqliteGraphPlanStore(home=tmp_path)
     workbench = GraphWorkbenchService(
         backend=InMemoryGraphBackend(),
         plan_store=store,
@@ -1352,8 +1354,8 @@ def test_history_by_entity_includes_invalidated_claims() -> None:
     assert any("service:payments-api" in entry.entity_keys for entry in history.entries)
 
 
-def test_local_json_plan_store_lists_history_records(tmp_path) -> None:
-    store = LocalJsonGraphPlanStore(home=tmp_path)
+def test_local_sqlite_plan_store_lists_history_records(tmp_path) -> None:
+    store = LocalSqliteGraphPlanStore(home=tmp_path)
     workbench = GraphWorkbenchService(
         backend=InMemoryGraphBackend(),
         plan_store=store,
@@ -1361,7 +1363,7 @@ def test_local_json_plan_store_lists_history_records(tmp_path) -> None:
     proposal = workbench.propose(_link_payload(), pot_id=POT)
     committed = workbench.commit(proposal.plan_id, pot_id=POT)
 
-    records = LocalJsonGraphPlanStore(home=tmp_path).list(
+    records = LocalSqliteGraphPlanStore(home=tmp_path).list(
         pot_id=POT,
         mutation_id=committed.mutation_id,
     )
@@ -1483,7 +1485,7 @@ def test_deferred_verification_returns_receipt_and_retry_never_writes_twice(
 
     workbench, backend, store = _service()
     proposal = workbench.propose(_link_payload(), pot_id=POT)
-    store = LocalJsonGraphPlanStore(home=tmp_path)
+    store = LocalSqliteGraphPlanStore(home=tmp_path)
     # Seed the persisted store before committing, so both CAS transitions are exercised.
     store.save(workbench.plan_store.get(plan_id=proposal.plan_id, pot_id=POT))
     workbench.plan_store = store
@@ -1603,3 +1605,29 @@ def test_empty_prepared_commit_gets_authoritative_receipt_without_revision() -> 
     assert (
         workbench.commit(record.plan_id, pot_id=POT).mutation_id == result.mutation_id
     )
+
+
+def test_proposals_read_only_the_claims_they_name(monkeypatch) -> None:
+    from potpie_context_engine.adapters.outbound.graph.in_memory_reader import (
+        InMemoryClaimQueryStore,
+    )
+
+    workbench, _backend, _store = _service()
+    seeded = workbench.propose(_link_payload(), pot_id=POT)
+    assert workbench.commit(seeded.plan_id, pot_id=POT).ok
+    filters: list[ClaimQueryFilter] = []
+    find_claims = InMemoryClaimQueryStore.find_claims
+
+    def recording(self, filter_):
+        filters.append(filter_)
+        return find_claims(self, filter_)
+
+    monkeypatch.setattr(InMemoryClaimQueryStore, "find_claims", recording)
+
+    proposal = workbench.propose(_end_relation_payload(), pot_id=POT)
+
+    assert proposal.ok is True
+    assert filters
+    axes = ("predicate_in", "subject_key_in", "object_key_in", "claim_key_in")
+    axes += ("record_id_in",)
+    assert all(any(getattr(f, axis) for axis in axes) for f in filters)
