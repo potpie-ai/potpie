@@ -84,34 +84,28 @@ override and takes precedence over the config key.
 
 ## Linux ARM64
 
-The Linux ARM64 default graph backend requires
-`potpie-falkordblite==0.10.0.post1`, which repairs the native module packaging.
-The prebuilt wheel supports glibc 2.36 or newer and has been validated on Debian
-12 (glibc 2.36). This corrected distribution must be published
-alongside the Potpie release before a normal PyPI installation of that release
-can succeed. Until then, use wheels built from this checkout; the native build
-recipe is in `scripts/packaging/falkordblite/README.md`. macOS and other Linux
-architectures continue using the upstream `falkordblite` distribution.
-
-Fresh isolated environments install only the corrected distribution. For an
-existing environment, follow the [migration steps below](#upgrading-an-existing-linux-arm64-environment)
-before restarting Potpie.
+Linux ARM64 and x86_64 use the upstream `falkordblite` distribution, version
+0.13.1 or newer, like macOS. Its prebuilt Linux wheels need glibc 2.34 or newer,
+such as Debian 12, Ubuntu 22.04, or RHEL 9, and no C compiler.
 
 ### Upgrading an existing Linux ARM64 environment
 
-Stop the daemon with `potpie daemon stop` and download or build the corrected
-wheel first. In the Python environment that runs Potpie, remove the old package
-before installing the repair:
+Earlier Potpie releases installed `potpie-falkordblite` on Linux ARM64. It and
+`falkordblite` both own the `redislite` import, so they must not coexist. Stop
+the daemon with `potpie daemon stop`, then in the Python environment that runs
+Potpie remove the old package before upgrading:
 
 ```bash
-python -m pip uninstall falkordblite
-python -m pip install --force-reinstall --no-deps /path/to/potpie_falkordblite-0.10.0.post1-<platform>.whl
+python -m pip uninstall potpie-falkordblite
+python -m pip install --upgrade "potpie[local]"
 ```
 
-Replace the path with the actual wheel filename. Both distributions own the
-`redislite` import, so they must not coexist. If both are already installed,
-remove `falkordblite` and reinstall the corrected wheel in the same order. This
-package migration preserves Potpie's data directory. For a `uv tool` install,
-reinstall into a fresh isolated tool environment instead of mixing packages.
+If both packages are already installed, Potpie refuses to open the graph store:
+run `python -m pip uninstall potpie-falkordblite`, then
+`python -m pip install --force-reinstall --no-deps falkordblite` to restore the
+files the uninstall removed. This package migration preserves Potpie's data
+directory. For a `uv tool`
+install, reinstall into a fresh isolated tool environment instead of mixing
+packages.
 
 Continue with [First steps](./first-steps.md) to run the setup wizard.

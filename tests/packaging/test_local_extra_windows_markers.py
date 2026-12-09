@@ -62,13 +62,11 @@ def test_other_platforms_install_the_embedded_store(
 
 
 @pytest.mark.parametrize("machine", ["aarch64", "arm64", "ARM64"])
-def test_linux_arm_installs_only_the_corrected_native_distribution(
-    machine: str,
-) -> None:
+def test_linux_arm_installs_the_upstream_native_store(machine: str) -> None:
     installed = _local_extra_installs(_environment("linux", "Linux", machine))
 
-    assert {"potpie-falkordblite", "falkordb", "redis", "hiredis"} <= installed
-    assert {"falkordblite", "ladybug"}.isdisjoint(installed)
+    assert {"falkordblite", "falkordb", "redis", "hiredis"} <= installed
+    assert {"potpie-falkordblite", "ladybug"}.isdisjoint(installed)
 
 
 def test_macos_arm_keeps_upstream_native_store() -> None:

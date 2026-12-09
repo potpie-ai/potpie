@@ -606,7 +606,10 @@ def test_environment_claims_survive_normalization_storage_and_reassertion(
         "MATCH ()-[r:RELATES_TO]->() RETURN r.claim_key, "
         "vec.cosineDistance(r.fact_embedding, vecf32([1, 0, 0]))"
     ).result_set
-    assert dict(vectors) == {"claim:prod": 0.0, "claim:staging": 1.0}
+    # FalkorDBLite 0.13.1 on ARM64 returns ~1e-10 rather than 0.0 for equal vectors.
+    assert dict(vectors) == pytest.approx(
+        {"claim:prod": 0.0, "claim:staging": 1.0}, abs=1e-6
+    )
 
     from potpie_context_engine.adapters.outbound.graph.falkordb_inspection import (
         FalkorDBInspection,

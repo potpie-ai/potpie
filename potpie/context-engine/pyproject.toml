@@ -25,11 +25,10 @@ http = [
     "uvicorn[standard]>=0.32.0",
 ]
 local = [
-    "falkordb>=1.6.1",
+    "falkordb>=1.8",
     "ladybug>=0.20.4,<0.21; sys_platform == 'win32'",
-    "potpie-falkordblite==0.10.0.post1; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'arm64' or platform_machine == 'ARM64')",
-    "falkordblite>=0.10.0; python_version >= '3.12' and sys_platform != 'win32' and (sys_platform != 'linux' or (platform_machine != 'aarch64' and platform_machine != 'arm64' and platform_machine != 'ARM64'))",
-    "redis>=7.1,<8; python_version >= '3.12' and sys_platform != 'win32'",
+    "falkordblite>=0.13.1; python_version >= '3.12' and sys_platform != 'win32'",
+    "redis>=8,<9; python_version >= '3.12' and sys_platform != 'win32'",
     "hiredis>=3.0.0; python_version >= '3.12' and sys_platform != 'win32'",
     # Embedded vector store for resource search. Beta API: stay on one minor.
     # No Windows ARM64 wheel exists; there resource search needs a Qdrant URL.
@@ -145,6 +144,3 @@ constraint-dependencies = [
     "multidict>=6.9.1",
     "fsspec>=2026.6.0",
 ]
-
-[tool.uv.sources]
-potpie-falkordblite = { path = "../../scripts/packaging/falkordblite" }

@@ -43,12 +43,6 @@ def install_targets(artifacts: list[dict], profile: str, python: str, target: st
     }
     if "potpie" in selected:
         require_product_pair(selected["potpie"], selected["potpie-context-engine"])
-    # Root/local extras select this native dependency on Linux ARM. Supplying
-    # its artifact explicitly prevents silently validating a published wheel.
-    if target == "linux-aarch64" and "potpie" in selected:
-        selected["potpie-falkordblite"] = select_wheel(
-            artifacts, "potpie-falkordblite", python, target
-        )
     requirements = []
     for package, artifact in selected.items():
         extra = PROFILES[profile].get(package, "")
