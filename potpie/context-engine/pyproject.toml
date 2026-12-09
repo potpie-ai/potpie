@@ -14,7 +14,7 @@ classifiers = ["Typing :: Typed"]
 dependencies = [
     "pydantic>=2.0",
     "httpx>=0.28.0",
-    "potpie-parsing>=0.3,<0.4",
+    "potpie-parsing>=0.1,<0.2",
 ]
 
 [project.optional-dependencies]

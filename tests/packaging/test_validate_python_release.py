@@ -25,7 +25,7 @@ def test_all_release_accepts_matching_dependency_chain(
     tmp_path,
 ) -> None:
     packages = {
-        "parsing": package("parsing", "potpie-parsing", "0.3.0"),
+        "parsing": package("parsing", "potpie-parsing", "0.1.0"),
         "context-engine": package("context-engine", "potpie-context-engine", "0.2.0"),
         "potpie": package("potpie", "potpie", "2.1.0"),
     }
@@ -39,7 +39,7 @@ def test_all_release_accepts_matching_dependency_chain(
         release,
         "package_requirement",
         lambda _key, dependency: release.Requirement(
-            "potpie-parsing>=0.3,<0.4"
+            "potpie-parsing>=0.1,<0.2"
             if dependency == release.PARSER_NAME
             else "potpie-context-engine[all]==0.2.0"
         ),
@@ -94,7 +94,7 @@ def test_all_release_accepts_matching_dependency_chain(
 def _parser_wheels():
     return [
         {
-            "filename": f"potpie_parsing-0.3.0-cp312-abi3-{platform}.whl",
+            "filename": f"potpie_parsing-0.1.0-cp312-abi3-{platform}.whl",
             "packagetype": "bdist_wheel",
             "requires_python": ">=3.12,<3.15",
         }
@@ -111,9 +111,9 @@ def _parser_wheels():
 
 def test_parser_release_gate_covers_every_platform_and_python():
     files = _parser_wheels()
-    assert release.parser_wheel_gaps("0.3.0", files) == []
+    assert release.parser_wheel_gaps("0.1.0", files) == []
     files[-1]["yanked"] = True
-    assert release.parser_wheel_gaps("0.3.0", files) == [
+    assert release.parser_wheel_gaps("0.1.0", files) == [
         f"windows-arm64/CPython 3.{minor}" for minor in (12, 13, 14)
     ]
 

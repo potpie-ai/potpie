@@ -2515,7 +2515,7 @@ dev = [{ name = "pytest", specifier = ">=9.0.3" }]
 
 [[package]]
 name = "potpie-parsing"
-version = "0.3.0"
+version = "0.1.0"
 source = { editable = "potpie/parsing" }
 
 [package.dev-dependencies]
