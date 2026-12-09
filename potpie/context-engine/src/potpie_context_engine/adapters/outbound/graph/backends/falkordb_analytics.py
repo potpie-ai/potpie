@@ -124,16 +124,23 @@ class FalkorDBAnalytics:
         issues = self.integrity(pot_id)
         if not issues:
             return report
-        # Snapshot export checks every receipt too, so it refuses a pot whose
-        # receipts or revision fail and cannot serve as the backup.
-        backup = (
+        # Snapshot export refuses a pot whose receipts or revision fail, and
+        # reads only Entity-labeled nodes, so it cannot back up either case.
+        raw_copy = (
             "Stop the daemon with `potpie daemon stop` and copy the FalkorDB data "
             "(for FalkorDB Lite, the context_graph directory in the Potpie home); "
             "`potpie graph export` "
-            "refuses this pot until its receipts and revision are fixed."
-            if any(issue.startswith("receipts:") for issue in issues)
-            else "Export the pot with `potpie graph export`."
         )
+        if any(issue.startswith("receipts:") for issue in issues):
+            backup = raw_copy + (
+                "refuses this pot until its receipts and revision are fixed."
+            )
+        elif any("missing their Entity label" in issue for issue in issues):
+            backup = raw_copy + (
+                "leaves out entities without the Entity label and their claims."
+            )
+        else:
+            backup = "Export the pot with `potpie graph export`."
         finding = RepairFinding(
             target="pot_integrity",
             count=len(issues),

@@ -734,7 +734,7 @@ def test_upsert_refuses_an_existing_key_whose_node_lost_its_entity_label(graph):
         "MATCH (e {group_id:'p',entity_key:'service:db'}) RETURN count(e)"
     ).result_set == [[1]]
     (finding,) = store.analytics.repair("p").findings
-    assert (
-        "Export the pot with `potpie graph export`" in finding.recommended_next_action
-    )
-    assert store.snapshot.export_data(pot_id="p")
+    # Export reads only Entity-labeled nodes, so it cannot back this node up.
+    assert "leaves out entities without" in finding.recommended_next_action
+    exported = store.snapshot.export_data(pot_id="p")
+    assert "service:db" not in {entity["key"] for entity in exported["entities"]}
