@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -244,6 +245,60 @@ def test_repo_default_set_from_remote_url_matches_normalized_lookup(
     stored = (tmp_path / "pots.json").read_text()
     assert "@github.com" not in stored
     assert "glpat-secret" not in stored
+
+
+def _seed_repo_defaults(state_path, defaults: dict[str, str]) -> None:
+    state = json.loads(state_path.read_text())
+    state["repo_defaults"] = defaults
+    state_path.write_text(json.dumps(state))
+
+
+def test_repo_default_saved_with_url_user_is_still_read_and_cleared(
+    runtime, tmp_path
+) -> None:
+    pot = runtime.root.pots.create_pot(name="shop", use=True)
+    state_path = tmp_path / "pots.json"
+    # Older releases stored the URL's user in the key.
+    _seed_repo_defaults(state_path, {"git@github.com/acme/shop": pot.pot_id})
+
+    assert runtime.root.pots.repo_default(repo="github.com/acme/shop") == pot.pot_id
+    assert (
+        runtime.root.pots.repo_default(repo="ssh://git@github.com/acme/shop.git")
+        == pot.pot_id
+    )
+    assert runtime.root.pots.list_repo_defaults() == {
+        "github.com/acme/shop": pot.pot_id
+    }
+
+    assert runtime.root.pots.clear_repo_default(
+        repo="ssh://git@github.com/acme/shop.git"
+    )
+    assert runtime.root.pots.repo_default(repo="github.com/acme/shop") is None
+    assert "@github.com" not in state_path.read_text()
+
+
+def test_setting_a_repo_default_replaces_its_legacy_credential_key(
+    runtime, tmp_path
+) -> None:
+    old = runtime.root.pots.create_pot(name="old", use=True)
+    new = runtime.root.pots.create_pot(name="new", use=True)
+    state_path = tmp_path / "pots.json"
+    _seed_repo_defaults(
+        state_path,
+        {
+            "oauth2:glpat-secret@github.com/acme/shop": old.pot_id,
+            "github.com/acme/other": old.pot_id,
+        },
+    )
+
+    runtime.root.pots.set_repo_default(repo="github.com/acme/shop", pot_id=new.pot_id)
+
+    assert runtime.root.pots.repo_default(repo="github.com/acme/shop") == new.pot_id
+    assert runtime.root.pots.list_repo_defaults() == {
+        "github.com/acme/shop": new.pot_id,
+        "github.com/acme/other": old.pot_id,
+    }
+    assert "glpat-secret" not in state_path.read_text()
 
 
 def test_local_identity_remains_no_auth(runtime) -> None:
