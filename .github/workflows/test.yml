@@ -99,36 +99,6 @@ jobs:
       # No PR job installs the Intel macOS wheel; main and releases still build it.
       skip-intel-macos: ${{ github.event_name == 'pull_request' }}
 
-  build-falkordblite:
-    name: Build FalkorDB Lite (Linux ARM64, Python ${{ matrix.python }})
-    runs-on: ubuntu-24.04-arm
-    container:
-      image: python:${{ matrix.python }}-bookworm
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        # Only Linux ARM acceptance installs this wheel; build what it runs.
-        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12"]' || '["3.12", "3.13", "3.14"]') }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install native build prerequisites
-        run: |
-          apt-get update
-          apt-get install --yes --no-install-recommends build-essential ca-certificates \
-            patchelf binutils libssl-dev libgomp1
-          python -m pip install build
-      - name: Build repaired wheel from the source archive
-        run: |
-          python -m build --sdist --outdir dist/source scripts/packaging/falkordblite
-          python -m pip wheel --no-deps --wheel-dir dist/vendor dist/source/*.tar.gz
-          python scripts/distribution_manifest.py create dist --commit "$GITHUB_SHA"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-falkordblite-${{ matrix.python }}
-          path: dist/
-          if-no-files-found: error
-
   artifact-smoke:
     name: Artifact smoke (${{ matrix.target }}, Python ${{ matrix.python }}, ${{ matrix.profile }})
     needs: [build-distributions, build-parsing]
@@ -381,7 +351,7 @@ jobs:
 
   test-native-arm-linux:
     name: Linux ARM64 acceptance (Python ${{ matrix.python }})
-    needs: [build-distributions, build-parsing, build-falkordblite]
+    needs: [build-distributions, build-parsing]
     runs-on: ubuntu-24.04-arm
     container:
       image: python:${{ matrix.python }}-bookworm
@@ -407,10 +377,6 @@ jobs:
         with:
           name: dist-parsing-linux-aarch64
           path: artifacts/parsing
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist-falkordblite-${{ matrix.python }}
-          path: artifacts/falkordblite
       - name: Install native runtime libraries
         run: |
           apt-get update

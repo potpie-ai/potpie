@@ -152,7 +152,6 @@ exclude = ["scripts/packaging/falkordblite"]
 [tool.uv.sources]
 potpie-context-engine = { workspace = true, editable = true }
 potpie-parsing = { workspace = true }
-potpie-falkordblite = { path = "scripts/packaging/falkordblite" }
 
 [dependency-groups]
 dev = [

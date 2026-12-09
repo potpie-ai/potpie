@@ -206,12 +206,15 @@ def _validate_write_identities(graph, pipe, pot_id, writes, existing, entity_ups
 def publication_clauses():
     """Physical identity writes; no lifecycle selection occurs inside Cypher."""
     clauses = [
-        "CALL { WITH v UNWIND $claim_updates AS item MATCH ()-[r:RELATES_TO {group_id:$pot}]->() "
-        "WHERE coalesce(r.record_id,r.uuid)=item.record_id SET r+=item.props "
+        "CALL { WITH v UNWIND $claim_updates AS item WITH item, item.record_id AS rid "
+        "MATCH ()-[r:RELATES_TO {group_id:$pot}]->() "
+        "WHERE coalesce(r.record_id,r.uuid)=rid SET r+=item.props "
         "FOREACH (_ IN CASE WHEN item.embedding IS NULL THEN [] ELSE [1] END | SET r.fact_embedding=vecf32(item.embedding)) "
         "RETURN count(r) AS updated_claims }",
-        "CALL { WITH v UNWIND $claim_creates AS item MATCH (a:Entity {group_id:$pot,entity_key:item.source}) "
-        "MATCH (b:Entity {group_id:$pot,entity_key:item.target}) CREATE (a)-[r:RELATES_TO]->(b) "
+        "CALL { WITH v UNWIND $claim_creates AS item "
+        "WITH item, item.source AS src, item.target AS dst "
+        "MATCH (a:Entity {group_id:$pot,entity_key:src}), (b:Entity {group_id:$pot,entity_key:dst}) "
+        "CREATE (a)-[r:RELATES_TO]->(b) "
         "SET r+=item.props "
         "FOREACH (_ IN CASE WHEN item.embedding IS NULL THEN [] ELSE [1] END | SET r.fact_embedding=vecf32(item.embedding)) "
         "RETURN count(r) AS created_claims }",

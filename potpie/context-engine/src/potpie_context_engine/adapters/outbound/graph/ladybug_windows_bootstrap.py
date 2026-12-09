@@ -1,6 +1,7 @@
 """Load Ladybug's native binding, supplying CPython's OpenSSL on Windows.
 
-Ladybug 0.20 Windows wheels exclude OpenSSL. CPython supplies compatible
+Ladybug 0.20 Windows wheels exclude OpenSSL, and its macOS wheels link
+Homebrew's OpenSSL 3, so a missing Homebrew install gets an actionable error. CPython supplies compatible
 OpenSSL 3 libraries under different filenames. Keep any DLL search-directory
 handles alive for the process; closing them removes the directory again.
 """
@@ -107,7 +108,14 @@ def _require_ladybug() -> Any:
             if isinstance(exc, ModuleNotFoundError) and exc.name == "ladybug":
                 raise ImportError(
                     "Ladybug requires its optional native package. Install "
-                    "'potpie-context-engine[ladybug]' (included by potpie on Windows)."
+                    "'potpie-context-engine[ladybug]' (included by potpie on "
+                    "Windows and Intel macOS)."
+                ) from exc
+            if sys.platform == "darwin" and "openssl@3" in str(exc):
+                # macOS wheels link Homebrew's OpenSSL by absolute path.
+                raise ImportError(
+                    "Ladybug's native macOS binding needs Homebrew's OpenSSL 3. "
+                    "Run `brew install openssl@3`, then start Potpie again."
                 ) from exc
             if sys.platform != "win32":
                 raise

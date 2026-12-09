@@ -55,16 +55,14 @@ def verify_installation(target: str) -> None:
         )
         origins[name] = str(origin)
     if target == "linux":
-        require(
-            importlib.metadata.version("potpie-falkordblite") == "0.10.0.post1",
-            "Corrected FalkorDBLite distribution was not installed",
-        )
+        # Raises PackageNotFoundError when upstream FalkorDBLite is missing.
+        importlib.metadata.distribution("falkordblite")
         try:
-            importlib.metadata.distribution("falkordblite")
+            importlib.metadata.distribution("potpie-falkordblite")
         except importlib.metadata.PackageNotFoundError:
             pass
         else:
-            raise RuntimeError("Original and corrected redislite distributions overlap")
+            raise RuntimeError("Retired potpie-falkordblite fork is still installed")
     else:
         require(
             importlib.util.find_spec("sqlite_vec") is None,
