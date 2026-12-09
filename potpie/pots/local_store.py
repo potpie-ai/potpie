@@ -21,6 +21,7 @@ from typing import Any
 
 from potpie.config.local_paths import default_home
 from potpie.config.local_state import local_json_transaction
+from potpie_context_engine.core.repository_identity import repo_identity_key
 
 
 def _empty_state() -> dict[str, Any]:
@@ -210,7 +211,17 @@ class LocalPotStore:
         key = _repo_identity_key(repo)
         if not key:
             return None
-        value = self._load().get("repo_defaults", {}).get(key)
+        defaults = self._load().get("repo_defaults", {})
+        value = defaults.get(key)
+        if value is None:
+            value = next(
+                (
+                    pot_id
+                    for stored, pot_id in defaults.items()
+                    if _legacy_key_identity(str(stored)) == key
+                ),
+                None,
+            )
         return str(value) if value else None
 
     def set_repo_default(self, *, repo: str, pot_id: str) -> None:
@@ -218,7 +229,9 @@ class LocalPotStore:
         if not key:
             return
         with local_json_transaction(self._path, default_factory=_empty_state) as state:
-            state.setdefault("repo_defaults", {})[key] = pot_id
+            defaults = state.setdefault("repo_defaults", {})
+            _drop_legacy_keys(defaults, key)
+            defaults[key] = pot_id
 
     def clear_repo_default(self, *, repo: str) -> bool:
         key = _repo_identity_key(repo)
@@ -228,33 +241,45 @@ class LocalPotStore:
             defaults = state.setdefault("repo_defaults", {})
             existed = key in defaults
             defaults.pop(key, None)
-            return existed
+            return _drop_legacy_keys(defaults, key) or existed
 
     def list_repo_defaults(self) -> dict[str, str]:
-        return {
-            str(repo): str(pot_id)
-            for repo, pot_id in self._load().get("repo_defaults", {}).items()
-        }
+        defaults = self._load().get("repo_defaults", {})
+        listed: dict[str, str] = {}
+        for repo, pot_id in defaults.items():
+            listed.setdefault(_legacy_key_identity(str(repo)), str(pot_id))
+        # A key already in canonical form wins over a legacy one for the same repo.
+        for repo, pot_id in defaults.items():
+            if _legacy_key_identity(str(repo)) == str(repo):
+                listed[str(repo)] = str(pot_id)
+        return listed
 
 
 def _repo_identity_key(value: str) -> str | None:
-    raw = (value or "").strip()
-    if not raw:
-        return None
-    if raw.startswith((".", "~")) or Path(raw).is_absolute():
-        return str(Path(raw).expanduser().resolve(strict=False))
-    if raw.endswith(".git"):
-        raw = raw[:-4]
-    if raw.startswith("git@") and ":" in raw:
-        host, path = raw[4:].split(":", 1)
-        return f"{host}/{path}".strip("/").lower()
-    if "://" in raw:
-        from urllib.parse import urlparse
+    # Routing looks defaults up by the clone's normalized origin, so writes use
+    # the canonical normalizer too. A private copy kept the URL's user and any
+    # token (``git@`` in ``ssh://git@host/...``), storing keys no lookup matched.
+    return repo_identity_key(value)
 
-        parsed = urlparse(raw)
-        if parsed.netloc and parsed.path:
-            return f"{parsed.netloc}/{parsed.path.strip('/')}".lower()
-    return raw.strip("/").lower()
+
+def _legacy_key_identity(key: str) -> str:
+    # Keys saved by the old copy could start with the URL's user or token
+    # (``git@github.com/acme/api``). Drop that part to get the canonical key.
+    host, sep, path = key.partition("/")
+    if "@" in host:
+        host = host.rsplit("@", 1)[1]
+    return f"{host}{sep}{path}"
+
+
+def _drop_legacy_keys(defaults: dict[str, Any], key: str) -> bool:
+    stale = [
+        stored
+        for stored in defaults
+        if stored != key and _legacy_key_identity(str(stored)) == key
+    ]
+    for stored in stale:
+        del defaults[stored]
+    return bool(stale)
 
 
 __all__ = ["LocalPotStore"]
