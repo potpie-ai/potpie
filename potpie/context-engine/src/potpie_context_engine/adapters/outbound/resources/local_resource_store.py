@@ -1,6 +1,6 @@
 """Store document chunks and retrieval metadata under the Potpie home.
 
-Layout, per "Resource store" in ``docs/context-graph/architecture.md``::
+Layout::
 
     <home>/resources/<pot_dir>/<doc>/<section>/<seq>.txt
     <home>/resources/<pot_dir>/<doc>/meta.json

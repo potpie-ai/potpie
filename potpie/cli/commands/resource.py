@@ -3,8 +3,7 @@
 Document payloads are the bytes the graph only points at. ``resource import``
 accepts a local document or a prepared chunk directory. ``resource parse``
 prepares a chunk directory for review and summaries. ``resource get`` resolves
-a chunk id straight to its text. See "Resource store" in
-``docs/context-graph/architecture.md``.
+a chunk id straight to its text.
 
 Store commands use one typed operation (``resource_import``, ``resource_get``,
 ``resource_list``, ``resource_rm``, ``resource_index_*``) dispatched through

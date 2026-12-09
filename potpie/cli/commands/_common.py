@@ -48,7 +48,7 @@ from potpie.pots.resolution import (
     match_pot_ref,
 )
 
-# --- exit codes (cli-flow.md output contract) -------------------------------
+# --- exit codes (output contract) ------------------------------------------
 EXIT_OK = 0
 EXIT_VALIDATION = 1
 EXIT_UNAVAILABLE = 2

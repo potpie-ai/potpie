@@ -1,0 +1,34 @@
+<svg font-family="'Sulphur Point', sans-serif" font-weight="700" xmlns="http://www.w3.org/2000/svg" width="984" height="796" viewBox="0 0 984 796" role="img">
+<title>Local lookup: the task travels out and evidence travels back</title>
+<rect width="984" height="796" fill="#FFFFFF"/>
+<rect x="336" y="40" width="608" height="716" rx="16" fill="rgba(220,252,89,0.13)" stroke="#000000" stroke-width="2"/>
+<text x="640" y="83.98" font-size="24" fill="#022D2C" text-anchor="middle">Local daemon process</text>
+<path d="M160 260V732" stroke="#000000" stroke-width="1"/>
+<path d="M480 260V732" stroke="#000000" stroke-width="1"/>
+<path d="M800 260V732" stroke="#000000" stroke-width="1"/>
+<rect x="40" y="112" width="240" height="148" rx="16" fill="#FFFFFF" stroke="#000000" stroke-width="2"/>
+<g transform="translate(136 140) scale(2)" fill="none" stroke="#022D2C" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="19" height="17" rx="4"/><path d="M7 9.5l2.5 2.5L7 14.5M12.5 15H17"/></g>
+<text x="160" y="230.97" font-size="36" fill="#022D2C" text-anchor="middle">CLI</text>
+<rect x="360" y="112" width="240" height="148" rx="16" fill="#FFFFFF" stroke="#000000" stroke-width="2"/>
+<g transform="translate(456 140) scale(2)" fill="none" stroke="#022D2C" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="19" height="7" rx="3"/><rect x="2.5" y="13.5" width="19" height="7" rx="3"/><path d="M6 7h.01M6 17h.01M10 7h8M10 17h8"/></g>
+<text x="480" y="230.97" font-size="36" fill="#022D2C" text-anchor="middle">Daemon API</text>
+<rect x="680" y="112" width="240" height="148" rx="16" fill="#FFFFFF" stroke="#000000" stroke-width="2"/>
+<g transform="translate(776 140) scale(2)" fill="none" stroke="#022D2C" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="14" height="14" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></g>
+<text x="800" y="230.97" font-size="36" fill="#022D2C" text-anchor="middle">Engine</text>
+<path d="M160 348 L480 348 M472 356 L480 348 L472 340" fill="none" stroke="#000000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="248" y="311.98" font-size="24" fill="#022D2C" text-anchor="middle">resolve task</text>
+<circle cx="248" cy="348" r="24" fill="#FFFFFF" stroke="#000000" stroke-width="1"/>
+<text x="248" y="359.97" font-size="36" fill="#022D2C" text-anchor="middle">1</text>
+<path d="M480 460 L800 460 M792 468 L800 460 L792 452" fill="none" stroke="#000000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="640" y="423.98" font-size="24" fill="#022D2C" text-anchor="middle">read selected pot</text>
+<circle cx="640" cy="460" r="24" fill="#FFFFFF" stroke="#000000" stroke-width="1"/>
+<text x="640" y="471.97" font-size="36" fill="#022D2C" text-anchor="middle">2</text>
+<path d="M800 572 L480 572 M488 564 L480 572 L488 580" fill="none" stroke="#000000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="640" y="535.98" font-size="24" fill="#022D2C" text-anchor="middle">matching evidence</text>
+<circle cx="640" cy="572" r="24" fill="#FFFFFF" stroke="#000000" stroke-width="1"/>
+<text x="640" y="583.97" font-size="36" fill="#022D2C" text-anchor="middle">3</text>
+<path d="M480 684 L160 684 M168 676 L160 684 L168 692" fill="none" stroke="#000000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="248" y="647.98" font-size="24" fill="#022D2C" text-anchor="middle">ranked results</text>
+<circle cx="248" cy="684" r="24" fill="#FFFFFF" stroke="#000000" stroke-width="1"/>
+<text x="248" y="695.97" font-size="36" fill="#022D2C" text-anchor="middle">4</text>
+</svg>

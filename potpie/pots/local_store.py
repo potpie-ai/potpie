@@ -6,7 +6,7 @@ process). State lives at ``<home>/pots.json`` where ``<home>`` is
 ``$CONTEXT_ENGINE_HOME`` or ``~/.potpie``.
 
 This is intentionally a flat-file POC. The real control plane is the local
-state DB (SQLite + migrations) per ``cli-flow.md``.
+state DB (SQLite + migrations).
 
     TODO(stage-N): replace with the local state DB + migrations.
 """

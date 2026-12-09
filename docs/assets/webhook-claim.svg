@@ -1,0 +1,22 @@
+<svg font-family="'Sulphur Point', sans-serif" font-weight="700" xmlns="http://www.w3.org/2000/svg" width="464" height="392" viewBox="0 0 464 392" role="img">
+<title>A decision has a subject and supporting evidence</title>
+<rect width="464" height="392" fill="#FFFFFF"/>
+<path d="M232 72 L232 120 M224 112 L232 120 L240 112" fill="none" stroke="#000000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<g><rect x="187.76" y="86" width="88.49" height="20" fill="#FFFFFF"/><text x="232" y="100.32" font-size="13" fill="#022D2C" text-anchor="middle">has decision</text></g>
+<path d="M232 200 L232 204 A20 20 0 0 1 212 224 L132 224 A20 20 0 0 0 112 244 L112 296 M104 288 L112 296 L120 288" fill="none" stroke="#000000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<g><rect x="65.80" y="250" width="92.40" height="20" fill="#FFFFFF"/><text x="112" y="264.32" font-size="13" fill="#022D2C" text-anchor="middle">explained by</text></g>
+<path d="M232 200 L232 204 A20 20 0 0 0 252 224 L324 224 A20 20 0 0 1 344 244 L344 296 M336 288 L344 296 L352 288" fill="none" stroke="#000000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<g><rect x="301.30" y="250" width="85.41" height="20" fill="#FFFFFF"/><text x="344" y="264.32" font-size="13" fill="#022D2C" text-anchor="middle">checked by</text></g>
+<rect x="160" y="40" width="144" height="32" rx="8" fill="#022D2C"/>
+<text x="232" y="60.32" font-size="13" fill="#B4D13F" text-anchor="middle">Payments service</text>
+<rect x="146" y="120" width="172" height="80" rx="8" fill="#F7FFD9" stroke="#B4D13F" stroke-width="1"/>
+<text x="232" y="148.32" font-size="13" fill="#022D2C" text-anchor="middle">Skip duplicate events</text>
+<text x="232" y="164.32" font-size="13" fill="#022D2C" text-anchor="middle">A retry can deliver the</text>
+<text x="232" y="180.32" font-size="13" fill="#022D2C" text-anchor="middle">same event twice</text>
+<rect x="32" y="296" width="160" height="56" rx="8" fill="#FFFFFF" stroke="#000000" stroke-width="1"/>
+<text x="112" y="320.32" font-size="13" fill="#022D2C" text-anchor="middle">Pull request</text>
+<text x="112" y="336.32" font-size="13" fill="#022D2C" text-anchor="middle">Why add the guard?</text>
+<rect x="272" y="296" width="144" height="56" rx="8" fill="#FFFFFF" stroke="#000000" stroke-width="1"/>
+<text x="344" y="320.32" font-size="13" fill="#022D2C" text-anchor="middle">Replay test</text>
+<text x="344" y="336.32" font-size="13" fill="#022D2C" text-anchor="middle">Does it still work?</text>
+</svg>

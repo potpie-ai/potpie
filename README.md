@@ -12,124 +12,98 @@
   <a href="https://github.com/potpie-ai/potpie/blob/main/LICENSE"><img src="https://img.shields.io/github/license/potpie-ai/potpie?style=for-the-badge&label=License&color=64748b&labelColor=111827" alt="Apache 2.0"></a>
 </p>
 
-[Potpie](https://potpie.ai) turns your codebase and software development lifecycle into a living context graph for AI agents.
-It indexes code, structure, decisions, source history, team knowledge and engineering workflows, so agents can answer questions, plan changes, debug failures, and write code with project-specific context.
+[Potpie](https://potpie.ai) is a CLI that stores a context graph for each project on your machine. The graph links code to the decisions, past fixes, owners, and conventions behind it, and each fact keeps a reference to its source. Coding agents such as Claude Code, Codex, Cursor, and OpenCode read the graph before a task and record what they learn after it.
 
-![Potpie context graph demo](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/context_graph.gif)
+![Animation of a Potpie context graph with linked project entities](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/context_graph.gif)
 
-## Install and setup Potpie
+## Get started
 
-### Step 1: install the CLI through [PyPI](https://pypi.org/project/potpie/) with `uv` or `pip`:
+Potpie needs Python 3.12, 3.13, or 3.14. Install the CLI from [PyPI](https://pypi.org/project/potpie/) with `uv`:
 
 ```bash
 uv tool install potpie
 ```
 
-or:
+If you use `pip` instead, run `python3 -m pip install --user potpie`. The `uv tool` install keeps Potpie and its dependencies out of your system Python packages.
 
-```bash
-python3 -m pip install --user potpie
-```
-
-> [!NOTE]
-> `uv tool install potpie` is recommended for CLI installs because global
-> mutation of Python packages is generally not recommended.
-
-### Step 2: Run the Potpie setup wizard
+In the repository that you want your coding agent to work on, run the setup wizard:
 
 ```bash
 potpie setup
 ```
 
-The setup wizard provisions local config, storage, the daemon, a default pot, and
-agent skills. It also lets you choose integrations and the coding harness Potpie
-should configure.
+The wizard creates the Potpie home directory (`~/.potpie`), provisions the local graph database, and starts the daemon. It then asks which integrations to connect and which coding agents get Potpie skills. Last, it creates your first pot and registers the current repository as a source of that pot.
 
-![Potpie setup wizard](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/wiz_screen.png)
+![The Potpie setup wizard with its checklist of setup steps](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/wiz_screen.png)
 
-### Step 3: Open your configured harness
+Open your coding agent in the same repository and ask it to use Potpie, for example "Use Potpie to build a baseline for this repository." The installed skills tell the agent which `potpie` commands to run. You do not run a separate ingestion command. Registering a source stores only its location, and the agent reads the source and records the facts.
 
-Potpie is already integrated into your selected harness.
-You can start using Potpie with the repo of your choice.
+![Codex running Potpie commands for a repository](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/codex_potpie.png)
 
-Open your previously selected harness and ask it to use Potpie for the repo.
-![Potpie in OpenAI Codex](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/codex_potpie.png)
-
-
-> [!NOTE]
-> You don't need to run a separate manual ingest command. The CLI registers
-> sources and the configured agent can ingest or update project context when the
-> task requires it.
-
-You can view your context graph in the web UI:
+To browse the graph, open the graph explorer that the daemon serves:
 
 ```bash
 potpie ui
 ```
 
-This will open a graph explorer in your browser.
-![Potpie web UI](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/web_ui.png)
+![The Potpie graph explorer showing project entities and the links between them](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/web_ui.png)
 
-## Basic CLI user checklist
+The quickstart in the [Potpie documentation](https://docs.potpie.ai) walks through each step and shows the expected output.
 
-The main CLI commands are:
+## Common commands
 
 | Command | Purpose |
 | --- | --- |
-| `potpie setup` | Run first-time local setup for config, daemon, default pot, and agent skills. |
-| `potpie login` | Sign in to Potpie for account-backed and managed features. |
-| `potpie github login` / `potpie linear login` | Connect source integrations you want agents to use. |
-| `potpie status` | Show context readiness for the active pot, including daemon, graph, and skill checks. |
-| `potpie auth status` | Show configured integration auth status. |
-| `potpie auth status --verify` | Verify integration credentials with lightweight API checks. |
-| `potpie doctor` | Run local diagnostics for daemon, backend capabilities, and skill drift. |
-| `potpie source add repo .` | Register the current repo as a source for the resolved pot. |
-| `potpie pot list` / `potpie pot use <id-or-name>` | List pots and choose the active workspace. |
-| `potpie resolve "<task>"` | Pull the context an agent should read before doing a task. |
-| `potpie search "<query>"` | Look up a specific file, workflow, bug, decision, or convention. |
-| `potpie record --type <type> --summary "<summary>"` | Write a durable project learning. |
-| `potpie graph ...` | Use lower-level graph reads, quality checks, proposals, and commits. |
-| `potpie ui` | Open the local graph explorer served by the daemon. |
-| `potpie skills install --agent <agent>` | Install or refresh Potpie guidance for an agent harness. |
+| `potpie setup` | Create the config, graph database, daemon, first pot, and agent skills. Safe to run again. |
+| `potpie status` | Show the daemon state, the active pot, backend readiness, graph counts, and missing skills. |
+| `potpie doctor` | Diagnose the daemon, the graph backend, and skill drift. |
+| `potpie login` | Sign in to a Potpie account for a managed host. Local use needs no account. |
+| `potpie github login` / `potpie linear login` | Sign in to GitHub or Linear so that agents can read those sources. |
+| `potpie auth status --verify` | Show which integrations are signed in, and check each credential with a read-only API call. |
+| `potpie source add repo .` | Register the current repository as a source of the active pot. This does not read the repository. |
+| `potpie pot list` / `potpie pot use <name-or-id>` | List pots, or select the active pot. |
+| `potpie resolve "<task>"` | Return the context that an agent reads before a task. |
+| `potpie search "<query>"` | Look up a specific phrase or entity. |
+| `potpie record --type <type> --summary "<summary>"` | Record a decision, fix, preference, or other fact. |
+| `potpie graph <command>` | Read named views, propose and commit graph changes, and export or import snapshots. |
+| `potpie ui` | Open the graph explorer that the daemon serves. |
+| `potpie skills install --agent <agent>` | Install or refresh Potpie skills for a coding agent. |
 
 Examples:
 
 ```bash
-potpie setup --repo . --agent claude
-potpie github login
-potpie auth status
+potpie setup --repo . --agent codex --yes
 potpie status
-potpie source add repo .
 potpie resolve "what should I know before working in this repository?"
 potpie search "authentication flow"
-potpie record --type decision --summary "Prefer the Potpie CLI for graph work"
+potpie record --type decision \
+  --summary "Prefer the Potpie CLI for graph work" \
+  --detail rationale="Agents and people use the same commands"
 ```
 
-You can find an exhaustive list with more examples in our [docs](https://docs.potpie.ai).
+For every command and option, see the [Potpie documentation](https://docs.potpie.ai).
 
-## Integrations and Coding Harnesses
+## Integrations and coding agents
 
-Potpie supports a variety of integrations and coding harnesses, with more coming.
-If your team needs a new integration or harness, please
-[raise a ticket](https://github.com/potpie-ai/potpie/issues/new/choose).
+Potpie signs in to the following project tools and installs skills into the following coding agents. To request another integration or coding agent, [open an issue](https://github.com/potpie-ai/potpie/issues/new/choose).
 
 ### Integrations
 
 | Tool | Description |
 | --- | --- |
-| ![GitHub][github-badge] | Index repositories, pull requests, issues, reviews and source history. |
-| ![Linear][linear-badge] | Index teams, issues, projects and documents. |
-| ![Jira][jira-badge] | Index projects, issues, status and changelog context. |
-| ![Confluence][confluence-badge] | Index spaces, pages, runbooks and decisions. |
+| ![GitHub][github-badge] | Agents read repositories, pull requests, issues, reviews, and source history. |
+| ![Linear][linear-badge] | Agents read teams, issues, projects, and documents. |
+| ![Jira][jira-badge] | Agents read projects, issues, status, and changelogs. |
+| ![Confluence][confluence-badge] | Agents read spaces and pages, such as runbooks and decision records. |
 
-### Coding harnesses
+### Coding agents
 
 | Tool | Description |
 | --- | --- |
-| ![Claude Code][claude-badge] | Install Potpie instructions and skills for Claude Code. |
-| ![OpenAI Codex][codex-badge] | Install Potpie instructions and skills for OpenAI Codex. |
-| ![Cursor][cursor-badge] | Install Potpie instructions and skills for Cursor. |
-| ![OpenCode][opencode-badge] | Install Potpie skills for OpenCode. |
+| ![Claude Code][claude-badge] | Installs skills in `~/.claude/skills` and a Potpie block in `~/.claude/CLAUDE.md`. |
+| ![OpenAI Codex][codex-badge] | Installs skills in `~/.agents/skills` and a Potpie block in `~/.codex/AGENTS.md`. |
+| ![Cursor][cursor-badge] | Installs skills in `~/.cursor/skills`. |
+| ![OpenCode][opencode-badge] | Installs skills in `~/.config/opencode/skills`. |
 
 [github-badge]: https://img.shields.io/badge/GitHub-111827?style=flat-square&logo=github&logoColor=white
 [linear-badge]: https://img.shields.io/badge/Linear-111827?style=flat-square&logo=linear&logoColor=white
@@ -142,21 +116,23 @@ If your team needs a new integration or harness, please
 
 ## Architecture
 
-Potpie's current architecture is CLI-first. CLI is designed to be used by both humans and agents. Read the deeper architecture notes in [`docs/context-graph/architecture.md`](https://github.com/potpie-ai/potpie/blob/main/docs/context-graph/architecture.md).
+People and coding agents use the same `potpie` commands. The CLI sends graph reads and writes to the local daemon (`potpie-daemon`), which stores the graph in an embedded database under `~/.potpie`. To share a graph with a team, you select a managed host with `potpie host set <url>`.
+
+The documentation source is in [`docs/`](https://github.com/potpie-ai/potpie/tree/main/docs) and is published at [docs.potpie.ai](https://docs.potpie.ai).
 
 ## License
 
-This project is licensed under the Apache 2.0 License. See [LICENSE](https://github.com/potpie-ai/potpie/blob/main/LICENSE).
+Potpie is licensed under the Apache 2.0 License. See [LICENSE](https://github.com/potpie-ai/potpie/blob/main/LICENSE).
 
+## Community and support
 
-## Community & Support
+Use these channels for help and feedback:
 
-- [GitHub Issues](https://github.com/potpie-ai/potpie/issues): bugs and repository-scoped requests
-- [Discord](https://discord.gg/ryk5CMD5v6): community discussion and support
-- [Docs](https://docs.potpie.ai): setup, product guides, and integration details
+- [GitHub Issues](https://github.com/potpie-ai/potpie/issues) for bug reports and feature requests
+- [Discord](https://discord.gg/ryk5CMD5v6) for questions and discussion
+- [Potpie documentation](https://docs.potpie.ai) for setup, guides, and integration details
 
-New contributions are always welcome. Read the [Contributing Guide](https://github.com/potpie-ai/potpie/blob/main/.github/CONTRIBUTING.md)
-to set up your environment, understand the workflow, and open a pull request.
+To contribute, read the [contributing guide](https://github.com/potpie-ai/potpie/blob/main/.github/CONTRIBUTING.md). It explains how to set up a development environment, run the tests, and open a pull request.
 
 <a href="https://github.com/potpie-ai/potpie/graphs/contributors">
   <img src="https://contributors-img.web.app/image?repo=potpie-ai/potpie" alt="Contributors" />

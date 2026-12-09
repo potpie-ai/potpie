@@ -365,7 +365,7 @@ class NudgeRequest(EngineRequest):
 
 # --- document resources -----------------------------------------------------
 # Document payloads (the bytes the graph only points at) and the retrieval
-# index over them. See "Resource store" in ``docs/context-graph/architecture.md``.
+# index over them.
 
 
 @dataclass(frozen=True, slots=True)

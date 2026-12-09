@@ -192,7 +192,7 @@ def build_app() -> typer.Typer:
     auth_cmds.register(app)
     ui_cmds.register(app)
 
-    # Command groups (one per cli-flow.md section).
+    # Command groups.
     app.add_typer(host_cmds.host_app, name="host")
     app.add_typer(pots.pot_app, name="pot")
     app.add_typer(pots.source_app, name="source")
@@ -205,7 +205,7 @@ def build_app() -> typer.Typer:
     app.add_typer(resource_cmds.resource_app, name="resource")
     app.add_typer(code_cmds.code_app, name="code")
     # Keep cloud discoverable but below the local happy path — managed routing
-    # is still in development (see cli-flow.md).
+    # is still in development.
     app.add_typer(
         cloud.cloud_app,
         name="cloud",

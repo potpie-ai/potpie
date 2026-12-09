@@ -5,7 +5,7 @@ each outcome into a ``SetupReport``. Each step is wrapped so an unbuilt body
 (``CapabilityNotImplemented``) becomes a ``not_implemented`` ``StepResult`` and
 any other error becomes ``failed`` — setup runs what is ready and reports the
 rest, never crashing. **Hard** steps gate ``SetupReport.ok``; **soft** steps do
-not. See docs/context-graph/architecture.md "Component Lifecycle & Setup".
+not.
 
 One ``_SEAM_PLAN`` table is the single source of truth for the ordered steps,
 their owners, and their actions; ``preview`` (dry-run) and ``run`` both derive

@@ -253,7 +253,8 @@ for a maintainer to approve and merge it.
 
 ## Documentation
 
-User-facing docs live under [`docs/`](../docs/). Update the matching page when a
+User-facing docs live under [`docs/`](../docs/) and are published to
+[docs.potpie.ai](https://docs.potpie.ai). Update the matching page when a
 change affects a command, setup step, or integration. Keep examples consistent
 with the implemented behavior and check any commands you change.
 
