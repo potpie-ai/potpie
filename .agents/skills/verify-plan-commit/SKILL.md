@@ -17,10 +17,11 @@ If covered code changed in commits that nobody checked with this skill, use `/ma
 
 A change touches the model when it edits a function in the coverage record below, or when it adds a writer of the plan row's `status`, `commit_attempt_id`, or `commit_attempt_started_at`. A change to result text, logging, approval, or `verify` does not, unless it moves a plan-store call or a backend call.
 
-Ask of every such change: does it add, remove, or reorder a `plan_store.get`, a `plan_store.compare_and_set`, a `lookup_execution`, a `current_version` read, or a `compare_and_apply` inside `commit_mutation` or `commit_status`? Each of those calls is one action in the model. Three orders must stay:
+Ask of every such change: does it add, remove, or reorder a `plan_store.get`, a `plan_store.compare_and_set`, a `lookup_execution`, a `current_version` read, or a `compare_and_apply` inside `commit_mutation` or `commit_status`? Each of those calls is one action in the model. Four orders must stay:
 
 - The receipt lookup runs before every check of the row's status, its claim, and its expiry.
 - A swap to `conflict` follows a receipt lookup that ran after the revision read.
+- The expiry check runs before the reservation, and every path of the expiry branch returns.
 - A swap to `expired` applies to a row that never reserved a commit attempt. For a `committing` or `error` row, it follows a revision read that saw a moved revision, and then a receipt lookup.
 
 ## Run
@@ -39,11 +40,12 @@ Read every TLC result with the `/statechart` skill. It tells each violation as i
 
 ## Properties
 
-`PlanCommit.cfg` checks four properties:
+`PlanCommit.cfg` checks five properties:
 
 - `AppliedAtMostOnce`. The plan's batch is written to the graph at most once.
 - `CommittedMeansLanded`. A plan stored as `committed` has a backend receipt under its mutation id.
 - `FailedMeansNotLanded`. A plan is stored as `conflict` or `expired`, and its caller told that nothing was applied, only when the plan wrote nothing.
+- `ExpiredPlanStartsNoAttempt`. A call that saw the plan expired on entry reserves no commit attempt. An attempt that was reserved before the plan expired can still finish.
 - `LandedGetsCommitted`. Once the write is in the graph, callers that keep asking get the row to `committed`, and the row stays `committed`. This is a liveness property. A failure ends in `Stuttering` or in `Back to state`.
 
 The README section "Why a failed plan wrote nothing" says how `commit_mutation` keeps `FailedMeansNotLanded`, and lists the three routes by which the property failed before commit `7f16d757`.
@@ -63,13 +65,14 @@ To confirm a trace on the real code, drive `GraphWorkbenchService.commit` from t
 2. Change the action to match the new code. If the order of two calls changed, change the order of the two actions.
 3. Change a property only when the promise changed on purpose. Cite the docstring, test, or commit message that says so, and write down the old wording and the new wording.
 4. Run `make check-graph-write`.
-5. Show that each property can still fail. Set each of these to `FALSE` in `PlanCommit.cfg`, one at a time, and confirm the violation: `RecheckReceipt` and `ExpiryNeedsProof` each violate `FailedMeansNotLanded`, `LookupFirst` violates `LandedGetsCommitted`, `DoorStoresReceipt` violates `CommittedMeansLanded`, and `DoorKeepsContract` violates `AppliedAtMostOnce`. Set all five back to `TRUE` and run the command again.
+5. Show that each property can still fail. Set each of these to `FALSE` in `PlanCommit.cfg`, one at a time, and confirm the violation: `ChecksExpiry` violates `ExpiredPlanStartsNoAttempt`, `RecheckReceipt` and `ExpiryNeedsProof` each violate `FailedMeansNotLanded`, `LookupFirst` violates `LandedGetsCommitted`, `DoorStoresReceipt` violates `CommittedMeansLanded`, and `DoorKeepsContract` violates `AppliedAtMostOnce`. Set all six back to `TRUE` and run the command again.
 6. Move the sync commit below to the commit you checked. Move it only after step 4 ran on that commit.
 
 The last scratch changes that were checked and reverted, all on `commit_mutation` at commit `7f16d757`:
 
 - The second lookup and the expiry proof were taken out (the file as of `f6abe0b8`). Tests in `test_mutation_recovery_contract.py` failed, and a two-thread replay stored `conflict` or `expired` for a landed write on three routes of three. `RecheckReceipt = FALSE` and `ExpiryNeedsProof = FALSE` mirror that change, and TLC violated `FailedMeansNotLanded` for each.
 - The second lookup was taken out of the expiry branch only. `test_own_write_landing_during_commit_is_committed_not_failed` failed for an expired plan: the row said `expired` for a landed write.
+- The expiry check was disabled. Five tests in the same file failed, among them `test_expiry_before_any_attempt_is_still_expired`: an expired plan was reserved and written. `ChecksExpiry = FALSE` mirrors that change, and TLC violated `ExpiredPlanStartsNoAttempt`.
 - The receipt from the lookup on entry was used only for a row that was not final, not `committing`, and not expired. Tests in the same file failed, among them the case of a live claim with `recover_stale=False`. `LookupFirst = FALSE` mirrors that change, and TLC violated `LandedGetsCommitted`.
 
 The last intended promise change: commit `7f16d757` ("Stop commit from reporting a landed plan as conflict or expired") made `commit_mutation` keep `FailedMeansNotLanded`. The property kept its formula and its wording, and moved from two configs that had to fail into `PlanCommit.cfg`. The same commit changed what `commit` answers for a plan that expired after a commit attempt started. The answer was `expired` in every case. It is now `expired` only when the revision has moved and no receipt exists, `committed` when a receipt exists, and `error` with `plan_expired_unresolved` otherwise. The commit message and the `test_expiry_after_an_attempt_*` tests say so.

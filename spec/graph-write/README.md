@@ -148,11 +148,12 @@ The model keeps three fields of `GraphMutationPlanRecord`. Two real rows that di
 
 ### Properties
 
-`PlanCommit.cfg` must pass. It checks four properties:
+`PlanCommit.cfg` must pass. It checks five properties:
 
 - `AppliedAtMostOnce`. The plan's batch is written to the graph at most once.
 - `CommittedMeansLanded`. A plan stored as `committed` has a backend receipt under its mutation id.
 - `FailedMeansNotLanded`. A plan is stored as `conflict` or `expired`, and its caller told that nothing was applied, only when the plan wrote nothing.
+- `ExpiredPlanStartsNoAttempt`. A call that saw the plan expired on entry reserves no commit attempt. An attempt that was reserved before the plan expired can still finish.
 - `LandedGetsCommitted`. Once the write is in the graph, callers that keep asking get the row to `committed`, whatever the row said before, and the row stays `committed`.
 
 `LandedGetsCommitted` is a liveness property. It holds under three assumptions, written as `FairSpec`: somebody keeps calling `commit`, `commit_status`, or `verify_commit`, the receipt lookup answers now and then, and a caller that holds the receipt is not killed every time before it stores the result.
@@ -180,8 +181,9 @@ The regression tests are in `potpie/context-engine/tests/unit/durability/test_mu
 
 ### How to show that a property can fail
 
-Five constants turn a property red. All are `TRUE` in the checked model.
+Six constants turn a property red. All are `TRUE` in the checked model.
 
+- `ChecksExpiry = FALSE` mirrors a `commit_mutation` without the `record.is_expired(now=now)` branch. `ExpiredPlanStartsNoAttempt` fails: a call that saw the plan expired reserves it.
 - `RecheckReceipt = FALSE` mirrors a `commit_mutation` that stores `conflict` or `expired` for a moved revision without the second lookup. `FailedMeansNotLanded` fails.
 - `ExpiryNeedsProof = FALSE` mirrors a `commit_mutation` that stores `expired` for a `committing` or `error` row as it does for a row without an attempt. `FailedMeansNotLanded` fails.
 - `LookupFirst = FALSE` mirrors a `commit_mutation` and a `commit_status` that answer from the row's status, claim, and expiry before the receipt lookup. `LandedGetsCommitted` fails. One route: the caller that wrote stops while its claim is live, and every later caller is refused for that claim without a lookup.

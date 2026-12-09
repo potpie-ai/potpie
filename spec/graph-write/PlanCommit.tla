@@ -24,6 +24,7 @@ CONSTANTS
   LookupFirst,           \* FALSE: the row's status, claim and expiry are answered before the receipt lookup
   RecheckReceipt,        \* FALSE: a moved revision is stored as conflict or expired without a second receipt lookup
   ExpiryNeedsProof,      \* FALSE: a row that had a commit attempt is stored as expired like a row that had none
+  ChecksExpiry,          \* FALSE: commit does not look at expires_at
   OwnerDiesBeforeTimeout \* TRUE: a claim goes stale only after its owner stopped
 
 Callers == {"a", "b"}
@@ -98,7 +99,7 @@ FromRow(c) ==
     THEN "idle"   \* refused: the row is final
   ELSE IF rec[c].status = "committing" /\ ~sawStale[c]
     THEN "idle"   \* another caller holds a live claim
-  ELSE IF sawExpired[c]
+  ELSE IF ChecksExpiry /\ sawExpired[c]
     THEN IF ExpiryNeedsProof /\ rec[c].status \in {"committing", "error"}
          THEN "expiredVersion" ELSE "markExpired"
   ELSE "none"
@@ -325,5 +326,11 @@ LandedGetsCommitted == (landed = 1) ~> [](plan.status = "committed")
 \* A plan is stored as conflict or expired, and its caller told that nothing
 \* was applied, only when the plan wrote nothing.
 FailedMeansNotLanded == plan.status \in {"conflict", "expired"} => landed = 0
+
+\* A call that saw the plan expired on entry reserves no commit attempt. An
+\* attempt that was reserved before the plan expired may still finish.
+ExpiredPlanStartsNoAttempt ==
+  \A c \in Callers:
+    sawExpired[c] => pc[c] \notin {"apply", "applyConflict", "applyError", "finalize"}
 
 =============================================================================
