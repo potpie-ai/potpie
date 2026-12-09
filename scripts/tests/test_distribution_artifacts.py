@@ -98,7 +98,7 @@ def test_root_install_requires_its_local_engine_pin(tmp_path):
 
 
 def test_stable_abi_wheel_matches_supported_cpython_versions(tmp_path):
-    _wheel(tmp_path, "potpie-parsing", "0.3.0", "cp312-abi3-macosx_11_0_arm64")
+    _wheel(tmp_path, "potpie-parsing", "0.1.0", "cp312-abi3-macosx_11_0_arm64")
     manifest.write_manifest(tmp_path, COMMIT)
     artifacts = manifest.load_artifacts(tmp_path, COMMIT)
     for python in ("3.12", "3.13", "3.14"):
