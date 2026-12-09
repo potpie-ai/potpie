@@ -268,13 +268,16 @@ def _repo_identity_key(value: str) -> str | None:
 def _legacy_key_identity(key: str) -> str:
     # Keys saved by the old copy could start with the URL's user or token
     # (``git@github.com/acme/api``), and kept ``.git`` when the URL ended in
-    # ``.git/``. Drop the user, then normalize the rest like any remote.
-    # Local path keys were already resolved paths, so they stay as they are.
+    # ``.git/``. Canonical keys never carry a user, so only a key with one is
+    # known to be legacy: drop the user and normalize the rest. Any other key
+    # is returned as is, so a repo whose name ends in ``.git`` keeps its own
+    # default. Local path keys were already resolved paths.
     if Path(key).is_absolute():
         return key
     host, sep, path = key.partition("/")
-    if "@" in host:
-        host = host.rsplit("@", 1)[1]
+    if "@" not in host:
+        return key
+    host = host.rsplit("@", 1)[1]
     return normalize_repo_ref(f"{host}{sep}{path}") or key
 
 
