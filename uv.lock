@@ -2358,12 +2358,12 @@ dependencies = [
 all = [
     { name = "aiohttp" },
     { name = "falkordb" },
-    { name = "falkordblite", marker = "sys_platform != 'win32'" },
+    { name = "falkordblite", marker = "(platform_machine != 'x86_64' and sys_platform == 'darwin') or (sys_platform != 'darwin' and sys_platform != 'win32')" },
     { name = "fastapi" },
     { name = "hatchet-sdk" },
     { name = "hiredis", marker = "sys_platform != 'win32'" },
     { name = "httpx" },
-    { name = "ladybug", marker = "sys_platform == 'win32'" },
+    { name = "ladybug", marker = "(platform_machine == 'x86_64' and sys_platform == 'darwin') or sys_platform == 'win32'" },
     { name = "neo4j" },
     { name = "opentelemetry-exporter-otlp", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64') or sys_platform != 'win32'" },
     { name = "opentelemetry-exporter-otlp-proto-http", marker = "(platform_machine == 'ARM64' and sys_platform == 'win32') or (platform_machine == 'aarch64' and sys_platform == 'win32') or (platform_machine == 'arm64' and sys_platform == 'win32')" },
@@ -2411,9 +2411,9 @@ ladybug = [
 ]
 local = [
     { name = "falkordb" },
-    { name = "falkordblite", marker = "sys_platform != 'win32'" },
+    { name = "falkordblite", marker = "(platform_machine != 'x86_64' and sys_platform == 'darwin') or (sys_platform != 'darwin' and sys_platform != 'win32')" },
     { name = "hiredis", marker = "sys_platform != 'win32'" },
-    { name = "ladybug", marker = "sys_platform == 'win32'" },
+    { name = "ladybug", marker = "(platform_machine == 'x86_64' and sys_platform == 'darwin') or sys_platform == 'win32'" },
     { name = "qdrant-edge-py", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64') or sys_platform != 'win32'" },
     { name = "redis", marker = "sys_platform != 'win32'" },
 ]
@@ -2446,13 +2446,13 @@ dev = [
 requires-dist = [
     { name = "aiohttp", marker = "extra == 'hatchet'", specifier = ">=3.14.3" },
     { name = "falkordb", marker = "extra == 'local'", specifier = ">=1.8" },
-    { name = "falkordblite", marker = "python_full_version >= '3.12' and sys_platform != 'win32' and extra == 'local'", specifier = ">=0.13.1" },
+    { name = "falkordblite", marker = "(python_full_version >= '3.12' and platform_machine != 'x86_64' and sys_platform == 'darwin' and extra == 'local') or (python_full_version >= '3.12' and sys_platform != 'darwin' and sys_platform != 'win32' and extra == 'local')", specifier = ">=0.13.1" },
     { name = "fastapi", marker = "extra == 'http'", specifier = ">=0.115.0" },
     { name = "hatchet-sdk", marker = "extra == 'hatchet'", specifier = ">=1.29.0" },
     { name = "hiredis", marker = "python_full_version >= '3.12' and sys_platform != 'win32' and extra == 'local'", specifier = ">=3.0.0" },
     { name = "httpx", specifier = ">=0.28.0" },
     { name = "httpx", marker = "extra == 'http'", specifier = ">=0.28.0" },
-    { name = "ladybug", marker = "sys_platform == 'win32' and extra == 'local'", specifier = ">=0.20.4,<0.21" },
+    { name = "ladybug", marker = "(platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'local') or (sys_platform == 'win32' and extra == 'local')", specifier = ">=0.20.4,<0.21" },
     { name = "ladybug", marker = "extra == 'ladybug'", specifier = ">=0.20.4,<0.21" },
     { name = "neo4j", marker = "extra == 'neo4j'", specifier = ">=5.28.0" },
     { name = "openai", marker = "extra == 'benchmarks'", specifier = ">=1.50.0" },

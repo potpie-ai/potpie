@@ -201,6 +201,25 @@ def test_non_windows_package_import_failure_keeps_original_diagnostic(monkeypatc
     assert caught.value is failure
 
 
+def test_macos_missing_homebrew_openssl_is_actionable(monkeypatch):
+    failure = ImportError(
+        "dlopen(_lbug.so): Library not loaded: "
+        "/usr/local/opt/openssl@3/lib/libssl.3.dylib"
+    )
+
+    def load(name):
+        raise failure
+
+    monkeypatch.setattr(native.sys, "platform", "darwin")
+    monkeypatch.setattr(native.importlib, "import_module", load)
+    monkeypatch.setattr(
+        native, "ensure_ladybug_openssl", lambda: pytest.fail("unexpected bootstrap")
+    )
+    with pytest.raises(ImportError, match="brew install openssl@3") as caught:
+        native._require_ladybug()
+    assert caught.value.__cause__ is failure
+
+
 def test_missing_package_is_actionable(monkeypatch):
     def missing(name):
         raise ModuleNotFoundError(f"No module named {name!r}", name=name)

@@ -601,26 +601,33 @@ def _ensure_lite_durability(db: Any, path: str) -> None:
         )
 
 
-def _local_extra_next_action(system: str | None = None) -> str:
+def _local_extra_next_action(
+    system: str | None = None, machine: str | None = None
+) -> str:
     """The repair for a missing FalkorDBLite, which depends on the platform.
 
-    The ``local`` extra skips FalkorDBLite on Windows because no Windows build
-    of it exists, so telling a Windows user to install that extra sends them
-    in a circle.
+    The ``local`` extra skips FalkorDBLite on Windows and Intel macOS because
+    no build of it exists there, so telling those users to install that extra
+    sends them in a circle.
     """
 
-    if (system or platform.system()) == "Windows":
+    system = system or platform.system()
+    machine = machine or platform.machine()
+    if system == "Windows" or (system == "Darwin" and machine == "x86_64"):
         return (
-            "FalkorDBLite publishes no Windows build, so the falkordb_lite "
-            "backend cannot run here: set CONTEXT_ENGINE_BACKEND=embedded for "
-            "the file-backed local backend, or run FalkorDB as a server "
+            "FalkorDBLite publishes no Windows or Intel macOS build, so the "
+            "falkordb_lite backend cannot run here: set "
+            "CONTEXT_ENGINE_BACKEND=ladybug (installed by the local extra) or "
+            "CONTEXT_ENGINE_BACKEND=embedded for the file-backed local backend, "
+            "or run FalkorDB as a server "
             "(CONTEXT_ENGINE_FALKORDB_MODE=server and CONTEXT_ENGINE_FALKORDB_URL)"
         )
     return (
         "install the embedded store with "
         "`pip install 'potpie-context-engine[local]'` (FalkorDBLite ships "
-        "wheels for macOS and for Linux with glibc 2.39 or newer), or set "
-        "CONTEXT_ENGINE_BACKEND=embedded for the file-backed local backend"
+        "wheels for Apple Silicon macOS and for Linux with glibc 2.34 or "
+        "newer), or set CONTEXT_ENGINE_BACKEND=embedded for the file-backed "
+        "local backend"
     )
 
 

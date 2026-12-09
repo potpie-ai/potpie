@@ -447,11 +447,20 @@ def test_local_runtime_accepts_backend_env(
 
 
 @pytest.mark.parametrize(
-    ("platform", "expected"),
-    [("win32", "ladybug"), ("darwin", "falkordb_lite"), ("linux", "falkordb_lite")],
+    ("platform", "machine", "expected"),
+    [
+        ("win32", "AMD64", "ladybug"),
+        ("darwin", "x86_64", "ladybug"),
+        ("darwin", "arm64", "falkordb_lite"),
+        ("linux", "aarch64", "falkordb_lite"),
+    ],
 )
 def test_local_runtime_uses_platform_backend_default(
-    platform: str, expected: str, tmp_path, monkeypatch: pytest.MonkeyPatch
+    platform: str,
+    machine: str,
+    expected: str,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from potpie_context_engine.core import lifecycle
 
@@ -462,6 +471,7 @@ def test_local_runtime_uses_platform_backend_default(
 
     with monkeypatch.context() as platform_patch:
         platform_patch.setattr(lifecycle.sys, "platform", platform)
+        platform_patch.setattr(lifecycle.platform, "machine", lambda: machine)
         assert default_backend_profile() == expected
         assert lifecycle.SetupPlan().backend == expected
 
