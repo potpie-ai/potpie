@@ -301,6 +301,40 @@ def test_setting_a_repo_default_replaces_its_legacy_credential_key(
     assert "glpat-secret" not in state_path.read_text()
 
 
+def test_legacy_key_from_a_url_ending_in_git_slash_is_read_and_cleared(
+    runtime, tmp_path
+) -> None:
+    pot = runtime.root.pots.create_pot(name="shop", use=True)
+    state_path = tmp_path / "pots.json"
+    # ``https://tok@github.com/acme/shop.git/`` was stored with the token and
+    # ``.git`` because the old copy checked for ``.git`` before the slash.
+    _seed_repo_defaults(state_path, {"tok@github.com/acme/shop.git": pot.pot_id})
+
+    assert runtime.root.pots.repo_default(repo="github.com/acme/shop") == pot.pot_id
+    assert runtime.root.pots.list_repo_defaults() == {
+        "github.com/acme/shop": pot.pot_id
+    }
+
+    assert runtime.root.pots.clear_repo_default(
+        repo="https://tok@github.com/acme/shop.git/"
+    )
+    assert runtime.root.pots.repo_default(repo="github.com/acme/shop") is None
+    assert "tok@" not in state_path.read_text()
+
+
+def test_local_path_repo_default_keeps_its_path_key(runtime, tmp_path) -> None:
+    pot = runtime.root.pots.create_pot(name="local", use=True)
+    repo_dir = tmp_path / "Acme-Shop"
+    repo_dir.mkdir()
+
+    runtime.root.pots.set_repo_default(repo=str(repo_dir), pot_id=pot.pot_id)
+
+    assert runtime.root.pots.repo_default(repo=str(repo_dir)) == pot.pot_id
+    assert runtime.root.pots.list_repo_defaults() == {
+        str(repo_dir.resolve()): pot.pot_id
+    }
+
+
 def test_local_identity_remains_no_auth(runtime) -> None:
     identity = runtime.root.auth.whoami()
 
