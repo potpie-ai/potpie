@@ -52,8 +52,15 @@ def _edge() -> Any:
 
 
 def _lock(path: Path) -> int:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:
+        # An unwritable store must read as unavailable vectors, not break
+        # lexical search or status.
+        raise QdrantError(
+            f"embedded Qdrant storage cannot be opened ({exc.strerror})"
+        ) from None
     try:
         if fcntl is not None:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)

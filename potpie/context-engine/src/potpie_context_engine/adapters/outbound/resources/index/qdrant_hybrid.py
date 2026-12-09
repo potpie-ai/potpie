@@ -106,7 +106,10 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
     @property
     def collection(self) -> str:
         name, dimensions = self._embedder_identity()
-        return sync.collection_name(self._namespace, name or "none", dimensions or 0)
+        destination = self.qdrant_url.rstrip("/") if self.qdrant_url else "embedded"
+        return sync.collection_name(
+            self._namespace, name or "none", dimensions or 0, destination
+        )
 
     def _client(self) -> QdrantStore:
         if self.transport is None:

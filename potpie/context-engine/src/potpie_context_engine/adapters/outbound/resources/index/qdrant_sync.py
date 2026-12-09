@@ -93,8 +93,20 @@ def initialize(conn: sqlite3.Connection) -> str:
     return str(namespace)
 
 
-def collection_name(namespace: str, model: str, dimensions: int) -> str:
-    digest = hashlib.sha256(f"{model}\0{dimensions}".encode()).hexdigest()[:16]
+def collection_name(
+    namespace: str, model: str, dimensions: int, destination: str
+) -> str:
+    """Name the collection, and the key its publication state is tracked under.
+
+    ``destination`` is part of the identity because ``qdrant_points.synced``
+    records what one store confirmed. Switching between embedded Qdrant and a
+    service, or between services, must not count points the other store
+    received; a separate key makes each destination republish what it lacks
+    from cached embeddings.
+    """
+    digest = hashlib.sha256(
+        f"{model}\0{dimensions}\0{destination}".encode()
+    ).hexdigest()[:16]
     return f"potpie_resources_{namespace}_{digest}"
 
 

@@ -31,8 +31,10 @@ search, and `potpie resource index status` says why.
 
 ### Use a Qdrant service instead
 
-Use a Qdrant service to share vectors between machines, or on Windows ARM64,
-where Qdrant Edge is not available. Start a local service with Docker:
+Use a Qdrant service on Windows ARM64, where Qdrant Edge is not available, or
+to keep vectors outside the Potpie home. A service does not share search
+between machines: each Potpie home keeps its own collection and resolves hits
+against its own resource text. Start a local service with Docker:
 
 ```bash
 docker run -d --name potpie-qdrant -p 127.0.0.1:6333:6333 -v potpie-qdrant-data:/qdrant/storage qdrant/qdrant:v1.19.2

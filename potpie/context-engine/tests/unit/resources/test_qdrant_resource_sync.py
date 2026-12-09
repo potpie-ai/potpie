@@ -529,6 +529,44 @@ def test_drain_budget_bounds_embedding_and_publication(tmp_path):
     assert index.drain(budget=0).remaining == 3
 
 
+def test_switching_stores_republishes_what_each_store_missed(tmp_path):
+    service, embedded = FakeQdrant(), FakeQdrant()
+    embedder = Embedder()
+
+    def open_index(url, remote):
+        return QdrantHybridResourceIndex(
+            home=tmp_path, transport=remote, embedder=embedder, qdrant_url=url
+        )
+
+    first = open_index("http://qdrant.example", service)
+    import_doc(first, doc="a")
+    assert first.drain().remaining == 0
+    first.close()
+    offline = open_index(None, embedded)
+    import_doc(offline, doc="b")
+    assert offline.drain().remaining == 0
+    offline.close()
+    calls = embedder.calls
+    back = open_index("http://qdrant.example/", service)
+    assert back.pending_count() > 0
+    assert back.drain().remaining == 0
+    assert embedder.calls == calls
+    assert back.search(pot_id="p", doc="b", query="quota").semantic_candidates == 3
+
+
+def test_unwritable_embedded_store_keeps_lexical_search(tmp_path):
+    (tmp_path / "index").mkdir()
+    (tmp_path / "index" / "qdrant").write_text("not a directory")
+    index = QdrantHybridResourceIndex(
+        home=tmp_path, embedder=Embedder(), qdrant_url=None
+    )
+    import_doc(index)
+    result = index.search(pot_id="p", query="quota")
+    assert result.match_mode == "lexical" and result.hits
+    assert "cannot be opened" in index.status().detail
+    index.close()
+
+
 def test_store_compacts_once_after_writes_settle(tmp_path):
     index = make_index(tmp_path)
     import_doc(index)
