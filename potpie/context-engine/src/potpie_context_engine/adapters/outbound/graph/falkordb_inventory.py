@@ -135,6 +135,9 @@ _CLAIM_OWNERS = (
 )
 
 
+# No label, so no index serves this: it scans every node in the graph, across
+# all pots, inside the WATCH bracket. It runs only for batches that create a
+# key, and is the one write-path check whose cost grows with the graph.
 _KEY_OWNERS = (
     "MATCH (e) WHERE e.group_id = $pot AND e.entity_key IN $keys RETURN count(e)"
 )

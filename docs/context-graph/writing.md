@@ -278,7 +278,11 @@ batch upserts, the claims it reads as candidates, and its own receipt. A few loo
 cover the whole pot. A write is refused when a new entity key is held by a node that lost
 its `Entity` label, when a `record_id` or `uuid` the batch supplies for a new entity is
 owned by any other entity or claim, or when a new claim's identity is another entity's or
-claim's `record_id` or `uuid`. Whole-pot checks (duplicated entity keys or record
+claim's `record_id` or `uuid`. The `Entity` label lookup cannot use an index: when a batch
+creates a new entity key, the write scans every node in the graph, across all pots, so that
+write's cost still grows with the graph (about 1 ms at 10k nodes and 13 ms at 150k on
+FalkorDB Lite). Writes that only update existing keys skip it. The direct entity writer
+refuses the same case. Whole-pot checks (duplicated entity keys or record
 identities, entities missing their `Entity` label, malformed or duplicated receipts, a
 revision below its receipts, two receipts that produced the same revision) run in `potpie doctor` (`pot_integrity`) and `graph repair` (a
 `pot_integrity` finding). Snapshot export checks only receipts, the revision, and duplicated
