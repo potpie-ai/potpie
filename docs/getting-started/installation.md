@@ -88,12 +88,13 @@ Linux ARM64 and x86_64 use the upstream `falkordblite` distribution, version
 0.13.1 or newer, like macOS. Its prebuilt Linux wheels need glibc 2.34 or newer,
 such as Debian 12, Ubuntu 22.04, or RHEL 9, and no C compiler.
 
-### Upgrading an existing Linux ARM64 environment
+### Replacing a locally built `potpie-falkordblite` wheel
 
-Earlier Potpie releases installed `potpie-falkordblite` on Linux ARM64. It and
-`falkordblite` both own the `redislite` import, so they must not coexist. Stop
-the daemon with `potpie daemon stop`, then in the Python environment that runs
-Potpie remove the old package before upgrading:
+Before upstream published Linux ARM64 wheels, some Linux ARM64 environments
+installed a `potpie-falkordblite` wheel built from this checkout. It was never
+published to PyPI. It and `falkordblite` both own the `redislite` import, so
+they must not coexist. Stop the daemon with `potpie daemon stop`, then in the
+Python environment that runs Potpie remove the local wheel before upgrading:
 
 ```bash
 python -m pip uninstall potpie-falkordblite
@@ -104,8 +105,7 @@ If both packages are already installed, Potpie refuses to open the graph store:
 run `python -m pip uninstall potpie-falkordblite`, then
 `python -m pip install --force-reinstall --no-deps falkordblite` to restore the
 files the uninstall removed. This package migration preserves Potpie's data
-directory. For a `uv tool`
-install, reinstall into a fresh isolated tool environment instead of mixing
-packages.
+directory. For a `uv tool` install, reinstall into a fresh isolated tool
+environment instead of mixing packages.
 
 Continue with [First steps](./first-steps.md) to run the setup wizard.
