@@ -322,6 +322,37 @@ def test_legacy_key_from_a_url_ending_in_git_slash_is_read_and_cleared(
     assert "tok@" not in state_path.read_text()
 
 
+def test_repo_named_with_git_suffix_keeps_its_own_default(runtime) -> None:
+    tool_git = runtime.root.pots.create_pot(name="tool-git", use=True)
+    tool = runtime.root.pots.create_pot(name="tool", use=False)
+    # ``tool.git.git`` is a repo named ``tool.git``; its key ends in ``.git``.
+    runtime.root.pots.set_repo_default(
+        repo="https://git.example/acme/tool.git.git", pot_id=tool_git.pot_id
+    )
+
+    assert (
+        runtime.root.pots.repo_default(repo="https://git.example/acme/tool.git") is None
+    )
+
+    runtime.root.pots.set_repo_default(
+        repo="https://git.example/acme/tool.git", pot_id=tool.pot_id
+    )
+    assert runtime.root.pots.list_repo_defaults() == {
+        "git.example/acme/tool.git": tool_git.pot_id,
+        "git.example/acme/tool": tool.pot_id,
+    }
+    assert not runtime.root.pots.clear_repo_default(
+        repo="https://git.example/acme/other.git"
+    )
+    assert runtime.root.pots.clear_repo_default(
+        repo="https://git.example/acme/tool.git"
+    )
+    assert (
+        runtime.root.pots.repo_default(repo="https://git.example/acme/tool.git.git")
+        == tool_git.pot_id
+    )
+
+
 def test_local_path_repo_default_keeps_its_path_key(runtime, tmp_path) -> None:
     pot = runtime.root.pots.create_pot(name="local", use=True)
     repo_dir = tmp_path / "Acme-Shop"
