@@ -122,6 +122,22 @@ def _index_statements(embedding_dim: int) -> tuple[str, ...]:
     )
 
 
+def _create_index(graph: Any, stmt: str) -> None:
+    """Create one index, best-effort.
+
+    Re-running a statement fails with "already indexed", which is expected.
+    Any other failure leaves the lookups that need the index scanning instead,
+    so it is logged at warning.
+    """
+    try:
+        graph.query(stmt)
+    except Exception as exc:  # noqa: BLE001
+        if "already indexed" in str(exc).lower():
+            logger.debug("falkordb index exists (%s)", stmt)
+        else:
+            logger.warning("falkordb index not created (%s): %s", stmt, exc)
+
+
 def _records_from_result(result: Any) -> list[dict[str, Any]]:
     """Map a FalkorDB ``QueryResult`` to Neo4j-shaped record dicts.
 
@@ -636,10 +652,7 @@ class FalkorDBGraphProvider:
                 # statement a fast no-op. The vector index stays with setup:
                 # it changes how reads rank claims.
                 for stmt in _INDEX_STATEMENTS:
-                    try:
-                        graph.query(stmt)
-                    except Exception as exc:  # noqa: BLE001
-                        logger.debug("falkordb index skipped (%s): %s", stmt, exc)
+                    _create_index(graph, stmt)
             self._graph = graph
         return self._graph
 
@@ -739,11 +752,7 @@ class FalkorDBGraphWriter(GraphWriterPort):
     @staticmethod
     def _ensure_indexes_sync(graph: Any, embedding_dim: int = 1536) -> None:
         for stmt in _index_statements(embedding_dim):
-            try:
-                graph.query(stmt)
-            except Exception as exc:  # noqa: BLE001
-                # Re-running creates an "already indexed" error; best-effort.
-                logger.debug("falkordb index skipped (%s): %s", stmt, exc)
+            _create_index(graph, stmt)
 
     async def upsert_entities(
         self, pot_id: str, items: list[EntityUpsert], provenance: ProvenanceRef

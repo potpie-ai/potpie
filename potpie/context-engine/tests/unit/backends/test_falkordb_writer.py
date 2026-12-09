@@ -785,3 +785,25 @@ def test_backend_graph_provider_creates_range_indexes_on_open(monkeypatch) -> No
     assert len(index_qs) == 9
     assert any("PotpieMutationReceipt" in q for q in index_qs)
     assert not any("VECTOR" in q for q in index_qs)
+
+
+def test_index_failures_other_than_already_indexed_log_a_warning(caplog) -> None:
+    import logging
+
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    class _Graph:
+        def __init__(self, message: str) -> None:
+            self.message = message
+
+        def query(self, _stmt: str) -> None:
+            raise RuntimeError(self.message)
+
+    with caplog.at_level(logging.DEBUG, logger=falkordb_writer.logger.name):
+        falkordb_writer._create_index(_Graph("Attribute 'k' is already indexed"), "A")
+        falkordb_writer._create_index(_Graph("out of memory"), "B")
+
+    levels = {
+        record.message.split(" (")[1][0]: record.levelno for record in caplog.records
+    }
+    assert levels == {"A": logging.DEBUG, "B": logging.WARNING}
