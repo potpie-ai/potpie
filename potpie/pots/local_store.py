@@ -21,7 +21,10 @@ from typing import Any
 
 from potpie.config.local_paths import default_home
 from potpie.config.local_state import local_json_transaction
-from potpie_context_engine.core.repository_identity import repo_identity_key
+from potpie_context_engine.core.repository_identity import (
+    normalize_repo_ref,
+    repo_identity_key,
+)
 
 
 def _empty_state() -> dict[str, Any]:
@@ -264,11 +267,15 @@ def _repo_identity_key(value: str) -> str | None:
 
 def _legacy_key_identity(key: str) -> str:
     # Keys saved by the old copy could start with the URL's user or token
-    # (``git@github.com/acme/api``). Drop that part to get the canonical key.
+    # (``git@github.com/acme/api``), and kept ``.git`` when the URL ended in
+    # ``.git/``. Drop the user, then normalize the rest like any remote.
+    # Local path keys were already resolved paths, so they stay as they are.
+    if Path(key).is_absolute():
+        return key
     host, sep, path = key.partition("/")
     if "@" in host:
         host = host.rsplit("@", 1)[1]
-    return f"{host}{sep}{path}"
+    return normalize_repo_ref(f"{host}{sep}{path}") or key
 
 
 def _drop_legacy_keys(defaults: dict[str, Any], key: str) -> bool:
