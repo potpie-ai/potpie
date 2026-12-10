@@ -8,6 +8,7 @@ and immutable receipt are published in ONE GRAPH.QUERY. No after-write capture.
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from copy import deepcopy
 from dataclasses import replace
@@ -119,27 +120,44 @@ def _resultset_size(graph):
     return int(value) if int(value) > 0 else None
 
 
+# How long a connection trusts the RESULTSET_SIZE it read, so a lowered
+# setting is noticed.
+_RESULTSET_SIZE_TTL_S = 60.0
+
+
 def read_whole(graph, pipe, query, params):
     """Rows of ``query``, refusing an answer FalkorDB may have cut short.
 
     A read that returns ``RESULTSET_SIZE`` rows may be missing the rest, and
     a write planned on it could miss a claim it must see. The setting is
-    asked once per connection.
+    read at most once a minute per connection, and a write is refused when
+    it cannot be read at all.
     """
+    from potpie_context_engine.core.mutation_execution import (
+        MutationPersistenceError,
+    )
+
     client = transaction_client(graph)
-    limit = getattr(client, "_potpie_resultset_size", False)
-    if limit is False:
-        limit = _resultset_size(graph)
+    now = time.monotonic()
+    known = getattr(client, "_potpie_resultset_size", None)
+    if known is None or known[1] <= now:
         try:
-            client._potpie_resultset_size = limit
+            value = int(
+                client.execute_command("GRAPH.CONFIG", "GET", "RESULTSET_SIZE")[1]
+            )
+        except Exception as exc:  # noqa: BLE001 - any failure is unknown
+            raise MutationPersistenceError(
+                f"FalkorDB's RESULTSET_SIZE could not be read ({exc}), so a "
+                "write cannot tell a whole read from a truncated one"
+            ) from exc
+        known = (value if value > 0 else None, now + _RESULTSET_SIZE_TTL_S)
+        try:
+            client._potpie_resultset_size = known
         except AttributeError:
             pass
+    limit = known[0]
     rows = _read(graph, pipe, query, params)
     if limit is not None and len(rows) >= limit:
-        from potpie_context_engine.core.mutation_execution import (
-            MutationPersistenceError,
-        )
-
         raise MutationPersistenceError(
             f"a write's read reached FalkorDB's RESULTSET_SIZE of {limit} rows; "
             "raise RESULTSET_SIZE or write fewer records at once"

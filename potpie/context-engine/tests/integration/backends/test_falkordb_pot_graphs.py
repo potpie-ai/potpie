@@ -9,6 +9,7 @@ from redis.exceptions import ResponseError
 
 from potpie_context_engine.adapters.outbound.graph import (
     falkordb_atomic,
+    falkordb_journal,
     falkordb_pots,
 )
 from potpie_context_engine.adapters.outbound.graph.backends.falkordb_backend import (
@@ -362,16 +363,35 @@ def test_provisioning_copies_every_pot_out_of_the_shared_graph(database, base):
     assert objects(backend, "pot-b") == ["service:cache"]
 
 
-def test_a_write_whose_history_read_was_cut_short_is_refused(tmp_path):
+def test_a_write_whose_history_read_was_cut_short_is_refused(tmp_path, monkeypatch):
+    # The setting is read again on every write, so lowering it below takes
+    # effect at once.
+    monkeypatch.setattr(falkordb_journal, "_RESULTSET_SIZE_TTL_S", 0.0)
     # Its own server: the setting applies to every graph on it.
     with embedded_falkordb(tmp_path / "capped.db") as database:
-        database.connection.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 4)
         backend = pots_backend(database, "capped")
         for number in range(4):
             write(backend, "pot", dependency(f"service:{number}"), f"m{number}")
+        database.connection.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 4)
 
         # service:web now has four claims, as many as one read returns, so
         # its history may be incomplete and the write must not be planned.
-        with pytest.raises(MutationPersistenceError, match="RESULTSET_SIZE"):
+        with pytest.raises(MutationPersistenceError, match="RESULTSET_SIZE of 4"):
             write(backend, "pot", dependency("service:more"), "m4")
         assert len(objects(backend, "pot")) == 4
+
+
+def test_a_write_is_refused_when_the_result_limit_cannot_be_read(tmp_path, monkeypatch):
+    with embedded_falkordb(tmp_path / "unreadable.db") as database:
+        backend = pots_backend(database, "unreadable")
+        client = database.connection
+        run = client.execute_command
+
+        def no_config(*args, **kwargs):
+            if args[:2] == ("GRAPH.CONFIG", "GET"):
+                raise ResponseError("unknown command")
+            return run(*args, **kwargs)
+
+        monkeypatch.setattr(client, "execute_command", no_config)
+        with pytest.raises(MutationPersistenceError, match="could not be read"):
+            write(backend, "pot", dependency("service:db"), "m1")

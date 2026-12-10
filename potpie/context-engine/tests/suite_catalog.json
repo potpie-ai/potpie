@@ -341,7 +341,7 @@
     {
       "domain": "backends",
       "tier": "integration",
-      "test_definitions": 9,
+      "test_definitions": 10,
       "path": "integration/backends/test_falkordb_pot_graphs.py"
     },
     {

@@ -390,20 +390,21 @@ class FalkorDBClaimQueryStore:
             indexed = _VECTOR_INDEX in (existing_indexes(graph) or ())
         except Exception:  # noqa: BLE001 - exact ranking needs no index
             indexed = False
+        self._remember_vector_index(name, indexed, now + _VECTOR_INDEX_TTL_S)
+        return indexed
+
+    def _remember_vector_index(self, name: str, indexed: bool, until: float) -> None:
         with self._lock:
-            self._vector_indexed[name] = (indexed, now + _VECTOR_INDEX_TTL_S)
+            self._vector_indexed[name] = (indexed, until)
             self._vector_indexed.move_to_end(name)
             while len(self._vector_indexed) > _CLAIM_COUNT_CACHE:
                 self._vector_indexed.popitem(last=False)
-        return indexed
 
     def _skip_vector_index(self, pot_id: str) -> None:
         name = str(getattr(self._get_graph(pot_id), "name", ""))
-        with self._lock:
-            self._vector_indexed[name] = (
-                False,
-                time.monotonic() + _VECTOR_INDEX_RETRY_S,
-            )
+        self._remember_vector_index(
+            name, False, time.monotonic() + _VECTOR_INDEX_RETRY_S
+        )
 
     def _predicate_counts(self, pot_id: str) -> Mapping[str, int] | None:
         """Claims per predicate in ``pot_id``'s own graph; None when unknown."""
