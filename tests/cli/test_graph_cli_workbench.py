@@ -330,6 +330,57 @@ def test_graph_bulk_apply_chunks_and_commits(tmp_path) -> None:
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
     assert manifest["status"] == "committed"
     assert manifest["chunks_committed"] == 2
+    # Chunks commit like `graph commit`: the receipt first, verification after.
+    assert workbench.deferred_verification == [True, True]
+    assert len(workbench.verify_calls) == 2
+
+
+class _DaemonDropsOnSecondProposal(BulkRecorder):
+    def propose(self, payload, **kwargs):
+        if len(self.propose_calls) == 1:
+            self.propose_calls.append((payload, None, None))
+            raise ConnectionError("daemon went away")
+        return super().propose(payload, **kwargs)
+
+
+def test_graph_bulk_apply_records_a_daemon_error_in_the_manifest(tmp_path) -> None:
+    # A daemon error mid-run used to escape the loop and leave the manifest at
+    # `ok: true, status: running`, with no record of which chunk failed.
+    _common.set_json(True)
+    workbench = _DaemonDropsOnSecondProposal(
+        proposal=_proposal(), commit_result=_commit_result()
+    )
+    _common.set_runtime(_Host(_Graph(), graph_workbench=workbench))
+    payload_file = tmp_path / "bulk.json"
+    manifest_file = tmp_path / "manifest.json"
+    payload_file.write_text(json.dumps(_bulk_mutation_payload(3)), encoding="utf-8")
+
+    result = CliRunner().invoke(
+        graph.graph_app,
+        [
+            "bulk",
+            "apply",
+            "--file",
+            str(payload_file),
+            "--chunk-size",
+            "1",
+            "--manifest",
+            str(manifest_file),
+        ],
+    )
+
+    assert result.exit_code == 1, result.output
+    _assert_graph_envelope(json.loads(result.output), "graph.bulk.apply", ok=False)
+    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    assert manifest["ok"] is False
+    assert manifest["status"] == "partial"
+    assert manifest["chunks_committed"] == 1
+    assert [chunk["status"] for chunk in manifest["chunks"]] == [
+        "committed",
+        "proposal_failed",
+    ]
+    assert manifest["issues"][0]["chunk"] == 2
+    assert len(workbench.propose_calls) == 2
 
 
 def test_graph_bulk_apply_dry_run_does_not_commit(tmp_path) -> None:
