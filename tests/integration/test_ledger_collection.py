@@ -316,7 +316,9 @@ def test_standalone_writer_accepts_ecs_database_secret_formats(monkeypatch, shap
     writer.runtime_dsn.cache_clear()
     try:
         assert writer.runtime_dsn() == dsn
-        assert writer.os.environ["PGSSLROOTCERT"] == "/opt/ledger/rds-us-east-1-bundle.pem"
+        assert (
+            writer.os.environ["PGSSLROOTCERT"] == "/opt/ledger/rds-us-east-1-bundle.pem"
+        )
     finally:
         writer.runtime_dsn.cache_clear()
 
