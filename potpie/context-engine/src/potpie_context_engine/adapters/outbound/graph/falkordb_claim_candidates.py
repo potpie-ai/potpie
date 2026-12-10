@@ -238,9 +238,11 @@ class _PotClaims:
     def _read(self, request) -> dict[int, dict]:
         if request is None:
             return {}
-        from .falkordb_journal import _read as native_read
+        from .falkordb_journal import read_whole
 
-        return dict(native_read(self._graph, self._pipe, *request))
+        # A subject's claims are read whole or not at all: a history cut short
+        # would let a write miss the claim it closes.
+        return dict(read_whole(self._graph, self._pipe, *request))
 
     def _load(self, *, subjects=(), identities=(), claim_keys=()) -> None:
         subjects = set(_strings(subjects)) - self._subjects

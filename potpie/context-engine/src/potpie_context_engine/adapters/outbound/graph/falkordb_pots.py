@@ -13,8 +13,6 @@ import time
 from collections import OrderedDict
 from typing import Any
 
-from redis.exceptions import ResponseError
-
 from potpie_context_engine.domain.ports.settings import ContextEngineSettingsPort
 
 from .cypher import _require_valid_pot_id
@@ -80,6 +78,8 @@ def read_query(graph: Any, cypher: str, params: dict[str, Any]) -> Any:
     ``GRAPH.QUERY`` creates the key it is given, so a read sent that way for a
     pot nobody has written would leave an empty graph behind for it.
     """
+    from redis.exceptions import ResponseError
+
     try:
         return graph.ro_query(cypher, params=params)
     except ResponseError as exc:
@@ -107,6 +107,8 @@ def vector_index_statement(dimensions: int) -> str:
 
 def existing_indexes(graph: Any) -> set[tuple[str, str, str]] | None:
     """``(entity kind, label, attribute)`` of each index, or None with no graph."""
+    from redis.exceptions import ResponseError
+
     try:
         rows = graph.ro_query(
             "CALL db.indexes() YIELD label, properties, entitytype "
@@ -262,6 +264,8 @@ class FalkorDBGraphProvider:
         created once the pot holds ``vector_min_facts`` claims; until then the
         pot's size is asked again at most once a minute.
         """
+        from redis.exceptions import ResponseError
+
         graph = self(pot_id)
         if not self._ensure_indexes:
             return graph

@@ -26,6 +26,7 @@ from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
 from potpie_context_engine.application.services.graph_service import (
     DefaultGraphService,
 )
+from potpie_context_engine.core.mutation_execution import MutationPersistenceError
 from potpie_context_engine.core.graph_mutations import (
     EdgeUpsert,
     EntityUpsert,
@@ -359,3 +360,18 @@ def test_provisioning_copies_every_pot_out_of_the_shared_graph(database, base):
     assert backend.provision().ok
     assert backend.graph_provider.pot_ids() == ["pot-a", "pot-b"]
     assert objects(backend, "pot-b") == ["service:cache"]
+
+
+def test_a_write_whose_history_read_was_cut_short_is_refused(tmp_path):
+    # Its own server: the setting applies to every graph on it.
+    with embedded_falkordb(tmp_path / "capped.db") as database:
+        database.connection.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 4)
+        backend = pots_backend(database, "capped")
+        for number in range(4):
+            write(backend, "pot", dependency(f"service:{number}"), f"m{number}")
+
+        # service:web now has four claims, as many as one read returns, so
+        # its history may be incomplete and the write must not be planned.
+        with pytest.raises(MutationPersistenceError, match="RESULTSET_SIZE"):
+            write(backend, "pot", dependency("service:more"), "m4")
+        assert len(objects(backend, "pot")) == 4

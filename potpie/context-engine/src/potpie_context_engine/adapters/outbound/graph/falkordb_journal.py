@@ -119,6 +119,34 @@ def _resultset_size(graph):
     return int(value) if int(value) > 0 else None
 
 
+def read_whole(graph, pipe, query, params):
+    """Rows of ``query``, refusing an answer FalkorDB may have cut short.
+
+    A read that returns ``RESULTSET_SIZE`` rows may be missing the rest, and
+    a write planned on it could miss a claim it must see. The setting is
+    asked once per connection.
+    """
+    client = transaction_client(graph)
+    limit = getattr(client, "_potpie_resultset_size", False)
+    if limit is False:
+        limit = _resultset_size(graph)
+        try:
+            client._potpie_resultset_size = limit
+        except AttributeError:
+            pass
+    rows = _read(graph, pipe, query, params)
+    if limit is not None and len(rows) >= limit:
+        from potpie_context_engine.core.mutation_execution import (
+            MutationPersistenceError,
+        )
+
+        raise MutationPersistenceError(
+            f"a write's read reached FalkorDB's RESULTSET_SIZE of {limit} rows; "
+            "raise RESULTSET_SIZE or write fewer records at once"
+        )
+    return rows
+
+
 def _windows(graph, pipe, query, pot_id, *, last, limit):
     """Rows of ``query`` over node ids 0..``last``, in windows FalkorDB returns whole."""
     first, size = 0, _WINDOW

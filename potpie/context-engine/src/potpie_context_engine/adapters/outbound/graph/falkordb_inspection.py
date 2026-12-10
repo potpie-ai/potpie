@@ -36,6 +36,7 @@ from potpie_context_engine.core.ports.graph.inspection import (
 
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
     allowed_params,
+    visible_cypher,
     visible_only,
 )
 from potpie_context_engine.adapters.outbound.graph.falkordb_claim_cypher import (
@@ -66,18 +67,32 @@ _LIVE = (
 _EDGE_PROPS = "r{.*, fact_embedding: NULL} AS props"
 
 
-def _nodes_cypher(per_pot: bool) -> str:
+def _visible(elements: tuple[str, ...]) -> str:
+    # Source visibility goes in the WHERE before the page is cut: added after
+    # the LIMIT, as ``visible_only`` would, it is not valid Cypher, and a page
+    # cut first would come back short.
+    return "".join(f" AND {visible_cypher(e)}" for e in elements)
+
+
+def _nodes_cypher(per_pot: bool, *, visible: tuple[str, ...] = ()) -> str:
     scope = "" if per_pot else " {group_id: $gid}"
     # Order and cut on the key alone, then read the properties of the page.
     return (
-        f"MATCH (e:Entity{scope}) WHERE coalesce(e.retired,false)=false "
+        f"MATCH (e:Entity{scope}) WHERE coalesce(e.retired,false)=false"
+        f"{_visible(visible)} "
         "WITH e ORDER BY CASE WHEN e.entity_key STARTS WITH 'docsection:' "
         "THEN 1 ELSE 0 END, e.entity_key LIMIT $limit "
         "RETURN e.entity_key AS key, labels(e) AS labels, properties(e) AS props"
     )
 
 
-def _edges_cypher(per_pot: bool, *, predicates: bool, include_invalid: bool) -> str:
+def _edges_cypher(
+    per_pot: bool,
+    *,
+    predicates: bool,
+    include_invalid: bool,
+    visible: tuple[str, ...] = (),
+) -> str:
     if per_pot:
         match = "MATCH (a:Entity)-[r:RELATES_TO]->(b:Entity) WITH a, r, b"
         scope = ""
@@ -95,6 +110,7 @@ def _edges_cypher(per_pot: bool, *, predicates: bool, include_invalid: bool) -> 
         f"{match} WHERE {_LIVE}{scope}"
         + ("" if include_invalid else " AND r.invalid_at IS NULL")
         + (" AND r.name IN $preds" if predicates else "")
+        + _visible(visible)
         # The page is ordered and cut before any property map is built.
         + "\nWITH a, r, b ORDER BY CASE WHEN a.entity_key STARTS WITH 'docsection:'"
         " OR b.entity_key STARTS WITH 'docsection:' THEN 1 ELSE 0 END,"
@@ -318,11 +334,11 @@ class FalkorDBInspection:
                 pot_id=pot_id, filter_=replace(filter_, allowed=allowed)
             )
         preds = list(filter_.predicate_in) or None
+        visible = allowed is not None
         node_recs = self._query(
-            _nodes_cypher(self._per_pot),
+            _nodes_cypher(self._per_pot, visible=("e",) if visible else ()),
             {"gid": pot_id, "limit": _MAX_NODES + 1},
             allowed,
-            "e",
         )
         edge_params: dict[str, Any] = {"gid": pot_id, "limit": _MAX_EDGES + 1}
         if preds:
@@ -332,12 +348,10 @@ class FalkorDBInspection:
                 self._per_pot,
                 predicates=bool(preds),
                 include_invalid=bool(filter_.include_invalidated),
+                visible=("r", "a", "b") if visible else (),
             ),
             edge_params,
             allowed,
-            "r",
-            "a",
-            "b",
         )
         nodes = tuple(
             GraphNode(

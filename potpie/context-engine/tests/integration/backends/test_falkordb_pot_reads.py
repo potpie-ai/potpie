@@ -19,7 +19,10 @@ from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
 )
 from potpie_context_engine.core.context_events import EventRef
 from potpie_context_engine.core.graph_mutations import EdgeUpsert, EntityUpsert
-from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter
+from potpie_context_engine.core.ports.claim_query import (
+    AllowedSources,
+    ClaimQueryFilter,
+)
 from potpie_context_engine.core.reconciliation import MutationBatch
 from tests.graph_reliability import backend_factory
 
@@ -258,3 +261,35 @@ def test_neighborhood_honours_direction_predicates_and_limit(backend) -> None:
     whole = backend.inspection.slice(pot_id=pot, filter_=ClaimQueryFilter(pot_id=pot))
     assert len(whole.edges) == 6
     assert len({node.key for node in whole.nodes}) == 7
+
+
+def test_a_slice_leaves_out_what_the_reader_may_not_see(backend) -> None:
+    pot = "pot-visible"
+    backend.mutation.apply(
+        _chain(pot, "service:a", "service:b", "service:c", "service:d"),
+        expected_pot_id=pot,
+    )
+    # The claim a -> b and the entity d are known only from a repository the
+    # reader is denied; c -> d goes with its hidden endpoint.
+    backend.graph_provider(pot).query(
+        "MATCH (:Entity {entity_key:'service:a'})-[r:RELATES_TO]->() "
+        "MATCH (d:Entity {entity_key:'service:d'}) "
+        "SET r.prov_repositories = ['org/repo/private'], "
+        "d.prov_repositories = ['org/repo/private']"
+    )
+    allowed = AllowedSources(
+        any_source=True, hidden_repositories=frozenset({"org/repo/private"})
+    )
+
+    seen = backend.inspection.slice(
+        pot_id=pot, filter_=ClaimQueryFilter(pot_id=pot), allowed=allowed
+    )
+
+    assert {node.key for node in seen.nodes} == {"service:a", "service:b", "service:c"}
+    assert {(edge.from_key, edge.to_key) for edge in seen.edges} == {
+        ("service:b", "service:c")
+    }
+    everything = backend.inspection.slice(
+        pot_id=pot, filter_=ClaimQueryFilter(pot_id=pot)
+    )
+    assert len(everything.nodes) == 4 and len(everything.edges) == 3

@@ -341,13 +341,13 @@
     {
       "domain": "backends",
       "tier": "integration",
-      "test_definitions": 8,
+      "test_definitions": 9,
       "path": "integration/backends/test_falkordb_pot_graphs.py"
     },
     {
       "domain": "backends",
       "tier": "integration",
-      "test_definitions": 5,
+      "test_definitions": 6,
       "path": "integration/backends/test_falkordb_pot_reads.py"
     },
     {
@@ -617,7 +617,7 @@
     {
       "domain": "backends",
       "tier": "unit",
-      "test_definitions": 10,
+      "test_definitions": 11,
       "path": "unit/backends/test_falkordb_native.py"
     },
     {

@@ -344,7 +344,9 @@ def apply_atomic(
     embeddings: dict = {}
     held = _pot_lock(graph, expected_pot_id)
     with held.lock:
+        queue_full: ResponseError | None = None
         for attempt in range(_MAX_ATTEMPTS):
+            queue_full = None
             try:
                 return _apply_watched(
                     graph,
@@ -365,9 +367,13 @@ def apply_atomic(
             except ResponseError as exc:
                 if not _queue_is_full(exc):
                     raise
+                queue_full = exc
             # Writers in other processes back off for a random, growing time
             # so they stop colliding with each other.
             time.sleep(random.uniform(0, min(_MAX_BACKOFF_S, 0.001 * 2**attempt)))
+    if queue_full is not None:
+        # The server was too busy every time; no other writer won.
+        raise queue_full
     current = current_version(graph, expected_pot_id)
     raise GraphMutationVersionConflict(
         expected=current if expected_version is None else expected_version,

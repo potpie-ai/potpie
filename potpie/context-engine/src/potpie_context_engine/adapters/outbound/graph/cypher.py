@@ -180,7 +180,11 @@ def embed_claim_cards(
     if embedder is None or not missing:
         return cache
     try:
-        cache.update(zip(missing, embedder.embed_many(missing), strict=True))
+        vectors = list(embedder.embed_many(missing))
+        if len(vectors) != len(missing):
+            raise ValueError(f"{len(vectors)} vectors for {len(missing)} cards")
+        # Cached only once the whole batch is known to line up.
+        cache.update(zip(missing, vectors))
     except Exception as exc:  # noqa: BLE001
         logger.debug("batched claim embedding failed, embedding singly: %s", exc)
         for card in missing:

@@ -238,7 +238,7 @@ def _validate_write_identities(
     if not writes:
         prefetch(pipe, more_reads)
         return
-    from .falkordb_journal import _read
+    from .falkordb_journal import read_whole
 
     identities = [item["record_id"] for item in writes]
     params = {"pot": pot_id, "identities": identities}
@@ -252,7 +252,7 @@ def _validate_write_identities(
     )
     # A record can own an identity through its uuid alias while keeping a
     # different record_id, so both aliases are matched and compared.
-    rows = _read(graph, pipe, _CLAIM_ALIASES, params)
+    rows = read_whole(graph, pipe, _CLAIM_ALIASES, params)
     owners: dict[str, set[int]] = {}
     for locator, *aliases in rows:
         for alias in aliases:
@@ -264,7 +264,7 @@ def _validate_write_identities(
         raise ClaimLifecycleConflict(
             "missing or ambiguous native claim record identity"
         )
-    entity_rows = _read(graph, pipe, _ENTITY_ALIASES, entity_params)
+    entity_rows = read_whole(graph, pipe, _ENTITY_ALIASES, entity_params)
     staged = list(
         {locator: (key, dict(props)) for locator, key, props in entity_rows}.values()
     )

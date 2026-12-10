@@ -31,7 +31,6 @@ from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
 from typing import Any
 
-from redis.exceptions import ResponseError
 
 from potpie_context_engine.core.ports.claim_query import (
     ClaimQueryFilter,
@@ -235,7 +234,7 @@ class FalkorDBClaimQueryStore:
         self._per_pot = one_pot_per_graph(graph, graph_provider)
         self._lock = threading.Lock()
         self._embeddings: OrderedDict[str, list[float]] = OrderedDict()
-        self._vector_indexed: dict[str, tuple[bool, float]] = {}
+        self._vector_indexed: OrderedDict[str, tuple[bool, float]] = OrderedDict()
         self._claim_counts: OrderedDict[str, tuple[dict[str, int], float]] = (
             OrderedDict()
         )
@@ -393,6 +392,9 @@ class FalkorDBClaimQueryStore:
             indexed = False
         with self._lock:
             self._vector_indexed[name] = (indexed, now + _VECTOR_INDEX_TTL_S)
+            self._vector_indexed.move_to_end(name)
+            while len(self._vector_indexed) > _CLAIM_COUNT_CACHE:
+                self._vector_indexed.popitem(last=False)
         return indexed
 
     def _skip_vector_index(self, pot_id: str) -> None:
@@ -478,6 +480,8 @@ class FalkorDBClaimQueryStore:
             scored: list[tuple[float, ClaimRow]] = []
             k = self._index_k(filter_, limit)
             if k is not None:
+                from redis.exceptions import ResponseError
+
                 try:
                     scored = self._nearest_by_index(
                         filter_, embedding, limit=limit, k=k, query_time=query_time
@@ -492,16 +496,23 @@ class FalkorDBClaimQueryStore:
                 # in a shared graph before the pot filter too, so a short page
                 # says nothing about the pot. Rank its matching claims exactly.
                 annotate(ranking="exact")
-                exact = [
-                    (_distance_to_similarity(float(distance)), row)
-                    for distance, row in self._fetch(
-                        filter_,
-                        query_time=query_time,
-                        limit=limit,
-                        embedding=embedding,
-                    )
-                    if distance is not None
-                ]
+                try:
+                    exact = [
+                        (_distance_to_similarity(float(distance)), row)
+                        for distance, row in self._fetch(
+                            filter_,
+                            query_time=query_time,
+                            limit=limit,
+                            embedding=embedding,
+                        )
+                        if distance is not None
+                    ]
+                except Exception:
+                    # The index's hits are still a semantic answer.
+                    if not scored:
+                        raise
+                    annotate(fallback_reason="exact_ranking_error")
+                    exact = []
                 # Exact ranking sees every claim the index saw. Should it ever
                 # return fewer, the index's neighbours are the better answer.
                 if len(exact) >= len(scored):
