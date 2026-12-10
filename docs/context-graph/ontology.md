@@ -167,7 +167,7 @@ At import, `ontology.py` recomputes a set of read-only registries so nothing has
 a second hand-maintained list:
 
 - `CANONICAL_LABELS`, `SCOPE_LABELS`, `ACTIVITY_LABELS`, `SINGLETON_EDGE_TYPES`.
-- **Identity registry** (`core/identity.py _sync_identity_registry()`) — a lazy
+- **Identity registry** (`core/ontology.py _sync_identity_registry()`) — a lazy
   view over `ENTITY_TYPES`, not a standalone "Identity Resolver" module.
 - **Singleton registry** (`core/singleton_predicates.py`) — synced to
   `replace_singletons(SINGLETON_EDGE_TYPES)`; the live set is **exactly
