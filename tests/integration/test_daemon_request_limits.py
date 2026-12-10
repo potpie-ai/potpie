@@ -11,6 +11,7 @@ with a typed 413 ``request_too_large``.
 from __future__ import annotations
 
 import asyncio
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -32,6 +33,7 @@ from potpie.runtime import (
 )
 from potpie.runtime.endpoint import DEFAULT_MAX_REQUEST_BYTES
 from potpie.runtime import codec
+from potpie.runtime import endpoint as runtime_endpoint
 from potpie.runtime.protocol import TransportFailure
 from potpie_context_engine import Success
 from potpie_context_engine.core.agent_envelope import AgentEnvelope
@@ -112,6 +114,51 @@ async def test_a_request_over_one_mebibyte_is_served(tmp_path: Path) -> None:
         assert isinstance(outcome, Success)
         assert outcome.value.metadata == {"query_length": 2 * 1024 * 1024}
         await transport.close()
+
+
+@pytest.mark.anyio
+async def test_a_large_body_does_not_hold_up_other_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One event loop serves every request and the graph explorer, so a large
+    body must be decoded off it: a small request sent while a large one is
+    being decoded is answered first."""
+    parse = runtime_endpoint._parse
+    finished: list[str] = []
+
+    def slow_parse(body: bytes) -> object:
+        if len(body) > 1024 * 1024:
+            time.sleep(1.0)
+            finished.append("large")
+        return parse(body)
+
+    monkeypatch.setattr(runtime_endpoint, "_parse", slow_parse)
+    async with _runtime(tmp_path) as (endpoint, token):
+        transports = [
+            HttpDaemonTransport(endpoint=endpoint, bearer_token=token) for _ in range(2)
+        ]
+        large, small = (
+            DaemonEngineClient(
+                selector=ContextSelector(kind="explicit", value="pot_1"),
+                transport=transport,
+                expected_instance_id="instance-1",
+            )
+            for transport in transports
+        )
+        assert isinstance(await large.handshake(), Success)
+        assert isinstance(await small.handshake(), Success)
+
+        search = asyncio.create_task(
+            large.search(SearchRequest(query="q" * (2 * 1024 * 1024)))
+        )
+        await asyncio.sleep(0.3)
+        assert isinstance(await small.handshake(), Success)
+        finished.append("small")
+
+        assert isinstance(await search, Success)
+        assert finished == ["small", "large"]
+        for transport in transports:
+            await transport.close()
 
 
 @pytest.mark.anyio
