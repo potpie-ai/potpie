@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from typing import Any, cast
@@ -53,7 +54,12 @@ from potpie_context_engine.core.graph_journal import JournalError
 from potpie_context_engine.core.errors import (
     CapabilityNotImplemented,
     ContextEngineDisabled,
+    GraphMutationVersionConflict,
+    MutationBatchValidationError,
+    PotArchived,
+    PotNameConflict,
     PotNotFound,
+    StoredRecordIntegrityError,
 )
 from potpie_context_engine.core.ports.agent_context import (
     RecordRequest as AgentRecordRequest,
@@ -277,6 +283,9 @@ class LocalCliAuthorizer:
 #: The failure code for an engine operation that raised something unexpected.
 #: Transport-neutral: the local daemon and a managed host report the same one.
 ENGINE_OPERATION_FAILED = "engine_operation_failed"
+GRAPH_INTEGRITY_ERROR = "graph_integrity_error"
+
+logger = logging.getLogger(__name__)
 
 
 class ServiceEngineOperations:
@@ -1042,6 +1051,8 @@ class ServiceEngineOperations:
                     details={"operation": operation},
                 )
             )
+        except StoredRecordIntegrityError as exc:
+            return _integrity_failure(exc)
         except ValueError as exc:
             return Failure(
                 DomainError(
@@ -1303,6 +1314,7 @@ class ServiceEngineOperations:
     async def _dependency_failure(
         self, operation: str, exc: Exception
     ) -> Failure[DependencyError]:
+        logger.error("engine operation %s failed", operation, exc_info=exc)
         return Failure(
             DependencyError(
                 code=ENGINE_OPERATION_FAILED,
@@ -1357,6 +1369,45 @@ class ServiceEngineOperations:
                     details={"detail": getattr(exc, "detail", None)},
                 )
             )
+        except StoredRecordIntegrityError as exc:
+            return _integrity_failure(exc)
+        except MutationBatchValidationError as exc:
+            return Failure(
+                DomainError(
+                    code="validation_error",
+                    message=str(exc),
+                    details={"issues": [dict(row) for row in exc.structured_issues]},
+                )
+            )
+        except GraphMutationVersionConflict as exc:
+            # Another write landed first; nothing of this one applied.
+            return Failure(
+                DomainError(
+                    code="graph_version_conflict",
+                    message=str(exc),
+                    details={"expected": exc.expected, "current": exc.current},
+                    recommended_next_action="retry the operation",
+                    retry_posture="safe",
+                )
+            )
+        except PotArchived as exc:
+            return Failure(
+                DomainError(
+                    code="pot_archived",
+                    message=str(exc),
+                    recommended_next_action=(
+                        exc.recommended_next_action or ARCHIVED_POT_NEXT_ACTION
+                    ),
+                )
+            )
+        except PotNameConflict as exc:
+            return Failure(
+                DomainError(
+                    code="pot_name_conflict",
+                    message=str(exc),
+                    recommended_next_action=exc.recommended_next_action,
+                )
+            )
         except ValueError as exc:
             return Failure(
                 DomainError(
@@ -1385,6 +1436,7 @@ class ServiceEngineOperations:
                 )
             )
         except Exception as exc:
+            logger.exception("engine operation failed")
             return Failure(
                 DependencyError(
                     code=ENGINE_OPERATION_FAILED,
@@ -1393,6 +1445,23 @@ class ServiceEngineOperations:
                     recommended_next_action="inspect runtime logs",
                 )
             )
+
+
+def _integrity_failure(exc: StoredRecordIntegrityError) -> Failure[DependencyError]:
+    """Stored data is malformed: the caller's input cannot fix it, a repair can."""
+
+    logger.error("graph integrity check failed: %s", exc)
+    return Failure(
+        DependencyError(
+            code=GRAPH_INTEGRITY_ERROR,
+            message=str(exc),
+            recommended_next_action=(
+                "list the pot's integrity issues with 'potpie doctor' and fix "
+                "them with 'potpie graph repair'"
+            ),
+            retry_posture="not_applicable",
+        )
+    )
 
 
 class GraphMetadataOperationHandler:

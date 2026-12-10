@@ -2,6 +2,7 @@ from __future__ import annotations
 
 # ruff: noqa: S101 - pytest unit tests use assertions intentionally.
 
+import logging
 from collections.abc import Callable
 from typing import cast
 
@@ -295,7 +296,10 @@ async def test_local_client_binds_reset_confirmation_to_exact_context() -> None:
 
 
 @pytest.mark.anyio
-async def test_local_client_redacts_handler_defect_and_releases_lease() -> None:
+async def test_local_client_redacts_handler_defect_and_releases_lease(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.ERROR, logger="potpie.runtime.clients")
     engine = _RecordingEngine()
     engine.raise_on_record = True
     manager = _ResourceManager(engine)
@@ -313,6 +317,9 @@ async def test_local_client_redacts_handler_defect_and_releases_lease() -> None:
     assert outcome.error.code == "operation_handler_failed"
     assert "sensitive" not in outcome.error.message
     assert manager.leases[0].release_count == 1
+    # Redacted for the caller, but kept for the operator who reads the logs.
+    (logged,) = [r for r in caplog.records if r.exc_info]
+    assert "request-1" in logged.getMessage()
 
 
 @pytest.mark.anyio

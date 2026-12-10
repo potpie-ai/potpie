@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,11 @@ from potpie.runtime.hosting_testing import (
     encode_request,
 )
 from potpie_context_engine.api import CapabilityNotImplemented
+from potpie_context_engine.core.errors import (
+    GraphMutationVersionConflict,
+    MutationBatchValidationError,
+    StoredRecordIntegrityError,
+)
 from potpie_context_engine.core.ports.agent_context import StatusRequest
 from potpie_context_engine.requests import (
     CommitRequest,
@@ -304,7 +310,10 @@ class _Exploding:
 
 
 @pytest.mark.anyio
-async def test_an_unexpected_engine_failure_names_no_transport() -> None:
+async def test_an_unexpected_engine_failure_names_no_transport(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.ERROR, logger="potpie.runtime.local_engine")
     exploding = _Exploding()
     operations = ServiceEngineOperations(
         EngineServices(
@@ -333,3 +342,65 @@ async def test_an_unexpected_engine_failure_names_no_transport() -> None:
         assert outcome.error.code == ENGINE_OPERATION_FAILED
         assert outcome.error.message == "the engine operation failed"
         assert outcome.error.details == details
+    # The caller is told to inspect the logs, so the cause must be in them.
+    logged = [r.exc_info[1] for r in caplog.records if r.exc_info]
+    assert [str(exc) for exc in logged] == ["backend went away", "store went away"]
+
+
+class _Raising:
+    def __init__(self, exc: Exception) -> None:
+        self._exc = exc
+
+    def read(self, request: Any) -> Any:
+        raise self._exc
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("exc", "code", "category", "details"),
+    [
+        # Stored data is broken: input cannot fix it, so not a validation error.
+        (
+            StoredRecordIntegrityError("stored claim has missing or foreign endpoints"),
+            "graph_integrity_error",
+            "dependency",
+            {},
+        ),
+        (
+            MutationBatchValidationError(
+                "ontology rejected the batch",
+                structured_issues=({"entity": "svc:a", "issue": "missing owner"},),
+            ),
+            "validation_error",
+            "domain",
+            {"issues": [{"entity": "svc:a", "issue": "missing owner"}]},
+        ),
+        (
+            GraphMutationVersionConflict(expected=3, current=4),
+            "graph_version_conflict",
+            "domain",
+            {"expected": 3, "current": 4},
+        ),
+    ],
+)
+async def test_engine_errors_keep_their_meaning(
+    exc: Exception, code: str, category: str, details: dict[str, Any]
+) -> None:
+    operations = ServiceEngineOperations(
+        EngineServices(
+            pots=None,
+            agent_context=None,
+            graph=_Raising(exc),
+            graph_workbench=None,
+            backend=None,
+            nudge=None,
+        )
+    )
+
+    outcome = await operations.read(
+        ContextIdentity("pot_shop"), ReadRequest(subgraph="core", view="v")
+    )
+
+    assert isinstance(outcome, Failure)
+    assert (outcome.error.code, outcome.error.category) == (code, category)
+    assert outcome.error.details == details

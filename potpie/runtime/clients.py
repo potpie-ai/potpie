@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -121,6 +122,7 @@ from potpie_context_engine.requests import (
     VerifyCommitRequest,
 )
 
+logger = logging.getLogger(__name__)
 
 ClientOutcome: TypeAlias = Success[object] | Failure[RuntimeBoundaryError]
 RequestIdFactory: TypeAlias = Callable[[], str]
@@ -526,7 +528,7 @@ class TypedOperationHandler:
                     request.operation, request.payload
                 )
             except Exception:
-                return _handler_failed(request.request_id)
+                return _handler_failed(request)
         try:
             acquisition = await self._resource_manager.acquire(
                 AcquisitionRequest(
@@ -539,7 +541,7 @@ class TypedOperationHandler:
                 )
             )
         except Exception:
-            return _acquisition_failed(request.request_id)
+            return _acquisition_failed(request)
         if isinstance(acquisition, Failure):
             return acquisition
         lease = acquisition.value
@@ -557,7 +559,7 @@ class TypedOperationHandler:
                             lease.engine, request.operation, request.payload
                         )
             except Exception:
-                return _handler_failed(request.request_id)
+                return _handler_failed(request)
         finally:
             await lease.release()
 
@@ -606,7 +608,7 @@ class TypedOperationHandler:
                     return authenticated
                 actor = authenticated.value
         except Exception:
-            return _acquisition_failed(request.request_id)
+            return _acquisition_failed(request)
 
         try:
             with contextlib.ExitStack() as stack:
@@ -625,7 +627,7 @@ class TypedOperationHandler:
                         context=context,
                     )
         except Exception:
-            return _handler_failed(request.request_id)
+            return _handler_failed(request)
         if isinstance(result, (Success, Failure)):
             return result
         return Success(result)
@@ -635,23 +637,39 @@ class TypedOperationHandler:
 TypedEngineOperationHandler = TypedOperationHandler
 
 
-def _handler_failed(request_id: str) -> Failure[DaemonInternalError]:
+def _handler_failed(
+    request: EngineOperationRequest | HostOperationRequest,
+) -> Failure[DaemonInternalError]:
+    """Called from an ``except`` block: logs the active exception."""
+
+    logger.exception(
+        "operation %s failed (request %s)", request.operation, request.request_id
+    )
     return Failure(
         DaemonInternalError(
             code="operation_handler_failed",
             message="the typed operation handler failed",
-            details={"request_id": request_id},
+            details={"request_id": request.request_id},
             recommended_next_action="retry or inspect runtime logs",
         )
     )
 
 
-def _acquisition_failed(request_id: str) -> Failure[DaemonInternalError]:
+def _acquisition_failed(
+    request: EngineOperationRequest | HostOperationRequest,
+) -> Failure[DaemonInternalError]:
+    """Called from an ``except`` block: logs the active exception."""
+
+    logger.exception(
+        "operation %s could not acquire its context (request %s)",
+        request.operation,
+        request.request_id,
+    )
     return Failure(
         DaemonInternalError(
             code="operation_acquisition_failed",
             message="the typed operation could not acquire its context",
-            details={"request_id": request_id},
+            details={"request_id": request.request_id},
             recommended_next_action="retry or inspect runtime logs",
         )
     )
@@ -1167,6 +1185,7 @@ async def _send_protocol_request(
             )
         )
     except Exception:
+        logger.exception("daemon transport failed for request %s", request.request_id)
         outcome_unknown = _outcome_may_be_unknown(safety, dispatched=True)
         return Failure(
             ProtocolTransportError(

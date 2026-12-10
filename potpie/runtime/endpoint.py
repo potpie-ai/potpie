@@ -25,6 +25,7 @@ import asyncio
 import contextlib
 import hmac
 import json
+import logging
 import os
 import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
@@ -77,6 +78,8 @@ from potpie.runtime.resource_manager import (
     AuthorizationError,
 )
 from potpie_context_engine import Failure, Success
+
+logger = logging.getLogger(__name__)
 
 #: The compatibility ticket a host that keeps no per-boot state answers with.
 #: The handshake result requires a non-empty ticket; this one authorizes
@@ -472,6 +475,7 @@ class OperationEndpoint:
         try:
             authenticated = await self._authenticator.authenticate(lowered)
         except Exception:
+            logger.exception("the daemon authenticator failed")
             authenticated = Failure(
                 AuthenticationError(
                     code="authentication_unavailable",
@@ -530,6 +534,11 @@ class OperationEndpoint:
         try:
             response, status = await self._execute(request, actor)
         except Exception:
+            logger.exception(
+                "daemon failed to process %s (request %s)",
+                request.operation,
+                request.request_id,
+            )
             response = _failure_response(
                 request,
                 DaemonInternalError(
@@ -545,6 +554,10 @@ class OperationEndpoint:
         try:
             return self._respond(response, status=status)
         except Exception:
+            logger.exception(
+                "daemon could not encode the response to request %s",
+                request.request_id,
+            )
             return self._respond(
                 _failure_response(
                     request,
