@@ -101,6 +101,10 @@ _INDEX_STATEMENTS = (
     "CREATE INDEX FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.name)",
     "CREATE INDEX FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.invalid_at)",
     "CREATE INDEX FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.name, r.valid_at)",
+    # Readers look claims up by their endpoints and by claim key.
+    "CREATE INDEX FOR ()-[r:RELATES_TO]-() ON (r.subject_key)",
+    "CREATE INDEX FOR ()-[r:RELATES_TO]-() ON (r.object_key)",
+    "CREATE INDEX FOR ()-[r:RELATES_TO]-() ON (r.claim_key)",
     # Writes look up only their own receipt.
     "CREATE INDEX FOR (r:PotpieMutationReceipt) ON (r.pot_id, r.mutation_id)",
     # Writes check a new entity's identities against existing owners.

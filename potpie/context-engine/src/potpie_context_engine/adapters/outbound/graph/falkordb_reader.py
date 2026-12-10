@@ -30,10 +30,11 @@ from potpie_context_engine.core.search_profile import (
 )
 
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
-    FIND_CLAIMS_CYPHER,
     allowed_params,
     claim_matches_post_filter,
     claim_query_params,
+    find_claims_cypher,
+    newest_first,
     row_from_record,
     stamp_scored_rows,
     stamp_similarity,
@@ -94,7 +95,6 @@ _ENTITY_PROPERTIES_MANY_CYPHER = "MATCH (e:Entity {group_id: $gid}) WHERE e.enti
 # be replayed; neither the caller nor an exported trace supplies Cypher.
 _PROFILE_READS = frozenset(
     (
-        FIND_CLAIMS_CYPHER,
         _VECTOR_CLAIMS_CYPHER,
         _ENTITY_LABELS_CYPHER,
         _ENTITY_PROPERTIES_CYPHER,
@@ -233,7 +233,9 @@ class FalkorDBClaimQueryStore:
                     db_ms = None
                 if isinstance(db_ms, (int, float)) and db_ms > 0:
                     span.set_attribute("db_ms", db_ms)
-                if cypher in _PROFILE_READS:
+                # The claim scan is rebuilt from the parameters, so a match
+                # still proves the text is ours.
+                if cypher in _PROFILE_READS or cypher == find_claims_cypher(params):
                     defer_plan(
                         "replayed_actual",
                         lambda: _profile_operators(graph, cypher, params),
@@ -266,8 +268,11 @@ class FalkorDBClaimQueryStore:
             match_mode="lexical" if filter_.fact_query else "filter",
             rows_after_filter=len(rows),
         )
-        if filter_.fact_query:
-            rows = stamp_similarity(rows, filter_.fact_query)
+        rows = (
+            stamp_similarity(rows, filter_.fact_query)
+            if filter_.fact_query
+            else newest_first(rows)
+        )
 
         if filter_.limit is not None and filter_.limit >= 0:
             rows = rows[: filter_.limit]
@@ -277,7 +282,7 @@ class FalkorDBClaimQueryStore:
         self, params: Mapping[str, object], allowed: AllowedSources | None = None
     ) -> list[ClaimRow]:
         params = dict(params)
-        cypher = _filtering(FIND_CLAIMS_CYPHER, params, allowed, "r")
+        cypher = _filtering(find_claims_cypher(params), params, allowed, "r")
         result = self._query("claim_match", cypher, params)
         return [row_from_record(rec) for rec in _records_from_result(result)]
 

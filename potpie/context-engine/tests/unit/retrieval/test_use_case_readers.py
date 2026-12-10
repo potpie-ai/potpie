@@ -32,7 +32,7 @@ from potpie_context_engine.application.readers._common import (
     dedupe_claim_rows,
     row_matches_query,
 )
-from potpie_context_engine.core.ports.claim_query import ClaimRow
+from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter, ClaimRow
 from potpie_context_engine.domain.ranking import RankingService
 
 
@@ -1948,3 +1948,19 @@ def test_infra_topology_depth_disclosure_reader_bound_is_the_view_contracts_boun
         2,
         response.meta["effective_depth"],
     )
+
+
+def test_find_claims_limit_keeps_the_newest_claims_not_storage_order() -> None:
+    store = InMemoryClaimQueryStore()
+    for day, key in ((1, "old"), (30, "newest"), (10, "middle")):
+        store.add(
+            _row(
+                predicate="DECIDED",
+                subject_key=f"decision:{key}",
+                object_key="service:ledger",
+                valid_at=_NOW - timedelta(days=100 - day),
+                claim_key=f"claim:{key}",
+            )
+        )
+    rows = store.find_claims(ClaimQueryFilter(pot_id="pot-1", limit=2))
+    assert [row.claim_key for row in rows] == ["claim:newest", "claim:middle"]

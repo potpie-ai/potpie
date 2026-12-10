@@ -175,15 +175,16 @@ def test_search_profile_reports_the_actual_reads_without_replaying_them(
     _, _, _, params = observed[first_match["statement_number"] - 1]
     assert params["include_retired"] is False and params["include_invalid"] is True
     bindings = first_match["bindings"]
-    assert bindings["include_retired"] is True  # presence, not the bound value
+    # Flags and unset filters shape the query text instead of binding values.
+    assert "include_retired" not in bindings
     assert {"include_invalid", "query_time", "objects"}.isdisjoint(bindings)
     assert "private" not in json.dumps(profile)
 
-    # Rescoring uses the same Cypher as the first hop, but different bindings.
+    # Rescoring filters by claim key, so it runs its own claim scan.
     number = next(
         n for n, (_, _, _, binds) in enumerate(observed, 1) if binds.get("claim_keys")
     )
-    assert number > 1 and observed[number - 1][0] == observed[0][0]
+    assert number > 1 and observed[number - 1][0] != observed[0][0]
     observed.clear()
     diagnosed = service.search(replace(request, profile_plan=number))
     assert diagnosed.items == plain.items
@@ -624,3 +625,46 @@ def test_environment_claims_survive_normalization_storage_and_reassertion(
         "claim:prod",
         "claim:staging",
     }
+
+
+def test_claim_lookup_starts_from_the_edge_index_and_keeps_the_newest(
+    shared_graph,
+) -> None:
+    FalkorDBGraphWriter._ensure_indexes_sync(shared_graph, 4)
+    shared_graph.query(
+        "UNWIND range(1, 300) AS i "
+        "CREATE (:Entity {group_id:'p', entity_key:'decision:' + toString(i)})"
+        "-[:RELATES_TO {group_id:'p', name:'DECIDED', claim_key:'c' + toString(i),"
+        " subject_key:'decision:' + toString(i), object_key:'service:ledger',"
+        " valid_at:'2026-01-01T00:00:00+00:00'}]->"
+        "(:Entity {group_id:'p', entity_key:'service:ledger' + toString(i)})"
+    )
+    shared_graph.query(
+        "MATCH ()-[r:RELATES_TO {group_id:'p'}]->() WHERE r.claim_key IN ['c7', 'c9'] "
+        "SET r.valid_at = CASE r.claim_key WHEN 'c7' THEN '2026-06-01T09:00:00+05:30'"
+        " ELSE '2026-06-01T05:00:00+00:00' END"
+    )
+    seen = []
+    query = shared_graph.query
+
+    def observe(cypher, *, params):
+        seen.append((cypher, params))
+        return query(cypher, params=params)
+
+    shared_graph.query = observe
+    store = FalkorDBClaimQueryStore(_Settings(), graph=shared_graph)
+    try:
+        one = store.find_claims(
+            ClaimQueryFilter(pot_id="p", subject_key_in=("decision:5",))
+        )
+        cypher, params = seen[-1]
+        newest = store.find_claims(ClaimQueryFilter(pot_id="p", limit=2))
+    finally:
+        shared_graph.query = query
+
+    assert [row.claim_key for row in one] == ["c5"]
+    plan = "\n".join(str(op) for op in shared_graph.profile(cypher, params=params).plan)
+    # One index lookup on the edge, not a walk over every entity in the pot.
+    assert "Edge By Index Scan" in plan and "Node By" not in plan
+    # 09:00+05:30 is 03:30 UTC, older than 05:00 UTC despite sorting later as text.
+    assert [row.claim_key for row in newest] == ["c9", "c7"]

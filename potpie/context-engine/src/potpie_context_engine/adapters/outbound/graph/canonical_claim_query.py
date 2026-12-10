@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 
 from potpie_context_engine.core.repository_visibility import NO_REPOSITORY
@@ -154,10 +154,10 @@ def embedding_score(fact: str | None, query: str) -> float:
 
 def stamp_similarity(rows: Iterable[ClaimRow], query: str) -> list[ClaimRow]:
     """Sort rows by lexical similarity and stamp ``semantic_similarity``."""
+    # Ties break on the claim key, not on the backend's scan order.
     scored = sorted(
         ((embedding_score(row.fact, query), row) for row in rows),
-        key=lambda pair: pair[0],
-        reverse=True,
+        key=lambda pair: (-pair[0], _tie_key(pair[1])),
     )
     return stamp_scored_rows(scored)
 
@@ -172,6 +172,14 @@ def stamp_scored_rows(scored: Iterable[tuple[float, ClaimRow]]) -> list[ClaimRow
     return out
 
 
+# The scan starts from the claim edge, not from the pot's entities: anchored
+# on ``(a:Entity {group_id})``, FalkorDB walks every entity in the pot and, once
+# an edge property is filtered, probes the edge index once per entity. Starting
+# from ``r`` lets it use the edge index once. Each optional clause appears only
+# when its filter is set, because a ``($x IS NULL OR ...)`` guard hides the
+# property from the planner. Every claim write matches ``r.group_id``, so it
+# is always set.
+#
 # Concatenating with [] preserves native arrays and wraps legacy scalar
 # source_refs as one element before any() (coalesce alone does not coerce types).
 # Keep the vector query predicates consistent with this scan predicate.
@@ -179,24 +187,76 @@ def stamp_scored_rows(scored: Iterable[tuple[float, ClaimRow]]) -> list[ClaimRow
 # ``fact_embedding: NULL`` overrides the ``.*`` projection: embeddings are a
 # write/index-side concern, and shipping a full vector per row dominates the
 # reply size (and, on redis backends, RESP parse time) of every claim scan.
-FIND_CLAIMS_CYPHER = """
-MATCH (a:Entity {group_id: $gid})-[r:RELATES_TO]->(b:Entity {group_id: $gid})
-WHERE ($include_retired OR (coalesce(r.retired,false)=false AND coalesce(a.retired,false)=false AND coalesce(b.retired,false)=false))
-  AND ($preds IS NULL OR r.name IN $preds)
-  AND ($subjects IS NULL OR r.subject_key IN $subjects)
-  AND ($objects IS NULL OR r.object_key IN $objects)
-  AND ($claim_keys IS NULL OR r.claim_key IN $claim_keys)
-  AND ($record_ids IS NULL OR coalesce(r.record_id, r.uuid) IN $record_ids)
-  AND ($subgraphs IS NULL OR r.subgraph IN $subgraphs)
-  AND ($excluded_subgraphs IS NULL OR NOT (r.subgraph IN $excluded_subgraphs))
-  AND ($mutation_ids IS NULL OR r.mutation_id IN $mutation_ids)
-  AND ($source_refs IS NULL OR r.source_ref IN $source_refs OR any(ref IN [] + coalesce(r.source_refs, []) WHERE ref IN $source_refs))
-  AND ($sources IS NULL OR r.source_system IN $sources)
-  AND ($endpoint_label IS NULL OR $endpoint_label IN labels(a) OR $endpoint_label IN labels(b))
-  AND ($subject_label IS NULL OR $subject_label IN labels(a))
-  AND ($object_label IS NULL OR $object_label IN labels(b))
-RETURN r{.*, fact_embedding: NULL} AS props
-"""
+_EDGE_CLAUSES: tuple[tuple[str, str], ...] = (
+    ("preds", "r.name IN $preds"),
+    ("subjects", "r.subject_key IN $subjects"),
+    ("objects", "r.object_key IN $objects"),
+    ("claim_keys", "r.claim_key IN $claim_keys"),
+    ("record_ids", "coalesce(r.record_id, r.uuid) IN $record_ids"),
+    ("subgraphs", "r.subgraph IN $subgraphs"),
+    ("excluded_subgraphs", "NOT (r.subgraph IN $excluded_subgraphs)"),
+    ("mutation_ids", "r.mutation_id IN $mutation_ids"),
+    (
+        "source_refs",
+        "(r.source_ref IN $source_refs OR any(ref IN [] + coalesce(r.source_refs, [])"
+        " WHERE ref IN $source_refs))",
+    ),
+    ("sources", "r.source_system IN $sources"),
+)
+_ENDPOINT_CLAUSES: tuple[tuple[str, str], ...] = (
+    (
+        "endpoint_label",
+        "($endpoint_label IN labels(a) OR $endpoint_label IN labels(b))",
+    ),
+    ("subject_label", "$subject_label IN labels(a)"),
+    ("object_label", "$object_label IN labels(b)"),
+)
+_NOT_RETIRED = (
+    "coalesce(r.retired,false)=false AND coalesce(a.retired,false)=false"
+    " AND coalesce(b.retired,false)=false"
+)
+
+
+def find_claims_cypher(params: Mapping[str, object]) -> str:
+    """The claim scan for ``claim_query_params``, with only the filters in use."""
+    edge = ["r.group_id = $gid"]
+    edge.extend(c for name, c in _EDGE_CLAUSES if params.get(name) is not None)
+    endpoints = ["a.group_id = $gid", "b.group_id = $gid"]
+    if not params.get("include_retired"):
+        endpoints.append(_NOT_RETIRED)
+    endpoints.extend(c for name, c in _ENDPOINT_CLAUSES if params.get(name) is not None)
+    return (
+        "MATCH ()-[r:RELATES_TO]->()\n"
+        f"WHERE {' AND '.join(edge)}\n"
+        "WITH r, startNode(r) AS a, endNode(r) AS b\n"
+        f"WHERE {' AND '.join(endpoints)}\n"
+        "RETURN r{.*, fact_embedding: NULL} AS props\n"
+    )
+
+
+def newest_first(rows: Iterable[ClaimRow]) -> list[ClaimRow]:
+    """Rows newest ``valid_at`` first, undated last, ties by claim key.
+
+    A limit applied to storage order kept whichever rows the backend happened
+    to scan first, so a newer claim could be dropped before ranking saw it.
+    """
+
+    def instant(row: ClaimRow) -> float:
+        value = row.valid_at
+        if value is None:
+            return 0.0
+        if value.tzinfo is None or value.utcoffset() is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return -value.timestamp()
+
+    return sorted(
+        rows,
+        key=lambda row: (row.valid_at is None, instant(row), _tie_key(row)),
+    )
+
+
+def _tie_key(row: ClaimRow) -> str:
+    return row.claim_key or f"{row.predicate}:{row.subject_key}:{row.object_key}"
 
 
 # ANN returns top-k by distance, then WHERE filters predicates/subgraphs. A
@@ -330,12 +390,13 @@ RETURN e.entity_key AS key, labels(e) AS labels
 __all__ = [
     "CONTRACT_EDGE_KEYS",
     "ENTITY_LABELS_CYPHER",
-    "FIND_CLAIMS_CYPHER",
     "RESERVED_EDGE_KEYS",
     "allowed_params",
     "claim_query_params",
     "embedding_score",
+    "find_claims_cypher",
     "iso",
+    "newest_first",
     "parse_dt",
     "row_from_record",
     "stamp_scored_rows",

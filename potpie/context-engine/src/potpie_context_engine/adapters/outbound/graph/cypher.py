@@ -539,6 +539,16 @@ async def ensure_canonical_indexes(driver: Any, *, embedding_dim: int = 1536) ->
             "CREATE INDEX claim_valid_at IF NOT EXISTS "
             "FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.name, r.valid_at)"
         )
+        # Readers look claims up by their endpoints and by claim key.
+        for name, prop in (
+            ("claim_subject", "subject_key"),
+            ("claim_object", "object_key"),
+            ("claim_key", "claim_key"),
+        ):
+            await session.run(
+                f"CREATE INDEX {name} IF NOT EXISTS "
+                f"FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.{prop})"
+            )
         # Vector index for semantic search over claim facts (UC4).
         # Wrapped because some Neo4j editions / community versions don't
         # support relationship vector indexes; the rest of the system

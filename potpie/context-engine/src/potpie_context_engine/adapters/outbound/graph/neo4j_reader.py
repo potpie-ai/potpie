@@ -26,7 +26,8 @@ from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import 
     ENTITY_LABELS_CYPHER as _ENTITY_LABELS_CYPHER,
 )
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
-    FIND_CLAIMS_CYPHER as _FIND_CLAIMS_CYPHER,
+    find_claims_cypher,
+    newest_first,
 )
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
     embedding_score as _embedding_score,
@@ -152,7 +153,7 @@ class Neo4jClaimQueryStore:
         *,
         query_time: datetime,
     ) -> list[ClaimRow]:
-        records = self._query("claim_match", _FIND_CLAIMS_CYPHER, params)
+        records = self._query("claim_match", find_claims_cypher(params), params)
         rows = [
             row
             for rec in records
@@ -165,8 +166,8 @@ class Neo4jClaimQueryStore:
             rows_after_filter=len(rows),
         )
         if filter_.fact_query:
-            rows = stamp_similarity(rows, filter_.fact_query)
-        return rows
+            return stamp_similarity(rows, filter_.fact_query)
+        return newest_first(rows)
 
     def _find_claims_vector(
         self,
@@ -260,7 +261,6 @@ def _public_entity_properties(props: Any) -> dict[str, Any]:
 __all__ = [
     "_ENTITY_LABELS_CYPHER",
     "_ENTITY_PROPERTIES_CYPHER",
-    "_FIND_CLAIMS_CYPHER",
     "_VECTOR_CLAIMS_CYPHER",
     "Neo4jClaimQueryStore",
     "_embedding_score",
