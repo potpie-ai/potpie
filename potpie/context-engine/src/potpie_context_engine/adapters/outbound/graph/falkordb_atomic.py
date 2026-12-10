@@ -8,7 +8,10 @@ from datetime import datetime, timezone
 
 from falkordb import QueryResult
 from potpie_context_engine.core.definition import DEFAULT_GRAPH_DEFINITION
-from potpie_context_engine.core.errors import GraphMutationVersionConflict
+from potpie_context_engine.core.errors import (
+    GraphMutationVersionConflict,
+    GraphWriteContention,
+)
 from potpie_context_engine.core.mutation_execution import (
     MutationPersistenceError,
     batch_has_work,
@@ -260,6 +263,16 @@ def apply_atomic(
         mutation_id=provenance_context.mutation_id,
         provenance=provenance_context,
     )
+    if embedder is not None:
+        # Receipts are immutable once committed, so a replay can return the
+        # stored result before paying for embeddings it will never write.
+        mutation_id = provenance_context.mutation_id
+        applied = read_revision(
+            graph, expected_pot_id, mutation_id=mutation_id
+        ).execution(mutation_id, mutation_batch_fingerprint(plan))
+        if applied is not None:
+            validate_execution_replay(applied, provenance=provenance_context)
+            return applied
     from .falkordb_claims import embed_before_watch
 
     embedder = embed_before_watch(embedder, plan)
@@ -446,6 +459,10 @@ def _apply_watched(
             mutation_id=mutation_id,
             fingerprint=fingerprint,
         )
+    except GraphWriteContention:
+        # Bootstrap spent its own retry budget; another bracket would only
+        # start a fresh one.
+        raise
     except Exception:
         if pipe.watching:
             # A policy failure can precede EXEC after a concurrent writer

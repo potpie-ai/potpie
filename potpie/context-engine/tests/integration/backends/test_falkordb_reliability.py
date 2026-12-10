@@ -789,6 +789,40 @@ def test_write_retries_lost_races_without_reembedding(graph, monkeypatch):
         "MATCH ()-[r:RELATES_TO {group_id:'p'}]->() RETURN r.embedding_model"
     ).result_set
     assert claim == ["counting-embedder"]
+    # Replaying the committed write returns its receipt without embedding.
+    replay = store.mutation.compare_and_apply(
+        plan, expected_pot_id="p", expected_version=0, provenance_context=context(plan)
+    )
+    assert replay == result and embedder.calls == 1
+
+
+def test_contended_bootstrap_stops_at_one_retry_budget(graph, monkeypatch):
+    from potpie_context_engine.adapters.outbound.graph import falkordb_connection
+    from potpie_context_engine.adapters.outbound.graph.falkordb_connection import (
+        WATCH_ATTEMPTS,
+    )
+    from potpie_context_engine.core.errors import GraphWriteContention
+
+    monkeypatch.setattr(falkordb_connection, "_BACKOFF_CAP_SECONDS", 0)
+    original, watched_reads = falkordb_atomic.read_revision, []
+
+    def contended(native, pot_id, pipe=None, **kwargs):
+        if pipe is not None:
+            watched_reads.append(1)
+            graph.query("CREATE (:Noise {group_id:'other-pot'})")
+        return original(native, pot_id, pipe, **kwargs)
+
+    monkeypatch.setattr(falkordb_atomic, "read_revision", contended)
+    plan = batch()
+    with pytest.raises(GraphWriteContention):
+        backend(graph).mutation.compare_and_apply(
+            plan,
+            expected_pot_id="p",
+            expected_version=0,
+            provenance_context=context(plan),
+        )
+    # One mutation bracket plus one bootstrap budget, not one budget per bracket.
+    assert len(watched_reads) == WATCH_ATTEMPTS + 1
 
 
 def test_write_that_never_wins_its_race_fails_typed_and_writes_nothing(
