@@ -117,3 +117,33 @@ def test_status_clears_a_partial_record_set_no_daemon_owns(tmp_path: pathlib.Pat
     assert status["up"] is False
     assert not (tmp_path / "discovery.json").exists()
     assert not (tmp_path / "daemon.credential").exists()
+
+
+def test_start_waits_out_a_status_check_holding_the_lock(
+    tmp_path: pathlib.Path, monkeypatch
+):
+    """``status`` holds the lock only for a moment; ``start`` must not give up."""
+    import threading
+
+    (tmp_path / "discovery.json").write_text("{}")
+    ownership = RuntimeOwnershipLock((tmp_path / "daemon.runtime.lock").resolve())
+    assert isinstance(ownership.acquire(), Success)
+    threading.Timer(0.2, ownership.release).start()
+
+    class _Controller:
+        pid = None
+
+        async def start(self):
+            return Success(
+                ControllerStatus(
+                    running=True, ready=True, pid=4242, instance_id=None, exit_code=None
+                )
+            )
+
+    monkeypatch.setattr(Daemon, "_new_controller", lambda *_a, **_k: _Controller())
+    monkeypatch.setattr("potpie.daemon.lifecycle._pid_alive", lambda pid: True)
+    d = Daemon(home=tmp_path, in_process=False)
+    d._pending_endpoint = RuntimeEndpoint(kind="uds", address=str(tmp_path / "s"))
+    d._pending_instance_id = "test-instance"
+
+    assert d.start()["pid"] == 4242

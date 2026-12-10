@@ -299,4 +299,5 @@ async def test_local_explorer_expands_a_node_past_the_agent_default_limit() -> N
     await source.neighborhood("p", key="repo:x", depth=1)
 
     assert sent[0].entity_key == "repo:x"
-    assert sent[0].limit == 4000
+    # Above FalkorDB's 4000-edge cap; the in-memory backends have none.
+    assert sent[0].limit > 4000

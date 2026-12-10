@@ -6,6 +6,7 @@ import asyncio
 import os
 import socket
 import sys
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -46,6 +47,9 @@ from potpie.runtime.transport import RuntimeEndpoint, generate_bearer_token
 from potpie_context_engine import Failure, Success
 from potpie.config.local_paths import default_home
 from potpie_context_engine.core.lifecycle import DONE, SKIPPED, SetupPlan, StepResult
+
+
+_OWNERSHIP_RETRY_S = 1.0
 
 
 class DaemonStartError(Exception):
@@ -278,11 +282,16 @@ class Daemon:
 
     def start(self, *, backend: str | None = None) -> dict[str, Any]:
         # Records left while nobody holds the ownership lock are stale and go.
-        if not self._cleanup_runtime_records():
+        # ``status`` takes the lock for a moment to check for them, so only a
+        # lock that stays held means another daemon owns this home.
+        deadline = time.monotonic() + _OWNERSHIP_RETRY_S
+        while not self._cleanup_runtime_records():
             pid = self._recorded_pid()
             if pid is not None and _pid_alive(pid):
                 raise DaemonStartError(f"daemon already running (pid={pid})")
-            raise DaemonStartError("another daemon boot owns the runtime scope")
+            if time.monotonic() >= deadline:
+                raise DaemonStartError("another daemon boot owns the runtime scope")
+            time.sleep(0.05)
         controller = self._new_controller(backend=backend)
         outcome = self._run(controller.start())
         if isinstance(outcome, Failure):
