@@ -163,9 +163,10 @@ class GraphMutationPort(Protocol):
     def readiness(self, pot_id: str, *, ping: bool = False) -> BackendReadiness:
         """Cheap readiness probe for ``context_status`` / ``backend status``.
 
-        ``ping=True`` asks a backend that talks to a server to also check the
-        server answers; ``backend doctor --ping`` sets it. Backends with no
-        server to contact ignore it.
+        ``ping=True`` asks the backend to also check that its server answers;
+        ``backend doctor --ping`` sets it. Only Neo4j honors it today; every
+        other backend, including FalkorDB in server mode, ignores it and
+        reports configuration-only readiness.
         """
         ...
 
