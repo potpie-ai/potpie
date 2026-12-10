@@ -224,19 +224,14 @@ def test_stale_reused_pid_never_signals_unrelated_process(
     try:
         write_daemon_pid(runtime_home, child.pid)
 
+        # No daemon holds the ownership lock, so the record is stale: stop
+        # clears it without signalling the process that now has that PID.
         result = CliRunner().invoke(cli_main.app, ["--json", "daemon", "stop"])
-        payload = _assert_json_result(
-            result,
-            "daemon stop with stale reused pid",
-            exit_code=_common.EXIT_UNAVAILABLE,
-        )
+        payload = _assert_json_result(result, "daemon stop with stale reused pid")
 
-        assert payload["code"] == "daemon_attached_identity_unavailable"
-        assert "refusing to signal" in payload["message"]
+        assert payload["detail"] == "stale pid file removed"
         assert child.poll() is None
-        assert (runtime_home / "daemon.pid").read_text(encoding="utf-8").strip() == str(
-            child.pid
-        )
+        assert not (runtime_home / "daemon.pid").exists()
     finally:
         _common.set_runtime(None)
         if child.poll() is None:

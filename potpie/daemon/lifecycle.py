@@ -16,14 +16,11 @@ from uuid import uuid4
 from potpie import build_info
 from potpie.daemon.discovery import (
     DaemonDiscoveryError,
-    canonical_discovery,
     load_daemon_connection,
     read_daemon_pid,
     read_daemon_discovery,
     remove_daemon_runtime_records,
     select_runtime_endpoint,
-    write_daemon_discovery,
-    write_daemon_pid,
 )
 from potpie.daemon.log_reader import (
     DEFAULT_LOG_TAIL_LINES,
@@ -146,9 +143,13 @@ class Daemon:
                 "detail": "in-process host; no detached daemon",
             }
         pid = self._recorded_pid()
+        # A daemon holds the ownership lock for its whole life, so when the lock
+        # is free the record is stale, even if the OS has given its PID to an
+        # unrelated process since.
+        if pid is not None and self._cleanup_runtime_records():
+            pid = None
         up = bool(pid and _pid_alive(pid))
-        if pid is not None and not up:
-            self._cleanup_runtime_records()
+        if not up:
             pid = None
         result: dict[str, Any] = {
             "up": up,
@@ -272,10 +273,11 @@ class Daemon:
         }
 
     def start(self, *, backend: str | None = None) -> dict[str, Any]:
-        pid = self._recorded_pid()
-        if pid is not None and _pid_alive(pid):
-            raise DaemonStartError(f"daemon already running (pid={pid})")
+        # Records left while nobody holds the ownership lock are stale and go.
         if not self._cleanup_runtime_records():
+            pid = self._recorded_pid()
+            if pid is not None and _pid_alive(pid):
+                raise DaemonStartError(f"daemon already running (pid={pid})")
             raise DaemonStartError("another daemon boot owns the runtime scope")
         controller = self._new_controller(backend=backend)
         outcome = self._run(controller.start())
@@ -291,22 +293,10 @@ class Daemon:
             self._run(controller.stop())
             self._cleanup_runtime_records()
             raise DaemonStartError("daemon boot identity was not retained")
+        # The daemon has published its own records under its ownership lock.
         daemon_pid = (
             self._served_daemon_pid(instance_id=instance_id) or outcome.value.pid
         )
-        discovery = canonical_discovery(
-            home=self.home,
-            instance_id=instance_id,
-            pid=daemon_pid,
-            endpoint=endpoint,
-        )
-        try:
-            write_daemon_pid(self.home, daemon_pid)
-            write_daemon_discovery(self.home, discovery)
-        except Exception:
-            self._run(controller.stop())
-            self._cleanup_runtime_records()
-            raise
         self._controller = controller
         self._controller_daemon_pid = daemon_pid
         status = self.status()
@@ -327,6 +317,10 @@ class Daemon:
         if not _pid_alive(pid):
             if not self._cleanup_runtime_records(expected_pid=pid):
                 self._raise_cleanup_ownership_conflict(expected_pid=pid)
+            return {"detail": "stale pid file removed"}
+        if controller is None and self._cleanup_runtime_records():
+            # The process is alive but holds no ownership lock: the OS reused
+            # the PID of a daemon that died, so there is nothing to stop.
             return {"detail": "stale pid file removed"}
         expected_instance_id = (
             controller.instance_id if controller is not None else None
@@ -403,8 +397,8 @@ class Daemon:
         The launched PID is not always the daemon: in a Windows virtual
         environment ``python.exe`` is a redirector that starts the real
         interpreter as its own child, so the launched PID names the redirector.
-        The daemon's own cleanup matches its ``os.getpid()``, and liveness must
-        watch the process that serves, so the records carry the PID the
+        The daemon records its own ``os.getpid()``, and liveness must watch the
+        process that serves, so ``start`` reports and drives the PID the
         authenticated daemon reports. The launched PID stays the fallback.
         """
 

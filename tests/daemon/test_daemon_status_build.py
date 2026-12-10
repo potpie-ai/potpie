@@ -86,6 +86,8 @@ def _attached_daemon(
         endpoint=SimpleNamespace(kind="uds", display=str(tmp_path / "runtime.sock"))
     )
     monkeypatch.setattr(daemon, "_recorded_pid", os.getpid)
+    # A live daemon holds the ownership lock, so its records are not stale.
+    monkeypatch.setattr(daemon, "_cleanup_runtime_records", lambda **_kw: False)
     observer = _Observer(served, catalog_compatible=catalog_compatible)
     monkeypatch.setattr(
         daemon, "_connection_for_pid", lambda _pid: (discovery, observer)

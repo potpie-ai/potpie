@@ -174,6 +174,35 @@ class _EngineClient:
 
         return Success(_Backend.inspection.slice(pot_id=self.pot_id, filter_=None))
 
+    async def neighborhood(self, request: Any) -> Any:
+        from potpie_context_engine import Success
+
+        return Success(
+            _Backend.inspection.neighborhood(
+                pot_id=self.pot_id, entity_key=request.entity_key, depth=1
+            )
+        )
+
+    async def data_plane_status(self, request: Any) -> Any:
+        from potpie_context_engine import Success
+
+        return Success(_Graph().data_plane_status(self.pot_id))
+
+    async def catalog(self, request: Any) -> Any:
+        from potpie_context_engine import Success
+
+        return Success(_Graph().catalog(request))
+
+    async def search_entities(self, request: Any) -> Any:
+        from potpie_context_engine import Success
+
+        return Success(_Graph().search_entities(request))
+
+    async def read(self, request: Any) -> Any:
+        from potpie_context_engine import Success
+
+        return Success(_Graph().read(request))
+
 
 @pytest.fixture
 def pots() -> _Pots:

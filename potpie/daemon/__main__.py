@@ -7,14 +7,18 @@ import contextlib
 import logging
 import os
 from collections.abc import Awaitable, Callable
+from typing import Any
 from pathlib import Path
 
 import uvicorn
 
 from potpie import build_info
 from potpie.daemon.discovery import (
+    canonical_discovery,
     remove_daemon_runtime_records,
     write_daemon_credential,
+    write_daemon_discovery,
+    write_daemon_pid,
 )
 from potpie.daemon.http.ui import build_ui_app
 from potpie.daemon.ledger_sync import DaemonLedgerSync
@@ -22,8 +26,10 @@ from potpie.runtime import CanonicalDaemonRuntime, DaemonBuild, RuntimeEndpoint
 from potpie.runtime.clients import LocalEngineClient, TypedEngineOperationHandler
 from potpie.runtime.composition import LocalRuntimeComposition, build_local_runtime
 from potpie.runtime.local_engine import build_local_resource_manager
+from potpie.runtime.ownership import RuntimeOwnershipLock
 from potpie.runtime.resource_manager import ContextResourceManager, ContextSelector
 from potpie.runtime.server import run_foreground
+from potpie_context_engine import Failure
 from potpie_context_engine.bootstrap.logging_setup import configure_logging
 
 _ENV_ENDPOINT_KIND = "POTPIE_DAEMON_ENDPOINT_KIND"
@@ -70,13 +76,44 @@ async def _run() -> None:
     instance_id = _required_env(_ENV_INSTANCE_ID)
     endpoint = _endpoint_from_environment()
     ui_port = int(_required_env(_ENV_UI_PORT))
-    ui_url = f"http://127.0.0.1:{ui_port}"
     bearer_token = _consume_required_env(_ENV_BEARER_TOKEN)
     # Read at boot: an editable install reads its stamp from git, and the
     # checkout may move on while this process keeps serving the code it
     # started with.
     stamp = build_info.build_stamp()
 
+    # Ownership comes first. A boot that loses the race to another daemon must
+    # not open the graph, start the drain or bind a port: it would stop
+    # embedded servers and remove a socket the winner is using as it exits.
+    ownership = RuntimeOwnershipLock(home / "daemon.runtime.lock")
+    acquired = ownership.acquire()
+    if isinstance(acquired, Failure):
+        raise RuntimeError(acquired.error.code)
+    try:
+        await _serve(
+            home=home,
+            ownership=ownership,
+            instance_id=instance_id,
+            endpoint=endpoint,
+            ui_port=ui_port,
+            bearer_token=bearer_token,
+            stamp=stamp,
+        )
+    finally:
+        ownership.release()
+
+
+async def _serve(
+    *,
+    home: Path,
+    ownership: RuntimeOwnershipLock,
+    instance_id: str,
+    endpoint: RuntimeEndpoint,
+    ui_port: int,
+    bearer_token: str,
+    stamp: dict[str, Any],
+) -> None:
+    ui_url = f"http://127.0.0.1:{ui_port}"
     composition = build_local_runtime()
     # The daemon serves engine operations for its whole life, so it owns the
     # resource-index drain: pending embeddings from earlier imports resume here.
@@ -96,9 +133,31 @@ async def _run() -> None:
         _then_close_composition(resource_manager.shutdown, composition)
     )
 
+    async def stop_ui() -> None:
+        ui_server.should_exit = True
+        with contextlib.suppress(Exception):
+            await ui_task
+
     async def shutdown_resources():
+        # The explorer reads the same engine, so it stops (finishing the
+        # requests it is serving) before anything it reads is closed.
+        await stop_ui()
         await sync.stop()
         return await close_resources()
+
+    def publish_runtime_records(_ownership: RuntimeOwnershipLock) -> None:
+        # Written by the daemon under its own lock, not by the CLI after
+        # readiness, so a daemon whose starting command was interrupted can
+        # still be found, queried and stopped.
+        pid = os.getpid()
+        write_daemon_credential(home, bearer_token)
+        write_daemon_discovery(
+            home,
+            canonical_discovery(
+                home=home, instance_id=instance_id, pid=pid, endpoint=endpoint
+            ),
+        )
+        write_daemon_pid(home, pid)
 
     runtime = CanonicalDaemonRuntime(
         endpoint=endpoint,
@@ -108,12 +167,10 @@ async def _run() -> None:
             coordinator=composition.coordinator,
             context_free_handler=composition.graph_metadata,
         ),
-        ownership_lock_path=home / "daemon.runtime.lock",
+        ownership=ownership,
         instance_id=instance_id,
         shutdown_resources=shutdown_resources,
-        after_ownership_acquired=lambda _ownership: write_daemon_credential(
-            home, bearer_token
-        ),
+        after_ownership_acquired=publish_runtime_records,
         before_ownership_release=lambda _ownership: remove_daemon_runtime_records(
             home,
             expected_instance_id=instance_id,
@@ -135,9 +192,7 @@ async def _run() -> None:
         sync.start()
         await run_foreground(runtime)
     finally:
-        ui_server.should_exit = True
-        with contextlib.suppress(Exception):
-            await ui_task
+        await stop_ui()
         with contextlib.suppress(Exception):
             await runtime.stop()
 

@@ -7,7 +7,7 @@ from __future__ import annotations
 import pathlib
 import sys
 
-from potpie.runtime import ControllerStatus, RuntimeEndpoint
+from potpie.runtime import ControllerStatus, RuntimeEndpoint, RuntimeOwnershipLock
 from potpie_context_engine import Success
 from potpie_context_engine.core.lifecycle import DONE, SKIPPED
 from potpie.daemon.discovery import write_daemon_pid
@@ -57,14 +57,31 @@ def test_detached_ensure_starts_when_not_running(tmp_path: pathlib.Path, monkeyp
 
 
 def test_detached_ensure_reuses_running_daemon(tmp_path: pathlib.Path, monkeypatch):
-    # Pretend a live daemon is already recorded.
+    # Pretend a live daemon is already recorded and holds the ownership lock.
     write_daemon_pid(tmp_path, 999999)
     (tmp_path / "discovery.json").write_text('{"bind": "unix:/x/daemon.sock"}')
     monkeypatch.setattr("potpie.daemon.lifecycle._pid_alive", lambda pid: True)
-
-    d = Daemon(home=tmp_path, in_process=False)
-    res = d.ensure()
+    ownership = RuntimeOwnershipLock((tmp_path / "daemon.runtime.lock").resolve())
+    assert isinstance(ownership.acquire(), Success)
+    try:
+        d = Daemon(home=tmp_path, in_process=False)
+        res = d.ensure()
+    finally:
+        ownership.release()
     assert res.state == SKIPPED and "already running" in (res.detail or "")
+
+
+def test_detached_ensure_replaces_a_record_no_daemon_owns(
+    tmp_path: pathlib.Path, monkeypatch
+):
+    """A recorded PID the OS reused for another process does not block start."""
+    write_daemon_pid(tmp_path, 999999)
+    monkeypatch.setattr("potpie.daemon.lifecycle._pid_alive", lambda pid: True)
+
+    status = Daemon(home=tmp_path, in_process=False).status()
+
+    assert status["up"] is False and status["pid"] is None
+    assert not (tmp_path / "daemon.pid").exists()
 
 
 def test_install_is_idempotent_noop(tmp_path: pathlib.Path):

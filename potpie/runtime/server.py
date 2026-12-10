@@ -81,7 +81,7 @@ class CanonicalDaemonRuntime:
         endpoint: RuntimeEndpoint,
         bearer_token: str,
         operation_handler: EngineOperationHandler,
-        ownership_lock_path: Path,
+        ownership: RuntimeOwnershipLock,
         instance_id: str | None = None,
         shutdown_resources: ShutdownResources | None = None,
         after_ownership_acquired: AfterOwnershipAcquired | None = None,
@@ -97,7 +97,10 @@ class CanonicalDaemonRuntime:
             raise ValueError("daemon bearer token must contain at least 256 bits")
         self.endpoint = endpoint
         self.instance_id = instance_id or str(uuid4())
-        self._ownership = RuntimeOwnershipLock(ownership_lock_path)
+        # The daemon takes this lock before it builds anything else, so a boot
+        # that loses the race never touches the engine; ``start`` reacquiring a
+        # held lock is a no-op.
+        self._ownership = ownership
         self._shutdown_resources = shutdown_resources
         self._after_ownership_acquired = after_ownership_acquired
         self._before_ownership_release = before_ownership_release
@@ -127,6 +130,8 @@ class CanonicalDaemonRuntime:
             catalog_fingerprint=_catalog_fingerprint,
         )
         self._runner: web.AppRunner | None = None
+        #: The socket this runtime bound, the only one ``stop`` may remove.
+        self._bound_socket: Path | None = None
         self._shutdown_requested = asyncio.Event()
         self._stop_lock = asyncio.Lock()
 
@@ -169,9 +174,13 @@ class CanonicalDaemonRuntime:
                 socket_path = Path(self.endpoint.address)
                 socket_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
                 socket_path.parent.chmod(0o700)
-                if socket_path.exists():
+                if socket_path.is_socket():
+                    # This boot holds the ownership lock, so no live daemon
+                    # serves here: the socket was left by one that was killed.
+                    socket_path.unlink()
+                elif socket_path.exists():
                     raise FileExistsError(
-                        f"daemon socket already exists: {socket_path}"
+                        f"daemon socket path is not a socket: {socket_path}"
                     )
                 socket_was_absent = True
                 site: web.BaseSite = web.UnixSite(runner, str(socket_path))
@@ -183,7 +192,8 @@ class CanonicalDaemonRuntime:
                 )
             await site.start()
             if self.endpoint.kind == "uds":
-                Path(self.endpoint.address).chmod(0o600)
+                self._bound_socket = Path(self.endpoint.address)
+                self._bound_socket.chmod(0o600)
             await self._operations.mark_ready()
         except Exception:
             self._operations.set_lifecycle_state("failed")
@@ -191,6 +201,7 @@ class CanonicalDaemonRuntime:
             if self.endpoint.kind == "uds" and socket_was_absent:
                 with contextlib.suppress(FileNotFoundError):
                     Path(self.endpoint.address).unlink()
+            self._bound_socket = None
             self._ownership.release()
             self._runner = None
             raise
@@ -223,10 +234,12 @@ class CanonicalDaemonRuntime:
                 except Exception:
                     self._operations.set_lifecycle_state("failed")
                     cleanup_failed = True
-            if self.endpoint.kind == "uds":
-                socket_path = Path(self.endpoint.address)
+            # Only a socket this runtime bound: a boot that never started may
+            # share the path with the daemon that won ownership.
+            bound_socket, self._bound_socket = self._bound_socket, None
+            if bound_socket is not None:
                 with contextlib.suppress(FileNotFoundError):
-                    socket_path.unlink()
+                    bound_socket.unlink()
             if self._before_ownership_release is not None and self._ownership.is_held:
                 try:
                     self._before_ownership_release(self._ownership)
