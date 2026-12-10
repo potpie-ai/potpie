@@ -46,6 +46,7 @@ daemon = ["potpie-context-engine[http]"]
 local = ["potpie-context-engine[local]"]
 auth = ["keyring>=25.0.0"]
 embeddings = ["potpie-context-engine[embeddings]"]
+embeddings-torch = ["potpie-context-engine[embeddings-torch]"]
 ingest = [
     "potpie-context-engine[github,reconciliation-agent]",
     "pydantic-ai-slim>=2.53.0",
@@ -56,6 +57,7 @@ telemetry = [
     "sentry-sdk>=2.61.1,<3.0.0",
 ]
 ui = ["pillow>=12.3.0"]
+# Every feature, without torch: `embeddings-torch` is asked for by name.
 all = [
     "potpie[daemon,local,auth,embeddings,ingest,telemetry,ui]",
     "potpie-context-engine[all]",

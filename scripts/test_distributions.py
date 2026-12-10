@@ -74,9 +74,13 @@ for package, row in expected.items():
 if profile in ('engine', 'engine-full') and importlib.util.find_spec('potpie') is not None:
     raise RuntimeError('The independent engine installation unexpectedly requires the root package')
 if profile in ('base', 'engine', 'parsing'):
+    if importlib.util.find_spec('onnxruntime') is not None:
+        raise RuntimeError('onnxruntime reached a base installation')
+if profile in ('base', 'engine', 'parsing', 'full', 'engine-full'):
+    # Only the embeddings-torch extra installs torch, and no profile asks for it.
     for name in ('torch', 'sentence_transformers', 'transformers'):
         if importlib.util.find_spec(name) is not None:
-            raise RuntimeError(f'{name} reached a base installation')
+            raise RuntimeError(f'{name} reached an installation without embeddings-torch')
 if 'potpie-parsing' in expected:
     import potpie_parsing
     if not {'markdown', 'text'} <= set(potpie_parsing.document_formats()):

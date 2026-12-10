@@ -549,6 +549,7 @@ by [ingestion-nudge.md](./ingestion-nudge.md).
 | `CONTEXT_ENGINE_BACKEND` | Backend profile | `ladybug` (Windows host), `falkordb_lite` (macOS/Linux host), `neo4j` (ingestion server) |
 | `CONTEXT_ENGINE_HOST_MODE` | `daemon` \| `in_process` | `daemon` |
 | `CONTEXT_ENGINE_EMBEDDER` | `none` disables the bundled local embedder | bundled local embedder |
+| `CONTEXT_ENGINE_EMBEDDING_RUNTIME` | What runs the sentence-transformers model: `onnx`, `torch`, or `auto` (ONNX Runtime when the model ships an ONNX export, otherwise torch, which needs the `embeddings-torch` extra; same vectors) | `auto` |
 | `CONTEXT_ENGINE_ONTOLOGY_SOFT_FAIL` | Downgrade instead of reject on ontology drift at apply time | off |
 | `CONTEXT_ENGINE_AGENT_PLANNER_ENABLED` | Enable service-side LLM reconciliation | **off** |
 | `CONTEXT_ENGINE_MAX_CHUNK_EVENTS` | Reconciliation chunk size | 20 |

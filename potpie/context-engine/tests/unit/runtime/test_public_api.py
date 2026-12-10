@@ -41,6 +41,7 @@ _FORBIDDEN_TOP_LEVEL = (
     "opentelemetry",
     "sentry_sdk",
     "sentence_transformers",
+    "onnxruntime",
 )
 
 _IMPORT_SNIPPET = """

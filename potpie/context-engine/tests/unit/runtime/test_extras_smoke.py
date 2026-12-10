@@ -6,9 +6,9 @@ family. In the dev environment (installed with ``[all]`` + dev groups) every
 test runs, so a module-level import regression in any adapter family fails
 here instead of at a consumer's first import.
 
-``sentence-transformers`` (the ``embeddings`` extra) is deliberately checked
-via ``find_spec`` instead of an import — importing it loads torch, which
-would dominate the unit-suite runtime.
+The ``embeddings`` extra is deliberately checked via ``find_spec`` instead of
+an import: the embedder module imports its runtime (ONNX Runtime, or torch
+through ``sentence-transformers``) only when a model loads.
 """
 
 from __future__ import annotations
@@ -68,7 +68,7 @@ def test_extra_adapter_module_imports(extra: str, dependency: str, module: str) 
 
 
 def test_embeddings_extra_is_resolvable() -> None:
-    if importlib.util.find_spec("sentence_transformers") is None:
+    if importlib.util.find_spec("onnxruntime") is None:
         pytest.skip("[embeddings] extra not installed")
     assert (
         importlib.util.find_spec(

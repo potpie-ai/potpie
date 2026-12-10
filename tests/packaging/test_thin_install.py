@@ -1,8 +1,10 @@
 """The base ``potpie`` install is the local product without the ML stack.
 
 A bare ``pip install potpie`` gets the CLI, the daemon and the local FalkorDB
-backend. Embeddings (sentence-transformers, and through it torch), ingestion
-clients, telemetry and the CLI logo are extras. Every CI job and the dev venv
+backend. Embeddings, ingestion clients, telemetry and the CLI logo are extras.
+The ``embeddings`` extra runs its model on ONNX Runtime; sentence-transformers,
+and through it torch, is the separate ``embeddings-torch`` extra, which ``all``
+leaves out. Every CI job and the dev venv
 install all extras, so a regression in the base set is invisible everywhere
 else until it reaches a user's first run, or trips an installer that refuses
 torch. These tests read the declared metadata and the lockfile, which is what
@@ -34,19 +36,30 @@ EXPECTED_EXTRAS = {
     "local",
     "auth",
     "embeddings",
+    "embeddings-torch",
     "ingest",
     "telemetry",
     "ui",
     "all",
 }
 
-#: Installs that must stay free of the ML stack: the base, and the extra sets
-#: the VS Code extension passes (Windows, then every other OS).
+#: The one extra that installs torch. `all` leaves it out; it is asked for by name.
+TORCH_EXTRA = "embeddings-torch"
+
+#: Installs that must stay free of the ML stack: the base, the extra sets the
+#: VS Code extension passes (Windows, then every other OS), semantic search on
+#: ONNX Runtime, and `all`, which is what a dev checkout and CI install.
 LEAN_INSTALLS = [
     (),
     ("daemon", "auth", "telemetry"),
     ("local", "auth", "telemetry"),
+    ("embeddings",),
+    ("all",),
 ]
+
+#: What the ONNX encoder imports. Declared outright: nothing else in the
+#: `embeddings` extra is promised to depend on them.
+ONNX_RUNTIME_STACK = {"onnxruntime", "tokenizers", "huggingface-hub", "numpy"}
 
 #: Never reachable from a lean install. `nvidia-*` CUDA wheels come with torch.
 ML_STACK = {"torch", "sentence-transformers", "transformers", "triton"}
@@ -110,17 +123,29 @@ def test_lean_installs_resolve_no_ml_stack(extras: tuple[str, ...]) -> None:
     assert {"potpie-context-engine", "falkordb", "fastapi", "uvicorn"} <= closure
 
 
-def test_the_embeddings_extra_is_where_the_ml_stack_lives() -> None:
+def test_the_embeddings_torch_extra_is_where_the_ml_stack_lives() -> None:
     """Guards the walker above: it must be able to find torch at all."""
-    closure = _resolved_closure(("embeddings",))
+    closure = _resolved_closure((TORCH_EXTRA,))
 
     assert {"sentence-transformers", "torch"} <= closure
+
+
+def test_the_embeddings_extra_declares_what_the_onnx_encoder_imports() -> None:
+    declared = {
+        canonicalize_name(req.name)
+        for req in _requirements(
+            _project(ENGINE_PYPROJECT)["optional-dependencies"]["embeddings"]
+        )
+    }
+
+    assert declared == ONNX_RUNTIME_STACK
+    assert ONNX_RUNTIME_STACK <= _resolved_closure(("embeddings",))
 
 
 def test_all_restores_every_engine_adapter() -> None:
     closure = _resolved_closure(("all",))
 
-    for package in ("sentence-transformers", "neo4j", "pygithub", "sentry-sdk"):
+    for package in ("onnxruntime", "neo4j", "pygithub", "sentry-sdk"):
         assert package in closure, package
 
 
@@ -138,7 +163,21 @@ def test_named_extras_exist_and_all_covers_them() -> None:
         if canonicalize_name(req.name) == "potpie"
     ]
     assert len(umbrella) == 1
-    assert set(umbrella[0].extras) == EXPECTED_EXTRAS - {"all"}
+    assert set(umbrella[0].extras) == EXPECTED_EXTRAS - {"all", TORCH_EXTRA}
+
+
+def test_engine_all_covers_every_adapter_extra_but_torch() -> None:
+    extras = _project(ENGINE_PYPROJECT)["optional-dependencies"]
+    (umbrella,) = _requirements(extras["all"])
+
+    assert canonicalize_name(umbrella.name) == ENGINE
+    assert set(umbrella.extras) == set(extras) - {
+        "all",
+        "benchmarks",
+        "dev",
+        "ladybug",
+        TORCH_EXTRA,
+    }
 
 
 def test_engine_pin_is_the_single_unconditional_exact_pin() -> None:
@@ -225,7 +264,7 @@ def _declared_install(extras: Iterable[str], sys_platform: str) -> set[str]:
         engine_extras |= {
             extra
             for extra in engine["optional-dependencies"]
-            if extra not in {"all", "benchmarks", "dev"}
+            if extra not in {"all", "benchmarks", "dev", TORCH_EXTRA}
         }
     for extra in engine_extras:
         for req in _requirements(engine["optional-dependencies"][extra]):

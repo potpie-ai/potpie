@@ -941,6 +941,7 @@ through services and capability ports.
 | `CONTEXT_ENGINE_LADYBUG_PATH` / `LADYBUG_PATH` | Ladybug database path (first wins); default `<home>/context_graph/ladybug.db` |
 | `CONTEXT_ENGINE_HOST_MODE` | `daemon` (default) \| `in_process` |
 | `CONTEXT_ENGINE_EMBEDDER` | `none` disables the bundled local embedder |
+| `CONTEXT_ENGINE_EMBEDDING_RUNTIME` | what runs the sentence-transformers model: `auto` (default; ONNX Runtime when the model ships an ONNX export, otherwise torch) \| `onnx` \| `torch`; torch needs the `embeddings-torch` extra |
 | `CONTEXT_ENGINE_RESOURCE_INDEX` | resource retrieval index profile: `qdrant_hybrid` (default) \| `sqlite_fts` \| `none`; overrides the `resource_index` config key |
 | `CONTEXT_ENGINE_QDRANT_URL` | Qdrant HTTP service URL; unset uses embedded Qdrant Edge |
 | `CONTEXT_ENGINE_QDRANT_API_KEY` | optional API key for the Qdrant service |
@@ -989,7 +990,9 @@ The base package includes the local graph engine and embedded
 [Qdrant](../getting-started/installation.md#resource-semantic-search) for resource semantic search;
 `sqlite_fts` provides text search alone. Add the `embeddings` extra
 (`uv tool install 'potpie[embeddings]'`) for sentence-transformers semantic
-search; without it, setup uses the bundled hashing embedder.
+search; without it, setup uses the bundled hashing embedder. The extra runs the
+model on ONNX Runtime and does not install torch; add `embeddings-torch` for a
+model that ships no ONNX export.
 
 **This repo (local development):** prefer `make cli-install` so the graph-explorer
 UI is built and any old daemon is stopped before the editable install.
