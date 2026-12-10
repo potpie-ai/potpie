@@ -2785,43 +2785,51 @@
     },
     {
       "old": "core/test_singleton_predicates.py::test_defaults_include_OWNED_BY",
-      "status": "retained",
-      "new": "core/ontology/test_singleton_predicates.py::test_defaults_include_OWNED_BY"
+      "status": "retired",
+      "new": null,
+      "reason": "Unused global singleton-predicate registry removed; writers read singleton predicates from their graph definition."
     },
     {
       "old": "core/test_singleton_predicates.py::test_empty_and_none_return_false",
-      "status": "retained",
-      "new": "core/ontology/test_singleton_predicates.py::test_empty_and_none_return_false"
+      "status": "retired",
+      "new": null,
+      "reason": "Unused global singleton-predicate registry removed; writers read singleton predicates from their graph definition."
     },
     {
       "old": "core/test_singleton_predicates.py::test_non_singleton_returns_false",
-      "status": "retained",
-      "new": "core/ontology/test_singleton_predicates.py::test_non_singleton_returns_false"
+      "status": "retired",
+      "new": null,
+      "reason": "Unused global singleton-predicate registry removed; writers read singleton predicates from their graph definition."
     },
     {
       "old": "core/test_singleton_predicates.py::test_register_idempotent",
-      "status": "retained",
-      "new": "core/ontology/test_singleton_predicates.py::test_register_idempotent"
+      "status": "retired",
+      "new": null,
+      "reason": "Unused global singleton-predicate registry removed; writers read singleton predicates from their graph definition."
     },
     {
       "old": "core/test_singleton_predicates.py::test_register_rejects_empty_name",
-      "status": "retained",
-      "new": "core/ontology/test_singleton_predicates.py::test_register_rejects_empty_name"
+      "status": "retired",
+      "new": null,
+      "reason": "Unused global singleton-predicate registry removed; writers read singleton predicates from their graph definition."
     },
     {
       "old": "core/test_singleton_predicates.py::test_register_then_check",
-      "status": "retained",
-      "new": "core/ontology/test_singleton_predicates.py::test_register_then_check"
+      "status": "retired",
+      "new": null,
+      "reason": "Unused global singleton-predicate registry removed; writers read singleton predicates from their graph definition."
     },
     {
       "old": "core/test_singleton_predicates.py::test_replace_singletons_filters_invalid_entries",
-      "status": "retained",
-      "new": "core/ontology/test_singleton_predicates.py::test_replace_singletons_filters_invalid_entries"
+      "status": "retired",
+      "new": null,
+      "reason": "Unused global singleton-predicate registry removed; writers read singleton predicates from their graph definition."
     },
     {
       "old": "core/test_singleton_predicates.py::test_replace_singletons_swaps_full_set",
-      "status": "retained",
-      "new": "core/ontology/test_singleton_predicates.py::test_replace_singletons_swaps_full_set"
+      "status": "retired",
+      "new": null,
+      "reason": "Unused global singleton-predicate registry removed; writers read singleton predicates from their graph definition."
     },
     {
       "old": "core/test_soft_downgrade.py::test_canonical_labels_export",

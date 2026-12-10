@@ -257,12 +257,6 @@
     {
       "domain": "ontology",
       "tier": "core",
-      "test_definitions": 8,
-      "path": "core/ontology/test_singleton_predicates.py"
-    },
-    {
-      "domain": "ontology",
-      "tier": "core",
       "test_definitions": 7,
       "path": "core/ontology/test_soft_downgrade.py"
     },

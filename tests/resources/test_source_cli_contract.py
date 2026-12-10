@@ -379,6 +379,29 @@ def test_source_status_with_id_returns_enriched_row() -> None:
     assert "status" in payload
 
 
+def test_source_status_names_a_missing_source_not_a_missing_pot(tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from potpie.pots.local_service import LocalPotManagementService
+    from potpie.pots.local_store import LocalPotStore
+
+    service = LocalPotManagementService(
+        store=LocalPotStore(home=tmp_path / "home"), backend=SimpleNamespace()
+    )
+    pot = service.create_pot(name="shop", use=True)
+    _common.set_runtime(_StatusHost(pots=service))
+    _common.set_json(True)
+
+    result = CliRunner().invoke(pots.source_app, ["status", "src-typo"])
+
+    assert result.exit_code == _common.EXIT_VALIDATION, result.output
+    payload = json.loads(result.output)
+    assert payload["code"] == "source_not_found"
+    assert payload["recommended_next_action"] == (
+        f"list the pot's sources with 'potpie source list --pot {pot.pot_id}'"
+    )
+
+
 def test_source_status_no_id_human_output_contains_kind_and_location() -> None:
     """Plain-text no-ID output shows kind, location, and registration-only hint."""
     src = SourceInfo(
