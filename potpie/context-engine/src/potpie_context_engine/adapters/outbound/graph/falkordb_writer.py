@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import platform
+import threading
 import time
 from collections.abc import Callable, Coroutine, Iterable
 from typing import Any, TypeVar
@@ -59,6 +60,9 @@ from potpie_context_engine.adapters.outbound.graph.cypher import (
     upsert_entities_async,
 )
 from potpie_context_engine.adapters.outbound.graph.writer_port import GraphWriterPort
+from potpie_context_engine.adapters.outbound.graph.falkordb_connection import (
+    transaction_client,
+)
 from potpie_context_engine.adapters.outbound.graph.falkordb_native import (
     validate_falkordb_lite_binaries,
     validate_falkordb_lite_installation,
@@ -637,6 +641,13 @@ class FalkorDBGraphProvider:
     The writer and reader must share a single handle so they talk to the same
     embedded FalkorDBLite instance (two handles on one db file would each spawn
     a redis-server). Lazy so ``build_container`` never connects at wiring time.
+
+    Built under a lock, since backends call it from worker threads. An embedded
+    server that died (killed, out of memory) leaves the handle answering every
+    query with a connection error, so the lite handle is checked before reuse
+    and rebuilt once when its server is gone. Rebuilding goes through
+    :func:`build_falkordb_graph`, which refuses a db whose server died without
+    saving.
     """
 
     def __init__(
@@ -648,20 +659,41 @@ class FalkorDBGraphProvider:
         self._settings = settings
         self._graph: Any | None = None
         self._ensure_indexes = ensure_indexes
+        self._lock = threading.Lock()
 
     def __call__(self) -> Any:
-        if self._graph is None:
-            graph = build_falkordb_graph(self._settings)
-            if self._ensure_indexes:
-                # Writes look entities and receipts up by these range indexes,
-                # but only `potpie setup` created them, and it does not run
-                # again when a release adds one. Existing indexes make each
-                # statement a fast no-op. The vector index stays with setup:
-                # it changes how reads rank claims.
-                for stmt in _INDEX_STATEMENTS:
-                    _create_index(graph, stmt)
-            self._graph = graph
-        return self._graph
+        with self._lock:
+            if self._graph is not None and not self._server_answers(self._graph):
+                self._graph = None
+            if self._graph is None:
+                self._graph = self._build()
+            return self._graph
+
+    def _server_answers(self, graph: Any) -> bool:
+        # A server-mode client reconnects by itself; only the embedded server
+        # can vanish from under its handle.
+        if self._settings.falkordb_mode() == "server":
+            return True
+        from redis.exceptions import ConnectionError as RedisConnectionError
+
+        try:
+            transaction_client(graph).ping()
+        except RedisConnectionError:
+            logger.warning("embedded FalkorDB server stopped answering; reconnecting")
+            return False
+        return True
+
+    def _build(self) -> Any:
+        graph = build_falkordb_graph(self._settings)
+        if self._ensure_indexes:
+            # Writes look entities and receipts up by these range indexes,
+            # but only `potpie setup` created them, and it does not run
+            # again when a release adds one. Existing indexes make each
+            # statement a fast no-op. The vector index stays with setup:
+            # it changes how reads rank claims.
+            for stmt in _INDEX_STATEMENTS:
+                _create_index(graph, stmt)
+        return graph
 
 
 class FalkorDBGraphWriter(GraphWriterPort):
@@ -707,12 +739,11 @@ class FalkorDBGraphWriter(GraphWriterPort):
         return self._settings.falkordb_mode() == "lite"
 
     def _get_graph(self) -> Any:
+        if self._graph is None and self._graph_provider is not None:
+            # Asked every time: the provider replaces a handle whose server died.
+            return self._graph_provider()
         if self._graph is None:
-            self._graph = (
-                self._graph_provider()
-                if self._graph_provider is not None
-                else build_falkordb_graph(self._settings)
-            )
+            self._graph = build_falkordb_graph(self._settings)
         return self._graph
 
     async def _with_driver(self, fn: Callable[[Any], Coroutine[Any, Any, _T]]) -> _T:
