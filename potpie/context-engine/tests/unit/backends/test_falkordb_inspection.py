@@ -302,3 +302,40 @@ def test_filtered_slice_keeps_within_the_node_cap() -> None:
     assert len(sl.edges) == 1000
     assert len(sl.nodes) == 2000
     assert sl.truncated is True
+
+
+def test_filtered_slice_limit_counts_only_claims_with_shown_ends() -> None:
+    class _HiddenFirst:
+        def find_claims(self, filter_: ClaimQueryFilter) -> list[ClaimRow]:
+            rows = [
+                ClaimRow(
+                    pot_id=POT,
+                    predicate="LINKS",
+                    subject_key="a",
+                    object_key=tgt,
+                    claim_key=tgt,
+                )
+                for tgt in ("hidden", "b")
+            ]
+            return rows[: filter_.limit]
+
+    class _HidesOne(_FakeGraph):
+        def query(self, cypher, params=None):
+            if params and "keys" in params:
+                params = {
+                    **params,
+                    "keys": [k for k in params["keys"] if k != "hidden"],
+                }
+            return super().query(cypher, params)
+
+    insp = FalkorDBInspection(
+        settings=object(), graph=_HidesOne(), claim_query=_HiddenFirst()
+    )
+
+    sl = insp.slice(
+        pot_id=POT,
+        filter_=ClaimQueryFilter(pot_id=POT, environment_in=("prod",), limit=1),
+    )
+
+    assert [(e.from_key, e.to_key) for e in sl.edges] == [("a", "b")]
+    assert sl.truncated is False

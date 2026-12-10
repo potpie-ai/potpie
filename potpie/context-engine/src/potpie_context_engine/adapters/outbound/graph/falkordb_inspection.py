@@ -369,29 +369,38 @@ class FalkorDBInspection:
             if filter_.limit is not None and filter_.limit >= 0
             else _MAX_EDGES
         )
-        rows = self._claim_query.find_claims(
-            replace(filter_, limit=requested_limit + 1)
-        )
+        # Claims with a hidden or retired end are dropped after the query, so
+        # ask for more until enough claims have both ends shown or the store
+        # has no more.
+        probe = requested_limit + 1
+        while True:
+            found = self._claim_query.find_claims(replace(filter_, limit=probe))
+            hydrated = {
+                node.key: node
+                for node in self._hydrate_nodes(
+                    pot_id,
+                    sorted(
+                        {k for row in found for k in (row.subject_key, row.object_key)}
+                    ),
+                    filter_.allowed,
+                    include_retired=filter_.include_retired,
+                )
+            }
+            rows = [
+                row
+                for row in found
+                if {row.subject_key, row.object_key} <= hydrated.keys()
+            ]
+            if len(rows) > requested_limit or len(found) < probe:
+                break
+            probe *= 4
         truncated = len(rows) > requested_limit
         rows = rows[:requested_limit]
-        hydrated = {
-            node.key: node
-            for node in self._hydrate_nodes(
-                pot_id,
-                sorted({k for row in rows for k in (row.subject_key, row.object_key)}),
-                filter_.allowed,
-                include_retired=filter_.include_retired,
-            )
-        }
-        # Keep a claim only with both its ends shown, within the node cap. A
-        # claim with a hidden or retired end is no edge the caller may see,
-        # so it takes no place under the cap.
+        # Keep each claim with both its ends, within the node cap.
         node_keys: set[str] = set()
         kept = []
         for row in rows:
             ends = {row.subject_key, row.object_key}
-            if not ends <= hydrated.keys():
-                continue
             if len(node_keys | ends) > _MAX_NODES:
                 truncated = True
                 break
