@@ -6,7 +6,7 @@ import dataclasses
 import math
 import re
 from collections.abc import Iterable, Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from potpie_context_engine.core.repository_visibility import NO_REPOSITORY
 from potpie_context_engine.core.ports.claim_query import (
@@ -234,6 +234,9 @@ def find_claims_cypher(params: Mapping[str, object]) -> str:
     )
 
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
 def newest_first(rows: Iterable[ClaimRow]) -> list[ClaimRow]:
     """Rows newest ``valid_at`` first, undated last, ties by claim key.
 
@@ -241,13 +244,15 @@ def newest_first(rows: Iterable[ClaimRow]) -> list[ClaimRow]:
     to scan first, so a newer claim could be dropped before ranking saw it.
     """
 
-    def instant(row: ClaimRow) -> float:
+    def instant(row: ClaimRow) -> int:
+        # Whole microseconds: a float timestamp cannot tell apart instants a
+        # microsecond apart far from 1970.
         value = row.valid_at
         if value is None:
-            return 0.0
+            return 0
         if value.tzinfo is None or value.utcoffset() is None:
             value = value.replace(tzinfo=timezone.utc)
-        return -value.timestamp()
+        return -((value - _EPOCH) // timedelta(microseconds=1))
 
     return sorted(
         rows,

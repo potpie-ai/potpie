@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
+import logging
 from typing import Any
 
 from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter, ClaimRow
@@ -47,8 +48,13 @@ from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import 
     vector_filter_is_selective,
 )
 
+from potpie_context_engine.adapters.outbound.graph.cypher import (
+    CLAIM_RANGE_INDEX_STATEMENTS,
+)
 from potpie_context_engine.domain.ports.embedder import EmbedderPort
 from potpie_context_engine.domain.ports.settings import ContextEngineSettingsPort
+
+logger = logging.getLogger(__name__)
 
 _VECTOR_INDEX_NAME = "claim_fact_embeddings"
 
@@ -83,6 +89,19 @@ LIMIT 1
 """
 
 
+def _ensure_range_indexes(driver: Any) -> None:
+    """Create the claim range indexes, best-effort, when a connection opens.
+
+    A failure (a read-only user, say) leaves reads scanning, not failing.
+    """
+    try:
+        with driver.session() as session:
+            for stmt in CLAIM_RANGE_INDEX_STATEMENTS:
+                session.run(stmt).consume()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("neo4j claim indexes not ensured: %s", exc)
+
+
 class Neo4jClaimQueryStore:
     """:class:`ClaimQueryPort` over canonical ``:RELATES_TO`` edges."""
 
@@ -112,6 +131,7 @@ class Neo4jClaimQueryStore:
             if not uri or user is None or password is None:
                 raise RuntimeError("neo4j_unavailable")
             self._driver = GraphDatabase.driver(uri, auth=(user, password))
+            _ensure_range_indexes(self._driver)
         return self._driver
 
     def close(self) -> None:

@@ -1964,3 +1964,23 @@ def test_find_claims_limit_keeps_the_newest_claims_not_storage_order() -> None:
         )
     rows = store.find_claims(ClaimQueryFilter(pot_id="pot-1", limit=2))
     assert [row.claim_key for row in rows] == ["claim:newest", "claim:middle"]
+
+
+def test_newest_first_tells_apart_claims_a_microsecond_apart() -> None:
+    from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
+        newest_first,
+    )
+
+    # Far from 1970, so float timestamps of these two instants are equal.
+    base = datetime(3000, 1, 1, tzinfo=timezone.utc)
+    older = _row(
+        predicate="DECIDED",
+        subject_key="decision:b",
+        object_key="service:x",
+        valid_at=base,
+        claim_key="claim:a-older",
+    )
+    newer = replace(
+        older, valid_at=base + timedelta(microseconds=1), claim_key="claim:b-newer"
+    )
+    assert newest_first([older, newer])[0].claim_key == "claim:b-newer"
