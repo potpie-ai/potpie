@@ -224,3 +224,52 @@ def test_in_memory_neighborhood_preserves_parallel_claims() -> None:
         "claim:prod",
         "claim:staging",
     }
+
+
+def test_in_memory_neighborhood_matches_falkordb_rules() -> None:
+    from potpie_context_engine.adapters.outbound.graph.backends.in_memory_backend import (
+        _Inspection,
+        InMemoryClaimQueryStore,
+    )
+
+    store = InMemoryClaimQueryStore()
+    store.rows.extend(
+        ClaimRow(
+            pot_id=POT,
+            predicate="LINKS",
+            subject_key=src,
+            object_key=tgt,
+            claim_key=f"{src}>{tgt}",
+            **extra,
+        )
+        for src, tgt, extra in [
+            ("hub", "n2", {}),
+            ("hub", "n1", {}),
+            ("hub", "later", {"valid_at": datetime(2999, 1, 1, tzinfo=timezone.utc)}),
+            (
+                "hub",
+                "ended",
+                {"valid_until": datetime(2000, 1, 1, tzinfo=timezone.utc)},
+            ),
+            ("n1", "c1", {}),
+            ("c1", "c2", {}),
+            ("c2", "c3", {}),
+            ("c3", "c4", {}),
+        ]
+    )
+    inspection = _Inspection(store)
+
+    def walk(**kwargs):
+        sl = inspection.neighborhood(pot_id=POT, entity_key="hub", **kwargs)
+        edges = {(e.from_key, e.to_key) for e in sl.edges}
+        nodes = {n.key for n in sl.nodes}
+        assert {key for edge in edges for key in edge} <= nodes
+        return edges, nodes, sl.truncated
+
+    assert walk(depth=1) == ({("hub", "n1"), ("hub", "n2")}, {"hub", "n1", "n2"}, False)
+    assert walk(depth=1, limit=1) == ({("hub", "n1")}, {"hub", "n1"}, True)
+    assert walk(depth=1, limit=0) == (set(), {"hub"}, True)
+    assert walk(depth=4)[2] is False
+    edges, nodes, truncated = walk(depth=9)
+    assert truncated is True
+    assert "c4" not in nodes and ("c2", "c3") in edges

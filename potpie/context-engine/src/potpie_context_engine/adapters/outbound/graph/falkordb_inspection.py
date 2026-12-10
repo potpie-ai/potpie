@@ -25,6 +25,9 @@ from potpie_context_engine.core.ports.claim_query import (
     ClaimQueryPort,
 )
 from potpie_context_engine.core.ports.graph.inspection import (
+    MAX_INSPECTION_DEPTH as _MAX_DEPTH,
+    MAX_INSPECTION_EDGES as _MAX_EDGES,
+    MAX_INSPECTION_NODES as _MAX_NODES,
     GraphEdge,
     GraphNode,
     GraphSlice,
@@ -43,11 +46,6 @@ from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
 )
 from potpie_context_engine.domain.ports.embedder import EmbedderPort
 from potpie_context_engine.domain.ports.settings import ContextEngineSettingsPort
-
-# Hard caps so a runaway pot can never OOM the explorer / the daemon process.
-_MAX_NODES = 2000
-_MAX_EDGES = 4000
-_MAX_DEPTH = 4
 
 _NODES_CYPHER = """
 MATCH (e:Entity {group_id: $gid})
