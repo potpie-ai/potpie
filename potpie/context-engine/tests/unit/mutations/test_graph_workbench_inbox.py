@@ -251,6 +251,25 @@ def test_local_json_inbox_store_refuses_unreadable_state_without_overwriting(
     assert path.read_bytes() == content
 
 
+def test_local_json_inbox_store_names_the_file_when_old_state_cannot_be_saved(
+    tmp_path,
+) -> None:
+    # Earlier versions wrote NaN, which the durable writer now refuses.
+    path = tmp_path / "graph_inbox.json"
+    content = b'{"items": {"other": {"graph-inbox:old": {"score": NaN}}}}'
+    path.write_bytes(content)
+    store = LocalJsonGraphInboxStore(home=tmp_path)
+
+    with pytest.raises(MutationPersistenceError, match="graph_inbox.json"):
+        store.save(
+            GraphInboxItem(
+                item_id="graph-inbox:new", pot_id=POT, status="pending", summary="x"
+            )
+        )
+
+    assert path.read_bytes() == content
+
+
 def test_local_json_inbox_store_preserves_cross_process_writes(tmp_path) -> None:
     context = multiprocessing.get_context("spawn")
     first = context.Process(

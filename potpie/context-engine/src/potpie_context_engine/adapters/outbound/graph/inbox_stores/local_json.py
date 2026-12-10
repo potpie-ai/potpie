@@ -16,6 +16,8 @@ from potpie_context_engine.adapters.outbound.graph._local_json_atomic import (
 from potpie_context_engine.core.graph_inbox import GraphInboxItem
 from potpie_context_engine.core.mutation_execution import MutationPersistenceError
 
+_REPAIR = "The file was left unchanged; repair it or move it aside, then retry."
+
 
 @dataclass(slots=True)
 class LocalJsonGraphInboxStore:
@@ -119,18 +121,24 @@ class LocalJsonGraphInboxStore:
             return {"items": {}}
         except (OSError, ValueError) as exc:
             raise MutationPersistenceError(
-                f"graph inbox store unreadable at {self._path}: {exc}"
+                f"graph inbox store unreadable at {self._path}: {exc}. {_REPAIR}"
             ) from exc
         if not isinstance(data, dict) or not isinstance(
             data.setdefault("items", {}), dict
         ):
             raise MutationPersistenceError(
-                f"graph inbox store at {self._path} is not an inbox document"
+                f"graph inbox store at {self._path} is not an inbox document. {_REPAIR}"
             )
         return data
 
     def _save(self, data: dict[str, Any]) -> None:
-        durable_json_replace(self._path, data)
+        try:
+            durable_json_replace(self._path, data)
+        except ValueError as exc:
+            # Older saves allowed NaN and Infinity, which no longer serialize.
+            raise MutationPersistenceError(
+                f"graph inbox store at {self._path} cannot be saved: {exc}. {_REPAIR}"
+            ) from exc
 
 
 def _record_in_window(
