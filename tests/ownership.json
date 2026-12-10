@@ -1791,6 +1791,7 @@
       "execution": "functional",
       "tests": [
         "test_daemon_ensure_starts_reuses_and_cleans_up",
+        "test_a_daemon_without_a_socket_path_serves_ports_it_bound_itself",
         "test_daemon_restart_preserves_running_backend",
         "test_fresh_controller_can_status_then_typed_stop_existing_daemon",
         "test_daemon_crash_status_recovers_stale_runtime_records",

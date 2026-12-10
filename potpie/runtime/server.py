@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import os
 import signal
+import socket
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -92,6 +93,7 @@ class CanonicalDaemonRuntime:
         version: str | None = None,
         build: DaemonBuild | None = None,
         max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
+        listen_socket: socket.socket | None = None,
     ) -> None:
         if len(bearer_token.encode()) < 32:
             raise ValueError("daemon bearer token must contain at least 256 bits")
@@ -105,6 +107,9 @@ class CanonicalDaemonRuntime:
         self._after_ownership_acquired = after_ownership_acquired
         self._before_ownership_release = before_ownership_release
         self._max_request_bytes = max_request_bytes
+        #: A TCP socket the caller already bound to ``endpoint``. Serving it
+        #: directly leaves no gap in which another program could take the port.
+        self._listen_socket = listen_socket
         self._operations = OperationEndpoint(
             authenticator=BearerTokenAuthenticator(
                 bearer_token,
@@ -186,6 +191,8 @@ class CanonicalDaemonRuntime:
                     )
                 socket_was_absent = True
                 site: web.BaseSite = web.UnixSite(runner, str(socket_path))
+            elif self._listen_socket is not None:
+                site = web.SockSite(runner, self._listen_socket)
             else:
                 site = web.TCPSite(
                     runner,

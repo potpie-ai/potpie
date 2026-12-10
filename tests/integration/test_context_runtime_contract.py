@@ -148,6 +148,34 @@ def test_daemon_ensure_starts_reuses_and_cleans_up(
         _stop_daemon(runtime_home, pid=pid)
 
 
+def test_a_daemon_without_a_socket_path_serves_ports_it_bound_itself(
+    isolated_daemon_runtime: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a Unix socket the daemon serves loopback TCP. It binds that port
+    and the explorer's itself and reports both, so no port is probed free and
+    released for another program to take before the daemon binds it."""
+
+    def no_unix_socket(*_args: object, **_kwargs: object) -> Path:
+        raise OSError("Unix sockets unavailable")
+
+    monkeypatch.setattr("potpie.daemon.discovery._uds_path", no_unix_socket)
+    runtime_home = isolated_daemon_runtime
+    daemon = Daemon(home=runtime_home, in_process=False, startup_timeout_s=15)
+    pid: int | None = None
+    try:
+        started = daemon.start(backend="embedded")
+        pid = int(started["pid"])
+        status = daemon.status()
+
+        assert status["ready"] is True
+        assert status["transport"] == "tcp"
+        assert started["socket"] == status["socket"]
+        assert status["socket"].startswith("127.0.0.1:")
+        assert httpx.get(f"{status['url']}/ui", timeout=5).status_code == 200
+    finally:
+        _stop_daemon(runtime_home, pid=pid)
+
+
 def test_daemon_restart_preserves_running_backend(
     isolated_daemon_runtime: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
