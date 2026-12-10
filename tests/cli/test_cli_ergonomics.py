@@ -212,20 +212,61 @@ def test_a_checkout_with_a_path_origin_routes_to_the_pot_it_was_registered_to(
             assert pots_service.repo_defaults.get(identity) == pot, (where, identity)
 
 
+@pytest.mark.parametrize(
+    "origin, old_key",
+    [
+        ("/srv/git/Shop.git", "srv/git/shop"),
+        ("./upstream", None),  # resolved from the checkout root
+    ],
+)
 def test_a_default_saved_under_a_path_origins_old_key_still_routes(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, origin, old_key
 ) -> None:
     """Earlier releases keyed a checkout with a path origin by the origin's
-    text; a default saved that way keeps routing writes from the checkout
-    until one is saved under its own path."""
-    checkout = _checkout_with_origin(tmp_path / "shop", "/srv/git/Shop.git")
+    text. A default saved that way still routes writes from anywhere in the
+    checkout, over a later registration that saved no default, until a
+    default is saved under the checkout's own path."""
+    checkout = _checkout_with_origin(tmp_path / "shop", origin)
+    old_key = old_key or str(checkout / "upstream")
+    nested = checkout / "src"
+    nested.mkdir()
     pots_service = _Pots([_Pot("p1", "shop", False)], {}, active=None)
-    pots_service.repo_defaults["srv/git/shop"] = "p1"
+    pots_service.repo_defaults[old_key] = "p1"
+    _common.set_runtime(_Host(pots_service))
+    for where in (checkout, nested):
+        monkeypatch.chdir(where)
+        assert _common.current_repo_identity_for_cli() == old_key, where
+    # Registered again without a default: the old default still decides.
+    monkeypatch.chdir(checkout)
+    result = CliRunner().invoke(
+        pots.source_app, ["add", "repo", ".", "--pot", "p1", "--no-default"]
+    )
+    assert result.exit_code == 0, result.output
+    assert _common.current_repo_identity_for_cli() == old_key
+    # A default under its own path wins.
+    pots_service.repo_defaults[str(checkout)] = "p1"
+    assert _common.current_repo_identity_for_cli() == str(checkout)
+
+
+def test_an_old_default_that_cannot_name_one_checkout_asks_for_a_pot(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    """A bare relative origin gives every checkout one old key, though each
+    points somewhere else: a default saved under it is refused rather than
+    guessed, and a managed host never looks it up."""
+    checkout = _checkout_with_origin(tmp_path / "one", "repos/origin")
+    pots_service = _Pots([_Pot("p1", "one", False)], {}, active=None)
+    pots_service.repo_defaults["repos/origin"] = "p1"
     _common.set_runtime(_Host(pots_service))
     monkeypatch.chdir(checkout)
 
-    assert _common.current_repo_identity_for_cli() == "srv/git/shop"
-    pots_service.repo_defaults[str(checkout)] = "p1"
+    _common.set_json(True)
+    with pytest.raises(_common.CliExpectedFailureExit):
+        _common.current_repo_identity_for_cli()
+    _common.set_json(False)
+    assert "ambiguous_pot" in capsys.readouterr().out
+
+    monkeypatch.setattr(_common, "current_origin", lambda: _common.MANAGED_ORIGIN)
     assert _common.current_repo_identity_for_cli() == str(checkout)
 
 
