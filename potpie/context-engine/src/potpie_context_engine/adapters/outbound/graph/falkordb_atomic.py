@@ -39,7 +39,7 @@ from potpie_context_engine.adapters.outbound.graph.cypher import (
     compact_entity_summary,
 )
 
-from .falkordb_connection import transaction_client
+from .falkordb_connection import transaction_client, watch_attempts
 from .falkordb_receipts import RECEIPT_COLUMNS, decode_receipt
 from .falkordb_revision import read_revision
 
@@ -60,7 +60,7 @@ def _ensure_state(graph, pot_id: str) -> None:
     # FalkorDB's MERGE lookup can run before the write lock is acquired.
     # Guard even bootstrap; otherwise two fresh-pot writers can create two
     # revision nodes before either begins its mutation transaction.
-    while True:
+    for _ in watch_attempts("revision bootstrap"):
         with transaction_client(graph).pipeline() as pipe:
             try:
                 pipe.watch(graph.name)
@@ -260,7 +260,10 @@ def apply_atomic(
         mutation_id=provenance_context.mutation_id,
         provenance=provenance_context,
     )
-    while True:
+    from .falkordb_claims import embed_before_watch
+
+    embedder = embed_before_watch(embedder, plan)
+    for _ in watch_attempts("graph mutation"):
         try:
             return _apply_watched(
                 graph,

@@ -15,6 +15,54 @@ from potpie_context_engine.core.claim_lifecycle import ClaimLifecycleConflict
 from .cypher import _coerce_props_for_neo4j, _embedding_props
 
 
+class _CachedEmbedder:
+    """Embed each retrieval card once per mutation, however often WATCH retries."""
+
+    def __init__(self, embedder):
+        self._embedder = embedder
+        self._outcomes: dict[str, object] = {}
+
+    def __getattr__(self, name):
+        return getattr(self._embedder, name)
+
+    def embed(self, text):
+        if text not in self._outcomes:
+            try:
+                self._outcomes[text] = self._embedder.embed(text)
+            except Exception as exc:  # noqa: BLE001 - replayed to the caller
+                self._outcomes[text] = exc
+        outcome = self._outcomes[text]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+def embed_before_watch(embedder, plan):
+    """Return an embedder already holding this plan's claim embeddings.
+
+    Embedding is slow and may call a remote model, so it runs before the WATCH
+    bracket; the bracket and its retries then reuse these vectors. A card the
+    planner changes inside the bracket is embedded there, once.
+    """
+    if embedder is None:
+        return None
+    cached = _CachedEmbedder(embedder)
+    for edge in plan.edge_upserts:
+        if edge.resolution is not None and edge.resolution.metadata_review:
+            continue  # metadata reviews keep the stored embedding
+        _embedding_props(
+            embedder=cached,
+            predicate=edge.edge_type,
+            from_key=edge.from_entity_key,
+            to_key=edge.to_entity_key,
+            edge_props={
+                "fact": f"{edge.from_entity_key} {edge.edge_type} {edge.to_entity_key}",
+                **edge.properties,
+            },
+        )
+    return cached
+
+
 def encode_native_claims(
     graph, pipe, plan, params, provenance, embedder, original, rows
 ):
