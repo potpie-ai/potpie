@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import platform
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -493,11 +492,8 @@ def main() -> None:
         artifacts, args.profile, python, args.target
     )
     binary_only = ["--only-binary=:all:"] if args.profile in {"base", "engine"} else []
-    uv = shutil.which("uv")
-    if uv is None:
-        raise RuntimeError("Artifact acceptance installs with uv; put uv on PATH")
     # --no-config keeps the checkout's [tool.uv] overrides out of the install.
-    pip = [uv, "pip"]
+    pip = ["uv", "pip"]
     subprocess.run(
         pip
         + ["install", "--no-config", "--python", sys.executable]
