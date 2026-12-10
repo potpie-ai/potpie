@@ -273,3 +273,45 @@ def test_in_memory_neighborhood_matches_falkordb_rules() -> None:
     edges, nodes, truncated = walk(depth=9)
     assert truncated is True
     assert "c4" not in nodes and ("c2", "c3") in edges
+    # A chain that ends at the depth cap is complete.
+    chain = inspection.neighborhood(
+        pot_id=POT, entity_key="n1", depth=9, direction="out"
+    )
+    assert len(chain.edges) == 4 and chain.truncated is False
+
+
+def test_filtered_slice_keeps_within_the_node_cap() -> None:
+    class _DisjointClaims:
+        def find_claims(self, filter_: ClaimQueryFilter) -> list[ClaimRow]:
+            return [
+                ClaimRow(
+                    pot_id=POT,
+                    predicate="LINKS",
+                    subject_key=f"s{i}",
+                    object_key=f"o{i}",
+                    claim_key=f"c{i}",
+                )
+                for i in range(1001)
+            ]
+
+    graph = _FakeGraph()
+    hydrated: list[list[str]] = []
+    query = graph.query
+
+    def recording_query(cypher, params=None):
+        if params and "keys" in params:
+            hydrated.append(params["keys"])
+        return query(cypher, params)
+
+    graph.query = recording_query  # type: ignore[method-assign]
+    insp = FalkorDBInspection(
+        settings=object(), graph=graph, claim_query=_DisjointClaims()
+    )
+
+    sl = insp.slice(
+        pot_id=POT, filter_=ClaimQueryFilter(pot_id=POT, environment_in=("prod",))
+    )
+
+    assert len(sl.edges) == 1000
+    assert len(hydrated[0]) == 2000
+    assert sl.truncated is True

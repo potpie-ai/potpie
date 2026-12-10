@@ -15,8 +15,9 @@ and easy to cap.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import replace
+from itertools import islice
 from typing import Any
 
 from potpie_context_engine.core.ports.claim_query import (
@@ -64,7 +65,8 @@ RETURN a.entity_key AS source, b.entity_key AS target, r.name AS predicate, prop
 ORDER BY CASE
     WHEN a.entity_key STARTS WITH 'docsection:' OR b.entity_key STARTS WITH 'docsection:' THEN 1
     ELSE 0
-END, a.entity_key, b.entity_key, r.name
+END, a.entity_key, b.entity_key, r.name, r.claim_key, coalesce(r.record_id, r.uuid)
+SKIP $skip
 LIMIT $limit
 """
 
@@ -77,7 +79,7 @@ WHERE coalesce(r.retired,false)=false AND coalesce(a.retired,false)=false AND co
   AND r.invalid_at IS NULL
   AND ($preds IS NULL OR toUpper(r.name) IN $preds)
 RETURN a.entity_key AS source, b.entity_key AS target, r.name AS predicate, properties(r) AS props
-ORDER BY a.entity_key, b.entity_key, r.name, r.claim_key
+ORDER BY a.entity_key, b.entity_key, r.name, r.claim_key, coalesce(r.record_id, r.uuid)
 SKIP $skip
 LIMIT $limit
 """
@@ -87,6 +89,14 @@ MATCH (e:Entity {group_id: $gid})
 WHERE e.entity_key IN $keys AND coalesce(e.retired,false)=false
 RETURN e.entity_key AS key, labels(e) AS labels, properties(e) AS props
 """
+
+
+def _edge_key(rec: Mapping[str, Any], props: Mapping[str, Any]) -> tuple[str, ...]:
+    """One edge per claim: distinct claims on the same endpoints stay apart."""
+    identity = str(
+        props.get("record_id") or props.get("uuid") or props.get("claim_key") or ""
+    )
+    return (rec["source"], rec["predicate"], rec["target"], identity)
 
 
 def _is_embedding(key: str, value: Any) -> bool:
@@ -198,73 +208,52 @@ class FalkorDBInspection:
         frontier: set[str] = {entity_key}
         edges: dict[tuple[str, ...], GraphEdge] = {}
         truncated = False
-        # Claims outside their valid time are skipped after the query, so a
-        # hop reads page by page until it has enough edges or none are left.
-        page = max_edges + 1
+
+        def hop(frontier: set[str]) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
+            return self._current_edges(
+                _INCIDENT_CYPHER,
+                {
+                    "gid": pot_id,
+                    "frontier": sorted(frontier),
+                    "out": direction in ("out", "both"),
+                    "in": direction in ("in", "both"),
+                    "preds": preds,
+                },
+                allowed,
+                page=max_edges + 1,
+            )
+
         for _ in range(depth):
             if not frontier:
                 break
             new: set[str] = set()
-            skip = 0
-            while not truncated:
-                recs = self._query(
-                    _INCIDENT_CYPHER,
-                    {
-                        "gid": pot_id,
-                        "frontier": sorted(frontier),
-                        "out": direction in ("out", "both"),
-                        "in": direction in ("in", "both"),
-                        "preds": preds,
-                        "skip": skip,
-                        "limit": page,
-                    },
-                    allowed,
-                    "r",
-                    "a",
-                    "b",
-                )
-                for rec in recs:
-                    props = _clean_props(rec.get("props"))
-                    if not claim_is_applicable(row_from_record({"props": props})):
-                        continue
-                    src, tgt, pred = rec["source"], rec["target"], rec["predicate"]
-                    # A traversal can encounter the same edge twice; distinct
-                    # claims on the same endpoints must still be visible
-                    # independently.
-                    identity = str(
-                        props.get("record_id")
-                        or props.get("uuid")
-                        or props.get("claim_key")
-                        or ""
-                    )
-                    key = (src, pred, tgt, identity)
-                    if key in edges:
-                        continue
-                    # Keep an edge only with both its ends, so none dangles.
-                    unseen = {src, tgt} - visited
-                    if (
-                        len(edges) >= max_edges
-                        or len(visited) + len(unseen) > _MAX_NODES
-                    ):
-                        truncated = True
-                        break
-                    edges[key] = GraphEdge(
-                        predicate=pred,
-                        from_key=src,
-                        to_key=tgt,
-                        properties=props,
-                    )
-                    visited |= unseen
-                    new |= unseen
-                if len(recs) < page:
+            for rec, props in hop(frontier):
+                key = _edge_key(rec, props)
+                if key in edges:
+                    continue
+                src, tgt = rec["source"], rec["target"]
+                # Keep an edge only with both its ends, so none dangles.
+                unseen = {src, tgt} - visited
+                if len(edges) >= max_edges or len(visited) + len(unseen) > _MAX_NODES:
+                    truncated = True
                     break
-                skip += page
+                edges[key] = GraphEdge(
+                    predicate=rec["predicate"],
+                    from_key=src,
+                    to_key=tgt,
+                    properties=props,
+                )
+                visited |= unseen
+                new |= unseen
             frontier = new
             if truncated:
                 break
-        # The depth cap stopped the walk before it explored the nodes it
-        # reached last.
-        truncated = truncated or (requested_depth > depth and bool(frontier))
+        if not truncated and requested_depth > depth and frontier:
+            # The depth cap stopped the walk; it left something out only if
+            # one more hop would add an edge.
+            truncated = any(
+                _edge_key(rec, props) not in edges for rec, props in hop(frontier)
+            )
         nodes = self._hydrate_nodes(pot_id, sorted(visited), allowed)
         return GraphSlice(
             pot_id=pot_id,
@@ -272,6 +261,35 @@ class FalkorDBInspection:
             edges=tuple(edges.values()),
             truncated=truncated,
         )
+
+    def _current_edges(
+        self,
+        cypher: str,
+        params: Mapping[str, Any],
+        allowed: AllowedSources | None,
+        *,
+        page: int,
+        include_invalid: bool = False,
+    ) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
+        """Edge records with their cleaned properties, read page by page.
+
+        Validity compares parsed instants after the query, so a page can hold
+        fewer current edges than it read; the next page fills the gap.
+        """
+        skip = 0
+        while True:
+            recs = self._query(
+                cypher, {**params, "skip": skip, "limit": page}, allowed, "r", "a", "b"
+            )
+            for rec in recs:
+                props = _clean_props(rec.get("props"))
+                if include_invalid or claim_is_applicable(
+                    row_from_record({"props": props})
+                ):
+                    yield rec, props
+            if len(recs) < page:
+                return
+            skip += page
 
     def slice(
         self,
@@ -293,18 +311,21 @@ class FalkorDBInspection:
         node_recs = self._query(
             _NODES_CYPHER, {"gid": pot_id, "limit": _MAX_NODES + 1}, allowed, "e"
         )
-        edge_recs = self._query(
-            _EDGES_CYPHER,
-            {
-                "gid": pot_id,
-                "preds": preds,
-                "include_invalid": bool(filter_.include_invalidated),
-                "limit": max_edges + 1,
-            },
-            allowed,
-            "r",
-            "a",
-            "b",
+        edge_recs = list(
+            islice(
+                self._current_edges(
+                    _EDGES_CYPHER,
+                    {
+                        "gid": pot_id,
+                        "preds": preds,
+                        "include_invalid": bool(filter_.include_invalidated),
+                    },
+                    allowed,
+                    page=max_edges + 1,
+                    include_invalid=bool(filter_.include_invalidated),
+                ),
+                max_edges + 1,
+            )
         )
         nodes = tuple(
             GraphNode(
@@ -321,10 +342,7 @@ class FalkorDBInspection:
                 to_key=rec["target"],
                 properties=props,
             )
-            for rec in edge_recs
-            for props in (_clean_props(rec.get("props")),)
-            if filter_.include_invalidated
-            or claim_is_applicable(row_from_record({"props": props}))
+            for rec, props in edge_recs
         )
         return GraphSlice(
             pot_id=pot_id,
@@ -346,7 +364,14 @@ class FalkorDBInspection:
         )
         truncated = len(rows) > requested_limit
         rows = rows[:requested_limit]
-        node_keys = {k for row in rows for k in (row.subject_key, row.object_key)}
+        # Keep a claim only with both its ends, within the node cap.
+        node_keys: set[str] = set()
+        for index, row in enumerate(rows):
+            unseen = {row.subject_key, row.object_key} - node_keys
+            if len(node_keys) + len(unseen) > _MAX_NODES:
+                rows, truncated = rows[:index], True
+                break
+            node_keys |= unseen
         nodes = self._hydrate_nodes(pot_id, sorted(node_keys), filter_.allowed)
         if filter_.allowed is not None:
             # A claim between hidden entities is no edge the caller may see.

@@ -709,3 +709,34 @@ def test_neighborhood_keeps_only_current_claims_and_whole_edges(shared_graph) ->
     edges, nodes, truncated = walk(depth=9)
     assert truncated is True
     assert "c4" not in nodes and ("c2", "c3") in edges
+    # A chain that ends at the depth cap is complete.
+    chain = inspection.neighborhood(
+        pot_id="p", entity_key="n1", depth=9, direction="out"
+    )
+    assert len(chain.edges) == 4 and chain.truncated is False
+
+
+def test_slice_limit_counts_only_current_edges(shared_graph) -> None:
+    from potpie_context_engine.adapters.outbound.graph.falkordb_inspection import (
+        FalkorDBInspection,
+    )
+
+    for tgt, extra in [
+        ("b", {"valid_until": "2000-01-01T00:00:00+00:00"}),
+        ("c", {"valid_at": "2999-01-01T00:00:00+00:00"}),
+        ("d", {}),
+    ]:
+        shared_graph.query(
+            "MERGE (a:Entity {group_id: 'q', entity_key: 'a'}) "
+            "MERGE (b:Entity {group_id: 'q', entity_key: $tgt}) "
+            "CREATE (a)-[r:RELATES_TO {group_id: 'q', name: 'LINKS',"
+            " subject_key: 'a', object_key: $tgt, claim_key: $tgt}]->(b) "
+            "SET r += $extra",
+            params={"tgt": tgt, "extra": extra},
+        )
+    inspection = FalkorDBInspection(settings=_Settings(), graph=shared_graph)
+
+    sl = inspection.slice(pot_id="q", filter_=ClaimQueryFilter(pot_id="q", limit=1))
+
+    assert [(e.from_key, e.to_key) for e in sl.edges] == [("a", "d")]
+    assert sl.truncated is False

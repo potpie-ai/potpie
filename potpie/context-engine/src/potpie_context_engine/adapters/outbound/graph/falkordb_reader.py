@@ -346,7 +346,11 @@ class FalkorDBClaimQueryStore:
             if limit is not None and len(scored) >= limit:
                 break
             if indexed is None:
-                indexed = self._indexed_claim_count()
+                try:
+                    indexed = self._indexed_claim_count()
+                except Exception:
+                    # Without the index size, keep what this query found.
+                    indexed = k
             if k >= indexed:
                 break
             k = min(k * 4, indexed)

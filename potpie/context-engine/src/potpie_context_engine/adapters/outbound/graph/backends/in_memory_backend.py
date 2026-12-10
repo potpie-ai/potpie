@@ -555,22 +555,30 @@ class _Inspection:
         frontier: set[str] = {entity_key}
         edges: dict[tuple[str, ...], GraphEdge] = {}
         truncated = False
+
+        def edge_key(row: ClaimRow) -> tuple[str, ...]:
+            return (
+                row.subject_key,
+                row.predicate,
+                row.object_key,
+                row.record_id or str(row.claim_key or ""),
+            )
+
+        def hop(frontier: set[str]) -> Iterable[ClaimRow]:
+            return (
+                row
+                for row in rows
+                if (walk_out and row.subject_key in frontier)
+                or (walk_in and row.object_key in frontier)
+            )
+
         for _ in range(depth):
             if not frontier:
                 break
             new: set[str] = set()
-            for row in rows:
-                follows_out = walk_out and row.subject_key in frontier
-                follows_in = walk_in and row.object_key in frontier
-                if not (follows_out or follows_in):
-                    continue
-                edge_key = (
-                    row.subject_key,
-                    row.predicate,
-                    row.object_key,
-                    row.record_id or str(row.claim_key or ""),
-                )
-                if edge_key in edges:
+            for row in hop(frontier):
+                key = edge_key(row)
+                if key in edges:
                     continue
                 # Keep an edge only with both its ends, so none dangles.
                 unseen = {row.subject_key, row.object_key} - visited
@@ -580,15 +588,16 @@ class _Inspection:
                 ):
                     truncated = True
                     break
-                edges[edge_key] = _edge(row)
+                edges[key] = _edge(row)
                 visited |= unseen
                 new |= unseen
             frontier = new
             if truncated:
                 break
-        # The depth cap stopped the walk before it explored the nodes it
-        # reached last.
-        truncated = truncated or (requested_depth > depth and bool(frontier))
+        if not truncated and requested_depth > depth and frontier:
+            # The depth cap stopped the walk; it left something out only if
+            # one more hop would add an edge.
+            truncated = any(edge_key(row) not in edges for row in hop(frontier))
         return GraphSlice(
             pot_id=pot_id,
             nodes=tuple(
