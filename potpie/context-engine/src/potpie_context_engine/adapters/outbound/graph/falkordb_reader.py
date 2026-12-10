@@ -31,7 +31,6 @@ from potpie_context_engine.core.search_profile import (
 )
 
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
-    usable_query_vector,
     FIND_CLAIMS_CYPHER,
     allowed_params,
     claim_matches_post_filter,
@@ -310,15 +309,11 @@ class FalkorDBClaimQueryStore:
         )
         reason = "embedding_error"
         try:
-            embedding = [float(x) for x in self._embedder.embed(filter_.fact_query)]
-            if not usable_query_vector(embedding):
-                # Text the embedder cannot represent (an all-zero vector) has
-                # no direction, so every neighbour would be noise.
-                annotate(fallback_reason="invalid_embedding")
-                return []
             vector_params = {
                 **dict(params),
-                "embedding": embedding,
+                "embedding": [
+                    float(x) for x in self._embedder.embed(filter_.fact_query)
+                ],
                 "k": k,
             }
             reason = "vector_query_error"
