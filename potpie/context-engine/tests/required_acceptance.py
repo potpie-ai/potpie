@@ -37,6 +37,21 @@ _RESTART_SELECTORS = frozenset(
     }
 )
 
+_GENERAL_EXPECTED_SKIPS = frozenset(
+    {
+        # Ladybug acceptance runs in the Windows job.
+        ("test_graph_backend_conformance.py", None, "ladybug"),
+        # The live Qdrant service runs in Linux ARM acceptance.
+        ("test_qdrant_resource_index.py", None, "service"),
+        # An in-memory backend has no storage to survive a restart.
+        (
+            "test_protocol_backends.py",
+            "test_restart_disabled_reenabled_and_source_loss",
+            "in_memory",
+        ),
+    }
+)
+
 
 def pytest_addoption(parser):
     parser.addoption(
@@ -86,12 +101,24 @@ def pytest_collection_modifyitems(config, items):
     config.hook.pytest_deselected(items=deselected)
 
 
+def _expected_general_skip(nodeid):
+    path, _, case = nodeid.rpartition("/")[2].partition("::")
+    test, _, parameter = case.partition("[")
+    parameter = parameter.removesuffix("]")
+    return any(
+        path == expected_path
+        and expected_test in (None, test)
+        and parameter == expected_parameter
+        for expected_path, expected_test, expected_parameter in _GENERAL_EXPECTED_SKIPS
+    )
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session, exitstatus):
-    if session.config.getoption("acceptance_tier") == "general":
-        return
     reporter = session.config.pluginmanager.get_plugin("terminalreporter")
     skipped = reporter.stats.get("skipped", ()) if reporter is not None else ()
+    if session.config.getoption("acceptance_tier") == "general":
+        skipped = [r for r in skipped if not _expected_general_skip(r.nodeid)]
     if skipped:
         reporter.write_sep(
             "=", "Required acceptance scenarios skipped: release gate failed"
