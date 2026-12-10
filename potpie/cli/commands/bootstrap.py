@@ -46,6 +46,7 @@ from potpie.cli.commands._common import (
     run_engine_operation,
     use_pot_selection,
 )
+from potpie.pots.resolution import match_pot_ref
 from potpie.cli.telemetry.onboarding_events import (
     CliSetupAnalyticsObserver,
     begin_setup_run,
@@ -877,21 +878,24 @@ def _build_context_status_report(
     plane from its engine; skill readiness is always this machine's.
     """
     origin = current_origin()
-    aggregate = pot_directory(runtime=shell).aggregate_status(pot_id=pot_id)
-    active = aggregate.active_pot
+    directory = pot_directory(runtime=shell)
+    aggregate = directory.aggregate_status(pot_id=pot_id)
+    # Name the pot whose sources and counts this reports, which is not the
+    # active pot when --pot or the current repo picked another one.
+    pot, _ = match_pot_ref(directory.list_pots(), pot_id)
     nudge = get_skill_service(shell).nudge(agent=harness) if harness else None
     backend_ready = bool(data_plane.backend_ready)
     quality = quality_block(dict(data_plane.quality), summary=quality_summary)
     next_action = status_next_action(
-        has_pot=active is not None,
+        has_pot=pot is not None,
         backend_ready=backend_ready,
         quality=quality,
     )
     return StatusReport(
         pot_id=pot_id,
         profile="managed" if origin == "managed" else shell.profile,
-        daemon_up=True,
-        active_pot=active.name if active else None,
+        daemon_up=bool(get_daemon_service(shell).status().get("up")),
+        active_pot=pot.name if pot else None,
         backend_ready=backend_ready,
         data_plane={
             "backend_profile": data_plane.backend_profile,

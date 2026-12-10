@@ -255,16 +255,17 @@ def build_local_runtime(
         skills = DefaultSkillManager(
             targets={agent: AgentTarget(agent=agent) for agent in HARNESS_LAYOUTS}
         )
+        daemon = Daemon(in_process=(default_host_mode() != "daemon"))
         agent_context = AgentContextService(
             graph=graph,
             pots=pots,
             skills=skills,
             profile=profile,
             workbench=graph_workbench,
+            daemon=daemon,
         )
         nudge = NudgeService(graph=graph, ledger=LocalInjectionLedger())
 
-        daemon = Daemon(in_process=(default_host_mode() != "daemon"))
         installer = LocalInstaller()
         auth = LocalAuthService()
         setup = DefaultSetupOrchestrator(
