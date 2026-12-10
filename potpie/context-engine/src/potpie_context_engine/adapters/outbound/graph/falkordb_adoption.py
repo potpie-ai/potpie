@@ -158,7 +158,6 @@ def _labels(values: Any) -> str:
 def _copy_pot(
     shared: Any, staging: Any, pot_id: str, vector_min_facts: int
 ) -> dict[str, int]:
-
     counts = {"entities": 0, "claims": 0, "receipts": 0}
     dimensions = None
     # Indexes first: they travel with the rename, and the claim copy below
