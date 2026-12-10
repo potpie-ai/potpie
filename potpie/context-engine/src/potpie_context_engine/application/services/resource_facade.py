@@ -691,40 +691,51 @@ class ResourceFacade:
                 detail="no resource index is wired on this host",
             )
         status = self.index.status(pot_id=pot_id)
-        stale = self._stale_documents(pot_id=pot_id) if pot_id else ()
-        if not stale:
+        if not pot_id:
             return status
-        drift = (
-            f"{len(stale)} indexed document(s) were deleted or changed in the store "
-            "since indexing; search skips them until "
-            "'potpie resource index rebuild --confirm' runs"
-        )
+        stale, unchecked = self._stale_documents(pot_id=pot_id)
+        notes = []
+        if stale:
+            notes.append(
+                f"{len(stale)} indexed document(s) were deleted or changed in the "
+                "store since indexing; search skips them until "
+                f"'potpie resource index rebuild --confirm --pot {pot_id}' runs"
+            )
+        if unchecked:
+            notes.append(
+                f"{unchecked} indexed document(s) could not be checked against the store"
+            )
+        if not notes:
+            return status
         return replace(
             status,
             stale_documents=len(stale),
-            detail="; ".join(part for part in (drift, status.detail) if part),
+            detail="; ".join(part for part in (*notes, status.detail) if part),
         )
 
-    def _stale_documents(self, *, pot_id: str) -> tuple[str, ...]:
+    def _stale_documents(self, *, pot_id: str) -> tuple[tuple[str, ...], int]:
         """Indexed documents whose stored revision is gone or different.
 
         An index write or drop can fail after the store already changed, and
-        only logs. This is where that drift becomes visible. A store that
-        cannot answer reports no drift rather than failing the diagnostic.
+        only logs. This is where that drift becomes visible. Returns the stale
+        documents and how many could not be checked: a store that cannot answer
+        for one document must not fail the diagnostic or hide the others.
         """
         revisions = getattr(self.index, "document_revisions", None)
         if not callable(revisions):
-            return ()
+            return (), 0
         stale = []
-        try:
-            for doc, revision in sorted(revisions(pot_id=pot_id).items()):
+        unchecked = 0
+        for doc, revision in sorted(revisions(pot_id=pot_id).items()):
+            try:
                 current = self._current_manifest(pot_id=pot_id, slug=doc)
-                if current is None or current.revision != revision:
-                    stale.append(doc)
-        except Exception as exc:  # noqa: BLE001 - see the docstring
-            logger.warning("resource index drift check failed for %s: %s", pot_id, exc)
-            return ()
-        return tuple(stale)
+            except Exception as exc:  # noqa: BLE001 - see the docstring
+                logger.warning("resource index drift check failed for %s: %s", doc, exc)
+                unchecked += 1
+                continue
+            if current is None or current.revision != revision:
+                stale.append(doc)
+        return tuple(stale), unchecked
 
     def index_build(
         self,
@@ -767,13 +778,15 @@ class ResourceFacade:
         reports: list[IndexReport] = []
         # Rebuilding re-derives what the store holds, and must also remove what
         # it no longer holds: a document whose index drop failed on delete
-        # would otherwise stay searchable through every rebuild.
+        # would otherwise stay searchable through every rebuild. A listing
+        # that fails comes back empty, so absence is confirmed per document.
         stored = getattr(self.store, "documents", None)
         indexed = getattr(self.index, "documents", None)
         if callable(stored) and callable(indexed):
             present = set(stored(pot_id=pot_id))
             for slug in (doc,) if doc else indexed(pot_id=pot_id):
-                if slug in present:
+                if slug in present or not self._store_lacks(pot_id=pot_id, slug=slug):
+                    present.add(slug)
                     continue
                 self.index.drop_document(pot_id=pot_id, slug=slug)
                 reports.append(
@@ -828,6 +841,13 @@ class ResourceFacade:
         if self.drain is not None and any(r.pending_embeddings for r in reports):
             self.drain.signal()
         return tuple(reports)
+
+    def _store_lacks(self, *, pot_id: str, slug: str) -> bool:
+        """Whether the store confirms it holds no such document."""
+        try:
+            return self._current_manifest(pot_id=pot_id, slug=slug) is None
+        except Exception:  # noqa: BLE001 - unconfirmed absence keeps the entry
+            return False
 
     def _indexable_documents(self, *, pot_id: str) -> tuple[str, ...]:
         """Every document a rebuild should cover, from the store where possible.

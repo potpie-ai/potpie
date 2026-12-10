@@ -324,3 +324,59 @@ def test_search_status_and_rebuild_catch_index_drift(tmp_path, monkeypatch):
         assert found() == ["changed", "kept"]
     finally:
         index.close()
+
+
+def test_unreadable_store_does_not_hide_drift_or_empty_the_index(tmp_path, monkeypatch):
+    from potpie_context_engine.adapters.outbound.resources import LocalResourceStore
+    from potpie_context_engine.adapters.outbound.resources.index import (
+        SqliteFtsResourceIndex,
+    )
+    from potpie_context_engine.application.readers._common import ReadRequest
+    from potpie_context_engine.application.readers.resources import ResourcesReader
+    from potpie_context_engine.application.services.resource_facade import (
+        ResourceFacade,
+    )
+    from potpie_context_engine.core.ports.resource_store import ResourceStoreError
+    from potpie_context_engine.domain.ranking import RankingService
+
+    store = LocalResourceStore(home=tmp_path)
+    index = SqliteFtsResourceIndex(home=tmp_path)
+    facade = ResourceFacade(store=store, index=index)
+    reader = ResourcesReader(index=index, ranker=RankingService(), resource_store=store)
+    files = {
+        "meta.json": '{"sections":[{"slug":"body","content_hash":"a",'
+        '"chunks":[{"seq":0,"label":"Body"}]}]}',
+        "body/0000.txt": "unreadablemarker",
+    }
+    current_manifest = LocalResourceStore.current_manifest
+
+    def unreadable_b(self, *, pot_id, slug):
+        if slug == "b-unreadable":
+            raise ResourceStoreError("resource_manifest_invalid", "corrupt")
+        return current_manifest(self, pot_id=pot_id, slug=slug)
+
+    try:
+        for doc in ("a-deleted", "b-unreadable", "c-kept"):
+            facade.import_dir(pot_id="p", slug=doc, files=files)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                SqliteFtsResourceIndex, "drop_document", lambda *a, **k: False
+            )
+            facade.delete(pot_id="p", slug="a-deleted")
+        monkeypatch.setattr(LocalResourceStore, "current_manifest", unreadable_b)
+
+        response = reader.read(ReadRequest(pot_id="p", query="unreadablemarker"))
+        docs = sorted(item.candidate.payload["doc"] for item in response.items)
+        assert docs == ["b-unreadable", "c-kept"]
+        assert response.meta["stale_hits_dropped"] == 1
+        assert "--pot p" in response.meta["warnings"][-1]
+        status = facade.index_status(pot_id="p")
+        assert status.stale_documents == 1
+        assert "could not be checked" in status.detail
+
+        # A listing that fails returns nothing; only confirmed absence removes.
+        monkeypatch.setattr(LocalResourceStore, "documents", lambda *a, **k: ())
+        facade.index_rebuild(pot_id="p")
+        assert index.documents(pot_id="p") == ("b-unreadable", "c-kept")
+    finally:
+        index.close()

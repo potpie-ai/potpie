@@ -111,6 +111,7 @@ class ResourcesReader:
             doc=_requested_doc(req),
         )
         result, stale = _current_hits(result, self.resource_store, pot_id=req.pot_id)
+        stale_warnings = _stale_warnings(stale, pot_id=req.pot_id)
         annotate(
             match_mode=result.match_mode,
             lexical_candidates=result.lexical_candidates,
@@ -177,7 +178,7 @@ class ResourcesReader:
                 "stale_hits_dropped": stale,
                 "warnings": [
                     *_passage_warnings(result, returned_hits, threshold),
-                    *_stale_warnings(stale),
+                    *stale_warnings,
                 ],
             },
         )
@@ -191,7 +192,7 @@ def _current_hits(
     The index is derived and can miss a delete or a re-import, while ``resource
     get`` reads the store. A hit the store no longer holds at that revision
     would fail to open, so the store decides. One manifest read per document
-    in the result. A store that cannot answer leaves the hits as they are: a
+    in the result. A document whose manifest cannot be read keeps its hits: a
     diagnostic failure must not empty the read.
     """
     if store is None or not result.hits:
@@ -201,21 +202,25 @@ def _current_hits(
         try:
             revisions[doc] = store.current_manifest(pot_id=pot_id, slug=doc).revision
         except ResourceStoreError as exc:
-            if exc.code != RESOURCE_NOT_FOUND:
-                return result, 0
-            revisions[doc] = None
+            if exc.code == RESOURCE_NOT_FOUND:
+                revisions[doc] = None
         except Exception:  # noqa: BLE001 - see the docstring
-            return result, 0
-    hits = tuple(hit for hit in result.hits if revisions[hit.doc] == hit.revision)
+            pass
+    hits = tuple(
+        hit
+        for hit in result.hits
+        if hit.doc not in revisions or revisions[hit.doc] == hit.revision
+    )
     return replace(result, hits=hits), len(result.hits) - len(hits)
 
 
-def _stale_warnings(stale: int) -> list[str]:
+def _stale_warnings(stale: int, *, pot_id: str) -> list[str]:
     if not stale:
         return []
     return [
         f"Skipped {stale} indexed passage(s) from documents deleted or changed since "
-        "they were indexed. Run 'potpie resource index rebuild --confirm' to resync."
+        "they were indexed. Run 'potpie resource index rebuild --confirm "
+        f"--pot {pot_id}' to resync."
     ]
 
 

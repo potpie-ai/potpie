@@ -567,7 +567,7 @@ def resource_index_status(
             "shared_store": status.shared_store,
             "stale_documents": status.stale_documents,
             "detail": status.detail,
-            "recommended_next_action": _index_next_action(status),
+            "recommended_next_action": _index_next_action(status, pot_id=pot_id),
         }
         emit(payload, human=_index_status_human(payload))
 
@@ -700,7 +700,7 @@ def resource_index_rebuild(
         emit(payload, human=_index_rebuild_human(payload))
 
 
-def _index_next_action(status: Any) -> str:
+def _index_next_action(status: Any, *, pot_id: str) -> str:
     if not status.ready:
         return (
             "Set a working profile with 'potpie config set resource_index "
@@ -710,7 +710,8 @@ def _index_next_action(status: Any) -> str:
     if status.stale_documents:
         return (
             f"{status.stale_documents} indexed document(s) no longer match the "
-            "store. Run 'potpie resource index rebuild --confirm' to resync."
+            f"store. Run 'potpie resource index rebuild --confirm --pot {pot_id}' "
+            "to resync."
         )
     if status.pending_embeddings:
         return (
