@@ -577,6 +577,13 @@ def pot_reset(
     confirm: bool = typer.Option(False, "--confirm"),
 ) -> None:
     with contract():
+        # Reset wipes a whole pot, so it never falls back to the active pot.
+        if ref is None:
+            fail(
+                code="validation_error",
+                message="pot reset needs the pot to reset.",
+                next_action="run 'potpie pot reset <id-or-name> --confirm'",
+            )
         host = get_root_runtime()
         pot_id = resolve_pot_id(host, ref)
         pot = next(

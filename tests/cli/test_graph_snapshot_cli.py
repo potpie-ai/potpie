@@ -228,17 +228,91 @@ def test_export_refuses_existing_destination_before_the_engine_call(
     assert snapshot.export_calls == []
 
 
-def test_overwrite_replaces_existing_folder(tmp_path: Path) -> None:
+def test_overwrite_replaces_an_earlier_snapshot_folder(tmp_path: Path) -> None:
+    destination = tmp_path / "backup"
+    stale = _payload()
+    stale["claims"] = []
+    _detail(_invoke(_Snapshot(stale), ["export", str(destination)]))
     snapshot = _Snapshot(_payload())
+
+    _detail(_invoke(snapshot, ["export", str(destination), "--overwrite"]))
+
+    assert json.loads((destination / "claims.json").read_text()) == _payload()["claims"]
+    assert not list(tmp_path.glob(".backup*"))
+
+
+def test_overwrite_fills_an_empty_folder(tmp_path: Path) -> None:
     destination = tmp_path / "backup"
     destination.mkdir()
-    (destination / "stale.txt").write_text("stale", encoding="utf-8")
+
+    _detail(_invoke(_Snapshot(_payload()), ["export", str(destination), "--overwrite"]))
+
+    assert (destination / "manifest.json").is_file()
+
+
+def _snapshot_folder_plus(tmp_path: Path, extra: str) -> Path:
+    destination = tmp_path / "backup"
+    _detail(_invoke(_Snapshot(_payload()), ["export", str(destination)]))
+    (destination / extra).write_text("keep", encoding="utf-8")
+    return destination
+
+
+@pytest.mark.parametrize(
+    "layout",
+    ["unrelated-files", "non-snapshot-manifest", "snapshot-plus-foreign-file"],
+)
+def test_overwrite_refuses_a_folder_that_is_not_a_snapshot(
+    tmp_path: Path, layout: str
+) -> None:
+    if layout == "snapshot-plus-foreign-file":
+        destination = _snapshot_folder_plus(tmp_path, "notes.txt")
+        keep = destination / "notes.txt"
+    else:
+        destination = tmp_path / "backups"
+        destination.mkdir()
+        keep = destination / (
+            "manifest.json" if layout == "non-snapshot-manifest" else "db.dump"
+        )
+        keep.write_text('{"format_version": "1"}', encoding="utf-8")
+    before = keep.read_text(encoding="utf-8")
+    snapshot = _Snapshot(_payload())
 
     result = _invoke(snapshot, ["export", str(destination), "--overwrite"])
 
-    _detail(result)
-    assert not (destination / "stale.txt").exists()
-    assert (destination / "manifest.json").is_file()
+    assert result.exit_code == _common.EXIT_VALIDATION, result.output
+    assert json.loads(result.output)["error"]["code"] == "validation_error"
+    assert keep.read_text(encoding="utf-8") == before
+    assert snapshot.export_calls == []
+
+
+@pytest.mark.parametrize("target", ["cwd", "parent", "home"])
+def test_overwrite_refuses_cwd_its_ancestors_and_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    # Each target is an otherwise valid empty folder, so only the location
+    # rule can refuse it.
+    home = tmp_path / "home"
+    work = home / "repo"
+    work.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(work)
+    raw = {"cwd": ".", "parent": "..", "home": "~"}[target]
+    if target == "home":
+        monkeypatch.chdir(tmp_path)
+        work.rmdir()
+    snapshot = _Snapshot(_payload())
+
+    result = _invoke(snapshot, ["export", raw, "--overwrite"])
+
+    assert result.exit_code == _common.EXIT_VALIDATION, result.output
+    assert "refusing to replace" in json.loads(result.output)["error"]["message"]
+    assert home.is_dir()
+    assert snapshot.export_calls == []
+
+
+def test_write_snapshot_refuses_the_filesystem_root() -> None:
+    with pytest.raises(ValueError, match="refusing to replace"):
+        write_snapshot("/", _payload(), overwrite=True)
 
 
 @pytest.mark.parametrize(
@@ -661,7 +735,7 @@ def test_cli_restores_same_snapshot_after_reset_with_fresh_identity(
         runner.invoke(graph.graph_app, ["import", str(folder), "--yes", *flags])
     )
     assert imported["claims"] == exported["claims"] > 0
-    reset = runner.invoke(pots.pot_app, ["reset", "--confirm"])
+    reset = runner.invoke(pots.pot_app, ["reset", "target", "--confirm"])
     assert reset.exit_code == 0, reset.output
     empty = _detail(
         runner.invoke(graph.graph_app, ["export", str(tmp_path / "empty"), *flags])
