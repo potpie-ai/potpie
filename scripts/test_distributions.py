@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -492,11 +493,17 @@ def main() -> None:
         artifacts, args.profile, python, args.target
     )
     binary_only = ["--only-binary=:all:"] if args.profile in {"base", "engine"} else []
+    uv = shutil.which("uv")
+    if uv is None:
+        raise RuntimeError("Artifact acceptance installs with uv; put uv on PATH")
+    # The embedder runs on the CPU, so CPU-only torch skips ~3 GB of CUDA wheels.
     subprocess.run(
-        [sys.executable, "-m", "pip", "install", *binary_only, *requirements],
+        [uv, "pip", "install", "--python", sys.executable, "--torch-backend=cpu"]
+        + binary_only
+        + requirements,
         check=True,
     )
-    subprocess.run([sys.executable, "-m", "pip", "check"], check=True)
+    subprocess.run([uv, "pip", "check", "--python", sys.executable], check=True)
     with tempfile.TemporaryDirectory(prefix="potpie-install-origin-") as temporary:
         previous = Path.cwd()
         try:
