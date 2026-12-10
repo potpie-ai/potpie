@@ -74,17 +74,76 @@ def write_snapshot(
 
     clean = dict(payload)
     validate_payload(clean)
-    path = local_path(raw_path)
-    if path.exists() and not overwrite:
-        raise SnapshotIOError(
-            f"export destination already exists: {path}; pass --overwrite to replace it"
-        )
+    path = check_export_destination(raw_path, overwrite=overwrite)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.suffix.lower() == ".json":
         _write_json_file_atomic(path, clean, overwrite=overwrite)
     else:
         _write_folder_atomic(path, clean, overwrite=overwrite)
     return path
+
+
+def check_export_destination(raw_path: str, *, overwrite: bool) -> Path:
+    """Refuse an export destination that must not be replaced.
+
+    ``--overwrite`` replaces the destination wholesale, so a folder destination
+    must be empty or hold only a version-2 snapshot. ``export . --overwrite``
+    or ``export ~/backups --overwrite`` would otherwise delete unrelated files.
+    """
+
+    path = local_path(raw_path)
+    if not (path.exists() or path.is_symlink()):
+        return path
+    if not overwrite:
+        raise SnapshotIOError(
+            f"export destination already exists: {path}; pass --overwrite to replace it"
+        )
+    is_folder = path.is_dir() and not path.is_symlink()
+    if path.suffix.lower() == ".json" and not is_folder:
+        return path
+    refusal = _folder_replace_refusal(path) if is_folder else "it is not a folder"
+    if refusal:
+        raise SnapshotIOError(
+            f"refusing to replace export destination {path}: {refusal}; "
+            "choose a new or empty folder, or a file ending in .json"
+        )
+    return path
+
+
+def _folder_replace_refusal(path: Path) -> str | None:
+    """Why ``--overwrite`` must not replace ``path``, or ``None`` if it may."""
+
+    real = path.resolve()
+    cwd = Path.cwd().resolve()
+    if real == cwd or real in cwd.parents:
+        return "it is the current directory or contains it"
+    if real == Path.home().resolve() or real == Path(real.anchor):
+        return "it is the home directory or the filesystem root"
+    names = {entry.name for entry in path.iterdir()}
+    if not names:
+        return None
+    manifest_path = path / "manifest.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        return "it is not empty and holds no Potpie snapshot manifest.json"
+    try:
+        manifest = _read_json_object(manifest_path, label="snapshot manifest")
+    except SnapshotIOError:
+        return "its manifest.json is not a Potpie snapshot manifest"
+    if str(manifest.get("format_version", "")) != "2":
+        return "its manifest.json is not a version-2 Potpie snapshot manifest"
+    snapshot_names = {
+        "manifest.json",
+        "README.md",
+        "resources",
+        manifest.get("entities", "entities.json"),
+        manifest.get("claims", "claims.json"),
+    }
+    foreign = sorted(names - snapshot_names)
+    if foreign:
+        return (
+            f"it holds files that are not part of a snapshot: {', '.join(foreign[:5])}"
+        )
+    return None
 
 
 def validate_payload(payload: Any) -> None:
@@ -278,7 +337,7 @@ def _replace_staged(stage: Path, destination: Path, *, overwrite: bool) -> None:
     except BaseException:
         os.replace(backup, destination)
         raise
-    if backup.is_dir():
+    if backup.is_dir() and not backup.is_symlink():
         shutil.rmtree(backup)
     else:
         backup.unlink(missing_ok=True)
@@ -305,6 +364,7 @@ def _reject_symlink_path(path: Path, *, root: Path) -> None:
 
 __all__ = [
     "SnapshotIOError",
+    "check_export_destination",
     "local_path",
     "read_snapshot",
     "validate_payload",

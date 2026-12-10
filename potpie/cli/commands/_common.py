@@ -1155,8 +1155,18 @@ def resolve_pot_scope(
     command that *establishes* the repo→pot mapping, so inferring its target
     from existing registrations would route the new source to the wrong pot
     (or fail as ambiguous when other pots already track the same repo).
+
+    A blank explicit ref, such as ``--pot "$POT"`` with ``$POT`` unset, is
+    refused rather than treated as absent: falling through to the active pot
+    would let a confirmed destructive command act on a pot nobody named.
     """
-    if explicit:
+    if explicit is not None:
+        if not explicit.strip():
+            fail(
+                code="validation_error",
+                message="The pot ref is empty.",
+                next_action="pass a pot id or name, or omit --pot to use the current pot",
+            )
         return resolve_pot_ref(host, explicit, hint_prefix="--pot").pot_id, "explicit"
     pots = _directory(host)
     repo_identity = _current_repo_identity() if infer_from_repo else None
