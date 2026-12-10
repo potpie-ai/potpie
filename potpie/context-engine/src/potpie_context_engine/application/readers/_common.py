@@ -8,6 +8,10 @@ from datetime import datetime
 import re
 from typing import Any
 
+from potpie_context_engine.application.search_identity import (
+    mentioned_identity,
+    payload_identity_matches,
+)
 from potpie_context_engine.core.repository_identity import github_scope_name
 from potpie_context_engine.core.ports.claim_query import ClaimRow
 from potpie_context_engine.core.search_profile import search_span
@@ -98,6 +102,17 @@ def rank_candidates(
     ctx = make_task_context(req)
     with search_span("rank"):
         ranked = service.rank(candidates, ctx)
+    named = mentioned_identity(req.query)
+    if named is not None:
+        # Keep a record the query names (ENG-123 in a sentence) ahead of the
+        # cut below; sorting is stable, so everything else keeps its order.
+        ranked.sort(
+            key=lambda item: (
+                not payload_identity_matches(
+                    named, item.candidate.payload, item.candidate.candidate_key
+                )
+            )
+        )
     if req.max_items > 0:
         ranked = ranked[: req.max_items]
     return ranked
