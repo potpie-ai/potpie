@@ -920,6 +920,28 @@ def test_timeline_reader_f4_mentions_link_returns_activity_for_service() -> None
     assert "activity:github:pr:1042" in keys
 
 
+def test_timeline_reader_drops_undated_events_for_either_window_end() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        replace(
+            _row(
+                predicate="MENTIONS",
+                subject_key="activity:github:pr:7",
+                object_key="service:users-svc",
+                fact="activity:github:pr:7 mentions service:users-svc",
+            ),
+            valid_at=None,
+        )
+    )
+    reader = TimelineReader(claim_query=store, ranker=RankingService())
+    scope = {"services": ["users-svc"]}
+
+    since = reader.read(ReadRequest(pot_id="pot-1", scope=scope, since=_NOW))
+    until = reader.read(ReadRequest(pot_id="pot-1", scope=scope, until=_NOW))
+
+    assert since.items == until.items == ()
+
+
 def test_timeline_reader_old_activities_outside_window_excluded() -> None:
     store = _timeline_reader_setup_store()
     reader = TimelineReader(claim_query=store, ranker=RankingService())
@@ -1317,6 +1339,36 @@ def test_new_use_case_readers_decisions_reader_returns_scope_and_affected_claims
 
     predicates = {r.candidate.payload["predicate"] for r in response.items}
     assert {"DECIDED", "AFFECTS"} <= predicates
+
+
+def test_decisions_reader_query_drops_far_rows_and_reports_coverage_by_match() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="DECIDED",
+            subject_key="decision:postgres",
+            object_key="service:ledger",
+            fact="use postgres for ledger storage",
+        )
+    )
+    store.add(
+        _row(
+            predicate="DECIDED",
+            subject_key="decision:react",
+            object_key="service:ledger",
+            fact="frontend adopts react hooks",
+        )
+    )
+    reader = DecisionsReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(
+        ReadRequest(pot_id="pot-1", query="postgres ledger storage", max_items=12)
+    )
+
+    keys = [r.candidate.payload["subject_key"] for r in response.items]
+    assert keys == ["decision:postgres"]
+    assert response.coverage_status == "complete"
+    assert response.meta["best_similarity"] > 0.5
 
 
 def test_new_use_case_readers_owners_reader_returns_owner_and_team_context() -> None:

@@ -375,6 +375,81 @@ def relative_relevance_floor(
     return max(best * fraction, minimum)
 
 
+def keep_relevant_rows(rows: list[ClaimRow], req: ReadRequest) -> list[ClaimRow]:
+    """Drop rows a query read only fetched because they were nearest.
+
+    A vector query returns its k nearest rows however far away they are.
+    With a query, a scored row stays only at or above the caller's
+    ``query_threshold`` or, without one, :func:`relative_relevance_floor`. An
+    unscored row (a neighbour fetched to explain a match, such as a bug's fix)
+    stays only while it connects, directly or through other kept rows, to a
+    scored row that stayed. Order is preserved.
+    """
+    if not (req.query and req.query.strip()):
+        return rows
+    floor = (
+        req.query_threshold
+        if req.query_threshold is not None
+        else relative_relevance_floor(rows)
+    )
+    if not any(claim_semantic_similarity(row) is not None for row in rows):
+        return rows
+    keep = [
+        (similarity := claim_semantic_similarity(row)) is not None
+        and similarity >= floor
+        for row in rows
+    ]
+    reached = {
+        key
+        for row, kept in zip(rows, keep)
+        if kept
+        for key in (row.subject_key, row.object_key)
+    }
+    changed = True
+    while changed:
+        changed = False
+        for index, row in enumerate(rows):
+            if keep[index] or claim_semantic_similarity(row) is not None:
+                continue
+            if row.subject_key in reached or row.object_key in reached:
+                keep[index] = True
+                reached.update((row.subject_key, row.object_key))
+                changed = True
+    return [row for row, kept in zip(rows, keep) if kept]
+
+
+def best_similarity(rows: Iterable[ClaimRow]) -> float | None:
+    """The highest query similarity in a pool, or ``None`` when none was scored."""
+    scores = [
+        similarity
+        for row in rows
+        if (similarity := claim_semantic_similarity(row)) is not None
+    ]
+    return max(scores) if scores else None
+
+
+def coverage_status_for(*, items: Iterable[RankedItem], req: ReadRequest) -> str:
+    """Coverage label for a reader's final items.
+
+    Without a query this is :func:`coverage_status_from_count`. With one,
+    rows have already been cut to the relevant ones, so page fill says
+    nothing: one exact match is the answer, and twelve rows near nothing are
+    not. It is ``complete`` when a kept row matched the query by similarity,
+    ``sparse`` when rows came back but none was measured as a match.
+    """
+    found = list(items)
+    if not (req.query and req.query.strip()):
+        return coverage_status_from_count(found=len(found), requested=req.max_items)
+    if not found:
+        return "empty"
+    matched = any(
+        item.candidate.semantic_similarity is not None
+        and item.candidate.semantic_similarity >= RELEVANCE_FLOOR_MINIMUM
+        for item in found
+    )
+    return "complete" if matched else "sparse"
+
+
 def row_matches_query(
     row: ClaimRow,
     query: str | None,
@@ -537,9 +612,12 @@ __all__ = [
     "claim_payload",
     "claim_semantic_similarity",
     "code_scope_conflicts",
+    "best_similarity",
+    "coverage_status_for",
     "coverage_status_from_count",
     "dedupe_claim_rows",
     "graph_read_scope",
+    "keep_relevant_rows",
     "make_task_context",
     "rank_candidates",
     "relative_relevance_floor",
