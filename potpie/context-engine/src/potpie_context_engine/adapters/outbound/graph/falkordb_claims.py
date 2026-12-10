@@ -203,8 +203,17 @@ def _validate_write_identities(graph, pipe, pot_id, writes, existing, entity_ups
         )
 
 
+CLAIM_COUNT_MISMATCH = "Division by zero"
+"""FalkorDB's error for the guard below; only a runtime error rolls back the
+claim writes before it, where a filtering WHERE would keep them unreceipted."""
+
+
 def publication_clauses():
-    """Physical identity writes; no lifecycle selection occurs inside Cypher."""
+    """Physical identity writes; no lifecycle selection occurs inside Cypher.
+
+    The last clause aborts the whole query unless every planned claim update
+    matched exactly one edge and every planned create found both endpoints.
+    """
     clauses = [
         "CALL { WITH v UNWIND $claim_updates AS item WITH item, item.record_id AS rid "
         "MATCH ()-[r:RELATES_TO {group_id:$pot}]->() "
@@ -218,5 +227,8 @@ def publication_clauses():
         "SET r+=item.props "
         "FOREACH (_ IN CASE WHEN item.embedding IS NULL THEN [] ELSE [1] END | SET r.fact_embedding=vecf32(item.embedding)) "
         "RETURN count(r) AS created_claims }",
+        "CALL { WITH updated_claims, created_claims RETURN 1/CASE WHEN "
+        "updated_claims=size($claim_updates) AND created_claims=size($claim_creates) "
+        "THEN 1 ELSE 0 END AS claim_count_guard }",
     ]
     return clauses

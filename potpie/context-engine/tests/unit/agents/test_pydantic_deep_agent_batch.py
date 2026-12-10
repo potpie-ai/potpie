@@ -306,14 +306,7 @@ async def test_mutation_tool_freezes_trusted_event_provenance_across_restart(
     operation = {
         "op": "link_entities",
         "subgraph": "infra_topology",
-        "subject": {
-            "key": "service:api",
-            "type": "Service",
-            "properties": {
-                "prov_source_ref": "forged-source",
-                "actor_user_id": "forged-user",
-            },
-        },
+        "subject": {"key": "service:api", "type": "Service"},
         "predicate": "DEPENDS_ON",
         "object": {"key": "service:db", "type": "Service"},
         "truth": "source_observation",

@@ -142,15 +142,14 @@ def propose_mutation(
 
     try:
         request = SemanticMutationRequest.parse(
-            (
-                {**payload, "operations": [dict(op.raw) for op in resolve_operations()]}
-                if resolve_operations is not None
-                else payload
-            ),
+            payload,
             pot_id=pot_id,
             allow_review_required=approver is not None,
             approved_by=approver,
             provenance_context=provenance_context,
+            operations=(
+                tuple(resolve_operations()) if resolve_operations is not None else None
+            ),
         )
     except SemanticMutationParseError as exc:
         issue = {

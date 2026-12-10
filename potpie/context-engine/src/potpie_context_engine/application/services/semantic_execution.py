@@ -30,7 +30,9 @@ def mutate_prepared(
         pot_id=request.pot_id,
         approved_by=request.approved_by,
         provenance_context=request.provenance_context,
-        resolve_operations=resolve_operations,
+        # Already-parsed operations keep their trusted engine directives,
+        # which their JSON form may not carry.
+        resolve_operations=resolve_operations or (lambda: request.operations),
     )
     record = workbench.plan_store.get(pot_id=request.pot_id, plan_id=proposal.plan_id)
     # A rejected competing reservation may be returned without being persisted.
