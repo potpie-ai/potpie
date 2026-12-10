@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import timezone
+from datetime import datetime, timezone
 from typing import Any
 
 from potpie_context_engine.core.ports.graph.analytics import (
@@ -45,23 +45,23 @@ WITH collect(DISTINCT r.subject_key) AS subjects, collect(DISTINCT r.object_key)
 RETURN size(subjects) + size([key IN objects WHERE NOT key IN subjects]) AS entities
 """
 
-# ``min``/``max`` compare the stored ISO-8601 strings lexicographically, which
-# matches chronological order because the writers stamp zero-padded UTC
-# timestamps.
+# ``valid_at`` is stored as an ISO-8601 string that keeps the caller's offset
+# (``Z``, ``+05:30``, or none), so ``min``/``max`` on the strings would order
+# them lexicographically, not chronologically. Return the distinct stamps and
+# compare them as datetimes instead.
 _FRESHNESS_CYPHER = """
 MATCH (a:Entity {group_id: $gid})-[r:RELATES_TO]->(b:Entity {group_id: $gid})
 WHERE r.valid_at IS NOT NULL AND coalesce(r.retired,false)=false AND coalesce(a.retired,false)=false AND coalesce(b.retired,false)=false
-RETURN min(r.valid_at) AS oldest, max(r.valid_at) AS newest, count(r) AS stamped
+RETURN collect(DISTINCT r.valid_at) AS stamps, count(r) AS stamped
 """
 
 
-def _iso_utc(value: Any) -> str | None:
+def _aware(value: Any) -> datetime | None:
     dt = parse_dt(value)
     if dt is None:
         return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.isoformat()
+    # Naive stamps come from older writers and are UTC.
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
 @dataclass(slots=True)
@@ -91,15 +91,16 @@ class FalkorDBAnalytics:
 
     def freshness(self, pot_id: str) -> Mapping[str, Any]:
         try:
-            oldest, newest, stamped = self._rows(_FRESHNESS_CYPHER, pot_id)[0]
+            raw_stamps, stamped = self._rows(_FRESHNESS_CYPHER, pot_id)[0]
         except Exception:
             logger.debug(
                 "aggregate freshness failed; falling back to scan", exc_info=True
             )
             return self.fallback.freshness(pot_id)
+        stamps = [dt for dt in map(_aware, raw_stamps or ()) if dt is not None]
         return {
-            "oldest": _iso_utc(oldest),
-            "newest": _iso_utc(newest),
+            "oldest": min(stamps).isoformat() if stamps else None,
+            "newest": max(stamps).isoformat() if stamps else None,
             "stamped_claims": int(stamped or 0),
         }
 
@@ -107,7 +108,6 @@ class FalkorDBAnalytics:
         claim_count = int(self.counts(pot_id).get("claims", 0))
         return {
             "status": "ok" if claim_count else "empty",
-            "open_conflicts": 0,
             "claim_count": claim_count,
         }
 

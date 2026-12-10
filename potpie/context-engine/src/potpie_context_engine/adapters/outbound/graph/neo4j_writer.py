@@ -97,6 +97,16 @@ class Neo4jGraphWriter(GraphWriterPort):
             return None
         return AsyncGraphDatabase.driver(uri, auth=(user, password))
 
+    async def verify_connectivity(self) -> None:
+        """Open a driver and check the server answers with these credentials."""
+        driver = self._new_driver()
+        if driver is None:
+            raise RuntimeError("neo4j_unavailable")
+        try:
+            await driver.verify_connectivity()
+        finally:
+            await driver.close()
+
     async def _with_driver(self, fn: Callable[[Any], Coroutine[Any, Any, _T]]) -> _T:
         if self._transaction is not None:
             return await fn(_TransactionDriver(self._transaction))
