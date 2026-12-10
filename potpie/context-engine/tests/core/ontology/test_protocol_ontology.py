@@ -117,3 +117,32 @@ def test_additive_definition_and_explicit_correction_allowlist():
     plan = validate_semantic_request(request, definition=definition)
     assert not plan.ok
     assert any(i.code == "patch_field_not_allowed" for i in plan.issues)
+
+
+def test_padded_protocol_prefix_still_requires_the_identity_digest():
+    definition = DEFAULT_GRAPH_DEFINITION.extend(
+        GraphExtension(
+            name="protocols",
+            version="1",
+            entity_types=PROTOCOL_ENTITY_TYPES,
+            edge_types=PROTOCOL_EDGE_TYPES,
+        )
+    )
+    # The lowerer types "protocol :alpha" as Protocol, so it gets the same
+    # identity checks as an unpadded protocol key.
+    request = SemanticMutationRequest.parse(
+        {
+            "operations": [
+                {
+                    "op": "upsert_entity",
+                    "subgraph": "protocols",
+                    "subject": {"key": "protocol :alpha"},
+                    "truth": "agent_claim",
+                    "description": "padded protocol key",
+                }
+            ]
+        },
+        pot_id="p",
+    )
+    plan = validate_semantic_request(request, definition=definition)
+    assert any(i.code == "invalid_protocol_identity" for i in plan.errors)

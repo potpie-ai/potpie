@@ -216,32 +216,21 @@ def test_plan_committed_by_another_caller_after_conflict_is_not_retried():
     runtime = build_test_graph_runtime()
     workbench = runtime.graph.record_workbench
     original_commit = workbench.commit
-    calls = []
+    landed = []
 
     def finished_elsewhere(plan_id, **kwargs):
-        if calls:
-            return original_commit(plan_id, **kwargs)
-        calls.append(plan_id)
-        other = runtime.record(
-            replace(
-                request(),
-                summary="Other",
-                scope={"service": "billing"},
-                idempotency_key=None,
-            )
-        )
-        assert other.accepted
+        # A stale earlier caller's commit of this plan lands and is reconciled,
+        # while this caller's own commit reports a conflict.
         result = original_commit(plan_id, **kwargs)
-        # A stale earlier caller's write landed and a third caller reconciled
-        # it, so the plan is committed with no attempt in flight.
-        store = workbench.plan_store
-        stored = store.get(pot_id="capture", plan_id=plan_id)
-        store.save(replace(stored, status="committed", commit_attempt_id=None))
-        return result
+        assert result.ok and result.status == "committed"
+        landed.append(result.mutation_id)
+        return replace(result, ok=False, status="conflict")
 
     workbench.commit = finished_elsewhere
-    runtime.record(request())
+    outcome = runtime.record(request())
     workbench.commit = original_commit
+    assert outcome.accepted and outcome.status == "duplicate"
+    assert outcome.metadata["mutation_id"] == landed[0]
     plans = workbench.plan_store.list(pot_id="capture")
     assert not any(
         ":attempt:" in str(p.original_payload.get("idempotency_key")) for p in plans

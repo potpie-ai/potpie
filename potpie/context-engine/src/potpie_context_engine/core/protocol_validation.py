@@ -10,6 +10,7 @@ import json
 import re
 from typing import Any
 
+from potpie_context_engine.core.graph_contract import entity_key_prefix
 from potpie_context_engine.core.protocols import (
     IDENTITY_PROPERTIES,
     PREFIXES,
@@ -36,7 +37,7 @@ def protocol_issues(request, claim_query=None) -> list[SemanticMutationValidatio
 
         protocol_op = any(
             ref is not None
-            and (ref.type in PREFIXES or ref.key.partition(":")[0] in labels)
+            and (ref.type in PREFIXES or entity_key_prefix(ref.key) in labels)
             for ref in (op.subject, op.object)
         )
         if protocol_op:
@@ -57,7 +58,7 @@ def protocol_issues(request, claim_query=None) -> list[SemanticMutationValidatio
         for ref in (op.subject, op.object):
             if ref is None:
                 continue
-            label = ref.type or labels.get(ref.key.partition(":")[0])
+            label = ref.type or labels.get(entity_key_prefix(ref.key) or "")
             if label not in PREFIXES:
                 continue
             if not re.fullmatch(PREFIXES[label] + r":[0-9a-f]{64}", ref.key):
