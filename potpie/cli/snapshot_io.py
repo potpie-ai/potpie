@@ -132,13 +132,13 @@ def _folder_replace_refusal(path: Path) -> str | None:
     if str(manifest.get("format_version", "")) != "2":
         return "its manifest.json is not a version-2 Potpie snapshot manifest"
     try:
-        snapshot_names = {
-            "manifest.json",
-            "README.md",
-            "resources",
+        data_names = {
             _manifest_filename(manifest, "entities", "entities.json"),
             _manifest_filename(manifest, "claims", "claims.json"),
         }
+        if data_names & {"manifest.json", "README.md", "resources"}:
+            raise SnapshotIOError("entities or claims reuses a reserved name")
+        snapshot_names = {"manifest.json", "README.md", "resources", *data_names}
         resources = manifest.get("resources", {"files": []})
         listed = resources.get("files") if isinstance(resources, Mapping) else None
         if not isinstance(listed, list):

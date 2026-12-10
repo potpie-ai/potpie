@@ -336,11 +336,17 @@ def test_overwrite_checks_snapshot_contents_and_manifest_fields(tmp_path: Path) 
     assert hidden.read_text(encoding="utf-8") == "keep"
     shutil.rmtree(hidden.parent)
 
-    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
-    manifest["entities"] = []
-    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    with pytest.raises(ValueError, match="not a valid Potpie snapshot manifest"):
-        write_snapshot(str(folder), payload, overwrite=True)
+    clean = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    for field, value in [
+        ("entities", []),
+        ("entities", "resources"),
+        ("claims", "resources"),
+    ]:
+        manifest = {**clean, field: value}
+        (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        with pytest.raises(ValueError, match="not a valid Potpie snapshot manifest"):
+            write_snapshot(str(folder), payload, overwrite=True)
+        assert (folder / "resources" / "guide" / "intro" / "0000.txt").is_file()
 
 
 def test_write_snapshot_refuses_the_filesystem_root() -> None:
