@@ -95,39 +95,13 @@ jobs:
 
   build-parsing:
     uses: ./.github/workflows/build_potpie_parsing.yml
-
-  build-falkordblite:
-    name: Build FalkorDB Lite (Linux ARM64, Python ${{ matrix.python }})
-    runs-on: ubuntu-24.04-arm
-    container:
-      image: python:${{ matrix.python }}-bookworm
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ["3.12", "3.13", "3.14"]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install native build prerequisites
-        run: |
-          apt-get update
-          apt-get install --yes --no-install-recommends build-essential ca-certificates \
-            patchelf binutils libssl-dev libgomp1
-          python -m pip install build
-      - name: Build repaired wheel from the source archive
-        run: |
-          python -m build --sdist --outdir dist/source scripts/packaging/falkordblite
-          python -m pip wheel --no-deps --wheel-dir dist/vendor dist/source/*.tar.gz
-          python scripts/distribution_manifest.py create dist --commit "$GITHUB_SHA"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-falkordblite-${{ matrix.python }}
-          path: dist/
-          if-no-files-found: error
+    with:
+      # No PR job installs the Intel macOS wheel; main and releases still build it.
+      skip-intel-macos: ${{ github.event_name == 'pull_request' }}
 
   artifact-smoke:
     name: Artifact smoke (${{ matrix.target }}, Python ${{ matrix.python }}, ${{ matrix.profile }})
-    needs: [build-distributions, build-parsing, build-falkordblite]
+    needs: [build-distributions, build-parsing]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -139,9 +113,6 @@ jobs:
           - {runner: windows-latest, target: windows-amd64, python: "3.13", profile: base}
           - {runner: macos-latest, target: macos-arm64, python: "3.13", profile: base}
           - {runner: ubuntu-latest, target: linux-x86_64, python: "3.13", profile: engine}
-          - {runner: ubuntu-latest, target: linux-x86_64, python: "3.12", profile: parsing}
-          - {runner: ubuntu-latest, target: linux-x86_64, python: "3.13", profile: parsing}
-          - {runner: ubuntu-latest, target: linux-x86_64, python: "3.14", profile: parsing}
     defaults:
       run:
         shell: bash
@@ -151,7 +122,6 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - uses: actions/download-artifact@v4
-        if: matrix.profile != 'parsing'
         with:
           name: dist-distributions
           path: artifacts/distributions
@@ -182,7 +152,7 @@ jobs:
 
   test-root:
     name: Root suite (installed artifacts, Python 3.13)
-    needs: [build-distributions, build-parsing, build-falkordblite]
+    needs: [build-distributions, build-parsing]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -225,7 +195,7 @@ jobs:
 
   test-context-engine:
     name: Engine suite (installed artifact, Python 3.13)
-    needs: [build-distributions, build-parsing, build-falkordblite]
+    needs: [build-distributions, build-parsing]
     runs-on: ubuntu-latest
     env:
       POTPIE_RELIABILITY_PROFILES: in_memory,embedded,falkordb_lite,falkordb,neo4j
@@ -327,7 +297,7 @@ jobs:
 
   test-parsing:
     name: Parsing Python and Rust suite (Python 3.13)
-    needs: [build-distributions, build-parsing, build-falkordblite]
+    needs: [build-distributions, build-parsing]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -351,7 +321,7 @@ jobs:
 
   test-windows:
     name: Windows product contracts (installed artifacts, Python 3.13)
-    needs: [build-distributions, build-parsing, build-falkordblite]
+    needs: [build-distributions, build-parsing]
     runs-on: windows-latest
     defaults:
       run:
@@ -381,7 +351,7 @@ jobs:
 
   test-native-arm-linux:
     name: Linux ARM64 acceptance (Python ${{ matrix.python }})
-    needs: [build-distributions, build-parsing, build-falkordblite]
+    needs: [build-distributions, build-parsing]
     runs-on: ubuntu-24.04-arm
     container:
       image: python:${{ matrix.python }}-bookworm
@@ -395,7 +365,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.12", "3.13", "3.14"]
+        # PRs cover 3.12 here, 3.13 in the suites and 3.14 on Windows ARM; main runs all three.
+        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12"]' || '["3.12", "3.13", "3.14"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -406,10 +377,6 @@ jobs:
         with:
           name: dist-parsing-linux-aarch64
           path: artifacts/parsing
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist-falkordblite-${{ matrix.python }}
-          path: artifacts/falkordblite
       - name: Install native runtime libraries
         run: |
           apt-get update
@@ -447,14 +414,15 @@ jobs:
 
   test-native-arm-windows:
     name: Windows ARM64 acceptance (Python ${{ matrix.python }})
-    needs: [build-distributions, build-parsing, build-falkordblite]
+    needs: [build-distributions, build-parsing]
     runs-on: windows-11-arm
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         # Later 3.12 security releases do not have a setup-python ARM64 binary.
-        python: ["3.12.10", "3.13", "3.14"]
+        # PRs cover 3.14 here (3.12 runs on Linux ARM); main runs all three.
+        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.14"]' || '["3.12.10", "3.13", "3.14"]') }}
     defaults:
       run:
         shell: bash

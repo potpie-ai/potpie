@@ -84,14 +84,31 @@ from potpie.runtime.resource_manager import (
     SelectionError,
 )
 from potpie.runtime.remote import HostConnection, connect
-from potpie.runtime.server import (
-    AuthenticatedDaemonCaller,
-    CanonicalDaemonRuntime,
-    EngineOperationHandler,
+from potpie.runtime.transport import (
+    HttpDaemonTransport,
+    RuntimeEndpoint,
     generate_bearer_token,
-    run_foreground,
 )
-from potpie.runtime.transport import HttpDaemonTransport, RuntimeEndpoint
+
+# The daemon server imports aiohttp, which clients never need, so its names
+# load on first use instead of with the package.
+_SERVER_EXPORTS = frozenset(
+    {
+        "AuthenticatedDaemonCaller",
+        "CanonicalDaemonRuntime",
+        "EngineOperationHandler",
+        "run_foreground",
+    }
+)
+
+
+def __getattr__(name: str) -> object:
+    if name in _SERVER_EXPORTS:
+        from potpie.runtime import server
+
+        return getattr(server, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "DAEMON_CONTROL_SAFETY",

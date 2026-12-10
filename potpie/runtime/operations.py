@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 from collections import abc
@@ -561,8 +562,13 @@ DAEMON_CONTROL_SAFETY: Mapping[DaemonControlOperation, SafetyClass] = MappingPro
 )
 
 
+@functools.cache
 def operation_catalog_fingerprint() -> str:
-    """Return a stable digest of protocol-visible operation semantics."""
+    """Return a stable digest of protocol-visible operation semantics.
+
+    The catalog is fixed once this module is imported, so one process computes
+    the digest once.
+    """
 
     records = [
         {

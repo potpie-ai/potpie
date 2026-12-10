@@ -17,8 +17,8 @@ from potpie_context_engine.adapters.outbound.graph.backends.embedded_backend imp
 from potpie_context_engine.adapters.outbound.graph.backends.in_memory_backend import (
     InMemoryGraphBackend,
 )
-from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-    LocalJsonGraphPlanStore,
+from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+    LocalSqliteGraphPlanStore,
 )
 from potpie_context_engine.adapters.outbound.resources import local_resource_store
 from potpie_context_engine.adapters.outbound.resources.index import (
@@ -62,7 +62,7 @@ class _Host:
         if reopen:
             if isinstance(self.backend, EmbeddedGraphBackend):
                 self.backend = EmbeddedGraphBackend(home=self.home)
-                self.plans = LocalJsonGraphPlanStore(home=self.home)
+                self.plans = LocalSqliteGraphPlanStore(home=self.home)
             if isinstance(self.store, LocalResourceStore):
                 self.store = LocalResourceStore(home=self.home)
         self.runtime = build_graph_runtime(
@@ -104,7 +104,7 @@ def host(tmp_path, request, graph_kind):
     plans = (
         InMemoryGraphPlanStore()
         if graph_kind == "memory"
-        else LocalJsonGraphPlanStore(home=tmp_path)
+        else LocalSqliteGraphPlanStore(home=tmp_path)
     )
     store = (
         InMemoryResourceStore()

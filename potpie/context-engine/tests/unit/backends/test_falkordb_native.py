@@ -36,7 +36,7 @@ def _client(monkeypatch, executable: str, module: str) -> None:
 def test_overlapping_distributions_fail_before_import_and_preserve_store(
     monkeypatch, tmp_path
 ) -> None:
-    versions = {"falkordblite": "0.10.0", "potpie-falkordblite": "0.10.0.post1"}
+    versions = {"falkordblite": "0.13.1", "potpie-falkordblite": "0.10.0.post1"}
     monkeypatch.setattr(
         falkordb_native.metadata,
         "distribution",
@@ -58,16 +58,15 @@ def test_overlapping_distributions_fail_before_import_and_preserve_store(
     with pytest.raises(GraphSubstrateUnavailable) as error:
         build_falkordb_graph(settings)
 
-    assert "Both falkordblite==0.10.0 and potpie-falkordblite==0.10.0.post1" in str(
+    assert "Both falkordblite==0.13.1 and potpie-falkordblite==0.10.0.post1" in str(
         error.value
     )
     action = error.value.recommended_next_action
-    assert "python -m pip uninstall falkordblite" in action
+    assert "python -m pip uninstall potpie-falkordblite" in action
     assert (
-        "python -m pip install --force-reinstall --no-deps "
-        "potpie-falkordblite==0.10.0.post1" in action
+        "python -m pip install --force-reinstall --no-deps falkordblite==0.13.1"
+        in action
     )
-    assert "same trusted index or --find-links wheel directory" in action
     assert store.read_bytes() == b"existing graph data"
 
 

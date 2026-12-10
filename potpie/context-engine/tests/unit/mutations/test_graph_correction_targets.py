@@ -10,8 +10,8 @@ from potpie_context_engine.adapters.outbound.graph.backends.embedded_backend imp
 from potpie_context_engine.adapters.outbound.graph.backends.in_memory_backend import (
     InMemoryGraphBackend,
 )
-from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-    LocalJsonGraphPlanStore,
+from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+    LocalSqliteGraphPlanStore,
 )
 
 
@@ -26,7 +26,7 @@ def graph(request, tmp_path):
         if request.param == "memory"
         else EmbeddedGraphBackend(home=tmp_path / "graph")
     )
-    store = LocalJsonGraphPlanStore(home=tmp_path / "plans")
+    store = LocalSqliteGraphPlanStore(home=tmp_path / "plans")
     return GraphWorkbenchService(backend=backend, plan_store=store), backend, store
 
 

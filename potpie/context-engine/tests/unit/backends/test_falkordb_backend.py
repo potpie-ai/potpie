@@ -189,6 +189,13 @@ def _record_repair_batches(monkeypatch) -> list:
     monkeypatch.setattr(
         falkordb_backend._FalkorDBMutation, "current_version", lambda self, pot_id: 0
     )
+    # Repair also runs the whole-pot integrity scan, which these fake graphs,
+    # built for the entity scan, cannot answer.
+    from potpie_context_engine.adapters.outbound.graph import falkordb_inventory
+
+    monkeypatch.setattr(
+        falkordb_inventory, "pot_integrity_issues", lambda graph, pot_id: ()
+    )
     return batches
 
 

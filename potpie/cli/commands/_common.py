@@ -599,11 +599,15 @@ def _actionable_handshake_error(error: object, *, pid: int) -> object:
     """Name the repair when the running daemon is from another Potpie version.
 
     Each release that adds an operation changes the catalog fingerprint, and a
-    daemon started by the previous install refuses the new CLI's handshake. The
-    daemon's own refusal only says the catalogs differ; say what to do.
+    daemon started by the previous install refuses the new CLI's handshake. A
+    daemon on an earlier protocol version refuses it too. The daemon's own
+    refusal only says what differs; say what to do.
     """
 
-    if getattr(error, "code", None) != "operation_catalog_mismatch":
+    if getattr(error, "code", None) not in {
+        "operation_catalog_mismatch",
+        "protocol_version_incompatible",
+    }:
         return error
     try:
         return replace(

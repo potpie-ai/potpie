@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -586,3 +587,154 @@ def test_server_aof_receipt_survives_restart():
     finally:
         graph.delete()
         database.connection.close()
+
+
+@pytest.mark.parametrize(
+    ("field", "owner"),
+    (("record_id", "entity"), ("uuid", "entity"), ("record_id", "claim")),
+)
+def test_new_entity_cannot_take_an_identity_owned_by_an_untouched_record(
+    graph, field, owner
+):
+    # Writes read only the records they touch, yet a new entity must still be
+    # refused an identity that another entity or claim in the pot owns.
+    store, seeded = backend(graph), batch()
+    store.mutation.compare_and_apply(
+        seeded,
+        expected_pot_id="p",
+        expected_version=0,
+        provenance_context=context(seeded),
+    )
+    query = (
+        "MATCH (e:Entity {group_id:'p',entity_key:'service:db'}) RETURN e.record_id"
+        if owner == "entity"
+        else "MATCH ()-[r:RELATES_TO {group_id:'p'}]->() RETURN r.record_id"
+    )
+    identity = graph.ro_query(query).result_set[0][0]
+    before = snapshot(graph)
+    plan = MutationBatch(
+        entity_upserts=[
+            EntityUpsert("service:new", ("Entity", "Service"), {field: identity})
+        ]
+    )
+    with pytest.raises(ValueError, match="physical identity is shared"):
+        store.mutation.apply(
+            plan,
+            expected_pot_id="p",
+            provenance_context=ProvenanceContext(mutation_id="collide"),
+        )
+    assert snapshot(graph) == before
+
+
+@pytest.mark.parametrize("owner", ("entity", "claim"))
+def test_new_entity_cannot_generate_an_identity_owned_by_an_untouched_record(
+    graph, owner
+):
+    # A generated identity is a uuid5 of the pot, mutation and key, so another
+    # record can already hold it as a supplied alias.
+    store, seeded = backend(graph), batch()
+    store.mutation.compare_and_apply(
+        seeded,
+        expected_pot_id="p",
+        expected_version=0,
+        provenance_context=context(seeded),
+    )
+    generated = str(
+        uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            json.dumps(["potpie:entity", "p", "collide", "service:new"]),
+        )
+    )
+    target = (
+        "MATCH (x:Entity {group_id:'p',entity_key:'service:db'})"
+        if owner == "entity"
+        else "MATCH ()-[x:RELATES_TO {group_id:'p'}]->()"
+    )
+    graph.query(f"{target} SET x.uuid = $id", {"id": generated})
+    before = snapshot(graph)
+    plan = MutationBatch(
+        entity_upserts=[EntityUpsert("service:new", ("Entity", "Service"), {})]
+    )
+    with pytest.raises(ValueError, match="physical identity is shared"):
+        store.mutation.apply(
+            plan,
+            expected_pot_id="p",
+            provenance_context=ProvenanceContext(mutation_id="collide"),
+        )
+    assert snapshot(graph) == before
+
+
+@pytest.mark.parametrize("owner", ("entity", "claim"))
+def test_new_claim_cannot_take_a_uuid_alias_owned_by_an_untouched_record(graph, owner):
+    # The owner keeps a different record_id, so only its uuid alias collides,
+    # and a claim-only batch reads neither the owner nor its scope.
+    store, seeded = backend(graph), batch()
+    store.mutation.compare_and_apply(
+        seeded,
+        expected_pot_id="p",
+        expected_version=0,
+        provenance_context=context(seeded),
+    )
+    plan = MutationBatch(
+        edge_upserts=[
+            EdgeUpsert(
+                "DEPENDS_ON",
+                "service:db",
+                "service:web",
+                {
+                    "claim_key": "reverse",
+                    "source_ref": "config",
+                    "truth": "source_observation",
+                },
+            )
+        ]
+    )
+    prepared = context(plan, "m2", version=1, query=store.claim_query)
+    identity = plan.edge_upserts[0].resolution.record_id
+    graph.query(
+        "MATCH (e:Entity {group_id:'p',entity_key:'service:db'}) SET e.uuid=$id"
+        if owner == "entity"
+        else "MATCH ()-[r:RELATES_TO {group_id:'p'}]->() SET r.uuid=$id",
+        params={"id": identity},
+    )
+    before = snapshot(graph)
+    with pytest.raises(ValueError, match="identity"):
+        store.mutation.compare_and_apply(
+            plan,
+            expected_pot_id="p",
+            expected_version=1,
+            provenance_context=prepared,
+        )
+    assert snapshot(graph) == before
+
+
+def test_upsert_refuses_an_existing_key_whose_node_lost_its_entity_label(graph):
+    store, seeded = backend(graph), batch()
+    store.mutation.compare_and_apply(
+        seeded,
+        expected_pot_id="p",
+        expected_version=0,
+        provenance_context=context(seeded),
+    )
+    graph.query(
+        "MATCH (e:Entity {group_id:'p',entity_key:'service:db'}) REMOVE e:Entity"
+    )
+    plan = MutationBatch(
+        entity_upserts=[
+            EntityUpsert("service:db", ("Entity", "Service"), {"description": "x"})
+        ]
+    )
+    with pytest.raises(ValueError, match="missing its Entity label"):
+        store.mutation.apply(
+            plan,
+            expected_pot_id="p",
+            provenance_context=ProvenanceContext(mutation_id="relabel"),
+        )
+    assert graph.ro_query(
+        "MATCH (e {group_id:'p',entity_key:'service:db'}) RETURN count(e)"
+    ).result_set == [[1]]
+    (finding,) = store.analytics.repair("p").findings
+    # Export reads only Entity-labeled nodes, so it cannot back this node up.
+    assert "leaves out entities without" in finding.recommended_next_action
+    exported = store.snapshot.export_data(pot_id="p")
+    assert "service:db" not in {entity["key"] for entity in exported["entities"]}

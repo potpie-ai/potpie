@@ -42,8 +42,7 @@ from potpie.runtime.controller import (
 from potpie.runtime.protocol import DaemonStatusResult
 from potpie.runtime.resource_manager import ResourceLifecycleError
 from potpie.runtime.ownership import RuntimeOwnershipLock
-from potpie.runtime.server import generate_bearer_token
-from potpie.runtime.transport import RuntimeEndpoint
+from potpie.runtime.transport import RuntimeEndpoint, generate_bearer_token
 from potpie_context_engine import Failure, Success
 from potpie.config.local_paths import default_home
 from potpie_context_engine.core.lifecycle import DONE, SKIPPED, SetupPlan, StepResult

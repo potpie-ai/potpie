@@ -1,7 +1,9 @@
 """SQLite BM25 and durable embedding cache, with exact cosine search in Qdrant.
 
-The service receives vectors, an index namespace, and pot/document identifiers. SQLite owns
-source text, point lifetimes and the retry log, so an unavailable service leaves
+Qdrant is embedded Qdrant Edge by default, or a service when
+``CONTEXT_ENGINE_QDRANT_URL`` is set; both implement ``QdrantStore``. The store
+receives vectors, an index namespace, and pot/document identifiers. SQLite owns
+source text, point lifetimes and the retry log, so an unavailable store leaves
 lexical retrieval usable and publication resumes without re-embedding.
 """
 
@@ -22,8 +24,11 @@ from potpie_context_engine.core.ports.resource_index import (
     IndexCapabilities,
     ResourceIndexStatus,
 )
+from potpie_context_engine.core.search_profile import annotate, statement
 from . import qdrant_sync as sync
-from .qdrant_http import QdrantError, QdrantHttp
+from .qdrant_embedded import QdrantEmbedded
+from .qdrant_http import QdrantHttp
+from .qdrant_store import QdrantError, QdrantStore
 from .sqlite_fts import (
     ArmMatch,
     SqliteFtsResourceIndex,
@@ -49,15 +54,16 @@ class _EmbeddingBatch:
 @dataclass(slots=True)
 class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
     profile: str = "qdrant_hybrid"
-    qdrant_url: str = field(
-        default_factory=lambda: os.getenv(
-            "CONTEXT_ENGINE_QDRANT_URL", "http://127.0.0.1:6333"
+    qdrant_url: str | None = field(
+        default_factory=lambda: (
+            (os.getenv("CONTEXT_ENGINE_QDRANT_URL") or "").strip() or None
         )
     )
+    """A Qdrant service URL; ``None`` stores vectors in embedded Qdrant Edge."""
     qdrant_api_key: str | None = field(
         default_factory=lambda: os.getenv("CONTEXT_ENGINE_QDRANT_API_KEY"), repr=False
     )
-    transport: Any = field(default=None, repr=False)
+    transport: QdrantStore | None = field(default=None, repr=False)
     _namespace: str = field(default="", init=False, repr=False)
     _health_error: str | None = field(
         default="Qdrant has not been checked", init=False, repr=False
@@ -91,20 +97,31 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             return False
         with self._lock:
             return bool(
-                conn.execute(
-                    "SELECT EXISTS(SELECT 1 FROM qdrant_points) OR "
-                    "EXISTS(SELECT 1 FROM qdrant_deletes WHERE completed=0)"
-                ).fetchone()[0]
+                conn.execute("SELECT EXISTS(SELECT 1 FROM qdrant_points)").fetchone()[0]
+            ) or bool(
+                sync.pending_delete_count(
+                    conn, destination=self.destination, pot_id=None
+                )
             )
+
+    @property
+    def destination(self) -> str:
+        """The active store: ``embedded`` or the service URL."""
+        return self.qdrant_url.rstrip("/") if self.qdrant_url else sync.EMBEDDED
 
     @property
     def collection(self) -> str:
         name, dimensions = self._embedder_identity()
-        return sync.collection_name(self._namespace, name or "none", dimensions or 0)
+        return sync.collection_name(
+            self._namespace, name or "none", dimensions or 0, self.destination
+        )
 
-    def _client(self) -> Any:
+    def _client(self) -> QdrantStore:
         if self.transport is None:
-            self.transport = QdrantHttp(self.qdrant_url, self.qdrant_api_key)
+            if self.qdrant_url:
+                self.transport = QdrantHttp(self.qdrant_url, self.qdrant_api_key)
+            else:
+                self.transport = QdrantEmbedded(self.home / "index" / "qdrant")
             self._owns_transport = True
         return self.transport
 
@@ -168,7 +185,8 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
         )
 
     def search(self, **kwargs: Any) -> Any:
-        self._vector_error()
+        if self._vector_error():
+            annotate(fallback_reason="vector_unavailable")
         conn = self._try_connect()
         if conn is None:
             return SqliteFtsResourceIndex.search(self, **kwargs)
@@ -219,36 +237,49 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                 or not all(math.isfinite(v) for v in vector)
                 or not any(vector)
             ):
+                annotate(fallback_reason="invalid_embedding")
                 return {}
         except Exception:  # A model error must not prevent lexical retrieval.
+            annotate(fallback_reason="embedding_error")
             self._failed(QdrantError("resource query embedding failed"))
             return {}
-        must = [
-            {"key": "namespace", "match": {"value": self._namespace}},
-            {"key": "pot_id", "match": {"value": pot_id}},
-        ]
+        match = {"namespace": self._namespace, "pot_id": pot_id}
         if doc:
-            must.append({"key": "doc", "match": {"value": doc}})
+            match["doc"] = doc
         # Every point we ever sent remains represented by current state or a
         # retained tombstone, including acknowledged deletes. This gives pagination a
         # finite upper bound without letting stale top hits hide live matches.
-        max_points = conn.execute(
+        max_points = self._search_rows(
+            conn,
+            "point_count",
             "SELECT (SELECT COUNT(*) FROM qdrant_points WHERE collection=? AND pot_id=?)"
             "+(SELECT COUNT(*) FROM qdrant_deletes WHERE collection=? AND pot_id=?)",
             (self.collection, pot_id, self.collection, pot_id),
-        ).fetchone()[0]
+        )[0][0]
         best: dict[int, ArmMatch] = {}
         page_size = max(64, limit * 4)
         offset = 0
         try:
             while offset < max_points and len(best) < limit:
-                hits = self._client().query(
-                    self.collection, vector, {"must": must}, page_size, offset
-                )
+                with statement(
+                    "qdrant",
+                    "vector_page",
+                    "POST /collections/{collection}/points/query",
+                    limit=page_size,
+                    offset=offset,
+                    doc_filter=bool(doc),
+                ) as span:
+                    hits = self._client().query(
+                        self.collection, vector, match, page_size, offset
+                    )
+                    if span:
+                        span.set_attribute("rows_returned", len(hits))
                 if not hits:
                     break
                 for hit in hits:
-                    row = conn.execute(
+                    rows = self._search_rows(
+                        conn,
+                        "resolve_point",
                         "SELECT w.*,c.text AS body FROM qdrant_points p "
                         "JOIN windows w ON w.id=p.window_id JOIN chunks c ON c.id=w.chunk_id "
                         "WHERE p.point_id=? AND p.collection=? AND p.synced=1 "
@@ -260,13 +291,14 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                             pot_id,
                             *self._embedder_identity(),
                         ),
-                    ).fetchone()
-                    if row is None:
+                    )
+                    if not rows:
                         # A timed-out upsert may complete after a deletion ACK.
                         # Retained identities keep paging complete and let a
                         # later sighting durably request another delete.
                         self._stale_point_ids.add(str(hit["id"]))
                         continue
+                    row = rows[0]
                     if doc and row["doc"] != doc:
                         continue
                     chunk_id = int(row["chunk_id"])
@@ -289,6 +321,7 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                 if len(hits) < page_size:
                     break
         except QdrantError as exc:
+            annotate(fallback_reason="vector_query_error")
             self._failed(exc)
             return {}
         return best
@@ -392,19 +425,26 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
         if self.embedder is None:
             # Removing a document must remove its remote projection even after
             # embedding has been disabled. No health probe/collection creation is
-            # necessary: each durable tombstone already names its collection.
+            # necessary: each durable tombstone already names its collection and,
+            # through it, the store that must confirm the removal.
             error = None
             if conn is not None and budget > 0:
                 try:
                     with self._lock:
                         processed += sync.delete_pending(
-                            conn, self._client(), pot_id=pot_id, size=budget
+                            conn,
+                            self._client(),
+                            destination=self.destination,
+                            pot_id=pot_id,
+                            size=budget,
                         )
                 except QdrantError as exc:
                     error = self._failed(exc)
+            remaining = self.pending_count(pot_id=pot_id)
+            self._compact(processed, remaining, error)
             return DrainReport(
                 profile=self.profile,
-                remaining=self.pending_count(pot_id=pot_id),
+                remaining=remaining,
                 elapsed_ms=int((time.monotonic() - started) * 1000),
                 detail=error,
                 processed=processed,
@@ -417,7 +457,11 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                 # starve embedding or make a pass run indefinitely.
                 with self._lock:
                     processed += sync.delete_pending(
-                        conn, self._client(), pot_id=pot_id, size=budget
+                        conn,
+                        self._client(),
+                        destination=self.destination,
+                        pot_id=pot_id,
+                        size=budget,
                     )
                 attempted = after_id = 0
                 while attempted < budget:
@@ -449,6 +493,7 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                         sync.prepare_points(
                             conn,
                             collection=self.collection,
+                            destination=self.destination,
                             model=name,
                             dimensions=dimensions,
                             pot_id=pot_id,
@@ -470,15 +515,32 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                     processed += count
             except QdrantError as exc:
                 error = self._failed(exc)
+        remaining = self.pending_count(pot_id=pot_id)
+        self._compact(processed, remaining, error)
         return DrainReport(
             profile=self.profile,
             embedded=embedded,
-            remaining=self.pending_count(pot_id=pot_id),
+            remaining=remaining,
             batches=batches,
             elapsed_ms=int((time.monotonic() - started) * 1000),
             detail=error,
             processed=processed,
         )
+
+    def _compact(self, processed: int, remaining: int, error: str | None) -> None:
+        """Compact the vector store once a pass's writes have settled.
+
+        Only after a pass that did work and left nothing pending, so a large
+        import compacts once at its end instead of after every budget. A
+        compaction failure leaves vectors searchable, so it is logged, not
+        reported as unavailability.
+        """
+        if not processed or remaining or error:
+            return
+        try:
+            self._client().optimize()
+        except QdrantError as exc:
+            logger.warning("resource vector store compaction failed: %s", exc)
 
     def index_document(self, **kwargs: Any) -> Any:
         report = SqliteFtsResourceIndex.index_document(self, **kwargs)
@@ -501,14 +563,15 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             return 0
         with self._lock:
             if self.embedder is None:
-                return int(
-                    conn.execute(
-                        "SELECT COUNT(*) FROM qdrant_deletes WHERE completed=0"
-                        + (" AND pot_id=?" if pot_id else ""),
-                        (pot_id,) if pot_id else (),
-                    ).fetchone()[0]
+                return sync.pending_delete_count(
+                    conn, destination=self.destination, pot_id=pot_id
                 )
-            return sync.pending_count(conn, collection=self.collection, pot_id=pot_id)
+            return sync.pending_count(
+                conn,
+                collection=self.collection,
+                destination=self.destination,
+                pot_id=pot_id,
+            )
 
     def status(self, *, pot_id: str | None = None) -> ResourceIndexStatus:
         report = SqliteFtsResourceIndex.status(self, pot_id=pot_id)

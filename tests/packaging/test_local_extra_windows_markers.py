@@ -1,4 +1,4 @@
-"""The ``local`` extra installs on Windows, where FalkorDBLite has no build."""
+"""The ``local`` extra installs on Windows and Intel macOS, where FalkorDBLite has no build."""
 
 from __future__ import annotations
 
@@ -48,13 +48,15 @@ def test_windows_installs_ladybug_and_keeps_the_server_client() -> None:
 
 
 @pytest.mark.parametrize(
-    ("sys_platform", "platform_system"),
-    [("linux", "Linux"), ("darwin", "Darwin")],
+    ("sys_platform", "platform_system", "machine"),
+    [("linux", "Linux", "x86_64"), ("darwin", "Darwin", "arm64")],
 )
 def test_other_platforms_install_the_embedded_store(
-    sys_platform: str, platform_system: str
+    sys_platform: str, platform_system: str, machine: str
 ) -> None:
-    installed = _local_extra_installs(_environment(sys_platform, platform_system))
+    installed = _local_extra_installs(
+        _environment(sys_platform, platform_system, machine)
+    )
 
     assert {"falkordblite", "redis", "hiredis", "falkordb"} <= installed
     assert "potpie-falkordblite" not in installed
@@ -62,20 +64,25 @@ def test_other_platforms_install_the_embedded_store(
 
 
 @pytest.mark.parametrize("machine", ["aarch64", "arm64", "ARM64"])
-def test_linux_arm_installs_only_the_corrected_native_distribution(
-    machine: str,
-) -> None:
+def test_linux_arm_installs_the_upstream_native_store(machine: str) -> None:
     installed = _local_extra_installs(_environment("linux", "Linux", machine))
 
-    assert {"potpie-falkordblite", "falkordb", "redis", "hiredis"} <= installed
-    assert {"falkordblite", "ladybug"}.isdisjoint(installed)
+    assert {"falkordblite", "falkordb", "redis", "hiredis"} <= installed
+    assert {"potpie-falkordblite", "ladybug"}.isdisjoint(installed)
 
 
 def test_macos_arm_keeps_upstream_native_store() -> None:
     installed = _local_extra_installs(_environment("darwin", "Darwin", "arm64"))
 
     assert "falkordblite" in installed
-    assert "potpie-falkordblite" not in installed
+    assert {"potpie-falkordblite", "ladybug"}.isdisjoint(installed)
+
+
+def test_intel_macos_installs_ladybug_instead_of_falkordblite() -> None:
+    installed = _local_extra_installs(_environment("darwin", "Darwin", "x86_64"))
+
+    assert {"ladybug", "falkordb"} <= installed
+    assert {"falkordblite", "potpie-falkordblite"}.isdisjoint(installed)
 
 
 @pytest.mark.parametrize("version", ["3.12", "3.13", "3.14"])

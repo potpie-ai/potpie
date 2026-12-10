@@ -2557,10 +2557,28 @@ def graph_repair(
                 confirmation=confirmation,
             )
         )
+        result = {"targets": list(report.targets), "repaired": dict(report.repaired)}
+        if report.findings:
+            # Whole-pot integrity issues, which writes no longer check, land here.
+            result["findings"] = [
+                {
+                    "target": finding.target,
+                    "count": finding.count,
+                    "samples": list(finding.samples),
+                    "detail": finding.detail,
+                    "recommended_next_action": finding.recommended_next_action,
+                }
+                for finding in report.findings
+            ]
         _emit_graph_result(
             ctx,
-            {"targets": list(report.targets), "repaired": dict(report.repaired)},
-            human=report.detail or f"repaired {dict(report.repaired)}",
+            result,
+            human=(report.detail or f"repaired {dict(report.repaired)}")
+            + "".join(
+                f"\n{finding.target}: {finding.recommended_next_action}"
+                for finding in report.findings
+                if finding.recommended_next_action
+            ),
         )
 
 

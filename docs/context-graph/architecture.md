@@ -341,7 +341,7 @@ ports.
 | `apply_plan.py` | `apply_mutation_batch` — the **single async write door** (high-level below; full flow in [writing.md](./writing.md)). |
 | `writer_port.py` | `GraphWriterPort` — the narrow async mutation surface (`ensure_indexes`, 4 verbs, `reset_pot`), implemented by `Neo4jGraphWriter` and `FalkorDBGraphWriter`. Storage-internal; services depend on `GraphBackend`/`GraphMutationPort`, not this. |
 | `in_memory_reader.py` | `InMemoryClaimQueryStore` — full filter semantics; `match_mode` = `vector` (embedder cosine over `fact_embedding`) or `lexical` (token overlap). |
-| `plan_stores/local_json.py`, `inbox_stores/local_json.py` | JSON workbench stores (plans, inbox) under the Potpie home. |
+| `plan_stores/local_sqlite.py`, `inbox_stores/local_json.py` | Workbench stores under the Potpie home: plans in SQLite, the inbox in JSON. |
 
 `FalkorDBGraphProvider` memoizes **one** graph handle so the Falkor reader and
 writer share a single embedded instance.
@@ -442,13 +442,15 @@ limits        import 64 MiB of UTF-8 per call; get at most 128 ids per call
   `CONTEXT_ENGINE_RESOURCE_INDEX` takes precedence over the `resource_index`
   config key. Import writes lexical rows inline. SQLite retains text, cached
   embeddings and a durable queue of Qdrant updates and deletions; vectors drain
-  in the background in the daemon or an in-process engine host. Qdrant stores
+  in the background in the daemon or an in-process engine host. Qdrant runs
+  embedded (Qdrant Edge, one owning process per home) unless
+  `CONTEXT_ENGINE_QDRANT_URL` names a service. Qdrant stores
   vectors and pot/document routing identifiers, including document slugs;
   resource text remains in SQLite. If Qdrant is
   unavailable, retrieval remains lexical and reports a reason. The worker
   retries failures with a five-second backoff and resumes pending publication
   from cached embeddings, without re-embedding them. See the
-  [Qdrant service setup](../getting-started/installation.md#step-2-start-qdrant-for-resource-semantic-search).
+  [Qdrant setup](../getting-started/installation.md#resource-semantic-search).
   Similarity bands are calibrated for
   `all-MiniLM-L6-v2` only: other embedders get rank-and-coverage relevance and
   refuse an explicit passage `--query-threshold`.

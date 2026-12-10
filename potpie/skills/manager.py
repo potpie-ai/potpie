@@ -48,7 +48,8 @@ def validate_skill_source(source: str) -> None:
             f"or an https URL."
         )
     scheme = urlsplit(text).scheme.lower()
-    if scheme:
+    # ``urlsplit`` reads a Windows drive letter (``C:\skills``) as a scheme.
+    if scheme and not Path(text).drive:
         if scheme not in _FETCHABLE_SCHEMES:
             raise ValueError(
                 f"Cannot fetch a skill over '{scheme}'. "

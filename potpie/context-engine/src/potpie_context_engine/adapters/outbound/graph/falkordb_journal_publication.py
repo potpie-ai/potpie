@@ -68,8 +68,8 @@ def publish_query(
                 }
             )
             clauses.append(
-                f"CALL {{ WITH v MATCH (a:Entity {{group_id:$pot,record_id:$src{i}}}) "
-                f"MATCH (b:Entity {{group_id:$pot,record_id:$dst{i}}}) "
+                f"CALL {{ WITH v MATCH (a:Entity {{group_id:$pot,record_id:$src{i}}}), "
+                f"(b:Entity {{group_id:$pot,record_id:$dst{i}}}) "
                 f"MERGE (a)-[r:RELATES_TO {{group_id:$pot,record_id:$rid{i}}}]->(b) SET r=$props{i} "
                 + (
                     f"SET r.fact_embedding=vecf32($vector{i}) "

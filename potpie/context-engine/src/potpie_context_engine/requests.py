@@ -50,6 +50,9 @@ class SearchRequest(EngineRequest):
     intent: str | None = None
     """Narrow the lookup to one intent's families; unset lets Potpie infer it."""
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    profile: bool = False
+    profile_plan: int | None = None
+    """One-based retrieval statement to diagnose. Implies profile."""
 
 
 @dataclass(frozen=True, slots=True)

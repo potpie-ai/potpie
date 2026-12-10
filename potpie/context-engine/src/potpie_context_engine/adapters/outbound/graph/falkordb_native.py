@@ -19,10 +19,11 @@ from potpie_context_engine.core.errors import GraphSubstrateUnavailable
 def validate_falkordb_lite_installation() -> None:
     """Reject two distributions owning ``redislite`` before importing either.
 
-    Pip treats the upstream and corrected distributions as different projects,
-    although their files overlap. A later uninstall could remove the active
-    driver's files, so require an explicit clean replacement of the upstream
-    distribution instead of accepting whichever files were installed last.
+    Pip treats upstream FalkorDBLite and the retired ``potpie-falkordblite``
+    fork as different projects, although their files overlap. A later uninstall
+    could remove the active driver's files, so require removing the fork and
+    reinstalling upstream instead of accepting whichever files were installed
+    last.
     """
     if platform.system() != "Linux":
         return
@@ -32,18 +33,17 @@ def validate_falkordb_lite_installation() -> None:
     except metadata.PackageNotFoundError:
         return
 
-    corrected_pin = f"potpie-falkordblite=={corrected.version}"
+    upstream_pin = f"falkordblite=={upstream.version}"
     raise GraphSubstrateUnavailable(
-        f"Both falkordblite=={upstream.version} and {corrected_pin} are "
+        f"Both {upstream_pin} and potpie-falkordblite=={corrected.version} are "
         "installed and own the same redislite files. The graph store was "
         "not opened.",
         recommended_next_action=(
             "Using the Python environment that runs Potpie, run "
-            "`python -m pip uninstall falkordblite`, then "
-            f"`python -m pip install --force-reinstall --no-deps {corrected_pin}` "
-            "with the same trusted index or --find-links wheel directory used "
-            "for the corrected package. Complete the reinstall before starting "
-            "Potpie again; keep the existing graph files."
+            "`python -m pip uninstall potpie-falkordblite`, then "
+            f"`python -m pip install --force-reinstall --no-deps {upstream_pin}`. "
+            "Complete the reinstall before starting Potpie again; keep the "
+            "existing graph files."
         ),
     )
 

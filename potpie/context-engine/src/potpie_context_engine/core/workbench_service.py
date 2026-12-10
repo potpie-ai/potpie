@@ -103,6 +103,7 @@ from .mutation_state import (
     _subgraph_versions,
     _unsupported_from_exception,
 )
+from .mutation_execution import MutationPersistenceError
 from .mutation_execution import request_fingerprint as _request_fingerprint  # noqa: F401
 from .mutation_verification import _verify_ingestion_commit as _verify_prepared_commit
 
@@ -371,6 +372,14 @@ class GraphWorkbenchService(GraphCommitSurface):
                 "Review findings, then use graph propose/commit for semantic "
                 "fact corrections or graph inbox add for uncertain work."
             )
+        try:
+            versions = _subgraph_versions(self.backend, pot_id)
+        except MutationPersistenceError:
+            # The integrity report diagnoses an unreadable revision; return
+            # its findings instead of failing on the same revision.
+            if clean_report != "integrity":
+                raise
+            versions = {}
         return GraphQualityResult(
             ok=True,
             pot_id=pot_id,
@@ -382,7 +391,7 @@ class GraphWorkbenchService(GraphCommitSurface):
             unsupported=unsupported,
             detail=detail,
             recommended_next_action=recommended,
-            subgraph_versions=_subgraph_versions(self.backend, pot_id),
+            subgraph_versions=versions,
         )
 
     def inbox_add(
@@ -1064,6 +1073,7 @@ def _normalize_quality_report(report: str | None) -> str:
     clean = aliases.get(clean, clean)
     allowed = {
         "summary",
+        "integrity",
         "duplicate-candidates",
         "stale-facts",
         "conflicting-claims",
@@ -1110,6 +1120,8 @@ def _quality_deep_report(
     dict[str, Any],
     tuple[Mapping[str, Any], ...],
 ]:
+    if report == "integrity":
+        return _quality_integrity(backend, pot_id=pot_id)
     if report == "duplicate-candidates":
         return _quality_duplicate_candidates(
             backend,
@@ -1269,6 +1281,33 @@ def _quality_severity_counts(
     for finding in findings:
         counts[finding.severity] = counts.get(finding.severity, 0) + 1
     return counts
+
+
+def _quality_integrity(
+    backend: GraphBackend, *, pot_id: str
+) -> tuple[
+    tuple[GraphQualityFinding, ...], dict[str, Any], tuple[Mapping[str, Any], ...]
+]:
+    """Whole-pot checks that writes no longer run on every write."""
+    integrity = getattr(backend.analytics, "integrity", None)
+    issues = integrity(pot_id) if callable(integrity) else None
+    if issues is None:
+        unsupported = {
+            "name": "analytics.integrity",
+            "reason": "not_implemented",
+            "detail": "this backend checks its whole pot on every write",
+        }
+        return (), {"issues": 0}, (unsupported,)
+    findings = tuple(
+        GraphQualityFinding(
+            finding_id=f"integrity:{index}",
+            kind="pot_integrity",
+            severity="error",
+            summary=issue,
+        )
+        for index, issue in enumerate(issues)
+    )
+    return findings, {"issues": len(findings)}, ()
 
 
 def _quality_analytics_call(

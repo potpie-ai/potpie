@@ -65,14 +65,14 @@ def test_full_read_keeps_order_types_evidence_and_compact_followup(runtime):
 def test_default_resolve_adds_no_protocol_calls_or_payload(tmp_path, monkeypatch):
     from potpie_context_engine.core.runtime import build_graph_runtime
 
-    from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-        LocalJsonGraphPlanStore,
+    from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+        LocalSqliteGraphPlanStore,
     )
 
     backend = InMemoryGraphBackend()
     enabled = seeded_runtime(tmp_path, backend)
     disabled = build_graph_runtime(
-        backend=backend, plan_store=LocalJsonGraphPlanStore(home=tmp_path / "base")
+        backend=backend, plan_store=LocalSqliteGraphPlanStore(home=tmp_path / "base")
     )
     calls = []
     find_claims = backend.claim_query.find_claims
