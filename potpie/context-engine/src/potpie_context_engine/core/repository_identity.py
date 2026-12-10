@@ -23,8 +23,19 @@ def github_scope_name(scope: str) -> str | None:
     return match[1] if match else None
 
 
+# Ports a remote URL implies, so ``https://host:443/o/r`` is ``host/o/r``.
+_DEFAULT_PORTS = {"http": 80, "https": 443, "ssh": 22, "git+ssh": 22, "git": 9418}
+# scp-like ``user@host:path`` (``git@``, ``org-123@`` and so on).
+_SCP_REMOTE = re.compile(r"[^@/:\s]+@(?P<host>[^@/:\s]+):(?P<path>.+)")
+
+
 def normalize_repo_ref(value: str) -> str | None:
-    """Collapse a git remote to a comparable ``host/owner/repo`` spelling."""
+    """Collapse a git remote to a comparable ``host/owner/repo`` spelling.
+
+    Userinfo never reaches the result: a URL drops it, and any other spelling
+    that carries it before the path is not a repository identity (``None``),
+    because the key is persisted and sent to hosts.
+    """
     raw = (value or "").strip()
     if not raw:
         return None
@@ -33,9 +44,6 @@ def normalize_repo_ref(value: str) -> str | None:
     raw = raw.rstrip("/")
     if raw.endswith(".git"):
         raw = raw[:-4]
-    if raw.startswith("git@") and ":" in raw:
-        host, path = raw[4:].split(":", 1)
-        return f"{host}/{path}".strip("/").lower()
     if "://" in raw:
         parsed = urlparse(raw)
         host = parsed.hostname or ""
@@ -43,10 +51,14 @@ def normalize_repo_ref(value: str) -> str | None:
             port = parsed.port
         except ValueError:
             port = None
-        if port:
+        if port and port != _DEFAULT_PORTS.get(parsed.scheme.lower()):
             host = f"{host}:{port}"
-        if host and parsed.path:
-            return f"{host}/{parsed.path.strip('/')}".lower()
+        path = parsed.path.strip("/")
+        return f"{host}/{path}".lower() if host and path else None
+    if scp := _SCP_REMOTE.fullmatch(raw):
+        return f"{scp['host']}/{scp['path'].strip('/')}".lower()
+    if "@" in raw.split("/", 1)[0]:
+        return None
     return raw.strip("/").lower()
 
 

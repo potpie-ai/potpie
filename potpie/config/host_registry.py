@@ -255,15 +255,23 @@ def selected_origin() -> str:
 def current_origin() -> str:
     """The origin this invocation targets, after the unconfigured degrade.
 
-    Only the persisted pointer degrades. An override is a target, and targeting
-    fails loud: ``--host managed`` is refused at the CLI door when nothing is
-    configured, rather than quietly running against the local graph.
+    Only the persisted pointer degrades, and only while no managed host is
+    configured at all (``host clear``). A managed host that is configured but
+    unusable, such as an invalid ``POTPIE_MANAGED_URL``, keeps the managed
+    origin so the command fails with the registry's problem: answering from
+    the local graph would send writes and resets to a graph nobody chose.
+    An override is a target, and targeting fails loud: ``--host managed`` is
+    refused at the CLI door when nothing is configured.
     """
     override = _current["origin"]
     if override in ORIGINS:
         return str(override)
     persisted = persisted_origin()
-    if persisted == MANAGED and managed_endpoint() is None:
+    if (
+        persisted == MANAGED
+        and managed_endpoint() is None
+        and managed_endpoint_problem() is None
+    ):
         return LOCAL
     return persisted
 

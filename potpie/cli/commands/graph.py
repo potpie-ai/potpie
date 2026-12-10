@@ -595,7 +595,7 @@ def graph_catalog(
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         result = run_engine_operation(
-            get_engine_client(pot).catalog(
+            get_engine_client(pot_id).catalog(
                 EngineCatalogRequest(task=task, subgraph=subgraph)
             )
         )
@@ -736,7 +736,7 @@ def graph_read(
             requested_limit=limit,
         )
         result = run_engine_operation(
-            get_engine_client(pot).read(
+            get_engine_client(pot_id).read(
                 EngineReadRequest(
                     subgraph=subgraph,
                     view=view,
@@ -839,7 +839,7 @@ def timeline_recent(
             requested_limit=limit,
         )
         result = run_engine_operation(
-            get_engine_client(pot).read(
+            get_engine_client(pot_id).read(
                 EngineReadRequest(
                     subgraph="recent_changes",
                     view="timeline",
@@ -912,14 +912,14 @@ def graph_search_entities(
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         type_, predicate, subgraph = _canonical_search_vocabulary(
-            pot,
+            pot_id,
             type_=type_,
             predicate=predicate,
             subgraph=subgraph,
             adjustments=adjustments,
         )
         result = run_engine_operation(
-            get_engine_client(pot).search_entities(
+            get_engine_client(pot_id).search_entities(
                 EngineSearchEntitiesRequest(
                     query=effective_query,
                     type=type_,
@@ -1382,7 +1382,7 @@ def graph_nudge(
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         result = run_engine_operation(
-            get_engine_client(pot).nudge(
+            get_engine_client(pot_id).nudge(
                 EngineNudgeRequest(
                     event=event,
                     session_id=session,
@@ -1411,7 +1411,7 @@ def graph_status(pot: str = typer.Option(None, "--pot")) -> None:
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         dp = run_engine_operation(
-            get_engine_client(pot).data_plane_status(EngineDataPlaneStatusRequest())
+            get_engine_client(pot_id).data_plane_status(EngineDataPlaneStatusRequest())
         )
         versions = {"_global": int(dict(dp.counts).get("claims", 0))}
         ctx.set_subgraph_versions(versions)
@@ -1551,7 +1551,7 @@ def graph_neighborhood(
         ctx.set_pot_id(pot_id)
         predicates = _parse_predicates(predicate)
         sl = run_engine_operation(
-            get_engine_client(pot).neighborhood(
+            get_engine_client(pot_id).neighborhood(
                 EngineNeighborhoodRequest(
                     entity_key=entity,
                     depth=depth,
@@ -1639,7 +1639,7 @@ def graph_propose(
         ctx.set_pot_id(pot_id)
         payload = _load_json(file)
         result = run_engine_operation(
-            get_engine_client(pot).propose(
+            get_engine_client(pot_id).propose(
                 EngineProposeRequest(
                     mutation=_context_bound_mutation(payload),
                     ttl_seconds=_parse_ttl_seconds(ttl),
@@ -1690,7 +1690,7 @@ def graph_commit(
         quoted_plan = shlex.quote(plan_id)
         quoted_pot = shlex.quote(pot_id)
         result = commit_with_recovery(
-            get_engine_client(pot),
+            get_engine_client(pot_id),
             plan_id=plan_id,
             pot_id=pot_id,
             approved_by=approved_by,
@@ -1834,7 +1834,7 @@ def graph_bulk_apply(
             start_chunk=start_chunk,
             manifest=manifest,
         )
-        client = get_engine_client(pot)
+        client = get_engine_client(pot_id)
         ok = True
 
         for chunk in chunks:
@@ -1982,7 +1982,7 @@ def graph_history(
         bounds = _resolve_time_bounds(since=since, until=until, window=None)
         since_dt, until_dt = bounds.since, bounds.until
         result = run_engine_operation(
-            get_engine_client(pot).history(
+            get_engine_client(pot_id).history(
                 EngineHistoryRequest(
                     entity_key=entity,
                     claim_key=claim,
@@ -2018,7 +2018,7 @@ def graph_inbox_add(
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         result = run_engine_operation(
-            get_engine_client(pot).inbox_add(
+            get_engine_client(pot_id).inbox_add(
                 EngineInboxAddRequest(
                     summary=summary,
                     details=details,
@@ -2050,7 +2050,7 @@ def graph_inbox_list(
         bounds = _resolve_time_bounds(since=since, until=until, window=None)
         since_dt, until_dt = bounds.since, bounds.until
         result = run_engine_operation(
-            get_engine_client(pot).inbox_list(
+            get_engine_client(pot_id).inbox_list(
                 EngineInboxListRequest(
                     status=tuple(status or ()),
                     claimed_by=claimed_by,
@@ -2077,7 +2077,9 @@ def graph_inbox_show(
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         result = run_engine_operation(
-            get_engine_client(pot).inbox_show(EngineInboxShowRequest(item_id=item_id))
+            get_engine_client(pot_id).inbox_show(
+                EngineInboxShowRequest(item_id=item_id)
+            )
         )
         _emit_inbox_result(ctx, result)
 
@@ -2095,7 +2097,7 @@ def graph_inbox_claim(
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         result = run_engine_operation(
-            get_engine_client(pot).inbox_claim(
+            get_engine_client(pot_id).inbox_claim(
                 EngineInboxClaimRequest(item_id=item_id, claimed_by=claimed_by)
             )
         )
@@ -2117,7 +2119,7 @@ def graph_inbox_mark_applied(
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         result = run_engine_operation(
-            get_engine_client(pot).inbox_mark_applied(
+            get_engine_client(pot_id).inbox_mark_applied(
                 EngineInboxMarkAppliedRequest(
                     item_id=item_id,
                     closed_by=closed_by,
@@ -2143,7 +2145,7 @@ def graph_inbox_mark_rejected(
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         result = run_engine_operation(
-            get_engine_client(pot).inbox_mark_rejected(
+            get_engine_client(pot_id).inbox_mark_rejected(
                 EngineInboxMarkRejectedRequest(
                     item_id=item_id,
                     closed_by=closed_by,
@@ -2170,7 +2172,7 @@ def graph_inbox_close(
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         result = run_engine_operation(
-            get_engine_client(pot).inbox_close(
+            get_engine_client(pot_id).inbox_close(
                 EngineInboxCloseRequest(
                     item_id=item_id,
                     closed_by=closed_by,
@@ -2311,7 +2313,7 @@ def _run_quality_report(
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         result = run_engine_operation(
-            get_engine_client(pot).quality(
+            get_engine_client(pot_id).quality(
                 EngineQualityRequest(
                     report=report,
                     subgraph=subgraph,

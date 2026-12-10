@@ -34,13 +34,13 @@ from potpie_context_engine.core.errors import (
     PotNameConflict,
     PotNotFound,
 )
-
-from potpie.auth.ports.credentials import CredentialStore
-from potpie.cli.repo_location import (
-    current_git_remote as shared_current_git_remote,
-    normalize_repo_ref as shared_normalize_repo_ref,
+from potpie_context_engine.core.repository_identity import (
+    normalize_repo_ref,
     repo_identity_key,
 )
+
+from potpie.auth.ports.credentials import CredentialStore
+from potpie.cli.repo_location import current_git_remote as shared_current_git_remote
 from potpie.pots.resolution import (
     ARCHIVED_POT_NEXT_ACTION,
     archived_pot_message,
@@ -1851,16 +1851,12 @@ def _repo_source_matches_cwd(
         ):
             return True
 
-    normalized_source = _normalize_repo_ref(source_name)
+    normalized_source = normalize_repo_ref(source_name)
     return bool(remote and normalized_source and normalized_source == remote)
 
 
 def _current_git_remote(cwd: Path) -> str | None:
     return shared_current_git_remote(cwd)
-
-
-def _normalize_repo_ref(value: str) -> str | None:
-    return shared_normalize_repo_ref(value)
 
 
 _ROUTING_REASON_LABELS: Final[dict[str, str]] = {

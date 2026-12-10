@@ -21,6 +21,8 @@ runner = CliRunner()
 def fake_sink(monkeypatch: pytest.MonkeyPatch) -> RecordingAnalyticsSink:
     sink = RecordingAnalyticsSink()
     monkeypatch.setattr(product_analytics, "_sink", sink)
+    monkeypatch.setattr(query, "get_root_runtime", lambda: None)
+    monkeypatch.setattr(query, "resolve_pot_id", lambda _host, _pot: "pot_1")
     monkeypatch.setattr(
         product_analytics,
         "current_telemetry_context",

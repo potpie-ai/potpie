@@ -98,3 +98,18 @@ def test_the_root_pot_service_serves_the_same_index(tmp_path) -> None:
     pots.add_source(pot_id=pot.pot_id, kind="repo", location="github.com/acme/shop")
 
     assert PotResourceService(pots).list_repo_sources() == pots.list_repo_sources()
+
+
+def test_a_source_added_by_pot_name_is_filed_under_the_pot_id(tmp_path) -> None:
+    pots = _service(tmp_path)
+    shop = pots.create_pot(name="shop", use=True)
+
+    source = pots.add_source(pot_id="shop", kind="repo", location="/srv/acme/shop")
+
+    assert [row.pot_id for row in pots.list_repo_sources()] == [shop.pot_id]
+    assert [s.source_id for s in pots.list_sources(pot_id=shop.pot_id)] == [
+        source.source_id
+    ]
+    assert pots.list_sources(pot_id="shop") == pots.list_sources(pot_id=shop.pot_id)
+    pots.remove_source(pot_id="shop", source_id=source.source_id)
+    assert pots.list_repo_sources() == []

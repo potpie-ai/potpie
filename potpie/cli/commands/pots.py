@@ -40,7 +40,7 @@ from potpie.cli.telemetry.onboarding_events import (
     sanitized_failure_kind,
 )
 from potpie.cli.telemetry.usage_events import capture_usage_command_succeeded
-from potpie.cli.repo_location import repo_identity_key, resolve_repo_location
+from potpie.cli.repo_location import resolve_repo_location
 from potpie.cli.source_kinds import (
     SourceKind,
     known_tokens,
@@ -50,6 +50,7 @@ from potpie.cli.source_kinds import (
 from potpie.pots.directory import is_remote_repo_key
 from potpie.pots.resolution import is_archived, match_pot_ref
 from potpie_context_engine.core.errors import CapabilityNotImplemented
+from potpie_context_engine.core.repository_identity import repo_identity_key
 from potpie_context_engine.requests import ResetContextRequest
 
 pot_app = typer.Typer(help="Pots: workspace/tenant boundaries.")

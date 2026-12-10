@@ -16,7 +16,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Protocol
 
-from potpie.cli.repo_location import repo_identity_key
 from potpie.pots.contracts import PotInfo, PotRepoSource
 from potpie.pots.resolution import (
     ARCHIVED_POT_NEXT_ACTION,
@@ -30,6 +29,7 @@ from potpie.runtime.resource_manager import (
     SelectionError,
 )
 from potpie_context_engine import ContextIdentity, Failure, Success
+from potpie_context_engine.core.repository_identity import repo_identity_key
 
 
 class ActorPotCatalog(Protocol):
@@ -86,14 +86,7 @@ class CatalogSelectorResolver:
             pots = tuple(await self._catalog.pots_for(actor))
             active = await self._catalog.active_for(actor)
         except Exception:  # noqa: BLE001 - any catalog failure is "cannot say"
-            return Failure(
-                SelectionError(
-                    code="context_selection_unavailable",
-                    message="Potpie could not read the pot catalog.",
-                    recommended_next_action="check daemon readiness with 'potpie doctor'",
-                    retry_posture="safe",
-                )
-            )
+            return Failure(_catalog_unavailable())
 
         if selector.kind == "explicit":
             return _explicit(pots, selector.value or "")
@@ -112,18 +105,17 @@ class CatalogSelectorResolver:
     ) -> Success[ContextIdentity] | Failure[SelectionError]:
         try:
             default_pot_id = await self._catalog.repo_default_for(actor, repo)
-        except Exception:  # noqa: BLE001 - a missing default is not fatal
-            default_pot_id = None
+            # One repo->pot index read, not one source listing per pot.
+            index = tuple(await self._catalog.repo_sources_for(actor))
+        except Exception:  # noqa: BLE001 - any catalog failure is "cannot say"
+            # Falling back to the active pot here would answer, and write,
+            # against a pot the repo may not belong to.
+            return Failure(_catalog_unavailable())
         live_ids = {pot.pot_id for pot in pots if not is_archived(pot)}
         if default_pot_id and default_pot_id in live_ids:
             return Success(ContextIdentity(str(default_pot_id)))
 
-        # One repo->pot index read, not one source listing per pot. Matching
-        # stays here; one entry per pot, in pot order.
-        try:
-            index = tuple(await self._catalog.repo_sources_for(actor))
-        except Exception:  # noqa: BLE001 - no index means no repo match
-            index = ()
+        # Matching stays here; one entry per pot, in pot order.
         matches: dict[str, str] = {}
         for row in index:
             if row.pot_id in matches or row.pot_id not in live_ids:
@@ -182,6 +174,15 @@ def _explicit(
             message=f"No pot matching '{ref}'.",
             recommended_next_action="run 'potpie pot list'",
         )
+    )
+
+
+def _catalog_unavailable() -> SelectionError:
+    return SelectionError(
+        code="context_selection_unavailable",
+        message="Potpie could not read the pot catalog.",
+        recommended_next_action="check daemon readiness with 'potpie doctor'",
+        retry_posture="safe",
     )
 
 

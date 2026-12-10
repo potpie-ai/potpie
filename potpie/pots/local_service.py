@@ -114,6 +114,17 @@ class LocalPotManagementService:
             )
         return pot
 
+    def _pot_id(self, ref: str) -> str:
+        """The id of the pot ``ref`` names, archived or not.
+
+        Sources are filed by pot id, so a lookup by name must be turned into
+        the id first, or it reads an empty list instead of the pot's sources.
+        """
+        row = self.store.find(ref=ref, include_archived=True)
+        if row is None:
+            raise PotNotFound(f"No pot matching '{ref}'.")
+        return row["pot_id"]
+
     def _require_name_free(self, name: str, *, allow_pot_id: str) -> None:
         """Refuse a rename onto a name another live pot already answers to."""
         owner = self.store.names_in_use().get(name)
@@ -146,26 +157,31 @@ class LocalPotManagementService:
     ) -> SourceInfo:
         # A source registered into an archived pot is a row nothing will ever
         # route to, reported as a successful binding.
-        self._require_live(pot_id, verb="take new sources")
+        target = self._require_live(pot_id, verb="take new sources")
+        # Stored under the id: sources are keyed and indexed by pot id, so a
+        # row filed under a pot's name is one no lookup ever finds.
         return _source(
             self.store.add_source(
-                pot_id=pot_id, kind=kind, location=location, name=name
+                pot_id=target.pot_id, kind=kind, location=location, name=name
             )
         )
 
     def list_sources(self, *, pot_id: str) -> list[SourceInfo]:
+        pot_id = self._pot_id(pot_id)
         return [_source(r) for r in self.store.list_sources(pot_id=pot_id)]
 
     def list_repo_sources(self) -> list[PotRepoSource]:
         return [_repo_source(r) for r in self.store.list_repo_sources()]
 
     def source_status(self, *, pot_id: str, source_id: str) -> SourceInfo:
+        pot_id = self._pot_id(pot_id)
         for row in self.store.list_sources(pot_id=pot_id):
             if row.get("source_id") == source_id:
                 return _source(row)
         raise PotNotFound(f"No source '{source_id}' in pot '{pot_id}'.")
 
     def remove_source(self, *, pot_id: str, source_id: str) -> None:
+        pot_id = self._pot_id(pot_id)
         self.store.remove_source(pot_id=pot_id, source_id=source_id)
 
     # --- repo-local routing defaults ----------------------------------------

@@ -508,3 +508,47 @@ def test_graph_history_plan_returns_envelope() -> None:
             "include_claims": True,
         }
     ]
+
+
+@pytest.mark.parametrize(
+    ("app_name", "argv"),
+    [
+        ("graph", ["propose", "--file", "{file}"]),
+        (
+            "root",
+            ["record", "--type", "feature_note", "--summary", "retry with backoff"],
+        ),
+    ],
+)
+def test_engine_calls_go_to_the_pot_the_cli_resolved(
+    monkeypatch, tmp_path, app_name, argv
+) -> None:
+    """The engine is asked for the pot the CLI resolved, not for raw ``--pot``.
+
+    Without ``--pot`` the engine used to receive a repository selector it
+    matched differently (exact keys only, else the active pot), so a command
+    run in a subdirectory of a linked repo reported one pot and wrote another.
+    """
+    from potpie.cli.commands import query
+    from potpie.cli.main import app as root_app
+
+    seen: list[str | None] = []
+
+    class _Stop(Exception):
+        pass
+
+    def _client(pot=None, **_kwargs):
+        seen.append(pot)
+        raise _Stop
+
+    for module in (graph, query):
+        monkeypatch.setattr(module, "resolve_pot_id", lambda *_a, **_k: "pot_linked")
+        monkeypatch.setattr(module, "get_root_runtime", lambda: None)
+        monkeypatch.setattr(module, "get_engine_client", _client)
+    payload_file = tmp_path / "mutation.json"
+    payload_file.write_text(json.dumps(_valid_mutation_payload()), encoding="utf-8")
+    argv = [arg.format(file=payload_file) for arg in argv]
+
+    CliRunner().invoke(graph.graph_app if app_name == "graph" else root_app, argv)
+
+    assert seen == ["pot_linked"]

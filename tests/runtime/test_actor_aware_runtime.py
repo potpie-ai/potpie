@@ -195,6 +195,26 @@ async def test_a_failing_catalog_is_a_retryable_selection_failure() -> None:
     assert outcome.error.retry_posture == "safe"
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("broken", ["repo_default_for", "repo_sources_for"])
+async def test_a_failing_repo_lookup_does_not_fall_back_to_the_active_pot(
+    broken: str,
+) -> None:
+    """The repo's pot is unknown, so answering from the active pot is a guess."""
+    catalog = _catalog()
+
+    async def _down(*_args):
+        raise OSError("store down")
+
+    setattr(catalog, broken, _down)
+    outcome = await _resolve(
+        catalog, ContextSelector("repository", "github.com/acme/shop"), ALICE
+    )
+
+    assert isinstance(outcome, Failure)
+    assert outcome.error.code == "context_selection_unavailable"
+
+
 # --- the Resource Manager authenticates before it selects ----------------------
 
 
