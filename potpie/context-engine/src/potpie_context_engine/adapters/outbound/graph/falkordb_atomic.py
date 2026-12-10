@@ -33,6 +33,7 @@ from potpie_context_engine.adapters.outbound.graph._mutation_execution import (
 )
 from potpie_context_engine.adapters.outbound.graph.apply_plan import _build_provenance
 from potpie_context_engine.adapters.outbound.graph.cypher import (
+    _LABEL_RE,
     _clean_entity_text,
     _coerce_props_for_neo4j,
     coherent_entity_labels,
@@ -165,6 +166,8 @@ def _compile(
             item.labels,
             entity_types=definition.entity_types,
         )
+        if not all(_LABEL_RE.fullmatch(label) for label in labels):
+            raise MutationPersistenceError(f"unsafe entity label in {labels!r}")
         label_text = ":".join(sorted(set(labels)))
         stale = sorted(set(definition.entity_types) - set(labels))
         remove_text = f"REMOVE e:{':'.join(stale)} " if stale else ""

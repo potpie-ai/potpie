@@ -216,16 +216,7 @@ def validate_incarnation_history(
                 "snapshot incarnation conflicts with target: overlapping logical history"
             )
         if row.predicate in singleton and any(
-            row.object_key != peer.object_key
-            and has_stable_source(row)
-            and has_stable_source(peer)
-            and (
-                row.evidence_strength == "deterministic"
-                or peer.evidence_strength == "deterministic"
-            )
-            and not row.retired
-            and not peer.retired
-            and _overlaps(row, peer)
+            singleton_supersedes(row, peer) and singleton_supersedes(peer, row)
             for peer in peers
         ):
             raise ClaimLifecycleConflict(
@@ -234,20 +225,28 @@ def validate_incarnation_history(
         peers.append(row)
 
 
+def singleton_supersedes(incoming: ClaimRow, row: ClaimRow) -> bool:
+    """Whether a singleton ``incoming`` must close ``row`` to stay the only value.
+
+    Writes close every such row, so no two deterministic rows ever overlap;
+    history checks hold stored state to exactly that, in both directions.
+    """
+    return (
+        incoming.evidence_strength == "deterministic"
+        and not incoming.retired
+        and not row.retired
+        and row.object_key != incoming.object_key
+        and claim_scope(row) == claim_scope(incoming)
+        and has_stable_source(incoming)
+        and has_stable_source(row)
+        and _overlaps(incoming, row)
+    )
+
+
 def _singleton_conflicts(
     incoming: ClaimRow, rows: Iterable[ClaimRow]
 ) -> list[ClaimRow]:
-    if incoming.evidence_strength != "deterministic" or not has_stable_source(incoming):
-        return []
-    return [
-        row
-        for row in rows
-        if not row.retired
-        and row.object_key != incoming.object_key
-        and claim_scope(row) == claim_scope(incoming)
-        and has_stable_source(row)
-        and _overlaps(incoming, row)
-    ]
+    return [row for row in rows if singleton_supersedes(incoming, row)]
 
 
 def _assert_content_unchanged(incoming: ClaimRow, existing: ClaimRow) -> None:

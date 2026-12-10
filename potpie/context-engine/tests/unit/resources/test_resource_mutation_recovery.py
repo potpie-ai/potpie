@@ -363,6 +363,7 @@ def test_response_loss_recovers_receipt_without_reselecting_dependencies(
     replacement_source = _source(host, "two")
     mutation_type = type(host.backend.mutation)
     apply = mutation_type.compare_and_apply
+    lookup = mutation_type.lookup_execution
     receipts = []
 
     def lose_response(self, *args, **kwargs):
@@ -370,8 +371,15 @@ def test_response_loss_recovers_receipt_without_reselecting_dependencies(
         receipts.append(result)
         raise ConnectionError("graph committed but response was lost")
 
+    def unreachable_after_commit(self, *args, **kwargs):
+        # The connection stays down, so the commit cannot be confirmed yet.
+        if receipts:
+            raise ConnectionError("graph is unreachable")
+        return lookup(self, *args, **kwargs)
+
     with monkeypatch.context() as patch:
         patch.setattr(mutation_type, "compare_and_apply", lose_response)
+        patch.setattr(mutation_type, "lookup_execution", unreachable_after_commit)
         interrupted = (
             _import(host, replacement_source)
             if action == "replace"

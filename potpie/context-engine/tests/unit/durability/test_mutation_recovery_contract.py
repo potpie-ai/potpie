@@ -139,6 +139,27 @@ def test_receipt_metadata_mismatch_is_ambiguous_not_success():
     assert backend.mutation.current_version("p") == 1
 
 
+def test_error_after_the_write_landed_records_the_commit():
+    backend, store, wb, record = _prepared()
+    inner = backend.mutation
+
+    class LostAcknowledgement:
+        def __getattr__(self, name):
+            return getattr(inner, name)
+
+        def compare_and_apply(self, *args, **kwargs):
+            inner.compare_and_apply(*args, **kwargs)
+            raise ConnectionError("connection dropped after the write")
+
+    backend._mutation = LostAcknowledgement()
+    result = wb.commit(record.plan_id, pot_id="p")
+
+    assert result.ok and result.status == "committed"
+    stored = store.get(pot_id="p", plan_id=record.plan_id)
+    assert stored.status == "committed" and stored.execution == result.execution
+    assert backend.mutation.current_version("p") == 1
+
+
 def test_cancelled_public_commit_recovers_while_original_observer_is_pending():
     published, release = threading.Event(), threading.Event()
 
