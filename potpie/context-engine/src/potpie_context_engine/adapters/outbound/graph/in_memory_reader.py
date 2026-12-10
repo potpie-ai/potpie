@@ -275,22 +275,11 @@ def _matches_filter(
 
 
 def _row_matches_source_refs(row: ClaimRow, wanted: Iterable[str]) -> bool:
-    wanted_set = {str(ref).strip().lower() for ref in wanted if str(ref).strip()}
-    if not wanted_set:
-        return True
-    refs = []
-    if row.source_ref:
-        refs.append(row.source_ref)
-    refs.extend(row.source_refs)
-    for item in row.evidence:
-        if not isinstance(item, Mapping):
-            continue
-        # The evidence DTO serializes the pointer as ``ref``; accept both that
-        # and the canonical ``source_ref`` so DTO-shaped evidence still matches.
-        ref = item.get("source_ref") or item.get("ref")
-        if isinstance(ref, str):
-            refs.append(ref)
-    return any(ref.strip().lower() in wanted_set for ref in refs if ref)
+    # Same rule as the Cypher backends: an exact match on ``source_ref`` or any
+    # of ``source_refs``. Evidence is not searched; those backends store it as
+    # JSON text, and writers already copy evidence refs into ``source_refs``.
+    wanted_set = set(wanted)
+    return row.source_ref in wanted_set or not wanted_set.isdisjoint(row.source_refs)
 
 
 __all__ = ["InMemoryClaimQueryStore", "card_for_row"]

@@ -426,6 +426,7 @@ class _Mutation:
             provenance_context=ProvenanceContext(mutation_id=mutation_id),
         )
         return {
+            "ok": result.ok,
             "removed_claims": result.administrative_summary["removed_claims"],
             "mutation_id": result.mutation_id,
             "execution": result.execution.to_dict()
@@ -467,24 +468,9 @@ class _Semantic:
         filter_: ClaimQueryFilter | None = None,
     ) -> list[ClaimRow]:
         base = filter_ or ClaimQueryFilter(pot_id=pot_id)
-        # Re-derive with the semantic query + k bound applied.
-        scored = self.store.find_claims(
-            ClaimQueryFilter(
-                pot_id=pot_id,
-                predicate_in=base.predicate_in,
-                subject_key_in=base.subject_key_in,
-                object_key_in=base.object_key_in,
-                subject_label=base.subject_label,
-                object_label=base.object_label,
-                include_invalidated=base.include_invalidated,
-                source_system_in=base.source_system_in,
-                subgraph_in=base.subgraph_in,
-                subgraph_not_in=base.subgraph_not_in,
-                fact_query=query,
-                limit=k,
-            )
+        return self.store.find_claims(
+            replace(base, pot_id=pot_id, fact_query=query, limit=k)
         )
-        return scored
 
 
 @dataclass(slots=True)
