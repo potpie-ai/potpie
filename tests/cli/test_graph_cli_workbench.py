@@ -577,3 +577,27 @@ def test_a_failed_repo_lookup_is_refused_not_sent_to_the_active_pot(
 
     assert raised.value.error_code == "context_selection_unavailable"
     assert raised.value.exit_code == _common.EXIT_UNAVAILABLE
+
+
+def test_a_failed_pot_listing_does_not_mark_the_repo_default_stale(
+    monkeypatch,
+) -> None:
+    """A default that cannot be checked is refused, not skipped for the active pot."""
+    from types import SimpleNamespace
+
+    def _down():
+        raise OSError("store down")
+
+    directory = SimpleNamespace(
+        active_pot=lambda: SimpleNamespace(pot_id="pot_active"),
+        list_pots=_down,
+        repo_default=lambda repo: "pot_default",
+        list_repo_sources=lambda: [],
+    )
+    monkeypatch.setattr(_common, "_directory", lambda host=None: directory)
+    monkeypatch.setattr(_common, "_current_repo_identity", lambda: "/srv/shop")
+
+    with pytest.raises(_common.CliExpectedFailureExit) as raised:
+        _common.resolve_pot_id(None)
+
+    assert raised.value.error_code == "context_selection_unavailable"

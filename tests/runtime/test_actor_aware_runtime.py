@@ -39,6 +39,7 @@ from potpie.runtime.commit_access import (
 )
 from potpie.runtime._source_scope import (
     scoped_allowed_repositories,
+    scoped_hidden_repositories,
     scoped_allowed_source_ids,
     scoped_source_id,
     scoped_source_repository,
@@ -712,7 +713,9 @@ def test_scope_names_source_and_allowed_sources_for_its_own_pot_only():
     assert scoped_allowed_source_ids("pot_a") is None
     with authorization_scope(scope):
         assert scoped_source_repository("pot_a") == "github.com/acme/a"
-        assert scoped_allowed_repositories("pot_a") == {"github.com/acme/b"}
+        allowed = scoped_allowed_repositories("pot_a")
+        assert "github.com/acme/b" in allowed
+        assert all(name.endswith("/acme/b") for name in allowed)
         assert scoped_source_id("pot_a") == 7
         assert scoped_allowed_source_ids("pot_a") == {8, 9}
         assert scoped_source_repository("pot_b") is None
@@ -730,6 +733,23 @@ def test_scope_names_source_and_allowed_sources_for_its_own_pot_only():
     ):
         assert scoped_allowed_source_ids("pot_a") == frozenset()
         assert scoped_allowed_repositories("pot_a") is None
+
+
+def test_a_hidden_repository_also_hides_its_older_default_port_spelling():
+    """Provenance written before default ports were dropped keeps ``:443``."""
+    with authorization_scope(
+        AuthorizationScope(
+            actor_id="alice",
+            operation="graph.read",
+            context=ContextIdentity("pot_a"),
+            attributes={"hidden_repositories": ["https://git.example.com/acme/r"]},
+        )
+    ):
+        hidden = scoped_hidden_repositories("pot_a")
+
+    assert "git.example.com/acme/r" in hidden
+    assert "git.example.com:443/acme/r" in hidden
+    assert "git.example.com:8443/acme/r" not in hidden
 
 
 def test_scope_refuses_malformed_sources_rather_than_dropping_them():

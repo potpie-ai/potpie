@@ -43,22 +43,20 @@ def normalize_repo_ref(value: str) -> str | None:
 
 
 def repo_ref_spellings(value: str) -> tuple[str, ...]:
-    """The identity of ``value`` and the spelling older writes stored for it.
+    """The identity of ``value`` and the spellings older writes stored for it.
 
     Earlier versions kept a URL's explicit default port (``host:443/o/r``),
     and graph provenance stores that spelling as written. A filter built from
-    one URL must match both, or a repository hidden by URL stays visible.
+    one name must match each of them, or a repository hidden by name stays
+    visible through rows written from a URL that spelled the port out.
     """
-    return tuple(
-        dict.fromkeys(
-            name
-            for name in (
-                _normalize(value, keep_default_port=False),
-                _normalize(value, keep_default_port=True),
-            )
-            if name
-        )
-    )
+    name = normalize_repo_ref(value)
+    if not name:
+        return ()
+    host, sep, path = name.partition("/")
+    if not sep or _HOST_PORT.fullmatch(host):
+        return (name,)
+    return (name, *(f"{host}:{port}/{path}" for port in sorted(_DEFAULT_PORTS)))
 
 
 def _normalize(value: str, *, keep_default_port: bool) -> str | None:

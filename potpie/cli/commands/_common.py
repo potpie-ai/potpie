@@ -1809,7 +1809,7 @@ def repo_default_pot_id(
     if not pot_id:
         return None
     pot_id = str(pot_id)
-    pot = _pot_for_id(host, pot_id)
+    pot = _pot_for_id(host, pot_id, strict=strict)
     # A pointer at a pot that is gone or archived is stale, not authoritative:
     # an archived pot's graph state was cleared, so routing there answers empty.
     if pot is None or is_archived(pot):
@@ -1827,8 +1827,8 @@ def _repo_default_pot_id(host: Any, repo_identity: str | None) -> str | None:
     return repo_default_pot_id(host, repo_identity)
 
 
-def _pot_for_id(host: Any, pot_id: str):
-    for pot in _safe_call(lambda: _directory(host).list_pots(), []) or []:
+def _pot_for_id(host: Any, pot_id: str, *, strict: bool = False):
+    for pot in _lookup(lambda: _directory(host).list_pots(), [], strict=strict) or []:
         if getattr(pot, "pot_id", None) == pot_id:
             return pot
     return None

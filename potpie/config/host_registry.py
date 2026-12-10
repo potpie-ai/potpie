@@ -492,11 +492,7 @@ def _resolve_managed() -> tuple[ManagedHost | None, str | None]:
     try:
         normalized = normalize_managed_url(base_url, allow_insecure_host=opt_in)
     except ValueError as exc:
-        # The URL is quoted back in the problem, and may carry a password.
-        return (
-            None,
-            f"{source} holds an unusable managed host: {redact_secrets(str(exc))}",
-        )
+        return None, f"{source} holds an unusable managed host: {exc}"
     if env_url:
         token, problem = _env_managed_token(normalized)
         if problem is not None:
@@ -577,7 +573,9 @@ def managed_endpoint_problem() -> str | None:
 
     ``None`` covers both "usable" and "not configured".
     """
-    return _resolve_managed()[1]
+    problem = _resolve_managed()[1]
+    # Problems quote the configured URL back, and it may carry a password.
+    return redact_secrets(problem) if problem else None
 
 
 def managed_unconfigured_refusal() -> tuple[str, str]:
