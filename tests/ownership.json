@@ -2949,6 +2949,7 @@
       "tests": [
         "test_no_config_defaults_to_bundled_hashing_embedder",
         "test_build_embedder_reads_setup_sentence_transformer_config",
+        "test_embedding_device_reaches_the_model",
         "test_semantic_embedder_aliases_fall_back_to_hashing_when_unavailable",
         "test_known_sentence_transformer_dimension_does_not_load_model",
         "test_sentence_transformer_prepare_suppresses_nested_progress",

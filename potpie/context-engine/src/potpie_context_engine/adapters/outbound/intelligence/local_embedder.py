@@ -159,7 +159,8 @@ class SentenceTransformerEmbedder:
                         "CONTEXT_ENGINE_EMBEDDER=sentence-transformers requires sentence-transformers. "
                         "Install the embeddings extra."
                     ) from exc
-                kwargs = {"device": self.device}
+                # sentence-transformers picks CUDA, then MPS, then CPU for None.
+                kwargs = {"device": None if self.device == "auto" else self.device}
                 if self.cache_folder:
                     kwargs["cache_folder"] = str(Path(self.cache_folder).expanduser())
                 self._model = SentenceTransformer(self.model_name, **kwargs)
@@ -363,6 +364,20 @@ def configured_embedding_model(*, include_env: bool = True) -> str:
     return DEFAULT_SENTENCE_TRANSFORMER_MODEL
 
 
+def configured_embedding_device() -> str:
+    """The torch device for the sentence-transformers model.
+
+    ``cpu`` by default, because the default install ships CPU-only torch.
+    ``auto`` uses a GPU (CUDA or Apple MPS) when torch can see one; any other
+    value, such as ``cuda`` or ``cuda:1``, is passed to torch as is.
+    """
+    raw = (os.getenv("CONTEXT_ENGINE_EMBEDDING_DEVICE") or "").strip()
+    if not raw:
+        value = _local_config().get("embedding_device")
+        raw = value.strip() if isinstance(value, str) else ""
+    return raw.lower() or "cpu"
+
+
 #: Env override for where sentence-transformer weights are cached.
 #:
 #: Named once, here, because two things resolve it: this module at build time,
@@ -393,6 +408,7 @@ def default_sentence_transformer_cache(*, include_env: bool = True) -> str:
 def _sentence_transformer_embedder() -> SentenceTransformerEmbedder:
     return SentenceTransformerEmbedder(
         model_name=configured_embedding_model(),
+        device=configured_embedding_device(),
         cache_folder=default_sentence_transformer_cache(),
     )
 
@@ -442,6 +458,7 @@ __all__ = [
     "SentenceTransformerEmbedder",
     "build_embedder",
     "configured_embedder_choice",
+    "configured_embedding_device",
     "configured_embedding_model",
     "default_sentence_transformer_cache",
     "embedding_cache_override",
