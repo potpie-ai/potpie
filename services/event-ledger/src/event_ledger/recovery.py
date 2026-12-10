@@ -79,6 +79,23 @@ def installation_allows(http, app_id, private_key, installation, repository):
     return False
 
 
+def scoped_history(rows, installation_id, repository_id, cutoff):
+    for row in rows:
+        if row.get("installation_id") != installation_id or row.get(
+            "repository_id"
+        ) not in (repository_id, None):
+            continue
+        if row.get("repository_id") is None and row.get("event") not in {
+            "installation",
+            "installation_repositories",
+        }:
+            continue
+        stamp = datetime.fromisoformat(row["delivered_at"]).astimezone(UTC)
+        if stamp < cutoff:
+            continue
+        yield row, stamp
+
+
 def recover(
     http,
     app_id,
@@ -89,9 +106,13 @@ def recover(
     checkpoint=None,
     save=None,
     can_redeliver=None,
+    read_receipts=None,
+    accept_from=None,
 ):
     # Retain a scoped summary, never provider bodies, between pages or task restarts.
     cutoff = datetime.now(UTC) - timedelta(days=3)
+    if accept_from is not None:
+        cutoff = max(cutoff, accept_from)
     state = checkpoint or {"url": HISTORY_START, "attempts": {}}
     attempts = state["attempts"]
     if state["url"] is None:
@@ -103,6 +124,12 @@ def recover(
     for guid, entry in list(attempts.items()):
         if entry is not None and datetime.fromisoformat(entry[0]) < cutoff:
             del attempts[guid]
+    # Only GUIDs for requested retries wait for a writer receipt. A signed callback
+    # can legitimately have no receipt (for example, an out-of-scope private event).
+    awaiting = state.setdefault("awaiting_writer", {})
+    for guid, (stamp, _) in list(awaiting.items()):
+        if datetime.fromisoformat(stamp) < cutoff:
+            del awaiting[guid]
     visited = set()
     scanned = 0
     while url := state["url"]:
@@ -112,48 +139,60 @@ def recover(
         visited.add(url)
         page = http.get(url, headers=app_headers(app_id, private_key))
         page.raise_for_status()
-        for row in page.json():
-            if row.get("installation_id") != installation_id or row.get(
-                "repository_id"
-            ) not in (repository_id, None):
-                continue
-            if row.get("repository_id") is None and row.get("event") not in {
-                "installation",
-                "installation_repositories",
-            }:
-                continue
-            stamp = datetime.fromisoformat(row["delivered_at"]).astimezone(UTC)
-            if stamp < cutoff:
-                continue
+        rows = list(scoped_history(page.json(), installation_id, repository_id, cutoff))
+        dispositions = (
+            read_receipts([row["guid"] for row, _ in rows]) if read_receipts else {}
+        )
+        for row, stamp in rows:
             scanned += 1
             guid, status = row["guid"], row.get("status", "").lower()
-            # Once any attempt succeeds, the GUID needs no further redelivery in this scan.
-            if status == "ok" or 200 <= (row.get("status_code") or 0) < 300:
+            receipt = dispositions.get(guid)
+            accepted = status == "ok" or 200 <= (row.get("status_code") or 0) < 300
+            # A 2xx acknowledges ingress. A paused writer receipt still needs repair.
+            if receipt != "capture_paused" and (receipt is not None or accepted):
                 attempts[guid] = None
-            else:
-                entry = [
-                    stamp.isoformat(timespec="microseconds"),
-                    int(row["id"]),
-                    status == "pending",
-                ]
-                previous = attempts.get(guid)
-                if guid not in attempts or (
-                    previous is not None and entry[:2] > previous[:2]
-                ):
-                    attempts[guid] = entry
+                continue
+            entry = [
+                stamp.isoformat(timespec="microseconds"),
+                int(row["id"]),
+                status == "pending",
+            ]
+            previous = attempts.get(guid)
+            if previous is None:
+                if guid in attempts and receipt != "capture_paused":
+                    continue  # Another attempt already succeeded during this scan.
+            elif previous[:2] >= entry[:2]:
+                continue
+            attempts[guid] = entry
         state["url"] = next_page(page, DELIVERIES)
         if save:
             save(state)
     count = 0
     errors = 0
+    if awaiting and read_receipts:
+        # A restart may resume pagination past the original failure. Keep its remote
+        # attempt ID so a writer-confirmed pause can still be retried on a later pass.
+        for guid, disposition in read_receipts(list(awaiting)).items():
+            if disposition == "capture_paused":
+                if attempts.get(guid) is None:
+                    attempts[guid] = [*awaiting[guid], False]
+            else:
+                del awaiting[guid]
+                attempts[guid] = None
     # Near-expiry deliveries should be attempted first after a cooldown.
     failures = sorted(
         (entry, guid) for guid, entry in attempts.items() if entry and not entry[2]
     )
-    for (_, delivery_id, _), guid in failures:
+    for (stamp, delivery_id, _), guid in failures:
         if can_redeliver is not None and not can_redeliver():
             logger.warning("ledger_recovery_access_changed")
             return None
+        if read_receipts and guid not in awaiting:
+            # Persist intent before the network call: its callback may change the
+            # grant version or the task may exit before the POST result is saved.
+            awaiting[guid] = [stamp, delivery_id]
+            if save:
+                save(state)
         response = http.post(
             f"{DELIVERIES}/{delivery_id}/attempts",
             headers=app_headers(app_id, private_key),
@@ -162,6 +201,7 @@ def recover(
             if response.is_success:
                 count += 1
             else:
+                awaiting.pop(guid, None)
                 logger.warning(
                     "ledger_recovery_delivery_unavailable id=%d", delivery_id
                 )
@@ -182,7 +222,15 @@ def recover(
     if errors:
         raise RuntimeError("GitHub rejected one or more redelivery requests")
     if save:
-        save(None)
+        if awaiting and read_receipts:
+            for guid, disposition in read_receipts(list(awaiting)).items():
+                if disposition != "capture_paused":
+                    awaiting.pop(guid, None)
+        save(
+            {"url": None, "attempts": {}, "awaiting_writer": awaiting}
+            if awaiting
+            else None
+        )
     return count
 
 
@@ -241,6 +289,24 @@ def committed_access(db, key, result):
               AND marker.delivery=%s AND outcome.delivery=%s""",
         (*key, result.start_receipt_id, result.event_id),
     ).fetchone()
+
+
+def delivery_receipts(db, key, guids, accept_from):
+    # The primary key includes the binding. Read at most one history page of receipts
+    # per query, including when a previous outage left many unconfirmed retries.
+    result = {}
+    for offset in range(0, len(guids), 100):
+        ids = {
+            json.dumps(["github", guid], separators=(",", ":")): guid
+            for guid in guids[offset : offset + 100]
+        }
+        rows = db.execute(
+            """SELECT delivery, CASE WHEN received_at < %s THEN 'prior_authorization' ELSE disposition END
+               FROM ledger_delivery WHERE (pot,account_id,source_id)=(%s,%s,%s) AND delivery=ANY(%s)""",
+            (accept_from, *key, list(ids)),
+        )
+        result.update((ids[delivery], disposition) for delivery, disposition in rows)
+    return result
 
 
 def recover_binding(http, db, key, quota_key, app_id, private_key, send):
@@ -315,6 +381,10 @@ def recover_binding(http, db, key, quota_key, app_id, private_key, send):
                 checkpoint=checkpoint,
                 save=save,
                 can_redeliver=can_redeliver,
+                read_receipts=lambda guids, boundary=accept_from: delivery_receipts(
+                    db, key, guids, boundary
+                ),
+                accept_from=accept_from,
             )
             if count is not None:
                 logger.info("ledger_recovery_succeeded")

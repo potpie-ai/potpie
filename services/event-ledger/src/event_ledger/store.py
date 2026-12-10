@@ -98,6 +98,11 @@ def grant_runtime_tables(db, role: sql.Identifier):
         )
     )
     db.execute(
+        sql.SQL(
+            "GRANT UPDATE (disposition, received_at) ON ledger_delivery TO {}"
+        ).format(role)
+    )
+    db.execute(
         sql.SQL("GRANT SELECT,INSERT,UPDATE ON ledger_provider_quota TO {}").format(
             role
         )
@@ -266,10 +271,9 @@ class Store:
                 # Provider webhook / operator changes invalidate outstanding checks. Consecutive
                 # recovery observations in that same authorization epoch follow FIFO order.
                 db.execute(
-                    """UPDATE ledger_binding SET capture_paused=%s,
-                              recovery_state=CASE WHEN %s THEN recovery_state ELSE NULL END
+                    """UPDATE ledger_binding SET capture_paused=%s
                               WHERE (pot,account_id,source_id)=(%s,%s,%s) AND capture_paused<>%s""",
-                    (not check.allowed, check.allowed, *self.key, not check.allowed),
+                    (not check.allowed, *self.key, not check.allowed),
                 )
 
     def append_delivery(self, envelope: Envelope):
@@ -295,18 +299,29 @@ class Store:
                 disposition = "capture_paused"
             # Namespace v1 receipts so a redelivery of a legacy normalized row can preserve the raw body.
             key = envelope.event_id
-            inserted = db.execute(
+            # A fresh callback may complete a receipt skipped during a temporary pause.
+            # Keep the latest skipped timestamp so replaying its queued copy cannot do so.
+            receipt = db.execute(
                 """INSERT INTO ledger_delivery (pot,account_id,source_id,delivery,event_id,received_at,disposition)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING 1""",
+                   VALUES (%s,%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT (pot,account_id,source_id,delivery) DO UPDATE
+                   SET disposition=EXCLUDED.disposition, received_at=EXCLUDED.received_at
+                   WHERE ledger_delivery.disposition='capture_paused'
+                     AND EXCLUDED.disposition IN ('capture_paused','captured')
+                     AND EXCLUDED.received_at > ledger_delivery.received_at
+                     AND (%s::timestamptz IS NULL OR ledger_delivery.received_at >= %s)
+                   RETURNING 1""",
                 (
                     *self.key,
                     key,
                     key,
                     envelope.received_at,
                     disposition,
+                    accept_from,
+                    accept_from,
                 ),
             ).fetchone()
-            if not inserted or disposition != "captured":
+            if not receipt or disposition != "captured":
                 return
             position = previous_position + 1
             key_id, sealed = payload_keys().seal(

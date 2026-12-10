@@ -107,8 +107,10 @@ def test_signed_callbacks_after_stop_never_enter_fifo(backend, monkeypatch, tmp_
             TestClient(service.create_app()) as one,
             TestClient(service.create_app()) as two,
         ):
+            assert one.get("/healthz/capture").status_code == 503
             assert send(two, "C2") == 503 and queued() == []
             registry.write(key("C2"), stop=False)
+            assert two.get("/healthz/capture").status_code == 200
             assert send(one, "C1") == 200 and queued() == ["slack:C1"]
             admin.main(["stop-capture", *flags])
             registry.write(

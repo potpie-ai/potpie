@@ -118,7 +118,8 @@ def create_app():
 
     def check_ingress():
         transport.check()
-        registry.enabled(registration_id(*stores[0][1].key))
+        for _, store in stores:
+            registry.enabled(registration_id(*store.key))
 
     app = build_app(
         *stores[0],

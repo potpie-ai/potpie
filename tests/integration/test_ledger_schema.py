@@ -399,6 +399,11 @@ def test_existing_schema_owner_preflight_and_replay(monkeypatch, ledger_keyring)
                 assert db.execute(
                     "SELECT has_table_privilege(current_user,'ledger_reader_grant','INSERT')"
                 ).fetchone() == (False,)
+                assert not db.execute(
+                    "SELECT has_column_privilege(current_user,'ledger_delivery','delivery','UPDATE')"
+                ).fetchone()[0]
+            runtime.append_delivery(webhook(runtime, "restricted-writer"))
+            assert runtime.captured_position() == 2
         finally:
             admin.execute(
                 sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(
@@ -553,9 +558,14 @@ def test_recovery_restarts_at_throttled_page_and_revokes_a_missing_installation(
             ("GET", b"cursor=next"),
             ("POST", b""),
         ]
-        assert db.execute(
+        (outstanding,) = db.execute(
             "SELECT recovery_state FROM ledger_binding WHERE account_id='github:10'"
-        ).fetchone() == (None,)
+        ).fetchone()
+        # GitHub accepted the POST but this provider double never sends its callback.
+        assert (
+            outstanding["url"] is None
+            and outstanding["awaiting_writer"]["retry"][1] == 73
+        )
         phase = "uninstalled"
         run(pending.append)
         assert current.page(0, 10)["next_cursor"] == "0"
@@ -1121,8 +1131,9 @@ def test_signed_pause_and_recovery_before_writer_restart(
     )
 
 
+@pytest.mark.parametrize("pause_at", ["access", "history"])
 def test_failed_public_merge_redelivered_only_after_committed_resume(
-    signed_fifo, monkeypatch
+    signed_fifo, monkeypatch, pause_at
 ):
     import httpx
     from event_ledger import dispatcher, recovery
@@ -1131,7 +1142,33 @@ def test_failed_public_merge_redelivered_only_after_committed_resume(
     transport, target, post = signed_fifo
     guid = str(uuid4())
     attempts = []
-    inject_pause = True
+    # Each window stands for six hours between scheduled runs. Model SQS keeping
+    # deduplication IDs after deletion even on emulators that forget them early.
+    window = 0
+    queued = {}
+    send_message = transport.sqs.send_message
+    receive_message = transport.sqs.receive_message
+
+    def send_in_window(**message):
+        identity = (window, message["MessageDeduplicationId"])
+        if identity not in queued:
+            queued[identity] = send_message(
+                **{**message, "MessageDeduplicationId": f"{window}-{identity[1]}"}
+            )
+        return queued[identity]
+
+    monkeypatch.setattr(transport.sqs, "send_message", send_in_window)
+    monkeypatch.setattr(
+        transport.sqs,
+        "receive_message",
+        lambda **params: receive_message(**{**params, "WaitTimeSeconds": 0}),
+    )
+
+    def queue_pause():
+        post(
+            "repository",
+            {"action": "privatized", "repository": {"id": 99, "private": True}},
+        )
 
     def drain():
         dispatcher.dispatch_batch(transport.sqs, transport.url, Event())
@@ -1152,11 +1189,8 @@ def test_failed_public_merge_redelivered_only_after_committed_resume(
 
     def provider(request):
         if request.url.path == "/app/installations/17":
-            if inject_pause:
-                post(
-                    "repository",
-                    {"action": "privatized", "repository": {"id": 99, "private": True}},
-                )
+            if pause_at == "access":
+                queue_pause()
             return httpx.Response(200, json={"suspended_at": None})
         if request.url.path.endswith("/access_tokens"):
             return httpx.Response(201, json={"token": "fixture"})
@@ -1165,6 +1199,8 @@ def test_failed_public_merge_redelivered_only_after_committed_resume(
                 200, json={"repositories": [{"id": 99, "private": False}]}
             )
         if request.url.path == recovery.DELIVERIES:
+            if pause_at == "history":
+                queue_pause()
             return httpx.Response(
                 200,
                 json=[
@@ -1205,12 +1241,91 @@ def test_failed_public_merge_redelivered_only_after_committed_resume(
             )
 
         run()
-        assert attempts == []
-        inject_pause = False
+        late_pause = pause_at == "history"
+        if late_pause:
+            state, disposition = db.execute(
+                """SELECT b.recovery_state,d.disposition FROM ledger_binding b
+                   JOIN ledger_delivery d USING (pot,account_id,source_id)
+                   WHERE (pot,account_id,source_id)=(%s,%s,%s) AND d.delivery=%s""",
+                (*target.key, f'["github","{guid}"]'),
+            ).fetchone()
+            assert (
+                disposition == "capture_paused"
+                and state["awaiting_writer"][guid][1] == 44
+            )
+        assert len(attempts) == int(late_pause)
+        assert target.page(1, 10)["events"] == []
+        pause_at = None
         run()
+        if late_pause:
+            # GitHub reports HTTP 204, but the writer skipped the original while paused.
+            assert attempts == [guid, guid]
+            assert target.page(1, 10)["events"] == []
+            window += 1
+            run()
         run()
-        assert attempts == [guid]
+        assert attempts == [guid] * (3 if late_pause else 1)
+        assert db.execute(
+            "SELECT recovery_state FROM ledger_binding WHERE pot='signed'"
+        ).fetchone() == (None,)
         assert [e["delivery_id"] for e in target.page(1, 10)["events"]] == [guid]
+
+
+def test_skipped_receipt_requires_fresh_delivery_in_same_authorization(
+    store, monkeypatch
+):
+    from event_ledger import admin
+    from event_ledger.envelope import AccessCheck
+    from event_ledger.store import Binding, Store
+
+    target = Store(store.dsn, Binding("team", "github:17", "github:99"))
+    target.migrate()
+    route = dict(zip(("feed_id", "account_id", "source_id"), target.key, strict=True))
+
+    def access(allowed, version=1):
+        target.apply_access_check(
+            AccessCheck(**route, allowed=allowed, grant_version=version)
+        )
+
+    def event(guid):
+        return webhook(target, guid).model_copy(update={"provider": "github"})
+
+    access(False)
+    first, second = event("same"), event("same")
+    fenced = event("before-reauthorization")
+    for item in (first, second, fenced):
+        target.append_delivery(item)
+    access(True)
+    for item in (first, second):
+        target.append_delivery(item)
+    assert target.captured_position() == 0
+    fresh = event("same")
+    for item in (fresh, fresh, second):
+        target.append_delivery(item)
+    assert target.captured_position() == 1
+    with target.connect() as db:
+        db.execute("UPDATE ledger_binding SET active=false WHERE pot='team'")
+    monkeypatch.setenv("DATABASE_URL", target.dsn)
+    monkeypatch.delenv("DATABASE_ADMIN_SECRET_ARN", raising=False)
+    admin.main(
+        [
+            "resume",
+            "--feed",
+            "team",
+            "--account",
+            "github:17",
+            "--source",
+            "github:99",
+            "--confirm-reauthorized",
+        ]
+    )
+    access(True, version=2)
+    target.append_delivery(event(fenced.delivery_id))
+    target.append_delivery(event("newly-authorized"))
+    assert [item["delivery_id"] for item in target.page(0, 10)["events"]] == [
+        "same",
+        "newly-authorized",
+    ]
 
 
 def test_access_check_receipts_survive_retries_and_fence_reauthorization(

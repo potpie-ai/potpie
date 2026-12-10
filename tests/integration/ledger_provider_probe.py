@@ -24,7 +24,6 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from psycopg.conninfo import make_conninfo
-from psycopg import sql
 import psycopg
 
 from event_ledger.target_tls import generate_keypair
@@ -124,23 +123,17 @@ def main():
         ):
             common["LEDGER_REGISTRY_DIR"] = cleanup.enter_context(TemporaryDirectory())
         common["LEDGER_REGISTRY_NAMESPACE"] = schema
+        with psycopg.connect(dsns["RUNTIME"]) as runtime:
+            runtime_role = runtime.info.user
         subprocess.run(
             [*cmd, "migrate"],
-            env={**common, "DATABASE_URL": dsns["MIGRATION"]},
+            env={
+                **common,
+                "DATABASE_URL": dsns["MIGRATION"],
+                "LEDGER_RUNTIME_ROLE": runtime_role,
+            },
             check=True,
         )
-        with psycopg.connect(dsns["RUNTIME"]) as runtime:
-            reader_role = sql.Identifier(runtime.info.user)
-        for rights, tables in [
-            ("SELECT, UPDATE", "ledger_binding"),
-            ("SELECT, INSERT", "ledger_event, ledger_delivery"),
-            ("SELECT", "ledger_reader_grant"),
-        ]:
-            db.execute(
-                sql.SQL("GRANT {} ON {} TO {}").format(
-                    sql.SQL(rights), sql.SQL(tables), reader_role
-                )
-            )
         for p in providers:
             db.execute(
                 "INSERT INTO ledger_reader_grant VALUES (%s,%s,%s,%s,%s)",
