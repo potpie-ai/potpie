@@ -111,3 +111,63 @@ async def test_legacy_store_cannot_advertise_atomic_reservation():
     assert "atomic request reservation" in result.detail
     with pytest.raises(ValueError, match="atomic request reservation"):
         await runtime.plan_store.reserve_idempotency_async()
+
+
+@pytest.mark.parametrize("keyed", [True, False])
+def test_record_that_loses_a_race_is_saved_and_its_retry_is_a_duplicate(keyed):
+    runtime = build_test_graph_runtime()
+    mine = request() if keyed else replace(request(), idempotency_key=None)
+    graph = runtime.graph
+    workbench = graph.record_workbench if keyed else graph._mutation_workbench
+    original_commit = workbench.commit
+    raced = []
+
+    def commit_after_another_writer(plan_id, **kwargs):
+        # Another agent records on the same pot between propose and commit.
+        if not raced:
+            raced.append(True)
+            other = runtime.record(
+                replace(
+                    request(),
+                    summary="Other agent note",
+                    scope={"service": "billing"},
+                    idempotency_key=None,
+                )
+            )
+            assert other.accepted
+        return original_commit(plan_id, **kwargs)
+
+    workbench.commit = commit_after_another_writer
+    first = runtime.record(mine)
+    workbench.commit = original_commit
+    assert first.accepted and first.status == "recorded"
+    assert first.mutations_applied > 0
+    replay = runtime.record(mine)
+    assert replay.accepted and replay.status == "duplicate"
+    assert replay.metadata["mutation_id"] == first.metadata["mutation_id"]
+
+
+def test_automatic_record_identity_covers_details():
+    from potpie_context_engine.core.agent_context_port import (
+        build_context_record_source_id,
+    )
+
+    def source_id(details):
+        return build_context_record_source_id(
+            record_type="fix",
+            summary="s",
+            scope={},
+            source_refs=[],
+            idempotency_key=None,
+            details=details,
+        )
+
+    assert source_id({"root_cause": "a"}) != source_id({"root_cause": "b"})
+    # Records without details keep the identity they had before.
+    assert (
+        source_id({})
+        == "context_record:fix:"
+        + __import__("hashlib")
+        .sha256(b'{"record_type":"fix","scope":{},"source_refs":[],"summary":"s"}')
+        .hexdigest()[:24]
+    )

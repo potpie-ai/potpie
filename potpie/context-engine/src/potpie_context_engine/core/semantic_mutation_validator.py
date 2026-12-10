@@ -440,9 +440,11 @@ def _validate_claim_op(op, *, err, warn) -> None:
     elif op.predicate not in _edge_types():
         err("unknown_predicate", f"predicate {op.predicate!r} is not a known edge type")
     elif op.object is not None and op.subject is not None:
-        # Endpoint rules: when both endpoint types are declared, enforce them.
+        # Endpoint rules: enforce them whenever both endpoint types are known,
+        # declared or inferred from the key prefix the lowerer will use.
         spec = _edge_spec(op.predicate)
-        s_type, o_type = op.subject.type, op.object.type
+        s_type = _effective_entity_type(op.subject, None)
+        o_type = _effective_entity_type(op.object, None)
         if spec and s_type and o_type and not spec.allows([s_type], [o_type]):
             allowed = ", ".join(f"{a}->{b}" for a, b in spec.allowed_pairs)
             err(

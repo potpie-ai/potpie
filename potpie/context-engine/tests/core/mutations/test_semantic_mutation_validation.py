@@ -75,6 +75,32 @@ def test_invalid_endpoints_rejected() -> None:
     assert any(i.code == "invalid_endpoints" for i in plan.errors)
 
 
+def test_invalid_endpoints_inferred_from_key_prefixes_rejected() -> None:
+    # Without declared types the lowerer still types both ends Repository from
+    # their keys, and DEFINED_IN only allows Service->Repository.
+    plan = validate_semantic_request(
+        _req(
+            _link(
+                subject={"key": "repo:alpha"},
+                predicate="DEFINED_IN",
+                object={"key": "repo:beta"},
+            )
+        )
+    )
+    assert not plan.ok
+    assert any(i.code == "invalid_endpoints" for i in plan.errors)
+    untyped_valid = validate_semantic_request(
+        _req(
+            _link(
+                subject={"key": "service:alpha"},
+                predicate="DEFINED_IN",
+                object={"key": "repo:beta"},
+            )
+        )
+    )
+    assert untyped_valid.ok
+
+
 def test_key_prefix_mismatch_rejected() -> None:
     plan = validate_semantic_request(
         _req(_link(subject={"key": "repo:wrong", "type": "Service"}))

@@ -4,9 +4,17 @@ from __future__ import annotations
 
 from dataclasses import asdict
 
+from potpie_context_engine.core.graph_plans import GraphMutationPlanStatus
 from potpie_context_engine.core.ports.agent_context import RecordReceipt, RecordRequest
 from potpie_context_engine.core.semantic_mutations import SemanticMutationRequest
 from potpie_context_engine.core.workbench_service import GraphWorkbenchService
+
+# Plans that ended without writing anything and are safe to propose again.
+_RETRYABLE_STATUSES = frozenset(
+    {GraphMutationPlanStatus.conflict.value, GraphMutationPlanStatus.expired.value}
+)
+# Each attempt is one lost race; a small cap bounds a pot under constant churn.
+_MAX_ATTEMPTS = 5
 
 
 def record_once(
@@ -29,23 +37,34 @@ def record_once(
         )
     payload = {
         "pot_id": request.pot_id,
-        "idempotency_key": semantic.idempotency_key,
         "created_by": asdict(semantic.created_by),
         "operations": [dict(op.raw) for op in semantic.operations],
     }
-    proposal = workbench.propose(
-        payload, pot_id=request.pot_id, approved_by=semantic.approved_by
-    )
-    record = workbench.plan_store.get(pot_id=request.pot_id, plan_id=proposal.plan_id)
-    replay = False
-    result = proposal
-    if proposal.ok or (record is not None and record.prepared is not None):
-        # Workflow errors can outlive a completed graph write. Only receipt
-        # authority establishes a duplicate; the coordinator owns safe retries.
-        result = workbench.commit_status(proposal.plan_id, pot_id=request.pot_id)
-        replay = result.ok and result.status == "committed"
-        if not replay:
-            result = workbench.commit(proposal.plan_id, pot_id=request.pot_id)
+    key = semantic.idempotency_key
+    for attempt in range(_MAX_ATTEMPTS):
+        # An idempotency key stays bound to its plan forever. When that plan
+        # lost a race (conflict) or timed out (expired), commit has already
+        # checked for a receipt and nothing was written, so the same record
+        # moves on to a derived key. A later retry walks the same keys and
+        # finds whichever attempt landed.
+        payload["idempotency_key"] = f"{key}:attempt:{attempt}" if attempt else key
+        proposal = workbench.propose(
+            payload, pot_id=request.pot_id, approved_by=semantic.approved_by
+        )
+        record = workbench.plan_store.get(
+            pot_id=request.pot_id, plan_id=proposal.plan_id
+        )
+        replay = False
+        result = proposal
+        if proposal.ok or (record is not None and record.prepared is not None):
+            # Workflow errors can outlive a completed graph write. Only receipt
+            # authority establishes a duplicate; the coordinator owns safe retries.
+            result = workbench.commit_status(proposal.plan_id, pot_id=request.pot_id)
+            replay = result.ok and result.status == "committed"
+            if not replay:
+                result = workbench.commit(proposal.plan_id, pot_id=request.pot_id)
+        if result.ok or result.status not in _RETRYABLE_STATUSES:
+            break
     accepted = result.ok and result.status == "committed"
     subgraphs = sorted({op.subgraph for op in semantic.operations if op.subgraph})
     return RecordReceipt(

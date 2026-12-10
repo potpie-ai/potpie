@@ -431,15 +431,20 @@ def build_context_record_source_id(
     scope: dict[str, Any],
     source_refs: list[str],
     idempotency_key: str | None,
+    details: dict[str, Any] | None = None,
 ) -> str:
     if idempotency_key and idempotency_key.strip():
         return idempotency_key.strip()
-    payload = {
+    payload: dict[str, Any] = {
         "record_type": record_type,
         "summary": summary,
         "scope": scope,
         "source_refs": source_refs,
     }
+    # Corrected details are a different record. Records without details keep
+    # the identity they had before details were part of it.
+    if details:
+        payload["details"] = details
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
     return f"context_record:{record_type}:{digest}"

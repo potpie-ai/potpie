@@ -85,6 +85,7 @@ def record_durable_context(
         scope=scope_payload,
         source_refs=source_refs,
         idempotency_key=idempotency_key,
+        details=dict(record.details),
     )
     req = IngestionSubmissionRequest(
         pot_id=pot_id,

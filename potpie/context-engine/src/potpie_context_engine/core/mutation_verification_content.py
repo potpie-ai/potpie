@@ -218,6 +218,19 @@ def claim_content_readback(backend, *, pot_id, record, query_time: datetime):
         )
     entity_mismatches = _entity_readback(backend, pot_id, batch.entity_upserts)
     mismatches.extend(entity_mismatches)
+    # Soft ontology repair can drop a requested edge before the batch is frozen,
+    # so the expectations above never include it. A write missing an edge it
+    # asked for does not match the request.
+    mismatches.extend(
+        {
+            "edge": item.get("entity_uuid"),
+            "fields": {
+                "edge": {"expected": item.get("from"), "actual": "dropped_by_ontology"}
+            },
+        }
+        for item in batch.ontology_downgrades
+        if item.get("kind") == "edge_endpoint_mismatch"
+    )
     outcome = (
         "mismatched"
         if mismatches

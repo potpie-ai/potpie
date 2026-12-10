@@ -267,6 +267,7 @@ class DefaultGraphService:
             scope=dict(request.scope),
             source_refs=list(request.source_refs),
             idempotency_key=request.idempotency_key,
+            details=dict(request.details),
         )
         sem_request = record_to_semantic_request(
             request,
