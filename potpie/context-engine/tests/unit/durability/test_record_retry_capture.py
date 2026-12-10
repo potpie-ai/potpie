@@ -171,3 +171,42 @@ def test_automatic_record_identity_covers_details():
         .sha256(b'{"record_type":"fix","scope":{},"source_refs":[],"summary":"s"}')
         .hexdigest()[:24]
     )
+
+
+def test_plan_taken_over_from_a_stale_commit_is_not_retried():
+    runtime = build_test_graph_runtime()
+    workbench = runtime.graph.record_workbench
+    original_commit = workbench.commit
+    calls = []
+
+    def stale_takeover(plan_id, **kwargs):
+        # Another writer lands, and this plan still holds an earlier caller's
+        # commit attempt, which may yet write: retrying could write twice.
+        if calls:
+            return original_commit(plan_id, **kwargs)
+        calls.append(plan_id)
+        other = runtime.record(
+            replace(
+                request(),
+                summary="Other",
+                scope={"service": "billing"},
+                idempotency_key=None,
+            )
+        )
+        assert other.accepted
+        store = workbench.plan_store
+        stored = store.get(pot_id="capture", plan_id=plan_id)
+        store.save(replace(stored, commit_attempt_id="earlier-caller"))
+        result = original_commit(plan_id, **kwargs)
+        stored = store.get(pot_id="capture", plan_id=plan_id)
+        store.save(replace(stored, commit_attempt_id="earlier-caller"))
+        return result
+
+    workbench.commit = stale_takeover
+    result = runtime.record(request())
+    workbench.commit = original_commit
+    assert not result.accepted
+    plans = workbench.plan_store.list(pot_id="capture")
+    assert not any(
+        ":attempt:" in str(p.original_payload.get("idempotency_key")) for p in plans
+    )

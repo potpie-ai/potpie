@@ -99,6 +99,29 @@ def test_invalid_endpoints_inferred_from_key_prefixes_rejected() -> None:
         )
     )
     assert untyped_valid.ok
+    # A padded prefix must type the same way here as in the lowerer.
+    padded = validate_semantic_request(
+        _req(
+            _link(
+                subject={"key": "repo :alpha"},
+                predicate="DEFINED_IN",
+                object={"key": "repo:beta"},
+            )
+        )
+    )
+    assert any(i.code == "invalid_endpoints" for i in padded.errors)
+    padded_valid = _req(
+        _link(
+            subject={"key": "service :alpha"},
+            predicate="DEFINED_IN",
+            object={"key": "repo:beta"},
+        )
+    )
+    plan = validate_semantic_request(padded_valid)
+    assert plan.ok
+    lower_semantic_request(padded_valid, plan)
+    labels = {e.entity_key: e.labels for e in plan.batch.entity_upserts}
+    assert "Service" in labels["service :alpha"]
 
 
 def test_key_prefix_mismatch_rejected() -> None:
