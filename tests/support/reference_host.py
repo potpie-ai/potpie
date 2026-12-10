@@ -61,6 +61,7 @@ from potpie.runtime.hosting import (
     ServiceResourceComposer,
     SourceInfo,
     SourceListResult,
+    SourceRemoveResult,
     Success,
     TypedOperationHandler,
     WhoamiResult,
@@ -329,6 +330,13 @@ class ReferenceHostHandler:
         )
         rows.append(source)
         return source
+
+    def _source_remove(self, request, actor_id, context):
+        rows = self._state.sources.get(context.value, [])
+        self._state.sources[context.value] = [
+            row for row in rows if row.source_id != request.source_id
+        ]
+        return SourceRemoveResult(removed=request.source_id)
 
     def _whoami(self, request, actor_id, context):
         return WhoamiResult(subject=actor_id, mode="api_key", detail=HOST_ID)

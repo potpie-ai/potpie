@@ -22,7 +22,7 @@ from potpie_context_engine.core.ports.claim_query import (
     ClaimQueryFilter,
 )
 from potpie_context_engine.core.repository_visibility import is_hidden
-from potpie_context_engine.core.runtime import build_graph_runtime
+from potpie_context_engine.core.runtime import build_graph_runtime_with_sources
 from potpie_context_engine.testing import (
     InMemoryGraphInboxStore,
     InMemoryGraphPlanStore,
@@ -174,7 +174,7 @@ def test_reads_fill_their_page_from_the_one_allowed_source(graph):
     writing: dict[str, int | None] = {"id": None}
     allowed: dict[str, list[int] | None] = {"ids": None}
     stores = (backend, InMemoryGraphPlanStore(), InMemoryGraphInboxStore())
-    runtime = build_graph_runtime(
+    runtime = build_graph_runtime_with_sources(
         *stores,
         source_id=lambda pot_id: writing["id"],
         allowed_source_ids=lambda pot_id: allowed["ids"],
@@ -254,7 +254,7 @@ def test_reads_fill_their_page_from_the_one_allowed_source(graph):
     # Then a write tied to no source, and one stored before sources were
     # recorded: allowing nothing shows only those.
     write(runtime, None, "n", 1)
-    write(build_graph_runtime(*stores), None, "m", 1)
+    write(build_graph_runtime_with_sources(*stores), None, "m", 1)
     allowed["ids"] = []
     shown = read(page=2)
     assert shown == {

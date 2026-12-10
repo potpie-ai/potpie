@@ -1105,10 +1105,6 @@ def build_graph_runtime(
     commit_host: str = "local",
     commit_actor: Callable[[], str] | None = None,
     commit_authorize: Callable[[str, str], Awaitable[object]] | None = None,
-    source_repository: Callable[[str], str | None] | None = None,
-    allowed_repositories: AllowedRepositories | None = None,
-    source_id: Callable[[str], int | None] | None = None,
-    allowed_source_ids: AllowedSourceIds | None = None,
 ) -> GraphRuntime:
     """Validate composition and return the single supported graph runtime.
 
@@ -1134,6 +1130,65 @@ def build_graph_runtime(
       that created it) and ``commit_authorize`` (an async ``(pot_id, access)``
       check that raises to deny, where access is ``"read"``, ``"write"`` or
       ``"admin"``).
+
+    Both belong to the host. When ``commit_authorize`` is omitted, commit
+    history and rollback are refused; when ``commit_actor`` is omitted, restore
+    receipts and previews record an anonymous ``"unnamed"`` actor, never the
+    account that owns the process.
+
+    ``resource_index`` is optional and unvalidated on purpose: a runtime
+    composed without a document store (an ingestion pipeline, a test) is a
+    legitimate deployment, and the read trunk substitutes a fail-closed profile
+    that answers ``match_mode="disabled"`` rather than dropping the family from
+    the advertised contract.
+
+    Raises ``RuntimeCompositionError`` when a dependency does not implement
+    its documented contract.
+    """
+    return build_graph_runtime_with_sources(
+        backend,
+        plan_store,
+        inbox_store,
+        definition,
+        policy=policy,
+        observability=observability,
+        reconciliation_config=reconciliation_config,
+        resource_index=resource_index,
+        resource_store=resource_store,
+        commit_mirror=commit_mirror,
+        preview_store=preview_store,
+        commit_host=commit_host,
+        commit_actor=commit_actor,
+        commit_authorize=commit_authorize,
+    )
+
+
+def build_graph_runtime_with_sources(
+    backend: GraphBackend,
+    plan_store: GraphPlanStorePort,
+    inbox_store: GraphInboxStorePort | None = None,
+    definition: GraphDefinition = DEFAULT_GRAPH_DEFINITION,
+    *,
+    policy: GraphMutationPolicy = DEFAULT_MUTATION_POLICY,
+    observability: GraphObserver | None = None,
+    reconciliation_config: ReconciliationConfig | None = None,
+    resource_index: ResourceIndexPort | None = None,
+    resource_store: ResourceStorePort | None = None,
+    commit_mirror: Any = None,
+    preview_store: RollbackPreviewStorePort | None = None,
+    commit_host: str = "local",
+    commit_actor: Callable[[], str] | None = None,
+    commit_authorize: Callable[[str, str], Awaitable[object]] | None = None,
+    source_repository: Callable[[str], str | None] | None = None,
+    allowed_repositories: AllowedRepositories | None = None,
+    source_id: Callable[[str], int | None] | None = None,
+    allowed_source_ids: AllowedSourceIds | None = None,
+) -> GraphRuntime:
+    """``build_graph_runtime`` for a host that limits reads to sources.
+
+    Not part of the stable API: a host that uses it pins an exact engine
+    revision, and these parameters may change between revisions. The stable
+    way to hide a source's knowledge is to remove the source from its pot.
 
     * ``source_repository``: a callable taking a pot id and returning the
       repository (any spelling of its remote) the running request writes from,
@@ -1164,20 +1219,6 @@ def build_graph_runtime(
     them. Omitted, or both answering ``None``, reads return everything.
     Backends that support it apply this inside their queries; for the others
     it is applied after reading.
-
-    The commit actor and authorization belong to the host. When ``commit_authorize`` is omitted, commit
-    history and rollback are refused; when ``commit_actor`` is omitted, restore
-    receipts and previews record an anonymous ``"unnamed"`` actor, never the
-    account that owns the process.
-
-    ``resource_index`` is optional and unvalidated on purpose: a runtime
-    composed without a document store (an ingestion pipeline, a test) is a
-    legitimate deployment, and the read trunk substitutes a fail-closed profile
-    that answers ``match_mode="disabled"`` rather than dropping the family from
-    the advertised contract.
-
-    Raises ``RuntimeCompositionError`` when a dependency does not implement
-    its documented contract.
     """
 
     if not isinstance(definition, GraphDefinition):

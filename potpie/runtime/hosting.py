@@ -16,12 +16,8 @@ A managed host provides five things and gets the rest from this kit:
 * a :class:`HostOperationHandler` for the ``host.*`` catalog, and any
   :class:`HostExtension` operations of its own;
 * :class:`EngineServices` over one graph runtime built with
-  ``commit_actor=current_commit_actor``,
-  ``commit_authorize=authorize_scoped_commit`` and, when reads are limited
-  to allowed sources, ``source_repository=scoped_source_repository``,
-  ``allowed_repositories=scoped_allowed_repositories``,
-  ``source_id=scoped_source_id`` and
-  ``allowed_source_ids=scoped_allowed_source_ids``, its agent door being
+  ``commit_actor=current_commit_actor`` and
+  ``commit_authorize=authorize_scoped_commit``, its agent door being
   ``AgentContextService.for_graph_runtime(runtime)``.
 
 Plan and inbox stores may be async only (an async database pool): the kit
@@ -73,10 +69,6 @@ from potpie.runtime.commit_access import (
     commit_access_for,
     current_authorization_scope,
     current_commit_actor,
-    scoped_allowed_repositories,
-    scoped_allowed_source_ids,
-    scoped_source_id,
-    scoped_source_repository,
 )
 from potpie.runtime.coordinator import OperationCoordinator
 from potpie.runtime.endpoint import (
@@ -122,6 +114,8 @@ from potpie.runtime.host_operations import (
     RepoDefaultResult,
     RepoDefaultSetRequest,
     SourceAddRequest,
+    SourceRemoveRequest,
+    SourceRemoveResult,
     SourceListRequest,
     SourceListResult,
     WhoamiRequest,
@@ -258,6 +252,8 @@ __all__ = [
     "ServiceEngineOperations",
     "ServiceResourceComposer",
     "SourceAddRequest",
+    "SourceRemoveRequest",
+    "SourceRemoveResult",
     "SourceInfo",
     "SourceListRequest",
     "SourceListResult",
@@ -274,8 +270,4 @@ __all__ = [
     "current_commit_actor",
     "operation_spec",
     "run_in_worker_thread",
-    "scoped_allowed_repositories",
-    "scoped_allowed_source_ids",
-    "scoped_source_id",
-    "scoped_source_repository",
 ]

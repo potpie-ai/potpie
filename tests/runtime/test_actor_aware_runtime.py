@@ -36,6 +36,8 @@ from potpie.runtime.commit_access import (
     authorize_scoped_commit,
     commit_access_for,
     current_commit_actor,
+)
+from potpie.runtime._source_scope import (
     scoped_allowed_repositories,
     scoped_allowed_source_ids,
     scoped_source_id,

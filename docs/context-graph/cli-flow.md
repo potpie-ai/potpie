@@ -300,9 +300,10 @@ potpie source remove <id> [--pot <ref>]
   `unsupported`: the local daemon is single-user. JSON: `grant` →
   `{pot_id, actor_id, role}`, `revoke` → `{pot, actor_id, revoked}`, `grants` →
   `{pot, grants: [...]}`.
-- **Local-only lifecycle.** `pot rename`, `pot archive`, `source status <id>`
-  and `source remove` are served by the local host only; on a managed host they
-  are refused as `not_implemented` before anything runs.
+- **Local-only lifecycle.** `pot rename`, `pot archive` and `source status <id>`
+  are served by the local host only; on a managed host they are refused as
+  `not_implemented` before anything runs. `source remove` runs on both: a
+  managed host serves it as `host.source_remove`.
 - **`pot reset`** is the destructive per-pot wipe — note there is **no
   `graph reset`** command. The CLI resolves the exact pot once, binds
   confirmation to that context, and dispatches `ResetContextRequest` through
@@ -355,8 +356,12 @@ potpie source remove <id> [--pot <ref>]
   (see *Resources* below); anything else exits 1 with
   `unknown_source_kind`. `--default` is repo-only: passing it with another kind
   fails with `repo_default_not_applicable`.
-- **`source remove`** drops the registration only — it does not purge documents or
-  graph claims (a source row is not a key into the resource store).
+- **`source remove`** drops the registration — it does not purge documents or
+  graph claims (a source row is not a key into the resource store). A host that
+  records which source a write came from hides what it recorded as known from
+  the removed source on later reads; adding the source back shows it again.
+  `source add` and `source remove` are the supported way to choose which
+  sources a pot shows.
 
 ---
 

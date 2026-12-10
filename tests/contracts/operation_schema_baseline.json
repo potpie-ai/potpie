@@ -395,6 +395,22 @@
    },
    "safety": "shared_context_read"
   },
+  "host.source_remove": {
+   "context_required": true,
+   "destructive": false,
+   "family": "host",
+   "request": {
+    "kind": "ref",
+    "name": "SourceRemoveRequest"
+   },
+   "resource_identity_fields": [],
+   "resource_type": null,
+   "result": {
+    "kind": "ref",
+    "name": "SourceRemoveResult"
+   },
+   "safety": "exclusive_context_mutation"
+  },
   "host.whoami": {
    "context_required": false,
    "destructive": false,
@@ -9192,6 +9208,32 @@
    ],
    "kind": "object",
    "python": "potpie.runtime.host_operations.SourceListResult"
+  },
+  "SourceRemoveRequest": {
+   "fields": [
+    {
+     "default": "",
+     "name": "source_id",
+     "schema": {
+      "kind": "string"
+     }
+    }
+   ],
+   "kind": "object",
+   "python": "potpie.runtime.host_operations.SourceRemoveRequest"
+  },
+  "SourceRemoveResult": {
+   "fields": [
+    {
+     "default": "",
+     "name": "removed",
+     "schema": {
+      "kind": "string"
+     }
+    }
+   ],
+   "kind": "object",
+   "python": "potpie.runtime.host_operations.SourceRemoveResult"
   },
   "SubmitArtifactRequest": {
    "fields": [

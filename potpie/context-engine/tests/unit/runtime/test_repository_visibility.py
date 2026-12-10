@@ -25,7 +25,10 @@ from potpie_context_engine.core.repository_visibility import (
     plan_hidden,
     visible_receipt,
 )
-from potpie_context_engine.core.runtime import build_graph_runtime
+from potpie_context_engine.core.runtime import (
+    build_graph_runtime,
+    build_graph_runtime_with_sources,
+)
 from potpie_context_engine.testing import (
     InMemoryGraphInboxStore,
     InMemoryGraphPlanStore,
@@ -58,7 +61,7 @@ class _Host:
             plan_store or InMemoryGraphPlanStore(),
             InMemoryGraphInboxStore(),
         )
-        self.runtime = build_graph_runtime(
+        self.runtime = build_graph_runtime_with_sources(
             *stores,
             source_repository=lambda pot_id: self.source,
             allowed_repositories=lambda pot_id: self.allowed,
@@ -68,7 +71,7 @@ class _Host:
             commit_authorize=_allow,
         )
         # The same pot as a host served it before repositories were recorded.
-        self.before = build_graph_runtime(*stores)
+        self.before = build_graph_runtime_with_sources(*stores)
 
     def write(
         self,
@@ -785,7 +788,7 @@ async def test_filtered_history_reads_async_only_host_stores(
         )
     )
     plans = _AsyncOnlyPlans(plans)
-    served = build_graph_runtime(
+    served = build_graph_runtime_with_sources(
         _AsyncOnlyClaimsBackend(backend),
         plans,
         inbox,
@@ -830,7 +833,7 @@ async def test_history_does_not_look_up_plans_for_reverts(tmp_path):
         assert applied["ok"], applied
     backend, plans, inbox = host.stores
     plans = _AsyncOnlyPlans(plans)
-    served = build_graph_runtime(
+    served = build_graph_runtime_with_sources(
         backend,
         plans,
         inbox,
@@ -1135,7 +1138,7 @@ async def test_filtered_history_reads_a_bounded_number_of_plans(tmp_path, monkey
             )
         )
     counting = _CountingPlans(plans)
-    served = build_graph_runtime(
+    served = build_graph_runtime_with_sources(
         backend,
         counting,
         inbox,
@@ -1157,3 +1160,17 @@ async def test_filtered_history_reads_a_bounded_number_of_plans(tmp_path, monkey
     assert page["ok"] and len(page["headers"]) == 1, page
     # The commit's own plan is found by its mutation past the window bound.
     assert counting.rows <= 50 + 1
+
+
+def test_the_stable_builder_takes_no_source_settings() -> None:
+    """Source settings are internal: the stable builder refuses them, so no
+    host comes to depend on them through the public API."""
+    stores = (build_test_backend(), InMemoryGraphPlanStore(), InMemoryGraphInboxStore())
+    for name in (
+        "source_id",
+        "allowed_source_ids",
+        "source_repository",
+        "allowed_repositories",
+    ):
+        with pytest.raises(TypeError, match=name):
+            build_graph_runtime(*stores, **{name: lambda pot_id: None})
