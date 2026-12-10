@@ -407,9 +407,31 @@ def test_drift_check_and_cleanup_report_an_unavailable_index(tmp_path, monkeypat
                 SqliteFtsResourceIndex, "drop_document", lambda *a, **k: False
             )
             facade.delete(pot_id="p", slug="gone")
-            [report] = facade.index_rebuild(pot_id="p", doc="gone")
-            assert "could not be removed" in report.detail
+        # The document is re-imported after the rebuild first finds it gone
+        # and before it drops the entry; the import must survive the rebuild.
+        store_lacks = ResourceFacade._store_lacks
+        calls = []
+
+        def reimported_meanwhile(self, *, pot_id, slug):
+            calls.append(slug)
+            if len(calls) == 1:
+                facade.import_dir(pot_id=pot_id, slug=slug, files=files)
+                return True
+            return store_lacks(self, pot_id=pot_id, slug=slug)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ResourceFacade, "_store_lacks", reimported_meanwhile)
+            facade.index_rebuild(pot_id="p")
+        assert len(calls) == 2
         assert index.documents(pot_id="p") == ("gone",)
+        assert index.search(pot_id="p", query="cleanupmarker").hits
+        facade.delete(pot_id="p", slug="gone")
+        facade.import_dir(pot_id="p", slug="gone", files=files)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                SqliteFtsResourceIndex, "drop_document", lambda *a, **k: False
+            )
+            facade.delete(pot_id="p", slug="gone")
 
         def unavailable(*_args, **_kwargs):
             raise sqlite3.OperationalError("no such table: documents")

@@ -813,17 +813,25 @@ class ResourceFacade:
                     continue
                 if slug not in held:
                     continue
-                removed = self.index.drop_document(pot_id=pot_id, slug=slug)
+                drop = getattr(self.index, "drop_absent_document", None)
+                if callable(drop) and not drop(
+                    pot_id=pot_id,
+                    slug=slug,
+                    absent=lambda slug=slug: self._store_lacks(
+                        pot_id=pot_id, slug=slug
+                    ),
+                ):
+                    # Re-imported while this rebuild ran: index it below.
+                    present.add(slug)
+                    slugs = (*slugs, slug) if slug not in slugs else slugs
+                    continue
+                if not callable(drop):
+                    self.index.drop_document(pot_id=pot_id, slug=slug)
                 reports.append(
                     IndexReport(
                         doc=slug,
                         profile=_index_profile(self.index),
-                        detail=(
-                            "removed from the index: the store no longer holds it"
-                            if removed
-                            else "the store no longer holds it, but the index entry "
-                            "could not be removed; retry the rebuild"
-                        ),
+                        detail="removed from the index: the store no longer holds it",
                     )
                 )
             slugs = tuple(slug for slug in slugs if slug in present)

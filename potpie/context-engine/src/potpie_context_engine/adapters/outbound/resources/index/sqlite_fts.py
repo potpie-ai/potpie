@@ -877,6 +877,31 @@ class SqliteFtsResourceIndex:
                 raise
         return removed > 0
 
+    def drop_absent_document(
+        self, *, pot_id: str, slug: str, absent: Callable[[], bool]
+    ) -> bool:
+        """Drop a document the store no longer holds; ``False`` if it came back.
+
+        ``absent`` is asked again under the writer lock, which an import also
+        takes before it indexes, so a re-import that finished first is kept and
+        one that finishes later re-indexes afterwards. Raises when the index
+        cannot open, since an unopened index proves nothing was removed.
+        """
+        doc = require_resource_slug(slug, kind="document")
+        conn = self._connect()
+        with self._lock:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if not absent():
+                    conn.rollback()
+                    return False
+                self._delete_document_rows(conn, pot_id=pot_id, doc=doc)
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+        return True
+
     def purge_pot(self, pot_id: str) -> bool:
         conn = self._try_connect()
         if conn is None:
