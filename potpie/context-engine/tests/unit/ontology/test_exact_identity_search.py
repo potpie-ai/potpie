@@ -361,3 +361,32 @@ def test_ticket_in_prose_ranks_its_record_first_without_dropping_others() -> Non
     assert keys[0] == "activity:linear:eng-123"
     assert "activity:github:pr:7" in keys
     assert env.metadata["match_status"] == "possible_matches"
+
+
+def test_ticket_in_prose_survives_a_one_item_limit() -> None:
+    # The PR outranks the ticket on evidence strength, so the ticket only
+    # survives if it is promoted before the reader cuts to max_items.
+    store = InMemoryClaimQueryStore()
+    for key, strength in (
+        ("activity:github:pr:7", "deterministic"),
+        ("activity:linear:eng-123", "stated"),
+    ):
+        store.add(
+            ClaimRow(
+                pot_id="p1",
+                predicate="TOUCHED",
+                subject_key=key,
+                object_key="repo:github.com/potpie-ai/potpie",
+                fact="parser ENG-123 decoding error",
+                evidence_strength=strength,
+            )
+        )
+
+    env = ReadOrchestrator(claim_query=store).resolve(
+        pot_id="p1",
+        query="parser ENG-123 decoding error",
+        include=["timeline"],
+        max_items=1,
+    )
+
+    assert [item.candidate_key for item in env.items] == ["activity:linear:eng-123"]

@@ -57,7 +57,7 @@ from potpie_context_engine.domain.ranking import RankingService
 from potpie_context_engine.application.search_identity import (
     exact_identity,
     mentioned_identity,
-    record_identity_matches,
+    payload_identity_matches,
     repositories_in,
 )
 
@@ -243,19 +243,7 @@ def _describe_search_result(
         item
         for item in items
         if ranking_identity is not None
-        and record_identity_matches(
-            ranking_identity,
-            canonical_key=(
-                item.payload.get("subject_key")
-                or item.payload.get("entity_key")
-                or item.candidate_key
-            ),
-            explicit_identity=(
-                item.payload.get("source_ref"),
-                item.payload.get("source_refs"),
-                item.payload.get("properties"),
-            ),
-        )
+        and payload_identity_matches(ranking_identity, item.payload, item.candidate_key)
     ]
 
     if identity is not None:

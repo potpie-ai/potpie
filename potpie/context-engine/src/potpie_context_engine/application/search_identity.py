@@ -99,6 +99,23 @@ def record_identity_matches(
     return False
 
 
+def payload_identity_matches(
+    identity: ExactIdentity, payload: Mapping[str, Any], candidate_key: Any
+) -> bool:
+    """Whether a reader item's payload is the record ``identity`` names."""
+    return record_identity_matches(
+        identity,
+        canonical_key=(
+            payload.get("subject_key") or payload.get("entity_key") or candidate_key
+        ),
+        explicit_identity=(
+            payload.get("source_ref"),
+            payload.get("source_refs"),
+            payload.get("properties"),
+        ),
+    )
+
+
 def _identities_of_kind(kind: str, values: Any) -> set[str]:
     text = " ".join(_strings((values,)))
     if kind == "pull_request":
@@ -197,6 +214,7 @@ __all__ = [
     "exact_text_needles",
     "exact_text_pattern",
     "mentioned_identity",
+    "payload_identity_matches",
     "record_identity_matches",
     "repositories_in",
 ]
