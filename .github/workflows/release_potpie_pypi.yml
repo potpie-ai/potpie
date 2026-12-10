@@ -576,7 +576,8 @@ jobs:
           - {runner: macos-latest, target: macos-arm64}
           - {runner: windows-latest, target: windows-amd64}
           - {runner: windows-11-arm, target: windows-arm64, architecture: arm64}
-        python: ["3.12", "3.13", "3.14"]
+        # The abi3 wheel covers 3.12+; test the oldest and newest supported Pythons.
+        python: ["3.12", "3.14"]
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:

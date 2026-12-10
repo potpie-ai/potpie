@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import secrets
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -17,6 +18,12 @@ from potpie.runtime.protocol import (
     TransportFailure,
 )
 from potpie_context_engine import Failure
+
+
+def generate_bearer_token() -> str:
+    """Generate one 256-bit local bearer secret for a daemon boot."""
+
+    return secrets.token_urlsafe(32)
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,4 +149,4 @@ class HttpDaemonTransport:
             return self._client
 
 
-__all__ = ["HttpDaemonTransport", "RuntimeEndpoint"]
+__all__ = ["HttpDaemonTransport", "RuntimeEndpoint", "generate_bearer_token"]

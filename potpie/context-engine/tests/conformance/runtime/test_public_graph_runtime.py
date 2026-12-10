@@ -62,8 +62,8 @@ from potpie_context_engine.testing import (
 from potpie_context_engine.adapters.outbound.graph.backends.embedded_backend import (
     EmbeddedGraphBackend,
 )
-from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-    LocalJsonGraphPlanStore,
+from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+    LocalSqliteGraphPlanStore,
 )
 
 
@@ -352,11 +352,11 @@ def test_public_runtime_uses_embedded_atomic_version_across_instances(tmp_path) 
     graph_home = tmp_path / "graph"
     first = build_graph_runtime(
         EmbeddedGraphBackend(home=graph_home),
-        LocalJsonGraphPlanStore(home=tmp_path / "plans-a"),
+        LocalSqliteGraphPlanStore(home=tmp_path / "plans-a"),
     )
     second = build_graph_runtime(
         EmbeddedGraphBackend(home=graph_home),
-        LocalJsonGraphPlanStore(home=tmp_path / "plans-b"),
+        LocalSqliteGraphPlanStore(home=tmp_path / "plans-b"),
     )
     payload = {
         "operations": [

@@ -248,13 +248,13 @@ def test_receipt_versions_require_exact_integers(field, value):
 )
 def test_corrupt_persisted_prepared_version_cannot_execute(tmp_path, field, value):
     import json
-    from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-        LocalJsonGraphPlanStore,
+    from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+        LocalSqliteGraphPlanStore,
     )
     from potpie_context_engine.testing import InMemoryGraphBackend
     from potpie_context_engine.core.runtime import build_graph_runtime
 
-    store = LocalJsonGraphPlanStore(tmp_path)
+    store = LocalSqliteGraphPlanStore(tmp_path)
     backend = InMemoryGraphBackend()
     runtime = build_graph_runtime(backend=backend, plan_store=store)
     proposal = runtime.propose(
@@ -268,11 +268,16 @@ def test_corrupt_persisted_prepared_version_cannot_execute(tmp_path, field, valu
         },
         pot_id="pot",
     )
-    raw = json.loads(store._path.read_text())
-    raw["plans"]["pot"][proposal.plan_id]["prepared"][field] = value
-    store._path.write_text(json.dumps(raw))
-    before = store._path.read_bytes()
+    import sqlite3
+
+    with sqlite3.connect(store._path) as conn:
+        (stored,) = conn.execute("SELECT record FROM plans").fetchone()
+        raw = json.loads(stored)
+        raw["prepared"][field] = value
+        conn.execute("UPDATE plans SET record=?", (json.dumps(raw),))
+        before = conn.execute("SELECT record FROM plans").fetchall()
     with pytest.raises(MutationPersistenceError):
         runtime.commit(proposal.plan_id, pot_id="pot")
     assert backend.mutation.current_version("pot") == 0
-    assert store._path.read_bytes() == before
+    with sqlite3.connect(store._path) as conn:
+        assert conn.execute("SELECT record FROM plans").fetchall() == before

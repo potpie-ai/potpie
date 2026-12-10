@@ -193,11 +193,11 @@ def test_process_dies_after_graph_commit_before_plan_finalization(tmp_path):
     from potpie_context_engine.adapters.outbound.graph.backends.embedded_backend import (
         EmbeddedGraphBackend,
     )
-    from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-        LocalJsonGraphPlanStore,
+    from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+        LocalSqliteGraphPlanStore,
     )
 
-    store = LocalJsonGraphPlanStore(tmp_path)
+    store = LocalSqliteGraphPlanStore(tmp_path)
     wb = GraphWorkbenchService(
         backend=EmbeddedGraphBackend(home=tmp_path), plan_store=store
     )
@@ -227,9 +227,9 @@ import os, sys
 from pathlib import Path
 from dataclasses import replace
 from potpie_context_engine.adapters.outbound.graph.backends.embedded_backend import EmbeddedGraphBackend
-from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import LocalJsonGraphPlanStore
+from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import LocalSqliteGraphPlanStore
 from potpie_context_engine.core.graph_mutations import ProvenanceContext
-home=Path(sys.argv[1]); store=LocalJsonGraphPlanStore(home)
+home=Path(sys.argv[1]); store=LocalSqliteGraphPlanStore(home)
 r=store.get(pot_id='p',plan_id=sys.argv[2]); backend=EmbeddedGraphBackend(home=home)
 backend.mutation.compare_and_apply(r.lowered_batch,expected_pot_id='p',expected_version=r.prepared.expected_version,
     provenance_context=replace(r.provenance or ProvenanceContext(),mutation_id=r.mutation_id,prepared=r.prepared))
@@ -244,7 +244,7 @@ os._exit(17)
         record.lowered_batch, expected_pot_id="p", mutation_id=record.mutation_id
     )
     recovered = GraphWorkbenchService(
-        backend=backend, plan_store=LocalJsonGraphPlanStore(tmp_path)
+        backend=backend, plan_store=LocalSqliteGraphPlanStore(tmp_path)
     ).commit(record.plan_id, pot_id="p", recover_stale=False)
     assert recovered.ok and recovered.execution == prior.result.execution
     assert backend.mutation.current_version("p") == 1

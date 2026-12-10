@@ -276,6 +276,31 @@ def _split_edge_properties(
 # ----------------------------------------------------------------------
 
 
+# A node that holds a key but lost its Entity label. The MATCH has no label, so
+# no index serves it: this costs a scan of every node in the graph per batch.
+_UNLABELED_KEY_OWNERS = (
+    "MATCH (e) WHERE e.group_id = $gid AND e.entity_key IN $keys "
+    "AND NOT e:Entity RETURN count(e) AS cnt"
+)
+
+
+async def _refuse_unlabeled_keys(session: Any, pot_id: str, keys: list[str]) -> None:
+    """Refuse keys a node without the Entity label holds.
+
+    The upsert MERGEs on the Entity label, so it would create a second node for
+    such a key. The atomic write path refuses the same case.
+    """
+    if not keys:
+        return
+    result = await session.run(_UNLABELED_KEY_OWNERS, gid=pot_id, keys=keys)
+    record = await result.single()
+    await result.consume()
+    if record is not None and int(record["cnt"]):
+        raise ValueError(
+            "invalid stored entity: existing entity is missing its Entity label"
+        )
+
+
 async def upsert_entities_async(
     driver: Any,
     pot_id: str,
@@ -290,6 +315,11 @@ async def upsert_entities_async(
     count = 0
     prov_props = provenance.to_properties()
     async with driver.session() as session:
+        await _refuse_unlabeled_keys(
+            session,
+            pot_id,
+            sorted({item.entity_key for item in items if not item.preserve_labels}),
+        )
         for item in items:
             if item.preserve_labels:
                 result = await session.run(

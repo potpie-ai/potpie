@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import dataclasses
+import errno
 import math
+import os
 import sqlite3
 import threading
 from unittest.mock import Mock
@@ -11,6 +13,9 @@ from unittest.mock import Mock
 import pytest
 
 from potpie_context_engine.adapters.outbound.resources.index import qdrant_sync
+from potpie_context_engine.adapters.outbound.resources.index.qdrant_embedded import (
+    QdrantEmbedded,
+)
 from potpie_context_engine.adapters.outbound.resources.index.qdrant_hybrid import (
     QdrantHybridResourceIndex,
 )
@@ -59,6 +64,11 @@ class FakeQdrant:
         self.lose_delete_ack = False
         self.upserts = []
         self.queries = []
+        self.optimizes = 0
+
+    def optimize(self):
+        self.check()
+        self.optimizes += 1
 
     def check(self):
         if self.offline:
@@ -93,16 +103,13 @@ class FakeQdrant:
             self.lose_delete_ack = False
             raise QdrantError("Qdrant request timed out")
 
-    def query(self, collection, vector, filter, limit, offset=0):
+    def query(self, collection, vector, match, limit, offset=0):
         self.check()
-        self.queries.append((filter, offset))
+        self.queries.append((match, offset))
         points = [
             p
             for p in self.collections[collection].values()
-            if all(
-                p["payload"].get(c["key"]) == c["match"]["value"]
-                for c in filter["must"]
-            )
+            if all(p["payload"].get(key) == value for key, value in match.items())
         ]
 
         def cosine(other):
@@ -437,11 +444,9 @@ def test_filters_and_namespaces_isolate_pots_documents_and_databases(tmp_path):
     assert result.semantic_candidates == 3
     assert {h.doc for h in result.hits} == {"first"}
     assert remote.queries[-1][0] == {
-        "must": [
-            {"key": "namespace", "match": {"value": index._namespace}},
-            {"key": "pot_id", "match": {"value": "p"}},
-            {"key": "doc", "match": {"value": "first"}},
-        ]
+        "namespace": index._namespace,
+        "pot_id": "p",
+        "doc": "first",
     }
     other = make_index(tmp_path / "two", remote)
     import_doc(other)
@@ -474,6 +479,7 @@ def test_stale_top_results_are_paged_until_valid_points_are_found(tmp_path):
     sync.prepare_points(
         conn,
         collection=index.collection,
+        destination=index.destination,
         model="test-v1",
         dimensions=3,
         pot_id=None,
@@ -527,6 +533,164 @@ def test_drain_budget_bounds_embedding_and_publication(tmp_path):
     assert report.embedded == 2 and report.remaining == 3
     assert len(index.transport.collections[index.collection]) == 2
     assert index.drain(budget=0).remaining == 3
+
+
+def test_switching_stores_republishes_what_each_store_missed(tmp_path):
+    service, embedded = FakeQdrant(), FakeQdrant()
+    embedder = Embedder()
+
+    def open_index(url, remote):
+        return QdrantHybridResourceIndex(
+            home=tmp_path, transport=remote, embedder=embedder, qdrant_url=url
+        )
+
+    first = open_index("http://qdrant.example", service)
+    import_doc(first, doc="a")
+    assert first.drain().remaining == 0
+    first.close()
+    offline = open_index(None, embedded)
+    import_doc(offline, doc="b")
+    assert offline.drain().remaining == 0
+    offline.close()
+    calls = embedder.calls
+    back = open_index("http://qdrant.example/", service)
+    assert back.pending_count() > 0
+    assert back.drain().remaining == 0
+    assert embedder.calls == calls
+    assert back.search(pot_id="p", doc="b", query="quota").semantic_candidates == 3
+
+
+def test_unwritable_embedded_store_keeps_lexical_search(tmp_path):
+    (tmp_path / "index").mkdir()
+    (tmp_path / "index" / "qdrant").write_text("not a directory")
+    index = QdrantHybridResourceIndex(
+        home=tmp_path, embedder=Embedder(), qdrant_url=None
+    )
+    import_doc(index)
+    result = index.search(pot_id="p", query="quota")
+    assert result.match_mode == "lexical" and result.hits
+    assert "cannot be opened" in index.status().detail
+    index.close()
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [("http://qdrant.example", None), (None, "http://qdrant.example")],
+    ids=["service-to-embedded", "embedded-to-service"],
+)
+def test_deletions_wait_for_the_store_that_holds_the_vectors(tmp_path, before, after):
+    stores = {before: FakeQdrant(), after: FakeQdrant()}
+
+    def open_index(url):
+        return QdrantHybridResourceIndex(
+            home=tmp_path, transport=stores[url], embedder=Embedder(), qdrant_url=url
+        )
+
+    first = open_index(before)
+    import_doc(first)
+    assert first.drain().remaining == 0
+    held = first.collection
+    first.close()
+    second = open_index(after)
+    assert second.drain().remaining == 0
+    second.drop_document(pot_id="p", slug="guide")
+    assert second.drain().remaining == 0
+    assert not stores[after].collections[second.collection]
+    # The previous store was never asked, so its deletion is not acknowledged.
+    assert len(stores[before].collections[held]) == 5
+    second.embedder = None
+    assert second.drain().remaining == 0
+    assert len(stores[before].collections[held]) == 5
+    second.close()
+
+    back = open_index(before)
+    assert back.pending_count() == 5
+    assert back.drain().remaining == 0
+    assert not stores[before].collections[held]
+    back.close()
+
+
+def test_unreadable_embedded_shard_keeps_keyword_search(tmp_path, monkeypatch):
+    # Simulate the denial: chmod does not bind root, and Windows ARM has no Edge.
+    real_stat = os.stat
+
+    def stat(path, *args, **kwargs):
+        if os.path.basename(path) == "edge_config.json":
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    index = QdrantHybridResourceIndex(
+        home=tmp_path, embedder=Embedder(), qdrant_url=None
+    )
+    import_doc(index)
+    result = index.search(pot_id="p", query="quota")
+    assert result.match_mode == "lexical" and result.hits
+    assert "cannot be read" in index.status().detail
+    index.close()
+
+
+def test_shard_recovery_writes_sqlite_outside_the_shard_lock(tmp_path):
+    """Recovery and cleanup must take SQLite, then the shard mutex.
+
+    Cleanup holds the SQLite writer lock while deleting from the shard. If
+    recovery held the shard mutex while waiting for SQLite, each would wait
+    for the other until SQLite's busy timeout.
+    """
+    root, db = tmp_path / "qdrant", tmp_path / "index.sqlite3"
+    recovering, cleaning = QdrantEmbedded(root), QdrantEmbedded(root)
+    cleanup = sqlite3.connect(db, isolation_level=None, check_same_thread=False)
+    cleanup.execute("CREATE TABLE marks(x)")
+    recovered = threading.Event()
+
+    def on_missing():
+        recovered.set()
+        conn = sqlite3.connect(db, timeout=10)
+        conn.execute("INSERT INTO marks VALUES(1)")
+        conn.commit()
+        conn.close()
+
+    cleanup.execute("BEGIN IMMEDIATE")
+    try:
+
+        def recover():
+            try:
+                recovering.ensure_collection("shard", 3, on_missing=on_missing)
+            except QdrantError:
+                pass  # No Edge on this platform; only the lock order matters.
+
+        recovery = threading.Thread(target=recover)
+        recovery.start()
+        assert recovered.wait(5)
+        deletion = threading.Thread(
+            target=cleaning.delete,
+            args=("shard", ["00000000-0000-0000-0000-000000000001"]),
+        )
+        deletion.start()
+        deletion.join(2)
+        assert not deletion.is_alive()
+    finally:
+        cleanup.execute("COMMIT")
+    recovery.join(10)
+    assert not recovery.is_alive()
+    assert cleanup.execute("SELECT COUNT(*) FROM marks").fetchone()[0] == 1
+    cleanup.close()
+    cleaning.close()
+    recovering.close()
+
+
+def test_store_compacts_once_after_writes_settle(tmp_path):
+    index = make_index(tmp_path)
+    import_doc(index)
+    assert index.drain(budget=2).remaining == 3
+    assert index.transport.optimizes == 0
+    assert index.drain().remaining == 0
+    assert index.transport.optimizes == 1
+    index.drain()
+    assert index.transport.optimizes == 1
+    index.drop_document(pot_id="p", slug="guide")
+    index.drain()
+    assert index.transport.optimizes == 2
 
 
 def test_zero_and_invalid_vectors_do_not_publish_bad_cosine_points(tmp_path):

@@ -519,12 +519,12 @@ class ReferenceHost:
         from potpie_context_engine.adapters.outbound.graph.inbox_stores.local_json import (
             LocalJsonGraphInboxStore,
         )
-        from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-            LocalJsonGraphPlanStore,
+        from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+            LocalSqliteGraphPlanStore,
         )
 
         state = ReferenceState()
-        plan_store: Any = LocalJsonGraphPlanStore(home=home)
+        plan_store: Any = LocalSqliteGraphPlanStore(home=home)
         inbox_store: Any = LocalJsonGraphInboxStore(home=home)
         if async_stores:
             plan_store = AsyncOnlyStore(plan_store)

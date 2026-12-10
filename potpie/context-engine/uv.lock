@@ -33,7 +33,6 @@ constraints = [
 overrides = [
     { name = "httpcore2", specifier = ">=2.10.0" },
     { name = "httpx2", specifier = ">=2.12.0" },
-    { name = "potpie-parsing", directory = "../parsing" },
 ]
 
 [[package]]
@@ -607,36 +606,53 @@ wheels = [
 ]
 
 [[package]]
+name = "execnet"
+version = "2.1.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/bf/89/780e11f9588d9e7128a3f87788354c7946a9cbb1401ad38a48c4db9a4f07/execnet-2.1.2.tar.gz", hash = "sha256:63d83bfdd9a23e35b9c6a3261412324f964c2ec8dcd8d3c6916ee9373e0befcd", size = 166622, upload-time = "2025-11-12T09:56:37.75Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ab/84/02fc1827e8cdded4aa65baef11296a9bbe595c474f0d6d758af082d849fd/execnet-2.1.2-py3-none-any.whl", hash = "sha256:67fba928dd5a544b783f6056f449e5e3931a5c378b128bc18501f7ea79e296ec", size = 40708, upload-time = "2025-11-12T09:56:36.333Z" },
+]
+
+[[package]]
 name = "falkordb"
-version = "1.6.1"
+version = "1.8.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "python-dateutil" },
     { name = "redis" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c8/3a/58da510e5800a5cdbf9591111e4287cbf68b475bf074db12a94e5db8bcea/falkordb-1.6.1.tar.gz", hash = "sha256:bbef448a0b43e00ff3062bd6201368618d7b36e969d16ba71e8b8e3fa90873d4", size = 103185, upload-time = "2026-04-28T13:24:44.524Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/08/03/0ad12321a49b4bb6c860161f662a0838a3d5ae208a1d726ca6c5a7febcc1/falkordb-1.8.2.tar.gz", hash = "sha256:244dc61daf5e366a8455cea916e4cf58777273129a9d7dee657c5a3ee4e18bf7", size = 135921, upload-time = "2026-11-11T09:56:25.339Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/90/02/1cf9cef72228ca2b2776b4ed0cb2645298ddcc57c1fe2c545cd46bc11eae/falkordb-1.6.1-py3-none-any.whl", hash = "sha256:cf51caeb433c04db303de5967a0c2590675fcc0354e80997870b1e0497d30c34", size = 37802, upload-time = "2026-04-28T13:24:45.677Z" },
+    { url = "https://files.pythonhosted.org/packages/7a/fc/482b45ba427e6cea7e34e20c60986fa6aec7cb92a21167323a675f3388bb/falkordb-1.8.2-py3-none-any.whl", hash = "sha256:a6588c3b5ba21985372ad73620eb2d83183483ba9bc78e261b62a107ca20e418", size = 40823, upload-time = "2026-11-11T09:56:24.04Z" },
+]
+
+[package.optional-dependencies]
+hiredis = [
+    { name = "redis", extra = ["hiredis"] },
 ]
 
 [[package]]
 name = "falkordblite"
-version = "0.10.0"
+version = "0.13.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "falkordb" },
+    { name = "falkordb", extra = ["hiredis"] },
     { name = "psutil" },
     { name = "redis" },
     { name = "setuptools" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/70/03/afbb6e0f03c302aa9b64a38e1a2c43664f86921f0dcbf03ec9e31da06ac6/falkordblite-0.10.0.tar.gz", hash = "sha256:65a72abafd30711f699c15571df6959edb8901605053ce940ccdd837832e709b", size = 23675620, upload-time = "2026-05-02T13:12:29.429Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f9/a5/ba6dec48e979a53221406c39ea0b88a44c24cfbd91fd188bc257ad9df9fe/falkordblite-0.13.1.tar.gz", hash = "sha256:84e559a2701f79667cb142313a261d0891f79fdccbdce2a99c3427cd20bcda9a", size = 4907375, upload-time = "2026-12-05T09:35:58.499Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0e/43/39d8cf13964784447676d24f0cefa3bdc99c10e647c71e6a4172d302dcac/falkordblite-0.10.0-cp312-cp312-macosx_10_13_x86_64.macosx_15_0_arm64.whl", hash = "sha256:741fda166170513db1815d5369870e47d44da2e9b85320fddbc50c88a7338d51", size = 17752268, upload-time = "2026-05-02T13:11:57.906Z" },
-    { url = "https://files.pythonhosted.org/packages/8a/5e/d343c5249bd24c6614e8c1b718a73bb9f68beb2cf90464bc51c9436d25af/falkordblite-0.10.0-cp312-cp312-manylinux_2_39_x86_64.whl", hash = "sha256:ee9659bd0c7cdf0c2532977f2ec8bf1d1ab01cb3b6776e50c67046481f3162c7", size = 36154066, upload-time = "2026-05-02T13:12:05.435Z" },
-    { url = "https://files.pythonhosted.org/packages/f6/1e/18612dc9e75e5c02a281a49d97b56b5504eb5907f971c68e8a5801033f36/falkordblite-0.10.0-cp313-cp313-macosx_10_13_x86_64.macosx_15_0_arm64.whl", hash = "sha256:54a051cbc0bb25b30e65f46ddb1b63149a80bb7004c97615d39c491d492a6d9b", size = 17752240, upload-time = "2026-05-02T13:12:08.837Z" },
-    { url = "https://files.pythonhosted.org/packages/2e/cf/d792cf46292f7756f96727916e77ebf9821371e22bff65ed8e90db6b80b9/falkordblite-0.10.0-cp313-cp313-manylinux_2_39_x86_64.whl", hash = "sha256:7d52a3665f6de30cbffc5809a1c6d722492c95bf8dae4a7ee108ca58da939b25", size = 36154069, upload-time = "2026-05-02T13:12:15.742Z" },
-    { url = "https://files.pythonhosted.org/packages/ab/57/eb2ac5824f7831fcb550468cc504a944adfee1b0c5a09b4bc684b0217976/falkordblite-0.10.0-cp314-cp314-macosx_10_15_x86_64.macosx_15_0_arm64.whl", hash = "sha256:5eff806e09902b36f34a7c058de0dcf237f0ae047d2b39c0423a5d6a52193341", size = 17752257, upload-time = "2026-05-02T13:12:18.896Z" },
-    { url = "https://files.pythonhosted.org/packages/3f/a6/6eba83964a0633aeee698a1fbd23b954ce39ee4cfd7eced73f52d95ca89a/falkordblite-0.10.0-cp314-cp314-manylinux_2_39_x86_64.whl", hash = "sha256:b36665ebd9e2d5e38b401b34f7ba6f0b22e5b88cbc817971c8c1d71a8ad305f7", size = 36154066, upload-time = "2026-05-02T13:12:26.001Z" },
+    { url = "https://files.pythonhosted.org/packages/1f/a7/a23c19ae0cea56f981646ee5fab21964fc113cacffdcd057b878f3e690ca/falkordblite-0.13.1-cp312-cp312-macosx_12_0_arm64.whl", hash = "sha256:758d441875c6292e6d4e14d6fa7ba327032597a48247517ad88edac273c8882b", size = 23644232, upload-time = "2026-12-05T09:35:23.265Z" },
+    { url = "https://files.pythonhosted.org/packages/31/d7/d281c70a4c319b3aade60b40a3e20df311dafb875999225679df19bef893/falkordblite-0.13.1-cp312-cp312-manylinux_2_34_aarch64.whl", hash = "sha256:5dddaca4f7321260f572950689f9167d1a7314c2d01a6c64cedf19724d41b627", size = 38705106, upload-time = "2026-12-05T09:35:26.46Z" },
+    { url = "https://files.pythonhosted.org/packages/75/0e/619f3dc2f47d7b1f96292e7f7a8b9eb314e8702666affed03676b9156b87/falkordblite-0.13.1-cp312-cp312-manylinux_2_34_x86_64.whl", hash = "sha256:d0dc7cb5b3bc60b8a850d6e53f479e0e008580fa64c642b5e1bb22a5f1e666e6", size = 40442606, upload-time = "2026-12-05T09:35:29.527Z" },
+    { url = "https://files.pythonhosted.org/packages/49/f1/f97851bc0aae7d7b9e07e581d71b96163027f3bff51f059463f608468a2c/falkordblite-0.13.1-cp313-cp313-macosx_12_0_arm64.whl", hash = "sha256:26894aacb1ecebb20f621ce32f6dfdcc02b255097979fa0d580cc8663fec2f67", size = 23644218, upload-time = "2026-12-05T09:35:31.902Z" },
+    { url = "https://files.pythonhosted.org/packages/2e/61/27b0a4b2368efe9a067bf3bceb81f7be3fc819b8cbe7a150436b4f33410d/falkordblite-0.13.1-cp313-cp313-manylinux_2_34_aarch64.whl", hash = "sha256:2b72e9adf18abfa1f0444a5dc5c27b0b8edda061dd5d7cd8169bb0e1545e4c74", size = 38705108, upload-time = "2026-12-05T09:35:34.592Z" },
+    { url = "https://files.pythonhosted.org/packages/4a/96/5b40cd13b6206c26c72c792c2fc4e446eeb7b9cbf6125f4fe13ef4bfa2c7/falkordblite-0.13.1-cp313-cp313-manylinux_2_34_x86_64.whl", hash = "sha256:96e8cbffab6aff79f4c44626438e932abaa4b29fe7452fb1594e13152ac35526", size = 40442606, upload-time = "2026-12-05T09:35:37.567Z" },
+    { url = "https://files.pythonhosted.org/packages/ff/47/28246b9b0aa708e435641a2bd4df7106c454306f159f28b56ed8335d5988/falkordblite-0.13.1-cp314-cp314-macosx_12_0_arm64.whl", hash = "sha256:54ce449d8cd3a4236a9ecdf694324a29b1326b77d1348818cc5a0bc1e330006e", size = 23644215, upload-time = "2026-12-05T09:35:40.496Z" },
+    { url = "https://files.pythonhosted.org/packages/ec/ff/5a8a39cfb51328ffa0f924c32e9160fc47300ea60219b67ef06d7dd1ef8a/falkordblite-0.13.1-cp314-cp314-manylinux_2_34_aarch64.whl", hash = "sha256:e1647e510a4f883eb659379930b37e321db82b51e07c4da512d7f599313504e2", size = 38705114, upload-time = "2026-12-05T09:35:43.558Z" },
+    { url = "https://files.pythonhosted.org/packages/e5/3d/48531081ffcca4fed94680ef98db9da0bc978a4c1fa32fdbf3eab2f71c85/falkordblite-0.13.1-cp314-cp314-manylinux_2_34_x86_64.whl", hash = "sha256:06e46ff6541855d4b4fdc6c7d183dc12f4cb81fb7368b57ccf4909f1ffe89aaf", size = 40442619, upload-time = "2026-12-05T09:35:46.615Z" },
 ]
 
 [[package]]
@@ -1952,22 +1968,22 @@ dependencies = [
 all = [
     { name = "aiohttp" },
     { name = "falkordb" },
-    { name = "falkordblite", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and sys_platform == 'linux') or (sys_platform != 'linux' and sys_platform != 'win32')" },
+    { name = "falkordblite", marker = "(platform_machine != 'x86_64' and sys_platform == 'darwin') or (sys_platform != 'darwin' and sys_platform != 'win32')" },
     { name = "fastapi" },
     { name = "hatchet-sdk" },
     { name = "hiredis", marker = "sys_platform != 'win32'" },
     { name = "httpx" },
-    { name = "ladybug", marker = "sys_platform == 'win32'" },
+    { name = "ladybug", marker = "(platform_machine == 'x86_64' and sys_platform == 'darwin') or sys_platform == 'win32'" },
     { name = "neo4j" },
     { name = "opentelemetry-exporter-otlp", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64') or sys_platform != 'win32'" },
     { name = "opentelemetry-exporter-otlp-proto-http", marker = "(platform_machine == 'ARM64' and sys_platform == 'win32') or (platform_machine == 'aarch64' and sys_platform == 'win32') or (platform_machine == 'arm64' and sys_platform == 'win32')" },
     { name = "opentelemetry-instrumentation-openai" },
     { name = "opentelemetry-sdk" },
-    { name = "potpie-falkordblite", marker = "(platform_machine == 'ARM64' and sys_platform == 'linux') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'arm64' and sys_platform == 'linux')" },
     { name = "psycopg", extra = ["binary", "pool"] },
     { name = "pydantic-ai-slim" },
     { name = "pydantic-deep" },
     { name = "pygithub" },
+    { name = "qdrant-edge-py", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64') or sys_platform != 'win32'" },
     { name = "redis", marker = "sys_platform != 'win32'" },
     { name = "sentence-transformers" },
     { name = "sentry-sdk" },
@@ -2005,10 +2021,10 @@ ladybug = [
 ]
 local = [
     { name = "falkordb" },
-    { name = "falkordblite", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and sys_platform == 'linux') or (sys_platform != 'linux' and sys_platform != 'win32')" },
+    { name = "falkordblite", marker = "(platform_machine != 'x86_64' and sys_platform == 'darwin') or (sys_platform != 'darwin' and sys_platform != 'win32')" },
     { name = "hiredis", marker = "sys_platform != 'win32'" },
-    { name = "ladybug", marker = "sys_platform == 'win32'" },
-    { name = "potpie-falkordblite", marker = "(platform_machine == 'ARM64' and sys_platform == 'linux') or (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'arm64' and sys_platform == 'linux')" },
+    { name = "ladybug", marker = "(platform_machine == 'x86_64' and sys_platform == 'darwin') or sys_platform == 'win32'" },
+    { name = "qdrant-edge-py", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64') or sys_platform != 'win32'" },
     { name = "redis", marker = "sys_platform != 'win32'" },
 ]
 neo4j = [
@@ -2033,19 +2049,20 @@ reconciliation-agent = [
 [package.dev-dependencies]
 dev = [
     { name = "pytest-cov" },
+    { name = "pytest-xdist" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", marker = "extra == 'hatchet'", specifier = ">=3.14.3" },
-    { name = "falkordb", marker = "extra == 'local'", specifier = ">=1.6.1" },
-    { name = "falkordblite", marker = "(python_full_version >= '3.12' and platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and sys_platform == 'linux' and extra == 'local') or (python_full_version >= '3.12' and sys_platform != 'linux' and sys_platform != 'win32' and extra == 'local')", specifier = ">=0.10.0" },
+    { name = "falkordb", marker = "extra == 'local'", specifier = ">=1.8" },
+    { name = "falkordblite", marker = "(python_full_version >= '3.12' and platform_machine != 'x86_64' and sys_platform == 'darwin' and extra == 'local') or (python_full_version >= '3.12' and sys_platform != 'darwin' and sys_platform != 'win32' and extra == 'local')", specifier = ">=0.13.1" },
     { name = "fastapi", marker = "extra == 'http'", specifier = ">=0.115.0" },
     { name = "hatchet-sdk", marker = "extra == 'hatchet'", specifier = ">=1.29.0" },
     { name = "hiredis", marker = "python_full_version >= '3.12' and sys_platform != 'win32' and extra == 'local'", specifier = ">=3.0.0" },
     { name = "httpx", specifier = ">=0.28.0" },
     { name = "httpx", marker = "extra == 'http'", specifier = ">=0.28.0" },
-    { name = "ladybug", marker = "sys_platform == 'win32' and extra == 'local'", specifier = ">=0.20.4,<0.21" },
+    { name = "ladybug", marker = "(platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'local') or (sys_platform == 'win32' and extra == 'local')", specifier = ">=0.20.4,<0.21" },
     { name = "ladybug", marker = "extra == 'ladybug'", specifier = ">=0.20.4,<0.21" },
     { name = "neo4j", marker = "extra == 'neo4j'", specifier = ">=5.28.0" },
     { name = "openai", marker = "extra == 'benchmarks'", specifier = ">=1.50.0" },
@@ -2054,8 +2071,7 @@ requires-dist = [
     { name = "opentelemetry-instrumentation-openai", marker = "extra == 'observability'", specifier = ">=0.40b0" },
     { name = "opentelemetry-sdk", marker = "extra == 'observability'", specifier = ">=1.27.0" },
     { name = "potpie-context-engine", extras = ["http", "local", "neo4j", "postgres", "hatchet", "observability", "embeddings", "github", "reconciliation-agent"], marker = "extra == 'all'" },
-    { name = "potpie-falkordblite", marker = "(platform_machine == 'ARM64' and sys_platform == 'linux' and extra == 'local') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'local') or (platform_machine == 'arm64' and sys_platform == 'linux' and extra == 'local')", directory = "../../scripts/packaging/falkordblite" },
-    { name = "potpie-parsing", specifier = ">=0.3,<0.4" },
+    { name = "potpie-parsing", specifier = ">=0.1,<0.2" },
     { name = "psycopg", extras = ["binary", "pool"], marker = "extra == 'postgres'", specifier = ">=3.2" },
     { name = "pydantic", specifier = ">=2.0" },
     { name = "pydantic-ai-slim", marker = "extra == 'reconciliation-agent'", specifier = ">=2.53.0" },
@@ -2064,7 +2080,8 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.0.3" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24.0" },
     { name = "pyyaml", marker = "extra == 'benchmarks'", specifier = ">=6.0" },
-    { name = "redis", marker = "python_full_version >= '3.12' and sys_platform != 'win32' and extra == 'local'", specifier = ">=7.1,<8" },
+    { name = "qdrant-edge-py", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra == 'local') or (sys_platform != 'win32' and extra == 'local')", specifier = ">=0.9.0,<0.10" },
+    { name = "redis", marker = "python_full_version >= '3.12' and sys_platform != 'win32' and extra == 'local'", specifier = ">=8,<9" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8.0" },
     { name = "sentence-transformers", marker = "extra == 'embeddings'", specifier = ">=5.6.0" },
     { name = "sentry-sdk", marker = "extra == 'observability'", specifier = ">=2.61.1,<3.0.0" },
@@ -2075,38 +2092,23 @@ requires-dist = [
 provides-extras = ["http", "local", "ladybug", "neo4j", "postgres", "benchmarks", "embeddings", "github", "reconciliation-agent", "hatchet", "observability", "all", "dev"]
 
 [package.metadata.requires-dev]
-dev = [{ name = "pytest-cov", specifier = ">=7.1.0" }]
-
-[[package]]
-name = "potpie-falkordblite"
-version = "0.10.0.post1"
-source = { directory = "../../scripts/packaging/falkordblite" }
-dependencies = [
-    { name = "falkordb" },
-    { name = "psutil" },
-    { name = "redis" },
-    { name = "setuptools" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "falkordb", specifier = ">=1.6.1,<1.8" },
-    { name = "psutil" },
-    { name = "redis", specifier = ">=7.1,<8" },
-    { name = "setuptools", specifier = ">38.0" },
+dev = [
+    { name = "pytest-cov", specifier = ">=7.1.0" },
+    { name = "pytest-xdist", specifier = ">=3.8.0" },
 ]
 
 [[package]]
 name = "potpie-parsing"
-version = "0.3.0"
-source = { directory = "../parsing" }
-
-[package.metadata]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "pytest", specifier = ">=9.0.3" },
-    { name = "pytest-benchmark", specifier = ">=5.2.3" },
+version = "0.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/79/a1/807779aaa75de645068625511bf88797957b9370d74016554aad90a62d85/potpie_parsing-0.1.0.tar.gz", hash = "sha256:73ca59bb1cf194335f5922dac28b02b4e031f4b7dbba5c1856f9a89a0bbc349b", size = 187775, upload-time = "2026-12-09T14:57:19.184Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/72/85/7ebc1e7cf95ab1c36273f16e3d93e6ae575bed9aa0245381541bc6fcb886/potpie_parsing-0.1.0-cp312-abi3-macosx_10_12_x86_64.whl", hash = "sha256:ab72c2d86cb26f4d6baf0e74c3e6eaafb34109ba9acf5e9e2199de89fcdf531a", size = 9248470, upload-time = "2026-12-09T14:57:08.223Z" },
+    { url = "https://files.pythonhosted.org/packages/97/07/6ffa76e560d9bad749ea53f56f6d451a264ca1ad1d8ad09a63fc68223754/potpie_parsing-0.1.0-cp312-abi3-macosx_11_0_arm64.whl", hash = "sha256:96f61e925638de68ff6914ea5dbaefb4377299cb7127d5c39f3396e959492160", size = 9154262, upload-time = "2026-12-09T14:57:10.104Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/71/25391e8126fbf7a18f313ddc644a30ce0960e13107730c91cc976fdc3496/potpie_parsing-0.1.0-cp312-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:fa657488fc80c0599cf90d312aca1fe4566c6b63c837677dabe4a5dbbf34aa32", size = 9567682, upload-time = "2026-12-09T14:57:12.11Z" },
+    { url = "https://files.pythonhosted.org/packages/bd/54/99f5deb59013e13a50a9482ddf395f718bb74212db62f68c4b7477cb7339/potpie_parsing-0.1.0-cp312-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:360f7864aa6c4270aed53175ca1ccd22b74e446007efeff2b4ba1fa91adc44a5", size = 9595909, upload-time = "2026-12-09T14:57:13.897Z" },
+    { url = "https://files.pythonhosted.org/packages/c0/7a/159d0977aa70a0ed06ba202a062511d69a6335d6f1eb9b0e4579b46d0911/potpie_parsing-0.1.0-cp312-abi3-win_amd64.whl", hash = "sha256:e263abca4f23191458f4602e25816e579552b4cf34a4ee271ef7a703da076cb7", size = 8889022, upload-time = "2026-12-09T14:57:15.81Z" },
+    { url = "https://files.pythonhosted.org/packages/6a/3b/1aa94629f1c496ed0499ee058ccffc58ddde37d5a8a28a9825c1fa9f1f4f/potpie_parsing-0.1.0-cp312-abi3-win_arm64.whl", hash = "sha256:bbe6c1e1a0fc8549b7e8517c9f07e3caefa3f47738b0f44374ac7e401d798a9d", size = 8545568, upload-time = "2026-12-09T14:57:17.541Z" },
 ]
 
 [[package]]
@@ -2657,6 +2659,19 @@ wheels = [
 ]
 
 [[package]]
+name = "pytest-xdist"
+version = "3.8.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "execnet" },
+    { name = "pytest" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/78/b4/439b179d1ff526791eb921115fca8e44e596a13efeda518b9d845a619450/pytest_xdist-3.8.0.tar.gz", hash = "sha256:7e578125ec9bc6050861aa93f2d59f1d8d085595d6551c2c90b6f4fad8d3a9f1", size = 88069, upload-time = "2025-07-01T13:30:59.346Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ca/31/d4e37e9e550c2b92a9cbc2e4d0b7420a27224968580b5a447f420847c975/pytest_xdist-3.8.0-py3-none-any.whl", hash = "sha256:202ca578cfeb7370784a8c33d6d05bc6e13b4f25b5053c30a152269fd10f0b88", size = 46396, upload-time = "2025-07-01T13:30:56.632Z" },
+]
+
+[[package]]
 name = "python-dateutil"
 version = "2.9.0.post0"
 source = { registry = "https://pypi.org/simple" }
@@ -2733,12 +2748,32 @@ wheels = [
 ]
 
 [[package]]
-name = "redis"
-version = "7.4.1"
+name = "qdrant-edge-py"
+version = "0.9.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/51/93/05e7d4a65285066a74f48697f9b9cde5cfce71398033d69ed83c3d98f5c9/redis-7.4.1.tar.gz", hash = "sha256:1a1df5067062cf7cbe677994e391f8ee0840f499d370f1a71266e0dd3aa9308e", size = 4945742, upload-time = "2026-06-05T09:10:06.703Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4a/2e/2677f3f93dae0497e7e33b6637302e7f3744efc553f34231183e32584885/redis-7.4.1-py3-none-any.whl", hash = "sha256:1fa4647af1c5e93a2c685aa248ee44cce092691146d41390518dabe9a99839b0", size = 410171, upload-time = "2026-06-05T09:10:05.128Z" },
+    { url = "https://files.pythonhosted.org/packages/39/8c/e059cdf79b9d3e2f797a6af13f1a22cb21ce5f39013d884e3835de5076de/qdrant_edge_py-0.9.0-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:d6b11f36455450a4215d7b528cce44be8cd19bf9f974738c864632967b536f51", size = 12775948, upload-time = "2026-10-22T12:54:44.629Z" },
+    { url = "https://files.pythonhosted.org/packages/3b/40/54627eff9afffff3bf918b8af0319cbede0eff0205a436c173eee0094002/qdrant_edge_py-0.9.0-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:7500651fa855462c96149a501dac4187ad9e73a91a9306ef20f827969f34ea8e", size = 11391293, upload-time = "2026-10-22T12:54:47.126Z" },
+    { url = "https://files.pythonhosted.org/packages/34/a5/7cfb5c877e418f20dec397bc09919ce1fcb7bc253f324f267e980c740dad/qdrant_edge_py-0.9.0-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:5ca5b0b3c0118610b8ac86b6cc962bb39fa220cc0487853a68664add7ba57c7e", size = 13832373, upload-time = "2026-10-22T12:54:49.417Z" },
+    { url = "https://files.pythonhosted.org/packages/38/b8/0e69f881da00d699483fa6d2dec19db682bbeb78706615a4d4b545397321/qdrant_edge_py-0.9.0-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:a285d655ee065d4bba81c638977098a137a3c614cdfffc4cc3974f485f72b1f2", size = 12990497, upload-time = "2026-10-22T12:54:52.009Z" },
+    { url = "https://files.pythonhosted.org/packages/30/75/0aa96e41a9e8c0e7c054e940d815ef53d7c9d0c71ce4d350ac65102eac3b/qdrant_edge_py-0.9.0-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:7bc734ea493d1f92e6b8af74bc68c4f903b2ca90593f899cd1b998cd12744da4", size = 13843316, upload-time = "2026-10-22T12:54:54.7Z" },
+    { url = "https://files.pythonhosted.org/packages/b4/44/43d7efb72a39fe5bb87926d99334d13524f9d52db090ba8471d91d3ad34b/qdrant_edge_py-0.9.0-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:b4757eaad2ec37f42fa3626881f66d13551b2dc20fee0cd9bc032b8abd54a900", size = 13184713, upload-time = "2026-10-22T12:54:57.289Z" },
+    { url = "https://files.pythonhosted.org/packages/24/34/cb4586e179425b1a81b642e0aefddf1f3e386a8b4e4a8fa9105da228d358/qdrant_edge_py-0.9.0-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:d1ec708b3806fcd18b664e6262422e8ef216ce16e76105075ae8e921671459c7", size = 14071841, upload-time = "2026-10-22T12:54:59.928Z" },
+    { url = "https://files.pythonhosted.org/packages/56/1d/9a5b31feccfcfd2542c1a6ac1221b258afadc50353f780d8ff62e23dd562/qdrant_edge_py-0.9.0-cp310-abi3-win_amd64.whl", hash = "sha256:78bafbe31a7f24a6e8428626b37408b4bbdf4c8a1e1044b102ace6a14d6b4d8c", size = 12624322, upload-time = "2026-10-22T12:55:02.48Z" },
+]
+
+[[package]]
+name = "redis"
+version = "8.2.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/10/8a/408dd829367bb62972bd5d91bd8cc283c24c8344f80a880d4b3901ce43fd/redis-8.2.0.tar.gz", hash = "sha256:58b1493d83ba8f0e3ffe6bd781194ca5c01c91267ae03d29c1087b0b3c7d79c9", size = 5809579, upload-time = "2026-11-23T08:31:56.692Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ea/8f/98458650cca985032598a59caca0641e7889cf4d536dc12dc032bef7df47/redis-8.2.0-py3-none-any.whl", hash = "sha256:4ff649f10fae5e7e97798fb2a84e84a0a66e98310d75cad2b5a572ce0f9f15a7", size = 732892, upload-time = "2026-11-23T08:31:55.011Z" },
+]
+
+[package.optional-dependencies]
+hiredis = [
+    { name = "hiredis" },
 ]
 
 [[package]]

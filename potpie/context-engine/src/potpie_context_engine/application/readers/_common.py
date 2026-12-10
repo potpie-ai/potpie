@@ -10,6 +10,7 @@ from typing import Any
 
 from potpie_context_engine.core.repository_identity import github_scope_name
 from potpie_context_engine.core.ports.claim_query import ClaimRow
+from potpie_context_engine.core.search_profile import search_span
 from potpie_context_engine.core.source_references import evidence_review_fields
 from potpie_context_engine.domain.ranking import (
     Candidate,
@@ -95,7 +96,8 @@ def rank_candidates(
     *, service: RankingService, candidates: Iterable[Candidate], req: ReadRequest
 ) -> list[RankedItem]:
     ctx = make_task_context(req)
-    ranked = service.rank(candidates, ctx)
+    with search_span("rank"):
+        ranked = service.rank(candidates, ctx)
     if req.max_items > 0:
         ranked = ranked[: req.max_items]
     return ranked

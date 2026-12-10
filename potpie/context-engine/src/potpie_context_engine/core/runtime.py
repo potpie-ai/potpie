@@ -290,6 +290,12 @@ class _AnalyticsPortBridge:
     def repair(self, *args: Any, **kwargs: Any) -> Any:
         return self._bridge.call("repair", *args, **kwargs)
 
+    def integrity(self, pot_id: str) -> tuple[str, ...] | None:
+        """Whole-pot integrity issues, or None when the backend has no check."""
+        if not callable(getattr(self._bridge._target, "integrity", None)):
+            return None
+        return tuple(self._bridge.call("integrity", pot_id))
+
     async def repair_async(self, *args: Any, **kwargs: Any) -> Any:
         return await self._bridge.call_async("repair", *args, **kwargs)
 
@@ -360,6 +366,16 @@ class _PlanStoreBridge(_StoreBridge):
     async def reserve_idempotency_async(self, *args: Any, **kwargs: Any) -> Any:
         self._require_reservation()
         return await self._bridge.call_async("reserve_idempotency", *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        # Expose the target's keyed reservation lookup only when it has one,
+        # so callers fall back to listing for stores without it.
+        if name == "get_reservation" and any(
+            callable(getattr(self._bridge._target, candidate, None))
+            for candidate in ("get_reservation", "get_reservation_async")
+        ):
+            return lambda **kwargs: self._bridge.call("get_reservation", **kwargs)
+        raise AttributeError(name)
 
     def _require_reservation(self) -> None:
         if not any(

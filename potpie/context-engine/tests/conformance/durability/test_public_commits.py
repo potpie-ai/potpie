@@ -178,15 +178,15 @@ async def test_concurrent_apply_has_one_native_commit(tmp_path):
 def test_a_runtime_without_host_commit_wiring_refuses_history_and_rollback(tmp_path):
     import getpass
 
-    from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-        LocalJsonGraphPlanStore,
+    from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+        LocalSqliteGraphPlanStore,
     )
     from potpie_context_engine.core.commit_service import CommitAccessDenied
     from potpie_context_engine.core.runtime import build_graph_runtime
 
     runtime = build_graph_runtime(
         EmbeddedGraphBackend(home=tmp_path),
-        LocalJsonGraphPlanStore(home=tmp_path),
+        LocalSqliteGraphPlanStore(home=tmp_path),
         commit_mirror=LocalCommitMirror(tmp_path / "index.sqlite"),
         preview_store=LocalRollbackPreviews(tmp_path / "previews.sqlite"),
     )

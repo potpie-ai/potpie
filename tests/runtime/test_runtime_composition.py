@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -220,6 +221,86 @@ def test_pot_source_and_repo_defaults_survive_runtime_reconstruction(
     )
 
 
+@pytest.mark.parametrize(
+    "remote",
+    [
+        pytest.param("ssh://git@github.com/acme/shop.git", id="ssh-url"),
+        pytest.param("https://alice@github.com/acme/shop", id="https-user"),
+        pytest.param(
+            "https://oauth2:glpat-secret@github.com/acme/shop.git",
+            id="https-credentials",
+        ),
+    ],
+)
+def test_repo_default_set_from_remote_url_matches_normalized_lookup(
+    runtime, tmp_path, remote
+) -> None:
+    pot = runtime.root.pots.create_pot(name="shop", use=True)
+
+    runtime.root.pots.set_repo_default(repo=remote, pot_id=pot.pot_id)
+
+    # Routing looks the default up by the clone's normalized origin remote.
+    assert runtime.root.pots.repo_default(repo="github.com/acme/shop") == pot.pot_id
+    assert runtime.root.pots.repo_default(repo=remote) == pot.pot_id
+    stored = (tmp_path / "pots.json").read_text()
+    assert "@github.com" not in stored
+    assert "glpat-secret" not in stored
+
+
+def _seed_repo_defaults(state_path, defaults: dict[str, str]) -> None:
+    state = json.loads(state_path.read_text())
+    state["repo_defaults"] = defaults
+    state_path.write_text(json.dumps(state))
+
+
+def test_repo_default_saved_with_url_user_is_still_read_and_cleared(
+    runtime, tmp_path
+) -> None:
+    pot = runtime.root.pots.create_pot(name="shop", use=True)
+    state_path = tmp_path / "pots.json"
+    # Older releases stored the URL's user in the key.
+    _seed_repo_defaults(state_path, {"git@github.com/acme/shop": pot.pot_id})
+
+    assert runtime.root.pots.repo_default(repo="github.com/acme/shop") == pot.pot_id
+    assert (
+        runtime.root.pots.repo_default(repo="ssh://git@github.com/acme/shop.git")
+        == pot.pot_id
+    )
+    assert runtime.root.pots.list_repo_defaults() == {
+        "github.com/acme/shop": pot.pot_id
+    }
+
+    assert runtime.root.pots.clear_repo_default(
+        repo="ssh://git@github.com/acme/shop.git"
+    )
+    assert runtime.root.pots.repo_default(repo="github.com/acme/shop") is None
+    assert "@github.com" not in state_path.read_text()
+
+
+def test_setting_a_repo_default_replaces_its_legacy_credential_key(
+    runtime, tmp_path
+) -> None:
+    old = runtime.root.pots.create_pot(name="old", use=True)
+    new = runtime.root.pots.create_pot(name="new", use=True)
+    state_path = tmp_path / "pots.json"
+    _seed_repo_defaults(
+        state_path,
+        {
+            "oauth2:glpat-secret@github.com/acme/shop": old.pot_id,
+            "github.com/acme/other": old.pot_id,
+        },
+    )
+
+    runtime.root.pots.set_repo_default(repo="github.com/acme/shop", pot_id=new.pot_id)
+
+    assert runtime.root.pots.repo_default(repo="github.com/acme/shop") == new.pot_id
+    assert runtime.root.pots.list_repo_defaults() == {
+        "github.com/acme/shop": new.pot_id,
+        "github.com/acme/other": old.pot_id,
+    }
+    assert "glpat-secret" not in state_path.read_text()
+
+
 def test_local_identity_remains_no_auth(runtime) -> None:
     identity = runtime.root.auth.whoami()
 
@@ -366,11 +447,20 @@ def test_local_runtime_accepts_backend_env(
 
 
 @pytest.mark.parametrize(
-    ("platform", "expected"),
-    [("win32", "ladybug"), ("darwin", "falkordb_lite"), ("linux", "falkordb_lite")],
+    ("platform", "machine", "expected"),
+    [
+        ("win32", "AMD64", "ladybug"),
+        ("darwin", "x86_64", "ladybug"),
+        ("darwin", "arm64", "falkordb_lite"),
+        ("linux", "aarch64", "falkordb_lite"),
+    ],
 )
 def test_local_runtime_uses_platform_backend_default(
-    platform: str, expected: str, tmp_path, monkeypatch: pytest.MonkeyPatch
+    platform: str,
+    machine: str,
+    expected: str,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from potpie_context_engine.core import lifecycle
 
@@ -381,6 +471,7 @@ def test_local_runtime_uses_platform_backend_default(
 
     with monkeypatch.context() as platform_patch:
         platform_patch.setattr(lifecycle.sys, "platform", platform)
+        platform_patch.setattr(lifecycle.platform, "machine", lambda: machine)
         assert default_backend_profile() == expected
         assert lifecycle.SetupPlan().backend == expected
 

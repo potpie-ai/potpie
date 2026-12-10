@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import platform
 import sys
 from types import SimpleNamespace
 from typing import Union
@@ -45,13 +46,19 @@ runner = CliRunner()
 
 
 @pytest.mark.parametrize(
-    ("platform_name", "backend"),
-    [("win32", "ladybug"), ("darwin", "falkordb_lite"), ("linux", "falkordb_lite")],
+    ("platform_name", "machine", "backend"),
+    [
+        ("win32", "AMD64", "ladybug"),
+        ("darwin", "x86_64", "ladybug"),
+        ("darwin", "arm64", "falkordb_lite"),
+        ("linux", "x86_64", "falkordb_lite"),
+    ],
 )
 def test_setup_plan_defaults_to_platform_backend(
-    monkeypatch, platform_name, backend
+    monkeypatch, platform_name, machine, backend
 ) -> None:
     monkeypatch.setattr(sys, "platform", platform_name)
+    monkeypatch.setattr(platform, "machine", lambda: machine)
     assert SetupPlan().backend == backend
 
 

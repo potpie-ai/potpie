@@ -26,6 +26,9 @@ WINDOWS_ROOT = (
     "test_daemon_logs.py",
     "test_cli_daemon_status_logs.py",
     "test_git_probe.py",
+    "test_local_state_transactions.py",
+    "test_skills_cli.py::test_add_resolves_a_relative_source_in_the_callers_cwd",
+    "test_skills_cli.py::test_add_of_a_real_source_reports_the_capability_gap",
     "test_cli_install_status_path.py",
     "test_local_extra_windows_markers.py",
     "test_local_extra_next_action.py",
@@ -50,7 +53,7 @@ WINDOWS_ENGINE = (
     "test_mutation_apply_once.py::test_embedded_concurrent_processes_share_one_durable_receipt",
     "test_graph_workbench_plans.py::test_embedded_competing_processes_atomically_compare_and_apply",
     "test_graph_workbench_plans.py::test_idempotency_key_different_bodies_race_atomically_across_processes",
-    "test_graph_workbench_plans.py::test_local_json_plan_store_compare_and_set_is_process_safe",
+    "test_graph_workbench_plans.py::test_local_sqlite_plan_store_compare_and_set_is_process_safe",
 )
 
 
@@ -133,6 +136,9 @@ raise SystemExit(pytest.main(sys.argv[1:]))
         command.extend(["-m", "not source_contract"])
     elif package == ROOT:
         command.append(str(ROOT / "scripts/tests"))
+    if profile == "local" and package in (ROOT, PACKAGES["engine"]):
+        # Their dev groups carry pytest-xdist; CI profiles stay serial.
+        command.extend(["-n", "auto"])
     if package.name == "context-engine" and (tier or strict):
         command.extend(["-p", "tests.required_acceptance"])
         if tier:
@@ -208,6 +214,27 @@ def main() -> None:
                 package, python=args.python, profile=args.profile, tier=args.tier
             )
         )
+        if (
+            args.suite == "engine"
+            and args.profile == "local"
+            and os.environ.get("POTPIE_JOURNAL_CRASH_CONTAINER")
+            # Crash cases are restart tier; other tiers already exclude them.
+            and args.tier in (None, "restart")
+        ):
+            # These cases kill and restart one shared container, so parallel
+            # workers would interrupt each other. Run them alone afterwards.
+            (crash,) = resolve_tests(package, ("test_journal_crash.py",))
+            calls[-1].append(f"--ignore={crash}")
+            calls.append(
+                pytest_command(
+                    package,
+                    python=args.python,
+                    profile=args.profile,
+                    selectors=("test_journal_crash.py",),
+                    tier=args.tier,
+                )
+                + ["-n", "0"]
+            )
     if args.suite == "parsing" and args.profile == "installed":
         calls.append(pytest_command(package, python=args.python, profile="source"))
     if args.suite == "parsing" and args.checks == "all":

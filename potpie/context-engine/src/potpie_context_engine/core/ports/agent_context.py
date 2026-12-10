@@ -87,6 +87,8 @@ class SearchRequest:
     # lookup short of naming every include by hand.
     intent: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    profile: bool = False
+    profile_plan: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

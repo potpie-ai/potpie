@@ -277,7 +277,15 @@ class FalkorJournal:
         from .falkordb_atomic import _rows
         from .falkordb_revision import read_revision
 
-        revision = read_revision(self.graph, params["pot"], pipe)
+        # A write reads only its own receipt; rare administrative publications
+        # (activation, rollback toggles) still check every receipt in the pot.
+        revision = read_revision(
+            self.graph,
+            params["pot"],
+            pipe,
+            mutation_id=params.get("mid"),
+            complete="mid" not in params,
+        )
         if "mid" in params and "expected" not in params:
             from potpie_context_engine.core.mutation_execution import ExecutionMetadata
             from potpie_context_engine.core.reconciliation import (

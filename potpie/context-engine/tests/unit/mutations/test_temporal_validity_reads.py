@@ -16,8 +16,8 @@ from potpie_context_engine.adapters.outbound.graph.backends.in_memory_backend im
 from potpie_context_engine.adapters.outbound.graph.in_memory_reader import (
     InMemoryClaimQueryStore,
 )
-from potpie_context_engine.adapters.outbound.graph.plan_stores.local_json import (
-    LocalJsonGraphPlanStore,
+from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
+    LocalSqliteGraphPlanStore,
 )
 from potpie_context_engine.adapters.outbound.graph.neo4j_reader import (
     Neo4jClaimQueryStore,
@@ -41,7 +41,7 @@ def test_public_commit_verifies_future_claim_and_preserves_historical_read(
 ) -> None:
     backend = InMemoryGraphBackend()
     workbench = GraphWorkbenchService(
-        backend=backend, plan_store=LocalJsonGraphPlanStore(home=tmp_path)
+        backend=backend, plan_store=LocalSqliteGraphPlanStore(home=tmp_path)
     )
     start = datetime.now(timezone.utc) + timedelta(days=2)
     end = start + timedelta(days=2)

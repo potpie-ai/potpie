@@ -189,7 +189,8 @@ def _environment(sys_platform: str) -> dict[str, str]:
         "python_full_version": "3.12.10",
         "sys_platform": sys_platform,
         # Fix the simulated target; otherwise packaging borrows this host.
-        "platform_machine": "x86_64",
+        # macOS means Apple Silicon: Intel Macs use Ladybug, like Windows.
+        "platform_machine": "arm64" if sys_platform == "darwin" else "x86_64",
         "platform_system": {"win32": "Windows", "darwin": "Darwin"}.get(
             sys_platform, "Linux"
         ),

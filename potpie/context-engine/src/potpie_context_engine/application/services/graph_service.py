@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
@@ -96,6 +97,7 @@ from potpie_context_engine.core.reconciliation_flags import (
     reconciliation_config_from_env,
 )
 from potpie_context_engine.core.record_to_semantic import record_to_semantic_request
+from potpie_context_engine.core.search_profile import capture_search
 from potpie_context_engine.core.semantic_mutation_lowering import lower_semantic_request
 from potpie_context_engine.core.semantic_mutation_validator import (
     validate_semantic_request,
@@ -219,16 +221,35 @@ class DefaultGraphService:
         )
 
     def search(self, request: SearchRequest) -> AgentEnvelope:
-        return self._orchestrator.resolve(
-            pot_id=request.pot_id,
-            # Unset (and unrecognized) normalizes to ``unknown``, which is the
-            # intent whose defaults are tuned for a bare lookup.
-            intent=normalize_context_intent(request.intent),
-            query=request.query,
-            scope=dict(request.scope),
-            include=list(request.include) or None,
-            max_items=request.max_items,
-            metadata={"mode": request.mode, "search": True, **dict(request.metadata)},
+        tracing = request.profile or request.profile_plan is not None
+        with (
+            capture_search(request.profile_plan)
+            if tracing
+            else nullcontext() as profile
+        ):
+            envelope = self._orchestrator.resolve(
+                pot_id=request.pot_id,
+                intent=normalize_context_intent(request.intent),
+                query=request.query,
+                scope=dict(request.scope),
+                include=list(request.include) or None,
+                max_items=request.max_items,
+                metadata={
+                    "mode": request.mode,
+                    "search": True,
+                    **dict(request.metadata),
+                },
+            )
+        if profile is None:
+            return envelope
+        # The evidence budget is applied before attaching diagnostics: asking
+        # why an answer was slow must not change that answer.
+        return dataclasses.replace(
+            envelope,
+            metadata={
+                **envelope.metadata,
+                "search_profile": profile.finish(self.backend.profile),
+            },
         )
 
     # --- writes -------------------------------------------------------------

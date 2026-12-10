@@ -156,17 +156,23 @@ def _validate_write_identities(graph, pipe, pot_id, writes, existing, entity_ups
 
     identities = [item["record_id"] for item in writes]
     params = {"pot": pot_id, "identities": identities}
+    # A record can own an identity through its uuid alias while keeping a
+    # different record_id, so both aliases are matched and compared.
     rows = _read(
         graph,
         pipe,
         "MATCH ()-[r:RELATES_TO {group_id:$pot}]->() "
-        "WHERE coalesce(r.record_id,r.uuid) IN $identities "
-        "RETURN coalesce(r.record_id,r.uuid),count(r)",
+        "WHERE r.record_id IN $identities OR r.uuid IN $identities "
+        "RETURN id(r),r.record_id,r.uuid",
         params,
     )
-    counts = dict(rows)
+    owners: dict[str, set[int]] = {}
+    for locator, *aliases in rows:
+        for alias in aliases:
+            owners.setdefault(alias, set()).add(locator)
     if any(
-        counts.get(identity, 0) != int(identity in existing) for identity in identities
+        len(owners.get(identity, ())) != int(identity in existing)
+        for identity in identities
     ):
         raise ClaimLifecycleConflict(
             "missing or ambiguous native claim record identity"
@@ -188,8 +194,9 @@ def _validate_write_identities(graph, pipe, pot_id, writes, existing, entity_ups
         else:
             staged.append((item.entity_key, dict(item.properties)))
     if any(
-        (props.get("record_id") or props.get("uuid")) in identities
+        props.get(name) in identities
         for _, props in staged
+        for name in ("record_id", "uuid")
     ):
         raise ClaimLifecycleConflict(
             "claim incarnation collides with an entity identity"
@@ -199,12 +206,15 @@ def _validate_write_identities(graph, pipe, pot_id, writes, existing, entity_ups
 def publication_clauses():
     """Physical identity writes; no lifecycle selection occurs inside Cypher."""
     clauses = [
-        "CALL { WITH v UNWIND $claim_updates AS item MATCH ()-[r:RELATES_TO {group_id:$pot}]->() "
-        "WHERE coalesce(r.record_id,r.uuid)=item.record_id SET r+=item.props "
+        "CALL { WITH v UNWIND $claim_updates AS item WITH item, item.record_id AS rid "
+        "MATCH ()-[r:RELATES_TO {group_id:$pot}]->() "
+        "WHERE coalesce(r.record_id,r.uuid)=rid SET r+=item.props "
         "FOREACH (_ IN CASE WHEN item.embedding IS NULL THEN [] ELSE [1] END | SET r.fact_embedding=vecf32(item.embedding)) "
         "RETURN count(r) AS updated_claims }",
-        "CALL { WITH v UNWIND $claim_creates AS item MATCH (a:Entity {group_id:$pot,entity_key:item.source}) "
-        "MATCH (b:Entity {group_id:$pot,entity_key:item.target}) CREATE (a)-[r:RELATES_TO]->(b) "
+        "CALL { WITH v UNWIND $claim_creates AS item "
+        "WITH item, item.source AS src, item.target AS dst "
+        "MATCH (a:Entity {group_id:$pot,entity_key:src}), (b:Entity {group_id:$pot,entity_key:dst}) "
+        "CREATE (a)-[r:RELATES_TO]->(b) "
         "SET r+=item.props "
         "FOREACH (_ IN CASE WHEN item.embedding IS NULL THEN [] ELSE [1] END | SET r.fact_embedding=vecf32(item.embedding)) "
         "RETURN count(r) AS created_claims }",
