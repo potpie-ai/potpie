@@ -16,7 +16,10 @@ from uuid import uuid4
 from potpie import build_info
 from potpie.daemon.discovery import (
     DaemonDiscoveryError,
+    credential_path,
+    discovery_path,
     load_daemon_connection,
+    pid_path,
     read_daemon_pid,
     read_daemon_discovery,
     remove_daemon_runtime_records,
@@ -144,9 +147,10 @@ class Daemon:
             }
         pid = self._recorded_pid()
         # A daemon holds the ownership lock for its whole life, so when the lock
-        # is free the record is stale, even if the OS has given its PID to an
-        # unrelated process since.
-        if pid is not None and self._cleanup_runtime_records():
+        # is free every record is stale: one whose PID the OS has since given
+        # to an unrelated process, or a partial set from a daemon killed while
+        # it was writing them.
+        if self._has_runtime_records() and self._cleanup_runtime_records():
             pid = None
         up = bool(pid and _pid_alive(pid))
         if not up:
@@ -525,6 +529,12 @@ class Daemon:
 
     def _recorded_pid(self) -> int | None:
         return read_daemon_pid(self.home)
+
+    def _has_runtime_records(self) -> bool:
+        return any(
+            path(self.home).exists()
+            for path in (pid_path, discovery_path, credential_path)
+        )
 
     def _cleanup_runtime_records(
         self,

@@ -38,6 +38,7 @@ _ENV_ENDPOINT_PORT = "POTPIE_DAEMON_ENDPOINT_PORT"
 _ENV_INSTANCE_ID = "POTPIE_DAEMON_INSTANCE_ID"
 _ENV_UI_PORT = "POTPIE_DAEMON_UI_PORT"
 _ENV_BEARER_TOKEN = "POTPIE_DAEMON_BEARER_TOKEN"  # noqa: S105 - env key name
+_OWNERSHIP_RETRY_S = 1.0
 
 logger = logging.getLogger(__name__)
 
@@ -85,10 +86,7 @@ async def _run() -> None:
     # Ownership comes first. A boot that loses the race to another daemon must
     # not open the graph, start the drain or bind a port: it would stop
     # embedded servers and remove a socket the winner is using as it exits.
-    ownership = RuntimeOwnershipLock(home / "daemon.runtime.lock")
-    acquired = ownership.acquire()
-    if isinstance(acquired, Failure):
-        raise RuntimeError(acquired.error.code)
+    ownership = await _acquire_ownership(home / "daemon.runtime.lock")
     try:
         await _serve(
             home=home,
@@ -101,6 +99,24 @@ async def _run() -> None:
         )
     finally:
         ownership.release()
+
+
+async def _acquire_ownership(path: Path) -> RuntimeOwnershipLock:
+    """Take the runtime lock, allowing for a CLI that holds it briefly.
+
+    ``potpie daemon status`` takes the lock for a moment to tell stale records
+    from a live daemon's, so a free lock can read as held just as this boot
+    tries it. Another daemon holds it for good, and this boot then gives up.
+    """
+    ownership = RuntimeOwnershipLock(path)
+    deadline = asyncio.get_running_loop().time() + _OWNERSHIP_RETRY_S
+    while True:
+        acquired = ownership.acquire()
+        if not isinstance(acquired, Failure):
+            return ownership
+        if asyncio.get_running_loop().time() >= deadline:
+            raise RuntimeError(acquired.error.code)
+        await asyncio.sleep(0.05)
 
 
 async def _serve(

@@ -37,6 +37,11 @@ from potpie_context_engine.requests import (
     SearchEntitiesRequest,
 )
 
+#: The explorer expands a node with every edge the backend will return (its
+#: own cap), not the agent-facing default of 50: a cut-off neighborhood drops
+#: neighbors whose edges are kept, and the explorer cannot draw those edges.
+_NEIGHBORHOOD_EDGE_LIMIT = 4000
+
 #: Builds the typed engine client for one resolved pot id.
 EngineClientFactory = Callable[[str], Any]
 
@@ -186,7 +191,9 @@ class LocalExplorerSource:
         return await self._typed_read(
             pot_id,
             lambda client: client.neighborhood(
-                NeighborhoodRequest(entity_key=key, depth=depth)
+                NeighborhoodRequest(
+                    entity_key=key, depth=depth, limit=_NEIGHBORHOOD_EDGE_LIMIT
+                )
             ),
             lambda: self._backend.inspection.neighborhood(
                 pot_id=pot_id, entity_key=key, depth=depth

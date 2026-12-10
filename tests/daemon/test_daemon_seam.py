@@ -105,3 +105,15 @@ def test_boot_spec_launches_public_module_and_defers_runtime_record_publication(
     assert not (tmp_path / "discovery.json").exists()
     assert len(boot.launch.environment["POTPIE_DAEMON_BEARER_TOKEN"].encode()) >= 32
     daemon._run(boot.observer.close())
+
+
+def test_status_clears_a_partial_record_set_no_daemon_owns(tmp_path: pathlib.Path):
+    """A daemon killed after writing discovery but before its PID record."""
+    (tmp_path / "discovery.json").write_text("{}")
+    (tmp_path / "daemon.credential").write_text("x" * 40)
+
+    status = Daemon(home=tmp_path, in_process=False).status()
+
+    assert status["up"] is False
+    assert not (tmp_path / "discovery.json").exists()
+    assert not (tmp_path / "daemon.credential").exists()
