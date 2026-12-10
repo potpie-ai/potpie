@@ -506,6 +506,9 @@ def get_engine_client(explicit_pot: str | None = None, *, runtime: Any | None = 
     from potpie.runtime.local_engine import build_local_resource_manager
 
     selector = _context_selector(explicit_pot)
+    # The repository this checkout comes from, even when --pot names the
+    # pot: the local host records it as the source of what is written.
+    repository = _current_remote_repo_key()
     mode = os.getenv("CONTEXT_ENGINE_HOST_MODE", "daemon").strip().lower()
     if mode != "in_process":
         from potpie.config.local_paths import (
@@ -533,6 +536,7 @@ def get_engine_client(explicit_pot: str | None = None, *, runtime: Any | None = 
             connection.discovery.instance_id,
             selector.kind,
             selector.value,
+            repository,
         )
         client = _state.get("engine_daemon_client")
         if client is None or _state.get("engine_daemon_key") != key:
@@ -543,6 +547,7 @@ def get_engine_client(explicit_pot: str | None = None, *, runtime: Any | None = 
                     bearer_token=connection.bearer_token,
                 ),
                 expected_instance_id=connection.discovery.instance_id,
+                repository=repository,
             )
             handshake = _run_engine_awaitable(client.handshake())
             if not getattr(handshake, "ok", False):
@@ -588,6 +593,7 @@ def get_engine_client(explicit_pot: str | None = None, *, runtime: Any | None = 
     )
     return LocalEngineClient(
         selector=selector,
+        repository=repository,
         authentication={"kind": "local_cli"},
         resource_manager=manager,
         coordinator=coordinator,

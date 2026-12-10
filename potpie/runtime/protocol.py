@@ -179,6 +179,9 @@ class EngineOperationRequest:
     payload: EngineRequest
     destructive_intent: DestructiveIntent | None = None
     compatibility_ticket: str | None = None
+    #: The repository the caller is working in, as a git remote. Only a host
+    #: that trusts its caller (a local install) records it as a write's source.
+    repository: str | None = None
 
     def __post_init__(self) -> None:
         _validate_request_identity(self.protocol_version, self.request_id)
@@ -206,6 +209,9 @@ class HostOperationRequest:
     payload: object
     destructive_intent: DestructiveIntent | None = None
     compatibility_ticket: str | None = None
+    #: The repository the caller is working in, as a git remote. Only a host
+    #: that trusts its caller (a local install) records it as a write's source.
+    repository: str | None = None
 
     def __post_init__(self) -> None:
         _validate_request_identity(self.protocol_version, self.request_id)

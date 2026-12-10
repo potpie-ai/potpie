@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from contextvars import ContextVar
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from typing import Any, cast
 
+from potpie.runtime._request_repository import REQUESTED_REPOSITORY
 from potpie.pots.resolution import (
     ARCHIVED_POT_NEXT_ACTION,
     archived_pot_message,
@@ -203,14 +203,6 @@ class LocalActorPotCatalog:
 LOCAL_ACTOR = AuthenticatedActor(actor_id="local-cli")
 
 
-#: The repository a local request was routed by, for the authorizer to record
-#: as the source of what the request writes. Set by selection, which runs
-#: just before authorization in the same request.
-_ROUTED_REPOSITORY: ContextVar[str | None] = ContextVar(
-    "potpie_local_routed_repository", default=None
-)
-
-
 class LocalContextSelectorResolver(CatalogSelectorResolver):
     """Resolve exact, active, and repository selectors through Potpie services."""
 
@@ -223,9 +215,6 @@ class LocalContextSelectorResolver(CatalogSelectorResolver):
         *,
         actor: AuthenticatedActor = LOCAL_ACTOR,
     ) -> Success[ContextIdentity] | Failure[SelectionError]:
-        _ROUTED_REPOSITORY.set(
-            selector.value if selector.kind == "repository" else None
-        )
         return await super().resolve(selector, actor=actor)
 
 
@@ -269,12 +258,13 @@ class LocalCliAuthorizer:
                 operation=operation,
                 context=context,
                 # The local owner holds every commit level on every pot. A
-                # request routed by its repository writes as known from it.
+                # request from inside a repository writes as known from it,
+                # whichever pot it names.
                 attributes={
                     "trust_boundary": "local_user",
                     "commit_access": "admin",
                     "source_repository": normalize_repo_ref(
-                        _ROUTED_REPOSITORY.get() or ""
+                        REQUESTED_REPOSITORY.get() or ""
                     ),
                 },
             )

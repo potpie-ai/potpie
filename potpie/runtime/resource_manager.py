@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Literal, Protocol, TypeAlias
 
+from potpie.runtime._request_repository import REQUESTED_REPOSITORY
 from potpie_context_engine import (
     ContextEngine,
     ContextIdentity,
@@ -129,6 +130,8 @@ class AcquisitionRequest:
     authentication: object
     destructive: bool = False
     destructive_intent: DestructiveIntent | None = None
+    #: The repository the caller says it works in; see ``_request_repository``.
+    repository: str | None = None
 
     def __post_init__(self) -> None:
         if not self.request_id.strip():
@@ -397,6 +400,7 @@ class ContextResourceManager:
             return authentication
         actor = authentication.value
 
+        REQUESTED_REPOSITORY.set(request.repository)
         selection = await self._resolver.resolve(request.selector, actor=actor)
         if isinstance(selection, Failure):
             return selection

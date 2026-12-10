@@ -498,6 +498,18 @@ def test_embedded_graph_clients_close_before_temporary_storage_is_removed(
     assert not home.exists()
 
 
+def _dependency(target: str) -> dict:
+    return {
+        "operations": [
+            {
+                **DEPENDENCY["operations"][0],
+                "object": {"key": target, "type": "Service"},
+                "description": f"service:checkout depends on {target}",
+            }
+        ]
+    }
+
+
 DEPENDENCY = {
     "operations": [
         {
@@ -514,27 +526,53 @@ DEPENDENCY = {
 }
 
 
+def _git_checkout(path: Path, remote: str) -> Path:
+    import subprocess
+
+    path.mkdir(parents=True)
+    for args in (["init", "-q"], ["remote", "add", "origin", remote]):
+        subprocess.run(["git", *args], cwd=path, check=True)  # noqa: S603, S607
+    return path
+
+
+@pytest.mark.parametrize("registered", ["remote", "checkout path"])
 def test_a_repository_removed_from_the_pot_hides_what_was_written_from_it(
-    runtime, monkeypatch
+    runtime, monkeypatch, tmp_path, registered
 ) -> None:
-    """A write run from a repository records it; ``source remove`` hides what
-    it knows from the pot's reads and ``source add`` shows it again."""
+    """A write from inside a checkout records its repository, whether the pot
+    was inferred or named with --pot; ``source remove`` hides what it knows
+    from the pot's reads, however the source was registered, and ``source
+    add`` shows it again."""
     pots_service = runtime.root.pots
     pot = pots_service.create_pot(name=POT_NAME, use=True)
     remote = "https://github.com/acme/checkout.git"
-    source = pots_service.add_source(pot_id=pot.pot_id, kind="repo", location=remote)
+    location = (
+        remote
+        if registered == "remote"
+        else str(_git_checkout(tmp_path / "Checkout", remote))
+    )
+    source = pots_service.add_source(pot_id=pot.pot_id, kind="repo", location=location)
     monkeypatch.setattr(
         _common, "current_repo_identity_for_cli", lambda: "github.com/acme/checkout"
     )
-    client = _common.get_engine_client(None)
-    _common.run_engine_operation(client.mutate(MutateRequest(mutation=DEPENDENCY)))
+    monkeypatch.setattr(
+        _common, "_current_remote_repo_key", lambda: "github.com/acme/checkout"
+    )
+    inferred = _common.get_engine_client(None)
+    named = _common.get_engine_client(POT_NAME)
+    _common.run_engine_operation(inferred.mutate(MutateRequest(mutation=DEPENDENCY)))
+    _common.run_engine_operation(
+        named.mutate(MutateRequest(mutation=_dependency("service:audit")))
+    )
 
-    def shown() -> bool:
-        read = _common.run_engine_operation(client.graph_slice(GraphSliceRequest()))
-        return "service:ledger" in repr(read)
+    def shown() -> set[str]:
+        read = repr(
+            _common.run_engine_operation(inferred.graph_slice(GraphSliceRequest()))
+        )
+        return {key for key in ("service:ledger", "service:audit") if key in read}
 
-    assert shown()
+    assert shown() == {"service:ledger", "service:audit"}
     pots_service.remove_source(pot_id=pot.pot_id, source_id=source.source_id)
-    assert not shown()
-    pots_service.add_source(pot_id=pot.pot_id, kind="repo", location=remote)
-    assert shown()
+    assert shown() == set()
+    pots_service.add_source(pot_id=pot.pot_id, kind="repo", location=location)
+    assert shown() == {"service:ledger", "service:audit"}

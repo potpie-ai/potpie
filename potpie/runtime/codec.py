@@ -152,6 +152,8 @@ def encode_request(request: ProtocolRequest) -> dict[str, object]:
                 "compatibility_ticket": request.compatibility_ticket,
             }
         )
+        if request.repository:
+            common["repository"] = request.repository
         return common
     if isinstance(request, HandshakeRequest):
         common["payload"] = _to_wire(request.payload)
@@ -341,7 +343,7 @@ def _decode_operation_envelope(
             "payload",
             "compatibility_ticket",
         },
-        optional={"destructive_intent"},
+        optional={"destructive_intent", "repository"},
     )
     if unexpected is not None:
         return unexpected
@@ -369,6 +371,11 @@ def _decode_operation_envelope(
                 payload=typed_payload.value,
                 destructive_intent=intent.value,
                 compatibility_ticket=_optional_string(document, "compatibility_ticket"),
+                repository=(
+                    _optional_string(document, "repository")
+                    if "repository" in document
+                    else None
+                ),
             )
         )
     except (TypeError, ValueError):

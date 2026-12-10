@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from potpie_context_engine.domain.git_probe import current_git_remote
 from potpie.config.local_paths import default_home
 from potpie.config.local_state import local_json_transaction
 from potpie_context_engine.core.repository_identity import (
@@ -31,10 +32,26 @@ def _empty_state() -> dict[str, Any]:
     return {"pots": {}, "active": None, "sources": {}, "repo_defaults": {}}
 
 
+def _repository_of(location: str) -> str | None:
+    """The repository a registered source names, as writes record it.
+
+    A remote reference names it directly. A checkout path names the checkout's
+    git remote, which is what a write from inside it records; a checkout with
+    no remote records nothing, so it names nothing.
+    """
+    path = Path(location).expanduser()
+    if path.is_absolute():
+        # Never the path itself: a path key would not match what writes
+        # record, and would fold checkouts that differ only by case.
+        remote = current_git_remote(path) if path.is_dir() else None
+        return normalize_repo_ref(remote) if remote else None
+    return normalize_repo_ref(location)
+
+
 def _set_hidden(
     state: dict[str, Any], pot_id: str, location: str, *, hidden: bool
 ) -> None:
-    repo = normalize_repo_ref(location)
+    repo = _repository_of(location)
     if not repo:
         return
     names = set(state.setdefault("hidden_repositories", {}).get(pot_id, []))
@@ -232,10 +249,10 @@ class LocalPotStore:
                     continue
                 # What the repository recorded is hidden from the pot's reads
                 # unless another of its sources still names it.
-                repo = normalize_repo_ref(str(removed.get("location") or ""))
+                repo = _repository_of(str(removed.get("location") or ""))
                 if repo and not any(
                     r.get("kind") == "repo"
-                    and normalize_repo_ref(str(r.get("location") or "")) == repo
+                    and _repository_of(str(r.get("location") or "")) == repo
                     for r in kept
                 ):
                     _set_hidden(state, pot_id, repo, hidden=True)
