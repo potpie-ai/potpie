@@ -3,92 +3,49 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
-from typing import Any
+import threading
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
+from potpie.auth.adapters.local_identity import LocalAuthService
+from potpie.config.local import LocalConfigService
+from potpie.config.local_paths import default_home
 from potpie.daemon.lifecycle import Daemon
-from potpie.runtime.local_engine import (
-    LocalEngineServices,
-    LocalGraphMetadataOperationHandler,
+from potpie.pots.local_service import (
+    LocalPotManagementService,
 )
+from potpie.pots.local_store import LocalPotStore
 from potpie.runtime.coordinator import OperationCoordinator
 from potpie.runtime.root_services import (
     LedgerService,
     PotResourceService,
     RootRuntimeServices,
 )
-from potpie_context_engine.adapters.outbound.graph.backends import build_backend
-from potpie_context_engine.adapters.outbound.graph.local_commit_mirror import (
-    LocalCommitMirror,
-)
-from potpie_context_engine.adapters.outbound.graph.local_rollback_previews import (
-    LocalRollbackPreviews,
-)
-from potpie_context_engine.adapters.outbound.graph.inbox_stores import (
-    LocalJsonGraphInboxStore,
-)
-from potpie_context_engine.adapters.outbound.graph.plan_stores import (
-    LocalSqliteGraphPlanStore,
-)
-from potpie_context_engine.adapters.outbound.resources import LocalResourceStore
-from potpie_context_engine.adapters.outbound.resources.index import (
-    NullResourceIndex,
-    ResourceIndexDrain,
-    build_resource_index,
-    default_resource_index_profile,
-)
-from potpie_context_engine.application.services.resource_facade import (
-    ResourceFacade,
+from potpie.setup.flat_file_state import (
+    FlatFileMigrator,
+    FlatFileStateStore,
 )
 from potpie.setup.local_installer import (
     LocalInstaller,
 )
+from potpie.setup.orchestrator import (
+    DefaultSetupOrchestrator,
+)
+from potpie.skills.harnesses import HARNESS_LAYOUTS
+from potpie.skills.manager import DefaultSkillManager
+from potpie.skills.targets import AgentTarget
+from potpie_context_engine.adapters.outbound.graph.backends import build_backend
 from potpie_context_engine.adapters.outbound.ledger.cursor_store import (
     LocalLedgerCursorStore,
 )
 from potpie_context_engine.adapters.outbound.ledger.managed_client import (
     ManagedEventLedgerClient,
 )
-from potpie.setup.flat_file_state import (
-    FlatFileMigrator,
-    FlatFileStateStore,
-)
-from potpie.pots.local_store import LocalPotStore
-from potpie_context_engine.adapters.outbound.session.injection_ledger import (
-    LocalInjectionLedger,
-)
-from potpie.skills.harnesses import HARNESS_LAYOUTS
-from potpie.skills.targets import AgentTarget
-from potpie.agent_context import AgentContextService
-from potpie.config.local_paths import default_home
-from potpie.runtime.commit_access import (
-    authorize_local_commit,
-    local_commit_actor,
-    local_commit_host,
-)
-from potpie.auth.adapters.local_identity import LocalAuthService
-from potpie.config.local import LocalConfigService
-from potpie_context_engine.application.services.nudge_service import NudgeService
-from potpie.pots.local_service import (
-    LocalPotManagementService,
-)
-from potpie.setup.orchestrator import (
-    DefaultSetupOrchestrator,
-)
-from potpie.skills.manager import DefaultSkillManager
 from potpie_context_engine.bootstrap.logging_setup import configure_logging
 from potpie_context_engine.bootstrap.observability_context import correlation_scope
 from potpie_context_engine.bootstrap.observability_runtime import set_observability
 from potpie_context_engine.bootstrap.observability_wiring import default_observability
-from potpie_context_engine.api import (
-    DEFAULT_GRAPH_DEFINITION,
-    GraphDefinition,
-    protocols_definition,
-)
-from potpie_context_engine.core.runtime import build_graph_runtime
 from potpie_context_engine.core.lifecycle import default_setup_backend
-from potpie_context_engine.core.coherence import assert_runtime_coherence
-from potpie_context_engine.core.ports.resource_index import ResourceIndexError
 from potpie_context_engine.core.reconciliation_config import ReconciliationConfig
 from potpie_context_engine.core.reconciliation_flags import (
     reconciliation_config_from_env,
@@ -97,21 +54,75 @@ from potpie_context_engine.domain.ports.ledger.client import EventLedgerClientPo
 from potpie_context_engine.domain.ports.observability import ObservabilityPort
 from potpie_context_engine.domain.ports.provisioning import ProvisionableGraphBackend
 
+if TYPE_CHECKING:
+    from potpie.runtime.local_engine import (
+        LocalEngineServices,
+        LocalGraphMetadataOperationHandler,
+    )
+    from potpie_context_engine.api import GraphDefinition
 
-@dataclass(frozen=True, slots=True)
+
 class LocalRuntimeComposition:
     """One explicit composition with separate product and engine service groups.
 
-    Building it starts no thread. A process that serves engine operations (the
-    daemon, or an in-process engine client) calls :meth:`start_background_work`
-    once, and :meth:`close` on its way out; a CLI that only uses root services
-    never starts the resource-index drain at all.
+    The root services exist from the start. The engine services (the graph
+    runtime, the resource store and index, the agent-context reader) are
+    composed on first use of :attr:`engine` or :attr:`graph_metadata`, and
+    their modules are imported then. A CLI command that only uses root
+    services, with the daemon serving the engine, never loads them.
+
+    Building the engine starts no thread. A process that serves engine
+    operations (the daemon, or an in-process engine client) calls
+    :meth:`start_background_work` once, and :meth:`close` on its way out; a CLI
+    that only uses root services never starts the resource-index drain at all.
     """
 
-    root: RootRuntimeServices
-    engine: LocalEngineServices
-    coordinator: OperationCoordinator
-    graph_metadata: LocalGraphMetadataOperationHandler
+    __slots__ = (
+        "root",
+        "coordinator",
+        "_compose_engine",
+        "_engine",
+        "_graph_metadata",
+        "_engine_lock",
+    )
+
+    def __init__(
+        self,
+        *,
+        root: RootRuntimeServices,
+        coordinator: OperationCoordinator,
+        compose_engine: Callable[[], LocalEngineServices],
+    ) -> None:
+        self.root = root
+        self.coordinator = coordinator
+        self._compose_engine = compose_engine
+        self._engine: LocalEngineServices | None = None
+        self._graph_metadata: LocalGraphMetadataOperationHandler | None = None
+        self._engine_lock = threading.Lock()
+
+    @property
+    def engine(self) -> LocalEngineServices:
+        engine = self._engine
+        if engine is None:
+            with self._engine_lock:
+                engine = self._engine
+                if engine is None:
+                    engine = self._engine = self._compose_engine()
+        return engine
+
+    @property
+    def graph_metadata(self) -> LocalGraphMetadataOperationHandler:
+        handler = self._graph_metadata
+        if handler is None:
+            from potpie.runtime.local_engine import LocalGraphMetadataOperationHandler
+
+            engine = self.engine
+            with self._engine_lock:
+                handler = self._graph_metadata
+                if handler is None:
+                    handler = LocalGraphMetadataOperationHandler(engine)
+                    self._graph_metadata = handler
+        return handler
 
     def start_background_work(self) -> None:
         """Start the resource-index drain. Idempotent; a lexical index has none."""
@@ -121,8 +132,13 @@ class LocalRuntimeComposition:
             drain.start()
 
     def close(self) -> None:
-        """Stop the drain thread and close the index database. Idempotent."""
-        resources = self.engine.resources
+        """Stop the drain thread and close the index database. Idempotent.
+
+        An engine that was never composed opened nothing, so there is nothing
+        to close and closing does not compose it.
+        """
+        engine = self._engine
+        resources = engine.resources if engine is not None else None
         if resources is None:
             return
         drain = getattr(resources, "drain", None)
@@ -159,6 +175,13 @@ def _resource_index() -> Any:
     ``doctor`` and every import. It just does not take down every other
     command, including the ``config set resource_index`` that would fix it.
     """
+    from potpie_context_engine.adapters.outbound.resources.index import (
+        NullResourceIndex,
+        build_resource_index,
+        default_resource_index_profile,
+    )
+    from potpie_context_engine.core.ports.resource_index import ResourceIndexError
+
     try:
         return build_resource_index(default_resource_index_profile())
     except ResourceIndexError as exc:
@@ -166,17 +189,6 @@ def _resource_index() -> Any:
             f" {exc.recommended_next_action}" if exc.recommended_next_action else ""
         )
         return NullResourceIndex(detail=f"{exc}.{repair}")
-
-
-def _configured_definition(config: LocalConfigService) -> GraphDefinition:
-    """The graph contract the local config asks for: protocols are opt-in.
-
-    Read once per composition, so a daemon serves the setting it started with
-    until it restarts.
-    """
-    if config.graph_protocols_enabled():
-        return protocols_definition()
-    return DEFAULT_GRAPH_DEFINITION
 
 
 def build_local_runtime(
@@ -194,6 +206,11 @@ def build_local_runtime(
     ``definition`` is the graph contract the runtime serves. Left unset, it is
     the default definition, extended with the protocol ontology only when the
     ``graph.protocols`` config key is on; an explicit value always wins.
+
+    The root services are built here. The engine services are built on first
+    use (see :class:`LocalRuntimeComposition`), from the backend, home,
+    reconciliation config and ``graph.protocols`` setting read here, so a
+    daemon serves the settings it started with until it restarts.
     """
 
     configure_logging()
@@ -209,60 +226,15 @@ def build_local_runtime(
             )
         pot_store = LocalPotStore()
         reconciliation = reconciliation_config or reconciliation_config_from_env()
-        # Document payloads live outside the graph, under the same home. The
-        # index over them is built before the runtime because the read trunk
-        # answers the ``resources`` include family from it; one instance, so an
-        # import is visible to the very next search.
-        resource_store = LocalResourceStore()
-        resource_index = _resource_index()
-        resource_drain = ResourceIndexDrain(index=resource_index)
         home = default_home()
         config = LocalConfigService()
-        if definition is None:
-            definition = _configured_definition(config)
-        graph_runtime = build_graph_runtime(
-            selected_backend,
-            LocalSqliteGraphPlanStore(),
-            LocalJsonGraphInboxStore(),
-            definition,
-            reconciliation_config=reconciliation,
-            resource_index=resource_index,
-            resource_store=resource_store,
-            # Commit history: a rebuildable listing index and server-held
-            # rollback previews beside the graph, both under this home. Who may
-            # read or roll back is decided per typed operation (commit_access).
-            commit_mirror=LocalCommitMirror(home / "graph_commits.sqlite"),
-            preview_store=LocalRollbackPreviews(home / "rollback_previews.sqlite"),
-            commit_host=local_commit_host(home),
-            commit_actor=local_commit_actor,
-            commit_authorize=authorize_local_commit,
-        )
-        graph = graph_runtime.graph
-        graph_workbench = graph_runtime.workbench
-        assert_runtime_coherence(
-            reader_backed_includes=graph.backed_includes, definition=definition
-        )
-        # An import writes both halves -- bytes here, structure through the
-        # graph's write door -- and reads claims back to see what landed.
-        resources = ResourceFacade.from_runtime(
-            graph_runtime,
-            store=resource_store,
-            index=resource_index,
-            drain=resource_drain,
-        )
+        # Protocols are opt-in, and the key is read once per composition.
+        protocols = definition is None and config.graph_protocols_enabled()
 
         pots = LocalPotManagementService(store=pot_store, backend=selected_backend)
         skills = DefaultSkillManager(
             targets={agent: AgentTarget(agent=agent) for agent in HARNESS_LAYOUTS}
         )
-        agent_context = AgentContextService(
-            graph=graph,
-            pots=pots,
-            skills=skills,
-            profile=profile,
-            workbench=graph_workbench,
-        )
-        nudge = NudgeService(graph=graph, ledger=LocalInjectionLedger())
 
         daemon = Daemon(in_process=(default_host_mode() != "daemon"))
         installer = LocalInstaller()
@@ -283,32 +255,127 @@ def build_local_runtime(
             cursors=LocalLedgerCursorStore(),
         )
 
-        engine_services = LocalEngineServices(
-            pots=pots,
-            agent_context=agent_context,
-            graph=graph,
-            graph_workbench=graph_workbench,
-            backend=selected_backend,
-            nudge=nudge,
-            resources=resources,
+    def compose_engine() -> LocalEngineServices:
+        from potpie.agent_context import AgentContextService
+        from potpie.runtime.commit_access import (
+            authorize_local_commit,
+            local_commit_actor,
+            local_commit_host,
         )
-        return LocalRuntimeComposition(
-            root=RootRuntimeServices(
-                pots=PotResourceService(pots),
-                backend=selected_backend,
-                auth=auth,
-                config=config,
-                daemon=daemon,
-                installer=installer,
-                ledger=ledger,
-                setup=setup,
+        from potpie.runtime.local_engine import LocalEngineServices
+        from potpie_context_engine.adapters.outbound.graph.inbox_stores import (
+            LocalJsonGraphInboxStore,
+        )
+        from potpie_context_engine.adapters.outbound.graph.local_commit_mirror import (
+            LocalCommitMirror,
+        )
+        from potpie_context_engine.adapters.outbound.graph.local_rollback_previews import (
+            LocalRollbackPreviews,
+        )
+        from potpie_context_engine.adapters.outbound.graph.plan_stores import (
+            LocalSqliteGraphPlanStore,
+        )
+        from potpie_context_engine.adapters.outbound.resources import (
+            LocalResourceStore,
+        )
+        from potpie_context_engine.adapters.outbound.resources.index import (
+            ResourceIndexDrain,
+        )
+        from potpie_context_engine.adapters.outbound.session.injection_ledger import (
+            LocalInjectionLedger,
+        )
+        from potpie_context_engine.api import (
+            DEFAULT_GRAPH_DEFINITION,
+            protocols_definition,
+        )
+        from potpie_context_engine.application.services.nudge_service import (
+            NudgeService,
+        )
+        from potpie_context_engine.application.services.resource_facade import (
+            ResourceFacade,
+        )
+        from potpie_context_engine.core.coherence import assert_runtime_coherence
+        from potpie_context_engine.core.runtime import build_graph_runtime
+
+        with correlation_scope(source="local_runtime"):
+            graph_definition = definition
+            if graph_definition is None:
+                graph_definition = (
+                    protocols_definition() if protocols else DEFAULT_GRAPH_DEFINITION
+                )
+            # Document payloads live outside the graph, under the same home. The
+            # index over them is built before the runtime because the read trunk
+            # answers the ``resources`` include family from it; one instance, so
+            # an import is visible to the very next search.
+            resource_store = LocalResourceStore()
+            resource_index = _resource_index()
+            resource_drain = ResourceIndexDrain(index=resource_index)
+            graph_runtime = build_graph_runtime(
+                selected_backend,
+                LocalSqliteGraphPlanStore(),
+                LocalJsonGraphInboxStore(),
+                graph_definition,
+                reconciliation_config=reconciliation,
+                resource_index=resource_index,
+                resource_store=resource_store,
+                # Commit history: a rebuildable listing index and server-held
+                # rollback previews beside the graph, both under this home. Who
+                # may read or roll back is decided per typed operation
+                # (commit_access).
+                commit_mirror=LocalCommitMirror(home / "graph_commits.sqlite"),
+                preview_store=LocalRollbackPreviews(home / "rollback_previews.sqlite"),
+                commit_host=local_commit_host(home),
+                commit_actor=local_commit_actor,
+                commit_authorize=authorize_local_commit,
+            )
+            graph = graph_runtime.graph
+            graph_workbench = graph_runtime.workbench
+            assert_runtime_coherence(
+                reader_backed_includes=graph.backed_includes,
+                definition=graph_definition,
+            )
+            # An import writes both halves -- bytes here, structure through the
+            # graph's write door -- and reads claims back to see what landed.
+            resources = ResourceFacade.from_runtime(
+                graph_runtime,
+                store=resource_store,
+                index=resource_index,
+                drain=resource_drain,
+            )
+            agent_context = AgentContextService(
+                graph=graph,
+                pots=pots,
                 skills=skills,
                 profile=profile,
-            ),
-            engine=engine_services,
-            coordinator=OperationCoordinator(),
-            graph_metadata=LocalGraphMetadataOperationHandler(engine_services),
-        )
+                workbench=graph_workbench,
+            )
+            nudge = NudgeService(graph=graph, ledger=LocalInjectionLedger())
+            return LocalEngineServices(
+                pots=pots,
+                agent_context=agent_context,
+                graph=graph,
+                graph_workbench=graph_workbench,
+                backend=selected_backend,
+                nudge=nudge,
+                resources=resources,
+            )
+
+    return LocalRuntimeComposition(
+        root=RootRuntimeServices(
+            pots=PotResourceService(pots),
+            backend=selected_backend,
+            auth=auth,
+            config=config,
+            daemon=daemon,
+            installer=installer,
+            ledger=ledger,
+            setup=setup,
+            skills=skills,
+            profile=profile,
+        ),
+        coordinator=OperationCoordinator(),
+        compose_engine=compose_engine,
+    )
 
 
 __all__ = [

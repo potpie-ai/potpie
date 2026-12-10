@@ -2702,6 +2702,7 @@
       "execution": "functional",
       "tests": [
         "test_local_runtime_composition_separates_root_and_engine_services",
+        "test_engine_services_are_composed_on_first_use_and_only_once",
         "test_pot_resource_service_exposes_only_finite_control_plane_operations",
         "test_root_runtime_excludes_context_engine_surfaces",
         "test_create_pot_preserves_legacy_optional_repo_call_shape",

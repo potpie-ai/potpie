@@ -33,6 +33,36 @@ def test_local_runtime_composition_separates_root_and_engine_services(
     assert not hasattr(runtime.engine, "setup")
 
 
+def test_engine_services_are_composed_on_first_use_and_only_once(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A CLI served by the daemon uses root services only; composing the graph
+    # runtime for it opens the graph store a second time for nothing.
+    from potpie.runtime import composition
+
+    monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
+    built: list[object] = []
+    build_index = composition._resource_index
+
+    def counting_index():
+        built.append(index := build_index())
+        return index
+
+    monkeypatch.setattr(composition, "_resource_index", counting_index)
+    runtime = build_local_runtime(backend=InMemoryGraphBackend())
+
+    assert runtime.root.pots.list_pots() == []
+    runtime.close()
+    assert built == []
+
+    engine = runtime.engine
+    assert runtime.engine is engine
+    assert runtime.graph_metadata is runtime.graph_metadata
+    assert engine.resources.index is built[0]
+    assert len(built) == 1
+    runtime.close()
+
+
 def test_pot_resource_service_exposes_only_finite_control_plane_operations() -> None:
     backend = MagicMock()
     backend.list_pots.return_value = ["pot-1"]
