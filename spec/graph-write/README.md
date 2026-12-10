@@ -5,7 +5,7 @@ Two small [TLA+](https://lamport.azurewebsites.net/tla/tla.html) models cover ho
 - `GraphWrite.tla` models the backend write door: a write either lands as a whole at the revision it was prepared on, or it does not land.
 - `PlanCommit.tla` models the plan bookkeeping above the door: the stored plan row tells the truth about whether the plan's write is in the graph.
 
-`GraphWrite.tla` describes the code at commit `55f096e80009b1a9ac6e1a333467ffd9baf991dd`. `PlanCommit.tla` describes the code at commit `7f16d757502cdb6f015f34980f2daa51e0702bd0`. The models are not a second design. Paths below are under `potpie/context-engine/src/potpie_context_engine/`.
+`GraphWrite.tla` describes the code at commit `ee4a246fe89a05cf57cdaddf242670a6247f38b5`. `PlanCommit.tla` describes the code at commit `8391eff0fae63faff58947aa9f672b54182b683d`. The models are not a second design. Paths below are under `potpie/context-engine/src/potpie_context_engine/`.
 
 ## How to run the checks
 
@@ -48,7 +48,7 @@ A step is one indivisible critical section in the code:
 
 - In memory: `apply_transaction` holds `state_lock` from the receipt lookup to the publication of the new store, revision, and receipt.
 - Embedded JSON and Ladybug: `EmbeddedGraphBackend._apply_once` holds the store lock across load, apply, persist, and adopt.
-- FalkorDB and FalkorDB Lite: `_apply_watched` reads under `WATCH` and publishes the batch, the revision bump, and the receipt in one `GRAPH.QUERY`. A `WatchError` restarts the whole bracket.
+- FalkorDB and FalkorDB Lite: `_apply_watched` reads the revision and the receipt of its own mutation id under `WATCH`, and publishes the batch, the revision bump, and the receipt in one `GRAPH.QUERY`. A `WatchError` restarts the whole bracket.
 - Neo4j: `apply_atomic` runs inside one transaction that locks the `PotpieRevision` node first.
 
 TLC does not interleave inside those sections.
@@ -102,6 +102,7 @@ Set `SkipRevisionCheck` to `TRUE` in `GraphWrite.cfg`: TLC violates `StaleCompar
 - An active graph journal: `FalkorJournal`, `MemoryJournal`, and `EmbeddedJournal`, including restore and the resource guard. A reset refuses while a journal is active.
 - `mutation.invalidate`. It applies an unprepared invalidation batch with no planned revision. No product code calls it at this commit. `testing/conformance.py` does.
 - Snapshot import and the repair paths (`memory_admin`, `falkordb_repair`, `falkordb_snapshot`). They call `compare_and_apply` with the revision that they read.
+- A FalkorDB pot whose stored revision is missing or below its receipts, or whose receipts are malformed or duplicated. A write checks its own receipt only (`read_revision` in `adapters/outbound/graph/falkordb_revision.py`). `read_revision(complete=True)` checks the whole pot for doctor, repair, and snapshots. In the model the revision only goes up.
 - A prepared batch with no work. The door stores its receipt and does not move the revision (`batch_has_work` in `core/mutation_execution.py`). Every body in the model has work.
 - The contents of a batch beyond "the fresh body lands" and "a correction closes only the frozen claims".
 - A FalkorDB or Neo4j writer without native atomic execution (`atomic_mutations_supported` false). `_apply_if_current` refuses such a backend.
@@ -115,7 +116,7 @@ One plan, prepared at revision 0. Two callers, `a` and `b`, that each run `commi
 
 The code is `commit_mutation`, `_complete_execution`, `_fail_unsafe_recovery`, `_refuse_unresolved`, `_answer_unless_absent`, and `commit_status` in `core/mutation_execution_service.py`. `GraphWorkbenchService.commit` in `core/workbench_service.py` calls `commit_mutation`.
 
-The plan row has a status and a commit attempt id. The row changes only through `plan_store.compare_and_set`, which replaces the row when the stored row equals the row that the caller read. The pot has a revision and, for the plan's mutation id, a receipt or none. Two clocks can pass: the claim timeout (`commit_claim_timeout_seconds`, 300 seconds by default) and the plan's `expires_at`.
+The plan row has a status and a commit attempt id. The row changes only through `plan_store.compare_and_set`, which replaces the row when the stored row equals the row that the caller read. `LocalSqliteGraphPlanStore` compares the whole stored record and writes the replacement inside one `BEGIN IMMEDIATE` transaction. `InMemoryGraphPlanStore` does both under one lock. The pot has a revision and, for the plan's mutation id, a receipt or none. Two clocks can pass: the claim timeout (`commit_claim_timeout_seconds`, 300 seconds by default) and the plan's `expires_at`.
 
 A step is one plan-store call or one backend call. The code between two calls reads only local values, so the model folds that code into the step before it. `compare_and_apply` is one step, because the graph write model shows that the door is one critical section.
 
@@ -191,6 +192,8 @@ Six constants turn a property red. All are `TRUE` in the checked model.
 - `DoorKeepsContract = FALSE` mirrors a door that checks neither the receipt nor the revision. `AppliedAtMostOnce` fails: both callers write.
 
 `OwnerDiesBeforeTimeout` is `FALSE` in the checked model: a claim can go stale while its owner still runs. `TRUE` allows a takeover only after the owner stopped. `RecheckReceipt = FALSE` still fails with it, by the route without a takeover.
+
+The comparison in `compare_and_set` has no constant. In a scratch copy of the model, remove `plan = rec[c]` from `SwapAndReturn` and from `Reserve`: `FailedMeansNotLanded` fails.
 
 ### What the plan commit model does not cover
 

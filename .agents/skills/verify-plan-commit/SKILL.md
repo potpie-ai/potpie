@@ -68,12 +68,16 @@ To confirm a trace on the real code, drive `GraphWorkbenchService.commit` from t
 5. Show that each property can still fail. Set each of these to `FALSE` in `PlanCommit.cfg`, one at a time, and confirm the violation: `ChecksExpiry` violates `ExpiredPlanStartsNoAttempt`, `RecheckReceipt` and `ExpiryNeedsProof` each violate `FailedMeansNotLanded`, `LookupFirst` violates `LandedGetsCommitted`, `DoorStoresReceipt` violates `CommittedMeansLanded`, and `DoorKeepsContract` violates `AppliedAtMostOnce`. Set all six back to `TRUE` and run the command again.
 6. Move the sync commit below to the commit you checked. Move it only after step 4 ran on that commit.
 
-The last scratch changes that were checked and reverted, all on `commit_mutation` at commit `7f16d757`:
+The last scratch changes that were checked and reverted. These four were on `commit_mutation` at commit `7f16d757`:
 
 - The second lookup and the expiry proof were taken out (the file as of `f6abe0b8`). Tests in `test_mutation_recovery_contract.py` failed, and a two-thread replay stored `conflict` or `expired` for a landed write on three routes of three. `RecheckReceipt = FALSE` and `ExpiryNeedsProof = FALSE` mirror that change, and TLC violated `FailedMeansNotLanded` for each.
 - The second lookup was taken out of the expiry branch only. `test_own_write_landing_during_commit_is_committed_not_failed` failed for an expired plan: the row said `expired` for a landed write.
 - The expiry check was disabled. Five tests in the same file failed, among them `test_expiry_before_any_attempt_is_still_expired`: an expired plan was reserved and written. `ChecksExpiry = FALSE` mirrors that change, and TLC violated `ExpiredPlanStartsNoAttempt`.
 - The receipt from the lookup on entry was used only for a row that was not final, not `committing`, and not expired. Tests in the same file failed, among them the case of a live claim with `recover_stale=False`. `LookupFirst = FALSE` mirrors that change, and TLC violated `LandedGetsCommitted`.
+
+This one was on the plan store at commit `8391eff0`, after `main` replaced the JSON plan store with `LocalSqliteGraphPlanStore`:
+
+- The comparison was taken out of `LocalSqliteGraphPlanStore.compare_and_set`. `test_local_sqlite_plan_store_rejects_a_stale_state_transition` and `test_local_sqlite_plan_store_compare_and_set_is_process_safe` in `tests/unit/mutations/test_graph_workbench_plans.py` failed. The same change in a scratch copy of the model, `SwapAndReturn` and `Reserve` without `plan = rec[c]`, violated `FailedMeansNotLanded`.
 
 The last intended promise change: commit `7f16d757` ("Stop commit from reporting a landed plan as conflict or expired") made `commit_mutation` keep `FailedMeansNotLanded`. The property kept its formula and its wording, and moved from two configs that had to fail into `PlanCommit.cfg`. The same commit changed what `commit` answers for a plan that expired after a commit attempt started. The answer was `expired` in every case. It is now `expired` only when the revision has moved and no receipt exists, `committed` when a receipt exists, and `error` with `plan_expired_unresolved` otherwise. The commit message and the `test_expiry_after_an_attempt_*` tests say so.
 
@@ -81,7 +85,7 @@ Before that, commit `72fb6d11` (#1094, "make plan persistence and public recover
 
 ## Coverage
 
-Sync commit: `7f16d757502cdb6f015f34980f2daa51e0702bd0`
+Sync commit: `8391eff0fae63faff58947aa9f672b54182b683d`
 
 The model was confirmed against these functions at that commit. Paths are under `potpie/context-engine/src/potpie_context_engine/`.
 
@@ -93,7 +97,7 @@ The model was confirmed against these functions at that commit. Paths are under 
 | `core/graph_plans.py` | `GraphMutationPlanStatus`, `TERMINAL_PLAN_STATUSES`, `GraphMutationPlanRecord` (its fields, `validate_prepared`, and `is_expired`) |
 | `core/ports/graph/plan_store.py` | `GraphPlanStorePort.compare_and_set`, `get` |
 | `core/mutation_plan_store.py` | `InMemoryGraphPlanStore.compare_and_set`, `get` |
-| `adapters/outbound/graph/plan_stores/local_json.py` | `LocalJsonGraphPlanStore.compare_and_set`, `get` |
+| `adapters/outbound/graph/plan_stores/local_sqlite.py` | `LocalSqliteGraphPlanStore.compare_and_set`, `get`, `_transaction` |
 | `core/runtime.py` | `commit` and `commit_async`, which pass `recover_stale` through |
 | `requests.py` | `CommitRequest.recover_stale` (default `True`) |
 
@@ -102,14 +106,14 @@ The model also relies on `compare_and_apply` and `lookup_execution` of the atomi
 To see whether covered code changed since the sync commit:
 
 ```bash
-git diff --stat 7f16d757502cdb6f015f34980f2daa51e0702bd0 -- \
+git diff --stat 8391eff0fae63faff58947aa9f672b54182b683d -- \
   potpie/context-engine/src/potpie_context_engine/core/mutation_execution_service.py \
   potpie/context-engine/src/potpie_context_engine/core/mutation_state.py \
   potpie/context-engine/src/potpie_context_engine/core/workbench_service.py \
   potpie/context-engine/src/potpie_context_engine/core/graph_plans.py \
   potpie/context-engine/src/potpie_context_engine/core/ports/graph/plan_store.py \
   potpie/context-engine/src/potpie_context_engine/core/mutation_plan_store.py \
-  potpie/context-engine/src/potpie_context_engine/adapters/outbound/graph/plan_stores/local_json.py \
+  potpie/context-engine/src/potpie_context_engine/adapters/outbound/graph/plan_stores/local_sqlite.py \
   potpie/context-engine/src/potpie_context_engine/core/runtime.py \
   potpie/context-engine/src/potpie_context_engine/requests.py
 ```

@@ -65,13 +65,16 @@ To confirm a trace on the real code, use `InMemoryGraphBackend`: prepare a plan 
 4. Show that TLC can still fail. Set `SkipRevisionCheck = TRUE` in `GraphWrite.cfg` and confirm that TLC violates `StaleCompareRejected`. Set `SkipReceiptLookup = TRUE` and confirm that TLC violates `DifferentBodyRejected`. Set both back to `FALSE` and run the command again. `FreshWriteLands`, `ResetShape`, and `CorrectionPrecision` have no constant. The README section "How to show that a property can fail" lists the scratch edit for each.
 5. Move the sync commit below to the commit you checked. Move it only after step 3 ran on that commit.
 
-The last scratch change that was checked and reverted: the revision comparison was removed from `memory_transaction.apply_transaction` and from `complete_execution`. The real in-memory door then let a write that was prepared at revision 0 land after a reset had moved the pot to revision 1. `SkipRevisionCheck = TRUE` mirrors that change, and TLC violated `StaleCompareRejected`.
+The last scratch changes that were checked and reverted:
+
+- At commit `ee4a246f`, `_apply_watched` in `falkordb_atomic.py` read the revision without the receipt of its own mutation id. 28 FalkorDB Lite tests failed, among them `test_concurrent_identical_and_changed_batches_have_one_receipt` and `test_response_loss_recovers_committed_receipt`. `SkipReceiptLookup = TRUE` mirrors that change, and TLC violated `DifferentBodyRejected`.
+- At commit `55f096e8`, the revision comparison was removed from `memory_transaction.apply_transaction` and from `complete_execution`. The real in-memory door then let a write that was prepared at revision 0 land after a reset had moved the pot to revision 1. `SkipRevisionCheck = TRUE` mirrors that change, and TLC violated `StaleCompareRejected`.
 
 The last intended promise change: the model used to record a failing property, `MutateHonorsPlannedRevision`, because `GraphService.mutate` called `mutation.apply` with no planned revision. Commit `72fb6d11` (#1094, "unify supported graph write entry points") routes `mutate` and `record` through `propose` and `commit`. `StaleCompareRejected` now covers them, and the failing property and `GraphWritePromise.cfg` are gone.
 
 ## Coverage
 
-Sync commit: `55f096e80009b1a9ac6e1a333467ffd9baf991dd`
+Sync commit: `ee4a246fe89a05cf57cdaddf242670a6247f38b5`
 
 The model was confirmed against these files at that commit. Product code was not changed. Paths are under `potpie/context-engine/src/potpie_context_engine/`.
 
@@ -105,7 +108,7 @@ The model was confirmed against these files at that commit. Product code was not
 To see whether covered code changed since the sync commit:
 
 ```bash
-git diff --stat 55f096e80009b1a9ac6e1a333467ffd9baf991dd -- \
+git diff --stat ee4a246fe89a05cf57cdaddf242670a6247f38b5 -- \
   potpie/context-engine/src/potpie_context_engine/adapters/outbound/graph \
   potpie/context-engine/src/potpie_context_engine/core/claim_corrections.py \
   potpie/context-engine/src/potpie_context_engine/core/mutation_execution.py \
