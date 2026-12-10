@@ -618,13 +618,17 @@ def test_a_repository_removed_from_the_pot_hides_what_was_written_from_it(
     # checkout no longer names it.
     readded = (
         location
-        if registered in ("remote", "checkout path", "changed twice")
+        if registered in ("remote", "checkout path")
+        or registered.startswith("changed twice")
         else remote
     )
     if registered.startswith("changed twice, then moved"):
-        # Re-added from where the checkout now is: its earlier names are
-        # found by the remote the two share.
-        readded = str(Path(location).rename(tmp_path / "Moved"))
+        # Added from where the checkout now is, it is a new source: nothing
+        # the old one's removal hid comes back by sharing a remote with it.
+        moved = str(Path(location).rename(tmp_path / "Moved"))
+        pots_service.add_source(pot_id=pot.pot_id, kind="repo", location=moved)
+        assert shown() == set()
+        # Only adding the removed location back restores it.
     restored = pots_service.add_source(pot_id=pot.pot_id, kind="repo", location=readded)
     assert shown() == {"service:ledger", "service:audit"}
     # Removed again: the restored source still hides everything.
@@ -675,3 +679,12 @@ def test_restoring_one_checkout_leaves_another_removed_checkouts_writes_hidden(
     hidden = set(store.hidden_repositories(pot_id="pot"))
     assert "github.com/acme/a-old" not in hidden
     assert "github.com/acme/b-old" in hidden
+    # A different checkout on the shared remote is a new source: it restores
+    # neither removal's earlier names, however often it is added.
+    other = str(_git_checkout(tmp_path / "c", "https://github.com/acme/latest"))
+    for _ in range(2):
+        store.add_source(pot_id="pot", kind="repo", location=other)
+    assert "github.com/acme/b-old" in set(store.hidden_repositories(pot_id="pot"))
+    # The removed location itself still restores, whenever it is added back.
+    store.add_source(pot_id="pot", kind="repo", location=checkouts["b"][0])
+    assert "github.com/acme/b-old" not in set(store.hidden_repositories(pot_id="pot"))

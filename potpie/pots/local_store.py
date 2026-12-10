@@ -223,24 +223,17 @@ class LocalPotStore:
                 repository = _repository_of(location)
                 if repository:
                     row["repository"] = repository
-                # Added back: what the repository recorded shows again. Its
-                # earlier removal is found by location, or, for a checkout
-                # that moved, by any repository name the two share; those
-                # names stay on the source, so a later removal hides them
-                # again. A key an earlier preview saved is cleared too.
+                # Added back at the location it was removed from: everything
+                # that removal hid shows again, and stays on the source so a
+                # later removal hides it again. Only the exact location
+                # restores: a checkout added from a new path is a new source,
+                # and never brings back another removal's history. A key an
+                # earlier preview saved is cleared too.
                 removed = state.get("removed_repositories", {}).get(pot_id, {})
                 names = _repositories_of(row)
-                # The removal at this very location, else the one removal
-                # that shares a name with it; several sharing one cannot say
-                # which checkout this is, so none is restored by name.
-                matches = (
-                    [location]
-                    if location in removed
-                    else [w for w in removed if names & _removal(removed[w])["names"]]
-                )
                 earlier: set[str] = set()
-                if len(matches) == 1:
-                    record = _removal(removed.pop(matches[0]))
+                if location in removed:
+                    record = _removal(removed.pop(location))
                     earlier = record["names"] | record["hidden"]
                 if earlier:
                     row["written"] = sorted(earlier)
