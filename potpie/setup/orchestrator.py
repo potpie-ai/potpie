@@ -28,7 +28,10 @@ from potpie_context_engine.domain.embedding_modes import (
     SEMANTIC_EMBEDDINGS_INSTALL_HINT,
     normalize_embedding_mode,
 )
-from potpie_context_engine.domain.git_probe import current_git_remote
+from potpie_context_engine.domain.git_probe import (
+    current_remote_repository,
+    run_git_probe,
+)
 from potpie_context_engine.core.repository_identity import repo_identity_key
 from potpie_context_engine.core.lifecycle import (
     DONE,
@@ -458,7 +461,13 @@ def _resolve_setup_repo_location(location: str) -> str:
     if raw.lower() in (".", "current"):
         cwd = Path.cwd().resolve()
         remote = _current_git_remote(cwd)
-        return remote or str(cwd)
+        if remote:
+            return remote
+        # No remote, or an origin that is a path on this machine: the
+        # checkout is known by its root, as ``source add repo .`` and routing
+        # know it.
+        top = run_git_probe(["rev-parse", "--show-toplevel"], cwd=cwd, timeout=2)
+        return str(Path(top.strip()).resolve()) if top else str(cwd)
     if raw.startswith((".", "~")):
         return str(Path(raw).expanduser().resolve(strict=False))
     return raw
@@ -467,5 +476,5 @@ def _resolve_setup_repo_location(location: str) -> str:
 def _current_git_remote(cwd: Path) -> str | None:
     # The shared probe and normalizer: ``source add repo .`` stores the same
     # lower-cased key for the same repository, so the dedup above can compare
-    # stored refs.
-    return current_git_remote(cwd)
+    # stored refs. A path origin is no remote.
+    return current_remote_repository(cwd)

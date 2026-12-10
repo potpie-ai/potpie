@@ -159,3 +159,31 @@ def test_a_dangling_repo_default_is_still_repaired_by_a_repeat_run(host) -> None
     active = host.pots.active_pot()
     assert active is not None
     assert host.pots.repo_default(repo="github.com/acme/shop") == active.pot_id
+
+
+def test_setup_in_a_clone_of_a_local_repository_links_the_checkout_routing_uses(
+    host, tmp_path, monkeypatch
+) -> None:
+    """A clone of a repository on this machine has a path origin, which names
+    no repository. Setup links the checkout by its root, the key the CLI
+    routes the checkout's writes by, so they reach the pot instead of being
+    refused as an ambiguous pre-upgrade link."""
+    from potpie.cli.commands import _common
+
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=upstream, check=True)  # noqa: S603, S607
+    clone = tmp_path / "clone"
+    subprocess.run(  # noqa: S603, S607
+        ["git", "clone", "-q", "--shared", "--no-checkout", str(upstream), str(clone)],
+        check=True,
+    )
+    monkeypatch.chdir(clone)
+
+    report = host.setup.run(_plan())
+
+    assert report.ok
+    active = host.pots.active_pot()
+    assert host.pots.repo_default(repo=str(clone.resolve())) == active.pot_id
+    _common.set_runtime(None)
+    assert _common.current_repo_identity_for_cli() == str(clone.resolve())
