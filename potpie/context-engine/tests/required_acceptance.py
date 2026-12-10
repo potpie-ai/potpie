@@ -26,14 +26,6 @@ _GRAPH_FILES = frozenset(
         "test_falkordb_claim_corrections.py",
         "test_falkordb_temporal.py",
         "test_falkordb_verification.py",
-        "test_neo4j_atomic_mutations.py",
-        "test_neo4j_execution_reliability.py",
-        "test_neo4j_revision_integrity.py",
-        "test_neo4j_write_entrypoints.py",
-        "test_neo4j_claim_lifecycle.py",
-        "test_neo4j_claim_corrections.py",
-        "test_neo4j_temporal_reads.py",
-        "test_neo4j_verification.py",
         "test_scoped_claim_reads.py",
     }
 )
@@ -41,7 +33,6 @@ _RESTART_SELECTORS = frozenset(
     {
         "test_falkordb_reliability.py::test_server_aof_receipt_survives_restart",
         "test_falkordb_reliability.py::test_lite_receipt_survives_process_restart",
-        "test_neo4j_execution_reliability.py::test_native_server_restart_retains_execution_receipt",
         "test_journal_crash.py",
     }
 )

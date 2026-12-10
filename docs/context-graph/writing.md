@@ -289,8 +289,7 @@ revision below its receipts, two receipts that produced the same revision) run i
 entity keys or claim identities among the records it exports. It does not check entity
 `record_id` or `uuid` uniqueness, and it leaves out entities without the `Entity` label, so
 a successful export does not show that a pot is intact. On these backends a pot whose revision node is missing while any receipt exists
-still refuses every write. Neo4j writes still check the whole pot, so on Neo4j `potpie
-doctor` reports `pot_integrity` as unsupported.
+still refuses every write.
 
 ### 5.2 Optimistic concurrency and receipts
 
@@ -306,7 +305,6 @@ so unrelated writes to the same pot still conflict. The conflict result carries
 | `in_memory` | one per-backend lock over revision check, mutation, receipt and increment; process-local by design |
 | `embedded` | a process plus interprocess file lock over reload, check, mutation and atomic `graph.json` replace; revisions and receipts persist there |
 | `ladybug` | a process plus interprocess file lock over reload and check; one native transaction persists graph, revision, receipt, and journal before publication |
-| `neo4j` | one transaction owns the revision, the batch and a durable receipt |
 | `falkordb`, `falkordb_lite` | Redis `WATCH`, then one `GRAPH.QUERY` inside `MULTI`/`EXEC` applies batch, revision and receipt |
 
 - A completed mutation **receipt** is checked before the expected revision, so retrying a
@@ -373,8 +371,7 @@ The bridge is exposed by `potpie record`.
 Direct semantic writes and planned commits share the workbench preparation and
 execution owners. Raw/reconciled batches, invalidation, repair, supported reset,
 snapshot import and journal changes enter their backend's atomic mutation owner.
-Memory/JSON stage coherent state; FalkorDB uses native WATCH and a guarded command;
-Neo4j uses a managed transaction. Graph changes, one revision transition and the
+Memory/JSON stage coherent state; FalkorDB uses native WATCH and a guarded command. Graph changes, one revision transition and the
 execution receipt share that boundary. The shared apply-plan writer orchestrates
 canonical verbs where appropriate; it does not replace native atomicity.
 

@@ -13,7 +13,7 @@ description: How graph quality is validated across GraphBackend implementations.
 
 The benchmark validates **graph quality**, not OSS packaging or latency. The same
 scenarios run against the real backends behind the `GraphBackend` contract
-(`in_memory`, `embedded`, `falkordb_lite`, `falkordb`, `neo4j`), so an ontology,
+(`in_memory`, `embedded`, `falkordb_lite`, `falkordb`), so an ontology,
 reader, or storage change produces a comparable score delta. Source events enter
 through explicit harness-style mutation fixtures or a ledger-replay path.
 

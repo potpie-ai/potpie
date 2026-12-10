@@ -38,9 +38,6 @@ local = [
 ladybug = [
     "ladybug>=0.20.4,<0.21",
 ]
-neo4j = [
-    "neo4j>=5.28.0",
-]
 postgres = [
     "sqlalchemy>=2.0",
     "psycopg[binary,pool]>=3.2",
@@ -71,7 +68,7 @@ observability = [
     "sentry-sdk>=2.61.1,<3.0.0",
 ]
 all = [
-    "potpie-context-engine[http,local,neo4j,postgres,hatchet,observability,embeddings,github,reconciliation-agent]",
+    "potpie-context-engine[http,local,postgres,hatchet,observability,embeddings,github,reconciliation-agent]",
 ]
 dev = [
     "pytest>=9.0.3",

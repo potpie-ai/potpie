@@ -77,7 +77,7 @@ flowchart TB
     direction TB
     cg_fastapi["FastAPI app (adapters/inbound/http/)"]
     cg_pipeline["async reconciliation pipeline · connectors · optional reconciliation agent"]
-    cg_neo[("default backend: neo4j")]
+    cg_neo[("default backend: falkordb")]
     cg_fastapi --> cg_pipeline --> cg_neo
   end
 ```
@@ -93,7 +93,9 @@ flowchart TB
    IngestionServerContainer` composes the FastAPI app under
    `adapters/inbound/http/` (the async reconciliation pipeline, connectors, the
    optional reconciliation agent). That public FastAPI app is the **second HTTP
-   root**. **Default backend here: `neo4j`** (via `settings.graph_db_backend()`).
+   root**. **Default backend here: `falkordb`** (via `settings.graph_db_backend()`),
+   in embedded Lite mode unless `CONTEXT_ENGINE_FALKORDB_URL` and
+   `CONTEXT_ENGINE_FALKORDB_MODE=server` name a server.
    It is a distinct Context Engine delivery root.
 
 Both roots run the same domain/application code over a swappable `GraphBackend`;
@@ -267,7 +269,7 @@ of the six-cap bundle: `inbox_store.py` and `plan_store.py`.
 
 The registry (`adapters/outbound/graph/backends/__init__.py`) is
 `build_backend(profile, *, settings, embedder)`. `KNOWN_PROFILES = (in_memory,
-embedded, ladybug, neo4j, falkordb, falkordb_lite, postgres, chroma, hosted)`. It
+embedded, ladybug, falkordb, falkordb_lite, postgres, chroma, hosted)`. It
 normalizes names (`falkordblite`→`falkordb_lite`, dashes→underscores) and, when
 `embedder is None` for a real profile, default-builds the bundled local embedder
 (disable via `CONTEXT_ENGINE_EMBEDDER=none`).
@@ -285,23 +287,20 @@ and raises `CapabilityNotImplemented`.
 | `ladybug` | `LadybugGraphBackend` | **6/6** (shared semantic adapters) | **The Windows OSS/CLI default.** Native Ladybug tables and atomic transactions with durable receipts, revisions, and journal. |
 | `falkordb_lite` | `FalkorDBLiteGraphBackend` | **6/6** | **The macOS/Linux OSS/CLI default.** Embedded FalkorDBLite via `redislite` over a local file — no server, no Docker. |
 | `falkordb` | `FalkorDBGraphBackend` | **6/6** | Full FalkorDB server over a redis URL; needs the optional `falkordb` client. |
-| `neo4j` | `Neo4jGraphBackend` | **5/6** (no inspection) | "Shape-first production target"; native relationship vector index. |
 | `postgres` / `chroma` / `hosted` | `StubGraphBackend` | **0/6** | Fail-closed seam: every port and `provision` raise `CapabilityNotImplemented("graph.<profile>.<cap>.<method>")`. Documented but unbuilt; `backend list` still shows them. |
 
 **Cross-profile gaps to internalize:**
 
 - Claim-key `mutation.invalidate` runs through the native atomic writer on
-  Neo4j and FalkorDB; it raises `CapabilityNotImplemented` only for an injected
+  FalkorDB; it raises `CapabilityNotImplemented` only for an injected
   writer that does not implement the required atomic mutation surface.
 - `snapshot` (export/import) is implemented on `in_memory`, `embedded`, `ladybug`,
-  `falkordb_lite`, `falkordb`, and `neo4j`; FalkorDB and Neo4j apply an import
+  `falkordb_lite`, and `falkordb`; FalkorDB applies an import
   atomically against the pot's revision (see `graph export`/`graph import` in
   [cli-flow.md](./cli-flow.md)).
-- `inspection` is real on `in_memory`/`embedded`/`falkordb` but **not** Neo4j.
-- Net effect: **FalkorDB is more complete than Neo4j** (6 vs 5 ports), and the
-  macOS/Linux default `falkordb_lite` is a first-class backend, not a stub.
+- The macOS/Linux default `falkordb_lite` is a first-class backend, not a stub.
 
-> **Roadmap (not yet wired):** `inspection` on neo4j; the
+> **Roadmap (not yet wired):** the
 > `postgres`/`chroma`/`hosted` backends (all `StubGraphBackend`).
 
 ### Ladybug storage and scope
@@ -335,11 +334,11 @@ ports.
 
 | Module | Role |
 |---|---|
-| `cypher.py` | The **Position-B canonical write engine shared by BOTH the Neo4j and FalkorDB writers.** Claims are stored as `(:Entity {group_id, entity_key})-[:RELATES_TO {group_id, name, subject_key, object_key, source_ref, valid_at, invalid_at, created_at, …}]->(:Entity)`. The MERGE key **includes `source_ref`** so corroborating writes from different sources don't collide; bitemporal stamps (`valid_at`/`invalid_at` = event time, `created_at` = system time); `_supersede_singleton_predecessors` stamps `invalid_at` on prior disagreeing live singleton claims. A Phase-0 spike proved this Cypher runs unchanged on FalkorDB. |
+| `cypher.py` | The **Position-B canonical write engine used by the FalkorDB writer.** Claims are stored as `(:Entity {group_id, entity_key})-[:RELATES_TO {group_id, name, subject_key, object_key, source_ref, valid_at, invalid_at, created_at, …}]->(:Entity)`. The MERGE key **includes `source_ref`** so corroborating writes from different sources don't collide; bitemporal stamps (`valid_at`/`invalid_at` = event time, `created_at` = system time); `_supersede_singleton_predecessors` stamps `invalid_at` on prior disagreeing live singleton claims. A Phase-0 spike proved this Cypher runs unchanged on FalkorDB. |
 | `canonical_claim_query.py` | Shared `FIND_CLAIMS_CYPHER`, `ENTITY_LABELS_CYPHER`, `row_from_record`, the lexical `embedding_score` token-overlap scorer, `stamp_similarity`/`stamp_scored_rows`, `CONTRACT_EDGE_KEYS`. Both readers reuse these; the FalkorDB reader only swaps row normalization. |
 | `claim_query_analytics.py` / `claim_query_semantic.py` | Give any claim-backed profile a real analytics projection and a `fact_query`-routed semantic search computed on read. |
 | `apply_plan.py` | `apply_mutation_batch` — the **single async write door** (high-level below; full flow in [writing.md](./writing.md)). |
-| `writer_port.py` | `GraphWriterPort` — the narrow async mutation surface (`ensure_indexes`, 4 verbs, `reset_pot`), implemented by `Neo4jGraphWriter` and `FalkorDBGraphWriter`. Storage-internal; services depend on `GraphBackend`/`GraphMutationPort`, not this. |
+| `writer_port.py` | `GraphWriterPort` — the narrow async mutation surface (`ensure_indexes`, 4 verbs, `reset_pot`), implemented by `FalkorDBGraphWriter`. Storage-internal; services depend on `GraphBackend`/`GraphMutationPort`, not this. |
 | `in_memory_reader.py` | `InMemoryClaimQueryStore` — full filter semantics; `match_mode` = `vector` (embedder cosine over `fact_embedding`) or `lexical` (token overlap). |
 | `plan_stores/local_sqlite.py`, `inbox_stores/local_json.py` | Workbench stores under the Potpie home: plans in SQLite, the inbox in JSON. |
 
@@ -407,12 +406,10 @@ match. `scripts/read_path_bench/` in the engine package measures the reads.
 | `embedded` | One multi-pot `<home>/graph.json`, atomic rewrite per mutation | by `group_id` |
 | `falkordb_lite` | `redislite` file at `falkordb_lite_path()` (default `.potpie/context_graph/falkordb.db`), one graph key `context_graph:<pot id>` per pot | one graph per pot, plus `group_id` |
 | `ladybug` | native database at `ladybug_path()` (default `<home>/context_graph/ladybug.db`) | composite pot/entity and pot/claim storage identities |
-| `neo4j` | External server, one DB | by `group_id` |
 
-Relevant settings (`domain/ports/settings.py`): `graph_db_backend()='neo4j'`,
+Relevant settings (`domain/ports/settings.py`): `graph_db_backend()='falkordb'`,
 `falkordb_mode()='lite'`, `falkordb_graph_name()='context_graph'`,
-`falkordb_lite_path()='.potpie/context_graph/falkordb.db'`, plus the Neo4j URI/
-credentials.
+`falkordb_lite_path()='.potpie/context_graph/falkordb.db'`.
 
 ## Resource store
 
@@ -480,11 +477,11 @@ limits        import 64 MiB of UTF-8 per call; get at most 128 ids per call
 
 - **Host / CLI:** `CONTEXT_ENGINE_BACKEND` > `default_backend_profile()` = **`ladybug` on Windows**,
   **`falkordb_lite` on macOS/Linux**.
-- **Ingestion server:** `settings.graph_db_backend()` default **`neo4j`**, but it
-  also routes through `build_backend`, so FalkorDB works there too.
+- **Ingestion server:** `settings.graph_db_backend()` default **`falkordb`**, routed
+  through `build_backend`.
 
 There is **no `NotImplementedError` gate** on FalkorDB anywhere — the old
-"selecting falkordb raises NotImplementedError, use neo4j" guidance is obsolete.
+"selecting falkordb raises NotImplementedError" guidance is obsolete.
 `backend use <profile>` is **advisory only** (it suggests
 `CONTEXT_ENGINE_BACKEND`, it does not persist a selection).
 
@@ -559,7 +556,7 @@ by [ingestion-nudge.md](./ingestion-nudge.md).
 
 | Variable | Effect | Default |
 |---|---|---|
-| `CONTEXT_ENGINE_BACKEND` | Backend profile | `ladybug` (Windows host), `falkordb_lite` (macOS/Linux host), `neo4j` (ingestion server) |
+| `CONTEXT_ENGINE_BACKEND` | Backend profile | `ladybug` (Windows host), `falkordb_lite` (macOS/Linux host), `falkordb` (ingestion server) |
 | `CONTEXT_ENGINE_HOST_MODE` | `daemon` \| `in_process` | `daemon` |
 | `CONTEXT_ENGINE_EMBEDDER` | `none` disables the bundled local embedder | bundled local embedder |
 | `CONTEXT_ENGINE_ONTOLOGY_SOFT_FAIL` | Downgrade instead of reject on ontology drift at apply time | off |
@@ -591,7 +588,7 @@ removed — those are **methods on `DefaultGraphService`** plus the declarative
 | Graph Service (catalog/read/search-entities/mutate/status) | `application/services/graph_service.py` (methods, not separate modules) |
 | Named views | `domain/graph_views.py` (`GRAPH_VIEWS`) |
 | Write stack | `application/services/{semantic_mutation_validator,semantic_mutation_lowering,graph_workbench,record_to_semantic,reconciliation_validation}.py`; `domain/{semantic_mutations,graph_plans,graph_inbox}.py` |
-| GraphBackend adapters | `adapters/outbound/graph/backends/{in_memory,embedded,neo4j,falkordb,stub}_backend.py` + `__init__.py` (`build_backend`) |
+| GraphBackend adapters | `adapters/outbound/graph/backends/{in_memory,embedded,falkordb,ladybug,stub}_backend.py` + `__init__.py` (`build_backend`) |
 | Shared engine room | `adapters/outbound/graph/{cypher,canonical_claim_query,claim_query_analytics,claim_query_semantic,apply_plan,writer_port,in_memory_reader,context_graph_service}.py` + `plan_stores/`, `inbox_stores/` |
 | Internal event store | `adapters/outbound/postgres/{reconciliation_ledger,ingestion_event_store,batch_repository,ledger}.py` |
 | External Event Ledger seam (stubs) | `domain/ports/ledger/{client,cursor}.py`; `adapters/outbound/ledger/{managed_client,self_hosted_client,cursor_store}.py` |

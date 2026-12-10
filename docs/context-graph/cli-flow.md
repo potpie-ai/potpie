@@ -116,7 +116,7 @@ and `add_typer` sub-apps. Note the corrections vs older docs: there is **no
 | `cloud` | `commands/cloud.py` | managed sync — **all raise `CapabilityNotImplemented`** (roadmap) |
 
 The async ingestion pipeline behind the HTTP API keeps a **separate**
-composition root (`bootstrap/ingestion_server.py`, default backend `neo4j`) — see
+composition root (`bootstrap/ingestion_server.py`, default backend `falkordb`) — see
 [architecture.md](./architecture.md) and [ingestion-nudge.md](./ingestion-nudge.md).
 
 ---
@@ -911,8 +911,7 @@ potpie graph repair [--semantic-index] [--entity-summaries] [--entity-labels] [-
     so pause writers for a consistent backup.
 
 Snapshots (`graph export`/`import`) are supported on `in_memory`, `embedded`, `ladybug`,
-`falkordb_lite`, `falkordb`, and `neo4j`. `graph neighborhood` remains
-unavailable on `neo4j`.
+`falkordb_lite`, and `falkordb`.
 
 ---
 
@@ -925,10 +924,10 @@ potpie backend use <profile>        # advisory only — NOT persisted
 potpie backend doctor               # backend.mutation.readiness()
 ```
 
-`KNOWN_PROFILES` = `in_memory, embedded, ladybug, neo4j, falkordb, falkordb_lite, postgres,
+`KNOWN_PROFILES` = `in_memory, embedded, ladybug, falkordb, falkordb_lite, postgres,
 chroma, hosted`. **`backend use` is advisory only** (`persisted: False`) — it
 suggests setting `CONTEXT_ENGINE_BACKEND`; it does not switch the live backend.
-CLI code never queries SQLite/Neo4j/vector indexes/state tables directly — it routes
+CLI code never queries SQLite/graph stores/vector indexes/state tables directly — it routes
 through services and capability ports.
 
 ---

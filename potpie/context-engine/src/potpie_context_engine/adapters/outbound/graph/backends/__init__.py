@@ -6,7 +6,6 @@ ports behind it — never changing the services that depend on ``GraphBackend``.
 
     in_memory   real, tests + conformance + POC          (InMemoryGraphBackend)
     embedded    JSON-persisted local fallback            (EmbeddedGraphBackend)
-    neo4j       shape-first production target            (Neo4jGraphBackend)
     falkordb    lightweight graph profile                (FalkorDBGraphBackend)
     falkordb_lite embedded POSIX local default           (FalkorDBLiteGraphBackend)
     ladybug     embedded Windows local default          (LadybugGraphBackend)
@@ -40,7 +39,6 @@ from potpie_context_engine.core.ports.graph.backend import GraphBackend
 KNOWN_PROFILES: tuple[str, ...] = (
     "in_memory",
     "embedded",
-    "neo4j",
     "falkordb",
     "falkordb_lite",
     "ladybug",
@@ -58,7 +56,7 @@ def build_backend(
 ) -> GraphBackend:
     """Construct the ``GraphBackend`` for a profile name.
 
-    ``in_memory`` and ``embedded`` need no settings; ``neo4j`` / ``falkordb`` /
+    ``in_memory`` and ``embedded`` need no settings; ``falkordb`` /
     ``falkordb_lite`` / ``ladybug`` need engine settings (lazy-imported so graph drivers are optional).
     ``postgres`` / ``chroma`` / ``hosted`` resolve to a fail-closed
     ``StubGraphBackend``.
@@ -74,7 +72,6 @@ def build_backend(
     if embedder is None and name in (
         "in_memory",
         "embedded",
-        "neo4j",
         "falkordb",
         "falkordb_lite",
         "ladybug",
@@ -88,19 +85,6 @@ def build_backend(
         return InMemoryGraphBackend(embedder=embedder)
     if name == "embedded":
         return EmbeddedGraphBackend(embedder=embedder)
-    if name == "neo4j":
-        # Lazy import keeps the neo4j driver optional for other profiles.
-        from potpie_context_engine.adapters.outbound.graph.backends.neo4j_backend import (
-            Neo4jGraphBackend,
-        )
-
-        if settings is None:
-            from potpie_context_engine.adapters.outbound.settings_env import (
-                EnvContextEngineSettings,
-            )
-
-            settings = EnvContextEngineSettings()
-        return Neo4jGraphBackend(settings, embedder=embedder)
     if name == "falkordb":
         # Lazy import keeps FalkorDB/FalkorDBLite optional for other profiles.
         from potpie_context_engine.adapters.outbound.graph.backends.falkordb_backend import (

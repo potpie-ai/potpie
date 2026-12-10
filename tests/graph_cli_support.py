@@ -299,7 +299,7 @@ class _Inspection:
 
 
 class _UnsupportedBackend:
-    profile = "neo4j"
+    profile = "falkordb"
 
     def __init__(self) -> None:
         self.accessed_ports: list[str] = []

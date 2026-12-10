@@ -1,6 +1,6 @@
 """Unit tests for the GRAPH_DB_BACKEND + FalkorDB settings accessors.
 
-Covers default (neo4j), backend selection, and the
+Covers default (falkordb), backend selection, and the
 ``CONTEXT_ENGINE_*`` → bare-env fallback precedence.
 """
 
@@ -35,9 +35,9 @@ def _clear(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(var, raising=False)
 
 
-def test_backend_defaults_to_neo4j(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_backend_defaults_to_falkordb(monkeypatch: pytest.MonkeyPatch) -> None:
     _clear(monkeypatch)
-    assert EnvContextEngineSettings().graph_db_backend() == "neo4j"
+    assert EnvContextEngineSettings().graph_db_backend() == "falkordb"
 
 
 def test_backend_falkordb_lowercased(monkeypatch: pytest.MonkeyPatch) -> None:

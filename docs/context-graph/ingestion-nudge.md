@@ -45,7 +45,7 @@ internal Postgres store has no cursor.
 ## 2. How raw episodes/events enter
 
 Ingestion is a property of the **second composition root** — the HTTP ingestion
-server (`bootstrap/ingestion_server.py`, default backend `neo4j`), which is
+server (`bootstrap/ingestion_server.py`, default backend `falkordb`), which is
 distinct from the root-owned local runtime composition (default
 `falkordb_lite`). The local OSS CLI/daemon path does **not** run this server;
 local repo baseline is harness-led via skills. See
