@@ -209,6 +209,38 @@ def test_json_file_export_remains_compatible_and_importable(tmp_path: Path) -> N
     assert snapshot.import_calls[-1] == ("p", _payload())
 
 
+def test_a_killed_folder_overwrite_is_recovered_on_the_next_use(
+    tmp_path: Path,
+) -> None:
+    # A process killed between the two renames of an overwrite leaves only
+    # the hidden backup of the old export.
+    destination = tmp_path / "backup"
+    write_snapshot(str(destination), _payload())
+    destination.rename(tmp_path / ".backup.backup-0123456789ab")
+
+    payload, path = read_snapshot(str(destination))
+
+    assert (payload, path) == (_payload(), destination)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["backup"]
+
+
+def test_an_overwrite_deletes_backups_left_beside_an_export(tmp_path: Path) -> None:
+    destination = tmp_path / "backup"
+    write_snapshot(str(destination), _payload())
+    stale = tmp_path / ".backup.backup-0123456789ab"
+    stale.mkdir()
+    (stale / "manifest.json").write_text("{}", encoding="utf-8")
+    unrelated = tmp_path / ".other.backup-0123456789ab"
+    unrelated.mkdir()
+
+    write_snapshot(str(destination), _payload(), overwrite=True)
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        ".other.backup-0123456789ab",
+        "backup",
+    ]
+
+
 def test_export_refuses_existing_destination_before_the_engine_call(
     tmp_path: Path,
 ) -> None:

@@ -8,6 +8,7 @@ snapshot folder or JSON file and validates it before any engine call.
 
 from __future__ import annotations
 
+import glob
 import json
 import os
 import secrets
@@ -52,6 +53,7 @@ def read_snapshot(raw_path: str) -> tuple[dict[str, Any], Path]:
     """Read and validate a folder or single-file snapshot."""
 
     path = local_path(raw_path)
+    _recover_interrupted_replace(path)
     if path.is_dir():
         if path.is_symlink():
             raise SnapshotIOError(f"snapshot folder must not be a symlink: {path}")
@@ -264,6 +266,7 @@ def _write_folder_atomic(
 
 
 def _replace_staged(stage: Path, destination: Path, *, overwrite: bool) -> None:
+    _recover_interrupted_replace(destination)
     if not destination.exists():
         os.replace(stage, destination)
         return
@@ -271,7 +274,13 @@ def _replace_staged(stage: Path, destination: Path, *, overwrite: bool) -> None:
         raise SnapshotIOError(
             f"export destination already exists: {destination}; pass --overwrite to replace it"
         )
-    backup = destination.with_name(f".{destination.name}.backup-{secrets.token_hex(6)}")
+    if stage.is_file() and not destination.is_dir():
+        # One rename replaces a file atomically, so there is no gap to recover.
+        os.replace(stage, destination)
+        return
+    backup = destination.with_name(
+        f"{_backup_prefix(destination)}{secrets.token_hex(6)}"
+    )
     os.replace(destination, backup)
     try:
         os.replace(stage, destination)
@@ -282,6 +291,34 @@ def _replace_staged(stage: Path, destination: Path, *, overwrite: bool) -> None:
         shutil.rmtree(backup)
     else:
         backup.unlink(missing_ok=True)
+
+
+def _backup_prefix(destination: Path) -> str:
+    return f".{destination.name}.backup-"
+
+
+def _recover_interrupted_replace(destination: Path) -> None:
+    """Undo what a killed overwrite left beside ``destination``.
+
+    A folder is replaced in two renames: the old export moves to a hidden
+    backup, then the new one moves into place. A process killed between them
+    leaves no export and only the backup. Put the newest backup back when the
+    export is missing; once an export is in place, the backups are stale
+    copies of older exports and are deleted.
+    """
+
+    prefix = _backup_prefix(destination)
+    backups = sorted(
+        destination.parent.glob(f"{glob.escape(prefix)}*"),
+        key=lambda path: path.lstat().st_mtime,
+    )
+    if backups and not (destination.exists() or destination.is_symlink()):
+        os.replace(backups.pop(), destination)
+    for backup in backups:
+        if backup.is_dir() and not backup.is_symlink():
+            shutil.rmtree(backup)
+        else:
+            backup.unlink(missing_ok=True)
 
 
 def _safe_resource_name(raw_name: Any) -> str:
