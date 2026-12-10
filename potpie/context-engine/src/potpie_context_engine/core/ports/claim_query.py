@@ -14,6 +14,7 @@ computed read annotations.
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -185,11 +186,35 @@ __all__ = [
 
 
 def entity_properties_many(
-    query: ClaimQueryPort, *, pot_id: str, entity_keys: Iterable[str]
+    query: ClaimQueryPort,
+    *,
+    pot_id: str,
+    entity_keys: Iterable[str],
+    include_retired: bool = False,
 ) -> Mapping[str, Mapping[str, Any]]:
-    """Bulk optional capability; legacy/custom ports retain their read contract."""
+    """Bulk optional capability; legacy/custom ports retain their read contract.
+
+    ``include_retired`` reaches only a port whose bulk read accepts it; others
+    leave retired entities out, as before.
+    """
     keys = tuple(dict.fromkeys(entity_keys))
     bulk = getattr(query, "entity_properties_many", None)
     if callable(bulk):
-        return bulk(pot_id=pot_id, entity_keys=keys)
+        extra = (
+            {"include_retired": True}
+            if include_retired and takes_keyword(bulk, "include_retired")
+            else {}
+        )
+        return bulk(pot_id=pot_id, entity_keys=keys, **extra)
     return {key: query.entity_properties(pot_id=pot_id, entity_key=key) for key in keys}
+
+
+def takes_keyword(fn: Any, name: str) -> bool:
+    """Whether ``fn`` accepts the keyword argument ``name``."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )

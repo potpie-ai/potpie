@@ -171,10 +171,12 @@ def record_sources(
         return
     name = normalize_repo_ref(repository(pot_id) or "") if repository else None
     ident = checked_source_id(source_id(pot_id)) if source_id else None
+    # A retired entity keeps its sources: the upsert replaces the stored lists.
     entities = entity_properties_many(
         query,
         pot_id=pot_id,
         entity_keys=[item.entity_key for item in batch.entity_upserts],
+        include_retired=True,
     )
     for item in batch.entity_upserts:
         item.properties.update(_extended(entities.get(item.entity_key), name, ident))

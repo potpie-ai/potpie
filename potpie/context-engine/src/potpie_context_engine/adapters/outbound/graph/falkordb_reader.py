@@ -88,7 +88,7 @@ _ENTITY_LABELS_CYPHER = (
     "AND ($include_retired OR coalesce(e.retired,false)=false) "
     "RETURN e.entity_key AS key,labels(e) AS labels"
 )
-_ENTITY_PROPERTIES_MANY_CYPHER = "MATCH (e:Entity {group_id: $gid}) WHERE e.entity_key IN $keys AND coalesce(e.retired,false)=false RETURN e.entity_key AS key, properties(e) AS props"
+_ENTITY_PROPERTIES_MANY_CYPHER = "MATCH (e:Entity {group_id: $gid}) WHERE e.entity_key IN $keys AND ($include_retired OR coalesce(e.retired,false)=false) RETURN e.entity_key AS key, properties(e) AS props"
 
 # GRAPH.PROFILE executes even writes. Only these exact reader templates can
 # be replayed; neither the caller nor an exported trace supplies Cypher.
@@ -407,11 +407,12 @@ class FalkorDBClaimQueryStore:
         pot_id: str,
         entity_keys: Iterable[str],
         allowed: AllowedSources | None = None,
+        include_retired: bool = False,
     ) -> dict[str, dict[str, Any]]:
         keys = list(entity_keys)
         if not keys:
             return {}
-        params = {"gid": pot_id, "keys": keys}
+        params = {"gid": pot_id, "keys": keys, "include_retired": include_retired}
         cypher = _filtering(_ENTITY_PROPERTIES_MANY_CYPHER, params, allowed, "e")
         records = _records_from_result(
             self._query("entity_properties_many", cypher, params)
