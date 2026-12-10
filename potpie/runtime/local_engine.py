@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from typing import Any, cast
@@ -31,6 +32,7 @@ from potpie.runtime.resource_manager import (
     ResourceComposition,
     SelectionError,
 )
+from potpie_context_engine.core.repository_identity import normalize_repo_ref
 from potpie_context_engine import (
     ContextIdentity,
     DependencyError,
@@ -201,6 +203,14 @@ class LocalActorPotCatalog:
 LOCAL_ACTOR = AuthenticatedActor(actor_id="local-cli")
 
 
+#: The repository a local request was routed by, for the authorizer to record
+#: as the source of what the request writes. Set by selection, which runs
+#: just before authorization in the same request.
+_ROUTED_REPOSITORY: ContextVar[str | None] = ContextVar(
+    "potpie_local_routed_repository", default=None
+)
+
+
 class LocalContextSelectorResolver(CatalogSelectorResolver):
     """Resolve exact, active, and repository selectors through Potpie services."""
 
@@ -213,6 +223,9 @@ class LocalContextSelectorResolver(CatalogSelectorResolver):
         *,
         actor: AuthenticatedActor = LOCAL_ACTOR,
     ) -> Success[ContextIdentity] | Failure[SelectionError]:
+        _ROUTED_REPOSITORY.set(
+            selector.value if selector.kind == "repository" else None
+        )
         return await super().resolve(selector, actor=actor)
 
 
@@ -255,8 +268,15 @@ class LocalCliAuthorizer:
                 actor_id=actor.actor_id,
                 operation=operation,
                 context=context,
-                # The local owner holds every commit level on every pot.
-                attributes={"trust_boundary": "local_user", "commit_access": "admin"},
+                # The local owner holds every commit level on every pot. A
+                # request routed by its repository writes as known from it.
+                attributes={
+                    "trust_boundary": "local_user",
+                    "commit_access": "admin",
+                    "source_repository": normalize_repo_ref(
+                        _ROUTED_REPOSITORY.get() or ""
+                    ),
+                },
             )
         )
 

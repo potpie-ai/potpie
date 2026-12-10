@@ -84,8 +84,18 @@ def test_create_sources_whoami_and_grants(reference) -> None:
         source.source_id
     ]
     assert [row.pot_id for row in pots.list_repo_sources()] == [created.pot_id]
+    # Removing one source, then adding another, names a new source: removing
+    # the first again changes nothing, and the second stays.
     pots.remove_source(pot_id=created.pot_id, source_id=source.source_id)
-    assert pots.list_sources(pot_id=created.pot_id) == []
+    second = pots.add_source(
+        pot_id=created.pot_id, kind="repo", location="github.com/acme/site"
+    )
+    assert second.source_id != source.source_id
+    pots.remove_source(pot_id=created.pot_id, source_id=source.source_id)
+    assert [s.source_id for s in pots.list_sources(pot_id=created.pot_id)] == [
+        second.source_id
+    ]
+    pots.remove_source(pot_id=created.pot_id, source_id=second.source_id)
     assert pots.list_repo_sources() == []
     assert pots.whoami().subject == "alice"
     granted = pots.grant(pot_id="pot_shop", actor_id="carol", role="reader")

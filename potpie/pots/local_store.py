@@ -21,11 +21,28 @@ from typing import Any
 
 from potpie.config.local_paths import default_home
 from potpie.config.local_state import local_json_transaction
-from potpie_context_engine.core.repository_identity import repo_identity_key
+from potpie_context_engine.core.repository_identity import (
+    normalize_repo_ref,
+    repo_identity_key,
+)
 
 
 def _empty_state() -> dict[str, Any]:
     return {"pots": {}, "active": None, "sources": {}, "repo_defaults": {}}
+
+
+def _set_hidden(
+    state: dict[str, Any], pot_id: str, location: str, *, hidden: bool
+) -> None:
+    repo = normalize_repo_ref(location)
+    if not repo:
+        return
+    names = set(state.setdefault("hidden_repositories", {}).get(pot_id, []))
+    if hidden:
+        names.add(repo)
+    else:
+        names.discard(repo)
+    state["hidden_repositories"][pot_id] = sorted(names)
 
 
 @dataclass(slots=True)
@@ -168,6 +185,9 @@ class LocalPotStore:
                 "location": location,
             }
             state.setdefault("sources", {}).setdefault(pot_id, []).append(row)
+            if kind == "repo":
+                # Added back: what the repository recorded shows again.
+                _set_hidden(state, pot_id, location, hidden=False)
             return row
 
     def list_sources(self, *, pot_id: str) -> list[dict[str, Any]]:
@@ -202,9 +222,27 @@ class LocalPotStore:
     def remove_source(self, *, pot_id: str, source_id: str) -> None:
         with local_json_transaction(self._path, default_factory=_empty_state) as state:
             rows = state.get("sources", {}).get(pot_id, [])
-            state.setdefault("sources", {})[pot_id] = [
-                r for r in rows if r.get("source_id") != source_id
-            ]
+            kept = [r for r in rows if r.get("source_id") != source_id]
+            state.setdefault("sources", {})[pot_id] = kept
+            for removed in rows:
+                if (
+                    removed.get("source_id") != source_id
+                    or removed.get("kind") != "repo"
+                ):
+                    continue
+                # What the repository recorded is hidden from the pot's reads
+                # unless another of its sources still names it.
+                repo = normalize_repo_ref(str(removed.get("location") or ""))
+                if repo and not any(
+                    r.get("kind") == "repo"
+                    and normalize_repo_ref(str(r.get("location") or "")) == repo
+                    for r in kept
+                ):
+                    _set_hidden(state, pot_id, repo, hidden=True)
+
+    def hidden_repositories(self, *, pot_id: str) -> list[str]:
+        """Repositories removed from the pot, as ``host/owner/repo``."""
+        return list(self._load().get("hidden_repositories", {}).get(pot_id, []))
 
     # --- repo defaults ------------------------------------------------------
     def repo_default(self, *, repo: str) -> str | None:

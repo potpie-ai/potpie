@@ -45,6 +45,8 @@ from potpie_context_engine.adapters.outbound.resources.index.sqlite_fts import (
 from potpie_context_engine.application.services.resource_facade import ResourceFacade
 from potpie_context_engine.core.ports.agent_context import ResolveRequest, SearchRequest
 from potpie_context_engine.requests import (
+    GraphSliceRequest,
+    MutateRequest,
     ResetContextRequest,
     SearchRequest as EngineSearchRequest,
 )
@@ -479,8 +481,8 @@ def test_embedded_graph_clients_close_before_temporary_storage_is_removed(
         lease = EmbeddedServerLease()
         runtime = build_local_runtime()
         try:
-            assert runtime.engine.backend.provision().ok
-            path = runtime.engine.backend.settings.falkordb_lite_path()
+            assert runtime.root.backend.provision().ok
+            path = runtime.root.backend.settings.falkordb_lite_path()
             pids = {client.pid for client in falkordb_writer._OPEN_SERVERS[path]}
             assert pids and all(pid_alive(pid) for pid in pids)
         finally:
@@ -494,3 +496,45 @@ def test_embedded_graph_clients_close_before_temporary_storage_is_removed(
         assert all(not pid_alive(pid) for pid in pids)
         assert path not in falkordb_writer._OPEN_SERVERS
     assert not home.exists()
+
+
+DEPENDENCY = {
+    "operations": [
+        {
+            "op": "link_entities",
+            "subgraph": "infra_topology",
+            "subject": {"key": "service:checkout", "type": "Service"},
+            "predicate": "DEPENDS_ON",
+            "object": {"key": "service:ledger", "type": "Service"},
+            "truth": "source_observation",
+            "evidence": [{"source_ref": "repo:manifest"}],
+            "description": "service:checkout depends on service:ledger",
+        }
+    ]
+}
+
+
+def test_a_repository_removed_from_the_pot_hides_what_was_written_from_it(
+    runtime, monkeypatch
+) -> None:
+    """A write run from a repository records it; ``source remove`` hides what
+    it knows from the pot's reads and ``source add`` shows it again."""
+    pots_service = runtime.root.pots
+    pot = pots_service.create_pot(name=POT_NAME, use=True)
+    remote = "https://github.com/acme/checkout.git"
+    source = pots_service.add_source(pot_id=pot.pot_id, kind="repo", location=remote)
+    monkeypatch.setattr(
+        _common, "current_repo_identity_for_cli", lambda: "github.com/acme/checkout"
+    )
+    client = _common.get_engine_client(None)
+    _common.run_engine_operation(client.mutate(MutateRequest(mutation=DEPENDENCY)))
+
+    def shown() -> bool:
+        read = _common.run_engine_operation(client.graph_slice(GraphSliceRequest()))
+        return "service:ledger" in repr(read)
+
+    assert shown()
+    pots_service.remove_source(pot_id=pot.pot_id, source_id=source.source_id)
+    assert not shown()
+    pots_service.add_source(pot_id=pot.pot_id, kind="repo", location=remote)
+    assert shown()
