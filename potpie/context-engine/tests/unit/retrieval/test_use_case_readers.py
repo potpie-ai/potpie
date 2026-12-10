@@ -29,11 +29,12 @@ from potpie_context_engine.application.readers import (
 from potpie_context_engine.application.readers._common import (
     ReadRequest,
     claim_semantic_similarity,
+    coverage_status_for,
     dedupe_claim_rows,
     row_matches_query,
 )
 from potpie_context_engine.core.ports.claim_query import ClaimRow
-from potpie_context_engine.domain.ranking import RankingService
+from potpie_context_engine.domain.ranking import Candidate, RankedItem, RankingService
 
 
 _NOW = datetime(2026, 5, 20, tzinfo=timezone.utc)
@@ -1810,6 +1811,60 @@ def test_prior_bugs_reader_worked_fix_ranked_above_failed_attempt() -> None:
     top = response.items[0].candidate.payload
     assert top["predicate"] == "RESOLVED"
     assert top["verification_count"] >= 1
+
+
+def test_prior_bugs_reader_keeps_a_matching_fix_whose_symptom_scored_low() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="REPRODUCES",
+            subject_key="bug_pattern:queuepool",
+            object_key="service:auth-svc",
+            fact="login hangs under load",
+        )
+    )
+    store.add(
+        _row(
+            predicate="RESOLVED",
+            subject_key="fix:pool-size",
+            object_key="bug_pattern:queuepool",
+            fact="connection pool exhausted: raise pool size",
+        )
+    )
+    # A close match for another service must not raise the floor for this one.
+    store.add(
+        _row(
+            predicate="REPRODUCES",
+            subject_key="bug_pattern:other",
+            object_key="service:billing",
+            fact="connection pool exhausted raise pool size billing",
+        )
+    )
+    reader = PriorBugsReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(
+        ReadRequest(
+            pot_id="pot-1",
+            scope={"services": ["auth-svc"]},
+            query="connection pool exhausted raise pool size",
+        )
+    )
+
+    keys = [r.candidate.payload["subject_key"] for r in response.items]
+    assert "fix:pool-size" in keys
+    assert "bug_pattern:other" not in keys
+
+
+def test_coverage_honours_the_callers_threshold() -> None:
+    weak_match = RankedItem(
+        candidate=Candidate(candidate_key="c", payload={}, semantic_similarity=0.02),
+        score=0.3,
+        breakdown={},
+    )
+    req = ReadRequest(pot_id="pot-1", query="ledger storage", query_threshold=0.01)
+    assert coverage_status_for(items=[weak_match], req=req) == "complete"
+    default = ReadRequest(pot_id="pot-1", query="ledger storage")
+    assert coverage_status_for(items=[weak_match], req=default) == "sparse"
 
 
 def test_prior_bugs_reader_failed_attempt_labeled() -> None:

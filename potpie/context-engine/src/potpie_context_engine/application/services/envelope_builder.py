@@ -97,6 +97,11 @@ def _cap_lexical_floor(item: EvidenceItem, cap: float) -> EvidenceItem:
     )
 
 
+def _floor_lifted(item: EvidenceItem) -> bool:
+    base = item.breakdown["reader_score"] * item.breakdown["include_weight"]
+    return item.breakdown.get("lexical_coverage_floor", 0.0) > base
+
+
 @dataclass(slots=True)
 class IncludeResult:
     """One reader's contribution to the envelope."""
@@ -211,7 +216,8 @@ class EnvelopeBuilder:
         )
         if memory_best is not None:
             items = [_cap_lexical_floor(item, memory_best) for item in items]
-        items.sort(key=lambda i: i.score, reverse=True)
+        # On a tie, project memory goes ahead of a passage the floor lifted.
+        items.sort(key=lambda i: (-i.score, _floor_lifted(i)))
 
         return AgentEnvelope(
             pot_id=pot_id,

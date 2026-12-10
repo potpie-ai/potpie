@@ -372,8 +372,8 @@ def test_exact_passage_survives_cross_family_demotion_without_promoting_weak_hit
         ],
     )
     assert [item.candidate_key for item in env.items] == [
-        "exact-token",
         "recent-but-unrelated",
+        "exact-token",
         "one-word-overlap",
         "no-lexical-match",
     ]
@@ -419,3 +419,40 @@ def test_one_word_query_does_not_lift_every_matching_passage():
         "mentions-the-word",
     ]
     assert env.items[1].breakdown["lexical_coverage_floor"] == 0.0
+
+
+def test_memory_item_wins_a_tie_with_a_floor_lifted_passage():
+    builder = EnvelopeBuilder()
+    resources = _resp(
+        family="resources",
+        coverage_status="complete",
+        items=[
+            _ranked_item(
+                key="passage",
+                score=0.1,
+                payload={
+                    "retrieval": {
+                        "lexical_rank": 1,
+                        "term_coverage": 1.0,
+                        "query_terms": 3,
+                    }
+                },
+            )
+        ],
+    )
+    bugs = _resp(
+        family="prior_bugs",
+        coverage_status="complete",
+        items=[_ranked_item(key="the-bug", score=0.6, payload={})],
+    )
+    env = builder.build(
+        pot_id="p",
+        intent="unknown",
+        requested_includes=["resources", "prior_bugs"],
+        results=[
+            IncludeResult("resources", resources),
+            IncludeResult("prior_bugs", bugs),
+        ],
+    )
+    assert env.items[0].score == env.items[1].score
+    assert [item.candidate_key for item in env.items] == ["the-bug", "passage"]

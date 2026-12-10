@@ -74,12 +74,27 @@ class PriorBugsReader:
             )
         )
         rows = self._expand_bug_neighborhood(req, rows=rows, anchor_keys=anchor_keys)
-        best = best_similarity(rows)
-        # Verifications are evidence about a fix, not answers of their own:
-        # they stay with any fix that stays, whatever their own similarity.
-        kept = keep_relevant_rows(
-            [row for row in rows if row.predicate != "VERIFIED"], req
-        )
+        # Scope links come from every fetched row: a fix stays in scope through
+        # its symptom even when the symptom itself is cut as irrelevant.
+        bug_scope = _bug_scope_overlaps(rows, anchor_keys=anchor_keys)
+        fix_bug = _fix_bug_index(rows)
+        in_scope = [
+            row
+            for row in rows
+            if row.predicate != "VERIFIED"
+            and not (
+                anchor_keys
+                and _scope_overlap(
+                    row, anchor_keys=anchor_keys, bug_scope=bug_scope, fix_bug=fix_bug
+                )
+                == 0.0
+            )
+        ]
+        best = best_similarity(in_scope)
+        # Off-scope rows must not set the relevance floor. Verifications are
+        # evidence about a fix, not answers of their own: they stay with any
+        # fix that stays, whatever their own similarity.
+        kept = keep_relevant_rows(in_scope, req)
         kept_fixes = {key for row in kept if (key := _fix_key_for_row(row))}
         rows = kept + [
             row
@@ -131,8 +146,6 @@ class PriorBugsReader:
         )
 
         candidates: list[Candidate] = []
-        bug_scope = _bug_scope_overlaps(rows, anchor_keys=anchor_keys)
-        fix_bug = _fix_bug_index(rows)
         for row in rows:
             if row.predicate == "VERIFIED":
                 # Verifications fold into their target Fix's score; not

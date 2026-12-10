@@ -28,7 +28,6 @@ error.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-import re
 from typing import Any, Sequence
 
 from potpie_context_engine.core.agent_envelope import relevance_confidence
@@ -127,11 +126,12 @@ class ResourcesReader:
             ]
         else:
             hits = _hits_clearing_relevance_floor(result.hits)
-        terms = len(set(re.findall(r"\w+", query.casefold())))
         ranked = rank_candidates(
             service=self.ranker,
             candidates=[
-                _candidate(hit, result, pot_id=req.pot_id, query_terms=terms)
+                _candidate(
+                    hit, result, pot_id=req.pot_id, query_terms=result.query_terms
+                )
                 for hit in hits
             ],
             req=replace(req, max_items=0) if req.intent == "definition" else req,
@@ -274,7 +274,11 @@ def _hits_clearing_relevance_floor(hits: Sequence[ChunkHit]) -> list[ChunkHit]:
 
 
 def _candidate(
-    hit: ChunkHit, result: IndexSearchResult, *, pot_id: str, query_terms: int
+    hit: ChunkHit,
+    result: IndexSearchResult,
+    *,
+    pot_id: str,
+    query_terms: int | None,
 ) -> Candidate:
     return Candidate(
         # The chunk id is already globally unique and is what ``resource get``
@@ -357,7 +361,11 @@ def _relevance(hit: ChunkHit, *, calibrated: bool = False) -> float | None:
 
 
 def _payload(
-    hit: ChunkHit, result: IndexSearchResult, *, pot_id: str, query_terms: int
+    hit: ChunkHit,
+    result: IndexSearchResult,
+    *,
+    pot_id: str,
+    query_terms: int | None,
 ) -> dict[str, Any]:
     return {
         "kind": "resource_chunk",

@@ -434,17 +434,23 @@ def coverage_status_for(*, items: Iterable[RankedItem], req: ReadRequest) -> str
     Without a query this is :func:`coverage_status_from_count`. With one,
     rows have already been cut to the relevant ones, so page fill says
     nothing: one exact match is the answer, and twelve rows near nothing are
-    not. It is ``complete`` when a kept row matched the query by similarity,
-    ``sparse`` when rows came back but none was measured as a match.
+    not. It is ``complete`` when a kept row matched the query by similarity
+    (at the caller's ``query_threshold``, if set), ``sparse`` when rows came
+    back but none was measured as a match.
     """
     found = list(items)
     if not (req.query and req.query.strip()):
         return coverage_status_from_count(found=len(found), requested=req.max_items)
     if not found:
         return "empty"
+    floor = (
+        req.query_threshold
+        if req.query_threshold is not None
+        else RELEVANCE_FLOOR_MINIMUM
+    )
     matched = any(
         item.candidate.semantic_similarity is not None
-        and item.candidate.semantic_similarity >= RELEVANCE_FLOOR_MINIMUM
+        and item.candidate.semantic_similarity >= floor
         for item in found
     )
     return "complete" if matched else "sparse"
