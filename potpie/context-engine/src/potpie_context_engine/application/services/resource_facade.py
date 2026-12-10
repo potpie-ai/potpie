@@ -25,8 +25,10 @@ from potpie_context_engine.core.ports.graph.snapshot import (
 from potpie_context_engine.core.ports.graph_service import GraphService
 from potpie_context_engine.core.ports.resource_index import (
     DEFAULT_DRAIN_BUDGET,
+    RESOURCE_INDEX_UNAVAILABLE,
     DrainReport,
     IndexReport,
+    ResourceIndexError,
     ResourceIndexPort,
     ResourceIndexStatus,
 )
@@ -792,8 +794,18 @@ class ResourceFacade:
         indexed = getattr(self.index, "documents", None)
         if callable(stored) and callable(indexed):
             present = set(stored(pot_id=pot_id))
-            # Only entries the index lists: an index that cannot open lists
-            # none, so its drops are never reported as removals.
+            # An index that cannot open lists no documents, which must not
+            # read as "nothing to remove". Fail like an index write would.
+            status = self.index.status(pot_id=pot_id)
+            if not status.ready:
+                raise ResourceIndexError(
+                    RESOURCE_INDEX_UNAVAILABLE,
+                    "The resource index is unavailable, so the rebuild cannot run.",
+                    detail=status.detail,
+                    recommended_next_action=(
+                        "Fix the index location, then run the rebuild again."
+                    ),
+                )
             held = indexed(pot_id=pot_id)
             for slug in (doc,) if doc else held:
                 if slug in present or not self._store_lacks(pot_id=pot_id, slug=slug):
