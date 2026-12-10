@@ -89,8 +89,9 @@ directory for development. You do not need a `.env` file or a Potpie account for
 the local CLI. Operations that call external providers need that provider's
 credentials.
 
-Potpie uses Ladybug by default on Windows and Intel Macs, and FalkorDBLite on
-Linux and Apple silicon Macs. Neither backend needs Docker. On Linux, the
+Potpie defaults to Ladybug on Windows and on macOS with `x86_64` Python
+(including under Rosetta). It defaults to FalkorDBLite on Linux and on macOS
+with `arm64` Python. Neither backend needs Docker. On Linux, the
 [prebuilt FalkorDBLite wheels](../docs/getting-started/installation.md#linux-arm64)
 require glibc 2.34 or newer.
 
