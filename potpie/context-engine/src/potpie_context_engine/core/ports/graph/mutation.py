@@ -160,8 +160,13 @@ class GraphMutationPort(Protocol):
         removed and its execution identity for recoverable retries."""
         ...
 
-    def readiness(self, pot_id: str) -> BackendReadiness:
-        """Cheap readiness probe for ``context_status`` / ``backend status``."""
+    def readiness(self, pot_id: str, *, ping: bool = False) -> BackendReadiness:
+        """Cheap readiness probe for ``context_status`` / ``backend status``.
+
+        ``ping=True`` asks a backend that talks to a server to also check the
+        server answers; ``backend doctor --ping`` sets it. Backends with no
+        server to contact ignore it.
+        """
         ...
 
 

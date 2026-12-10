@@ -395,6 +395,8 @@ class _Neo4jMutation:
             if failure is not None:
                 ready = False
                 detail = f"neo4j did not answer: {failure}"
+            else:
+                detail = f"{detail}; server answered"
         atomic = ready and self.atomic_mutations_supported
         return BackendReadiness(
             profile=_PROFILE,

@@ -922,7 +922,7 @@ unavailable on `neo4j`.
 potpie backend list                 # KNOWN_PROFILES + active marker
 potpie backend status               # capability report
 potpie backend use <profile>        # advisory only — NOT persisted
-potpie backend doctor               # backend.mutation.readiness()
+potpie backend doctor [--ping]      # backend.mutation.readiness(); --ping also contacts a Neo4j server
 ```
 
 `KNOWN_PROFILES` = `in_memory, embedded, ladybug, neo4j, falkordb, falkordb_lite, postgres,

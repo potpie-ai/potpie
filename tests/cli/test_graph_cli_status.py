@@ -72,6 +72,35 @@ def test_graph_status_not_ready_recommends_backend_doctor() -> None:
     assert "potpie backend doctor" in emitted["recommended_next_action"]
 
 
+def test_backend_doctor_pings_only_when_asked() -> None:
+    from potpie_context_engine.core.ports.graph.mutation import BackendReadiness
+
+    pings: list[bool] = []
+
+    class Mutation:
+        def readiness(self, pot_id, *, ping=False):
+            pings.append(ping)
+            return BackendReadiness(
+                profile="neo4j",
+                ready=not ping,
+                detail="neo4j did not answer" if ping else "configured",
+            )
+
+    backend = _Backend()
+    backend.mutation = Mutation()
+    _common.set_json(True)
+    _common.set_runtime(_Host(_Graph(), backend=backend))
+
+    plain = CliRunner().invoke(graph.backend_app, ["doctor"])
+    pinged = CliRunner().invoke(graph.backend_app, ["doctor", "--ping"])
+
+    assert plain.exit_code == 0 and pinged.exit_code == 0
+    assert pings == [False, True]
+    assert json.loads(plain.output)["ready"] is True
+    assert json.loads(pinged.output)["ready"] is False
+    assert json.loads(pinged.output)["detail"] == "neo4j did not answer"
+
+
 def test_graph_status_warns_when_active_repo_pot_is_empty(monkeypatch) -> None:
     class Pot:
         def __init__(self, pot_id, name, active=False):
