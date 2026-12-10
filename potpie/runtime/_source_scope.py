@@ -101,3 +101,22 @@ def _scoped_collection(pot_id: str, name: str) -> Collection | None:
     if len(value) > MAX_ALLOWED_SOURCES:
         raise ValueError(f"the scope's {name} may name at most {MAX_ALLOWED_SOURCES}")
     return value
+
+
+def scoped_hidden_repositories(pot_id: str) -> frozenset[str] | None:
+    """The repositories removed from ``pot_id``, as ``host/owner/repo``.
+
+    The ``hidden_repositories`` callback for an embedding host's graph
+    runtime, read from the scope's ``hidden_repositories`` attribute.
+    """
+
+    names = _scoped_collection(pot_id, "hidden_repositories")
+    if names is None:
+        return None
+    normalized = set()
+    for name in names:
+        repository = normalize_repo_ref(name) if isinstance(name, str) else None
+        if not repository:
+            raise ValueError(f"a hidden repository must be a name, not {name!r}")
+        normalized.add(repository)
+    return frozenset(normalized)

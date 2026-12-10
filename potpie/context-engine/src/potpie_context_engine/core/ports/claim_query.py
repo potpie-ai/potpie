@@ -77,6 +77,19 @@ class AllowedSources:
 
     ids: frozenset[int] = frozenset()
     repositories: frozenset[str] = frozenset()
+    #: Every source is allowed but the hidden ones: the host names no allow
+    #: list, only repositories removed from the pot.
+    any_source: bool = False
+    #: Repositories never allowed, whatever the lists say: removed from the pot.
+    hidden_repositories: frozenset[str] = frozenset()
+
+    def allows_id(self, source_id: int) -> bool:
+        return self.any_source or source_id in self.ids
+
+    def allows_repository(self, name: str) -> bool:
+        return name not in self.hidden_repositories and (
+            self.any_source or name in self.repositories
+        )
 
 
 @dataclass(frozen=True, slots=True)

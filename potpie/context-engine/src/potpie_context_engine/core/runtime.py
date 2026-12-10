@@ -1183,6 +1183,7 @@ def build_graph_runtime_with_sources(
     allowed_repositories: AllowedRepositories | None = None,
     source_id: Callable[[str], int | None] | None = None,
     allowed_source_ids: AllowedSourceIds | None = None,
+    hidden_repositories: AllowedRepositories | None = None,
 ) -> GraphRuntime:
     """``build_graph_runtime`` for a host that limits reads to sources.
 
@@ -1207,6 +1208,10 @@ def build_graph_runtime_with_sources(
     * ``allowed_source_ids``: like ``allowed_repositories``, but returning the
       source ids the running request may read: at most 10,000 positive
       integers, or the read fails.
+    * ``hidden_repositories``: a callable taking a pot id and returning the
+      repositories removed from it, or ``None``. What they recorded is hidden
+      from every read, whatever the allow lists say; with no allow list, the
+      rest is shown.
 
     A read filters when either allow callback answers something other than
     ``None``; a kind answered ``None`` then allows nothing, and an empty
@@ -1290,6 +1295,7 @@ def build_graph_runtime_with_sources(
         ("allowed_repositories", allowed_repositories),
         ("source_id", source_id),
         ("allowed_source_ids", allowed_source_ids),
+        ("hidden_repositories", hidden_repositories),
     ):
         if value is not None and not callable(value):
             raise RuntimeCompositionError(f"{name} must be callable")
@@ -1317,7 +1323,9 @@ def build_graph_runtime_with_sources(
         # The reference mutation adapter holds its own injected callback.
         if hasattr(backend.mutation, "resource_exists"):
             backend.mutation.resource_exists = resource_exists
-    allowed_sources = allowed_lookup(allowed_repositories, allowed_source_ids)
+    allowed_sources = allowed_lookup(
+        allowed_repositories, allowed_source_ids, hidden_repositories
+    )
     runtime_backend = _BackendBridge(backend, allowed_sources)
     runtime_plan_store = _PlanStoreBridge(plan_store)
     runtime_inbox_store = (

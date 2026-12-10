@@ -105,6 +105,14 @@ def test_the_in_query_rule_matches_the_shared_one(graph):
         AllowedSources(repositories=frozenset({"a/b/c"})),
         AllowedSources(ids=frozenset({1, 2})),
         AllowedSources(),
+        # A repository removed from the pot: hidden with no allow list, and
+        # over one that allows it.
+        AllowedSources(any_source=True, hidden_repositories=frozenset({"a/b/d"})),
+        AllowedSources(
+            ids=frozenset({1, 2}),
+            repositories=frozenset({"a/b/c", "a/b/d"}),
+            hidden_repositories=frozenset({"a/b/d"}),
+        ),
     ]
     cases = [
         {},
@@ -156,6 +164,10 @@ def test_the_in_query_rule_matches_the_shared_one(graph):
         assert [row[0] for row in shown] == [
             index for index, props in enumerate(cases) if not is_hidden(props, allowed)
         ], allowed
+    # Removed alone: what records it is hidden, the rest shown.
+    assert [
+        index for index, props in enumerate(cases) if is_hidden(props, readers[4])
+    ] == [4, 6, 11, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]
     # Only what records every source allowed, no source, or the NONE marker.
     assert [
         index for index, props in enumerate(cases) if not is_hidden(props, readers[0])

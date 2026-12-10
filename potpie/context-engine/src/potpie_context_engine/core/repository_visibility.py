@@ -250,8 +250,8 @@ def is_hidden(
     if NO_REPOSITORY in names:
         return False
     return not (
-        all(item in allowed.ids for item in sources_of(properties))
-        and all(name in allowed.repositories for name in names)
+        all(allowed.allows_id(item) for item in sources_of(properties))
+        and all(allowed.allows_repository(name) for name in names)
     )
 
 
@@ -268,9 +268,9 @@ def knows_disallowed(
         return False
     return (
         _unreadable(properties)
-        or any(item not in allowed.ids for item in sources_of(properties))
+        or any(not allowed.allows_id(item) for item in sources_of(properties))
         or any(
-            name != NO_REPOSITORY and name not in allowed.repositories
+            name != NO_REPOSITORY and not allowed.allows_repository(name)
             for name in repositories_of(properties)
         )
     )
@@ -286,14 +286,15 @@ def plan_hidden(
     """
     if allowed is None:
         return False
-    return (source_id is not None and source_id not in allowed.ids) or (
-        repository is not None and repository not in allowed.repositories
+    return (source_id is not None and not allowed.allows_id(source_id)) or (
+        repository is not None and not allowed.allows_repository(repository)
     )
 
 
 def allowed_lookup(
     repositories: Callable[[str], Collection[str] | None] | None,
     source_ids: Callable[[str], Collection[int] | None] | None,
+    hidden_repositories: Callable[[str], Collection[str] | None] | None = None,
 ) -> Callable[[str], AllowedSources | None] | None:
     """One lookup over a host's allowed repositories and allowed source ids.
 
@@ -304,7 +305,7 @@ def allowed_lookup(
     ``MAX_ALLOWED_SOURCES`` of a kind, fails the read rather than show
     anything.
     """
-    if repositories is None and source_ids is None:
+    if repositories is None and source_ids is None and hidden_repositories is None:
         return None
 
     def answer(
@@ -331,8 +332,16 @@ def allowed_lookup(
     def lookup(pot_id: str) -> AllowedSources | None:
         ids = answer(source_ids, pot_id)
         names = answer(repositories, pot_id)
+        hidden = frozenset(
+            repository(item) for item in answer(hidden_repositories, pot_id) or ()
+        )
         if ids is None and names is None:
-            return None
+            # No allow list: everything is shown but what was removed.
+            return (
+                AllowedSources(any_source=True, hidden_repositories=hidden)
+                if hidden
+                else None
+            )
         # Checked before the set is built, which would merge True into 1.
         for item in ids or ():
             if checked_source_id(item) is None:
@@ -340,6 +349,7 @@ def allowed_lookup(
         return AllowedSources(
             ids=frozenset(ids or ()),
             repositories=frozenset(repository(item) for item in names or ()),
+            hidden_repositories=hidden,
         )
 
     return lookup
@@ -591,11 +601,11 @@ def only_allowed_sources(change: RecordChange, allowed: AllowedSources) -> Recor
         if not isinstance(value, (list, tuple)):
             return value
         if path[-1] == SOURCES_PROPERTY:
-            return [item for item in value if item in allowed.ids]
+            return [item for item in value if allowed.allows_id(item)]
         return [
             item
             for item in value
-            if item == NO_REPOSITORY or item in allowed.repositories
+            if item == NO_REPOSITORY or allowed.allows_repository(item)
         ]
 
     def record(item: JournalRecord | None) -> JournalRecord | None:

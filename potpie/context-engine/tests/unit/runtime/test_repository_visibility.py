@@ -56,6 +56,8 @@ class _Host:
         # ``None`` from both: the read is not filtered.
         self.allowed: list[str] | None = None
         self.allowed_ids: list[int] | None = None
+        # Repositories removed from the pot.
+        self.hidden: list[str] | None = None
         self.stores = stores = (
             build_test_backend(),
             plan_store or InMemoryGraphPlanStore(),
@@ -67,6 +69,7 @@ class _Host:
             allowed_repositories=lambda pot_id: self.allowed,
             source_id=lambda pot_id: self.source_id,
             allowed_source_ids=lambda pot_id: self.allowed_ids,
+            hidden_repositories=lambda pot_id: self.hidden,
             commit_mirror=commit_mirror,
             commit_authorize=_allow,
         )
@@ -144,6 +147,26 @@ def test_reads_show_only_what_allowed_repositories_alone_know():
     assert host.seen([REPO_A]) == (set(), set(), set())
     assert host.seen(["github.com/other/repo"]) == (set(), set(), set())
     assert host.seen([]) == (set(), set(), set())
+
+
+def test_a_repository_removed_from_the_pot_is_hidden_until_it_is_added_back():
+    host = _Host()
+    host.write(REPO_A, "service:b")
+    host.write(REPO_B, "service:c")
+    host.write(None, "service:d")
+    known = {"service:a", "service:b", "service:c", "service:d"}
+
+    # Removed, with no allow list: everything else is shown; with one, the
+    # removal wins over it.
+    host.hidden = [REPO_A]
+    assert host.seen() == (
+        {"service:c", "service:d"},
+        known - {"service:b"},
+    ) + (known - {"service:b"},)
+    assert host.seen([REPO_A, REPO_B])[0] == {"service:c", "service:d"}
+    # Added back: shown again, nothing was deleted.
+    host.hidden = None
+    assert host.seen()[0] == {"service:b", "service:c", "service:d"}
 
 
 def test_a_write_extends_knowledge_a_reader_may_not_see_instead_of_duplicating_it():
