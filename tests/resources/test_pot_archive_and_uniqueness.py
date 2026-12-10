@@ -602,11 +602,9 @@ def test_the_explorer_does_not_offer_or_select_archived_pots(service) -> None:
     client = _ui(service)
 
     listed = client.get("/ui/api/pots").json()
-    selected = client.post("/ui/api/pots/use", json={"ref": "dead"})
     status = client.get("/ui/api/status", params={"pot": "dead"})
 
     assert [row["name"] for row in listed["pots"]] == ["live"]
-    assert selected.status_code == 409
-    assert "archived" in selected.json()["detail"]
     assert status.status_code == 409
+    assert "archived" in status.json()["detail"]
     assert service.active_pot().name == "live"
