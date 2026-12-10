@@ -36,7 +36,7 @@ def exact_identity(query: str | None) -> ExactIdentity | None:
     """The identifier a query asks for exactly, which readers may hard-filter on.
 
     Explicit PR/issue references count anywhere in the query. A ticket key
-    counts only as the entire query; see :func:`mentioned_identity`.
+    counts only as the entire query; see :func:`mentioned_identities`.
     """
     text = (query or "").strip()
     match = _PR.search(text)
@@ -62,20 +62,17 @@ def exact_identity(query: str | None) -> ExactIdentity | None:
     return None
 
 
-def mentioned_identity(query: str | None) -> ExactIdentity | None:
-    """An exact identity, or a ticket key mentioned inside prose.
+def mentioned_identities(query: str | None) -> tuple[ExactIdentity, ...]:
+    """The exact identity, or else every ticket key mentioned inside prose.
 
-    A mention is only a ranking hint: "UTF-8 decoding error" must still find
-    decoding errors when nothing is keyed UTF-8.
+    A mention is only a ranking hint: "UTF-8 decoding error for ENG-123" must
+    still find decoding errors, and must not let UTF-8 hide ENG-123.
     """
     identity = exact_identity(query)
     if identity is not None:
-        return identity
-    match = _TICKET.search((query or "").strip())
-    if match:
-        key = match.group(1)
-        return ExactIdentity("ticket", key, key)
-    return None
+        return (identity,)
+    keys = dict.fromkeys(_TICKET.findall(query or ""))
+    return tuple(ExactIdentity("ticket", key, key) for key in keys)
 
 
 def record_identity_matches(
@@ -213,7 +210,7 @@ __all__ = [
     "exact_identity",
     "exact_text_needles",
     "exact_text_pattern",
-    "mentioned_identity",
+    "mentioned_identities",
     "payload_identity_matches",
     "record_identity_matches",
     "repositories_in",
