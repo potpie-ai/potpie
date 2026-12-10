@@ -496,14 +496,20 @@ def main() -> None:
     uv = shutil.which("uv")
     if uv is None:
         raise RuntimeError("Artifact acceptance installs with uv; put uv on PATH")
-    # The embedder runs on the CPU, so CPU-only torch skips ~3 GB of CUDA wheels.
+    # --no-config: resolve like a user's install, without the checkout's
+    # [tool.uv] overrides. CI-only CPU torch skips ~3 GB of unused CUDA wheels.
+    pip = [uv, "pip"]
     subprocess.run(
-        [uv, "pip", "install", "--python", sys.executable, "--torch-backend=cpu"]
+        pip
+        + ["install", "--no-config", "--python", sys.executable]
+        + ["--torch-backend=cpu"]
         + binary_only
         + requirements,
         check=True,
     )
-    subprocess.run([uv, "pip", "check", "--python", sys.executable], check=True)
+    subprocess.run(
+        pip + ["check", "--no-config", "--python", sys.executable], check=True
+    )
     with tempfile.TemporaryDirectory(prefix="potpie-install-origin-") as temporary:
         previous = Path.cwd()
         try:
