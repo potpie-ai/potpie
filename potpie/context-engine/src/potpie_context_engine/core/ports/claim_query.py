@@ -194,7 +194,7 @@ def entity_properties_many(
 ) -> Mapping[str, Mapping[str, Any]]:
     """Bulk optional capability; legacy/custom ports retain their read contract.
 
-    ``include_retired`` reaches only a port whose bulk read accepts it; others
+    ``include_retired`` reaches only a port whose bulk read names it; others
     leave retired entities out, as before.
     """
     keys = tuple(dict.fromkeys(entity_keys))
@@ -210,15 +210,16 @@ def entity_properties_many(
 
 
 def takes_keyword(fn: Any, name: str) -> bool:
-    """Whether ``fn`` accepts the keyword argument ``name``."""
+    """Whether ``fn`` names ``name`` as a parameter that takes a keyword.
+
+    ``**kwargs`` does not count: a wrapper may forward it to a method that
+    does not take ``name``.
+    """
     try:
-        params = inspect.signature(fn).parameters
+        param = inspect.signature(fn).parameters.get(name)
     except (TypeError, ValueError):
         return False
-    param = params.get(name)
-    if param is not None and param.kind in (
+    return param is not None and param.kind in (
         inspect.Parameter.POSITIONAL_OR_KEYWORD,
         inspect.Parameter.KEYWORD_ONLY,
-    ):
-        return True
-    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    )
