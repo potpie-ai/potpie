@@ -216,7 +216,8 @@ def validate_incarnation_history(
                 "snapshot incarnation conflicts with target: overlapping logical history"
             )
         if row.predicate in singleton and any(
-            singleton_supersedes(row, peer) and singleton_supersedes(peer, row)
+            "deterministic" in (row.evidence_strength, peer.evidence_strength)
+            and singleton_overlap(row, peer)
             for peer in peers
         ):
             raise ClaimLifecycleConflict(
@@ -225,28 +226,29 @@ def validate_incarnation_history(
         peers.append(row)
 
 
-def singleton_supersedes(incoming: ClaimRow, row: ClaimRow) -> bool:
-    """Whether a singleton ``incoming`` must close ``row`` to stay the only value.
+def singleton_overlap(left: ClaimRow, right: ClaimRow) -> bool:
+    """Two active, different values of one same-source singleton at once.
 
-    Writes close every such row, so no two deterministic rows ever overlap;
-    history checks hold stored state to exactly that, in both directions.
+    Supersession closes such a row when the incoming claim is deterministic;
+    history checks reject the pair when either claim is.
     """
     return (
-        incoming.evidence_strength == "deterministic"
-        and not incoming.retired
-        and not row.retired
-        and row.object_key != incoming.object_key
-        and claim_scope(row) == claim_scope(incoming)
-        and has_stable_source(incoming)
-        and has_stable_source(row)
-        and _overlaps(incoming, row)
+        not left.retired
+        and not right.retired
+        and left.object_key != right.object_key
+        and claim_scope(left) == claim_scope(right)
+        and has_stable_source(left)
+        and has_stable_source(right)
+        and _overlaps(left, right)
     )
 
 
 def _singleton_conflicts(
     incoming: ClaimRow, rows: Iterable[ClaimRow]
 ) -> list[ClaimRow]:
-    return [row for row in rows if singleton_supersedes(incoming, row)]
+    if incoming.evidence_strength != "deterministic":
+        return []
+    return [row for row in rows if singleton_overlap(incoming, row)]
 
 
 def _assert_content_unchanged(incoming: ClaimRow, existing: ClaimRow) -> None:
