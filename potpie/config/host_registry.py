@@ -383,6 +383,20 @@ def normalize_managed_url(url: str, *, allow_insecure_host: str | None = None) -
         parts = urlsplit(raw)
     except ValueError as exc:
         raise ValueError(f"Managed host URL {raw!r} is not a URL: {exc}.") from exc
+    # Checked before any message quotes the URL back: a password typed into
+    # it would otherwise be printed. Potpie authenticates with its own token,
+    # and anything after ``?`` or ``#`` ends up in front of the API path.
+    if "@" in parts.netloc:
+        raise ValueError(
+            "Managed host URL must not include a user name or password; "
+            "remove the part before '@'. Potpie signs in with the host's token "
+            "('potpie host set <url> --token -')."
+        )
+    if "?" in raw or "#" in raw:
+        raise ValueError(
+            f"Managed host URL {raw!r} must not include a query string or "
+            "fragment; remove everything from '?' or '#' on."
+        )
     if parts.scheme not in ("http", "https"):
         raise ValueError(
             f"Managed host URL {raw!r} needs an http:// or https:// scheme."
