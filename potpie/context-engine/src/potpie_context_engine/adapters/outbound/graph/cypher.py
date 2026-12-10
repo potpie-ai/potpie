@@ -326,7 +326,14 @@ async def upsert_entities_async(
                     "MATCH (e:Entity {group_id:$gid,entity_key:$key}) SET e += $props RETURN count(e) AS cnt",
                     gid=pot_id,
                     key=item.entity_key,
-                    props=_coerce_props_for_neo4j({**item.properties, **prov_props}),
+                    props=_coerce_props_for_neo4j(
+                        {
+                            **item.properties,
+                            **prov_props,
+                            "group_id": pot_id,
+                            "entity_key": item.entity_key,
+                        }
+                    ),
                 )
                 record = await result.single()
                 await result.consume()
@@ -360,9 +367,9 @@ async def upsert_entities_async(
             authored_description = (
                 _clean_entity_text(props.pop("description", None)) or authored_summary
             )
-            props["group_id"] = pot_id
             props["provenance_source_event"] = provenance.source_event_id
             props.update(prov_props)
+            props.update(group_id=pot_id, entity_key=item.entity_key)
             await session.run(
                 "MERGE (e:Entity {group_id: $gid, entity_key: $key}) "
                 "ON CREATE SET e.uuid = randomUUID(), e.created_at = timestamp() "

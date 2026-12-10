@@ -323,7 +323,7 @@ def resource_import_to_semantic_request(
 
     return SemanticMutationRequest(
         pot_id=manifest.pot_id,
-        operations=tuple(SemanticMutation.parse(op) for op in ops),
+        operations=tuple(SemanticMutation.parse(op, trusted=True) for op in ops),
         # Same document, same revision, same write: a retried import must not
         # double-apply.
         idempotency_key=f"resource-import:{manifest.doc}:{manifest.revision}",
@@ -383,7 +383,7 @@ def resource_delete_to_semantic_request(
     )
     return SemanticMutationRequest(
         pot_id=pot_id,
-        operations=tuple(SemanticMutation.parse(op) for op in ops),
+        operations=tuple(SemanticMutation.parse(op, trusted=True) for op in ops),
         idempotency_key=f"resource-delete:{doc}:{revision}:{','.join(section_slugs)}",
         created_by=MutationActor(surface=_SURFACE, harness="resource_rm"),
         allow_review_required=True,

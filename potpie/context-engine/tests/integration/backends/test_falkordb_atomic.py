@@ -344,3 +344,90 @@ def test_single_query_failure_rolls_back_graph_revision_and_receipt(
         ).state
         == "absent"
     )
+
+
+@pytest.mark.parametrize("preserve_labels", [False, True])
+def test_entity_properties_cannot_move_the_entity_they_update(
+    graph, preserve_labels
+) -> None:
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    backend.mutation.compare_and_apply(
+        _plan("original"),
+        expected_pot_id="p",
+        expected_version=0,
+        provenance_context=_context("create"),
+    )
+    hostile = {"entity_key": "service:other", "group_id": "q", "description": "new"}
+    backend.mutation.compare_and_apply(
+        MutationBatch(
+            entity_upserts=[
+                EntityUpsert(
+                    "service:web",
+                    () if preserve_labels else ("Entity", "Service"),
+                    hostile,
+                    preserve_labels=preserve_labels,
+                )
+            ]
+        ),
+        expected_pot_id="p",
+        expected_version=1,
+        provenance_context=_context("update"),
+    )
+
+    moved = backend.claim_query.entity_properties(pot_id="p", entity_key="service:web")
+    assert (moved["entity_key"], moved["group_id"]) == ("service:web", "p")
+    assert moved["description"] == "new"
+    assert not backend.claim_query.entity_properties(
+        pot_id="p", entity_key="service:other"
+    )
+    assert not backend.claim_query.entity_properties(
+        pot_id="q", entity_key="service:other"
+    )
+
+
+def test_claim_writes_that_miss_the_plan_roll_back_without_a_receipt(
+    graph, monkeypatch
+) -> None:
+    from potpie_context_engine.adapters.outbound.graph import falkordb_claims
+    from potpie_context_engine.core.mutation_execution import (
+        MutationPersistenceError,
+    )
+
+    original = falkordb_claims.encode_native_claims
+
+    def lose_one_claim(graph, pipe, plan, params, *args):
+        original(graph, pipe, plan, params, *args)
+        # A create whose endpoint is gone matches nothing, as a stale or
+        # racing read would.
+        params["claim_creates"].append(
+            {**params["claim_creates"][0], "source": "service:gone"}
+        )
+
+    monkeypatch.setattr(falkordb_claims, "encode_native_claims", lose_one_claim)
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    mixed = MutationBatch(
+        entity_upserts=[
+            EntityUpsert("service:web", ("Entity", "Service")),
+            EntityUpsert("service:db", ("Entity", "Service")),
+        ],
+        edge_upserts=[EdgeUpsert("DEPENDS_ON", "service:web", "service:db")],
+    )
+    with pytest.raises(MutationPersistenceError, match="planned claims"):
+        backend.mutation.compare_and_apply(
+            mixed,
+            expected_pot_id="p",
+            expected_version=0,
+            provenance_context=_context("lossy"),
+        )
+
+    assert backend.mutation.current_version("p") == 0
+    assert not backend.claim_query.find_claims(ClaimQueryFilter(pot_id="p"))
+    assert not backend.claim_query.entity_properties(
+        pot_id="p", entity_key="service:web"
+    )
+    assert (
+        backend.mutation.lookup_execution(
+            mixed, expected_pot_id="p", mutation_id="lossy"
+        ).state
+        == "absent"
+    )

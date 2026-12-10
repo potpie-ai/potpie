@@ -21,7 +21,7 @@ from potpie_context_engine.core.reconciliation import MutationResult, MutationSu
 from potpie_context_engine.core.reconciliation_validation import (
     validate_mutation_batch,
 )
-from redis.exceptions import WatchError
+from redis.exceptions import ResponseError, WatchError
 
 from potpie_context_engine.adapters.outbound.graph._mutation_execution import (
     _mutation_result_to_dict,
@@ -148,9 +148,13 @@ def _compile(
     prov = provenance.to_properties()
     for i, item in enumerate(plan.entity_upserts):
         key, props = f"ek{i}", f"ep{i}"
+        # SET e+=props must never move the node it matched by (pot, key).
+        identity = {"group_id": pot_id, "entity_key": item.entity_key}
         if item.preserve_labels:
             params[key] = item.entity_key
-            params[props] = _coerce_props_for_neo4j({**item.properties, **prov})
+            params[props] = _coerce_props_for_neo4j(
+                {**item.properties, **prov, **identity}
+            )
             clauses.append(
                 f"CALL {{ WITH v MATCH (e:Entity {{group_id:$pot,entity_key:${key}}}) "
                 f"SET e+=${props} RETURN count(e) AS ec{i} }}"
@@ -168,7 +172,7 @@ def _compile(
         raw = dict(item.properties)
         authored_name = _clean_entity_text(raw.pop("name", None))
         raw.update(prov)
-        raw["group_id"] = pot_id
+        raw.update(identity)
         raw["provenance_source_event"] = provenance.source_event_id
         summary = compact_entity_summary(
             raw.pop("summary", None),
@@ -428,7 +432,16 @@ def _apply_watched(
             graph._build_params_header(params) + query,
             "--compact",
         )
-        responses = pipe.execute()
+        try:
+            responses = pipe.execute()
+        except ResponseError as exc:
+            from .falkordb_claims import CLAIM_COUNT_MISMATCH
+
+            if CLAIM_COUNT_MISMATCH not in str(exc):
+                raise
+            raise MutationPersistenceError(
+                "native claim writes did not match the planned claims"
+            ) from exc
         rows = _rows(graph, responses[0])
         if len(rows) != 1:
             raise MutationPersistenceError(

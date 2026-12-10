@@ -68,6 +68,21 @@ _RETRACT_OPS = frozenset(
     }
 )
 _STATE_PATCH_FIELDS = frozenset({"lifecycle_state", "status", "state"})
+# Identity, lifecycle and provenance fields the engine owns on every entity.
+# Writing them through an entity ref would rename, retire, or re-attribute a
+# node without the ops that guard those changes.
+_RESERVED_ENTITY_PROPERTIES = frozenset(
+    {
+        "entity_key",
+        "group_id",
+        "uuid",
+        "record_id",
+        "retired",
+        "created_at",
+        "lifecycle_state",
+    }
+)
+_RESERVED_ENTITY_PROPERTY_PREFIXES = ("prov_", "actor_", "provenance_")
 _CURRENT_DEFINITION: ContextVar[GraphDefinition] = ContextVar(
     "semantic_mutation_definition", default=DEFAULT_GRAPH_DEFINITION
 )
@@ -130,7 +145,7 @@ def _validate_preservation_guards(request, plan, claim_query) -> None:
     guarded = [
         op
         for op in request.operations
-        if isinstance(op.extra.get("_expected_claim_snapshot"), Mapping)
+        if isinstance(op.internal.get("_expected_claim_snapshot"), Mapping)
     ]
     if not guarded:
         return
@@ -143,12 +158,13 @@ def _validate_preservation_guards(request, plan, claim_query) -> None:
             )
         )
     for op in guarded:
-        expected = dict(op.extra["_expected_claim_snapshot"])
+        expected = dict(op.internal["_expected_claim_snapshot"])
         claim_key = str(expected.get("claim_key") or "")
-        preserve_key = str(op.extra.get("_preserve_claim_key") or "")
+        preserve_key = str(op.internal.get("_preserve_claim_key") or "")
         operation_matches = (
             bool(expected.get("record_id"))
-            and op.extra.get("_preserve_claim_record_id") == expected.get("record_id")
+            and op.internal.get("_preserve_claim_record_id")
+            == expected.get("record_id")
             and preserve_key == claim_key
             and (op.predicate or "").strip().upper() == expected.get("predicate")
             and op.subject is not None
@@ -415,6 +431,18 @@ def _validate_entity_ref(ref, role, *, required, err, warn) -> None:
             "key_prefix_mismatch",
             f"{role} key {ref.key!r} does not match the canonical key prefix for "
             f"{ref.type!r}",
+        )
+    reserved = sorted(
+        name
+        for name in map(str, ref.properties)
+        if name in _RESERVED_ENTITY_PROPERTIES
+        or name.startswith(_RESERVED_ENTITY_PROPERTY_PREFIXES)
+    )
+    if reserved:
+        err(
+            "reserved_entity_property",
+            f"{role} properties {reserved} are managed by the engine and cannot "
+            "be written; lifecycle changes use transition_state",
         )
 
 

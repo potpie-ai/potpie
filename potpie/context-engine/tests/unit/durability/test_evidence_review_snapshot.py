@@ -11,7 +11,10 @@ from potpie_context_engine.core.mutation_plan_store import InMemoryGraphPlanStor
 from potpie_context_engine.core.semantic_mutation_validator import (
     validate_semantic_request,
 )
-from potpie_context_engine.core.semantic_mutations import SemanticMutationRequest
+from potpie_context_engine.core.semantic_mutations import (
+    SemanticMutation,
+    SemanticMutationRequest,
+)
 from potpie_context_engine.adapters.outbound.graph.backends.in_memory_backend import (
     InMemoryGraphBackend,
 )
@@ -182,8 +185,9 @@ def test_preservation_guard_rejects_malicious_identity_mismatch(
     row = _row()
     backend = _backend(row)
     request = SemanticMutationRequest.parse(
-        {
-            "operations": [
+        {},
+        operations=(
+            SemanticMutation.parse(
                 {
                     "op": "assert_claim",
                     "subgraph": "knowledge",
@@ -198,9 +202,10 @@ def test_preservation_guard_rejects_malicious_identity_mismatch(
                         "_preserve_claim_key": preserve_key,
                         "_expected_claim_snapshot": _claim_snapshot(row),
                     },
-                }
-            ]
-        },
+                },
+                trusted=True,
+            ),
+        ),
         pot_id=POT,
         allow_review_required=True,
         approved_by="resource_evidence_lifecycle",
@@ -259,5 +264,5 @@ def test_review_preparation_preserves_exact_snapshot_without_a_separate_executio
     )
     assert first == repeated
     assert updated != first
-    assert first[0].extra["_preserve_claim_record_id"] == row.record_id
+    assert first[0].internal["_preserve_claim_record_id"] == row.record_id
     assert backend.mutation.current_version(POT) == 0
