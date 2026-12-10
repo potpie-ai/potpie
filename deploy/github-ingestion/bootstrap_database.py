@@ -7,8 +7,6 @@ variables. The receiver and collector use the restricted login created here.
 import json
 import os
 import re
-import tempfile
-from pathlib import Path
 
 import psycopg
 from psycopg import sql
@@ -122,16 +120,13 @@ def provision(schema, database, host, admin, migration_dsn, runtime_dsn, ca_file
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as folder:
-        ca = Path(folder) / "rds.pem"
-        ca.write_text(os.environ["LEDGER_DB_CA_PEM"])
-        provision(
-            os.environ["LEDGER_SCHEMA"],
-            os.environ["LEDGER_DATABASE_NAME"],
-            os.environ["LEDGER_DATABASE_HOST"],
-            json.loads(os.environ["LEDGER_ADMIN_JSON"]),
-            os.environ["LEDGER_MIGRATION_DSN"],
-            os.environ["LEDGER_RUNTIME_DSN"],
-            str(ca),
-            int(os.environ.get("LEDGER_DATABASE_PORT", "5432")),
-        )
+    provision(
+        os.environ["LEDGER_SCHEMA"],
+        os.environ["LEDGER_DATABASE_NAME"],
+        os.environ["LEDGER_DATABASE_HOST"],
+        json.loads(os.environ["LEDGER_ADMIN_JSON"]),
+        os.environ["LEDGER_MIGRATION_DSN"],
+        os.environ["LEDGER_RUNTIME_DSN"],
+        os.environ["PGSSLROOTCERT"],
+        int(os.environ.get("LEDGER_DATABASE_PORT", "5432")),
+    )

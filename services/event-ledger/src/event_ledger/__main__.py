@@ -45,10 +45,6 @@ def main():
         parser.error("unexpected command arguments")
     with tempfile.TemporaryDirectory(prefix="potpie-ledger-") as temp:
         directory = Path(temp)
-        if ca := os.environ.get("LEDGER_DB_CA_PEM"):
-            ca_file = directory / "rds-ca.pem"
-            ca_file.write_text(ca)
-            os.environ["PGSSLROOTCERT"] = str(ca_file)
         if args.command == "admin":
             from event_ledger.admin import main as administer
 
