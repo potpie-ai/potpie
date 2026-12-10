@@ -90,6 +90,20 @@ def test_the_callers_repository_travels_only_when_set() -> None:
     assert "repository" not in plain
 
 
+def test_the_daemon_handshake_covers_every_optional_request_field() -> None:
+    """A daemon refuses a request field it predates, so the catalog
+    fingerprint names every optional one: a new field changes the
+    fingerprint and the older daemon fails the handshake instead."""
+    from potpie.runtime.operations import ENVELOPE_OPTIONAL_FIELDS
+
+    optional = {
+        field.name
+        for field in dataclasses.fields(EngineOperationRequest)
+        if field.default is None and field.name != "compatibility_ticket"
+    }
+    assert optional == ENVELOPE_OPTIONAL_FIELDS
+
+
 @pytest.mark.parametrize(
     "protocol_request",
     [

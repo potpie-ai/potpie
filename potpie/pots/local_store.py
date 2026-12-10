@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from potpie_context_engine.domain.git_probe import current_git_remote
+from potpie_context_engine.domain.git_probe import current_remote_repository
 from potpie.config.local_paths import default_home
 from potpie.config.local_state import local_json_transaction
 from potpie_context_engine.core.repository_identity import (
@@ -33,32 +33,33 @@ def _empty_state() -> dict[str, Any]:
 
 
 def _repository_of(location: str) -> str | None:
-    """The repository a registered source names, as writes record it.
+    """The repository a registered source names now, as writes record it.
 
-    A remote reference names it directly. A checkout path names the checkout's
-    git remote, which is what a write from inside it records; a checkout with
-    no remote records nothing, so it names nothing.
+    A remote reference names it directly. A checkout path names the
+    checkout's git remote, which is what a write from inside it records; a
+    checkout with no remote, or a path for a remote, names nothing.
     """
     path = Path(location).expanduser()
     if path.is_absolute():
         # Never the path itself: a path key would not match what writes
         # record, and would fold checkouts that differ only by case.
-        remote = current_git_remote(path) if path.is_dir() else None
-        return normalize_repo_ref(remote) if remote else None
+        return current_remote_repository(path) if path.is_dir() else None
     return normalize_repo_ref(location)
 
 
+def _repositories_of(row: dict[str, Any]) -> set[str]:
+    """Every repository a source row names: the one saved when it was
+    registered, and the one its checkout names now. A checkout that moved or
+    changed its remote still names what its earlier writes recorded."""
+    names = {row.get("repository"), _repository_of(str(row.get("location") or ""))}
+    return {name for name in names if isinstance(name, str) and name}
+
+
 def _set_hidden(
-    state: dict[str, Any], pot_id: str, location: str, *, hidden: bool
+    state: dict[str, Any], pot_id: str, repos: set[str], *, hidden: bool
 ) -> None:
-    repo = _repository_of(location)
-    if not repo:
-        return
     names = set(state.setdefault("hidden_repositories", {}).get(pot_id, []))
-    if hidden:
-        names.add(repo)
-    else:
-        names.discard(repo)
+    names = names | repos if hidden else names - repos
     state["hidden_repositories"][pot_id] = sorted(names)
 
 
@@ -201,10 +202,22 @@ class LocalPotStore:
                 "name": name or location,
                 "location": location,
             }
-            state.setdefault("sources", {}).setdefault(pot_id, []).append(row)
             if kind == "repo":
-                # Added back: what the repository recorded shows again.
-                _set_hidden(state, pot_id, location, hidden=False)
+                # Saved, so removal still names it after the checkout moves
+                # or changes its remote.
+                repository = _repository_of(location)
+                if repository:
+                    row["repository"] = repository
+                # Added back: what the repository recorded shows again. A key
+                # an earlier preview saved for the location is cleared too.
+                legacy = normalize_repo_ref(location)
+                _set_hidden(
+                    state,
+                    pot_id,
+                    _repositories_of(row) | ({legacy} if legacy else set()),
+                    hidden=False,
+                )
+            state.setdefault("sources", {}).setdefault(pot_id, []).append(row)
             return row
 
     def list_sources(self, *, pot_id: str) -> list[dict[str, Any]]:
@@ -249,13 +262,15 @@ class LocalPotStore:
                     continue
                 # What the repository recorded is hidden from the pot's reads
                 # unless another of its sources still names it.
-                repo = _repository_of(str(removed.get("location") or ""))
-                if repo and not any(
-                    r.get("kind") == "repo"
-                    and _repository_of(str(r.get("location") or "")) == repo
-                    for r in kept
-                ):
-                    _set_hidden(state, pot_id, repo, hidden=True)
+                still_named = set().union(
+                    *(_repositories_of(r) for r in kept if r.get("kind") == "repo")
+                )
+                _set_hidden(
+                    state,
+                    pot_id,
+                    _repositories_of(removed) - still_named,
+                    hidden=True,
+                )
 
     def hidden_repositories(self, *, pot_id: str) -> list[str]:
         """Repositories removed from the pot, as ``host/owner/repo``."""

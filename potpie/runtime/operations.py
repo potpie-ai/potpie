@@ -562,6 +562,10 @@ DAEMON_CONTROL_SAFETY: Mapping[DaemonControlOperation, SafetyClass] = MappingPro
 )
 
 
+#: The optional fields an operation request may carry beside its payload.
+ENVELOPE_OPTIONAL_FIELDS = frozenset({"destructive_intent", "repository"})
+
+
 @functools.cache
 def operation_catalog_fingerprint() -> str:
     """Return a stable digest of protocol-visible operation semantics.
@@ -601,6 +605,12 @@ def operation_catalog_fingerprint() -> str:
         for operation, safety in sorted(
             DAEMON_CONTROL_SAFETY.items(), key=lambda item: item[0].value
         )
+    )
+    # The optional fields an operation request may carry beside its payload:
+    # a daemon that predates one would refuse a request carrying it, so the
+    # handshake must not pass between them.
+    records.append(
+        {"kind": "envelope", "optional_fields": sorted(ENVELOPE_OPTIONAL_FIELDS)}
     )
     encoded = json.dumps(records, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()

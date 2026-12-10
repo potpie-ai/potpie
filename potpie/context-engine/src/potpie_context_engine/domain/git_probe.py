@@ -103,6 +103,24 @@ def current_git_remote(cwd: Path | str, *, timeout: float = 2.0) -> str | None:
     return normalize_repo_ref(raw)
 
 
+def current_remote_repository(cwd: Path | str, *, timeout: float = 2.0) -> str | None:
+    """The origin remote as a ``host/owner/repo`` name, or None when there is
+    no origin or it is a path on this machine. A path origin is no repository
+    name: normalizing it would fold paths that differ only by case."""
+    raw = run_git_probe(["remote", "get-url", "origin"], cwd=cwd, timeout=timeout)
+    if not raw or _is_local_path(raw.strip()):
+        return None
+    return normalize_repo_ref(raw)
+
+
+def _is_local_path(remote: str) -> bool:
+    return (
+        remote.startswith(("/", "~", ".", "file:", "\\\\"))
+        or "\\" in remote
+        or (len(remote) > 1 and remote[1] == ":" and remote[0].isalpha())
+    )
+
+
 def _no_window_kwargs() -> dict[str, int]:
     if _windows():
         return {"creationflags": _WINDOWS_CREATE_NO_WINDOW}
@@ -115,4 +133,9 @@ def _windows() -> bool:
     return os.name == "nt"
 
 
-__all__ = ["current_git_remote", "run_git_probe", "run_git_probe_bytes"]
+__all__ = [
+    "current_git_remote",
+    "current_remote_repository",
+    "run_git_probe",
+    "run_git_probe_bytes",
+]

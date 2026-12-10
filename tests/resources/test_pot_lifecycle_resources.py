@@ -535,7 +535,9 @@ def _git_checkout(path: Path, remote: str) -> Path:
     return path
 
 
-@pytest.mark.parametrize("registered", ["remote", "checkout path"])
+@pytest.mark.parametrize(
+    "registered", ["remote", "checkout path", "moved checkout", "changed origin"]
+)
 def test_a_repository_removed_from_the_pot_hides_what_was_written_from_it(
     runtime, monkeypatch, tmp_path, registered
 ) -> None:
@@ -552,6 +554,18 @@ def test_a_repository_removed_from_the_pot_hides_what_was_written_from_it(
         else str(_git_checkout(tmp_path / "Checkout", remote))
     )
     source = pots_service.add_source(pot_id=pot.pot_id, kind="repo", location=location)
+    # After registration the checkout moves away, or points at another remote:
+    # removal still names the repository its writes recorded.
+    if registered == "moved checkout":
+        Path(location).rename(tmp_path / "Moved")
+    if registered == "changed origin":
+        import subprocess
+
+        subprocess.run(  # noqa: S603, S607
+            ["git", "remote", "set-url", "origin", "https://github.com/acme/new.git"],
+            cwd=location,
+            check=True,
+        )
     monkeypatch.setattr(
         _common, "current_repo_identity_for_cli", lambda: "github.com/acme/checkout"
     )
@@ -574,5 +588,22 @@ def test_a_repository_removed_from_the_pot_hides_what_was_written_from_it(
     assert shown() == {"service:ledger", "service:audit"}
     pots_service.remove_source(pot_id=pot.pot_id, source_id=source.source_id)
     assert shown() == set()
-    pots_service.add_source(pot_id=pot.pot_id, kind="repo", location=location)
+    # Added back where the repository now is: by its remote once the
+    # checkout no longer names it.
+    readded = location if registered in ("remote", "checkout path") else remote
+    pots_service.add_source(pot_id=pot.pot_id, kind="repo", location=readded)
     assert shown() == {"service:ledger", "service:audit"}
+
+
+def test_only_a_remote_origin_names_a_repository(tmp_path) -> None:
+    """A path origin names no repository: two that differ only by case would
+    otherwise fold into one name."""
+    from potpie_context_engine.domain.git_probe import current_remote_repository
+
+    https = _git_checkout(tmp_path / "a", "https://github.com/acme/Checkout.git")
+    upper = _git_checkout(tmp_path / "b", "/srv/git/Checkout.git")
+    lower = _git_checkout(tmp_path / "c", "/srv/git/checkout.git")
+
+    assert current_remote_repository(https) == "github.com/acme/checkout"
+    assert current_remote_repository(upper) is None
+    assert current_remote_repository(lower) is None
