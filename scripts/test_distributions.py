@@ -496,8 +496,7 @@ def main() -> None:
     uv = shutil.which("uv")
     if uv is None:
         raise RuntimeError("Artifact acceptance installs with uv; put uv on PATH")
-    # --no-config: resolve like a user's install, without the checkout's
-    # [tool.uv] overrides. CI-only CPU torch skips ~3 GB of unused CUDA wheels.
+    # --no-config keeps the checkout's [tool.uv] overrides out of the install.
     pip = [uv, "pip"]
     subprocess.run(
         pip

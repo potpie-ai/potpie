@@ -124,7 +124,6 @@ jobs:
       - uses: astral-sh/setup-uv@v4
         with:
           version: "0.10.7"
-          # Downloaded wheels are all there is to cache, so keep them.
           enable-cache: true
           prune-cache: false
           cache-dependency-glob: |
@@ -194,7 +193,6 @@ jobs:
       - uses: astral-sh/setup-uv@v4
         with:
           version: "0.10.7"
-          # Downloaded wheels are all there is to cache, so keep them.
           enable-cache: true
           prune-cache: false
           cache-dependency-glob: |
@@ -303,7 +301,6 @@ jobs:
       - uses: astral-sh/setup-uv@v4
         with:
           version: "0.10.7"
-          # Downloaded wheels are all there is to cache, so keep them.
           enable-cache: true
           prune-cache: false
           cache-dependency-glob: |
@@ -367,7 +364,6 @@ jobs:
       - uses: astral-sh/setup-uv@v4
         with:
           version: "0.10.7"
-          # Downloaded wheels are all there is to cache, so keep them.
           enable-cache: true
           prune-cache: false
           cache-dependency-glob: |
@@ -404,7 +400,6 @@ jobs:
       - uses: astral-sh/setup-uv@v4
         with:
           version: "0.10.7"
-          # Downloaded wheels are all there is to cache, so keep them.
           enable-cache: true
           prune-cache: false
           cache-dependency-glob: |
@@ -452,7 +447,6 @@ jobs:
       - uses: astral-sh/setup-uv@v4
         with:
           version: "0.10.7"
-          # Downloaded wheels are all there is to cache, so keep them.
           enable-cache: true
           prune-cache: false
           cache-dependency-glob: |
@@ -525,7 +519,6 @@ jobs:
       - uses: astral-sh/setup-uv@v4
         with:
           version: "0.10.7"
-          # Downloaded wheels are all there is to cache, so keep them.
           enable-cache: true
           prune-cache: false
           cache-dependency-glob: |
