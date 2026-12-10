@@ -356,3 +356,69 @@ def test_concurrent_claims_produce_exactly_one_winner(tmp_path) -> None:
     )
     assert stored is not None
     assert stored.claimed_by == winners[0].item.claimed_by
+
+
+def test_closing_an_item_another_agent_holds_is_refused(tmp_path) -> None:
+    # Closing used to ignore the claim, so a second agent could mark an item
+    # applied while the claim holder was still working on it.
+    workbench, _backend = _service(tmp_path)
+    added = workbench.inbox_add(pot_id=POT, summary="Held item")
+    assert added.item is not None
+    workbench.inbox_claim(
+        pot_id=POT,
+        item_id=added.item.item_id,
+        claimed_by="agent:alice",
+    )
+
+    stolen = workbench.inbox_mark_rejected(
+        pot_id=POT,
+        item_id=added.item.item_id,
+        closed_by="agent:bob",
+        rejection_reason="looks done",
+    )
+    own = workbench.inbox_mark_applied(
+        pot_id=POT,
+        item_id=added.item.item_id,
+        closed_by="agent:alice",
+        linked_plan_id="mutation-plan:test",
+    )
+
+    assert stolen.ok is False
+    assert stolen.action == "mark-rejected"
+    assert "already claimed by 'agent:alice'" in (stolen.detail or "")
+    assert own.ok is True
+    stored = LocalJsonGraphInboxStore(home=tmp_path).get(
+        pot_id=POT,
+        item_id=added.item.item_id,
+    )
+    assert stored is not None
+    assert stored.status == "applied"
+    assert stored.closed_by == "agent:alice"
+
+
+def test_concurrent_closes_produce_exactly_one_winner(tmp_path) -> None:
+    workbench, _backend = _service(tmp_path)
+    added = workbench.inbox_add(pot_id=POT, summary="Contended close")
+    assert added.item is not None
+    barrier = threading.Barrier(4)
+
+    def close(actor: str):
+        barrier.wait(timeout=5)
+        return workbench.inbox_close(
+            pot_id=POT,
+            item_id=added.item.item_id,
+            closed_by=actor,
+            rejection_reason=f"closed by {actor}",
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(close, [f"agent:{i}" for i in range(4)]))
+
+    winners = [result for result in results if result.ok]
+    assert len(winners) == 1
+    stored = LocalJsonGraphInboxStore(home=tmp_path).get(
+        pot_id=POT,
+        item_id=added.item.item_id,
+    )
+    assert stored is not None
+    assert stored.closed_by == winners[0].item.closed_by

@@ -31,6 +31,7 @@ from potpie_context_engine.core.workbench_service import (
 )
 from potpie.cli.commands._common import (
     CliCancellationExit,
+    EngineClientError,
     EXIT_UNAVAILABLE,
     EXIT_VALIDATION,
     confirm_destructive_operation,
@@ -117,7 +118,6 @@ from potpie_context_engine.core.graph_views import (
 )
 from potpie_context_engine.requests import (
     CatalogRequest as EngineCatalogRequest,
-    CommitRequest as EngineCommitRequest,
     DataPlaneStatusRequest as EngineDataPlaneStatusRequest,
     DescribeRequest as EngineDescribeRequest,
     ExportSnapshotRequest as EngineExportSnapshotRequest,
@@ -855,6 +855,22 @@ def timeline_recent(
                 )
             )
         )
+        if getattr(result, "ok", True) is False:
+            # A refused read is an error, as it is for graph read; printed as
+            # an empty timeline with exit 0 it reads as "nothing happened".
+            payload = _read_payload(
+                result,
+                format_="raw",
+                sort="occurred_at",
+                dedupe="source_ref",
+                event_limit=limit,
+            )
+            fail(
+                code=_error_code_from_result(payload),
+                message=_error_message_from_result(payload),
+                detail=with_adjustments(payload, tuple(adjustments)),
+                next_action=payload.get("recommended_next_action"),
+            )
         _emit_read(
             result,
             format_=format_,
@@ -1836,6 +1852,13 @@ def graph_bulk_apply(
         )
         client = get_engine_client(pot)
         ok = True
+        from potpie.cli.commit_recovery import commit_with_recovery
+
+        # A resume script reads this file, so it exists before the first
+        # engine call and is rewritten after every chunk, including one the
+        # daemon failed on.
+        _write_bulk_manifest(manifest, run)
+        quoted_pot = shlex.quote(pot_id)
 
         for chunk in chunks:
             index = int(chunk["index"])
@@ -1846,14 +1869,22 @@ def graph_bulk_apply(
             entry = _bulk_chunk_entry(chunk)
             run["chunks_attempted"] += 1
             run["operations_attempted"] += entry["operation_count"]
-            proposal = run_engine_operation(
-                client.propose(
-                    EngineProposeRequest(
-                        mutation=_context_bound_mutation(chunk["payload"]),
-                        ttl_seconds=ttl_seconds,
+            try:
+                proposal = run_engine_operation(
+                    client.propose(
+                        EngineProposeRequest(
+                            mutation=_context_bound_mutation(chunk["payload"]),
+                            ttl_seconds=ttl_seconds,
+                        )
                     )
                 )
-            )
+            except EngineClientError as exc:
+                ok = False
+                _bulk_record_engine_error(run, entry, exc, status="proposal_failed")
+                _write_bulk_manifest(manifest, run)
+                if not continue_on_error:
+                    break
+                continue
             entry["proposal"] = _bulk_proposal_summary(proposal)
             entry["plan_id"] = proposal.plan_id
 
@@ -1898,15 +1929,31 @@ def graph_bulk_apply(
                     break
                 continue
 
-            commit = run_engine_operation(
-                client.commit(
-                    EngineCommitRequest(
-                        plan_id=proposal.plan_id,
-                        approved_by=approved_by,
-                        verify=verify,
-                    )
+            quoted_plan = shlex.quote(proposal.plan_id)
+            try:
+                commit = commit_with_recovery(
+                    client,
+                    plan_id=proposal.plan_id,
+                    pot_id=pot_id,
+                    approved_by=approved_by,
+                    verify=verify,
+                    history_command=(
+                        f"potpie --json graph history --plan {quoted_plan} "
+                        f"--pot {quoted_pot}"
+                    ),
+                    retry_command=(
+                        f"potpie --json graph commit {quoted_plan} --verify "
+                        f"--pot {quoted_pot}"
+                    ),
+                    run=run_engine_outcome,
                 )
-            )
+            except EngineClientError as exc:
+                ok = False
+                _bulk_record_engine_error(run, entry, exc, status="commit_failed")
+                _write_bulk_manifest(manifest, run)
+                if not continue_on_error:
+                    break
+                continue
             entry["commit"] = _bulk_commit_summary(commit)
             verification = getattr(commit, "verification", None)
             if verification is not None and not verification.ok:
@@ -1943,6 +1990,7 @@ def graph_bulk_apply(
 
         run["ok"] = ok
         run["status"] = _bulk_run_status(run, dry_run=dry_run, ok=ok)
+        _write_bulk_manifest(manifest, run)
         if verify:
             status = run_engine_operation(
                 client.data_plane_status(EngineDataPlaneStatusRequest())
@@ -3169,6 +3217,33 @@ def _bulk_issues_from_proposal(result, chunk_index: int) -> list[dict[str, Any]]
             }
         )
     return issues
+
+
+def _bulk_record_engine_error(
+    run: dict[str, Any],
+    entry: dict[str, Any],
+    exc: EngineClientError,
+    *,
+    status: str,
+) -> None:
+    """Record a daemon failure against its chunk instead of aborting the run."""
+    error = exc.error
+    entry["ok"] = False
+    entry["status"] = status
+    entry["error"] = {
+        "code": str(getattr(error, "code", "context_operation_failed")),
+        "message": str(exc),
+        "recommended_next_action": getattr(error, "recommended_next_action", None),
+    }
+    run["issues"].append(
+        {
+            "code": entry["error"]["code"],
+            "message": str(exc),
+            "severity": "error",
+            "chunk": entry["index"],
+        }
+    )
+    run["chunks"].append(entry)
 
 
 def _bulk_run_status(

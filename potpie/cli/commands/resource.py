@@ -28,6 +28,7 @@ from typing import Any, Iterator, Sequence
 import typer
 
 from potpie.cli.commands._common import (
+    EXIT_DEGRADED,
     EXIT_VALIDATION,
     confirm_destructive_operation,
     contract,
@@ -321,6 +322,10 @@ def resource_import(
             if warning := _ocr_warning(report):
                 payload["warnings"].append(warning)
         emit(payload, human=_import_human(payload))
+        if not payload["ok"]:
+            # The bytes are stored but search cannot reach them; a script
+            # that moves on would find the document missing later.
+            raise typer.Exit(code=EXIT_DEGRADED)
 
 
 @resource_app.command("get")
@@ -639,6 +644,10 @@ def resource_index_build(
                 + (f"\n  ! {report.detail}" if report.detail else "")
             ),
         )
+        if wait and report.remaining:
+            # --wait promised an index with nothing pending; a CI step that
+            # waits for search to be ready must not pass when it gave up.
+            raise typer.Exit(code=EXIT_DEGRADED)
 
 
 @index_app.command("rebuild")
@@ -787,8 +796,19 @@ def _import_payload(result: ResourceImportResult) -> dict[str, Any]:
     warnings.extend(index["warnings"])
     return {
         # Every other write envelope carries `ok`; a consumer branching on the
-        # same key it uses for the error shape had nothing to read here.
-        "ok": True,
+        # same key it uses for the error shape had nothing to read here. It is
+        # false when the document's structure did not reach the graph or a
+        # configured index failed to take its text. An index switched off
+        # (profile ``none``) is a choice, and a claim that does not read back
+        # is reported in ``graph.written``; both stay warnings, because the
+        # readback also counts this import's own retractions and claims held
+        # for review.
+        "ok": bool(
+            result.graph is not None
+            and result.graph.ok
+            and result.graph.status == "applied"
+            and (index["indexed"] or index["profile"] in (None, "none"))
+        ),
         "doc": manifest.doc,
         "revision": manifest.revision,
         "source_ref": manifest.source_ref,
