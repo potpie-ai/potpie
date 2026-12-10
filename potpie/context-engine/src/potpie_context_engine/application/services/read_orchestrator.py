@@ -56,7 +56,7 @@ from potpie_context_engine.core.search_profile import search_span
 from potpie_context_engine.domain.ranking import RankingService
 from potpie_context_engine.application.search_identity import (
     exact_identity,
-    mentioned_identity,
+    mentioned_identities,
     payload_identity_matches,
     repositories_in,
 )
@@ -237,13 +237,15 @@ def _describe_search_result(
     identity = exact_identity(query)
     # A ticket key inside prose ("UTF-8 decoding error") may be a word, so it
     # moves matching records first instead of discarding everything else.
-    ranking_identity = identity or mentioned_identity(query)
+    ranking_identities = mentioned_identities(query)
     items = list(envelope.items)
     exact_items = [
         item
         for item in items
-        if ranking_identity is not None
-        and payload_identity_matches(ranking_identity, item.payload, item.candidate_key)
+        if any(
+            payload_identity_matches(named, item.payload, item.candidate_key)
+            for named in ranking_identities
+        )
     ]
 
     if identity is not None:

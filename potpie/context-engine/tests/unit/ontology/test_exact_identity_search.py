@@ -363,7 +363,11 @@ def test_ticket_in_prose_ranks_its_record_first_without_dropping_others() -> Non
     assert env.metadata["match_status"] == "possible_matches"
 
 
-def test_ticket_in_prose_survives_a_one_item_limit() -> None:
+@pytest.mark.parametrize(
+    "query",
+    ["parser ENG-123 decoding error", "UTF-8 decoding error for ENG-123"],
+)
+def test_ticket_in_prose_survives_a_one_item_limit(query: str) -> None:
     # The PR outranks the ticket on evidence strength, so the ticket only
     # survives if it is promoted before the reader cuts to max_items.
     store = InMemoryClaimQueryStore()
@@ -377,14 +381,14 @@ def test_ticket_in_prose_survives_a_one_item_limit() -> None:
                 predicate="TOUCHED",
                 subject_key=key,
                 object_key="repo:github.com/potpie-ai/potpie",
-                fact="parser ENG-123 decoding error",
+                fact=query,
                 evidence_strength=strength,
             )
         )
 
     env = ReadOrchestrator(claim_query=store).resolve(
         pot_id="p1",
-        query="parser ENG-123 decoding error",
+        query=query,
         include=["timeline"],
         max_items=1,
     )
