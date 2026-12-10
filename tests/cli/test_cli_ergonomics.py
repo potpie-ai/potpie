@@ -171,6 +171,43 @@ def test_source_add_repo_current_falls_back_to_cwd(monkeypatch, tmp_path) -> Non
     assert pots_service.repo_defaults == {str(tmp_path.resolve()): "p1"}
 
 
+def _checkout_with_origin(path, origin: str):
+    import subprocess
+
+    path.mkdir(parents=True)
+    for args in (["init", "-q"], ["remote", "add", "origin", origin]):
+        subprocess.run(["git", *args], cwd=path, check=True)  # noqa: S603, S607
+    return path.resolve()
+
+
+@pytest.mark.parametrize("registered_as", [".", "full path"])
+def test_a_checkout_with_a_path_origin_routes_to_the_pot_it_was_registered_to(
+    monkeypatch, tmp_path, registered_as
+) -> None:
+    """A checkout whose origin is a path on this machine is known by its own
+    path, whether registered as ``.`` or by its full path, so later writes
+    from it route to the default pot it set. Two checkouts whose origins share
+    the same relative text stay apart."""
+    first = _checkout_with_origin(tmp_path / "one", "repos/origin")
+    second = _checkout_with_origin(tmp_path / "two", "repos/origin")
+    pots_service = _Pots(
+        [_Pot("p1", "one", False), _Pot("p2", "two", False)], {}, active=None
+    )
+    _common.set_runtime(_Host(pots_service))
+    for checkout, pot in ((first, "p1"), (second, "p2")):
+        monkeypatch.chdir(checkout)
+        location = "." if registered_as == "." else str(checkout)
+        result = CliRunner().invoke(
+            pots.source_app, ["add", "repo", location, "--pot", pot]
+        )
+        assert result.exit_code == 0, result.output
+
+    for checkout, pot in ((first, "p1"), (second, "p2")):
+        monkeypatch.chdir(checkout)
+        identity = _common.current_repo_identity_for_cli()
+        assert pots_service.repo_defaults.get(identity) == pot, identity
+
+
 def test_source_add_non_repo_kind_keeps_location_verbatim() -> None:
     pots_service = _Pots(
         [_Pot("p1", "shop", True)], {}, active=_Pot("p1", "shop", True)

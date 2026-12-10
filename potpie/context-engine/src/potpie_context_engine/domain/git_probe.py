@@ -108,12 +108,12 @@ def current_remote_repository(cwd: Path | str, *, timeout: float = 2.0) -> str |
     no origin or it is a path on this machine. A path origin is no repository
     name: normalizing it would fold paths that differ only by case."""
     raw = run_git_probe(["remote", "get-url", "origin"], cwd=cwd, timeout=timeout)
-    if not raw or _is_local_path(raw.strip()):
+    if not raw or is_local_path_remote(raw.strip()):
         return None
     return normalize_repo_ref(raw)
 
 
-def _is_local_path(remote: str) -> bool:
+def is_local_path_remote(remote: str) -> bool:
     """Whether git reads ``remote`` as a path on this machine: anything that
     is neither a URL (``scheme://``) nor scp-like ``[user@]host:path``."""
     if "://" in remote:
@@ -138,6 +138,7 @@ def _windows() -> bool:
 __all__ = [
     "current_git_remote",
     "current_remote_repository",
+    "is_local_path_remote",
     "run_git_probe",
     "run_git_probe_bytes",
 ]

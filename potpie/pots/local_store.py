@@ -212,20 +212,24 @@ class LocalPotStore:
                 repository = _repository_of(location)
                 if repository:
                     row["repository"] = repository
-                # Added back: what the repository recorded shows again. A key
-                # an earlier preview saved for the location is cleared too.
+                # Added back: what the repository recorded shows again. Its
+                # earlier removal is found by location, or, for a checkout
+                # that moved, by any repository name the two share; those
+                # names stay on the source, so a later removal hides them
+                # again. A key an earlier preview saved is cleared too.
+                removed = state.get("removed_repositories", {}).get(pot_id, {})
+                names = _repositories_of(row)
+                earlier: set[str] = set()
+                for where in list(removed):
+                    if where == location or names & set(removed[where]):
+                        earlier |= set(removed.pop(where))
+                if earlier:
+                    row["written"] = sorted(earlier)
                 legacy = normalize_repo_ref(location)
-                earlier = (
-                    state.get("removed_repositories", {})
-                    .get(pot_id, {})
-                    .pop(location, [])
-                )
                 _set_hidden(
                     state,
                     pot_id,
-                    _repositories_of(row)
-                    | set(earlier)
-                    | ({legacy} if legacy else set()),
+                    names | earlier | ({legacy} if legacy else set()),
                     hidden=False,
                 )
             state.setdefault("sources", {}).setdefault(pot_id, []).append(row)

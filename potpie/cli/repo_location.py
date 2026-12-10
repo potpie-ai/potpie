@@ -6,7 +6,11 @@ import hashlib
 import re
 from pathlib import Path
 
-from potpie_context_engine.domain.git_probe import run_git_probe, run_git_probe_bytes
+from potpie_context_engine.domain.git_probe import (
+    is_local_path_remote,
+    run_git_probe,
+    run_git_probe_bytes,
+)
 
 
 def resolve_repo_location(location: str) -> str:
@@ -53,10 +57,15 @@ def current_repo_identity(cwd: Path) -> str | None:
 
 
 def current_git_remote(cwd: Path) -> str | None:
-    """The normalized ``origin`` remote of the repository at ``cwd``, or ``None``."""
+    """The normalized ``origin`` remote of the repository at ``cwd``, or ``None``.
+
+    An origin that is a path on this machine is no remote: the checkout is then
+    known by its own path, in registration, routing and attribution alike, so
+    two checkouts whose origin paths differ only by case stay apart.
+    """
 
     remote = run_git_probe(["remote", "get-url", "origin"], cwd=cwd, timeout=2)
-    if not remote:
+    if not remote or is_local_path_remote(remote.strip()):
         return None
     return normalize_repo_ref(remote)
 

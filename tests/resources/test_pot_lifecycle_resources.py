@@ -545,7 +545,14 @@ def _git_checkout(path: Path, remote: str) -> Path:
 
 @pytest.mark.parametrize(
     "registered",
-    ["remote", "checkout path", "moved checkout", "changed origin", "changed twice"],
+    [
+        "remote",
+        "checkout path",
+        "moved checkout",
+        "changed origin",
+        "changed twice",
+        "changed twice, then moved",
+    ],
 )
 def test_a_repository_removed_from_the_pot_hides_what_was_written_from_it(
     runtime, monkeypatch, tmp_path, registered
@@ -567,7 +574,7 @@ def test_a_repository_removed_from_the_pot_hides_what_was_written_from_it(
     # removal still names the repository its writes recorded.
     if registered == "moved checkout":
         Path(location).rename(tmp_path / "Moved")
-    if registered in ("changed origin", "changed twice"):
+    if registered == "changed origin" or registered.startswith("changed twice"):
         _set_origin(location, "https://github.com/acme/new.git")
     monkeypatch.setattr(
         _common, "current_repo_identity_for_cli", lambda: "github.com/acme/checkout"
@@ -578,7 +585,7 @@ def test_a_repository_removed_from_the_pot_hides_what_was_written_from_it(
     inferred = _common.get_engine_client(None)
     named = _common.get_engine_client(POT_NAME)
     _common.run_engine_operation(inferred.mutate(MutateRequest(mutation=DEPENDENCY)))
-    if registered == "changed twice":
+    if registered.startswith("changed twice"):
         # The second write is made while the checkout names an intermediate
         # remote, which it no longer names when the source is removed.
         monkeypatch.setattr(
@@ -588,7 +595,7 @@ def test_a_repository_removed_from_the_pot_hides_what_was_written_from_it(
     _common.run_engine_operation(
         named.mutate(MutateRequest(mutation=_dependency("service:audit")))
     )
-    if registered == "changed twice":
+    if registered.startswith("changed twice"):
         _set_origin(location, "https://github.com/acme/latest.git")
 
     def shown() -> set[str]:
@@ -607,8 +614,15 @@ def test_a_repository_removed_from_the_pot_hides_what_was_written_from_it(
         if registered in ("remote", "checkout path", "changed twice")
         else remote
     )
-    pots_service.add_source(pot_id=pot.pot_id, kind="repo", location=readded)
+    if registered == "changed twice, then moved":
+        # Re-added from where the checkout now is: its earlier names are
+        # found by the remote the two share.
+        readded = str(Path(location).rename(tmp_path / "Moved"))
+    restored = pots_service.add_source(pot_id=pot.pot_id, kind="repo", location=readded)
     assert shown() == {"service:ledger", "service:audit"}
+    # Removed again: the restored source still hides everything.
+    pots_service.remove_source(pot_id=pot.pot_id, source_id=restored.source_id)
+    assert shown() == set()
 
 
 def test_only_a_remote_origin_names_a_repository(tmp_path) -> None:

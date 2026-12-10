@@ -463,13 +463,7 @@ def _current_remote_repo_key() -> str | None:
         cwd = Path.cwd().resolve()
     except OSError:
         return None
-    from potpie_context_engine.domain.git_probe import current_remote_repository
-
-    # A path origin names no repository: paths differing only by case would
-    # fold into one name. Routing still matches it by its path key.
     remote = _current_git_remote(cwd)
-    if remote and current_remote_repository(cwd) is None:
-        return None
     key = repo_identity_key(remote) if remote else None
     return key if key and is_remote_repo_key(key) else None
 
