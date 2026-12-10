@@ -131,14 +131,38 @@ def _folder_replace_refusal(path: Path) -> str | None:
         return "its manifest.json is not a Potpie snapshot manifest"
     if str(manifest.get("format_version", "")) != "2":
         return "its manifest.json is not a version-2 Potpie snapshot manifest"
-    snapshot_names = {
-        "manifest.json",
-        "README.md",
-        "resources",
-        manifest.get("entities", "entities.json"),
-        manifest.get("claims", "claims.json"),
-    }
+    try:
+        snapshot_names = {
+            "manifest.json",
+            "README.md",
+            "resources",
+            _manifest_filename(manifest, "entities", "entities.json"),
+            _manifest_filename(manifest, "claims", "claims.json"),
+        }
+        resources = manifest.get("resources", {"files": []})
+        listed = resources.get("files") if isinstance(resources, Mapping) else None
+        if not isinstance(listed, list):
+            raise SnapshotIOError("snapshot manifest field 'resources' is malformed")
+        declared = {_safe_resource_name(name) for name in listed}
+    except SnapshotIOError as exc:
+        return f"its manifest.json is not a valid Potpie snapshot manifest ({exc})"
     foreign = sorted(names - snapshot_names)
+    resources_dir = path / "resources"
+    if resources_dir.is_symlink() or (
+        resources_dir.exists() and not resources_dir.is_dir()
+    ):
+        foreign.append("resources")
+    elif resources_dir.is_dir():
+        # os.walk does not descend into symlinked folders; they are listed
+        # in ``dirs`` and refused below along with any undeclared file.
+        for root, dirs, files in os.walk(resources_dir):
+            for name in dirs + files:
+                entry = Path(root) / name
+                relative = entry.relative_to(resources_dir).as_posix()
+                if entry.is_symlink() or (
+                    name in files and (relative not in declared or not entry.is_file())
+                ):
+                    foreign.append(f"resources/{relative}")
     if foreign:
         return (
             f"it holds files that are not part of a snapshot: {', '.join(foreign[:5])}"

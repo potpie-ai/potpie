@@ -310,6 +310,29 @@ def test_overwrite_refuses_cwd_its_ancestors_and_home(
     assert snapshot.export_calls == []
 
 
+def test_overwrite_checks_resource_files_and_manifest_fields(tmp_path: Path) -> None:
+    payload = {
+        **_payload(),
+        "resources": {"format_version": "1", "files": {"guide/intro/0000.txt": "x"}},
+    }
+    folder = tmp_path / "backup"
+    write_snapshot(str(folder), payload)
+    write_snapshot(str(folder), payload, overwrite=True)
+
+    stray = folder / "resources" / "guide" / "notes.txt"
+    stray.write_text("keep", encoding="utf-8")
+    with pytest.raises(ValueError, match="resources/guide/notes.txt"):
+        write_snapshot(str(folder), payload, overwrite=True)
+    assert stray.read_text(encoding="utf-8") == "keep"
+
+    stray.unlink()
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    manifest["entities"] = []
+    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="not a valid Potpie snapshot manifest"):
+        write_snapshot(str(folder), payload, overwrite=True)
+
+
 def test_write_snapshot_refuses_the_filesystem_root() -> None:
     with pytest.raises(ValueError, match="refusing to replace"):
         write_snapshot("/", _payload(), overwrite=True)
