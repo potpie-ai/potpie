@@ -468,3 +468,66 @@ def test_a_managed_hosts_refusal_through_the_directory_keeps_its_code(
 
     assert result.exit_code == _common.EXIT_AUTH, result.output
     assert json.loads(result.output)["code"] == "role_insufficient"
+
+
+# --- graph describe -----------------------------------------------------------
+
+
+@pytest.fixture
+def describe_calls(monkeypatch) -> list[tuple[str | None, str]]:
+    """Each ``graph describe`` engine call as ``(ref, origin)``, answered locally."""
+    from potpie.cli.commands import graph
+    from potpie_context_engine.core.graph_workbench_ontology import describe_contract
+
+    calls: list[tuple[str | None, str]] = []
+
+    async def describe(request: Any) -> Any:
+        return SimpleNamespace(
+            ok=True,
+            value=describe_contract(
+                subgraph=request.subgraph,
+                view=request.view,
+                include_examples=request.include_examples,
+            ),
+        )
+
+    def client(ref: str | None = None) -> Any:
+        calls.append((ref, _common.current_origin()))
+        return SimpleNamespace(describe=describe)
+
+    monkeypatch.setattr(graph, "get_engine_client", client)
+    return calls
+
+
+def test_graph_describe_reaches_the_host_its_pot_names(
+    registry, describe_calls
+) -> None:
+    result = _run(
+        "--json",
+        "graph",
+        "describe",
+        "debugging",
+        "--view",
+        "prior_occurrences",
+        "--examples",
+        "--pot",
+        "managed:api",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert describe_calls == [("managed:pot_m2", "managed")]
+    payload = json.loads(result.output)
+    # Follow-ups carry the resolved id and keep the host, so they reach the
+    # pot that was described rather than a same-named local one.
+    assert "--pot managed:pot_m2" in payload["recommended_next_action"]
+    examples = payload["result"]["view"]["examples"]
+    assert examples
+    assert all(row["command"].endswith("--pot managed:pot_m2") for row in examples)
+
+
+def test_graph_describe_refuses_an_unknown_pot(registry, describe_calls) -> None:
+    result = _run("--json", "graph", "describe", "debugging", "--pot", "tpyo")
+
+    assert result.exit_code != 0
+    assert json.loads(result.output)["error"]["code"] == "pot_not_found"
+    assert describe_calls == []

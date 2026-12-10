@@ -51,6 +51,7 @@ from potpie.cli.commands._common import (
     run_engine_outcome,
     set_json,
 )
+from potpie.config.host_registry import qualify, split_ref
 from potpie.cli.commands.graph_commits import register_commit_commands
 from potpie.cli.catalog_presenter import render_catalog
 from potpie.cli.snapshot_io import local_path, read_snapshot, write_snapshot
@@ -1461,8 +1462,17 @@ def graph_describe(
         else:
             subgraph, subgraph_adjustments = resolve_subgraph_name(subgraph)
             adjustments.extend(subgraph_adjustments)
+        pot_ref = None
+        if pot is not None:
+            # Resolve like every other graph command: refuse an unknown or
+            # archived pot, and describe the host a `managed:` ref names. The
+            # suggested commands keep that prefix so they reach the same pot.
+            origin, _ = split_ref(pot)
+            pot_id = resolve_pot_id(get_root_runtime(), pot)
+            ctx.set_pot_id(pot_id)
+            pot_ref = qualify(origin, pot_id) if origin else pot_id
         payload = run_engine_operation(
-            get_engine_client().describe(
+            get_engine_client(pot_ref).describe(
                 EngineDescribeRequest(
                     subgraph=subgraph,
                     view=view,
@@ -1470,14 +1480,14 @@ def graph_describe(
                 )
             )
         )
-        payload = _scoped_describe_payload(payload, pot_id=pot)
+        payload = _scoped_describe_payload(payload, pot_id=pot_ref)
         subgraph_name = payload["subgraph"]["name"]
         if view:
             view_payload = payload["view"]
             next_read = graph_read_command(
                 subgraph_name,
                 str(view_payload.get("view") or view),
-                pot_id=pot,
+                pot_id=pot_ref,
                 required_scope=view_payload.get("required_scope") or (),
                 required_any_scope=view_payload.get("required_any_scope") or (),
                 json_output=True,
