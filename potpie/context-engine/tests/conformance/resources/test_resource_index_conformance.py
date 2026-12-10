@@ -14,6 +14,7 @@ becomes lexical looks identical from the outside until recall is measured.
 from __future__ import annotations
 
 import os
+import sqlite3
 from dataclasses import replace
 
 import pytest
@@ -378,5 +379,48 @@ def test_unreadable_store_does_not_hide_drift_or_empty_the_index(tmp_path, monke
         monkeypatch.setattr(LocalResourceStore, "documents", lambda *a, **k: ())
         facade.index_rebuild(pot_id="p")
         assert index.documents(pot_id="p") == ("b-unreadable", "c-kept")
+    finally:
+        index.close()
+
+
+def test_drift_check_and_cleanup_report_an_unavailable_index(tmp_path, monkeypatch):
+    from potpie_context_engine.adapters.outbound.resources import LocalResourceStore
+    from potpie_context_engine.adapters.outbound.resources.index import (
+        SqliteFtsResourceIndex,
+    )
+    from potpie_context_engine.application.services.resource_facade import (
+        ResourceFacade,
+    )
+
+    store = LocalResourceStore(home=tmp_path)
+    index = SqliteFtsResourceIndex(home=tmp_path)
+    facade = ResourceFacade(store=store, index=index)
+    files = {
+        "meta.json": '{"sections":[{"slug":"body","content_hash":"a",'
+        '"chunks":[{"seq":0,"label":"Body"}]}]}',
+        "body/0000.txt": "cleanupmarker",
+    }
+    try:
+        facade.import_dir(pot_id="p", slug="gone", files=files)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                SqliteFtsResourceIndex, "drop_document", lambda *a, **k: False
+            )
+            facade.delete(pot_id="p", slug="gone")
+            [report] = facade.index_rebuild(pot_id="p", doc="gone")
+            assert "could not be removed" in report.detail
+        assert index.documents(pot_id="p") == ("gone",)
+
+        def unavailable(*_args, **_kwargs):
+            raise sqlite3.OperationalError("no such table: documents")
+
+        monkeypatch.setattr(SqliteFtsResourceIndex, "document_revisions", unavailable)
+        status = facade.index_status(pot_id="p")
+        assert "could not be checked" in status.detail
+        monkeypatch.undo()
+
+        [report] = facade.index_rebuild(pot_id="p", doc="gone")
+        assert report.detail.startswith("removed from the index")
+        assert index.documents(pot_id="p") == ()
     finally:
         index.close()

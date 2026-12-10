@@ -701,7 +701,9 @@ class ResourceFacade:
                 "store since indexing; search skips them until "
                 f"'potpie resource index rebuild --confirm --pot {pot_id}' runs"
             )
-        if unchecked:
+        if unchecked is None:
+            notes.append("indexed documents could not be checked against the store")
+        elif unchecked:
             notes.append(
                 f"{unchecked} indexed document(s) could not be checked against the store"
             )
@@ -713,20 +715,26 @@ class ResourceFacade:
             detail="; ".join(part for part in (*notes, status.detail) if part),
         )
 
-    def _stale_documents(self, *, pot_id: str) -> tuple[tuple[str, ...], int]:
+    def _stale_documents(self, *, pot_id: str) -> tuple[tuple[str, ...], int | None]:
         """Indexed documents whose stored revision is gone or different.
 
         An index write or drop can fail after the store already changed, and
         only logs. This is where that drift becomes visible. Returns the stale
-        documents and how many could not be checked: a store that cannot answer
-        for one document must not fail the diagnostic or hide the others.
+        documents and how many could not be checked, or ``None`` when the
+        index could not list its documents: neither may fail the diagnostic,
+        and one unreadable document must not hide the others.
         """
         revisions = getattr(self.index, "document_revisions", None)
         if not callable(revisions):
             return (), 0
+        try:
+            indexed = sorted(revisions(pot_id=pot_id).items())
+        except Exception as exc:  # noqa: BLE001 - see the docstring
+            logger.warning("resource index drift check failed for %s: %s", pot_id, exc)
+            return (), None
         stale = []
         unchecked = 0
-        for doc, revision in sorted(revisions(pot_id=pot_id).items()):
+        for doc, revision in indexed:
             try:
                 current = self._current_manifest(pot_id=pot_id, slug=doc)
             except Exception as exc:  # noqa: BLE001 - see the docstring
@@ -784,16 +792,26 @@ class ResourceFacade:
         indexed = getattr(self.index, "documents", None)
         if callable(stored) and callable(indexed):
             present = set(stored(pot_id=pot_id))
-            for slug in (doc,) if doc else indexed(pot_id=pot_id):
+            # Only entries the index lists: an index that cannot open lists
+            # none, so its drops are never reported as removals.
+            held = indexed(pot_id=pot_id)
+            for slug in (doc,) if doc else held:
                 if slug in present or not self._store_lacks(pot_id=pot_id, slug=slug):
                     present.add(slug)
                     continue
-                self.index.drop_document(pot_id=pot_id, slug=slug)
+                if slug not in held:
+                    continue
+                removed = self.index.drop_document(pot_id=pot_id, slug=slug)
                 reports.append(
                     IndexReport(
                         doc=slug,
                         profile=_index_profile(self.index),
-                        detail="removed from the index: the store no longer holds it",
+                        detail=(
+                            "removed from the index: the store no longer holds it"
+                            if removed
+                            else "the store no longer holds it, but the index entry "
+                            "could not be removed; retry the rebuild"
+                        ),
                     )
                 )
             slugs = tuple(slug for slug in slugs if slug in present)
