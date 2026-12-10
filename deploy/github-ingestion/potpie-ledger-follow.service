@@ -1,0 +1,16 @@
+[Unit]
+Description=Follow the Potpie staging feed into one pot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/potpie/ledger-follow.env
+ExecStart=%h/.local/bin/potpie ledger follow --pot ${LEDGER_POT_ID} --source ${LEDGER_SOURCE}
+Restart=on-failure
+RestartSec=60
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

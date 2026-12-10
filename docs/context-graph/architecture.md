@@ -531,6 +531,8 @@ flowchart LR
 > ledger pull/query/status` exists but is non-functional against any real
 > provider today.
 
+The [Event Ledger](./github-ingestion-staging.md) receives signed GitHub, Slack and Linear deliveries on ECS. SQS buffers them until a separate ECS dispatcher commits each receipt and encrypted event to PostgreSQL. EventBridge runs GitHub recovery every six hours. The Potpie follower replays authorized cursor pages into SQLite and projects supported GitHub merges into the local context graph.
+
 The internal store, ingestion entry points, connectors (github/notion only —
 scanners are deleted), windowed batching, and the nudge trigger model are owned
 by [ingestion-nudge.md](./ingestion-nudge.md).

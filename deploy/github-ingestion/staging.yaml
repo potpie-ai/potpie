@@ -1,0 +1,555 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Event Ledger ingress, durable delivery queue, PostgreSQL writer and bounded recovery.
+Parameters:
+  RegistrationBucketName: {Type: String, MinLength: 3, Description: Existing private S3 bucket for durable capture registrations. Exclude registrations/v1/ from expiry.}
+  RegistrationAdminTaskRole: {Type: String, Description: Existing ECS application role with GetObject and PutObject on this deployment's registration prefix.}
+  Image: {Type: String, AllowedPattern: '.+@sha256:[a-f0-9]{64}'}
+  MigrationImage: {Type: String, Default: '', AllowedPattern: '(.+@sha256:[a-f0-9]{64})?', Description: Optional migration digest for upgrading a running stack before changing its services}
+  Architecture: {Type: String, Default: ARM64, AllowedValues: [ARM64, X86_64]}
+  Cluster: {Type: String}
+  PrivateSubnets: {Type: 'List<AWS::EC2::Subnet::Id>'}
+  TaskSecurityGroup: {Type: 'AWS::EC2::SecurityGroup::Id'}
+  TargetGroup: {Type: String, Default: '', Description: Routed ALB target group. Leave empty for a private receiver during DNS validation.}
+  LogGroup: {Type: String}
+  MigrationLogGroup: {Type: String, Default: ''}
+  CollectorLogGroup: {Type: String, Default: ''}
+  WorkerSecurityGroup: {Type: String, Default: '', Description: Optional private collector security group}
+  ApiExecutionRole: {Type: String}
+  MigrationExecutionRole: {Type: String}
+  RuntimeDsnSecret: {Type: String}
+  MigrationDsnSecret: {Type: String}
+  RdsCaSecret: {Type: String}
+  PayloadKeyringSecret: {Type: String, Description: Secrets Manager ARN for the ledger payload encryption keyring}
+  ReaderAuth: {Type: String, Default: grants, AllowedValues: [pilot, grants]}
+  WebhookSecret: {Type: String}
+  ReadTokenSecret: {Type: String, Default: ''}
+  TargetCertificateSecret: {Type: String}
+  TargetKeySecret: {Type: String}
+  FeedId: {Type: String, Default: '', Description: Opaque access scope for this feed}
+  PotId: {Type: String, Default: '', Description: Previous deployment parameter for FeedId}
+  InstallationId: {Type: String, AllowedPattern: '[1-9][0-9]*'}
+  RepositoryId: {Type: String, AllowedPattern: '[1-9][0-9]*'}
+  EnableService: {Type: String, Default: 'false', AllowedValues: ['false', 'true']}
+  RuntimeDatabaseRole: {Type: String, Default: '', Description: Existing restricted PostgreSQL login granted access by the migration.}
+  MigrationPause: {Type: String, Default: 'false', AllowedValues: ['false','true']}
+  EnableCollector: {Type: String, Default: 'false', AllowedValues: ['false', 'true']}
+  KeepLegacyQueues: {Type: String, Default: 'false', AllowedValues: ['false', 'true'], Description: Keep existing Standard ingress and DLQ managed during the FIFO cutover.}
+  EnableOverflow: {Type: String, Default: 'false', AllowedValues: ['true', 'false'], Description: Opt in to temporary private S3 for deliveries that exceed the compressed SQS limit}
+  RecoveryHours: {Type: String, Default: '6', AllowedPattern: '([1-9]|1[0-9]|2[0-4])'}
+  ExternalReceiverAlarmName: {Type: String, Default: '', Description: Existing external HTTPS availability alarm}
+  LoadBalancerFullName: {Type: String, Default: '', Description: Existing ALB metric dimension app/name/id when routing is enabled}
+  GitHubAppId: {Type: String, Default: '', AllowedPattern: '([1-9][0-9]*)?'}
+  GitHubAppKeySecret: {Type: String, Default: ''}
+  CollectorExecutionRole: {Type: String, Default: ''}
+Rules:
+  RequirePilotToken:
+    RuleCondition: !Equals [!Ref ReaderAuth, 'pilot']
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ReadTokenSecret, '']]
+        AssertDescription: Pilot authentication requires a scoped reader token secret.
+  RequireFeed:
+    Assertions:
+      - Assert: !Or [!Not [!Equals [!Ref FeedId, '']], !Not [!Equals [!Ref PotId, '']]]
+        AssertDescription: A feed ID is required.
+  RequireCollectorSettings:
+    RuleCondition: !Equals [!Ref EnableCollector, 'true']
+    Assertions:
+      - Assert: !And
+          - !Not [!Equals [!Ref GitHubAppId, '']]
+          - !Not [!Equals [!Ref GitHubAppKeySecret, '']]
+          - !Not [!Equals [!Ref CollectorExecutionRole, '']]
+        AssertDescription: A collector needs a GitHub App credentials and execution role.
+Conditions:
+  KeepStandard: !Equals [!Ref KeepLegacyQueues, 'true']
+  PilotReader: !Equals [!Ref ReaderAuth, 'pilot']
+  HasFeedId: !Not [!Equals [!Ref FeedId, '']]
+  UseOverflow: !Equals [!Ref EnableOverflow, 'true']
+  Hourly: !Equals [!Ref RecoveryHours, '1']
+  IsArm: !Equals [!Ref Architecture, ARM64]
+  HasClusterArn: !Equals [!Select [0, !Split [':', !Ref Cluster]], 'arn']
+  HasExternalAlarm: !Not [!Equals [!Ref ExternalReceiverAlarmName, '']]
+  MonitorTarget: !And [!Condition RunCollector, !Condition HasTargetGroup, !Not [!Equals [!Ref LoadBalancerFullName, '']]]
+  HasTargetGroup: !Not [!Equals [!Ref TargetGroup, '']]
+  HasWorkerGroup: !Not [!Equals [!Ref WorkerSecurityGroup, '']]
+  HasMigrationLogs: !Not [!Equals [!Ref MigrationLogGroup, '']]
+  HasCollectorLogs: !Not [!Equals [!Ref CollectorLogGroup, '']]
+  HasMigrationImage: !Not [!Equals [!Ref MigrationImage, '']]
+  HasCollectorRole: !Not [!Equals [!Ref CollectorExecutionRole, '']]
+  Collect: !Equals [!Ref EnableCollector, 'true']
+  Paused: !Equals [!Ref MigrationPause, 'true']
+  Running: !And [!Condition Serve, !Not [!Condition Paused]]
+  RunCollector: !And [!Condition Collect, !Condition Serve]
+  Serve: !Equals [!Ref EnableService, 'true']
+Resources:
+  Migration:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      RuntimePlatform: {CpuArchitecture: !Ref Architecture, OperatingSystemFamily: LINUX}
+      Cpu: '256'
+      Memory: '512'
+      TaskRoleArn: !Ref RegistrationAdminTaskRole
+      ExecutionRoleArn: !Ref MigrationExecutionRole
+      ContainerDefinitions:
+        - Name: migrate
+          Image: !If [HasMigrationImage, !Ref MigrationImage, !Ref Image]
+          Essential: true
+          Command: [migrate]
+          Environment:
+            - {Name: LEDGER_REGISTRY_BUCKET, Value: !Ref RegistrationBucketName}
+            - {Name: LEDGER_REGISTRY_NAMESPACE, Value: !Ref 'AWS::StackName'}
+            - {Name: LEDGER_RUNTIME_ROLE, Value: !Ref RuntimeDatabaseRole}
+            - {Name: LEDGER_FEED_ID, Value: !If [HasFeedId, !Ref FeedId, !Ref PotId]}
+            - {Name: LEDGER_ACCOUNT_ID, Value: !Sub 'github:${InstallationId}'}
+            - {Name: LEDGER_SOURCE_ID, Value: !Sub 'github:${RepositoryId}'}
+          Secrets:
+            - {Name: DATABASE_URL, ValueFrom: !Ref MigrationDsnSecret}
+            - {Name: LEDGER_PAYLOAD_KEYRING, ValueFrom: !Ref PayloadKeyringSecret}
+            - {Name: LEDGER_DB_CA_PEM, ValueFrom: !Ref RdsCaSecret}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !If [HasMigrationLogs, !Ref MigrationLogGroup, !Ref LogGroup], awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: migration}
+  Receiver:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      RuntimePlatform: {CpuArchitecture: !Ref Architecture, OperatingSystemFamily: LINUX}
+      Cpu: '256'
+      Memory: '512'
+      ExecutionRoleArn: !Ref ApiExecutionRole
+      TaskRoleArn: !GetAtt ReceiverRole.Arn
+      ContainerDefinitions:
+        - Name: ledger
+          Image: !Ref Image
+          Essential: true
+          PortMappings: [{ContainerPort: 8443, Protocol: tcp}]
+          Environment:
+            - {Name: LEDGER_REGISTRY_BUCKET, Value: !Ref RegistrationBucketName}
+            - {Name: LEDGER_REGISTRY_NAMESPACE, Value: !Ref 'AWS::StackName'}
+            - {Name: LEDGER_QUEUE_URL, Value: !Ref OrderedIngress}
+            - {Name: LEDGER_READER_AUTH, Value: !Ref ReaderAuth}
+            - !If [UseOverflow, {Name: LEDGER_OVERFLOW_BUCKET, Value: !Ref OverflowBodies}, !Ref 'AWS::NoValue']
+            - {Name: LEDGER_FEED_ID, Value: !If [HasFeedId, !Ref FeedId, !Ref PotId]}
+            - {Name: LEDGER_ACCOUNT_ID, Value: !Sub 'github:${InstallationId}'}
+            - {Name: LEDGER_SOURCE_ID, Value: !Sub 'github:${RepositoryId}'}
+          Secrets:
+            - {Name: DATABASE_URL, ValueFrom: !Ref RuntimeDsnSecret}
+            - {Name: LEDGER_PAYLOAD_KEYRING, ValueFrom: !Ref PayloadKeyringSecret}
+            - {Name: LEDGER_DB_CA_PEM, ValueFrom: !Ref RdsCaSecret}
+            - {Name: GITHUB_WEBHOOK_SECRET, ValueFrom: !Ref WebhookSecret}
+            - !If [PilotReader, {Name: LEDGER_READ_TOKEN, ValueFrom: !Ref ReadTokenSecret}, !Ref 'AWS::NoValue']
+            - {Name: LEDGER_TLS_CERT_PEM, ValueFrom: !Ref TargetCertificateSecret}
+            - {Name: LEDGER_TLS_KEY_PEM, ValueFrom: !Ref TargetKeySecret}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !Ref LogGroup, awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: api}
+  Collector:
+    Type: AWS::ECS::TaskDefinition
+    Condition: Collect
+    Properties:
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      RuntimePlatform: {CpuArchitecture: !Ref Architecture, OperatingSystemFamily: LINUX}
+      Cpu: '256'
+      Memory: '512'
+      ExecutionRoleArn: !If [HasCollectorRole, !Ref CollectorExecutionRole, !Ref ApiExecutionRole]
+      TaskRoleArn: !GetAtt RecoverySendRole.Arn
+      ContainerDefinitions:
+        - Name: collector
+          Image: !Ref Image
+          Essential: true
+          Command: [recover]
+          Environment:
+            - {Name: LEDGER_REGISTRY_BUCKET, Value: !Ref RegistrationBucketName}
+            - {Name: LEDGER_REGISTRY_NAMESPACE, Value: !Ref 'AWS::StackName'}
+            - {Name: LEDGER_FEED_ID, Value: !If [HasFeedId, !Ref FeedId, !Ref PotId]}
+            - {Name: LEDGER_ACCOUNT_ID, Value: !Sub 'github:${InstallationId}'}
+            - {Name: LEDGER_SOURCE_ID, Value: !Sub 'github:${RepositoryId}'}
+            - {Name: LEDGER_QUEUE_URL, Value: !Ref OrderedIngress}
+            - {Name: GITHUB_APP_ID, Value: !Ref GitHubAppId}
+          Secrets:
+            - {Name: DATABASE_URL, ValueFrom: !Ref RuntimeDsnSecret}
+            - {Name: LEDGER_DB_CA_PEM, ValueFrom: !Ref RdsCaSecret}
+            - {Name: GITHUB_APP_PRIVATE_KEY, ValueFrom: !Ref GitHubAppKeySecret}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options: {awslogs-group: !If [HasCollectorLogs, !Ref CollectorLogGroup, !Ref LogGroup], awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: collector}
+  ApiService:
+    Type: AWS::ECS::Service
+    Condition: Serve
+    Properties:
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      DesiredCount: !If [Paused, 0, 1]
+      TaskDefinition: !Ref Receiver
+      HealthCheckGracePeriodSeconds: !If [HasTargetGroup, 60, !Ref 'AWS::NoValue']
+      DeploymentConfiguration:
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      LoadBalancers: !If
+        - HasTargetGroup
+        - [{ContainerName: ledger, ContainerPort: 8443, TargetGroupArn: !Ref TargetGroup}]
+        - !Ref 'AWS::NoValue'
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref PrivateSubnets
+          SecurityGroups: [!Ref TaskSecurityGroup]
+
+  OverflowBodies:
+    Type: AWS::S3::Bucket
+    Condition: UseOverflow
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      OwnershipControls: {Rules: [{ObjectOwnership: BucketOwnerEnforced}]}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration: [{ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}}]
+      LifecycleConfiguration:
+        Rules: [{Id: expire-overflow, Status: Enabled, Prefix: overflow/v1/, ExpirationInDays: 21}]
+  OverflowTls:
+    Type: AWS::S3::BucketPolicy
+    Condition: UseOverflow
+    Properties:
+      Bucket: !Ref OverflowBodies
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource: [!GetAtt OverflowBodies.Arn, !Sub '${OverflowBodies.Arn}/*']
+            Condition: {Bool: {'aws:SecureTransport': 'false'}}
+  DeadLetters:
+    Condition: KeepStandard
+    Type: AWS::SQS::Queue
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+  IngressQueue:
+    Condition: KeepStandard
+    Type: AWS::SQS::Queue
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      SqsManagedSseEnabled: true
+      VisibilityTimeout: 420
+      MaximumMessageSize: 1048576
+      MessageRetentionPeriod: 345600
+      RedrivePolicy: {deadLetterTargetArn: !GetAtt DeadLetters.Arn, maxReceiveCount: 5}
+  OrderedIngress:
+    Type: AWS::SQS::Queue
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      QueueName: !Sub '${AWS::StackName}-events.fifo'
+      FifoQueue: true
+      SqsManagedSseEnabled: true
+      VisibilityTimeout: 420
+      MaximumMessageSize: 1048576
+      MessageRetentionPeriod: 345600
+  Quarantine:
+    Type: AWS::SQS::Queue
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      QueueName: !Sub '${AWS::StackName}-quarantine.fifo'
+      FifoQueue: true
+      SqsManagedSseEnabled: true
+      MaximumMessageSize: 1048576
+      MessageRetentionPeriod: 1209600
+  RecoverySendRole:
+    Type: AWS::IAM::Role
+    Condition: Collect
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Policies:
+        - PolicyName: queue-access-check
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: 's3:GetObject', Resource: !Sub 'arn:${AWS::Partition}:s3:::${RegistrationBucketName}/registrations/v1/${AWS::StackName}/*'}
+              - {Effect: Allow, Action: 'sqs:SendMessage', Resource: !GetAtt OrderedIngress.Arn}
+  ReceiverRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: ecs-tasks.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      Policies:
+        - PolicyName: send-delivery
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - {Effect: Allow, Action: 's3:GetObject', Resource: !Sub 'arn:${AWS::Partition}:s3:::${RegistrationBucketName}/registrations/v1/${AWS::StackName}/*'}
+              - {Effect: Allow, Action: ['sqs:SendMessage', 'sqs:GetQueueAttributes'], Resource: !GetAtt OrderedIngress.Arn}
+              - !If [UseOverflow, {Effect: Allow, Action: 's3:PutObject', Resource: !Sub '${OverflowBodies.Arn}/overflow/v1/*'}, !Ref 'AWS::NoValue']
+  WriterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}]
+      ManagedPolicyArns: [!Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole']
+      Policies:
+        - PolicyName: persist-delivery
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ['sqs:ReceiveMessage', 'sqs:DeleteMessage', 'sqs:GetQueueAttributes']
+                Resource: !GetAtt OrderedIngress.Arn
+              - !If [UseOverflow, {Effect: Allow, Action: 's3:GetObject', Resource: !Sub '${OverflowBodies.Arn}/overflow/v1/*'}, !Ref 'AWS::NoValue']
+              - Effect: Allow
+                Action: 'secretsmanager:GetSecretValue'
+                Resource:
+                  - !Select [0, !Split [':dsn::', !Ref RuntimeDsnSecret]]
+                  - !Select [0, !Split [':ca::', !Ref RdsCaSecret]]
+                  - !Ref PayloadKeyringSecret
+  WriterLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+  Writer:
+    Type: AWS::Lambda::Function
+    Properties:
+      PackageType: Image
+      Architectures: [!If [IsArm, arm64, x86_64]]
+      Code: {ImageUri: !Ref Image}
+      ImageConfig:
+        EntryPoint: [/opt/ledger/bin/python, -m, awslambdaric]
+        Command: [event_ledger.writer.handler]
+        WorkingDirectory: /app
+      Role: !GetAtt WriterRole.Arn
+      Timeout: 60
+      MemorySize: 512
+      LoggingConfig: {LogGroup: !Ref WriterLogGroup}
+      VpcConfig:
+        SubnetIds: !Ref PrivateSubnets
+        SecurityGroupIds: [!If [HasWorkerGroup, !Ref WorkerSecurityGroup, !Ref TaskSecurityGroup]]
+      Environment:
+        Variables:
+          LEDGER_DB_SECRET_ARN: !Select [0, !Split [':dsn::', !Ref RuntimeDsnSecret]]
+          LEDGER_CA_SECRET_ARN: !Select [0, !Split [':ca::', !Ref RdsCaSecret]]
+          LEDGER_PAYLOAD_KEYRING_ARN: !Ref PayloadKeyringSecret
+          PGSSLMODE: verify-full
+          LEDGER_OVERFLOW_BUCKET: !If [UseOverflow, !Ref OverflowBodies, !Ref 'AWS::NoValue']
+  WriterSubscription:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      Enabled: !If [Running, true, false]
+      EventSourceArn: !GetAtt OrderedIngress.Arn
+      FunctionName: !Ref Writer
+      BatchSize: 5
+      FunctionResponseTypes: [ReportBatchItemFailures]
+      ScalingConfig: {MaximumConcurrency: 4}
+  OrderedBacklogAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Ordered ingestion is delayed. Inspect the oldest failing group before ingress retention expires.
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions: [{Name: QueueName, Value: !GetAtt OrderedIngress.QueueName}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 300
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  DeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{Name: QueueName, Value: !GetAtt Quarantine.QueueName}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  RecoveryRole:
+    Type: AWS::IAM::Role
+    Condition: RunCollector
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{Effect: Allow, Principal: {Service: [scheduler.amazonaws.com, events.amazonaws.com]}, Action: 'sts:AssumeRole'}]
+      Policies:
+        - PolicyName: launch-recovery
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ecs:RunTask
+                Resource: !Ref Collector
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !If [HasClusterArn, !Ref Cluster, !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/${Cluster}']
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: [!If [HasCollectorRole, !Ref CollectorExecutionRole, !Ref ApiExecutionRole], !GetAtt RecoverySendRole.Arn]
+                Condition: {StringEquals: {iam:PassedToService: ecs-tasks.amazonaws.com}}
+  SafetySchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: RunCollector
+    Properties:
+      State: !If [Paused, DISABLED, ENABLED]
+      ScheduleExpression: !If [Hourly, 'rate(1 hour)', !Sub 'rate(${RecoveryHours} hours)']
+      FlexibleTimeWindow: {Mode: 'OFF'}
+      Target:
+        Arn: !If [HasClusterArn, !Ref Cluster, !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/${Cluster}']
+        RoleArn: !GetAtt RecoveryRole.Arn
+        RetryPolicy: {MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 2}
+        EcsParameters:
+          TaskDefinitionArn: !Ref Collector
+          LaunchType: FARGATE
+          NetworkConfiguration:
+            AwsvpcConfiguration:
+              AssignPublicIp: DISABLED
+              Subnets: !Ref PrivateSubnets
+              SecurityGroups: [!If [HasWorkerGroup, !Ref WorkerSecurityGroup, !Ref TaskSecurityGroup]]
+  EnqueueErrors:
+    Type: AWS::Logs::MetricFilter
+    Condition: RunCollector
+    Properties:
+      LogGroupName: !Ref LogGroup
+      FilterPattern: '"ledger_enqueue_failed"'
+      MetricTransformations:
+        - {MetricNamespace: EventLedger, MetricName: !Sub '${AWS::StackName}-enqueue-errors', MetricValue: '1'}
+  ReceiverErrors:
+    Type: AWS::CloudWatch::Alarm
+    Condition: RunCollector
+    Properties:
+      Namespace: EventLedger
+      MetricName: !Sub '${AWS::StackName}-enqueue-errors'
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  ReceiverUnavailable:
+    Type: AWS::CloudWatch::Alarm
+    Condition: MonitorTarget
+    Properties:
+      Namespace: AWS/ApplicationELB
+      MetricName: HealthyHostCount
+      Dimensions:
+        - {Name: LoadBalancer, Value: !Ref LoadBalancerFullName}
+        - {Name: TargetGroup, Value: !Select [5, !Split [':', !Ref TargetGroup]]}
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+  TargetErrors:
+    Type: AWS::CloudWatch::Alarm
+    Condition: MonitorTarget
+    Properties:
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - {Name: LoadBalancer, Value: !Ref LoadBalancerFullName}
+        - {Name: TargetGroup, Value: !Select [5, !Split [':', !Ref TargetGroup]]}
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  RecoveryOnIncident:
+    Type: AWS::Events::Rule
+    Condition: RunCollector
+    Properties:
+      State: !If [Paused, DISABLED, ENABLED]
+      EventPattern:
+        source: [aws.cloudwatch]
+        detail-type: [CloudWatch Alarm State Change]
+        detail:
+          alarmName:
+            - !Ref ReceiverErrors
+            - !If [MonitorTarget, !Ref ReceiverUnavailable, !Ref 'AWS::NoValue']
+            - !If [MonitorTarget, !Ref TargetErrors, !Ref 'AWS::NoValue']
+            - !If [HasExternalAlarm, !Ref ExternalReceiverAlarmName, !Ref 'AWS::NoValue']
+          $or:
+            - {state: {value: [ALARM]}}
+            - {state: {value: [OK]}, previousState: {value: [ALARM]}}
+      Targets:
+        - Id: recover
+          Arn: !If [HasClusterArn, !Ref Cluster, !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/${Cluster}']
+          RoleArn: !GetAtt RecoveryRole.Arn
+          RetryPolicy: {MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 2}
+          EcsParameters:
+            TaskDefinitionArn: !Ref Collector
+            LaunchType: FARGATE
+            NetworkConfiguration:
+              AwsVpcConfiguration:
+                AssignPublicIp: DISABLED
+                Subnets: !Ref PrivateSubnets
+                SecurityGroups: [!If [HasWorkerGroup, !Ref WorkerSecurityGroup, !Ref TaskSecurityGroup]]
+  RecoverOnReceiverCrash:
+    Type: AWS::Events::Rule
+    Condition: RunCollector
+    Properties:
+      State: !If [Paused, DISABLED, ENABLED]
+      EventPattern:
+        source: [aws.ecs]
+        detail-type: [ECS Task State Change]
+        detail:
+          clusterArn: [!If [HasClusterArn, !Ref Cluster, !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/${Cluster}']]
+          group: [!Sub 'service:${ApiService.Name}']
+          lastStatus: [STOPPED]
+          stopCode: [EssentialContainerExited, TaskFailedToStart]
+      Targets:
+        - Id: recover
+          Arn: !If [HasClusterArn, !Ref Cluster, !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/${Cluster}']
+          RoleArn: !GetAtt RecoveryRole.Arn
+          RetryPolicy: {MaximumEventAgeInSeconds: 3600, MaximumRetryAttempts: 2}
+          EcsParameters:
+            TaskDefinitionArn: !Ref Collector
+            LaunchType: FARGATE
+            NetworkConfiguration:
+              AwsVpcConfiguration:
+                AssignPublicIp: DISABLED
+                Subnets: !Ref PrivateSubnets
+                SecurityGroups: [!If [HasWorkerGroup, !Ref WorkerSecurityGroup, !Ref TaskSecurityGroup]]
+
+  RecoverySuccessMetric:
+    Type: AWS::Logs::MetricFilter
+    Condition: RunCollector
+    Properties:
+      LogGroupName: !If [HasCollectorLogs, !Ref CollectorLogGroup, !Ref LogGroup]
+      FilterPattern: '"ledger_recovery_succeeded"'
+      MetricTransformations:
+        - {MetricNamespace: EventLedger, MetricName: !Sub '${AWS::StackName}-recovery-success', MetricValue: '1'}
+  RecoveryStale:
+    Type: AWS::CloudWatch::Alarm
+    Condition: RunCollector
+    Properties:
+      Namespace: EventLedger
+      MetricName: !Sub '${AWS::StackName}-recovery-success'
+      Statistic: Sum
+      Period: 86400
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+
+Outputs:
+  MigrationTaskDefinition: {Value: !Ref Migration}
+  ApiTaskDefinition: {Value: !Ref Receiver}
+  Service: {Condition: Serve, Value: !Ref ApiService}
+  CollectorTaskDefinition: {Condition: Collect, Value: !Ref Collector}
+  LegacyQueueUrl: {Condition: KeepStandard, Value: !Ref IngressQueue}
+  QueueUrl: {Value: !Ref OrderedIngress}
+  QuarantineQueueUrl: {Value: !Ref Quarantine}
+  WriterFunction: {Value: !Ref Writer}
+  RecoverySchedule: {Condition: RunCollector, Value: !Ref SafetySchedule}

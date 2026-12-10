@@ -9,7 +9,18 @@ silently migrate an existing repository entity.
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from urllib.parse import urlparse
+
+
+def github_repository_entity(full_name: str) -> str:
+    """Repository key used by the GitHub source-history backfill."""
+    return "repo:" + re.sub(r"[^a-z0-9]+", "-", full_name.lower()).strip("-")
+
+
+def github_scope_name(scope: str) -> str | None:
+    match = re.fullmatch(r"(?:repo:)?github\.com/([a-z0-9_.-]+/[a-z0-9_.-]+)", scope)
+    return match[1] if match else None
 
 
 def normalize_repo_ref(value: str) -> str | None:

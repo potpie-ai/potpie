@@ -147,14 +147,16 @@ members = [
     "potpie/integrations",
     "potpie/parsing",
 ]
-exclude = ["scripts/packaging/falkordblite"]
+exclude = ["scripts/packaging/falkordblite", "services/event-ledger"]
 
 [tool.uv.sources]
+potpie-event-ledger = { path = "services/event-ledger", editable = true }
 potpie-context-engine = { workspace = true, editable = true }
 potpie-parsing = { workspace = true }
 
 [dependency-groups]
 dev = [
+    "potpie-event-ledger",
     "black>=26.3.1",
     "isort>=7.0.0",
     "pre-commit>=4.3.0",

@@ -19,6 +19,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 
+from potpie_context_engine.core.repository_identity import (
+    github_repository_entity,
+    github_scope_name,
+)
 from potpie_context_engine.application.readers._common import (
     EXCLUDE_KNOWLEDGE_SUBGRAPH,
     ReadRequest,
@@ -335,6 +339,8 @@ def _timeline_anchor_keys(scope: Mapping[str, str]) -> list[str]:
     repo = scope.get("repo")
     if repo:
         keys.append(repo if repo.startswith("repo:") else f"repo:{repo}")
+        if full_name := github_scope_name(repo):
+            keys.append(github_repository_entity(full_name))
     service = scope.get("service")
     if service:
         keys.append(service if service.startswith("service:") else f"service:{service}")
