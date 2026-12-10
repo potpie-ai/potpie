@@ -552,6 +552,7 @@ def _git_checkout(path: Path, remote: str) -> Path:
         "changed origin",
         "changed twice",
         "changed twice, then moved",
+        "changed twice, then moved, latest also registered",
     ],
 )
 def test_a_repository_removed_from_the_pot_hides_what_was_written_from_it(
@@ -605,6 +606,12 @@ def test_a_repository_removed_from_the_pot_hides_what_was_written_from_it(
         return {key for key in ("service:ledger", "service:audit") if key in read}
 
     assert shown() == {"service:ledger", "service:audit"}
+    if registered.endswith("latest also registered"):
+        # Another source names the checkout's latest remote: removing the
+        # checkout hides only what that source does not still show.
+        pots_service.add_source(
+            pot_id=pot.pot_id, kind="repo", location="https://github.com/acme/latest"
+        )
     pots_service.remove_source(pot_id=pot.pot_id, source_id=source.source_id)
     assert shown() == set()
     # Added back where the repository now is: by its remote once the
@@ -614,7 +621,7 @@ def test_a_repository_removed_from_the_pot_hides_what_was_written_from_it(
         if registered in ("remote", "checkout path", "changed twice")
         else remote
     )
-    if registered == "changed twice, then moved":
+    if registered.startswith("changed twice, then moved"):
         # Re-added from where the checkout now is: its earlier names are
         # found by the remote the two share.
         readded = str(Path(location).rename(tmp_path / "Moved"))

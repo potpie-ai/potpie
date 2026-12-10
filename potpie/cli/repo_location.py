@@ -25,7 +25,7 @@ def resolve_repo_location(location: str) -> str:
     if raw.lower() in (".", "current"):
         cwd = Path.cwd().resolve()
         remote = current_git_remote(cwd)
-        return remote or str(cwd)
+        return remote or checkout_root(cwd)
     if raw.startswith((".", "~")):
         return str(Path(raw).expanduser().resolve(strict=False))
     return raw
@@ -47,13 +47,28 @@ def repo_identity_key(value: str) -> str | None:
 
 
 def current_repo_identity(cwd: Path) -> str | None:
-    remote = current_git_remote(cwd)
-    if remote:
-        return remote
+    return current_git_remote(cwd) or checkout_root(cwd)
+
+
+def checkout_root(cwd: Path) -> str:
+    """The root of the git checkout at ``cwd``, or ``cwd`` outside one: what a
+    checkout with no remote is known by, from any directory inside it."""
+
+    top = run_git_probe(["rev-parse", "--show-toplevel"], cwd=cwd, timeout=2)
     try:
-        return str(cwd.resolve())
+        return str(Path(top.strip() if top else cwd).resolve())
     except OSError:
         return str(cwd)
+
+
+def legacy_path_origin_key(cwd: Path) -> str | None:
+    """The key earlier releases gave a checkout whose origin is a path on this
+    machine: the origin text, normalized. Defaults saved under it still apply."""
+
+    remote = run_git_probe(["remote", "get-url", "origin"], cwd=cwd, timeout=2)
+    if not remote or not is_local_path_remote(remote.strip()):
+        return None
+    return normalize_repo_ref(remote)
 
 
 def current_git_remote(cwd: Path) -> str | None:
@@ -138,7 +153,9 @@ def document_source_ref(source: Path, parsed_sha256: str | None) -> str | None:
 
 
 __all__ = [
+    "checkout_root",
     "current_git_remote",
+    "legacy_path_origin_key",
     "current_repo_identity",
     "document_source_ref",
     "normalize_repo_ref",

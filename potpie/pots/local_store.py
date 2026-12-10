@@ -59,6 +59,17 @@ def _repositories_of(row: dict[str, Any]) -> set[str]:
     return {name for name in names if isinstance(name, str) and name}
 
 
+def _removal(record: Any) -> dict[str, set[str]]:
+    """A saved removal: every name the source had, and those it hid. An
+    earlier draft saved only the hidden names, as a list."""
+    if isinstance(record, dict):
+        return {
+            "names": set(record.get("names", ())),
+            "hidden": set(record.get("hidden", ())),
+        }
+    return {"names": set(record or ()), "hidden": set(record or ())}
+
+
 def _set_hidden(
     state: dict[str, Any], pot_id: str, repos: set[str], *, hidden: bool
 ) -> None:
@@ -221,8 +232,10 @@ class LocalPotStore:
                 names = _repositories_of(row)
                 earlier: set[str] = set()
                 for where in list(removed):
-                    if where == location or names & set(removed[where]):
-                        earlier |= set(removed.pop(where))
+                    record = _removal(removed[where])
+                    if where == location or names & record["names"]:
+                        del removed[where]
+                        earlier |= record["names"] | record["hidden"]
                 if earlier:
                     row["written"] = sorted(earlier)
                 legacy = normalize_repo_ref(location)
@@ -280,16 +293,21 @@ class LocalPotStore:
                 still_named = set().union(
                     *(_repositories_of(r) for r in kept if r.get("kind") == "repo")
                 )
-                hidden = _repositories_of(removed) - still_named
+                names = _repositories_of(removed)
+                hidden = names - still_named
                 _set_hidden(state, pot_id, hidden, hidden=True)
-                # Remembered by location, so adding it back shows all of it.
-                if hidden:
+                # Remembered by location with every name the source had, not
+                # only those it hid: a checkout that moved is matched by one
+                # of them even when another source still shows it.
+                if names:
                     removed_here = state.setdefault("removed_repositories", {})
                     by_location = removed_here.setdefault(pot_id, {})
                     location = str(removed.get("location") or "")
-                    by_location[location] = sorted(
-                        {*by_location.get(location, ()), *hidden}
-                    )
+                    before = _removal(by_location.get(location))
+                    by_location[location] = {
+                        "names": sorted(before["names"] | names),
+                        "hidden": sorted(before["hidden"] | hidden),
+                    }
 
     def note_repository_written(self, *, pot_id: str, repo: str) -> None:
         """Remember that a write into the pot recorded ``repo``, on each of the

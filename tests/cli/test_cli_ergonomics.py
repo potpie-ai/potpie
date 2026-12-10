@@ -203,9 +203,30 @@ def test_a_checkout_with_a_path_origin_routes_to_the_pot_it_was_registered_to(
         assert result.exit_code == 0, result.output
 
     for checkout, pot in ((first, "p1"), (second, "p2")):
-        monkeypatch.chdir(checkout)
-        identity = _common.current_repo_identity_for_cli()
-        assert pots_service.repo_defaults.get(identity) == pot, identity
+        # From any directory inside the checkout, not only its root.
+        nested = checkout / "src" / "deep"
+        nested.mkdir(parents=True)
+        for where in (checkout, nested):
+            monkeypatch.chdir(where)
+            identity = _common.current_repo_identity_for_cli()
+            assert pots_service.repo_defaults.get(identity) == pot, (where, identity)
+
+
+def test_a_default_saved_under_a_path_origins_old_key_still_routes(
+    monkeypatch, tmp_path
+) -> None:
+    """Earlier releases keyed a checkout with a path origin by the origin's
+    text; a default saved that way keeps routing writes from the checkout
+    until one is saved under its own path."""
+    checkout = _checkout_with_origin(tmp_path / "shop", "/srv/git/Shop.git")
+    pots_service = _Pots([_Pot("p1", "shop", False)], {}, active=None)
+    pots_service.repo_defaults["srv/git/shop"] = "p1"
+    _common.set_runtime(_Host(pots_service))
+    monkeypatch.chdir(checkout)
+
+    assert _common.current_repo_identity_for_cli() == "srv/git/shop"
+    pots_service.repo_defaults[str(checkout)] = "p1"
+    assert _common.current_repo_identity_for_cli() == str(checkout)
 
 
 def test_source_add_non_repo_kind_keeps_location_verbatim() -> None:

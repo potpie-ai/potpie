@@ -1793,7 +1793,37 @@ def _current_repo_identity() -> str | None:
         cwd = Path.cwd().resolve()
     except OSError:
         return None
-    return _current_git_remote(cwd) or str(cwd)
+    remote = _current_git_remote(cwd)
+    if remote:
+        return remote
+    from potpie.cli.repo_location import checkout_root, legacy_path_origin_key
+
+    root = checkout_root(cwd)
+    # A checkout with a path origin was known by that origin's text before;
+    # a default or source saved under it still routes here until one is saved
+    # under the checkout's own path.
+    legacy = legacy_path_origin_key(cwd)
+    if legacy and not _repo_identity_known(root) and _repo_identity_known(legacy):
+        return legacy
+    return root
+
+
+def _repo_identity_known(key: str) -> bool:
+    """Whether a default or a registered repo source names ``key`` locally."""
+
+    try:
+        directory = pot_directory()
+    except Exception:  # noqa: BLE001 - no directory, nothing is known
+        return False
+    if _safe_call(lambda: directory.repo_default(repo=key), None):
+        return True
+    rows = _safe_call(directory.list_repo_sources, []) or []
+    return any(
+        repo_identity_key(ref) == key
+        for row in rows
+        for ref in (getattr(row, "location", None), getattr(row, "name", None))
+        if ref
+    )
 
 
 def repo_default_pot_id(host: Any, repo_identity: str | None) -> str | None:
