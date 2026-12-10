@@ -152,16 +152,6 @@ exclude = ["scripts/packaging/falkordblite"]
 [tool.uv.sources]
 potpie-context-engine = { workspace = true, editable = true }
 potpie-parsing = { workspace = true }
-# The embedder runs on CPU unless CONTEXT_ENGINE_EMBEDDING_DEVICE says otherwise,
-# so the lock skips the ~3 GB of CUDA wheels PyPI's Linux torch pulls in. macOS
-# torch on PyPI is already CPU-only. GPU users install CUDA torch themselves; see
-# docs/getting-started/installation.md.
-torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" }]
-
-[[tool.uv.index]]
-name = "pytorch-cpu"
-url = "https://download.pytorch.org/whl/cpu"
-explicit = true
 
 [dependency-groups]
 dev = [

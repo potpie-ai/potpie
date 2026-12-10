@@ -60,9 +60,7 @@ potpie status
 The base package is the complete local product (CLI, daemon, local graph
 backend). Semantic search with sentence-transformers is the optional
 `embeddings` extra (`uv tool install 'potpie[embeddings]'`); without it, setup
-falls back to the bundled hashing embedder. See
-[Semantic embeddings](../getting-started/installation.md#semantic-embeddings)
-for CPU-only torch and GPU setup.
+falls back to the bundled hashing embedder.
 
 For development in this checkout, use `make cli-install`. It builds the
 graph-explorer UI, stops any old daemon, and installs the editable CLI. Do not use

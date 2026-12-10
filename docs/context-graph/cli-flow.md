@@ -935,7 +935,6 @@ through services and capability ports.
 | `CONTEXT_ENGINE_LADYBUG_PATH` / `LADYBUG_PATH` | Ladybug database path (first wins); default `<home>/context_graph/ladybug.db` |
 | `CONTEXT_ENGINE_HOST_MODE` | `daemon` (default) \| `in_process` |
 | `CONTEXT_ENGINE_EMBEDDER` | `none` disables the bundled local embedder |
-| `CONTEXT_ENGINE_EMBEDDING_DEVICE` | torch device for sentence-transformers: `cpu` (default) \| `auto` (CUDA or MPS when available) \| a device name such as `cuda:1`; overrides the `embedding_device` config key |
 | `CONTEXT_ENGINE_RESOURCE_INDEX` | resource retrieval index profile: `qdrant_hybrid` (default) \| `sqlite_fts` \| `none`; overrides the `resource_index` config key |
 | `CONTEXT_ENGINE_QDRANT_URL` | Qdrant HTTP service URL; unset uses embedded Qdrant Edge |
 | `CONTEXT_ENGINE_QDRANT_API_KEY` | optional API key for the Qdrant service |

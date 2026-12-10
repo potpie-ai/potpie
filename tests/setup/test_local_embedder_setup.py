@@ -32,7 +32,6 @@ def _clear_embedding_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "CONTEXT_ENGINE_EMBEDDING_MODEL",
         "CONTEXT_ENGINE_EMBEDDING_CACHE",
         "CONTEXT_ENGINE_EMBEDDING_DIMENSIONS",
-        "CONTEXT_ENGINE_EMBEDDING_DEVICE",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -74,49 +73,6 @@ def test_build_embedder_reads_setup_sentence_transformer_config(
     assert isinstance(embedder, SentenceTransformerEmbedder)
     assert embedder.model_name == "all-MiniLM-L6-v2"
     assert embedder.cache_folder == str(cache)
-
-
-@pytest.mark.parametrize(
-    ("env", "config", "expected"),
-    [
-        (None, None, "cpu"),
-        # sentence-transformers picks CUDA, then MPS, then CPU for None.
-        (None, "auto", None),
-        ("CUDA:1", "auto", "cuda:1"),
-    ],
-    ids=["default-cpu", "config-auto", "env-wins"],
-)
-def test_embedding_device_reaches_the_model(
-    tmp_path,
-    monkeypatch: pytest.MonkeyPatch,
-    env: str | None,
-    config: str | None,
-    expected: str | None,
-) -> None:
-    settings = {"embedder": "sentence-transformers"}
-    if config is not None:
-        settings["embedding_device"] = config
-    (tmp_path / "config.json").write_text(json.dumps(settings), encoding="utf-8")
-    monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
-    _clear_embedding_env(monkeypatch)
-    if env is not None:
-        monkeypatch.setenv("CONTEXT_ENGINE_EMBEDDING_DEVICE", env)
-    monkeypatch.setattr(
-        local_embedder, "_sentence_transformers_installed", lambda: True
-    )
-    loaded: dict[str, object] = {}
-
-    class _FakeSentenceTransformer:
-        def __init__(self, model_name: str, **kwargs: object) -> None:
-            loaded.update(kwargs)
-
-    fake_module = types.ModuleType("sentence_transformers")
-    fake_module.SentenceTransformer = _FakeSentenceTransformer
-    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_module)
-
-    local_embedder.build_embedder()._get_model()
-
-    assert loaded["device"] == expected
 
 
 @pytest.mark.parametrize(

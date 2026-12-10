@@ -37,7 +37,6 @@ KNOWN_CONFIG_KEYS: tuple[str, ...] = (
     "embedder",
     "embedding_model",
     "embedding_cache",
-    "embedding_device",
     "ledger.binding",
     "ledger.org",
     "ledger.url",

@@ -82,49 +82,6 @@ potpie daemon restart
 `CONTEXT_ENGINE_RESOURCE_INDEX=sqlite_fts` is the equivalent environment
 override and takes precedence over the config key.
 
-## Semantic embeddings
-
-The `embeddings` extra adds sentence-transformers and the small
-`all-MiniLM-L6-v2` model, which runs on the CPU by default. On Linux, PyPI's
-torch build includes about 3 GB of CUDA libraries that the CPU does not use.
-Install the CPU-only torch build to skip them:
-
-```bash
-uv tool install 'potpie[embeddings]' \
-  --index https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match
-```
-
-or:
-
-```bash
-python3 -m pip install --user 'potpie[embeddings]' \
-  --extra-index-url https://download.pytorch.org/whl/cpu
-```
-
-### Run embeddings on a GPU
-
-A GPU speeds up large indexing runs. Single searches are already fast on the CPU.
-
-1. Install a torch build for your GPU:
-   - On Linux with an NVIDIA GPU, install from PyPI without the CPU index:
-     `uv tool install 'potpie[embeddings]'`. PyPI's Linux torch targets CUDA 13.
-     For an older driver, pick a CUDA index from
-     [pytorch.org](https://pytorch.org/get-started/locally/), such as
-     `--index https://download.pytorch.org/whl/cu126 --index-strategy unsafe-best-match`.
-   - On Windows with an NVIDIA GPU, add
-     `--index https://download.pytorch.org/whl/cu130 --index-strategy unsafe-best-match`.
-   - On Apple Silicon, the default install already supports the GPU (MPS).
-2. Tell Potpie to use the GPU, then restart the daemon:
-
-   ```bash
-   potpie config set embedding_device auto
-   potpie daemon restart
-   ```
-
-`auto` uses CUDA or MPS when torch finds one and the CPU otherwise. A torch
-device name such as `cuda:1` selects one GPU. The
-`CONTEXT_ENGINE_EMBEDDING_DEVICE` environment variable overrides the config key.
-
 ## Linux ARM64
 
 Linux ARM64 and x86_64 use the upstream `falkordblite` distribution, version
