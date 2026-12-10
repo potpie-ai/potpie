@@ -506,9 +506,6 @@ def get_engine_client(explicit_pot: str | None = None, *, runtime: Any | None = 
     from potpie.runtime.local_engine import build_local_resource_manager
 
     selector = _context_selector(explicit_pot)
-    # The repository this checkout comes from, even when --pot names the
-    # pot: the local host records it as the source of what is written.
-    repository = _current_remote_repo_key()
     mode = os.getenv("CONTEXT_ENGINE_HOST_MODE", "daemon").strip().lower()
     if mode != "in_process":
         from potpie.config.local_paths import (
@@ -536,7 +533,6 @@ def get_engine_client(explicit_pot: str | None = None, *, runtime: Any | None = 
             connection.discovery.instance_id,
             selector.kind,
             selector.value,
-            repository,
         )
         client = _state.get("engine_daemon_client")
         if client is None or _state.get("engine_daemon_key") != key:
@@ -547,7 +543,6 @@ def get_engine_client(explicit_pot: str | None = None, *, runtime: Any | None = 
                     bearer_token=connection.bearer_token,
                 ),
                 expected_instance_id=connection.discovery.instance_id,
-                repository=repository,
             )
             handshake = _run_engine_awaitable(client.handshake())
             if not getattr(handshake, "ok", False):
@@ -593,7 +588,6 @@ def get_engine_client(explicit_pot: str | None = None, *, runtime: Any | None = 
     )
     return LocalEngineClient(
         selector=selector,
-        repository=repository,
         authentication={"kind": "local_cli"},
         resource_manager=manager,
         coordinator=coordinator,
@@ -1793,55 +1787,7 @@ def _current_repo_identity() -> str | None:
         cwd = Path.cwd().resolve()
     except OSError:
         return None
-    remote = _current_git_remote(cwd)
-    if remote:
-        return remote
-    from potpie.cli.repo_location import checkout_root, legacy_origin_keys
-
-    root = checkout_root(cwd)
-    if current_origin() == MANAGED_ORIGIN:
-        return root
-    # A checkout with a path origin was keyed by that origin's text before,
-    # and that key cannot say which checkout it meant (normalization folds
-    # distinct origins). A default saved under the checkout's own path
-    # routes; state saved only under the old key is never followed: the CLI
-    # asks for a pot instead of guessing.
-    directory = _safe_call(pot_directory, None)
-    if directory is None:
-        return root
-    if _safe_call(lambda: directory.repo_default(repo=root), None):
-        return root
-    old = legacy_origin_keys(Path(root), cwd) - {root}
-    if old and _any_saved_under(directory, old):
-        fail(
-            code="ambiguous_pot",
-            message=(
-                "This checkout was linked to a pot before Potpie keyed checkouts "
-                "with a local origin by their own path, and that link cannot say "
-                "which checkout it was saved for."
-            ),
-            next_action=(
-                "link it once with 'potpie source add repo . --pot <id-or-name>', "
-                "or pick a pot with '--pot <id-or-name>'"
-            ),
-        )
-    return root
-
-
-def _any_saved_under(directory: Any, keys: set[str]) -> bool:
-    """Whether a default or a registered repo source names any of ``keys``."""
-
-    if any(
-        _safe_call(lambda k=key: directory.repo_default(repo=k), None) for key in keys
-    ):
-        return True
-    rows = _safe_call(directory.list_repo_sources, []) or []
-    return any(
-        repo_identity_key(ref) in keys
-        for row in rows
-        for ref in (getattr(row, "location", None), getattr(row, "name", None))
-        if ref
-    )
+    return _current_git_remote(cwd) or str(cwd)
 
 
 def repo_default_pot_id(host: Any, repo_identity: str | None) -> str | None:

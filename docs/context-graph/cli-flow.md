@@ -357,11 +357,12 @@ potpie source remove <id> [--pot <ref>]
   `unknown_source_kind`. `--default` is repo-only: passing it with another kind
   fails with `repo_default_not_applicable`.
 - **`source remove`** drops the registration — it does not purge documents or
-  graph claims (a source row is not a key into the resource store). A host that
-  records which source a write came from hides what it recorded as known from
-  the removed source on later reads; adding the source back shows it again.
-  `source add` and `source remove` are the supported way to choose which
-  sources a pot shows.
+  graph claims (a source row is not a key into the resource store). On a local
+  install that is all it does: local writes record no source. On a managed
+  host, whose writes record the source they came from, it also hides what the
+  host recorded as known from the removed source on later reads, and adding
+  the source back shows it again. `source add` and `source remove` are the
+  supported way to choose which sources a pot shows.
 
 ---
 

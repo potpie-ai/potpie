@@ -19,63 +19,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from potpie_context_engine.domain.git_probe import current_remote_repository
 from potpie.config.local_paths import default_home
 from potpie.config.local_state import local_json_transaction
-from potpie_context_engine.core.repository_identity import (
-    normalize_repo_ref,
-    repo_identity_key,
-)
+from potpie_context_engine.core.repository_identity import repo_identity_key
 
 
 def _empty_state() -> dict[str, Any]:
     return {"pots": {}, "active": None, "sources": {}, "repo_defaults": {}}
-
-
-def _repository_of(location: str) -> str | None:
-    """The repository a registered source names now, as writes record it.
-
-    A remote reference names it directly. A checkout path names the
-    checkout's git remote, which is what a write from inside it records; a
-    checkout with no remote, or a path for a remote, names nothing.
-    """
-    path = Path(location).expanduser()
-    if path.is_absolute():
-        # Never the path itself: a path key would not match what writes
-        # record, and would fold checkouts that differ only by case.
-        return current_remote_repository(path) if path.is_dir() else None
-    return normalize_repo_ref(location)
-
-
-def _repositories_of(row: dict[str, Any]) -> set[str]:
-    """Every repository a source row names: the one saved when it was
-    registered, and the one its checkout names now. A checkout that moved or
-    changed its remote still names what its earlier writes recorded."""
-    names = {
-        row.get("repository"),
-        _repository_of(str(row.get("location") or "")),
-        *row.get("written", ()),
-    }
-    return {name for name in names if isinstance(name, str) and name}
-
-
-def _removal(record: Any) -> dict[str, set[str]]:
-    """A saved removal: every name the source had, and those it hid. An
-    earlier draft saved only the hidden names, as a list."""
-    if isinstance(record, dict):
-        return {
-            "names": set(record.get("names", ())),
-            "hidden": set(record.get("hidden", ())),
-        }
-    return {"names": set(record or ()), "hidden": set(record or ())}
-
-
-def _set_hidden(
-    state: dict[str, Any], pot_id: str, repos: set[str], *, hidden: bool
-) -> None:
-    names = set(state.setdefault("hidden_repositories", {}).get(pot_id, []))
-    names = names | repos if hidden else names - repos
-    state["hidden_repositories"][pot_id] = sorted(names)
 
 
 @dataclass(slots=True)
@@ -217,40 +167,6 @@ class LocalPotStore:
                 "name": name or location,
                 "location": location,
             }
-            if kind == "repo":
-                # Saved, so removal still names it after the checkout moves
-                # or changes its remote.
-                repository = _repository_of(location)
-                if repository:
-                    row["repository"] = repository
-                # Added back at the location it was removed from: everything
-                # that removal hid shows again, and stays on the source so a
-                # later removal hides it again. Only the exact location
-                # restores: a checkout added from a new path is a new source,
-                # and never brings back another removal's history. A key an
-                # earlier preview saved is cleared too.
-                removed = state.get("removed_repositories", {}).get(pot_id, {})
-                names = _repositories_of(row)
-                earlier: set[str] = set()
-                record = _removal(removed.get(location))
-                # Restored when that location still holds the same repository,
-                # or holds nothing any more (the checkout moved away). A
-                # different repository now in the same directory is a new
-                # source and restores nothing.
-                if location in removed and (
-                    names & record["names"] or not Path(location).expanduser().exists()
-                ):
-                    removed.pop(location)
-                    earlier = record["names"] | record["hidden"]
-                if earlier:
-                    row["written"] = sorted(earlier)
-                legacy = normalize_repo_ref(location)
-                _set_hidden(
-                    state,
-                    pot_id,
-                    names | earlier | ({legacy} if legacy else set()),
-                    hidden=False,
-                )
             state.setdefault("sources", {}).setdefault(pot_id, []).append(row)
             return row
 
@@ -286,58 +202,9 @@ class LocalPotStore:
     def remove_source(self, *, pot_id: str, source_id: str) -> None:
         with local_json_transaction(self._path, default_factory=_empty_state) as state:
             rows = state.get("sources", {}).get(pot_id, [])
-            kept = [r for r in rows if r.get("source_id") != source_id]
-            state.setdefault("sources", {})[pot_id] = kept
-            for removed in rows:
-                if (
-                    removed.get("source_id") != source_id
-                    or removed.get("kind") != "repo"
-                ):
-                    continue
-                # What the repository recorded is hidden from the pot's reads
-                # unless another of its sources still names it.
-                still_named = set().union(
-                    *(_repositories_of(r) for r in kept if r.get("kind") == "repo")
-                )
-                names = _repositories_of(removed)
-                hidden = names - still_named
-                _set_hidden(state, pot_id, hidden, hidden=True)
-                # Remembered by location with every name the source had, not
-                # only those it hid: a checkout that moved is matched by one
-                # of them even when another source still shows it.
-                if names:
-                    removed_here = state.setdefault("removed_repositories", {})
-                    by_location = removed_here.setdefault(pot_id, {})
-                    location = str(removed.get("location") or "")
-                    before = _removal(by_location.get(location))
-                    by_location[location] = {
-                        "names": sorted(before["names"] | names),
-                        "hidden": sorted(before["hidden"] | hidden),
-                    }
-
-    def note_repository_written(self, *, pot_id: str, repo: str) -> None:
-        """Remember that a write into the pot recorded ``repo``, on each of the
-        pot's repository sources that names it now, so removing the source
-        hides that write even after its checkout moves or changes remote."""
-
-        def unnoted(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            return [
-                r
-                for r in rows
-                if r.get("kind") == "repo"
-                and repo not in r.get("written", ())
-                and repo in _repositories_of(r)
+            state.setdefault("sources", {})[pot_id] = [
+                r for r in rows if r.get("source_id") != source_id
             ]
-
-        if not unnoted(self._load().get("sources", {}).get(pot_id, [])):
-            return
-        with local_json_transaction(self._path, default_factory=_empty_state) as state:
-            for row in unnoted(state.get("sources", {}).get(pot_id, [])):
-                row["written"] = sorted({*row.get("written", ()), repo})
-
-    def hidden_repositories(self, *, pot_id: str) -> list[str]:
-        """Repositories removed from the pot, as ``host/owner/repo``."""
-        return list(self._load().get("hidden_repositories", {}).get(pot_id, []))
 
     # --- repo defaults ------------------------------------------------------
     def repo_default(self, *, repo: str) -> str | None:

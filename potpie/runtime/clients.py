@@ -536,7 +536,6 @@ class TypedOperationHandler:
                     authentication=authentication,
                     destructive=spec.destructive,
                     destructive_intent=request.destructive_intent,
-                    repository=request.repository,
                 )
             )
         except Exception:
@@ -592,7 +591,6 @@ class TypedOperationHandler:
                         authentication=authentication,
                         destructive=spec.destructive,
                         destructive_intent=request.destructive_intent,
-                        repository=request.repository,
                     )
                 )
                 if isinstance(authorized, Failure):
@@ -681,10 +679,8 @@ class LocalEngineClient(EngineClient):
         coordinator: OperationCoordinator,
         context_free_handler: ContextFreeOperationHandler | None = None,
         request_id_factory: RequestIdFactory | None = None,
-        repository: str | None = None,
     ) -> None:
         self._selector = selector
-        self._repository = repository
         self._authentication = authentication
         self._handler = TypedOperationHandler(
             resource_manager,
@@ -706,7 +702,6 @@ class LocalEngineClient(EngineClient):
             confirmation=confirmation,
             request_id=self._request_id_factory(),
             compatibility_ticket=None,
-            repository=self._repository,
         )
         if isinstance(envelope_or_error, Failure):
             return envelope_or_error
@@ -726,10 +721,8 @@ class DaemonEngineClient(EngineClient):
         transport: DaemonTransport,
         expected_instance_id: str | None,
         request_id_factory: RequestIdFactory | None = None,
-        repository: str | None = None,
     ) -> None:
         self._selector = selector
-        self._repository = repository
         self._transport = transport
         self._expected_instance_id = expected_instance_id
         self._request_id_factory = request_id_factory or (lambda: str(uuid4()))
@@ -794,7 +787,6 @@ class DaemonEngineClient(EngineClient):
             confirmation=confirmation,
             request_id=self._request_id_factory(),
             compatibility_ticket=self._handshake_result.compatibility_ticket,
-            repository=self._repository,
         )
         if isinstance(envelope_or_error, Failure):
             return envelope_or_error
@@ -1086,7 +1078,6 @@ def _build_operation_request(
     confirmation: DestructiveConfirmation | None,
     request_id: str,
     compatibility_ticket: str | None,
-    repository: str | None = None,
 ) -> Success[EngineOperationRequest] | Failure[ProtocolError]:
     spec = ENGINE_OPERATION_CATALOG[operation]
     if type(payload) is not spec.request_type:
@@ -1127,7 +1118,6 @@ def _build_operation_request(
             payload=payload,
             destructive_intent=intent,
             compatibility_ticket=compatibility_ticket,
-            repository=repository,
         )
     )
 

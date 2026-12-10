@@ -7,7 +7,6 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from typing import Any, cast
 
-from potpie.runtime._request_repository import REQUESTED_REPOSITORY
 from potpie.pots.resolution import (
     ARCHIVED_POT_NEXT_ACTION,
     archived_pot_message,
@@ -32,7 +31,6 @@ from potpie.runtime.resource_manager import (
     ResourceComposition,
     SelectionError,
 )
-from potpie_context_engine.core.repository_identity import normalize_repo_ref
 from potpie_context_engine import (
     ContextIdentity,
     DependencyError,
@@ -257,16 +255,8 @@ class LocalCliAuthorizer:
                 actor_id=actor.actor_id,
                 operation=operation,
                 context=context,
-                # The local owner holds every commit level on every pot. A
-                # request from inside a repository writes as known from it,
-                # whichever pot it names.
-                attributes={
-                    "trust_boundary": "local_user",
-                    "commit_access": "admin",
-                    "source_repository": normalize_repo_ref(
-                        REQUESTED_REPOSITORY.get() or ""
-                    ),
-                },
+                # The local owner holds every commit level on every pot.
+                attributes={"trust_boundary": "local_user", "commit_access": "admin"},
             )
         )
 

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 # ruff: noqa: S101 - pytest unit tests use assertions intentionally.
 
-import dataclasses
 from dataclasses import dataclass
 
 import pytest
@@ -66,42 +65,6 @@ def test_every_engine_operation_round_trips_without_python_class_identity(
     assert "module" not in document
     assert isinstance(decoded, Success)
     assert decoded.value == request
-
-
-def test_the_callers_repository_travels_only_when_set() -> None:
-    """A request sent from inside a checkout names its repository; one that
-    names none carries no key, so a host that predates the field still
-    accepts it."""
-    request = EngineOperationRequest(
-        protocol_version=PROTOCOL_VERSION,
-        request_id="search-1",
-        operation=EngineOperation.SEARCH,
-        selector=ContextSelector(kind="explicit", value="context-a"),
-        payload=SearchRequest(query="typed"),
-        repository="github.com/acme/checkout",
-    )
-
-    document = encode_request(request)
-    decoded = decode_request(document)
-
-    assert document["repository"] == "github.com/acme/checkout"
-    assert isinstance(decoded, Success) and decoded.value == request
-    plain = encode_request(dataclasses.replace(request, repository=None))
-    assert "repository" not in plain
-
-
-def test_the_daemon_handshake_covers_every_optional_request_field() -> None:
-    """A daemon refuses a request field it predates, so the catalog
-    fingerprint names every optional one: a new field changes the
-    fingerprint and the older daemon fails the handshake instead."""
-    from potpie.runtime.operations import ENVELOPE_OPTIONAL_FIELDS
-
-    optional = {
-        field.name
-        for field in dataclasses.fields(EngineOperationRequest)
-        if field.default is None and field.name != "compatibility_ticket"
-    }
-    assert optional == ENVELOPE_OPTIONAL_FIELDS
 
 
 @pytest.mark.parametrize(

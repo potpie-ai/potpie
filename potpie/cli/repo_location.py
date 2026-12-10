@@ -6,11 +6,7 @@ import hashlib
 import re
 from pathlib import Path
 
-from potpie_context_engine.domain.git_probe import (
-    is_local_path_remote,
-    run_git_probe,
-    run_git_probe_bytes,
-)
+from potpie_context_engine.domain.git_probe import run_git_probe, run_git_probe_bytes
 
 
 def resolve_repo_location(location: str) -> str:
@@ -25,7 +21,7 @@ def resolve_repo_location(location: str) -> str:
     if raw.lower() in (".", "current"):
         cwd = Path.cwd().resolve()
         remote = current_git_remote(cwd)
-        return remote or checkout_root(cwd)
+        return remote or str(cwd)
     if raw.startswith((".", "~")):
         return str(Path(raw).expanduser().resolve(strict=False))
     return raw
@@ -47,51 +43,20 @@ def repo_identity_key(value: str) -> str | None:
 
 
 def current_repo_identity(cwd: Path) -> str | None:
-    return current_git_remote(cwd) or checkout_root(cwd)
-
-
-def checkout_root(cwd: Path) -> str:
-    """The root of the git checkout at ``cwd``, or ``cwd`` outside one: what a
-    checkout with no remote is known by, from any directory inside it."""
-
-    top = run_git_probe(["rev-parse", "--show-toplevel"], cwd=cwd, timeout=2)
+    remote = current_git_remote(cwd)
+    if remote:
+        return remote
     try:
-        return str(Path(top.strip() if top else cwd).resolve())
+        return str(cwd.resolve())
     except OSError:
         return str(cwd)
 
 
-def legacy_origin_keys(root: Path, cwd: Path) -> set[str]:
-    """The keys earlier releases may have saved state under for a checkout
-    whose origin is a path on this machine: the origin text, normalized, with
-    a relative one resolved from where it was saved (the checkout root or the
-    current directory). None of them can say which checkout it was saved for:
-    normalization folds distinct origins together."""
-
-    remote = (
-        run_git_probe(["remote", "get-url", "origin"], cwd=root, timeout=2) or ""
-    ).strip()
-    if not remote or not is_local_path_remote(remote):
-        return set()
-    text = normalize_repo_ref(remote)
-    if not text:
-        return set()
-    if text.startswith("."):
-        return {str((Path(base) / text).resolve(strict=False)) for base in (root, cwd)}
-    key = repo_identity_key(text)
-    return {key} if key else set()
-
-
 def current_git_remote(cwd: Path) -> str | None:
-    """The normalized ``origin`` remote of the repository at ``cwd``, or ``None``.
-
-    An origin that is a path on this machine is no remote: the checkout is then
-    known by its own path, in registration, routing and attribution alike, so
-    two checkouts whose origin paths differ only by case stay apart.
-    """
+    """The normalized ``origin`` remote of the repository at ``cwd``, or ``None``."""
 
     remote = run_git_probe(["remote", "get-url", "origin"], cwd=cwd, timeout=2)
-    if not remote or is_local_path_remote(remote.strip()):
+    if not remote:
         return None
     return normalize_repo_ref(remote)
 
@@ -164,9 +129,7 @@ def document_source_ref(source: Path, parsed_sha256: str | None) -> str | None:
 
 
 __all__ = [
-    "checkout_root",
     "current_git_remote",
-    "legacy_origin_keys",
     "current_repo_identity",
     "document_source_ref",
     "normalize_repo_ref",

@@ -112,7 +112,7 @@ def test_cli_search_profile_explains_the_walk_without_changing_evidence(
     runtime,
 ) -> None:
     pot_id = runtime.engine.pots.active_pot().pot_id
-    runtime.root.backend.claim_query.add(
+    runtime.engine.backend.claim_query.add(
         ClaimRow(
             pot_id=pot_id,
             predicate="DEPENDS_ON",

@@ -61,7 +61,6 @@ from potpie.skills.harnesses import HARNESS_LAYOUTS
 from potpie.skills.targets import AgentTarget
 from potpie.agent_context import AgentContextService
 from potpie.config.local_paths import default_home
-from potpie.runtime._source_scope import scoped_source_repository
 from potpie.runtime.commit_access import (
     authorize_local_commit,
     local_commit_actor,
@@ -86,7 +85,7 @@ from potpie_context_engine.api import (
     GraphDefinition,
     protocols_definition,
 )
-from potpie_context_engine.core.runtime import build_graph_runtime_with_sources
+from potpie_context_engine.core.runtime import build_graph_runtime
 from potpie_context_engine.core.lifecycle import default_setup_backend
 from potpie_context_engine.core.coherence import assert_runtime_coherence
 from potpie_context_engine.core.ports.resource_index import ResourceIndexError
@@ -180,14 +179,6 @@ def _configured_definition(config: LocalConfigService) -> GraphDefinition:
     return DEFAULT_GRAPH_DEFINITION
 
 
-def _note_written(pot_store: LocalPotStore, pot_id: str) -> str | None:
-    """The repository a local write records, remembered on the pot's sources."""
-    repo = scoped_source_repository(pot_id)
-    if repo:
-        pot_store.note_repository_written(pot_id=pot_id, repo=repo)
-    return repo
-
-
 def build_local_runtime(
     *,
     backend: ProvisionableGraphBackend | None = None,
@@ -229,7 +220,7 @@ def build_local_runtime(
         config = LocalConfigService()
         if definition is None:
             definition = _configured_definition(config)
-        graph_runtime = build_graph_runtime_with_sources(
+        graph_runtime = build_graph_runtime(
             selected_backend,
             LocalSqliteGraphPlanStore(),
             LocalJsonGraphInboxStore(),
@@ -245,13 +236,6 @@ def build_local_runtime(
             commit_host=local_commit_host(home),
             commit_actor=local_commit_actor,
             commit_authorize=authorize_local_commit,
-            # A write records the repository it was run from; what a
-            # repository removed from its pot recorded is hidden until a
-            # source for it is added back.
-            source_repository=lambda pot_id: _note_written(pot_store, pot_id),
-            hidden_repositories=lambda pot_id: pot_store.hidden_repositories(
-                pot_id=pot_id
-            ),
         )
         graph = graph_runtime.graph
         graph_workbench = graph_runtime.workbench
@@ -304,10 +288,7 @@ def build_local_runtime(
             agent_context=agent_context,
             graph=graph,
             graph_workbench=graph_workbench,
-            # Reads go through the runtime's backend, which leaves out what a
-            # repository removed from the pot recorded; the raw backend is
-            # kept for setup and pot lifecycle.
-            backend=graph_runtime.backend,
+            backend=selected_backend,
             nudge=nudge,
             resources=resources,
         )

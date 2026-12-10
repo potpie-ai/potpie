@@ -150,7 +150,8 @@ class SourceRemoveRequest:
 
     A host that records which source a write came from hides what it recorded
     as known from this source on the pot's later reads. Nothing is deleted:
-    adding the source back shows it again.
+    adding the source back shows it again. A local install records no source
+    for its writes, so there removal only drops the registration.
     """
 
     source_id: str = ""

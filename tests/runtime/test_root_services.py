@@ -28,10 +28,7 @@ def test_local_runtime_composition_separates_root_and_engine_services(
     assert isinstance(runtime, LocalRuntimeComposition)
     assert isinstance(runtime.root, RootRuntimeServices)
     assert isinstance(runtime.engine, LocalEngineServices)
-    # Engine operations read through the graph runtime's backend, which hides
-    # what a repository removed from its pot recorded; setup keeps the raw one.
-    assert runtime.engine.backend is runtime.engine.graph.backend
-    assert runtime.engine.backend is not runtime.root.backend
+    assert runtime.root.backend is runtime.engine.backend
     assert not hasattr(runtime.root, "graph")
     assert not hasattr(runtime.engine, "setup")
 
