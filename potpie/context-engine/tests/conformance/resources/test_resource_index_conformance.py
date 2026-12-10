@@ -424,3 +424,38 @@ def test_drift_check_and_cleanup_report_an_unavailable_index(tmp_path, monkeypat
         assert index.documents(pot_id="p") == ()
     finally:
         index.close()
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs POSIX permissions that apply to this user",
+)
+def test_unreadable_pot_directory_does_not_empty_the_index(tmp_path):
+    from potpie_context_engine.adapters.outbound.resources import LocalResourceStore
+    from potpie_context_engine.adapters.outbound.resources.index import (
+        SqliteFtsResourceIndex,
+    )
+    from potpie_context_engine.application.services.resource_facade import (
+        ResourceFacade,
+    )
+
+    store = LocalResourceStore(home=tmp_path / "store")
+    index = SqliteFtsResourceIndex(home=tmp_path / "index")
+    facade = ResourceFacade(store=store, index=index)
+    files = {
+        "meta.json": '{"sections":[{"slug":"body","content_hash":"a",'
+        '"chunks":[{"seq":0,"label":"Body"}]}]}',
+        "body/0000.txt": "permissionmarker",
+    }
+    facade.import_dir(pot_id="p", slug="guide", files=files)
+    pot_root = store._pot_root("p")
+    pot_root.chmod(0)
+    try:
+        try:
+            facade.index_rebuild(pot_id="p")
+        except Exception:  # noqa: BLE001 - failing loudly is acceptable
+            pass
+        assert index.documents(pot_id="p") == ("guide",)
+    finally:
+        pot_root.chmod(0o755)
+        index.close()

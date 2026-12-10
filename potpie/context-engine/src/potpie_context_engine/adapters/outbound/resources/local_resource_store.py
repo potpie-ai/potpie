@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 import time
 import uuid
@@ -1071,8 +1072,20 @@ def _load_manifest(doc_dir: Path, *, pot_id: str, doc: str) -> DocumentManifest 
     come back empty.
     """
     path = doc_dir / META_FILENAME
-    if not path.is_file():
+    # Not ``is_file()``: from Python 3.14 it reports an unreadable directory
+    # as absent, and callers treat absence as a deleted document.
+    try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            return None
+    except (FileNotFoundError, NotADirectoryError):
         return None
+    except OSError as exc:
+        raise ResourceStoreError(
+            RESOURCE_MANIFEST_INVALID,
+            f"stored manifest for {doc!r} cannot be read: {exc}",
+            detail=str(path),
+            recommended_next_action="Check the permissions of the resources directory.",
+        ) from exc
     try:
         data = _read_json(path)
         sections = tuple(
