@@ -73,10 +73,20 @@ def record_once(
         # A plan taken over from a stale commit keeps that attempt's id; the
         # earlier caller may still write, so a fresh plan could write twice.
         # Atomically refused applies and never-started plans clear or lack it.
+        # Read the stored plan: another caller may have finished that stale
+        # write and marked the plan committed since this commit returned.
         ended = workbench.plan_store.get(
             pot_id=request.pot_id, plan_id=proposal.plan_id
         )
-        if ended is None or ended.commit_attempt_id is not None:
+        if ended is not None and ended.status == GraphMutationPlanStatus.committed:
+            result = workbench.commit_status(proposal.plan_id, pot_id=request.pot_id)
+            replay = result.ok and result.status == "committed"
+            break
+        if (
+            ended is None
+            or ended.status not in _RETRYABLE_STATUSES
+            or ended.commit_attempt_id is not None
+        ):
             break
     accepted = result.ok and result.status == "committed"
     subgraphs = sorted({op.subgraph for op in semantic.operations if op.subgraph})
