@@ -426,11 +426,7 @@ def test_drift_check_and_cleanup_report_an_unavailable_index(tmp_path, monkeypat
         index.close()
 
 
-@pytest.mark.skipif(
-    os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
-    reason="needs POSIX permissions that apply to this user",
-)
-def test_unreadable_pot_directory_does_not_empty_the_index(tmp_path):
+def test_unreadable_pot_directory_does_not_empty_the_index(tmp_path, monkeypatch):
     from potpie_context_engine.adapters.outbound.resources import LocalResourceStore
     from potpie_context_engine.adapters.outbound.resources.index import (
         SqliteFtsResourceIndex,
@@ -448,16 +444,26 @@ def test_unreadable_pot_directory_does_not_empty_the_index(tmp_path):
         "body/0000.txt": "permissionmarker",
     }
     facade.import_dir(pot_id="p", slug="guide", files=files)
-    pot_root = store._pot_root("p")
-    pot_root.chmod(0)
+    pot_root = str(store._pot_root("p"))
+    stat = os.stat
+
+    def unreadable(path, *args, **kwargs):
+        # What an unreadable pot directory does to every lookup inside it,
+        # simulated so the test also runs as root and on Windows.
+        if os.fspath(path).startswith(pot_root):
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        return stat(path, *args, **kwargs)
+
     try:
-        try:
-            facade.index_rebuild(pot_id="p")
-        except Exception:  # noqa: BLE001 - failing loudly is acceptable
-            pass
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "stat", unreadable)
+            patch.setattr(LocalResourceStore, "documents", lambda *a, **k: ())
+            try:
+                facade.index_rebuild(pot_id="p")
+            except Exception:  # noqa: BLE001 - failing loudly is acceptable
+                pass
         assert index.documents(pot_id="p") == ("guide",)
     finally:
-        pot_root.chmod(0o755)
         index.close()
 
 
