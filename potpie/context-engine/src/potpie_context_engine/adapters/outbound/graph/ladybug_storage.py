@@ -87,6 +87,7 @@ def ensure_schema(conn) -> None:
         "CREATE NODE TABLE IF NOT EXISTS GraphRevision(pot_id STRING PRIMARY KEY, version INT64)",
         "CREATE NODE TABLE IF NOT EXISTS ExecutionReceipt(storage_id STRING PRIMARY KEY, pot_id STRING, mutation_id STRING, payload STRING)",
         "CREATE NODE TABLE IF NOT EXISTS JournalEntry(storage_id STRING PRIMARY KEY, category STRING, pot_id STRING, ordinal INT64, payload STRING)",
+        "CREATE NODE TABLE IF NOT EXISTS GraphGeneration(key STRING PRIMARY KEY, value INT64)",
     ):
         execute(conn, ddl)
     versions = execute(
@@ -108,7 +109,7 @@ def read_payload(conn) -> dict[str, Any]:
 
     entities = read(
         "snapshot_entities",
-        "MATCH (e:Entity) RETURN e.pot_id AS pot_id, e.entity_key AS key, e.labels AS labels, e.properties AS properties, e.labels_present AS labels_present, e.properties_present AS properties_present",
+        "MATCH (e:Entity) RETURN e.pot_id AS pot_id, e.entity_key AS key, e.labels AS labels, e.properties AS properties, e.labels_present AS labels_present, e.properties_present AS properties_present ORDER BY e.pot_id, e.entity_key",
     )
     fields = ", ".join(f"c.{name} AS {name}" for name in CLAIM_COLUMNS)
     claims = read(
@@ -171,19 +172,105 @@ def read_payload(conn) -> dict[str, Any]:
     }
 
 
-def write_payload(conn, payload: dict[str, Any]) -> None:
-    from potpie_context_engine.core.graph_journal import decode_journal, encode_journal
+_TABLE_KEYS = {
+    "Claim": "storage_id",
+    "Entity": "storage_id",
+    "GraphRevision": "pot_id",
+    "ExecutionReceipt": "storage_id",
+    "JournalEntry": "storage_id",
+}
+
+
+def read_generation(conn) -> int:
+    """How many writes this database has committed; reads compare it to skip
+    reloading a graph nothing has changed."""
+    rows = execute(
+        conn, "MATCH (g:GraphGeneration {key: 'graph'}) RETURN g.value AS value"
+    )
+    return rows[0]["value"] if rows else 0
+
+
+def write_payload(
+    conn, payload: dict[str, Any], previous: dict[str, Any] | None = None
+) -> None:
+    """Make the stored graph equal ``payload``.
+
+    ``previous`` is what this transaction read, so only the records that
+    differ from it are written. Without it every record is replaced.
+    """
+    from potpie_context_engine.core.graph_journal import encode_journal
 
     # The caller owns one native transaction. Even full replacement is invisible
     # until its receipt, graph revision and journal commit together.
-    for table in (
-        "Claim",
-        "Entity",
-        "GraphRevision",
-        "ExecutionReceipt",
-        "JournalEntry",
-    ):
-        execute(conn, f"MATCH (n:{table}) DETACH DELETE n")
+    if previous is None:
+        for table in _TABLE_KEYS:
+            execute(conn, f"MATCH (n:{table}) DETACH DELETE n")
+        previous = {
+            "rows": [],
+            "labels": [],
+            "entity_properties": [],
+            "graph_revisions": {},
+            "mutation_receipts": [],
+            "graph_journal": encode_journal({}),
+        }
+    old, new = _records(previous), _records(payload)
+
+    def delete(table: str, key: str) -> None:
+        execute(
+            conn,
+            f"MATCH (n:{table} {{{_TABLE_KEYS[table]}: $key}}) DETACH DELETE n",
+            {"key": key},
+        )
+
+    def create(table: str, params: dict[str, Any]) -> None:
+        assignments = ", ".join(f"{name}: ${name}" for name in params)
+        execute(conn, f"CREATE (:{table} {{{assignments}}})", params)
+
+    # Claims go first: deleting one also removes its endpoint relationships.
+    for table in ("Claim", "GraphRevision", "ExecutionReceipt", "JournalEntry"):
+        for key, record in old[table].items():
+            if new[table].get(key) != record:
+                delete(table, key)
+    for key in old["Entity"].keys() - new["Entity"].keys():
+        delete("Entity", key)
+    for key, params in new["Entity"].items():
+        if key not in old["Entity"]:
+            create("Entity", params)
+        elif old["Entity"][key] != params:
+            # Updated in place: unchanged claims keep their relationships to it.
+            changes = ", ".join(
+                f"e.{name} = ${name}" for name in params if name != "storage_id"
+            )
+            execute(
+                conn,
+                f"MATCH (e:Entity {{storage_id: $storage_id}}) SET {changes}",
+                params,
+            )
+    for key, (params, endpoints) in new["Claim"].items():
+        if old["Claim"].get(key) == (params, endpoints):
+            continue
+        create("Claim", params)
+        for rel, entity in zip(("CLAIM_SUBJECT", "CLAIM_OBJECT"), endpoints):
+            execute(
+                conn,
+                f"MATCH (c:Claim {{storage_id: $claim}}), (e:Entity {{storage_id: $entity}}) CREATE (c)-[:{rel}]->(e)",
+                {"claim": key, "entity": entity},
+            )
+    for table in ("GraphRevision", "ExecutionReceipt", "JournalEntry"):
+        for key, params in new[table].items():
+            if old[table].get(key) != params:
+                create(table, params)
+    execute(
+        conn,
+        "MERGE (g:GraphGeneration {key: 'graph'}) SET g.value = $value",
+        {"value": read_generation(conn) + 1},
+    )
+
+
+def _records(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Each table's rows for ``payload``, keyed by primary key."""
+    from potpie_context_engine.core.graph_journal import decode_journal, encode_journal
+
     labels = {(p, k): v for p, k, v in payload["labels"]}
     props = {(p, k): v for p, k, v in payload["entity_properties"]}
     keys = set(labels) | set(props)
@@ -192,20 +279,19 @@ def write_payload(conn, payload: dict[str, Any]) -> None:
         for r in payload["rows"]
         for key in (r["subject_key"], r["object_key"])
     )
-    for pot_id, key in sorted(keys):
-        execute(
-            conn,
-            "CREATE (:Entity {storage_id: $id, pot_id: $pot, entity_key: $key, labels: $labels, properties: $props, labels_present: $lp, properties_present: $pp})",
-            {
-                "id": identity(pot_id, key),
-                "pot": pot_id,
-                "key": key,
-                "labels": labels.get((pot_id, key), []),
-                "props": encode(props.get((pot_id, key), {})),
-                "lp": (pot_id, key) in labels,
-                "pp": (pot_id, key) in props,
-            },
-        )
+    entities = {
+        identity(pot_id, key): {
+            "storage_id": identity(pot_id, key),
+            "pot_id": pot_id,
+            "entity_key": key,
+            "labels": list(labels.get((pot_id, key), [])),
+            "properties": encode(props.get((pot_id, key), {})),
+            "labels_present": (pot_id, key) in labels,
+            "properties_present": (pot_id, key) in props,
+        }
+        for pot_id, key in sorted(keys)
+    }
+    claims = {}
     for ordinal, row in enumerate(payload["rows"]):
         params = {name: row.get(name) for name in CLAIM_COLUMNS}
         # Ordinal storage identity retains duplicate/missing legacy record IDs;
@@ -214,55 +300,52 @@ def write_payload(conn, payload: dict[str, Any]) -> None:
         params["row_order"] = ordinal
         params["metadata"] = encode(
             {
-                "present": list(row),
+                # Sorted, so an unchanged claim read back compares equal.
+                "present": sorted(row),
                 "extra": {k: v for k, v in row.items() if k not in CLAIM_COLUMNS},
             }
         )
-        assignments = ", ".join(f"{name}: ${name}" for name in params)
-        execute(conn, f"CREATE (:Claim {{{assignments}}})", params)
-        for rel, key in (
-            ("CLAIM_SUBJECT", row["subject_key"]),
-            ("CLAIM_OBJECT", row["object_key"]),
-        ):
-            execute(
-                conn,
-                f"MATCH (c:Claim {{storage_id: $claim}}), (e:Entity {{storage_id: $entity}}) CREATE (c)-[:{rel}]->(e)",
-                {
-                    "claim": params["storage_id"],
-                    "entity": identity(row["pot_id"], key),
-                },
-            )
-    for pot_id, version in payload["graph_revisions"].items():
-        execute(
-            conn,
-            "CREATE (:GraphRevision {pot_id: $pot, version: $version})",
-            {"pot": pot_id, "version": version},
+        for name in ("fact_embedding", "source_refs"):
+            if isinstance(params[name], tuple):
+                params[name] = list(params[name])
+        claims[params["storage_id"]] = (
+            params,
+            (
+                identity(row["pot_id"], row["subject_key"]),
+                identity(row["pot_id"], row["object_key"]),
+            ),
         )
-    for receipt in payload["mutation_receipts"]:
-        execute(
-            conn,
-            "CREATE (:ExecutionReceipt {storage_id: $id, pot_id: $pot, mutation_id: $mutation, payload: $payload})",
-            {
-                "id": identity(receipt["pot_id"], receipt["mutation_id"]),
-                "pot": receipt["pot_id"],
-                "mutation": receipt["mutation_id"],
-                "payload": encode(receipt),
-            },
-        )
+    revisions = {
+        pot_id: {"pot_id": pot_id, "version": version}
+        for pot_id, version in payload["graph_revisions"].items()
+    }
+    receipts = {
+        identity(r["pot_id"], r["mutation_id"]): {
+            "storage_id": identity(r["pot_id"], r["mutation_id"]),
+            "pot_id": r["pot_id"],
+            "mutation_id": r["mutation_id"],
+            "payload": encode(r),
+        }
+        for r in payload["mutation_receipts"]
+    }
+    journal = {}
     for category, pots in decode_journal(payload["graph_journal"]).items():
         for pot_id, value in pots.items():
             entries = (
                 enumerate(value) if isinstance(value, list) and value else [(-1, value)]
             )
             for ordinal, entry in entries:
-                execute(
-                    conn,
-                    "CREATE (:JournalEntry {storage_id: $id, category: $category, pot_id: $pot, ordinal: $ordinal, payload: $payload})",
-                    {
-                        "id": identity(category, pot_id, ordinal),
-                        "category": category,
-                        "pot": pot_id,
-                        "ordinal": ordinal,
-                        "payload": encode(encode_journal(entry)),
-                    },
-                )
+                journal[identity(category, pot_id, ordinal)] = {
+                    "storage_id": identity(category, pot_id, ordinal),
+                    "category": category,
+                    "pot_id": pot_id,
+                    "ordinal": ordinal,
+                    "payload": encode(encode_journal(entry)),
+                }
+    return {
+        "Entity": entities,
+        "Claim": claims,
+        "GraphRevision": revisions,
+        "ExecutionReceipt": receipts,
+        "JournalEntry": journal,
+    }
