@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{LazyLock, RwLock};
 
 use crate::workspace::WorkspaceWalkError;
 use rayon::prelude::*;
-use tree_sitter::{Language, Parser, Query, QueryCursor, StreamingIterator};
+use tree_sitter::{Language, Parser, Query, QueryCursor, StreamingIterator, Tree};
 
 use super::code_index::{create_code_indexes, CodeFile};
 
@@ -218,31 +219,67 @@ fn extract_path_tags(relative_path: &str, text: &str, definitions_only: bool) ->
         return Vec::new();
     };
 
-    let Some(language) = language_for_lang(lang) else {
+    let Some(tag_query) = tag_query(lang) else {
         return Vec::new();
     };
 
-    let Some(query_source) = load_query(lang) else {
+    let Some(tree) = parse_source(&tag_query.language, text) else {
         return Vec::new();
     };
 
-    let mut parser = Parser::new();
-    if parser.set_language(&language).is_err() {
-        return Vec::new();
+    tags_in_tree(lang, &tag_query.query, &tree, text, definitions_only)
+}
+
+/// A language's grammar with its compiled tags query.
+struct TagQuery {
+    language: Language,
+    query: Query,
+}
+
+/// The tags query for `lang`, compiled once per process.
+///
+/// Compiling a query costs more than parsing a typical source file, and a
+/// repository has thousands of files in a handful of languages. `None` when
+/// the language has no grammar or query, or its query does not compile.
+fn tag_query(lang: &'static str) -> Option<&'static TagQuery> {
+    static COMPILED: LazyLock<RwLock<HashMap<&'static str, Option<&'static TagQuery>>>> =
+        LazyLock::new(|| RwLock::new(HashMap::new()));
+
+    if let Some(known) = COMPILED
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(lang)
+    {
+        return *known;
     }
+    let mut compiled = COMPILED
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *compiled.entry(lang).or_insert_with(|| {
+        let language = language_for_lang(lang)?;
+        let query = Query::new(&language, load_query(lang)?).ok()?;
+        // Leaked on purpose: one small value per language for the process.
+        Some(&*Box::leak(Box::new(TagQuery { language, query })))
+    })
+}
 
-    let Some(tree) = parser.parse(text, None) else {
-        return Vec::new();
-    };
+fn parse_source(language: &Language, text: &str) -> Option<Tree> {
+    let mut parser = Parser::new();
+    parser.set_language(language).ok()?;
+    parser.parse(text, None)
+}
 
-    let Ok(query) = Query::new(&language, &query_source) else {
-        return Vec::new();
-    };
-
+fn tags_in_tree(
+    lang: &str,
+    query: &Query,
+    tree: &Tree,
+    text: &str,
+    definitions_only: bool,
+) -> Vec<TagPayload> {
     let mut cursor = QueryCursor::new();
     let mut tags = Vec::new();
     let bytes = text.as_bytes();
-    let mut matches = cursor.matches(&query, tree.root_node(), bytes);
+    let mut matches = cursor.matches(query, tree.root_node(), bytes);
 
     while let Some(query_match) = matches.next() {
         for capture in query_match.captures {
@@ -360,63 +397,26 @@ fn extract_file_graph(file: CodeFile) -> FileGraphData {
 
     let file_node_id = file.relative_path.clone();
 
-    // Parse the file once to get the tree for proper scope containment
-    let lang = match filename_to_lang(&file.relative_path) {
-        Some(l) => l,
-        None => {
-            return FileGraphData {
-                nodes,
-                relationships,
-                definitions,
-                references,
-            }
-        }
-    };
-    let language = match language_for_lang(lang) {
-        Some(l) => l,
-        None => {
-            return FileGraphData {
-                nodes,
-                relationships,
-                definitions,
-                references,
-            }
-        }
-    };
-    if load_query(lang).is_none() {
+    // Parse the file once: the tags and the scope containment below read the
+    // same tree.
+    let parsed = filename_to_lang(&file.relative_path).and_then(|lang| {
+        let tag_query = tag_query(lang)?;
+        let tree = parse_source(&tag_query.language, &file.text)?;
+        Some((lang, tag_query, tree))
+    });
+    let Some((lang, tag_query, tree)) = parsed else {
         return FileGraphData {
             nodes,
             relationships,
             definitions,
             references,
         };
-    }
-
-    let mut parser = Parser::new();
-    if parser.set_language(&language).is_err() {
-        return FileGraphData {
-            nodes,
-            relationships,
-            definitions,
-            references,
-        };
-    }
-    let tree = match parser.parse(&file.text, None) {
-        Some(t) => t,
-        None => {
-            return FileGraphData {
-                nodes,
-                relationships,
-                definitions,
-                references,
-            }
-        }
     };
     let root_node = tree.root_node();
     let bytes = file.text.as_bytes();
 
     // Collect all definition tags with their byte positions for scope building
-    let all_tags = extract_tags(&file.relative_path, &file.text);
+    let all_tags = tags_in_tree(lang, &tag_query.query, &tree, &file.text, false);
 
     // Helper to find enclosing scope for a reference using AST containment
     let find_enclosing_scope = |ref_byte_pos: usize| -> (Option<String>, Option<String>) {
