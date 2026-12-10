@@ -344,3 +344,53 @@ def test_single_query_failure_rolls_back_graph_revision_and_receipt(
         ).state
         == "absent"
     )
+
+
+def test_receipt_from_the_earlier_engine_does_not_block_later_writes(graph) -> None:
+    # Exactly what the engine before execution metadata stored for one entity
+    # upsert: no execution block and no affected claim identities.
+    payload = (
+        '{"downgrades": [], "error": null, "mutation_id": "m-old", '
+        '"mutation_summary": {"edge_deletes_applied": 0, "edge_upserts_applied": 0, '
+        '"entity_upserts_applied": 1, "invalidations_applied": 0, "stamp_counts": {}}, '
+        '"ok": true, "reconciliation_errors": []}'
+    )
+    graph.query(
+        "CREATE (:PotpieRevision {pot_id:'p',version:1}) "
+        "CREATE (:PotpieMutationReceipt {pot_id:'p',mutation_id:'m-old',"
+        "fingerprint:'be999963facec879dad3d7509c6871f3baf64d7d',payload:$payload,"
+        "entities:1,edges:0,deletes:0,invalidations:0})",
+        params={"payload": payload},
+    )
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+
+    result = backend.mutation.compare_and_apply(
+        _plan("after upgrade"),
+        expected_pot_id="p",
+        expected_version=1,
+        provenance_context=_context("m-new"),
+    )
+
+    assert result.ok and backend.mutation.current_version("p") == 2
+    props = backend.claim_query.entity_properties(pot_id="p", entity_key="service:web")
+    assert props["description"] == "after upgrade"
+
+
+def test_replaying_a_reset_recorded_before_execution_metadata_fails_typed(
+    graph,
+) -> None:
+    from potpie_context_engine.core.mutation_execution import (
+        MutationPersistenceError,
+    )
+
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    backend.mutation.reset_pot("p", mutation_id="reset-1")
+    # Rewrite its receipt as the earlier engine stored receipts.
+    graph.query(
+        "MATCH (r:PotpieMutationReceipt {mutation_id:'reset-1'}) "
+        "SET r.payload='{\"mutation_summary\": {}}', "
+        "r.affected_claim_record_ids=NULL"
+    )
+
+    with pytest.raises(MutationPersistenceError):
+        backend.mutation.reset_pot("p", mutation_id="reset-1")

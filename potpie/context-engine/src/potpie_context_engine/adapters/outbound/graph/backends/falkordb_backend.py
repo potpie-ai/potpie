@@ -22,7 +22,10 @@ from potpie_context_engine.core.errors import (
     GraphMutationVersionConflict,
 )
 from potpie_context_engine.core.graph_mutations import InvalidationOp, ProvenanceContext
-from potpie_context_engine.core.mutation_execution import MutationCapabilities
+from potpie_context_engine.core.mutation_execution import (
+    MutationCapabilities,
+    MutationPersistenceError,
+)
 from potpie_context_engine.core.ports.claim_query import ClaimQueryPort
 from potpie_context_engine.core.ports.graph.backend import BackendCapabilities
 from potpie_context_engine.core.ports.graph.mutation import (
@@ -374,6 +377,9 @@ class _FalkorDBMutation:
                 mutation_id=mutation_id or uuid.uuid4().hex
             ),
         )
+        if result.execution is None:
+            # A replay of a reset stored before execution metadata existed.
+            raise MutationPersistenceError("reset receipt has no execution metadata")
         return {
             "ok": result.ok,
             **result.administrative_summary,

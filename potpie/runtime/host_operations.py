@@ -35,6 +35,7 @@ class HostOperation(StrEnum):
     POT_STATUS = "host.pot_status"
     SOURCE_LIST = "host.source_list"
     SOURCE_ADD = "host.source_add"
+    SOURCE_REMOVE = "host.source_remove"
     WHOAMI = "host.whoami"
     GRANT_LIST = "host.grant_list"
     GRANT_SET = "host.grant_set"
@@ -141,6 +142,24 @@ class SourceAddRequest:
     kind: str = ""
     location: str = ""
     name: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SourceRemoveRequest:
+    """Remove a source from the pot.
+
+    A host that records which source a write came from hides what it recorded
+    as known from this source on the pot's later reads. Nothing is deleted:
+    adding the source back shows it again. A local install records no source
+    for its writes, so there removal only drops the registration.
+    """
+
+    source_id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class SourceRemoveResult:
+    removed: str = ""
 
 
 # --- identity and sharing ------------------------------------------------------
@@ -259,6 +278,12 @@ _HOST_SPECS = (
         SafetyClass.EXCLUSIVE_CONTEXT_MUTATION,
     ),
     OperationSpec(
+        HostOperation.SOURCE_REMOVE,
+        SourceRemoveRequest,
+        SourceRemoveResult,
+        SafetyClass.EXCLUSIVE_CONTEXT_MUTATION,
+    ),
+    OperationSpec(
         HostOperation.WHOAMI,
         WhoamiRequest,
         WhoamiResult,
@@ -334,6 +359,8 @@ __all__ = [
     "RepoDefaultResult",
     "RepoDefaultSetRequest",
     "SourceAddRequest",
+    "SourceRemoveRequest",
+    "SourceRemoveResult",
     "SourceListRequest",
     "SourceListResult",
     "WhoamiRequest",

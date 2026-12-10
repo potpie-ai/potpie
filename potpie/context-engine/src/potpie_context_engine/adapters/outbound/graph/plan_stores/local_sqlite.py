@@ -131,6 +131,7 @@ class LocalSqliteGraphPlanStore:
         since: datetime | None = None,
         until: datetime | None = None,
         limit: int | None = None,
+        older_than: tuple[datetime, str] | None = None,
     ) -> tuple[GraphMutationPlanRecord, ...]:
         query = "SELECT pot, plan_id, record FROM plans WHERE pot=?"
         params: list[Any] = [pot_id]
@@ -153,8 +154,15 @@ class LocalSqliteGraphPlanStore:
                     params.append(_timestamp(until))
                 windows.append("(" + " AND ".join(bounds) + ")")
             query += " AND (" + " OR ".join(windows) + ")"
-        # Newest first; ties keep the order plans were first stored in.
-        query += " ORDER BY COALESCE(committed_ts, created_ts) DESC, rowid ASC"
+        if older_than is not None:
+            query += (
+                " AND (COALESCE(committed_ts, created_ts) < ?"
+                " OR (COALESCE(committed_ts, created_ts) = ? AND plan_id < ?))"
+            )
+            at = _timestamp(older_than[0])
+            params.extend((at, at, older_than[1]))
+        # Newest first; ties by plan ID, so a scan can resume between them.
+        query += " ORDER BY COALESCE(committed_ts, created_ts) DESC, plan_id DESC"
         if limit is not None and limit >= 0:
             query += " LIMIT ?"
             params.append(limit)

@@ -565,6 +565,7 @@ class ServiceEngineOperations:
                 mutation_id=request.mutation_id,
                 since=request.since,
                 until=request.until,
+                until_plan_id=request.until_plan_id,
                 limit=request.limit,
                 include_claims=request.include_claims,
             )

@@ -17,7 +17,11 @@ from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
 from typing import Any
 
-from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter, ClaimRow
+from potpie_context_engine.core.ports.claim_query import (
+    ClaimQueryFilter,
+    AllowedSources,
+    ClaimRow,
+)
 from potpie_context_engine.core.search_profile import (
     annotate,
     defer_plan,
@@ -27,6 +31,7 @@ from potpie_context_engine.core.search_profile import (
 
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
     FIND_CLAIMS_CYPHER,
+    allowed_params,
     claim_matches_post_filter,
     claim_query_params,
     row_from_record,
@@ -34,6 +39,7 @@ from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import 
     stamp_similarity,
     vector_candidate_k,
     vector_filter_is_selective,
+    visible_only,
 )
 from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
     _records_from_result,
@@ -138,13 +144,48 @@ def _profile_operators(graph, cypher, params):
     return walk(graph.profile(cypher, params=params).structured_plan, 0)
 
 
+#: When a read filters by source, the vector query asks for this many
+#: neighbours at most; see ``_filtered_candidate_k``.
+_VECTOR_K_FILTERED_CAP = 5000
+
+#: How many times the caller's k a filtered vector query asks for.
+_VECTOR_K_FILTERED_FACTOR = 20
+
+
+def _filtered_candidate_k(k: int) -> int:
+    """More neighbours when a read filters by source, since the index cuts
+    its top k before the query's filter runs.
+
+    The share of the pot the read allows is unknown, so k grows twentyfold:
+    enough for a read allowing one source in twenty. Bounded at
+    ``_VECTOR_K_FILTERED_CAP``, so a read allowing a smaller share may still
+    return a short page.
+    """
+    return min(max(k, _VECTOR_K_FILTERED_CAP), k * _VECTOR_K_FILTERED_FACTOR)
+
+
+def _filtering(
+    cypher: str, params: dict[str, Any], allowed: AllowedSources | None, *elements: str
+) -> str:
+    """``cypher`` leaving out what ``allowed`` hides, when the read filters."""
+    if allowed is None:
+        return cypher
+    params.update(allowed_params(allowed))
+    return visible_only(cypher, *elements)
+
+
 def _distance_to_similarity(distance: float) -> float:
     """FalkorDB vector queries return distance; readers expect similarity."""
     return max(0.0, min(1.0, 1.0 - distance))
 
 
 class FalkorDBClaimQueryStore:
-    """:class:`ClaimQueryPort` over canonical ``:RELATES_TO`` edges in FalkorDB."""
+    """:class:`ClaimQueryPort` over canonical ``:RELATES_TO`` edges in FalkorDB.
+
+    Leaves out what the read's allowed sources do not show inside its queries.
+    """
+
+    hides_in_query = True
 
     def __init__(
         self,
@@ -218,7 +259,7 @@ class FalkorDBClaimQueryStore:
 
         rows = [
             row
-            for row in self._find_claims_lexical(params)
+            for row in self._find_claims_lexical(params, filter_.allowed)
             if claim_matches_post_filter(row, filter_, query_time=query_time)
         ]
         annotate(
@@ -232,8 +273,12 @@ class FalkorDBClaimQueryStore:
             rows = rows[: filter_.limit]
         return rows
 
-    def _find_claims_lexical(self, params: Mapping[str, object]) -> list[ClaimRow]:
-        result = self._query("claim_match", FIND_CLAIMS_CYPHER, dict(params))
+    def _find_claims_lexical(
+        self, params: Mapping[str, object], allowed: AllowedSources | None = None
+    ) -> list[ClaimRow]:
+        params = dict(params)
+        cypher = _filtering(FIND_CLAIMS_CYPHER, params, allowed, "r")
+        result = self._query("claim_match", cypher, params)
         return [row_from_record(rec) for rec in _records_from_result(result)]
 
     def _find_claims_vector(
@@ -247,6 +292,8 @@ class FalkorDBClaimQueryStore:
         assert self._embedder is not None
         limit = filter_.limit if filter_.limit is not None and filter_.limit > 0 else 10
         k = vector_candidate_k(limit, selective=vector_filter_is_selective(filter_))
+        if filter_.allowed is not None:
+            k = _filtered_candidate_k(k)
         annotate(candidate_k=k)
         label_filtered = bool(
             filter_.subject_label
@@ -264,7 +311,10 @@ class FalkorDBClaimQueryStore:
                 "k": k,
             }
             reason = "vector_query_error"
-            result = self._query("claim_vector", _VECTOR_CLAIMS_CYPHER, vector_params)
+            cypher = _filtering(
+                _VECTOR_CLAIMS_CYPHER, vector_params, filter_.allowed, "r"
+            )
+            result = self._query("claim_vector", cypher, vector_params)
         except Exception:
             annotate(fallback_reason=reason)
             return []
@@ -322,9 +372,15 @@ class FalkorDBClaimQueryStore:
         return [(score, row) for score, row in scored if keep(row)]
 
     def entity_labels(
-        self, *, pot_id: str, entity_keys: Iterable[str]
+        self,
+        *,
+        pot_id: str,
+        entity_keys: Iterable[str],
+        allowed: AllowedSources | None = None,
     ) -> Mapping[str, tuple[str, ...]]:
-        return self._entity_labels(pot_id=pot_id, entity_keys=entity_keys)
+        return self._entity_labels(
+            pot_id=pot_id, entity_keys=entity_keys, allowed=allowed
+        )
 
     def _entity_labels(
         self,
@@ -332,41 +388,42 @@ class FalkorDBClaimQueryStore:
         pot_id: str,
         entity_keys: Iterable[str],
         include_retired: bool = False,
+        allowed: AllowedSources | None = None,
     ) -> Mapping[str, tuple[str, ...]]:
         keys = list(entity_keys)
         if not keys:
             return {}
-        result = self._query(
-            "entity_labels",
-            _ENTITY_LABELS_CYPHER,
-            params={"gid": pot_id, "keys": keys, "include_retired": include_retired},
-        )
+        params = {"gid": pot_id, "keys": keys, "include_retired": include_retired}
+        cypher = _filtering(_ENTITY_LABELS_CYPHER, params, allowed, "e")
+        result = self._query("entity_labels", cypher, params)
         return {
             rec["key"]: tuple(lbl for lbl in (rec["labels"] or []))
             for rec in _records_from_result(result)
         }
 
     def entity_properties_many(
-        self, *, pot_id: str, entity_keys: Iterable[str]
+        self,
+        *,
+        pot_id: str,
+        entity_keys: Iterable[str],
+        allowed: AllowedSources | None = None,
     ) -> dict[str, dict[str, Any]]:
         keys = list(entity_keys)
         if not keys:
             return {}
+        params = {"gid": pot_id, "keys": keys}
+        cypher = _filtering(_ENTITY_PROPERTIES_MANY_CYPHER, params, allowed, "e")
         records = _records_from_result(
-            self._query(
-                "entity_properties_many",
-                _ENTITY_PROPERTIES_MANY_CYPHER,
-                {"gid": pot_id, "keys": keys},
-            )
+            self._query("entity_properties_many", cypher, params)
         )
         return {rec["key"]: _public_entity_properties(rec["props"]) for rec in records}
 
-    def entity_properties(self, *, pot_id: str, entity_key: str) -> dict[str, Any]:
-        result = self._query(
-            "entity_properties",
-            _ENTITY_PROPERTIES_CYPHER,
-            params={"gid": pot_id, "key": entity_key},
-        )
+    def entity_properties(
+        self, *, pot_id: str, entity_key: str, allowed: AllowedSources | None = None
+    ) -> dict[str, Any]:
+        params = {"gid": pot_id, "key": entity_key}
+        cypher = _filtering(_ENTITY_PROPERTIES_CYPHER, params, allowed, "e")
+        result = self._query("entity_properties", cypher, params)
         records = _records_from_result(result)
         if not records:
             return {}

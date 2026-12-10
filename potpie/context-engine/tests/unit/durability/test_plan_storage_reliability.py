@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -166,6 +167,25 @@ def test_unreadable_store_is_not_absence(tmp_path, monkeypatch):
     monkeypatch.setattr(sqlite3, "connect", denied)
     with pytest.raises(MutationPersistenceError, match="unreadable"):
         store.save(record)
+
+
+def test_plan_reads_are_detached_and_see_writes_by_other_processes(tmp_path):
+    record = _proposal(LocalSqliteGraphPlanStore(tmp_path))
+    store = LocalSqliteGraphPlanStore(tmp_path)
+    assert store.list(pot_id="p", mutation_id=record.mutation_id) == (record,)
+
+    # A caller cannot change what later reads return.
+    store.list(pot_id="p")[0].original_payload["operations"].clear()
+    store.get(pot_id="p", plan_id=record.plan_id).original_payload.clear()
+    assert store.get(pot_id="p", plan_id=record.plan_id) == record
+
+    # A write through the store, and one by another process, are both seen.
+    renamed = replace(record, detail="saved here")
+    store.save(renamed)
+    assert store.get(pot_id="p", plan_id=record.plan_id) == renamed
+    LocalSqliteGraphPlanStore(tmp_path).save(replace(record, detail="elsewhere"))
+    assert store.get(pot_id="p", plan_id=record.plan_id).detail == "elsewhere"
+    assert store.list(pot_id="p")[0].detail == "elsewhere"
 
 
 def test_memory_store_detaches_inputs_outputs_and_cas_state():

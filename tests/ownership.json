@@ -2531,7 +2531,7 @@
       "owner": "runtime",
       "execution": "functional",
       "tests": [
-        "test_the_host_catalog_has_the_twelve_operations_and_their_safety",
+        "test_the_host_catalog_has_the_thirteen_operations_and_their_safety",
         "test_host_operations_reuse_the_pot_contract_types",
         "test_the_local_daemon_catalog_does_not_carry_host_operations",
         "test_operation_spec_answers_for_every_family",

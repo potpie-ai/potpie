@@ -8,7 +8,12 @@ import re
 from collections.abc import Iterable
 from datetime import datetime, timezone
 
-from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter, ClaimRow
+from potpie_context_engine.core.repository_visibility import NO_REPOSITORY
+from potpie_context_engine.core.ports.claim_query import (
+    ClaimQueryFilter,
+    ClaimRow,
+    AllowedSources,
+)
 
 from potpie_context_engine.core.claim_codec import (
     CONTRACT_EDGE_KEYS,
@@ -216,6 +221,105 @@ def vector_filter_is_selective(filter_: ClaimQueryFilter) -> bool:
     return bool(filter_.predicate_in or filter_.subgraph_not_in)
 
 
+def _stored_list_cypher(value: str, *, ids: bool) -> str:
+    """``value`` as a list, also when an older engine stored its JSON text.
+
+    The in-query form of ``repository_visibility._stored_list``. String
+    functions fail on a list, and list functions on a string, so the text of
+    a flat JSON list is split only inside a comprehension that keeps strings.
+    """
+    items = "split(replace(replace(text, '[', ''), ']', ''), ',')"
+    parsed = (
+        f"[item IN {items} WHERE trim(item) <> '' | toInteger(trim(item))]"
+        if ids
+        # A name keeps its own spaces: quotes are dropped after trimming.
+        else f"[name IN [item IN {items} | replace(trim(item), '\"', '')]"
+        " WHERE name <> '']"
+    )
+    return (
+        f"coalesce(head([text IN [{value}] WHERE typeOf(text) = 'String'"
+        f" | {parsed}]), CASE typeOf({value}) WHEN 'List' THEN {value}"
+        " ELSE [] END)"
+    )
+
+
+def _unreadable_cypher(value: str, *, ids: bool) -> str:
+    """Whether ``value`` is JSON text ``_stored_list_cypher`` cannot read.
+
+    The in-query form of ``repository_visibility._unreadable``: text with an
+    escape, with ``,[]"`` inside a name, or with an id that is not an integer.
+    """
+
+    def count(char: str) -> str:
+        return f"(size(text) - size(replace(text, '{char}', '')))"
+
+    inner = "trim(replace(replace(text, '[', ''), ']', ''))"
+    quotes = count('"')
+    if ids:
+        listed = (
+            f"{quotes} = 0 AND ({inner} = '' OR all(item IN split({inner},"
+            " ',') WHERE toString(toInteger(trim(item))) = trim(item)))"
+        )
+    else:
+        listed = (
+            f"({quotes} = 2 * ({count(',')} + 1) OR ({quotes} = 0 AND {inner} = ''))"
+        )
+    readable = (
+        "NOT text CONTAINS '\\\\' AND trim(text) STARTS WITH '['"
+        f" AND trim(text) ENDS WITH ']' AND {count('[')} = 1"
+        f" AND {count(']')} = 1 AND {listed}"
+    )
+    return (
+        f"(false IN [text IN [{value}] WHERE typeOf(text) = 'String'"
+        f" | coalesce({readable}, false)])"
+    )
+
+
+def visible_cypher(element: str) -> str:
+    """A predicate that holds when every source ``element`` records is allowed.
+
+    The in-query form of ``repository_visibility.is_hidden``, over the
+    ``$allowed_ids``, ``$allowed_repos``, ``$any_source`` and ``$hidden_repos``
+    parameters of ``allowed_params``: an element marked known outside sources,
+    or recording none, holds too.
+    """
+    ids = _stored_list_cypher(f"{element}.prov_sources", ids=True)
+    names = _stored_list_cypher(f"{element}.prov_repositories", ids=False)
+    unreadable = " OR ".join(
+        _unreadable_cypher(f"{element}.{name}", ids=name == "prov_sources")
+        for name in ("prov_sources", "prov_repositories")
+    )
+    return (
+        f"(NOT ({unreadable}) AND ('{NO_REPOSITORY}' IN {names}"
+        f" OR (all(prov_id IN {ids} WHERE $any_source OR prov_id IN $allowed_ids)"
+        f" AND all(prov_repo IN {names} WHERE NOT prov_repo IN $hidden_repos"
+        f" AND ($any_source OR prov_repo IN $allowed_repos)))))"
+    )
+
+
+def allowed_params(allowed: AllowedSources) -> dict[str, object]:
+    return {
+        "allowed_ids": sorted(allowed.ids),
+        "allowed_repos": sorted(allowed.repositories),
+        "any_source": allowed.any_source,
+        "hidden_repos": sorted(allowed.hidden_repositories),
+    }
+
+
+def visible_only(cypher: str, *elements: str) -> str:
+    """``cypher`` with its last ``WHERE`` also requiring each element visible.
+
+    Called on every read that filters, even one that allows nothing; a read
+    that filters nothing runs its query unchanged.
+    """
+    # The last RETURN, however it is spaced: templates are written on one line
+    # or several.
+    *_, last = re.finditer(r"\sRETURN\s", cypher)
+    head, tail = cypher[: last.start()], cypher[last.end() :]
+    clauses = "".join(f"\n  AND {visible_cypher(e)}" for e in elements)
+    return f"{head}{clauses}\nRETURN {tail}"
+
+
 ENTITY_LABELS_CYPHER = """
 MATCH (e:Entity {group_id: $gid})
 WHERE e.entity_key IN $keys AND coalesce(e.retired,false)=false
@@ -228,6 +332,7 @@ __all__ = [
     "ENTITY_LABELS_CYPHER",
     "FIND_CLAIMS_CYPHER",
     "RESERVED_EDGE_KEYS",
+    "allowed_params",
     "claim_query_params",
     "embedding_score",
     "iso",
@@ -238,4 +343,6 @@ __all__ = [
     "vector_candidate_k",
     "vector_filter_is_selective",
     "vector_property",
+    "visible_cypher",
+    "visible_only",
 ]
