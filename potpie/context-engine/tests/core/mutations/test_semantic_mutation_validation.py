@@ -116,11 +116,30 @@ def test_entity_refs_cannot_write_engine_owned_properties(properties) -> None:
         assert [i.code for i in plan.errors] == ["reserved_entity_property"]
 
 
+@pytest.mark.parametrize(
+    "subject",
+    [
+        {"key": "decision:use-postgres", "type": "Decision"},
+        {"key": "decision:use-postgres"},
+        {"key": "policy:retention", "type": "Policy"},
+    ],
+)
+def test_lifecycle_status_cannot_be_written_through_properties(subject) -> None:
+    subject = {**subject, "properties": {"status": "superseded"}}
+    plan = validate_semantic_request(_req({"op": "upsert_entity", "subject": subject}))
+    assert plan.decision == "rejected"
+    assert [i.code for i in plan.errors] == ["reserved_entity_property"]
+
+
 def test_entity_refs_keep_ordinary_properties() -> None:
     subject = {
         "key": "service:payments-api",
         "type": "Service",
-        "properties": {"language": "python", "status_page": "https://status"},
+        "properties": {
+            "language": "python",
+            "status": "degraded",
+            "status_page": "https://status",
+        },
     }
     plan = validate_semantic_request(_req({"op": "upsert_entity", "subject": subject}))
     assert plan.decision == "apply"

@@ -432,11 +432,18 @@ def _validate_entity_ref(ref, role, *, required, err, warn) -> None:
             f"{role} key {ref.key!r} does not match the canonical key prefix for "
             f"{ref.type!r}",
         )
+    # The ontology reads `status` as the lifecycle state of types that have one.
+    prefix = entity_key_prefix(ref.key)
+    has_lifecycle = any(
+        spec.lifecycle_states and (spec.label == ref.type or spec.key_prefix == prefix)
+        for spec in _entity_types().values()
+    )
     reserved = sorted(
         name
         for name in map(str, ref.properties)
         if name in _RESERVED_ENTITY_PROPERTIES
         or name.startswith(_RESERVED_ENTITY_PROPERTY_PREFIXES)
+        or (has_lifecycle and name == "status")
     )
     if reserved:
         err(

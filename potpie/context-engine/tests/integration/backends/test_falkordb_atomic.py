@@ -422,9 +422,10 @@ def test_claim_writes_that_miss_the_plan_roll_back_without_a_receipt(
 
     assert backend.mutation.current_version("p") == 0
     assert not backend.claim_query.find_claims(ClaimQueryFilter(pot_id="p"))
-    assert not backend.claim_query.entity_properties(
-        pot_id="p", entity_key="service:web"
-    )
+    for upsert in mixed.entity_upserts:
+        assert not backend.claim_query.entity_properties(
+            pot_id="p", entity_key=upsert.entity_key
+        )
     assert (
         backend.mutation.lookup_execution(
             mixed, expected_pot_id="p", mutation_id="lossy"
