@@ -59,7 +59,7 @@ def test_command_output_preserves_unicode_on_both_streams(as_json: bool) -> None
             _common.emit({"text": sample}, human=sample)
             emit_error("Probe", sample)
 
-        cli.app = command
+        cli._app_for = lambda args: command
         cli.run_cli([])
         """
     )

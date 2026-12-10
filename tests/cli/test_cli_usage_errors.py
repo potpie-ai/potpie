@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import click
 import pytest
@@ -143,7 +143,7 @@ def test_run_cli_abort_exits_cleanly(
     abort_exc: BaseException,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    with patch.object(host_cli, "app", side_effect=abort_exc):
+    with patch.object(host_cli, "_app_for", return_value=Mock(side_effect=abort_exc)):
         with pytest.raises(typer.Exit) as exc_info:
             host_cli.run_cli(["pot", "list"])
 
@@ -154,7 +154,9 @@ def test_run_cli_abort_exits_cleanly(
 
 
 def test_main_converts_abort_to_system_exit() -> None:
-    with patch.object(host_cli, "app", side_effect=typer.Abort()):
+    with patch.object(
+        host_cli, "_app_for", return_value=Mock(side_effect=typer.Abort())
+    ):
         with pytest.raises(SystemExit) as exc_info:
             host_cli.main()
 

@@ -1375,7 +1375,10 @@
         "test_root_help_includes_first_run_block",
         "test_auth_is_current_and_cloud_is_outside_default_commands_panel",
         "test_cloud_lives_in_coming_soon_panel",
-        "test_coming_soon_panel_follows_commands"
+        "test_coming_soon_panel_follows_commands",
+        "test_a_command_source_attaches_exactly_the_commands_it_declares",
+        "test_full_app_is_every_declared_command",
+        "test_one_command_loads_only_its_own_command_module"
       ]
     },
     {

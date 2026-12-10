@@ -1,113 +1,218 @@
-"""Potpie-owned runtime composition and resource-management boundaries."""
+"""Potpie-owned runtime composition and resource-management boundaries.
 
-from potpie.runtime.clients import (
-    ClientOutcome,
-    DaemonControlClient,
-    DaemonEngineClient,
-    DaemonTransport,
-    DestructiveConfirmation,
-    EngineClient,
-    LocalEngineClient,
-    TypedEngineOperationHandler,
-    TypedOperationHandler,
-)
-from potpie.runtime.codec import (
-    decode_request,
-    decode_response,
-    encode_request,
-    encode_response,
-)
-from potpie.runtime.coordinator import ConflictKey, OperationCoordinator
-from potpie.runtime.controller import (
-    ControllerStatus,
-    DaemonBootFactory,
-    DaemonBootSpec,
-    DaemonController,
-    DaemonLaunchSpec,
-    DaemonProcessHandle,
-    DaemonProcessObserver,
-    StopResult,
-    DaemonObserver,
-)
-from potpie.runtime.operations import (
-    DAEMON_CONTROL_SAFETY,
-    ENGINE_OPERATION_CATALOG,
-    DaemonControlOperation,
-    EngineOperation,
-    OperationSpec,
-    SafetyClass,
-    operation_capabilities,
-    operation_catalog_fingerprint,
-)
-from potpie.runtime.ownership import RuntimeOwnershipLock
-from potpie.runtime.protocol import (
-    PROTOCOL_MAX_VERSION,
-    PROTOCOL_MIN_VERSION,
-    PROTOCOL_VERSION,
-    DaemonBuild,
-    DaemonInternalError,
-    DaemonStatusPayload,
-    DaemonStatusRequest,
-    DaemonStatusResult,
-    EngineOperationRequest,
-    FailureResponse,
-    HandshakePayload,
-    HandshakeRequest,
-    HandshakeResult,
-    HostOperationRequest,
-    ProtocolError,
-    ProtocolRequest,
-    ProtocolResponse,
-    ProtocolTransportError,
-    RuntimeBoundaryError,
-    ShutdownPayload,
-    ShutdownRequest,
-    ShutdownResult,
-    SuccessResponse,
-    TransportFailure,
-)
-from potpie.runtime.resource_manager import (
-    AcquisitionRequest,
-    AuthenticatedActor,
-    AuthenticationError,
-    AuthorizationError,
-    AuthorizationScope,
-    AuthorizedContextLease,
-    CompositionFingerprint,
-    ContextResourceManager,
-    ContextSelector,
-    DestructiveIntent,
-    HostResource,
-    LeaseOwnership,
-    ResourceComposition,
-    ResourceLifecycleError,
-    SelectionError,
-)
-from potpie.runtime.remote import HostConnection, connect
-from potpie.runtime.transport import (
-    HttpDaemonTransport,
-    RuntimeEndpoint,
-    generate_bearer_token,
-)
+Every name below loads from its module on first use. Importing this package
+runs none of them, so a caller that needs one submodule, such as
+``potpie.runtime.settings``, does not pay for the operation catalog, the
+protocol codec, or the HTTP client.
+"""
 
-# The daemon server imports aiohttp, which clients never need, so its names
-# load on first use instead of with the package.
-_SERVER_EXPORTS = frozenset(
-    {
-        "AuthenticatedDaemonCaller",
-        "CanonicalDaemonRuntime",
-        "EngineOperationHandler",
-        "run_foreground",
-    }
-)
+from __future__ import annotations
+
+from importlib import import_module
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from potpie.runtime.clients import (
+        ClientOutcome,
+        DaemonControlClient,
+        DaemonEngineClient,
+        DaemonTransport,
+        DestructiveConfirmation,
+        EngineClient,
+        LocalEngineClient,
+        TypedEngineOperationHandler,
+        TypedOperationHandler,
+    )
+    from potpie.runtime.codec import (
+        decode_request,
+        decode_response,
+        encode_request,
+        encode_response,
+    )
+    from potpie.runtime.coordinator import (
+        ConflictKey,
+        OperationCoordinator,
+    )
+    from potpie.runtime.controller import (
+        ControllerStatus,
+        DaemonBootFactory,
+        DaemonBootSpec,
+        DaemonController,
+        DaemonLaunchSpec,
+        DaemonProcessHandle,
+        DaemonProcessObserver,
+        StopResult,
+        DaemonObserver,
+    )
+    from potpie.runtime.operations import (
+        DAEMON_CONTROL_SAFETY,
+        ENGINE_OPERATION_CATALOG,
+        DaemonControlOperation,
+        EngineOperation,
+        OperationSpec,
+        SafetyClass,
+        operation_capabilities,
+        operation_catalog_fingerprint,
+    )
+    from potpie.runtime.ownership import (
+        RuntimeOwnershipLock,
+    )
+    from potpie.runtime.protocol import (
+        PROTOCOL_MAX_VERSION,
+        PROTOCOL_MIN_VERSION,
+        PROTOCOL_VERSION,
+        DaemonBuild,
+        DaemonInternalError,
+        DaemonStatusPayload,
+        DaemonStatusRequest,
+        DaemonStatusResult,
+        EngineOperationRequest,
+        FailureResponse,
+        HandshakePayload,
+        HandshakeRequest,
+        HandshakeResult,
+        HostOperationRequest,
+        ProtocolError,
+        ProtocolRequest,
+        ProtocolResponse,
+        ProtocolTransportError,
+        RuntimeBoundaryError,
+        ShutdownPayload,
+        ShutdownRequest,
+        ShutdownResult,
+        SuccessResponse,
+        TransportFailure,
+    )
+    from potpie.runtime.resource_manager import (
+        AcquisitionRequest,
+        AuthenticatedActor,
+        AuthenticationError,
+        AuthorizationError,
+        AuthorizationScope,
+        AuthorizedContextLease,
+        CompositionFingerprint,
+        ContextResourceManager,
+        ContextSelector,
+        DestructiveIntent,
+        HostResource,
+        LeaseOwnership,
+        ResourceComposition,
+        ResourceLifecycleError,
+        SelectionError,
+    )
+    from potpie.runtime.remote import (
+        HostConnection,
+        connect,
+    )
+    from potpie.runtime.transport import (
+        HttpDaemonTransport,
+        RuntimeEndpoint,
+        generate_bearer_token,
+    )
+    from potpie.runtime.server import (
+        AuthenticatedDaemonCaller,
+        CanonicalDaemonRuntime,
+        EngineOperationHandler,
+        run_foreground,
+    )
+
+#: Public name -> the module that defines it.
+_EXPORTS: dict[str, str] = {
+    "ClientOutcome": "potpie.runtime.clients",
+    "DaemonControlClient": "potpie.runtime.clients",
+    "DaemonEngineClient": "potpie.runtime.clients",
+    "DaemonTransport": "potpie.runtime.clients",
+    "DestructiveConfirmation": "potpie.runtime.clients",
+    "EngineClient": "potpie.runtime.clients",
+    "LocalEngineClient": "potpie.runtime.clients",
+    "TypedEngineOperationHandler": "potpie.runtime.clients",
+    "TypedOperationHandler": "potpie.runtime.clients",
+    "decode_request": "potpie.runtime.codec",
+    "decode_response": "potpie.runtime.codec",
+    "encode_request": "potpie.runtime.codec",
+    "encode_response": "potpie.runtime.codec",
+    "ConflictKey": "potpie.runtime.coordinator",
+    "OperationCoordinator": "potpie.runtime.coordinator",
+    "ControllerStatus": "potpie.runtime.controller",
+    "DaemonBootFactory": "potpie.runtime.controller",
+    "DaemonBootSpec": "potpie.runtime.controller",
+    "DaemonController": "potpie.runtime.controller",
+    "DaemonLaunchSpec": "potpie.runtime.controller",
+    "DaemonProcessHandle": "potpie.runtime.controller",
+    "DaemonProcessObserver": "potpie.runtime.controller",
+    "StopResult": "potpie.runtime.controller",
+    "DaemonObserver": "potpie.runtime.controller",
+    "DAEMON_CONTROL_SAFETY": "potpie.runtime.operations",
+    "ENGINE_OPERATION_CATALOG": "potpie.runtime.operations",
+    "DaemonControlOperation": "potpie.runtime.operations",
+    "EngineOperation": "potpie.runtime.operations",
+    "OperationSpec": "potpie.runtime.operations",
+    "SafetyClass": "potpie.runtime.operations",
+    "operation_capabilities": "potpie.runtime.operations",
+    "operation_catalog_fingerprint": "potpie.runtime.operations",
+    "RuntimeOwnershipLock": "potpie.runtime.ownership",
+    "PROTOCOL_MAX_VERSION": "potpie.runtime.protocol",
+    "PROTOCOL_MIN_VERSION": "potpie.runtime.protocol",
+    "PROTOCOL_VERSION": "potpie.runtime.protocol",
+    "DaemonBuild": "potpie.runtime.protocol",
+    "DaemonInternalError": "potpie.runtime.protocol",
+    "DaemonStatusPayload": "potpie.runtime.protocol",
+    "DaemonStatusRequest": "potpie.runtime.protocol",
+    "DaemonStatusResult": "potpie.runtime.protocol",
+    "EngineOperationRequest": "potpie.runtime.protocol",
+    "FailureResponse": "potpie.runtime.protocol",
+    "HandshakePayload": "potpie.runtime.protocol",
+    "HandshakeRequest": "potpie.runtime.protocol",
+    "HandshakeResult": "potpie.runtime.protocol",
+    "HostOperationRequest": "potpie.runtime.protocol",
+    "ProtocolError": "potpie.runtime.protocol",
+    "ProtocolRequest": "potpie.runtime.protocol",
+    "ProtocolResponse": "potpie.runtime.protocol",
+    "ProtocolTransportError": "potpie.runtime.protocol",
+    "RuntimeBoundaryError": "potpie.runtime.protocol",
+    "ShutdownPayload": "potpie.runtime.protocol",
+    "ShutdownRequest": "potpie.runtime.protocol",
+    "ShutdownResult": "potpie.runtime.protocol",
+    "SuccessResponse": "potpie.runtime.protocol",
+    "TransportFailure": "potpie.runtime.protocol",
+    "AcquisitionRequest": "potpie.runtime.resource_manager",
+    "AuthenticatedActor": "potpie.runtime.resource_manager",
+    "AuthenticationError": "potpie.runtime.resource_manager",
+    "AuthorizationError": "potpie.runtime.resource_manager",
+    "AuthorizationScope": "potpie.runtime.resource_manager",
+    "AuthorizedContextLease": "potpie.runtime.resource_manager",
+    "CompositionFingerprint": "potpie.runtime.resource_manager",
+    "ContextResourceManager": "potpie.runtime.resource_manager",
+    "ContextSelector": "potpie.runtime.resource_manager",
+    "DestructiveIntent": "potpie.runtime.resource_manager",
+    "HostResource": "potpie.runtime.resource_manager",
+    "LeaseOwnership": "potpie.runtime.resource_manager",
+    "ResourceComposition": "potpie.runtime.resource_manager",
+    "ResourceLifecycleError": "potpie.runtime.resource_manager",
+    "SelectionError": "potpie.runtime.resource_manager",
+    "HostConnection": "potpie.runtime.remote",
+    "connect": "potpie.runtime.remote",
+    "HttpDaemonTransport": "potpie.runtime.transport",
+    "RuntimeEndpoint": "potpie.runtime.transport",
+    "generate_bearer_token": "potpie.runtime.transport",
+    "AuthenticatedDaemonCaller": "potpie.runtime.server",
+    "CanonicalDaemonRuntime": "potpie.runtime.server",
+    "EngineOperationHandler": "potpie.runtime.server",
+    "run_foreground": "potpie.runtime.server",
+}
 
 
 def __getattr__(name: str) -> object:
-    if name in _SERVER_EXPORTS:
-        from potpie.runtime import server
+    module = _EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(module), name)
+    globals()[name] = value
+    return value
 
-        return getattr(server, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *_EXPORTS})
 
 
 __all__ = [

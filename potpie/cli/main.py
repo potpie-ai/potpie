@@ -11,31 +11,17 @@ canonical daemon ``EngineClient`` without changing command contracts.
 
 from __future__ import annotations
 
+import functools
 import json
 import platform
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from importlib import import_module
 
 import click
 import typer
 
 from potpie import build_info
-from potpie.cli.commands import auth as auth_cmds
-from potpie.cli.commands import code as code_cmds
-from potpie.cli.commands import (
-    bootstrap,
-    cloud,
-    daemon,
-    graph,
-    ledger,
-    pots,
-    telemetry,
-)
-from potpie.cli.commands import host as host_cmds
-from potpie.cli.commands import query as query_cmds
-from potpie.cli.commands import resource as resource_cmds
-from potpie.cli.commands import skills as skills_cmds
-from potpie.cli.commands import ui as ui_cmds
 from potpie.cli.commands._common import (
     EXIT_VALIDATION,
     bootstrap_output_flags_from_argv,
@@ -121,7 +107,80 @@ def _apply_host_override(raw: str) -> None:
         host_registry.set_current_origin(origin)
 
 
-def build_app() -> typer.Typer:
+_Attach = Callable[[typer.Typer], None]
+
+
+def _registrar(module: str) -> _Attach:
+    """Attach a command module's top-level commands with its ``register``."""
+
+    def attach(app: typer.Typer) -> None:
+        import_module(f"potpie.cli.commands.{module}").register(app)
+
+    return attach
+
+
+def _group(module: str, attribute: str, name: str, **options: str) -> _Attach:
+    """Attach one Typer sub-app of a command module as the ``name`` group."""
+
+    def attach(app: typer.Typer) -> None:
+        commands = import_module(f"potpie.cli.commands.{module}")
+        app.add_typer(getattr(commands, attribute), name=name, **options)
+
+    return attach
+
+
+#: Every root command, in help order, with what attaches it. A command module
+#: is imported only when one of its commands is attached, so an invocation
+#: loads the module of the command it names and no other (see ``_app_for``).
+#: Top-level commands come first (the four-tool surface, bootstrap, auth/login),
+#: then one group per cli-flow.md section. Cloud stays discoverable but below
+#: the local happy path: managed routing is still in development.
+_COMMAND_SOURCES: tuple[tuple[tuple[str, ...], _Attach], ...] = (
+    (("resolve", "search", "record"), _registrar("query")),
+    (
+        ("setup", "status", "doctor", "whoami", "use", "config"),
+        _registrar("bootstrap"),
+    ),
+    (
+        (
+            "login",
+            "logout",
+            "github",
+            "gitlab",
+            "linear",
+            "jira",
+            "confluence",
+            "gitbucket",
+            "auth",
+        ),
+        _registrar("auth"),
+    ),
+    (("ui",), _registrar("ui")),
+    (("host",), _group("host", "host_app", "host")),
+    (("pot",), _group("pots", "pot_app", "pot")),
+    (("source",), _group("pots", "source_app", "source")),
+    (("daemon",), _group("daemon", "daemon_app", "daemon")),
+    (("ledger",), _group("ledger", "ledger_app", "ledger")),
+    (("graph",), _group("graph", "graph_app", "graph")),
+    (("timeline",), _group("graph", "timeline_app", "timeline")),
+    (("backend",), _group("graph", "backend_app", "backend")),
+    (("skills",), _group("skills", "skills_app", "skills")),
+    (("resource",), _group("resource", "resource_app", "resource")),
+    (("code",), _group("code", "code_app", "code")),
+    (
+        ("cloud",),
+        _group("cloud", "cloud_app", "cloud", rich_help_panel="Coming soon"),
+    ),
+    (("telemetry",), _group("telemetry", "telemetry_app", "telemetry")),
+)
+
+
+def build_app(commands: Sequence[str] | None = None) -> typer.Typer:
+    """The root app with every command, or only the sources of ``commands``.
+
+    A source that provides several commands attaches all of them. An empty
+    ``commands`` gives the root options alone, which is all ``--version`` needs.
+    """
     app = typer.Typer(
         name="potpie",
         help=_ROOT_HELP,
@@ -186,37 +245,61 @@ def build_app() -> typer.Typer:
         if host:
             _apply_host_override(host)
 
-    # Top-level commands (the four-tool surface + bootstrap + auth/login).
-    query_cmds.register(app)
-    bootstrap.register(app)
-    auth_cmds.register(app)
-    ui_cmds.register(app)
-
-    # Command groups (one per cli-flow.md section).
-    app.add_typer(host_cmds.host_app, name="host")
-    app.add_typer(pots.pot_app, name="pot")
-    app.add_typer(pots.source_app, name="source")
-    app.add_typer(daemon.daemon_app, name="daemon")
-    app.add_typer(ledger.ledger_app, name="ledger")
-    app.add_typer(graph.graph_app, name="graph")
-    app.add_typer(graph.timeline_app, name="timeline")
-    app.add_typer(graph.backend_app, name="backend")
-    app.add_typer(skills_cmds.skills_app, name="skills")
-    app.add_typer(resource_cmds.resource_app, name="resource")
-    app.add_typer(code_cmds.code_app, name="code")
-    # Keep cloud discoverable but below the local happy path — managed routing
-    # is still in development (see cli-flow.md).
-    app.add_typer(
-        cloud.cloud_app,
-        name="cloud",
-        rich_help_panel="Coming soon",
-    )
-    app.add_typer(telemetry.telemetry_app, name="telemetry")
-
+    wanted = None if commands is None else frozenset(commands)
+    for names, attach in _COMMAND_SOURCES:
+        if wanted is None or not wanted.isdisjoint(names):
+            attach(app)
     return app
 
 
-app = build_app()
+@functools.cache
+def _full_app() -> typer.Typer:
+    return build_app()
+
+
+@functools.cache
+def _partial_app(command: str | None) -> typer.Typer:
+    return build_app(() if command is None else (command,))
+
+
+_COMMAND_NAMES: frozenset[str] = frozenset(
+    name for names, _attach in _COMMAND_SOURCES for name in names
+)
+#: Root flags that take no value and can precede the command.
+_ROOT_FLAGS: frozenset[str] = frozenset({"--json", "--verbose", "-v"})
+
+
+def _app_for(args: Sequence[str]) -> typer.Typer:
+    """The smallest app that parses ``args`` exactly as the full app would.
+
+    One invocation runs one command, and importing every command module to
+    reach it is most of the CLI's start-up time. So when ``args`` names a known
+    root command after nothing but root options, only that command's source is
+    attached; ``--version`` first needs no command at all. Anything else, such
+    as root help, an unknown command or an unknown root option, goes to the
+    full app, so its output and its errors do not change.
+    """
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg in _ROOT_FLAGS or arg.startswith("--host="):
+            index += 1
+        elif arg == "--host":
+            index += 2
+        elif arg == "--version":
+            return _partial_app(None)
+        elif arg in _COMMAND_NAMES:
+            return _partial_app(arg)
+        else:
+            break
+    return _full_app()
+
+
+def __getattr__(name: str) -> object:
+    # ``potpie.cli.main.app`` is the full app, built when first asked for.
+    if name == "app":
+        return _full_app()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _click_error_message(exc: Exception) -> str:
@@ -298,6 +381,7 @@ def run_cli(argv: list[str] | None = None) -> None:
         configure_error_output(as_json=True)
     configure_cli_logging(is_verbose())
 
+    app = _app_for(args)
     try:
         try:
             exit_code = app(args, standalone_mode=False)
