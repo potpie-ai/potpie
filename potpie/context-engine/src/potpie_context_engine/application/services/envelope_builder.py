@@ -179,7 +179,8 @@ class EnvelopeBuilder:
                 )
             )
 
-        items.sort(key=lambda i: i.score, reverse=True)
+        # Ties break on family and key, not on reader completion order.
+        items.sort(key=lambda i: (-i.score, i.include, i.candidate_key))
 
         return AgentEnvelope(
             pot_id=pot_id,
