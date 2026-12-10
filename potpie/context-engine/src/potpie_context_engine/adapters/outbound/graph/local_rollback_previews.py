@@ -22,20 +22,31 @@ class LocalRollbackPreviews:
     def __init__(self, path: Path):
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(path)) as conn, conn:
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS rollback_previews (id TEXT PRIMARY KEY, pot TEXT NOT NULL, payload TEXT NOT NULL, hash TEXT NOT NULL, expires REAL)"
-            )
-            columns = {
-                row[1] for row in conn.execute("PRAGMA table_info(rollback_previews)")
-            }
-            if "expires" not in columns:
-                # Older stores have no expiry; start their retention clock now.
-                conn.execute("ALTER TABLE rollback_previews ADD COLUMN expires REAL")
+        # Autocommit mode, so the explicit transaction also covers the schema
+        # change: concurrent starts serialize and a cut-off migration reruns.
+        with closing(sqlite3.connect(path, timeout=30, isolation_level=None)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
                 conn.execute(
-                    "UPDATE rollback_previews SET expires=? WHERE expires IS NULL",
-                    (time.time(),),
+                    "CREATE TABLE IF NOT EXISTS rollback_previews (id TEXT PRIMARY KEY, pot TEXT NOT NULL, payload TEXT NOT NULL, hash TEXT NOT NULL, expires REAL)"
                 )
+                columns = {
+                    row[1]
+                    for row in conn.execute("PRAGMA table_info(rollback_previews)")
+                }
+                if "expires" not in columns:
+                    # Older stores have no expiry; start their retention clock now.
+                    conn.execute(
+                        "ALTER TABLE rollback_previews ADD COLUMN expires REAL"
+                    )
+                    conn.execute(
+                        "UPDATE rollback_previews SET expires=? WHERE expires IS NULL",
+                        (time.time(),),
+                    )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
 
     async def put_async(self, preview, request):
         raw, digest = journal_json((preview, request)), journal_hash((preview, request))
