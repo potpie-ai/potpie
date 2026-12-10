@@ -216,6 +216,9 @@ def takes_keyword(fn: Any, name: str) -> bool:
     except (TypeError, ValueError):
         return False
     param = params.get(name)
-    if param is not None and param.kind is not inspect.Parameter.POSITIONAL_ONLY:
+    if param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
         return True
     return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
