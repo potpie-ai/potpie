@@ -312,23 +312,37 @@ def publish(
         epoch = _collection_epoch(conn, collection)
     if not points:
         return len(rows)
-    transport.upsert(collection, points)
     point_ids = [point["id"] for point in points]
-    with guard, write_transaction(conn):
-        placeholders = ",".join("?" * len(point_ids))
-        present = {
-            str(row[0])
-            for row in conn.execute(
-                f"SELECT point_id FROM qdrant_points WHERE point_id IN ({placeholders})",
-                point_ids,
-            )
-        }
-        rearm_deletes(conn, [p for p in point_ids if p not in present])
-        if _collection_epoch(conn, collection) == epoch:
-            conn.executemany(
-                "UPDATE qdrant_points SET synced=1 WHERE point_id=? AND synced=0",
-                [(point_id,) for point_id in present],
-            )
+
+    def acknowledge(*, landed: bool) -> None:
+        with guard, write_transaction(conn):
+            placeholders = ",".join("?" * len(point_ids))
+            present = {
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT point_id FROM qdrant_points "
+                    f"WHERE point_id IN ({placeholders})",
+                    point_ids,
+                )
+            }
+            rearm_deletes(conn, [p for p in point_ids if p not in present])
+            if landed and _collection_epoch(conn, collection) == epoch:
+                conn.executemany(
+                    "UPDATE qdrant_points SET synced=1 WHERE point_id=? AND synced=0",
+                    [(point_id,) for point_id in present],
+                )
+
+    try:
+        transport.upsert(collection, points)
+    except BaseException:
+        # A failed request may still have applied remotely, so points deleted
+        # meanwhile still need another delete. Nothing is marked synced.
+        try:
+            acknowledge(landed=False)
+        except Exception:  # noqa: BLE001 - report the upload failure
+            pass
+        raise
+    acknowledge(landed=True)
     return len(rows)
 
 

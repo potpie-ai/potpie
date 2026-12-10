@@ -158,7 +158,11 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                 and (self._health_error is None or age < HEALTH_RETRY_SECONDS)
             ):
                 return self._health_error
-            client, collection = self._client(), self.collection
+            collection = self.collection
+            try:
+                client = self._client()
+            except QdrantError as exc:
+                return self._failed(exc)
 
         def before_create() -> None:
             with self._lock, sync.write_transaction(conn):

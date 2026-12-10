@@ -1123,3 +1123,34 @@ def test_search_does_not_probe_a_healthy_store(tmp_path):
     assert probes == []
     index.drain()
     assert probes == [1]
+
+
+def test_failed_upload_still_requests_delete_of_points_removed_meanwhile(tmp_path):
+    index = make_index(tmp_path)
+    import_doc(index)
+    remote = index.transport
+    upsert = remote.upsert
+
+    def delete_then_apply_and_time_out(collection, points):
+        remote.upsert = upsert
+        index.drop_document(pot_id="p", slug="guide")
+        assert index.drain().remaining == 0
+        remote.lose_upsert_ack = True
+        upsert(collection, points)
+
+    remote.upsert = delete_then_apply_and_time_out
+    assert index.drain().detail
+    assert len(remote.collections[index.collection]) == 5
+    assert index.pending_count() == 5
+    assert index.drain().remaining == 0
+    assert not remote.collections[index.collection]
+
+
+def test_invalid_service_url_keeps_lexical_search(tmp_path):
+    index = QdrantHybridResourceIndex(
+        home=tmp_path, qdrant_url="ftp://localhost:6333", embedder=Embedder()
+    )
+    import_doc(index)
+    assert not index.capabilities().semantic
+    assert index.search(pot_id="p", query="ERR_QUOTA_EXCEEDED").hits
+    assert index.status().ready
