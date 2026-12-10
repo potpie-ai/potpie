@@ -15,6 +15,7 @@ import math
 import os
 import sqlite3
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -38,6 +39,8 @@ from .sqlite_fts import (
 )
 
 EMBED_BATCH = 64
+#: Point ids resolved per statement, under SQLite's oldest bound-variable limit.
+_RESOLVE_BATCH = 500
 pack_vector = sync.pack_vector
 logger = logging.getLogger(__name__)
 
@@ -71,6 +74,16 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
     _health_checked: float = field(default=float("-inf"), init=False, repr=False)
     _owns_transport: bool = field(default=False, init=False, repr=False)
     _stale_point_ids: set[str] = field(default_factory=set, init=False, repr=False)
+    _prepared: dict[tuple[str, str | None], int] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    """Per collection and pot scope, the window id ``prepare_points`` resumes after.
+
+    A cache, never the truth: this index lowers a mark when it writes a vector
+    at or below it, and a drain pass that visits every pending window and
+    still leaves work forgets the mark and scans again, which finds vectors
+    written behind it by anything else.
+    """
 
     def _reconcile_embedder(self, conn: sqlite3.Connection) -> None:
         self._namespace = sync.initialize(conn)
@@ -140,7 +153,19 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
         conn = self._try_connect()
         if conn is None:
             return self._open_error or "index database unavailable"
-        with self._lock:
+        if refresh or self._health_checked == float("-inf"):
+            self._lock.acquire()
+        else:
+            # A search must not queue behind an import or the drain to learn
+            # what it already knows. A fresh answer is reused as is; a stale
+            # one is refreshed only when no writer holds the index, and the
+            # writers refresh it themselves.
+            age = time.monotonic() - self._health_checked
+            if age < (1 if self._health_error else 2):
+                return self._health_error
+            if not self._lock.acquire(blocking=False):
+                return self._health_error
+        try:
             if not sync.model_matches(conn, name, dimensions):
                 return self._failed(
                     QdrantError("resource embedder changed; reopen the index")
@@ -172,6 +197,8 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             except (QdrantError, sqlite3.Error) as exc:
                 return self._failed(QdrantError(str(exc)))
             return self._health_error
+        finally:
+            self._lock.release()
 
     def capabilities(self) -> IndexCapabilities:
         vectors = self._vector_error() is None
@@ -188,35 +215,39 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
         if self._vector_error():
             annotate(fallback_reason="vector_unavailable")
         conn = self._try_connect()
+        result = SqliteFtsResourceIndex.search(self, **kwargs)
         if conn is None:
-            return SqliteFtsResourceIndex.search(self, **kwargs)
-        with self._lock:
-            result = SqliteFtsResourceIndex.search(self, **kwargs)
-            self._rearm_stale_points(conn)
-            if self._health_error:
-                result = dataclasses.replace(
-                    result, detail=self._health_error, match_mode="lexical"
-                )
             return result
+        self._rearm_stale_points(conn)
+        if self._health_error:
+            result = dataclasses.replace(
+                result, detail=self._health_error, match_mode="lexical"
+            )
+        return result
 
     def _rearm_stale_points(self, conn: sqlite3.Connection) -> None:
-        if not self._stale_point_ids:
+        # Cleanup must not make a read wait behind an import, the drain, or a
+        # remote publication. Keep the ids for another search if a writer in
+        # this process or another currently owns SQLite.
+        if not self._stale_point_ids or not self._lock.acquire(blocking=False):
             return
-        timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
         try:
-            # Cleanup must not make a read wait behind a remote publication.
-            # Keep the ids for another search if a writer currently owns SQLite.
-            conn.execute("PRAGMA busy_timeout=0")
-            with sync.write_transaction(conn):
-                conn.executemany(
-                    "UPDATE qdrant_deletes SET completed=0 WHERE point_id=?",
-                    [(point_id,) for point_id in self._stale_point_ids],
-                )
-            self._stale_point_ids.clear()
-        except sqlite3.Error as exc:
-            logger.debug("resource stale-point cleanup deferred: %s", exc)
+            stale = tuple(self._stale_point_ids)
+            timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            try:
+                conn.execute("PRAGMA busy_timeout=0")
+                with sync.write_transaction(conn):
+                    conn.executemany(
+                        "UPDATE qdrant_deletes SET completed=0 WHERE point_id=?",
+                        [(point_id,) for point_id in stale],
+                    )
+                self._stale_point_ids.difference_update(stale)
+            except sqlite3.Error as exc:
+                logger.debug("resource stale-point cleanup deferred: %s", exc)
+            finally:
+                conn.execute(f"PRAGMA busy_timeout={int(timeout)}")
         finally:
-            conn.execute(f"PRAGMA busy_timeout={int(timeout)}")
+            self._lock.release()
 
     def _semantic_arm(
         self,
@@ -276,44 +307,26 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                         span.set_attribute("rows_returned", len(hits))
                 if not hits:
                     break
+                live = self._resolve_points(
+                    conn, pot_id, [str(hit["id"]) for hit in hits]
+                )
                 for hit in hits:
-                    rows = self._search_rows(
-                        conn,
-                        "resolve_point",
-                        "SELECT w.*,c.text AS body FROM qdrant_points p "
-                        "JOIN windows w ON w.id=p.window_id JOIN chunks c ON c.id=w.chunk_id "
-                        "WHERE p.point_id=? AND p.collection=? AND p.synced=1 "
-                        "AND p.embedding=w.embedding AND w.pot_id=? "
-                        "AND w.embedder=? AND w.dimensions=?",
-                        (
-                            str(hit["id"]),
-                            self.collection,
-                            pot_id,
-                            *self._embedder_identity(),
-                        ),
-                    )
-                    if not rows:
+                    row = live.get(str(hit["id"]))
+                    if row is None:
                         # A timed-out upsert may complete after a deletion ACK.
                         # Retained identities keep paging complete and let a
                         # later sighting durably request another delete.
                         self._stale_point_ids.add(str(hit["id"]))
                         continue
-                    row = rows[0]
                     if doc and row["doc"] != doc:
                         continue
                     chunk_id = int(row["chunk_id"])
                     if chunk_id in best:
                         continue
-                    text = (
-                        str(row["text"] or "")
-                        if row["kind"] == WINDOW_KIND_SECTION
-                        else str(row["body"])[
-                            int(row["start"]) : int(row["start"]) + int(row["length"])
-                        ]
-                    )
                     best[chunk_id] = ArmMatch(
-                        snippet=_clean_snippet(text),
+                        snippet="",
                         similarity=max(0.0, min(1.0, float(hit["score"]))),
+                        window=int(row["window_id"]),
                     )
                     if len(best) >= limit:
                         break
@@ -325,6 +338,77 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             self._failed(exc)
             return {}
         return best
+
+    def _resolve_points(
+        self, conn: sqlite3.Connection, pot_id: str, point_ids: Sequence[str]
+    ) -> dict[str, sqlite3.Row]:
+        """The live window behind each point id; a stale id has no entry.
+
+        One statement per page of hits instead of one per hit.
+        """
+        template = (
+            # CROSS JOIN and the unary plus pin the plan to one unique-index
+            # probe per point id. Without statistics the planner prefers to
+            # walk every window of the pot or every point of the collection.
+            "SELECT p.point_id,w.id AS window_id,w.chunk_id,w.doc FROM qdrant_points p "
+            "CROSS JOIN windows w ON w.id=p.window_id "
+            "WHERE p.point_id IN ({ids}) AND +p.collection=? AND p.synced=1 "
+            "AND p.embedding=w.embedding AND w.pot_id=? "
+            "AND w.embedder=? AND w.dimensions=?"
+        )
+        live: dict[str, sqlite3.Row] = {}
+        for start in range(0, len(point_ids), _RESOLVE_BATCH):
+            batch = point_ids[start : start + _RESOLVE_BATCH]
+            rows = self._search_rows(
+                conn,
+                "resolve_points",
+                template.format(ids=",".join("?" * len(batch))),
+                (*batch, self.collection, pot_id, *self._embedder_identity()),
+                template=template,
+            )
+            live.update((str(row["point_id"]), row) for row in rows)
+        return live
+
+    def _semantic_snippets(
+        self, conn: sqlite3.Connection, matches: Mapping[int, ArmMatch]
+    ) -> dict[int, ArmMatch]:
+        """Quote the matched window of each returned hit.
+
+        Only returned hits without a lexical snippet reach here, so the chunk
+        bodies of the rest of the candidate pool are never read.
+        """
+        windows = {
+            match.window: chunk_id
+            for chunk_id, match in matches.items()
+            if match.window is not None
+        }
+        if not windows:
+            return {}
+        template = (
+            "SELECT w.id,w.kind,w.start,w.length,w.text,c.text AS body FROM windows w "
+            "JOIN chunks c ON c.id=w.chunk_id WHERE w.id IN ({ids})"
+        )
+        rows = self._search_rows(
+            conn,
+            "window_snippets",
+            template.format(ids=",".join("?" * len(windows))),
+            list(windows),
+            template=template,
+        )
+        quoted: dict[int, ArmMatch] = {}
+        for row in rows:
+            chunk_id = windows[int(row["id"])]
+            text = (
+                str(row["text"] or "")
+                if row["kind"] == WINDOW_KIND_SECTION
+                else str(row["body"])[
+                    int(row["start"]) : int(row["start"]) + int(row["length"])
+                ]
+            )
+            quoted[chunk_id] = dataclasses.replace(
+                matches[chunk_id], snippet=_clean_snippet(text)
+            )
+        return quoted
 
     def _drain_batch(
         self,
@@ -339,9 +423,11 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
         if pot_id:
             params.append(pot_id)
         params.append(size)
+        # Both partial indexes list only pending windows, in id order.
+        pending = "windows_pending" if pot_id else "windows_pending_id"
         with self._lock:
             rows = conn.execute(
-                "SELECT w.*,i.token,c.text AS body FROM windows w "
+                f"SELECT w.*,i.token,c.text AS body FROM windows w INDEXED BY {pending} "
                 "JOIN qdrant_windows i ON i.window_id=w.id JOIN chunks c ON c.id=w.chunk_id "
                 "WHERE w.embedding IS NULL AND i.skipped_collection IS NOT ? AND w.id>?"
                 + scope
@@ -408,6 +494,8 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                     "WHERE window_id=windows.id AND token=?)",
                     (blob, name, dimensions, row["id"], row["token"]),
                 ).rowcount
+            if updated:
+                self._vectors_added(int(rows[0]["id"]))
         return _EmbeddingBatch(
             embedded=updated,
             skipped=skipped,
@@ -450,8 +538,8 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                 processed=processed,
             )
         error = self._vector_error(refresh=True)
+        spare = 0
         if error is None and conn is not None and budget > 0:
-            name, dimensions = self._embedder_identity()
             try:
                 # Each category has a finite budget, so deletion/migration cannot
                 # starve embedding or make a pass run indefinitely.
@@ -486,36 +574,21 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                         )
                     if not batch.attempted:
                         break
-                published = 0
-                while published < budget:
-                    size = min(EMBED_BATCH, budget - published)
-                    with self._lock:
-                        sync.prepare_points(
-                            conn,
-                            collection=self.collection,
-                            destination=self.destination,
-                            model=name,
-                            dimensions=dimensions,
-                            pot_id=pot_id,
-                            size=size,
-                        )
-                        count = sync.publish(
-                            conn,
-                            self._client(),
-                            collection=self.collection,
-                            namespace=self._namespace,
-                            model=name,
-                            dimensions=dimensions,
-                            pot_id=pot_id,
-                            size=size,
-                        )
-                    if not count:
-                        break
-                    published += count
-                    processed += count
+                published = self._publish_pending(conn, pot_id=pot_id, budget=budget)
+                processed += published
+                spare = budget - published if attempted < budget else 0
             except QdrantError as exc:
                 error = self._failed(exc)
         remaining = self.pending_count(pot_id=pot_id)
+        if remaining and spare and error is None and self._forget_mark(pot_id):
+            # Every pending window was visited and publication stopped early,
+            # yet work remains. A vector written behind the mark, by a repair or
+            # another process, is the case this pass can still finish.
+            try:
+                processed += self._publish_pending(conn, pot_id=pot_id, budget=spare)
+            except QdrantError as exc:
+                error = self._failed(exc)
+            remaining = self.pending_count(pot_id=pot_id)
         self._compact(processed, remaining, error)
         return DrainReport(
             profile=self.profile,
@@ -526,6 +599,52 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             detail=error,
             processed=processed,
         )
+
+    def _publish_pending(
+        self, conn: sqlite3.Connection, *, pot_id: str | None, budget: int
+    ) -> int:
+        """Give embedded windows their points and send up to ``budget`` of them."""
+        name, dimensions = self._embedder_identity()
+        mark = (self.collection, pot_id)
+        published = 0
+        while published < budget:
+            size = min(EMBED_BATCH, budget - published)
+            with self._lock:
+                self._prepared[mark] = sync.prepare_points(
+                    conn,
+                    collection=self.collection,
+                    destination=self.destination,
+                    model=name,
+                    dimensions=dimensions,
+                    pot_id=pot_id,
+                    size=size,
+                    after_id=self._prepared.get(mark, 0),
+                )
+                count = sync.publish(
+                    conn,
+                    self._client(),
+                    collection=self.collection,
+                    namespace=self._namespace,
+                    model=name,
+                    dimensions=dimensions,
+                    pot_id=pot_id,
+                    size=size,
+                )
+            if not count:
+                break
+            published += count
+        return published
+
+    def _forget_mark(self, pot_id: str | None) -> bool:
+        """Drop the resume mark for a scope; whether there was one to drop."""
+        with self._lock:
+            return bool(self._prepared.pop((self.collection, pot_id), 0))
+
+    def _vectors_added(self, first_window_id: int) -> None:
+        """Windows from ``first_window_id`` up gained vectors and need points."""
+        for mark, window_id in self._prepared.items():
+            if window_id >= first_window_id:
+                self._prepared[mark] = first_window_id - 1
 
     def _compact(self, processed: int, remaining: int, error: str | None) -> None:
         """Compact the vector store once a pass's writes have settled.
@@ -590,6 +709,7 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                 self.transport = None
                 self._owns_transport = False
             self._health_checked = float("-inf")
+            self._prepared.clear()
 
 
 __all__ = ["EMBED_BATCH", "QdrantHybridResourceIndex", "pack_vector"]

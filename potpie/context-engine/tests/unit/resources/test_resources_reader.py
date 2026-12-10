@@ -54,12 +54,13 @@ def test_selected_sqlite_plan_explains_the_bound_read_without_actual_metrics(tmp
         assert plain.items
         for number, operation, path in (
             (1, "bm25", "VIRTUAL TABLE INDEX"),
-            (2, "hydrate_chunks", "PRIMARY KEY"),
+            (2, "snippets", "VIRTUAL TABLE INDEX"),
+            (3, "hydrate_chunks", "PRIMARY KEY"),
         ):
             found = service.search(replace(req, profile_plan=number))
             trace = found.metadata["search_profile"]
             plan = trace["db_plan"]
-            assert found.items == plain.items and trace["statement_count"] == 2
+            assert found.items == plain.items and trace["statement_count"] == 3
             assert plan["kind"] == "estimated" and plan["status"] == "ok"
             assert plan["statement_number"] == number and plan["operation"] == operation
             assert any(path in op["operator"] for op in plan["operators"])
