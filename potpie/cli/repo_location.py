@@ -61,35 +61,25 @@ def checkout_root(cwd: Path) -> str:
         return str(cwd)
 
 
-def legacy_path_origin_key(root: Path) -> str | None:
-    """The key earlier releases gave the checkout at ``root`` when its origin
-    is a path on this machine: the origin text, normalized, with a relative
-    one resolved from the checkout root (where it was registered)."""
-
-    remote = run_git_probe(["remote", "get-url", "origin"], cwd=root, timeout=2)
-    if not remote or not is_local_path_remote(remote.strip()):
-        return None
-    text = normalize_repo_ref(remote)
-    if not text:
-        return None
-    if text.startswith("."):
-        return str((Path(root) / text).resolve(strict=False))
-    return repo_identity_key(text)
-
-
-def legacy_key_is_shared(root: Path) -> bool:
-    """Whether the old key of the checkout at ``root`` is the same for every
-    checkout with this origin text: a bare relative path (``repos/origin``)
-    names a different place from each checkout, yet one key for all."""
+def legacy_origin_keys(root: Path, cwd: Path) -> set[str]:
+    """The keys earlier releases may have saved state under for a checkout
+    whose origin is a path on this machine: the origin text, normalized, with
+    a relative one resolved from where it was saved (the checkout root or the
+    current directory). None of them can say which checkout it was saved for:
+    normalization folds distinct origins together."""
 
     remote = (
         run_git_probe(["remote", "get-url", "origin"], cwd=root, timeout=2) or ""
     ).strip()
-    return (
-        bool(remote)
-        and not remote.startswith(("/", ".", "~", "\\"))
-        and not (len(remote) > 1 and remote[1] == ":")
-    )
+    if not remote or not is_local_path_remote(remote):
+        return set()
+    text = normalize_repo_ref(remote)
+    if not text:
+        return set()
+    if text.startswith("."):
+        return {str((Path(base) / text).resolve(strict=False)) for base in (root, cwd)}
+    key = repo_identity_key(text)
+    return {key} if key else set()
 
 
 def current_git_remote(cwd: Path) -> str | None:
@@ -176,8 +166,7 @@ def document_source_ref(source: Path, parsed_sha256: str | None) -> str | None:
 __all__ = [
     "checkout_root",
     "current_git_remote",
-    "legacy_key_is_shared",
-    "legacy_path_origin_key",
+    "legacy_origin_keys",
     "current_repo_identity",
     "document_source_ref",
     "normalize_repo_ref",

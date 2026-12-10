@@ -212,60 +212,69 @@ def test_a_checkout_with_a_path_origin_routes_to_the_pot_it_was_registered_to(
             assert pots_service.repo_defaults.get(identity) == pot, (where, identity)
 
 
+def _asks_for_a_pot(capsys) -> bool:
+    _common.set_json(True)
+    try:
+        _common.current_repo_identity_for_cli()
+    except _common.CliExpectedFailureExit:
+        return "ambiguous_pot" in capsys.readouterr().out
+    finally:
+        _common.set_json(False)
+    return False
+
+
 @pytest.mark.parametrize(
-    "origin, old_key",
+    "case",
     [
-        ("/srv/git/Shop.git", "srv/git/shop"),
-        ("./upstream", None),  # resolved from the checkout root
+        "absolute origin default",
+        "trailing .git differs",
+        "dot-relative default saved in a subdirectory",
+        "registration without a default",
     ],
 )
-def test_a_default_saved_under_a_path_origins_old_key_still_routes(
-    monkeypatch, tmp_path, origin, old_key
+def test_a_link_saved_before_the_upgrade_asks_for_a_pot_instead_of_routing(
+    monkeypatch, tmp_path, capsys, case
 ) -> None:
-    """Earlier releases keyed a checkout with a path origin by the origin's
-    text. A default saved that way still routes writes from anywhere in the
-    checkout, over a later registration that saved no default, until a
-    default is saved under the checkout's own path."""
+    """Earlier releases keyed a checkout with a local origin by the origin's
+    text, which cannot say which checkout it meant (``/srv/a`` and
+    ``/srv/a.git`` share one key). State saved only under it is never
+    followed: the CLI asks for a pot, from anywhere in the checkout, until
+    the checkout is linked under its own path; clearing that link asks again
+    rather than reviving the old one. A managed host never looks it up."""
+    origin = {
+        "absolute origin default": "/srv/git/Shop.git",
+        "trailing .git differs": "/srv/git/Shop",
+        "dot-relative default saved in a subdirectory": "./upstream",
+        "registration without a default": "/srv/git/Shop.git",
+    }[case]
     checkout = _checkout_with_origin(tmp_path / "shop", origin)
-    old_key = old_key or str(checkout / "upstream")
     nested = checkout / "src"
     nested.mkdir()
-    pots_service = _Pots([_Pot("p1", "shop", False)], {}, active=None)
-    pots_service.repo_defaults[old_key] = "p1"
-    _common.set_runtime(_Host(pots_service))
-    for where in (checkout, nested):
-        monkeypatch.chdir(where)
-        assert _common.current_repo_identity_for_cli() == old_key, where
-    # Registered again without a default: the old default still decides.
-    monkeypatch.chdir(checkout)
-    result = CliRunner().invoke(
-        pots.source_app, ["add", "repo", ".", "--pot", "p1", "--no-default"]
+    old_key = (
+        str(nested / "upstream") if case.startswith("dot-relative") else "srv/git/shop"
     )
-    assert result.exit_code == 0, result.output
-    assert _common.current_repo_identity_for_cli() == old_key
-    # A default under its own path wins.
-    pots_service.repo_defaults[str(checkout)] = "p1"
-    assert _common.current_repo_identity_for_cli() == str(checkout)
-
-
-def test_an_old_default_that_cannot_name_one_checkout_asks_for_a_pot(
-    monkeypatch, tmp_path, capsys
-) -> None:
-    """A bare relative origin gives every checkout one old key, though each
-    points somewhere else: a default saved under it is refused rather than
-    guessed, and a managed host never looks it up."""
-    checkout = _checkout_with_origin(tmp_path / "one", "repos/origin")
-    pots_service = _Pots([_Pot("p1", "one", False)], {}, active=None)
-    pots_service.repo_defaults["repos/origin"] = "p1"
+    pots_service = _Pots([_Pot("p1", "shop", False)], {"p1": []}, active=None)
+    if case == "registration without a default":
+        pots_service._sources["p1"] = [
+            _Source("repo", old_key, old_key)  # as main stored '.'
+        ]
+    else:
+        pots_service.repo_defaults[old_key] = "p1"
     _common.set_runtime(_Host(pots_service))
-    monkeypatch.chdir(checkout)
+    # Wherever the old link applied (a relative one only where it was saved).
+    places = (nested,) if case.startswith("dot-relative") else (checkout, nested)
+    for where in places:
+        monkeypatch.chdir(where)
+        assert _asks_for_a_pot(capsys), where
 
-    _common.set_json(True)
-    with pytest.raises(_common.CliExpectedFailureExit):
-        _common.current_repo_identity_for_cli()
-    _common.set_json(False)
-    assert "ambiguous_pot" in capsys.readouterr().out
-
+    # Linked under its own path: it routes there.
+    pots_service.repo_defaults[str(checkout)] = "p1"
+    monkeypatch.chdir(nested)
+    assert _common.current_repo_identity_for_cli() == str(checkout)
+    # Cleared again: the old link does not come back.
+    del pots_service.repo_defaults[str(checkout)]
+    assert _asks_for_a_pot(capsys)
+    # A managed host never looks the old key up.
     monkeypatch.setattr(_common, "current_origin", lambda: _common.MANAGED_ORIGIN)
     assert _common.current_repo_identity_for_cli() == str(checkout)
 

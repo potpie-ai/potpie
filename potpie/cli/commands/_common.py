@@ -1796,51 +1796,52 @@ def _current_repo_identity() -> str | None:
     remote = _current_git_remote(cwd)
     if remote:
         return remote
-    from potpie.cli.repo_location import (
-        checkout_root,
-        legacy_key_is_shared,
-        legacy_path_origin_key,
-    )
+    from potpie.cli.repo_location import checkout_root, legacy_origin_keys
 
     root = checkout_root(cwd)
     if current_origin() == MANAGED_ORIGIN:
         return root
-    # A checkout with a path origin was keyed by that origin's text before.
-    # A default saved under its own path wins; else a default saved under the
-    # old key still routes here, unless another registered checkout has the
-    # same origin text, when the old key cannot say which one it meant.
-    legacy = legacy_path_origin_key(Path(root))
-    if not legacy or legacy == root:
-        return root
+    # A checkout with a path origin was keyed by that origin's text before,
+    # and that key cannot say which checkout it meant (normalization folds
+    # distinct origins). A default saved under the checkout's own path
+    # routes; state saved only under the old key is never followed: the CLI
+    # asks for a pot instead of guessing.
     directory = _safe_call(pot_directory, None)
     if directory is None:
         return root
-    saved = lambda key: _safe_call(lambda: directory.repo_default(repo=key), None)  # noqa: E731
-    if saved(root) or not saved(legacy):
+    if _safe_call(lambda: directory.repo_default(repo=root), None):
         return root
-    others = {
-        str(Path(location).resolve(strict=False))
-        for row in _safe_call(directory.list_repo_sources, []) or []
-        if (location := getattr(row, "location", None))
-        and Path(location).is_absolute()
-        and Path(location).is_dir()
-    } - {root}
-    if legacy_key_is_shared(Path(root)) or any(
-        legacy_path_origin_key(Path(other)) == legacy for other in others
-    ):
+    old = legacy_origin_keys(Path(root), cwd) - {root}
+    if old and _any_saved_under(directory, old):
         fail(
             code="ambiguous_pot",
             message=(
-                "This checkout's saved default was recorded under its origin "
-                f"path {legacy!r}, which other checkouts share, so it cannot "
-                "say which checkout it was saved for."
+                "This checkout was linked to a pot before Potpie keyed checkouts "
+                "with a local origin by their own path, and that link cannot say "
+                "which checkout it was saved for."
             ),
             next_action=(
-                "pick a pot with '--pot <id-or-name>', or save this checkout's "
-                "own default with 'potpie source add repo . --pot <id-or-name>'"
+                "link it once with 'potpie source add repo . --pot <id-or-name>', "
+                "or pick a pot with '--pot <id-or-name>'"
             ),
         )
-    return legacy
+    return root
+
+
+def _any_saved_under(directory: Any, keys: set[str]) -> bool:
+    """Whether a default or a registered repo source names any of ``keys``."""
+
+    if any(
+        _safe_call(lambda k=key: directory.repo_default(repo=k), None) for key in keys
+    ):
+        return True
+    rows = _safe_call(directory.list_repo_sources, []) or []
+    return any(
+        repo_identity_key(ref) in keys
+        for row in rows
+        for ref in (getattr(row, "location", None), getattr(row, "name", None))
+        if ref
+    )
 
 
 def repo_default_pot_id(host: Any, repo_identity: str | None) -> str | None:
