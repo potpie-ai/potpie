@@ -7,6 +7,7 @@ it once, from one load of its state.
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -113,3 +114,22 @@ def test_a_source_added_by_pot_name_is_filed_under_the_pot_id(tmp_path) -> None:
     assert pots.list_sources(pot_id="shop") == pots.list_sources(pot_id=shop.pot_id)
     pots.remove_source(pot_id="shop", source_id=source.source_id)
     assert pots.list_repo_sources() == []
+
+
+def test_a_default_stored_with_an_explicit_default_port_still_routes(
+    tmp_path,
+) -> None:
+    """Older versions kept ``:443``; the repo must keep reaching its pot."""
+    pots = _service(tmp_path)
+    shop = pots.create_pot(name="shop", use=True)
+    other = pots.create_pot(name="other")
+    pots.store.set_repo_default(repo="/unused", pot_id=other.pot_id)
+    state = pots.store._load()
+    state["repo_defaults"] = {
+        "github.com:443/acme/shop": shop.pot_id,
+        "github.com:8443/acme/shop": other.pot_id,
+    }
+    pots.store._path.write_text(json.dumps(state), encoding="utf-8")
+
+    assert pots.repo_default(repo="https://github.com/acme/shop.git") == shop.pot_id
+    assert pots.repo_default(repo="github.com:8443/acme/shop") == other.pot_id

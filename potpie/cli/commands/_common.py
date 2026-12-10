@@ -1160,10 +1160,12 @@ def resolve_pot_scope(
         return resolve_pot_ref(host, explicit, hint_prefix="--pot").pot_id, "explicit"
     pots = _directory(host)
     repo_identity = _current_repo_identity() if infer_from_repo else None
-    default_pot = _repo_default_pot_id(host, repo_identity)
+    # The answer names the pot every later call uses, so a lookup that fails
+    # is refused rather than read as "no match" and sent to the active pot.
+    default_pot = repo_default_pot_id(host, repo_identity, strict=True)
     if default_pot:
         return default_pot, "repo_default"
-    matches = _pots_matching_current_repo(host) if infer_from_repo else []
+    matches = _pots_matching_current_repo(host, strict=True) if infer_from_repo else []
     active = pots.active_pot()
     if len(matches) == 1:
         return matches[0][0], "linked_repo"
@@ -1724,7 +1726,9 @@ def _pot_summary(host: Any, pot_id: str | None) -> dict[str, Any] | None:
     }
 
 
-def _pots_matching_current_repo(host: Any) -> list[tuple[str, str]]:
+def _pots_matching_current_repo(
+    host: Any, *, strict: bool = False
+) -> list[tuple[str, str]]:
     """Return ``(pot_id, name)`` for every pot whose repo source matches cwd.
 
     A pot is the project boundary, not a single repository. This helper only
@@ -1741,7 +1745,9 @@ def _pots_matching_current_repo(host: Any) -> list[tuple[str, str]]:
         return []
     remote = _current_git_remote(cwd)
     return _pots_matching_repo_source(
-        host, lambda ref: _repo_source_matches_cwd(ref, cwd=cwd, remote=remote)
+        host,
+        lambda ref: _repo_source_matches_cwd(ref, cwd=cwd, remote=remote),
+        strict=strict,
     )
 
 
@@ -1756,7 +1762,7 @@ def _pots_matching_repo_identity(
 
 
 def _pots_matching_repo_source(
-    host: Any, matches_ref: Callable[[str], bool]
+    host: Any, matches_ref: Callable[[str], bool], *, strict: bool = False
 ) -> list[tuple[str, str]]:
     """``(pot_id, name)`` for each live pot with a repo source ``matches_ref`` accepts.
 
@@ -1765,7 +1771,7 @@ def _pots_matching_repo_source(
     directory contains the cwd, or which remote the tree has, is a client-side
     fact. One entry per pot, in pot order, as the per-pot walk produced.
     """
-    index = _safe_call(lambda: _directory(host).list_repo_sources(), [])
+    index = _lookup(lambda: _directory(host).list_repo_sources(), [], strict=strict)
     matches: list[tuple[str, str]] = []
     matched: set[str] = set()
     for row in index or ():
@@ -1790,14 +1796,16 @@ def _current_repo_identity() -> str | None:
     return _current_git_remote(cwd) or str(cwd)
 
 
-def repo_default_pot_id(host: Any, repo_identity: str | None) -> str | None:
+def repo_default_pot_id(
+    host: Any, repo_identity: str | None, *, strict: bool = False
+) -> str | None:
     """Return the locally persisted default pot id for a repo identity, if valid."""
     if not repo_identity:
         return None
     getter = getattr(_directory(host), "repo_default", None)
     if not callable(getter):
         return None
-    pot_id = _safe_call(lambda: getter(repo=repo_identity), None)
+    pot_id = _lookup(lambda: getter(repo=repo_identity), None, strict=strict)
     if not pot_id:
         return None
     pot_id = str(pot_id)
@@ -1831,6 +1839,24 @@ def _safe_call(fn, default):
         return fn()
     except Exception:  # noqa: BLE001
         return default
+
+
+def _lookup(fn, default, *, strict: bool):
+    """``fn()``; on failure ``default``, or with ``strict`` a refusal."""
+    if not strict:
+        return _safe_call(fn, default)
+    try:
+        return fn()
+    except Exception:  # noqa: BLE001 - any lookup failure is "cannot say"
+        fail(
+            code="context_selection_unavailable",
+            message="Potpie could not read which pot this repo belongs to.",
+            next_action=(
+                "check daemon readiness with 'potpie doctor', or name the pot "
+                "with '--pot <id-or-name>'"
+            ),
+            exit_code=EXIT_UNAVAILABLE,
+        )
 
 
 def _repo_source_matches_cwd(

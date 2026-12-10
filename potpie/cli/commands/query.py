@@ -45,7 +45,6 @@ from potpie.cli.commands._common import (
     emit,
     fail,
     get_engine_client,
-    get_root_runtime,
     is_json,
     parse_scope_pairs,
     require_text,
@@ -251,7 +250,7 @@ def register(root: typer.Typer) -> None:
                     example="--mode balanced",
                 )
                 _require_limit(limit)
-                pot_id = resolve_pot_id(get_root_runtime(), pot)
+                pot_id = resolve_pot_id(None, pot)
                 includes = _split(include, pot=pot_id)
                 client = get_engine_client(pot_id)
                 env = run_engine_operation(
@@ -328,7 +327,7 @@ def register(root: typer.Typer) -> None:
                     raise ValueError(
                         "--profile-plan must be a positive statement number from --profile"
                     )
-                pot_id = resolve_pot_id(get_root_runtime(), pot)
+                pot_id = resolve_pot_id(None, pot)
                 includes = _split(include, pot=pot_id)
                 search_scope = parse_scope_pairs(scope)
                 if {"doc", "document"} & search_scope.keys() and set(includes) != {
@@ -408,7 +407,7 @@ def register(root: typer.Typer) -> None:
                 argument="--summary",
                 example="--summary 'retries need a jittered backoff'",
             )
-            pot_id = resolve_pot_id(get_root_runtime(), pot)
+            pot_id = resolve_pot_id(None, pot)
             receipt = run_engine_operation(
                 get_engine_client(pot_id).record(
                     EngineRecordRequest(

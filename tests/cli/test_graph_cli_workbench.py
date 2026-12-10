@@ -541,9 +541,9 @@ def test_engine_calls_go_to_the_pot_the_cli_resolved(
         seen.append(pot)
         raise _Stop
 
+    monkeypatch.setattr(graph, "get_root_runtime", lambda: None)
     for module in (graph, query):
         monkeypatch.setattr(module, "resolve_pot_id", lambda *_a, **_k: "pot_linked")
-        monkeypatch.setattr(module, "get_root_runtime", lambda: None)
         monkeypatch.setattr(module, "get_engine_client", _client)
     payload_file = tmp_path / "mutation.json"
     payload_file.write_text(json.dumps(_valid_mutation_payload()), encoding="utf-8")
@@ -552,3 +552,28 @@ def test_engine_calls_go_to_the_pot_the_cli_resolved(
     CliRunner().invoke(graph.graph_app if app_name == "graph" else root_app, argv)
 
     assert seen == ["pot_linked"]
+
+
+def test_a_failed_repo_lookup_is_refused_not_sent_to_the_active_pot(
+    monkeypatch,
+) -> None:
+    """The resolved pot is authoritative now, so a failed lookup cannot guess."""
+    from types import SimpleNamespace
+
+    def _down():
+        raise OSError("store down")
+
+    directory = SimpleNamespace(
+        active_pot=lambda: SimpleNamespace(pot_id="pot_active"),
+        list_pots=lambda: [],
+        repo_default=lambda repo: None,
+        list_repo_sources=_down,
+    )
+    monkeypatch.setattr(_common, "_directory", lambda host=None: directory)
+    monkeypatch.setattr(_common, "_current_repo_identity", lambda: "/srv/shop")
+
+    with pytest.raises(_common.CliExpectedFailureExit) as raised:
+        _common.resolve_pot_id(None)
+
+    assert raised.value.error_code == "context_selection_unavailable"
+    assert raised.value.exit_code == _common.EXIT_UNAVAILABLE

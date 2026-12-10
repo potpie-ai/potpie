@@ -51,6 +51,8 @@ from pathlib import Path
 from typing import Any, Final
 from urllib.parse import SplitResult, urlsplit
 
+from potpie_context_engine.domain.error_redaction import redact_secrets
+
 from potpie_context_engine.core.errors import ContextEngineDisabled
 
 from potpie.config.local_paths import default_home
@@ -490,7 +492,11 @@ def _resolve_managed() -> tuple[ManagedHost | None, str | None]:
     try:
         normalized = normalize_managed_url(base_url, allow_insecure_host=opt_in)
     except ValueError as exc:
-        return None, f"{source} holds an unusable managed host: {exc}"
+        # The URL is quoted back in the problem, and may carry a password.
+        return (
+            None,
+            f"{source} holds an unusable managed host: {redact_secrets(str(exc))}",
+        )
     if env_url:
         token, problem = _env_managed_token(normalized)
         if problem is not None:

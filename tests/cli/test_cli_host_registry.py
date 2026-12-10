@@ -690,6 +690,15 @@ def test_an_unusable_environment_override_is_reported_not_counted_as_configured(
     assert "POTPIE_MANAGED_URL" in _run("host", "list").output
 
 
+def test_a_password_in_an_unusable_managed_url_is_not_echoed(home, monkeypatch) -> None:
+    monkeypatch.setenv("POTPIE_MANAGED_URL", "http://user:hunter2@svc.example/x")
+
+    problem = hosts.managed_endpoint_problem()
+
+    assert problem is not None and "plain http" in problem
+    assert "hunter2" not in problem
+
+
 def test_a_usable_environment_override_wins_over_the_file(
     home, configured, monkeypatch
 ) -> None:

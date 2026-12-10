@@ -264,11 +264,15 @@ def _repo_identity_key(value: str) -> str | None:
 
 def _legacy_key_identity(key: str) -> str:
     # Keys saved by the old copy could start with the URL's user or token
-    # (``git@github.com/acme/api``). Drop that part to get the canonical key.
+    # (``git@github.com/acme/api``) or keep a default port
+    # (``github.com:443/acme/api``). Drop both to get the canonical key.
     host, sep, path = key.partition("/")
     if "@" in host:
         host = host.rsplit("@", 1)[1]
-    return f"{host}{sep}{path}"
+    stripped = f"{host}{sep}{path}"
+    if not host:
+        return stripped
+    return repo_identity_key(stripped) or stripped
 
 
 def _drop_legacy_keys(defaults: dict[str, Any], key: str) -> bool:
