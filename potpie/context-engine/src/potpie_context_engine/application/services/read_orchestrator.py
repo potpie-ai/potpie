@@ -56,6 +56,7 @@ from potpie_context_engine.core.search_profile import search_span
 from potpie_context_engine.domain.ranking import RankingService
 from potpie_context_engine.application.search_identity import (
     exact_identity,
+    mentioned_identity,
     record_identity_matches,
     repositories_in,
 )
@@ -234,13 +235,16 @@ def _describe_search_result(
 ) -> AgentEnvelope:
     """Add the honesty and continuation contract without changing reader data."""
     identity = exact_identity(query)
+    # A ticket key inside prose ("UTF-8 decoding error") may be a word, so it
+    # moves matching records first instead of discarding everything else.
+    ranking_identity = identity or mentioned_identity(query)
     items = list(envelope.items)
     exact_items = [
         item
         for item in items
-        if identity is not None
+        if ranking_identity is not None
         and record_identity_matches(
-            identity,
+            ranking_identity,
             canonical_key=(
                 item.payload.get("subject_key")
                 or item.payload.get("entity_key")
@@ -279,6 +283,7 @@ def _describe_search_result(
         else:
             match_status = "exact_match"
     else:
+        items = exact_items + [item for item in items if item not in exact_items]
         repos = []
         match_status = "possible_matches" if items else "no_matches"
 
