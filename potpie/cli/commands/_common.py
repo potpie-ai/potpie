@@ -36,6 +36,7 @@ from potpie_context_engine.core.errors import (
 )
 
 from potpie.auth.ports.credentials import CredentialStore
+from potpie.config.local_state import LocalStateUnreadableError
 from potpie.cli.repo_location import (
     current_git_remote as shared_current_git_remote,
     normalize_repo_ref as shared_normalize_repo_ref,
@@ -971,6 +972,16 @@ def contract() -> Iterator[None]:
             code="pot_not_found",
             message=str(exc),
             next_action="list pots with 'potpie pot list' or create one with 'potpie setup'",
+            exit_code=EXIT_VALIDATION,
+        )
+    except LocalStateUnreadableError as exc:
+        # The user's own file needs repair; it is not an internal error.
+        result = "local_state_unreadable"
+        error_code = "local_state_unreadable"
+        fail(
+            code="local_state_unreadable",
+            message=str(exc),
+            next_action=f"repair {exc.path} or move it aside",
             exit_code=EXIT_VALIDATION,
         )
     except ValueError as exc:
