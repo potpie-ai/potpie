@@ -740,3 +740,40 @@ def test_slice_limit_counts_only_current_edges(shared_graph) -> None:
 
     assert [(e.from_key, e.to_key) for e in sl.edges] == [("a", "d")]
     assert sl.truncated is False
+
+
+def test_filtered_slice_keeps_only_edges_with_both_ends_shown(shared_graph) -> None:
+    from potpie_context_engine.adapters.outbound.graph.falkordb_inspection import (
+        FalkorDBInspection,
+    )
+
+    settings = _Settings()
+    for src, tgt in [("a", "gone"), ("a", "b")]:
+        shared_graph.query(
+            "MERGE (a:Entity {group_id: 'r', entity_key: $src}) "
+            "MERGE (b:Entity {group_id: 'r', entity_key: $tgt}) "
+            "CREATE (a)-[:RELATES_TO {group_id: 'r', name: 'LINKS', environment: 'prod',"
+            " subject_key: $src, object_key: $tgt, claim_key: $tgt}]->(b)",
+            params={"src": src, "tgt": tgt},
+        )
+    shared_graph.query(
+        "MATCH (e:Entity {group_id: 'r', entity_key: 'gone'}) SET e.retired = true"
+    )
+    inspection = FalkorDBInspection(
+        settings=settings,
+        graph=shared_graph,
+        claim_query=FalkorDBClaimQueryStore(settings, graph=shared_graph),
+    )
+
+    def shown(**kwargs):
+        sl = inspection.slice(
+            pot_id="r",
+            filter_=ClaimQueryFilter(pot_id="r", environment_in=("prod",), **kwargs),
+        )
+        edges = {(e.from_key, e.to_key) for e in sl.edges}
+        assert {k for edge in edges for k in edge} <= {n.key for n in sl.nodes}
+        return edges
+
+    # A retired end hides its claim, unless the caller asks for retired ones.
+    assert shown() == {("a", "b")}
+    assert shown(include_retired=True) == {("a", "b"), ("a", "gone")}

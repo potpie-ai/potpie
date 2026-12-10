@@ -580,3 +580,37 @@ def test_vector_rows_survive_a_failed_index_count() -> None:
 
     assert [row.object_key for row in rows] == ["b"]
     assert rows[0].properties["semantic_similarity"] == pytest.approx(0.9)
+
+
+def test_vector_rows_survive_a_failed_wider_query() -> None:
+    class _FailsWhenWidened(_DispatchGraph):
+        def query(self, cypher, params=None):
+            if "count(r) AS n" in cypher:
+                return _FakeResult([[1, "n"]], [[500]])
+            if "queryRelationships" in cypher and params["k"] > 50:
+                raise ConnectionError("wider query failed")
+            return super().query(cypher, params)
+
+    graph = _FailsWhenWidened(
+        [
+            [
+                {
+                    "group_id": "p1",
+                    "name": "X",
+                    "subject_key": "a",
+                    "object_key": "b",
+                    "fact": "match",
+                },
+                0.1,
+            ]
+        ],
+        [["a", ["Entity"]], ["b", ["Entity"]]],
+    )
+    store = FalkorDBClaimQueryStore(
+        settings=object(), graph=graph, embedder=_FakeEmbedder()
+    )  # type: ignore[arg-type]
+
+    rows = store.find_claims(ClaimQueryFilter(pot_id="p1", fact_query="match", limit=3))
+
+    assert [row.object_key for row in rows] == ["b"]
+    assert rows[0].properties["semantic_similarity"] == pytest.approx(0.9)

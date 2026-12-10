@@ -86,7 +86,7 @@ LIMIT $limit
 
 _HYDRATE_CYPHER = """
 MATCH (e:Entity {group_id: $gid})
-WHERE e.entity_key IN $keys AND coalesce(e.retired,false)=false
+WHERE e.entity_key IN $keys AND ($include_retired OR coalesce(e.retired,false)=false)
 RETURN e.entity_key AS key, labels(e) AS labels, properties(e) AS props
 """
 
@@ -173,11 +173,21 @@ class FalkorDBInspection:
         return _records_from_result(self._get_graph().query(cypher, params=params))
 
     def _hydrate_nodes(
-        self, pot_id: str, keys: list[str], allowed: AllowedSources | None = None
+        self,
+        pot_id: str,
+        keys: list[str],
+        allowed: AllowedSources | None = None,
+        *,
+        include_retired: bool = False,
     ) -> tuple[GraphNode, ...]:
         if not keys:
             return ()
-        recs = self._query(_HYDRATE_CYPHER, {"gid": pot_id, "keys": keys}, allowed, "e")
+        recs = self._query(
+            _HYDRATE_CYPHER,
+            {"gid": pot_id, "keys": keys, "include_retired": include_retired},
+            allowed,
+            "e",
+        )
         return tuple(
             GraphNode(
                 key=rec["key"],
@@ -364,26 +374,33 @@ class FalkorDBInspection:
         )
         truncated = len(rows) > requested_limit
         rows = rows[:requested_limit]
-        # Keep a claim only with both its ends, within the node cap.
+        hydrated = {
+            node.key: node
+            for node in self._hydrate_nodes(
+                pot_id,
+                sorted({k for row in rows for k in (row.subject_key, row.object_key)}),
+                filter_.allowed,
+                include_retired=filter_.include_retired,
+            )
+        }
+        # Keep a claim only with both its ends shown, within the node cap. A
+        # claim with a hidden or retired end is no edge the caller may see,
+        # so it takes no place under the cap.
         node_keys: set[str] = set()
-        for index, row in enumerate(rows):
-            unseen = {row.subject_key, row.object_key} - node_keys
-            if len(node_keys) + len(unseen) > _MAX_NODES:
-                rows, truncated = rows[:index], True
+        kept = []
+        for row in rows:
+            ends = {row.subject_key, row.object_key}
+            if not ends <= hydrated.keys():
+                continue
+            if len(node_keys | ends) > _MAX_NODES:
+                truncated = True
                 break
-            node_keys |= unseen
-        nodes = self._hydrate_nodes(pot_id, sorted(node_keys), filter_.allowed)
-        if filter_.allowed is not None:
-            # A claim between hidden entities is no edge the caller may see.
-            shown = {node.key for node in nodes}
-            rows = [
-                row
-                for row in rows
-                if row.subject_key in shown and row.object_key in shown
-            ]
+            node_keys |= ends
+            kept.append(row)
+        rows = kept
         return GraphSlice(
             pot_id=pot_id,
-            nodes=nodes,
+            nodes=tuple(hydrated[key] for key in sorted(node_keys)),
             edges=tuple(
                 GraphEdge(
                     predicate=row.predicate,
@@ -417,7 +434,12 @@ class FalkorDBInspection:
         keys = list(entity_keys)
         if not keys:
             return {}
-        recs = self._query(_HYDRATE_CYPHER, {"gid": pot_id, "keys": keys}, allowed, "e")
+        recs = self._query(
+            _HYDRATE_CYPHER,
+            {"gid": pot_id, "keys": keys, "include_retired": False},
+            allowed,
+            "e",
+        )
         return {
             rec["key"]: tuple(lbl for lbl in (rec.get("labels") or [])) for rec in recs
         }

@@ -326,14 +326,21 @@ class FalkorDBClaimQueryStore:
         # neighbours. Ask again for more until enough rows survive or the
         # index has nothing left.
         indexed: int | None = None
+        records: list[dict[str, Any]] | None = None
+        searched_k = k
         while True:
             try:
-                records = _records_from_result(
+                page = _records_from_result(
                     self._query("claim_vector", cypher, {**vector_params, "k": k})
                 )
             except Exception:
-                annotate(fallback_reason="vector_query_error")
-                return []
+                if records is None:
+                    annotate(fallback_reason="vector_query_error")
+                    return []
+                # A wider query failed; keep what the last one found.
+                k = searched_k
+                break
+            records, searched_k = page, k
             scored = []
             for rec in records:
                 row = row_from_record(rec)

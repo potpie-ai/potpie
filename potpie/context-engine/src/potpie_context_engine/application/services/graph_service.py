@@ -655,7 +655,8 @@ class DefaultGraphService:
             rows = cq.find_claims(ClaimQueryFilter(**common_filter))
         rows = [row for row in rows if _matches_search_filters(row, request)]
         if request.environment:
-            rows = [r for r in rows if _row_env(r) == request.environment.lower()]
+            wanted = request.environment.strip().lower()
+            rows = [r for r in rows if _row_env(r) == wanted]
 
         # Aggregate per entity: best score + supporting claims.
         agg: dict[str, dict] = {}
@@ -1745,7 +1746,8 @@ def _row_matches_source_ref(row: ClaimRow, source_ref: str) -> bool:
 
 def _row_env(row: ClaimRow) -> str | None:
     env = row.environment
-    return env.lower() if isinstance(env, str) else None
+    # Stored values may carry stray whitespace, as the store's filter allows.
+    return env.strip().lower() if isinstance(env, str) else None
 
 
 def _row_source_family(row: ClaimRow) -> str | None:

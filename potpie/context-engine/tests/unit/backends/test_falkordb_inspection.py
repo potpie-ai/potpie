@@ -36,13 +36,10 @@ class _FakeGraph:
                 ["source", "target", "predicate"],
                 [["person:y", "repo:x", "PERFORMED"]],
             )
-        if "$keys" in cypher:  # hydrate nodes
+        if "$keys" in cypher:  # hydrate whichever nodes are asked for
             return _FakeResult(
                 ["key", "labels", "props"],
-                [
-                    ["repo:x", ["Entity", "Repository"], {"name": "x"}],
-                    ["person:y", ["Entity", "Person"], {"name": "y"}],
-                ],
+                [[key, ["Entity"], {"name": key}] for key in params["keys"]],
             )
         if "a.entity_key AS source" in cypher:  # slice edges
             return _FakeResult(
@@ -149,7 +146,7 @@ def test_slice_uses_claim_query_for_scoped_filters() -> None:
     assert claim_query.filters[0].limit == 2
     assert len(sl.edges) == 1
     assert sl.edges[0].predicate == "DEPLOYED_TO"
-    assert {node.key for node in sl.nodes} == {"repo:x", "person:y"}
+    assert {node.key for node in sl.nodes} == {"service:web", "environment:prod"}
     assert sl.truncated is False
 
 
@@ -294,18 +291,8 @@ def test_filtered_slice_keeps_within_the_node_cap() -> None:
                 for i in range(1001)
             ]
 
-    graph = _FakeGraph()
-    hydrated: list[list[str]] = []
-    query = graph.query
-
-    def recording_query(cypher, params=None):
-        if params and "keys" in params:
-            hydrated.append(params["keys"])
-        return query(cypher, params)
-
-    graph.query = recording_query  # type: ignore[method-assign]
     insp = FalkorDBInspection(
-        settings=object(), graph=graph, claim_query=_DisjointClaims()
+        settings=object(), graph=_FakeGraph(), claim_query=_DisjointClaims()
     )
 
     sl = insp.slice(
@@ -313,5 +300,5 @@ def test_filtered_slice_keeps_within_the_node_cap() -> None:
     )
 
     assert len(sl.edges) == 1000
-    assert len(hydrated[0]) == 2000
+    assert len(sl.nodes) == 2000
     assert sl.truncated is True
