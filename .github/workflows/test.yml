@@ -10,8 +10,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: distributions-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer PR push supersedes the older run. Each main commit gets its own
+  # group, because a shared group would still cancel a pending main run.
+  group: distributions-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   PYTHONUNBUFFERED: "1"
