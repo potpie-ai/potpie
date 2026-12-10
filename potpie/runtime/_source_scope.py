@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Collection
 
 from potpie.runtime.commit_access import _SCOPE
-from potpie_context_engine.core.repository_identity import repo_ref_spellings
+from potpie_context_engine.core.repository_identity import normalize_repo_ref
 from potpie_context_engine.core.repository_visibility import (
     MAX_ALLOWED_SOURCES,
     checked_source_id,
@@ -46,14 +46,12 @@ def scoped_allowed_repositories(pot_id: str) -> frozenset[str] | None:
     names = _scoped_collection(pot_id, "allowed_repositories")
     if names is None:
         return None
-    # Each name also covers the spelling older writes stored for it
-    # (``host:443/o/r``), which provenance keeps as written.
     normalized = set()
     for name in names:
-        spellings = repo_ref_spellings(name) if isinstance(name, str) else ()
-        if not spellings:
+        repository = normalize_repo_ref(name) if isinstance(name, str) else None
+        if not repository:
             raise ValueError(f"an allowed repository must be a name, not {name!r}")
-        normalized.update(spellings)
+        normalized.add(repository)
     return frozenset(normalized)
 
 
@@ -115,12 +113,10 @@ def scoped_hidden_repositories(pot_id: str) -> frozenset[str] | None:
     names = _scoped_collection(pot_id, "hidden_repositories")
     if names is None:
         return None
-    # Each name also covers the spelling older writes stored for it
-    # (``host:443/o/r``), which provenance keeps as written.
     normalized = set()
     for name in names:
-        spellings = repo_ref_spellings(name) if isinstance(name, str) else ()
-        if not spellings:
+        repository = normalize_repo_ref(name) if isinstance(name, str) else None
+        if not repository:
             raise ValueError(f"a hidden repository must be a name, not {name!r}")
-        normalized.update(spellings)
+        normalized.add(repository)
     return frozenset(normalized)
