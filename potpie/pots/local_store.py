@@ -232,8 +232,15 @@ class LocalPotStore:
                 removed = state.get("removed_repositories", {}).get(pot_id, {})
                 names = _repositories_of(row)
                 earlier: set[str] = set()
-                if location in removed:
-                    record = _removal(removed.pop(location))
+                record = _removal(removed.get(location))
+                # Restored when that location still holds the same repository,
+                # or holds nothing any more (the checkout moved away). A
+                # different repository now in the same directory is a new
+                # source and restores nothing.
+                if location in removed and (
+                    names & record["names"] or not Path(location).expanduser().exists()
+                ):
+                    removed.pop(location)
                     earlier = record["names"] | record["hidden"]
                 if earlier:
                     row["written"] = sorted(earlier)

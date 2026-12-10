@@ -688,3 +688,28 @@ def test_restoring_one_checkout_leaves_another_removed_checkouts_writes_hidden(
     # The removed location itself still restores, whenever it is added back.
     store.add_source(pot_id="pot", kind="repo", location=checkouts["b"][0])
     assert "github.com/acme/b-old" not in set(store.hidden_repositories(pot_id="pot"))
+
+
+def test_a_directory_reused_for_another_repository_restores_nothing(tmp_path) -> None:
+    """A removed checkout's directory now holds a different repository: adding
+    it back is a new source and restores none of the old history. Once the
+    directory holds nothing (the checkout moved away), adding the location
+    back restores it."""
+    import shutil
+
+    store = LocalPotStore(home=tmp_path / "home")
+    path = str(_git_checkout(tmp_path / "repo", "https://github.com/acme/old"))
+    source = store.add_source(pot_id="pot", kind="repo", location=path)
+    store.note_repository_written(pot_id="pot", repo="github.com/acme/old")
+    store.remove_source(pot_id="pot", source_id=source["source_id"])
+    assert "github.com/acme/old" in store.hidden_repositories(pot_id="pot")
+
+    shutil.rmtree(path)
+    _git_checkout(Path(path), "https://github.com/acme/other")
+    replaced = store.add_source(pot_id="pot", kind="repo", location=path)
+    assert "github.com/acme/old" in store.hidden_repositories(pot_id="pot")
+
+    store.remove_source(pot_id="pot", source_id=replaced["source_id"])
+    shutil.rmtree(path)
+    store.add_source(pot_id="pot", kind="repo", location=path)
+    assert "github.com/acme/old" not in store.hidden_repositories(pot_id="pot")
