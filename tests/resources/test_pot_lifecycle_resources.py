@@ -646,3 +646,32 @@ def test_only_a_remote_origin_names_a_repository(tmp_path) -> None:
     assert current_remote_repository(lower) is None
     relative = _git_checkout(tmp_path / "d", "repos/Origin")
     assert current_remote_repository(relative) is None
+
+
+def test_restoring_one_checkout_leaves_another_removed_checkouts_writes_hidden(
+    tmp_path,
+) -> None:
+    """Two checkouts that came to share a remote were both removed: adding one
+    back restores its own earlier names only, not the other's."""
+    store = LocalPotStore(home=tmp_path / "home")
+    checkouts = {}
+    for name in ("a", "b"):
+        path = str(
+            _git_checkout(tmp_path / name, f"https://github.com/acme/{name}-old")
+        )
+        source = store.add_source(pot_id="pot", kind="repo", location=path)
+        store.note_repository_written(pot_id="pot", repo=f"github.com/acme/{name}-old")
+        _set_origin(path, "https://github.com/acme/latest")
+        checkouts[name] = (path, source["source_id"])
+    for _, source_id in checkouts.values():
+        store.remove_source(pot_id="pot", source_id=source_id)
+    assert set(store.hidden_repositories(pot_id="pot")) >= {
+        "github.com/acme/a-old",
+        "github.com/acme/b-old",
+    }
+
+    store.add_source(pot_id="pot", kind="repo", location=checkouts["a"][0])
+
+    hidden = set(store.hidden_repositories(pot_id="pot"))
+    assert "github.com/acme/a-old" not in hidden
+    assert "github.com/acme/b-old" in hidden

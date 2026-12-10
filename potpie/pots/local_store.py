@@ -230,12 +230,18 @@ class LocalPotStore:
                 # again. A key an earlier preview saved is cleared too.
                 removed = state.get("removed_repositories", {}).get(pot_id, {})
                 names = _repositories_of(row)
+                # The removal at this very location, else the one removal
+                # that shares a name with it; several sharing one cannot say
+                # which checkout this is, so none is restored by name.
+                matches = (
+                    [location]
+                    if location in removed
+                    else [w for w in removed if names & _removal(removed[w])["names"]]
+                )
                 earlier: set[str] = set()
-                for where in list(removed):
-                    record = _removal(removed[where])
-                    if where == location or names & record["names"]:
-                        del removed[where]
-                        earlier |= record["names"] | record["hidden"]
+                if len(matches) == 1:
+                    record = _removal(removed.pop(matches[0]))
+                    earlier = record["names"] | record["hidden"]
                 if earlier:
                     row["written"] = sorted(earlier)
                 legacy = normalize_repo_ref(location)
