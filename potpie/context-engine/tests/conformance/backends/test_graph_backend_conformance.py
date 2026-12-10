@@ -263,7 +263,7 @@ def test_reset_clears_pot(profile, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("profile", RUNNABLE_PROFILES)
-def test_source_ref_filter_matches_exactly(profile, tmp_path, monkeypatch):
+def test_source_ref_filter_ignores_case(profile, tmp_path, monkeypatch):
     backend = _build(profile, tmp_path / "backend", monkeypatch)
     workbench = GraphWorkbenchService(
         backend=backend,
@@ -281,8 +281,9 @@ def test_source_ref_filter_matches_exactly(profile, tmp_path, monkeypatch):
         )
 
     assert matches("repo:manifest") == 1
-    assert matches("REPO:MANIFEST") == 0
-    assert matches("repo:manifest ") == 0
+    assert matches("REPO:Manifest ") == 1
+    assert matches("repo:manifes") == 0
+    assert matches("repo:other") == 0
 
 
 def test_embedded_persists_across_instances(tmp_path):

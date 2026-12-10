@@ -275,11 +275,15 @@ def _matches_filter(
 
 
 def _row_matches_source_refs(row: ClaimRow, wanted: Iterable[str]) -> bool:
-    # Same rule as the Cypher backends: an exact match on ``source_ref`` or any
-    # of ``source_refs``. Evidence is not searched; those backends store it as
-    # JSON text, and writers already copy evidence refs into ``source_refs``.
-    wanted_set = set(wanted)
-    return row.source_ref in wanted_set or not wanted_set.isdisjoint(row.source_refs)
+    # Same rule as the Cypher backends: ``source_ref`` or any of ``source_refs``,
+    # ignoring case and surrounding whitespace. Evidence is not searched; those
+    # backends store it as JSON text, and writers copy its refs into
+    # ``source_refs``.
+    wanted_set = {ref.strip().lower() for ref in wanted if ref.strip()}
+    if not wanted_set:
+        return True
+    refs = (row.source_ref, *row.source_refs)
+    return any(ref and ref.strip().lower() in wanted_set for ref in refs)
 
 
 __all__ = ["InMemoryClaimQueryStore", "card_for_row"]
