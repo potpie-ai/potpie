@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -310,7 +311,7 @@ def test_overwrite_refuses_cwd_its_ancestors_and_home(
     assert snapshot.export_calls == []
 
 
-def test_overwrite_checks_resource_files_and_manifest_fields(tmp_path: Path) -> None:
+def test_overwrite_checks_snapshot_contents_and_manifest_fields(tmp_path: Path) -> None:
     payload = {
         **_payload(),
         "resources": {"format_version": "1", "files": {"guide/intro/0000.txt": "x"}},
@@ -324,8 +325,17 @@ def test_overwrite_checks_resource_files_and_manifest_fields(tmp_path: Path) -> 
     with pytest.raises(ValueError, match="resources/guide/notes.txt"):
         write_snapshot(str(folder), payload, overwrite=True)
     assert stray.read_text(encoding="utf-8") == "keep"
-
     stray.unlink()
+
+    (folder / "README.md").unlink()
+    hidden = folder / "README.md" / "private.txt"
+    hidden.parent.mkdir()
+    hidden.write_text("keep", encoding="utf-8")
+    with pytest.raises(ValueError, match="README.md"):
+        write_snapshot(str(folder), payload, overwrite=True)
+    assert hidden.read_text(encoding="utf-8") == "keep"
+    shutil.rmtree(hidden.parent)
+
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     manifest["entities"] = []
     (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")

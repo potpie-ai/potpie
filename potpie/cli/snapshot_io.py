@@ -147,6 +147,10 @@ def _folder_replace_refusal(path: Path) -> str | None:
     except SnapshotIOError as exc:
         return f"its manifest.json is not a valid Potpie snapshot manifest ({exc})"
     foreign = sorted(names - snapshot_names)
+    for name in sorted(names & snapshot_names - {"resources"}):
+        # A folder named like a snapshot file would be deleted with its contents.
+        if (path / name).is_symlink() or not (path / name).is_file():
+            foreign.append(name)
     resources_dir = path / "resources"
     if resources_dir.is_symlink() or (
         resources_dir.exists() and not resources_dir.is_dir()
@@ -154,13 +158,20 @@ def _folder_replace_refusal(path: Path) -> str | None:
         foreign.append("resources")
     elif resources_dir.is_dir():
         # os.walk does not descend into symlinked folders; they are listed
-        # in ``dirs`` and refused below along with any undeclared file.
+        # in ``dirs`` and refused here along with any undeclared file.
         for root, dirs, files in os.walk(resources_dir):
-            for name in dirs + files:
+            for name in dirs:
+                entry = Path(root) / name
+                if entry.is_symlink():
+                    relative = entry.relative_to(resources_dir).as_posix()
+                    foreign.append(f"resources/{relative}")
+            for name in files:
                 entry = Path(root) / name
                 relative = entry.relative_to(resources_dir).as_posix()
-                if entry.is_symlink() or (
-                    name in files and (relative not in declared or not entry.is_file())
+                if (
+                    entry.is_symlink()
+                    or not entry.is_file()
+                    or relative not in declared
                 ):
                     foreign.append(f"resources/{relative}")
     if foreign:
