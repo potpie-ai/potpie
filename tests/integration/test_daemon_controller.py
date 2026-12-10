@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import signal
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -197,10 +198,10 @@ async def test_process_creation_failure_closes_observer(
 ) -> None:
     observer = _FallbackObserver(ready=True)
 
-    async def fail_process_creation(*_args: object, **_kwargs: object) -> object:
+    def fail_process_creation(*_args: object, **_kwargs: object) -> object:
         raise OSError("cannot create process")
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fail_process_creation)
+    monkeypatch.setattr(subprocess, "Popen", fail_process_creation)
     controller = DaemonController(
         boot_factory=lambda: DaemonBootSpec(
             launch=DaemonLaunchSpec(command=(sys.executable, "-c", "pass")),
