@@ -77,6 +77,10 @@ RETURN r{.*, fact_embedding: NULL} AS props, score
 ORDER BY score ASC
 """
 
+# The vector index spans every pot, so a query that asks for this many
+# neighbours has seen all of them.
+_INDEXED_CLAIMS_CYPHER = "MATCH ()-[r:RELATES_TO]->() RETURN count(r) AS n"
+
 _ENTITY_PROPERTIES_CYPHER = """
 MATCH (e:Entity {group_id: $gid})
 WHERE e.entity_key = $key AND coalesce(e.retired,false)=false
@@ -96,6 +100,7 @@ _PROFILE_READS = frozenset(
     (
         FIND_CLAIMS_CYPHER,
         _VECTOR_CLAIMS_CYPHER,
+        _INDEXED_CLAIMS_CYPHER,
         _ENTITY_LABELS_CYPHER,
         _ENTITY_PROPERTIES_CYPHER,
         _ENTITY_PROPERTIES_MANY_CYPHER,
@@ -158,8 +163,7 @@ def _filtered_candidate_k(k: int) -> int:
 
     The share of the pot the read allows is unknown, so k grows twentyfold:
     enough for a read allowing one source in twenty. Bounded at
-    ``_VECTOR_K_FILTERED_CAP``, so a read allowing a smaller share may still
-    return a short page.
+    ``_VECTOR_K_FILTERED_CAP``; a read allowing a smaller share asks again.
     """
     return min(max(k, _VECTOR_K_FILTERED_CAP), k * _VECTOR_K_FILTERED_FACTOR)
 
@@ -290,44 +294,63 @@ class FalkorDBClaimQueryStore:
     ) -> list[ClaimRow]:
         assert filter_.fact_query is not None
         assert self._embedder is not None
-        limit = filter_.limit if filter_.limit is not None and filter_.limit > 0 else 10
-        k = vector_candidate_k(limit, selective=vector_filter_is_selective(filter_))
+        # ``None`` (or a negative limit) asks for every match, as the
+        # lexical path returns.
+        limit = (
+            filter_.limit if filter_.limit is not None and filter_.limit > 0 else None
+        )
+        k = vector_candidate_k(
+            limit or 10, selective=vector_filter_is_selective(filter_)
+        )
         if filter_.allowed is not None:
             k = _filtered_candidate_k(k)
-        annotate(candidate_k=k)
         label_filtered = bool(
             filter_.subject_label
             or filter_.object_label
             or filter_.endpoint_label
             or not filter_.include_retired
         )
-        reason = "embedding_error"
         try:
             vector_params = {
                 **dict(params),
                 "embedding": [
                     float(x) for x in self._embedder.embed(filter_.fact_query)
                 ],
-                "k": k,
             }
-            reason = "vector_query_error"
-            cypher = _filtering(
-                _VECTOR_CLAIMS_CYPHER, vector_params, filter_.allowed, "r"
-            )
-            result = self._query("claim_vector", cypher, vector_params)
         except Exception:
-            annotate(fallback_reason=reason)
+            annotate(fallback_reason="embedding_error")
             return []
-        scored = []
-        records = _records_from_result(result)
-        for rec in records:
-            row = row_from_record(rec)
-            if claim_matches_post_filter(row, filter_, query_time=query_time):
-                scored.append(
-                    (_distance_to_similarity(float(rec.get("score", 1.0))), row)
+        cypher = _filtering(_VECTOR_CLAIMS_CYPHER, vector_params, filter_.allowed, "r")
+        # The index returns its top k across every pot before the query's
+        # filters run, so one pot's matches can rank below other pots'
+        # neighbours. Ask again for more until enough rows survive or the
+        # index has nothing left.
+        indexed: int | None = None
+        while True:
+            try:
+                records = _records_from_result(
+                    self._query("claim_vector", cypher, {**vector_params, "k": k})
                 )
-        if label_filtered:
-            scored = self._filter_by_entity_labels(filter_, scored)
+            except Exception:
+                annotate(fallback_reason="vector_query_error")
+                return []
+            scored = []
+            for rec in records:
+                row = row_from_record(rec)
+                if claim_matches_post_filter(row, filter_, query_time=query_time):
+                    scored.append(
+                        (_distance_to_similarity(float(rec.get("score", 1.0))), row)
+                    )
+            if label_filtered:
+                scored = self._filter_by_entity_labels(filter_, scored)
+            if limit is not None and len(scored) >= limit:
+                break
+            if indexed is None:
+                indexed = self._indexed_claim_count()
+            if k >= indexed:
+                break
+            k = min(k * 4, indexed)
+        annotate(candidate_k=k)
         if scored:
             annotate(match_mode="vector", rows_after_filter=len(scored))
         else:
@@ -335,6 +358,13 @@ class FalkorDBClaimQueryStore:
                 fallback_reason="vector_hits_filtered" if records else "no_vector_hits"
             )
         return stamp_scored_rows(scored[:limit])
+
+    def _indexed_claim_count(self) -> int:
+        """Claims in the vector index, across every pot."""
+        records = _records_from_result(
+            self._query("indexed_claims", _INDEXED_CLAIMS_CYPHER, {})
+        )
+        return int(records[0]["n"]) if records else 0
 
     def _filter_by_entity_labels(
         self,

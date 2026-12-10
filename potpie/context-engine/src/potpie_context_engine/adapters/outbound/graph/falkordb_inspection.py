@@ -32,6 +32,8 @@ from potpie_context_engine.core.ports.graph.inspection import (
 
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
     allowed_params,
+    claim_is_applicable,
+    row_from_record,
     visible_cypher,
     visible_only,
 )
@@ -68,13 +70,18 @@ END, a.entity_key, b.entity_key, r.name
 LIMIT $limit
 """
 
-# Edges incident (either direction) to the current BFS frontier.
+# Edges the BFS follows from its current frontier, in a stable order so a
+# capped walk keeps the same edges every time.
 _INCIDENT_CYPHER = """
 MATCH (a:Entity {group_id: $gid})-[r:RELATES_TO]->(b:Entity {group_id: $gid})
 WHERE coalesce(r.retired,false)=false AND coalesce(a.retired,false)=false AND coalesce(b.retired,false)=false
-  AND (a.entity_key IN $frontier OR b.entity_key IN $frontier)
-  AND ($include_invalid OR r.invalid_at IS NULL)
+  AND (($out AND a.entity_key IN $frontier) OR ($in AND b.entity_key IN $frontier))
+  AND r.invalid_at IS NULL
+  AND ($preds IS NULL OR toUpper(r.name) IN $preds)
 RETURN a.entity_key AS source, b.entity_key AS target, r.name AS predicate, properties(r) AS props
+ORDER BY a.entity_key, b.entity_key, r.name, r.claim_key
+SKIP $skip
+LIMIT $limit
 """
 
 _HYDRATE_CYPHER = """
@@ -183,69 +190,89 @@ class FalkorDBInspection:
         limit: int | None = None,
         allowed: AllowedSources | None = None,
     ) -> GraphSlice:
-        depth = max(1, min(int(depth), _MAX_DEPTH))
+        requested_depth = int(depth)
+        depth = max(1, min(requested_depth, _MAX_DEPTH))
         max_edges = (
             min(max(0, int(limit)), _MAX_EDGES) if limit is not None else _MAX_EDGES
         )
-        predicate_set = {p.upper() for p in predicates if p}
-        walk_out = direction in ("out", "both")
-        walk_in = direction in ("in", "both")
+        preds = sorted({p.upper() for p in predicates if p}) or None
         visited: set[str] = {entity_key}
         frontier: set[str] = {entity_key}
         edges: dict[tuple[str, ...], GraphEdge] = {}
         truncated = False
+        # Claims outside their valid time are skipped after the query, so a
+        # hop reads page by page until it has enough edges or none are left.
+        page = max_edges + 1
         for _ in range(depth):
             if not frontier:
                 break
-            recs = self._query(
-                _INCIDENT_CYPHER,
-                {"gid": pot_id, "frontier": list(frontier), "include_invalid": False},
-                allowed,
-                "r",
-                "a",
-                "b",
-            )
             new: set[str] = set()
-            for rec in recs:
-                src, tgt, pred = rec["source"], rec["target"], rec["predicate"]
-                if predicate_set and str(pred).upper() not in predicate_set:
-                    continue
-                follows_out = walk_out and src in frontier
-                follows_in = walk_in and tgt in frontier
-                if not (follows_out or follows_in):
-                    continue
-                props = _clean_props(rec.get("props"))
-                # A traversal can encounter the same edge twice; distinct claims
-                # on the same endpoints must still be visible independently.
-                identity = str(
-                    props.get("record_id")
-                    or props.get("uuid")
-                    or props.get("claim_key")
-                    or ""
+            skip = 0
+            while not truncated:
+                recs = self._query(
+                    _INCIDENT_CYPHER,
+                    {
+                        "gid": pot_id,
+                        "frontier": sorted(frontier),
+                        "out": direction in ("out", "both"),
+                        "in": direction in ("in", "both"),
+                        "preds": preds,
+                        "skip": skip,
+                        "limit": page,
+                    },
+                    allowed,
+                    "r",
+                    "a",
+                    "b",
                 )
-                edges[(src, pred, tgt, identity)] = GraphEdge(
-                    predicate=pred,
-                    from_key=src,
-                    to_key=tgt,
-                    properties=props,
-                )
-                if follows_out and tgt not in visited:
-                    new.add(tgt)
-                if follows_in and src not in visited:
-                    new.add(src)
-                if len(edges) >= max_edges:
-                    truncated = True
+                for rec in recs:
+                    props = _clean_props(rec.get("props"))
+                    if not claim_is_applicable(row_from_record({"props": props})):
+                        continue
+                    src, tgt, pred = rec["source"], rec["target"], rec["predicate"]
+                    # A traversal can encounter the same edge twice; distinct
+                    # claims on the same endpoints must still be visible
+                    # independently.
+                    identity = str(
+                        props.get("record_id")
+                        or props.get("uuid")
+                        or props.get("claim_key")
+                        or ""
+                    )
+                    key = (src, pred, tgt, identity)
+                    if key in edges:
+                        continue
+                    # Keep an edge only with both its ends, so none dangles.
+                    unseen = {src, tgt} - visited
+                    if (
+                        len(edges) >= max_edges
+                        or len(visited) + len(unseen) > _MAX_NODES
+                    ):
+                        truncated = True
+                        break
+                    edges[key] = GraphEdge(
+                        predicate=pred,
+                        from_key=src,
+                        to_key=tgt,
+                        properties=props,
+                    )
+                    visited |= unseen
+                    new |= unseen
+                if len(recs) < page:
                     break
+                skip += page
+            frontier = new
             if truncated:
                 break
-            visited |= new
-            frontier = new
-        nodes = self._hydrate_nodes(pot_id, list(visited)[:_MAX_NODES], allowed)
+        # The depth cap stopped the walk before it explored the nodes it
+        # reached last.
+        truncated = truncated or (requested_depth > depth and bool(frontier))
+        nodes = self._hydrate_nodes(pot_id, sorted(visited), allowed)
         return GraphSlice(
             pot_id=pot_id,
             nodes=nodes,
             edges=tuple(edges.values()),
-            truncated=truncated or len(visited) > _MAX_NODES,
+            truncated=truncated,
         )
 
     def slice(
@@ -260,6 +287,11 @@ class FalkorDBInspection:
                 pot_id=pot_id, filter_=replace(filter_, allowed=allowed)
             )
         preds = list(filter_.predicate_in) or None
+        max_edges = (
+            min(filter_.limit, _MAX_EDGES)
+            if filter_.limit is not None and filter_.limit >= 0
+            else _MAX_EDGES
+        )
         node_recs = self._query(
             _NODES_CYPHER, {"gid": pot_id, "limit": _MAX_NODES + 1}, allowed, "e"
         )
@@ -269,7 +301,7 @@ class FalkorDBInspection:
                 "gid": pot_id,
                 "preds": preds,
                 "include_invalid": bool(filter_.include_invalidated),
-                "limit": _MAX_EDGES + 1,
+                "limit": max_edges + 1,
             },
             allowed,
             "r",
@@ -289,32 +321,33 @@ class FalkorDBInspection:
                 predicate=rec["predicate"],
                 from_key=rec["source"],
                 to_key=rec["target"],
-                properties=_clean_props(rec.get("props")),
+                properties=props,
             )
             for rec in edge_recs
+            for props in (_clean_props(rec.get("props")),)
+            if filter_.include_invalidated
+            or claim_is_applicable(row_from_record({"props": props}))
         )
         return GraphSlice(
             pot_id=pot_id,
             nodes=nodes[:_MAX_NODES],
-            edges=edges[:_MAX_EDGES],
-            truncated=len(node_recs) > _MAX_NODES or len(edge_recs) > _MAX_EDGES,
+            edges=edges[:max_edges],
+            truncated=len(node_recs) > _MAX_NODES or len(edge_recs) > max_edges,
         )
 
     def _filtered_slice(self, *, pot_id: str, filter_: ClaimQueryFilter) -> GraphSlice:
         assert self._claim_query is not None
-        requested_limit = filter_.limit
-        probe_limit = None
-        if requested_limit is not None and requested_limit >= 0:
-            probe_limit = requested_limit + 1
-        rows = self._claim_query.find_claims(
-            replace(
-                filter_,
-                limit=probe_limit if probe_limit is not None else requested_limit,
-            )
+        # The explorer's own bound holds when the caller sets none.
+        requested_limit = (
+            min(filter_.limit, _MAX_EDGES)
+            if filter_.limit is not None and filter_.limit >= 0
+            else _MAX_EDGES
         )
-        truncated = probe_limit is not None and len(rows) > requested_limit
-        if truncated and requested_limit is not None:
-            rows = rows[:requested_limit]
+        rows = self._claim_query.find_claims(
+            replace(filter_, limit=requested_limit + 1)
+        )
+        truncated = len(rows) > requested_limit
+        rows = rows[:requested_limit]
         node_keys = {k for row in rows for k in (row.subject_key, row.object_key)}
         nodes = self._hydrate_nodes(pot_id, sorted(node_keys), filter_.allowed)
         if filter_.allowed is not None:
@@ -342,24 +375,13 @@ class FalkorDBInspection:
 
     @staticmethod
     def _requires_filtered_slice(filter_: ClaimQueryFilter) -> bool:
-        return any(
-            (
-                filter_.predicate_in,
-                filter_.subject_key_in,
-                filter_.object_key_in,
-                filter_.claim_key_in,
-                filter_.subgraph_in,
-                filter_.mutation_id_in,
-                filter_.source_ref_in,
-                filter_.subject_label,
-                filter_.object_label,
-                filter_.valid_at_after,
-                filter_.valid_at_before,
-                filter_.include_invalidated,
-                filter_.as_of,
-                filter_.source_system_in,
-                filter_.fact_query,
-            )
+        """Whether the filter asks for more than a cap on the current graph.
+
+        The full-graph path also returns entities without claims, so a bare
+        ``limit`` stays on it.
+        """
+        return replace(filter_, allowed=None, limit=None) != ClaimQueryFilter(
+            pot_id=filter_.pot_id
         )
 
     def labels(

@@ -35,6 +35,8 @@ class _FakeGraph:
 
     def query(self, cypher, params=None):
         self.captured.append((cypher, params or {}))
+        if "count(r) AS n" in cypher:  # the index holds only these rows
+            return _FakeResult([[1, "n"]], [[len(self._result_set)]])
         return _FakeResult(self._header, self._result_set)
 
 
@@ -354,6 +356,8 @@ class _DispatchGraph:
         self.captured.append((cypher, params or {}))
         if "db.idx.vector.queryRelationships" in cypher:
             return _FakeResult([[1, "props"], [1, "score"]], self._vector_rows)
+        if "count(r) AS n" in cypher:  # the index holds only these rows
+            return _FakeResult([[1, "n"]], [[len(self._vector_rows)]])
         return _FakeResult([[1, "key"], [1, "labels"]], self._label_rows)
 
 

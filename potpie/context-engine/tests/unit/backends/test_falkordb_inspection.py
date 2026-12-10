@@ -153,22 +153,30 @@ def test_slice_uses_claim_query_for_scoped_filters() -> None:
     assert sl.truncated is False
 
 
-def test_slice_keeps_unscoped_limit_on_full_graph_path() -> None:
-    claim_query = _ScopedClaimQuery()
+def test_slice_honours_a_limit_without_other_filters() -> None:
     insp = FalkorDBInspection(
         settings=object(),
-        graph=_FakeGraph(),
-        claim_query=claim_query,
+        graph=_CapGraph(extra_edge=True),
+        claim_query=_ScopedClaimQuery(),
     )
 
-    sl = insp.slice(
-        pot_id=POT,
-        filter_=ClaimQueryFilter(pot_id=POT, limit=1),
-    )
+    sl = insp.slice(pot_id=POT, filter_=ClaimQueryFilter(pot_id=POT, limit=1))
 
-    assert claim_query.filters == []
-    assert {node.key for node in sl.nodes} == {"repo:x", "person:y"}
     assert len(sl.edges) == 1
+    assert sl.truncated is True
+
+
+def test_slice_uses_claim_query_for_any_other_filter() -> None:
+    claim_query = _ScopedClaimQuery()
+    insp = FalkorDBInspection(
+        settings=object(), graph=_FakeGraph(), claim_query=claim_query
+    )
+
+    insp.slice(
+        pot_id=POT, filter_=ClaimQueryFilter(pot_id=POT, environment_in=("prod",))
+    )
+
+    assert [f.environment_in for f in claim_query.filters] == [("prod",)]
 
 
 def test_slice_does_not_mark_exact_cap_as_truncated() -> None:

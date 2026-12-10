@@ -181,6 +181,14 @@ class InfraTopologyReader:
         blast-radius (Service ← DEPENDS_ON — caller, or Service → USES →
         DataStore) without paging through irrelevant subgraphs.
         """
+        # The store filters by environment before its limit, so claims from
+        # other environments cannot fill the page. Unqualified claims still
+        # need the check below.
+        environment_in = (
+            (environment_filter,)
+            if environment_filter and not include_unqualified_environment
+            else ()
+        )
         if not anchor_keys:
             rows = self.claim_query.find_claims(
                 ClaimQueryFilter(
@@ -191,6 +199,7 @@ class InfraTopologyReader:
                     source_ref_in=req.source_refs,
                     subgraph_not_in=EXCLUDE_KNOWLEDGE_SUBGRAPH,
                     fact_query=req.query,
+                    environment_in=environment_in,
                     limit=max(req.max_items * 4, 16),
                 )
             )
@@ -237,6 +246,7 @@ class InfraTopologyReader:
                                 as_of=req.as_of,
                                 source_ref_in=req.source_refs,
                                 subgraph_not_in=EXCLUDE_KNOWLEDGE_SUBGRAPH,
+                                environment_in=environment_in,
                                 limit=limit_per_hop,
                             )
                         )
