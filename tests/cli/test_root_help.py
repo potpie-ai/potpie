@@ -109,10 +109,7 @@ def test_one_command_loads_only_its_own_command_module() -> None:
     script = (
         "import json, sys\n"
         "from potpie.cli import main\n"
-        "try:\n"
-        "    main.run_cli(['code', '--help'])\n"
-        "except BaseException:\n"
-        "    pass\n"
+        "main.run_cli(['code', '--help'])\n"
         "print('\\n' + json.dumps(sorted(sys.modules)))\n"
     )
     result = subprocess.run(

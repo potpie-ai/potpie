@@ -47,6 +47,10 @@ COMMANDS: dict[str, tuple[str, ...]] = {
 }
 
 
+#: ``ru_maxrss`` is in bytes on macOS and KiB on Linux.
+RSS_UNITS_PER_MIB = 1024**2 if sys.platform == "darwin" else 1024
+
+
 def run_once(command: list[str], env: dict[str, str], cwd: Path) -> tuple[float, int]:
     """``(wall seconds, peak RSS in KiB)`` of one finished child process."""
     started = perf_counter()
@@ -96,27 +100,29 @@ def main() -> None:
         }
         env.pop("CONTEXT_ENGINE_HOST_MODE", None)
         (root / "user").mkdir()
-        setup_started = perf_counter()
-        subprocess.run(  # noqa: S603
-            [*potpie, "--json", "setup", "--yes", "--embeddings", "none"],
-            env=env,
-            cwd=repo,
-            check=False,
-            capture_output=True,
-        )
-        setup_seconds = perf_counter() - setup_started
-        status = subprocess.run(  # noqa: S603
-            [*potpie, "--json", "daemon", "status"],
-            env=env,
-            cwd=repo,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        daemon_pid = int(json.loads(status.stdout)["pid"])
+        report: dict[str, object] = {}
+        commands: dict[str, dict[str, float]] = {}
+        # From setup on, a daemon may be running; stop it on any failure
+        # before the temporary home is removed.
         try:
-            report: dict[str, object] = {"setup_seconds": round(setup_seconds, 3)}
-            commands: dict[str, dict[str, float]] = {}
+            setup_started = perf_counter()
+            subprocess.run(  # noqa: S603
+                [*potpie, "--json", "setup", "--yes", "--embeddings", "none"],
+                env=env,
+                cwd=repo,
+                check=False,
+                capture_output=True,
+            )
+            report["setup_seconds"] = round(perf_counter() - setup_started, 3)
+            status = subprocess.run(  # noqa: S603
+                [*potpie, "--json", "daemon", "status"],
+                env=env,
+                cwd=repo,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            daemon_pid = int(json.loads(status.stdout)["pid"])
             for label, template in COMMANDS.items():
                 # Run 0 warms the page cache and is not counted.
                 samples = [
@@ -131,11 +137,14 @@ def main() -> None:
                     "median_ms": round(median(wall for wall, _rss in samples) * 1000),
                     "min_ms": round(min(wall for wall, _rss in samples) * 1000),
                     "peak_rss_mib": round(
-                        median(rss for _wall, rss in samples) / 1024, 1
+                        median(rss for _wall, rss in samples) / RSS_UNITS_PER_MIB, 1
                     ),
                 }
             report["commands"] = commands
-            report["daemon_rss_mib"] = round((resident_kib(daemon_pid) or 0) / 1024, 1)
+            daemon_kib = resident_kib(daemon_pid)
+            report["daemon_rss_mib"] = (
+                round(daemon_kib / 1024, 1) if daemon_kib is not None else None
+            )
         finally:
             subprocess.run(  # noqa: S603
                 [*potpie, "daemon", "stop"],
@@ -155,7 +164,12 @@ def main() -> None:
             f"{row['peak_rss_mib']:>8} MiB"
         )
     print(f"setup (first run, starts the daemon): {report['setup_seconds']} s")
-    print(f"daemon RSS: {report['daemon_rss_mib']} MiB")
+    daemon_rss = report["daemon_rss_mib"]
+    print(
+        f"daemon RSS: {daemon_rss} MiB"
+        if daemon_rss is not None
+        else "daemon RSS: unavailable"
+    )
 
 
 if __name__ == "__main__":
