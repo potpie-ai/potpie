@@ -180,6 +180,14 @@ def _configured_definition(config: LocalConfigService) -> GraphDefinition:
     return DEFAULT_GRAPH_DEFINITION
 
 
+def _note_written(pot_store: LocalPotStore, pot_id: str) -> str | None:
+    """The repository a local write records, remembered on the pot's sources."""
+    repo = scoped_source_repository(pot_id)
+    if repo:
+        pot_store.note_repository_written(pot_id=pot_id, repo=repo)
+    return repo
+
+
 def build_local_runtime(
     *,
     backend: ProvisionableGraphBackend | None = None,
@@ -240,7 +248,7 @@ def build_local_runtime(
             # A write records the repository it was run from; what a
             # repository removed from its pot recorded is hidden until a
             # source for it is added back.
-            source_repository=scoped_source_repository,
+            source_repository=lambda pot_id: _note_written(pot_store, pot_id),
             hidden_repositories=lambda pot_id: pot_store.hidden_repositories(
                 pot_id=pot_id
             ),

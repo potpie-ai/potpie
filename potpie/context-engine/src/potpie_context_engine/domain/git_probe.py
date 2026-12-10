@@ -114,11 +114,13 @@ def current_remote_repository(cwd: Path | str, *, timeout: float = 2.0) -> str |
 
 
 def _is_local_path(remote: str) -> bool:
-    return (
-        remote.startswith(("/", "~", ".", "file:", "\\\\"))
-        or "\\" in remote
-        or (len(remote) > 1 and remote[1] == ":" and remote[0].isalpha())
-    )
+    """Whether git reads ``remote`` as a path on this machine: anything that
+    is neither a URL (``scheme://``) nor scp-like ``[user@]host:path``."""
+    if "://" in remote:
+        return remote.lower().startswith("file://")
+    host, colon, _ = remote.partition(":")
+    # ``C:\\repo`` is a drive, not a one-letter host; a host never has a slash.
+    return not colon or len(host) == 1 or "/" in host or "\\" in host
 
 
 def _no_window_kwargs() -> dict[str, int]:

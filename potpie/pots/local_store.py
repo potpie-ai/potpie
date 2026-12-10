@@ -51,7 +51,11 @@ def _repositories_of(row: dict[str, Any]) -> set[str]:
     """Every repository a source row names: the one saved when it was
     registered, and the one its checkout names now. A checkout that moved or
     changed its remote still names what its earlier writes recorded."""
-    names = {row.get("repository"), _repository_of(str(row.get("location") or ""))}
+    names = {
+        row.get("repository"),
+        _repository_of(str(row.get("location") or "")),
+        *row.get("written", ()),
+    }
     return {name for name in names if isinstance(name, str) and name}
 
 
@@ -211,10 +215,17 @@ class LocalPotStore:
                 # Added back: what the repository recorded shows again. A key
                 # an earlier preview saved for the location is cleared too.
                 legacy = normalize_repo_ref(location)
+                earlier = (
+                    state.get("removed_repositories", {})
+                    .get(pot_id, {})
+                    .pop(location, [])
+                )
                 _set_hidden(
                     state,
                     pot_id,
-                    _repositories_of(row) | ({legacy} if legacy else set()),
+                    _repositories_of(row)
+                    | set(earlier)
+                    | ({legacy} if legacy else set()),
                     hidden=False,
                 )
             state.setdefault("sources", {}).setdefault(pot_id, []).append(row)
@@ -265,12 +276,36 @@ class LocalPotStore:
                 still_named = set().union(
                     *(_repositories_of(r) for r in kept if r.get("kind") == "repo")
                 )
-                _set_hidden(
-                    state,
-                    pot_id,
-                    _repositories_of(removed) - still_named,
-                    hidden=True,
-                )
+                hidden = _repositories_of(removed) - still_named
+                _set_hidden(state, pot_id, hidden, hidden=True)
+                # Remembered by location, so adding it back shows all of it.
+                if hidden:
+                    removed_here = state.setdefault("removed_repositories", {})
+                    by_location = removed_here.setdefault(pot_id, {})
+                    location = str(removed.get("location") or "")
+                    by_location[location] = sorted(
+                        {*by_location.get(location, ()), *hidden}
+                    )
+
+    def note_repository_written(self, *, pot_id: str, repo: str) -> None:
+        """Remember that a write into the pot recorded ``repo``, on each of the
+        pot's repository sources that names it now, so removing the source
+        hides that write even after its checkout moves or changes remote."""
+
+        def unnoted(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return [
+                r
+                for r in rows
+                if r.get("kind") == "repo"
+                and repo not in r.get("written", ())
+                and repo in _repositories_of(r)
+            ]
+
+        if not unnoted(self._load().get("sources", {}).get(pot_id, [])):
+            return
+        with local_json_transaction(self._path, default_factory=_empty_state) as state:
+            for row in unnoted(state.get("sources", {}).get(pot_id, [])):
+                row["written"] = sorted({*row.get("written", ()), repo})
 
     def hidden_repositories(self, *, pot_id: str) -> list[str]:
         """Repositories removed from the pot, as ``host/owner/repo``."""

@@ -37,6 +37,7 @@ from potpie_context_engine.core.errors import (
 
 from potpie.auth.ports.credentials import CredentialStore
 from potpie.cli.repo_location import (
+    current_git_remote as shared_current_git_remote,
     normalize_repo_ref as shared_normalize_repo_ref,
     repo_identity_key,
 )
@@ -462,7 +463,13 @@ def _current_remote_repo_key() -> str | None:
         cwd = Path.cwd().resolve()
     except OSError:
         return None
+    from potpie_context_engine.domain.git_probe import current_remote_repository
+
+    # A path origin names no repository: paths differing only by case would
+    # fold into one name. Routing still matches it by its path key.
     remote = _current_git_remote(cwd)
+    if remote and current_remote_repository(cwd) is None:
+        return None
     key = repo_identity_key(remote) if remote else None
     return key if key and is_remote_repo_key(key) else None
 
@@ -1861,11 +1868,7 @@ def _repo_source_matches_cwd(
 
 
 def _current_git_remote(cwd: Path) -> str | None:
-    # A path origin names no repository: two that differ only by case would
-    # fold into one name.
-    from potpie_context_engine.domain.git_probe import current_remote_repository
-
-    return current_remote_repository(cwd)
+    return shared_current_git_remote(cwd)
 
 
 def _normalize_repo_ref(value: str) -> str | None:
