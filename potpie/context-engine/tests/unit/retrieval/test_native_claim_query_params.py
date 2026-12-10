@@ -18,7 +18,7 @@ class _Driver:
     def __init__(self):
         self.calls = []
 
-    def query(self, cypher, params):
+    def ro_query(self, cypher, params):
         self.calls.append(params)
         return SimpleNamespace(header=[], result_set=[])
 
@@ -75,31 +75,39 @@ def test_native_readers_preserve_scopes_and_backend_filtering(
     )
 
     assert store.find_claims(filter_) == []
+    scopes = {
+        "gid": "p1",
+        "preds": ["USES"],
+        "subjects": ["service:web"],
+        "objects": ["service:db"],
+        "claim_keys": ["claim:1"],
+        "record_ids": ["record:1"],
+        "subgraphs": ["infra_topology"],
+        "excluded_subgraphs": ["resources"],
+        "mutation_ids": ["mutation:1"],
+        "source_refs": ["repo:config"],
+        "sources": ["github"],
+        "subject_label": "Service",
+        "object_label": "Database",
+        "endpoint_label": "Entity",
+    }
+    if backend == "falkordb":
+        # FalkorDB binds only the scopes its query tests. Text, environment,
+        # truth and validity are checked on the hydrated rows.
+        assert driver.calls == [scopes]
+        return
     assert driver.calls == [
         {
-            "gid": "p1",
-            "preds": ["USES"],
-            "subjects": ["service:web"],
-            "objects": ["service:db"],
-            "claim_keys": ["claim:1"],
-            "record_ids": ["record:1"],
-            "subgraphs": ["infra_topology"],
-            "excluded_subgraphs": ["resources"],
-            "mutation_ids": ["mutation:1"],
-            "source_refs": ["repo:config"],
-            "sources": ["github"],
-            "exact_text": ["web"] if backend == "neo4j" else None,
+            **scopes,
+            "exact_text": ["web"],
             "exact_pattern": ".*web.*",
             "environments": ["prod"],
             "truths": ["source_observation"],
-            "subject_label": "Service",
-            "object_label": "Database",
-            "endpoint_label": "Entity",
             "as_of": point.isoformat(),
             "query_time": point.isoformat(),
-            "va_after": point.isoformat() if backend == "neo4j" else None,
-            "va_before": point.isoformat() if backend == "neo4j" else None,
-            "include_invalid": include_invalidated if backend == "neo4j" else True,
+            "va_after": point.isoformat(),
+            "va_before": point.isoformat(),
+            "include_invalid": include_invalidated,
             "include_retired": include_retired,
         }
     ]

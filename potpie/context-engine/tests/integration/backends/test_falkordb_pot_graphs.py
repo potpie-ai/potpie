@@ -1,0 +1,361 @@
+"""One FalkorDB graph per pot, on an isolated server and on Lite."""
+
+from concurrent.futures import ThreadPoolExecutor
+import os
+import uuid
+
+import pytest
+from redis.exceptions import ResponseError
+
+from potpie_context_engine.adapters.outbound.graph import (
+    falkordb_atomic,
+    falkordb_pots,
+)
+from potpie_context_engine.adapters.outbound.graph.backends.falkordb_backend import (
+    FalkorDBGraphBackend,
+)
+from potpie_context_engine.adapters.outbound.graph.falkordb_adoption import (
+    adopted_key,
+)
+from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
+    POT_RANGE_INDEXES,
+    FalkorDBGraphProvider,
+    existing_indexes,
+    pot_graph_name,
+)
+from potpie_context_engine.application.services.graph_service import (
+    DefaultGraphService,
+)
+from potpie_context_engine.core.graph_mutations import (
+    EdgeUpsert,
+    EntityUpsert,
+    ProvenanceContext,
+)
+from potpie_context_engine.core.ports.agent_context import SearchRequest
+from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter
+from potpie_context_engine.core.reconciliation import MutationBatch
+
+from tests.embedded_falkordb import embedded_falkordb
+
+pytestmark = pytest.mark.integration
+
+
+class Settings:
+    def __init__(self, base):
+        self._base = base
+
+    def is_enabled(self):
+        return True
+
+    def falkordb_graph_name(self):
+        return self._base
+
+    def falkordb_mode(self):
+        return "server"
+
+    def falkordb_url(self):
+        # Never dialed: the tests hand the provider an open database.
+        return "redis://unused"
+
+
+class Embedder:
+    name, dimensions = "three", 3
+
+    def embed(self, text):
+        return (1.0, 0.0, 0.0) if "db" in text else (0.0, 1.0, 0.0)
+
+    def embed_many(self, texts):
+        return [self.embed(text) for text in texts]
+
+
+class Provider(FalkorDBGraphProvider):
+    """The production provider over a database the test owns."""
+
+    def __init__(self, database, base, **options):
+        super().__init__(Settings(base), ensure_indexes=True, **options)
+        self._database = database
+
+
+@pytest.fixture(params=("lite", "server"))
+def database(request, tmp_path):
+    if request.param == "lite":
+        with embedded_falkordb(tmp_path / "pots.db") as embedded:
+            yield embedded
+        return
+    endpoint = os.getenv("PROTOCOL_TEST_FALKORDB_URL")
+    if not endpoint:
+        pytest.skip("set PROTOCOL_TEST_FALKORDB_URL for native server evidence")
+    from falkordb import FalkorDB
+
+    server = FalkorDB.from_url(endpoint)
+    yield server
+    server.connection.close()
+
+
+@pytest.fixture
+def base(database):
+    name = f"pots_{uuid.uuid4().hex}"
+    yield name
+    client = database.connection
+    for key in client.scan_iter(match=name + "*"):
+        client.delete(key)
+
+
+def pots_backend(database, base, embedder=None, **options):
+    return FalkorDBGraphBackend(
+        Settings(base),
+        graph_provider=Provider(database, base, **options),
+        embedder=embedder,
+    )
+
+
+def shared_backend(database, base, embedder=None):
+    """A backend that keeps every pot in one graph, as engines before this did."""
+    shared = database.select_graph(base)
+    return FalkorDBGraphBackend(
+        Settings(base), graph_provider=lambda _pot: shared, embedder=embedder
+    )
+
+
+def dependency(target, *, summary="serves requests"):
+    return MutationBatch(
+        entity_upserts=[
+            EntityUpsert("service:web", ("Entity", "Service"), {"summary": summary}),
+            EntityUpsert(target, ("Entity", "Service")),
+        ],
+        edge_upserts=[
+            EdgeUpsert(
+                "DEPENDS_ON",
+                "service:web",
+                target,
+                {
+                    "claim_key": f"web-needs-{target}",
+                    "source_ref": "config",
+                    "source_system": "inventory",
+                    "truth": "authoritative_fact",
+                    "fact": f"web depends on {target}",
+                },
+            )
+        ],
+    )
+
+
+def write(backend, pot_id, batch, mutation_id):
+    return backend.mutation.apply(
+        batch,
+        expected_pot_id=pot_id,
+        provenance_context=ProvenanceContext(mutation_id=mutation_id),
+    )
+
+
+def objects(backend, pot_id):
+    rows = backend.claim_query.find_claims(ClaimQueryFilter(pot_id=pot_id))
+    return sorted(row.object_key for row in rows)
+
+
+def test_each_pot_is_written_to_and_read_from_its_own_indexed_graph(database, base):
+    backend = pots_backend(database, base)
+    write(backend, "pot-a", dependency("service:db"), "a1")
+    write(backend, "pot-b", dependency("service:cache"), "b1")
+
+    assert objects(backend, "pot-a") == ["service:db"]
+    assert objects(backend, "pot-b") == ["service:cache"]
+    assert backend.graph_provider.pot_ids() == ["pot-a", "pot-b"]
+    graph = database.select_graph(pot_graph_name(base, "pot-a"))
+    assert graph.ro_query("MATCH (e:Entity) RETURN count(e)").result_set == [[2]]
+    assert existing_indexes(graph) == set(POT_RANGE_INDEXES)
+
+
+def test_an_index_a_busy_server_refused_is_created_by_the_next_write(
+    database, base, monkeypatch
+):
+    backend = pots_backend(database, base)
+    graph = backend.graph_provider("pot-a")
+    run, refused = graph.query, []
+
+    def busy_once(statement, *args, **kwargs):
+        if "CREATE INDEX" in statement and "RELATES_TO" in statement and not refused:
+            refused.append(statement)
+            raise ResponseError("Max pending queries exceeded")
+        return run(statement, *args, **kwargs)
+
+    monkeypatch.setattr(graph, "query", busy_once)
+    write(backend, "pot-a", dependency("service:db"), "a1")
+    assert refused
+    assert ("RELATIONSHIP", "RELATES_TO", "record_id") not in existing_indexes(graph)
+
+    write(backend, "pot-a", dependency("service:cache"), "a2")
+    assert existing_indexes(graph) == set(POT_RANGE_INDEXES)
+    assert objects(backend, "pot-a") == ["service:cache", "service:db"]
+
+
+def test_reading_a_pot_nobody_wrote_creates_no_graph(database, base):
+    backend = pots_backend(database, base)
+
+    assert objects(backend, "never-written") == []
+    assert backend.mutation.current_version("never-written") == 0
+    assert backend.analytics.counts("never-written")["claims"] == 0
+    assert (
+        backend.inspection.neighborhood(
+            pot_id="never-written", entity_key="service:web"
+        ).edges
+        == ()
+    )
+    # A profiled search replays its reads through GRAPH.PROFILE, which would
+    # create the graph it is given.
+    profiled = DefaultGraphService(backend).search(
+        SearchRequest(
+            pot_id="never-written",
+            query="anything",
+            include=("infra_topology",),
+            scope={"service": "web"},
+            profile=True,
+            profile_plan=1,
+        )
+    )
+    assert profiled.items == ()
+    assert backend.graph_provider.pot_ids() == []
+
+
+def test_a_pot_gets_its_vector_index_once_it_holds_enough_claims(
+    database, base, monkeypatch
+):
+    # Ask the pot's size on every write, not once a minute.
+    monkeypatch.setattr(falkordb_pots, "_VECTOR_RECHECK_S", 0.0)
+    backend = pots_backend(database, base, embedder=Embedder(), vector_min_facts=2)
+    graph = database.select_graph(pot_graph_name(base, "pot-a"))
+    vector = ("RELATIONSHIP", "RELATES_TO", "fact_embedding")
+
+    # Each write is checked against the claims the pot held before it.
+    write(backend, "pot-a", dependency("service:db"), "a1")
+    write(backend, "pot-a", dependency("service:cache"), "a2")
+    assert vector not in existing_indexes(graph)
+
+    write(backend, "pot-a", dependency("service:queue"), "a3")
+    assert vector in existing_indexes(graph)
+    found = backend.claim_query.find_claims(
+        ClaimQueryFilter(pot_id="pot-a", fact_query="db", limit=1)
+    )
+    assert [row.object_key for row in found] == ["service:db"]
+    assert found[0].properties["semantic_similarity"] > 0.9
+
+
+def test_writers_to_different_pots_never_make_each_other_retry(
+    database, base, monkeypatch
+):
+    backend = pots_backend(database, base)
+    pots = [f"pot-{index}" for index in range(6)]
+    for pot_id in pots:
+        write(backend, pot_id, dependency("service:db"), "seed")
+    attempts = []
+    apply_watched = falkordb_atomic._apply_watched
+
+    def counted(*args, **kwargs):
+        attempts.append(kwargs["expected_pot_id"])
+        return apply_watched(*args, **kwargs)
+
+    monkeypatch.setattr(falkordb_atomic, "_apply_watched", counted)
+    writes = [(pot_id, f"w{round}") for round in range(5) for pot_id in pots]
+    with ThreadPoolExecutor(max_workers=len(pots)) as pool:
+        results = list(
+            pool.map(
+                lambda item: write(
+                    backend,
+                    item[0],
+                    dependency("service:db", summary=item[1]),
+                    item[1],
+                ),
+                writes,
+            )
+        )
+
+    assert all(result.ok for result in results)
+    # A writer that lost its WATCH to another pot's writer would run twice.
+    assert len(attempts) == len(writes)
+    assert {backend.mutation.current_version(pot_id) for pot_id in pots} == {6}
+
+
+def test_writers_to_one_pot_all_land_without_losing_an_update(database, base):
+    backend = pots_backend(database, base)
+    write(backend, "pot-a", dependency("service:db"), "seed")
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(
+            pool.map(
+                lambda index: write(
+                    backend,
+                    "pot-a",
+                    MutationBatch(
+                        entity_upserts=[
+                            EntityUpsert(f"service:n{index}", ("Entity", "Service"))
+                        ]
+                    ),
+                    f"w{index}",
+                ),
+                range(24),
+            )
+        )
+
+    assert all(result.ok for result in results)
+    assert backend.mutation.current_version("pot-a") == 25
+    assert sorted(result.execution.version_after for result in results) == list(
+        range(2, 26)
+    )
+
+
+def test_a_pot_in_the_shared_graph_is_copied_to_its_own_on_first_use(database, base):
+    old = shared_backend(database, base, embedder=Embedder())
+    old.provision()
+    first = write(old, "pot-a", dependency("service:db"), "a1")
+    old.journal.activate(pot_id="pot-a", rollback_enabled=True)
+    write(old, "pot-a", dependency("service:db", summary="changed"), "a2")
+    write(old, "pot-b", dependency("service:cache"), "b1")
+    shared = database.select_graph(base)
+    count = "MATCH (n) RETURN count(n)"
+    before = shared.ro_query(count).result_set
+
+    # One claim is enough for this provider's vector index, so the copy below
+    # carries one the way a large pot's does.
+    backend = pots_backend(database, base, embedder=Embedder(), vector_min_facts=1)
+    assert objects(backend, "pot-a") == ["service:db"]
+
+    # Records, revision, receipts and journal all moved; the other pot did not.
+    assert backend.mutation.current_version("pot-a") == 2
+    graph = database.select_graph(pot_graph_name(base, "pot-a"))
+    assert graph.ro_query("MATCH (e:Entity) RETURN count(e)").result_set == [[2]]
+    assert (
+        backend.claim_query.entity_properties(pot_id="pot-a", entity_key="service:web")[
+            "summary"
+        ]
+        == "changed"
+    )
+    replay = write(backend, "pot-a", dependency("service:db"), "a1")
+    assert replay.execution.version_after == first.execution.version_after
+    state = backend.journal.journal_state("pot-a")
+    assert state.sequence == 1 and state.head == "a2"
+    assert backend.journal.get_receipt(pot_id="pot-a", commit_id="a2") is not None
+    # Semantic search still finds the claim by its copied vector.
+    found = backend.claim_query.find_claims(
+        ClaimQueryFilter(pot_id="pot-a", fact_query="db", limit=5)
+    )
+    assert [row.object_key for row in found] == ["service:db"]
+    assert found[0].properties["semantic_similarity"] > 0.9
+    # The shared graph is left as it was, and the copy is recorded.
+    assert shared.ro_query(count).result_set == before
+    assert database.connection.sismember(adopted_key(base), "pot-a")
+
+    # The copied pot takes new writes, journaled like before.
+    write(backend, "pot-a", dependency("service:db", summary="after"), "a3")
+    assert backend.journal.journal_state("pot-a").sequence == 2
+    assert objects(backend, "pot-b") == ["service:cache"]
+    assert backend.graph_provider.pot_ids() == ["pot-a", "pot-b"]
+
+
+def test_provisioning_copies_every_pot_out_of_the_shared_graph(database, base):
+    old = shared_backend(database, base)
+    write(old, "pot-a", dependency("service:db"), "a1")
+    write(old, "pot-b", dependency("service:cache"), "b1")
+
+    backend = pots_backend(database, base)
+    assert backend.provision().ok
+    assert backend.graph_provider.pot_ids() == ["pot-a", "pot-b"]
+    assert objects(backend, "pot-b") == ["service:cache"]

@@ -49,11 +49,11 @@ class FalkorDBSnapshot:
         self._graph_provider = graph_provider
         self._mutation = mutation
 
-    def _graph(self) -> Any:
-        return self._graph_provider()
+    def _graph(self, pot_id: str) -> Any:
+        return self._graph_provider(pot_id)
 
     def export_data(self, *, pot_id: str) -> dict[str, Any]:
-        graph = self._graph()
+        graph = self._graph(pot_id)
         while True:
             pipe = transaction_client(graph).pipeline()
             try:

@@ -131,9 +131,10 @@ def isolated_backend(profile: str, home: Path, monkeypatch, *, pots=()):
             for pot_id in cleanup_pots:
                 backend.mutation.reset_pot(pot_id)
         if profile in {"falkordb", "falkordb_lite"}:
-            graph = backend.graph_provider()
-            if graph is not None:
-                graph.delete()
+            # Every pot has its own graph.
+            provider = backend.graph_provider
+            for pot_id in provider.pot_ids():
+                provider(pot_id).delete()
         if profile == "falkordb_lite":
             from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
                 shutdown_embedded_servers,

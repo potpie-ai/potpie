@@ -81,6 +81,22 @@ def lite_db(tmp_path):
         _wait_until_gone(pid)
 
 
+def test_the_embedded_server_keeps_no_log_of_the_queries_it_ran(lite_db) -> None:
+    # FalkorDB's default is a stream of the last 1,000 queries and their
+    # parameters for every graph, which with a graph per pot is most of what a
+    # small pot costs in memory. It is written a moment after the query.
+    path, started = lite_db
+    database = falkordb_writer.build_falkordb_database(_LiteSettings(path))
+    started.append(_server_pid(path))
+    graph = database.select_graph("context_graph:pot")
+    for number in range(3):
+        graph.query("CREATE (:Entity {entity_key:$key})", params={"key": number})
+    time.sleep(2.5)
+
+    assert database.connection.keys("telemetry*") == []
+    assert graph.ro_query("MATCH (e:Entity) RETURN count(e)").result_set == [[3]]
+
+
 def test_stopping_the_server_does_not_wait_out_connection_retries(lite_db) -> None:
     # The server answers SHUTDOWN by dropping the connection. With redis-py's
     # default retry policy that expected error is retried with backoff for

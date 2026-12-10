@@ -1276,9 +1276,12 @@ def _quality_summary_result(
     confidence_threshold = float(
         filters.get("confidence_threshold") or _DEFAULT_LOW_CONFIDENCE_THRESHOLD
     )
+    # The reports read the same claims and the same slice; within one summary
+    # each distinct read runs once.
+    reads = _SharedReads(backend)
     for report in _QUALITY_SUMMARY_REPORTS:
         findings, report_metrics, report_unsupported = _quality_deep_report(
-            backend,
+            reads,
             pot_id=pot_id,
             report=report,
             subgraph=subgraph,
@@ -1335,6 +1338,54 @@ def _quality_summary_result(
         recommended_next_action=recommended,
         subgraph_versions=_subgraph_versions(backend, pot_id),
     )
+
+
+class _MemoizedCalls:
+    """A port whose named reads return their first answer for equal arguments."""
+
+    def __init__(self, target: Any, names: tuple[str, ...]) -> None:
+        self._target = target
+        self._names = names
+        self._answers: dict[Any, Any] = {}
+
+    def __getattr__(self, name: str) -> Any:
+        attribute = getattr(self._target, name)
+        if name not in self._names:
+            return attribute
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            try:
+                key = (name, args, tuple(sorted(kwargs.items())))
+                hash(key)
+            except TypeError:
+                return attribute(*args, **kwargs)
+            if key not in self._answers:
+                self._answers[key] = attribute(*args, **kwargs)
+            return self._answers[key]
+
+        return call
+
+
+class _SharedReads:
+    """A backend for one request: equal claim and slice reads run once.
+
+    Lives no longer than the request that builds it, so it never serves a read
+    made before a write.
+    """
+
+    def __init__(self, backend: GraphBackend) -> None:
+        self._backend = backend
+        self.claim_query = _MemoizedCalls(backend.claim_query, ("find_claims",))
+        self._inspection: Any = None
+
+    @property
+    def inspection(self) -> Any:
+        if self._inspection is None:
+            self._inspection = _MemoizedCalls(self._backend.inspection, ("slice",))
+        return self._inspection
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._backend, name)
 
 
 def _quality_severity_counts(

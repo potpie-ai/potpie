@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Any
 
 from .graph_contract import evidence_strength_for_truth
 from .ports.claim_query import ClaimRow
+
+#: Distinct timestamp texts whose parsed form is kept.
+_TIMESTAMP_TEXT_CACHE = 16384
+_FRACTION = re.compile(r"[T ]\d{2}:\d{2}:\d{2}[.,](\d+)")
 
 # Edge properties that are part of the canonical V1.5 contract or backend system
 # frame. These are hydrated into first-class ``ClaimRow`` fields or intentionally
@@ -64,16 +70,38 @@ def _as_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
+@lru_cache(maxsize=_TIMESTAMP_TEXT_CACHE)
+def _parse_text(value: str) -> datetime | None:
+    try:
+        return datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+@lru_cache(maxsize=_TIMESTAMP_TEXT_CACHE)
+def _stored_text_instant(value: str) -> tuple[datetime, bool] | None:
+    """A well-formed stored timestamp's UTC instant, and whether its text
+    carries more than microsecond precision. None for any other text, which
+    the caller then explains field by field."""
+    parsed = _parse_text(value)
+    if parsed is None or parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    fraction = _FRACTION.search(value)
+    return parsed.astimezone(timezone.utc), bool(
+        fraction and any(c != "0" for c in fraction.group(1)[6:])
+    )
+
+
 def parse_dt(value: Any) -> datetime | None:
     if value is None:
         return None
     if isinstance(value, datetime):
         return value
     if isinstance(value, str):
-        try:
-            return datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-        except ValueError:
-            return None
+        # Reads decode the same timestamps over and over: one resolve hands
+        # the same claims to several readers, and a mutation stamps one
+        # instant on every claim it writes.
+        return _parse_text(value)
     # neo4j.time.DateTime -> native
     to_native = getattr(value, "to_native", None)
     if callable(to_native):
@@ -160,6 +188,13 @@ def stored_temporal_diagnostics(
         value = properties.get(name)
         if value is None:
             continue
+        if isinstance(value, str) and (known := _stored_text_instant(value)):
+            instants[name] = known[0]
+            if known[1]:
+                diagnostics[name] = (
+                    "stored timestamp exceeds supported microsecond precision"
+                )
+            continue
         try:
             instants[name] = parse_dt(normalize_timestamp(value, field=name))
         except ValueError as exc:
@@ -173,9 +208,7 @@ def stored_temporal_diagnostics(
                 "stored timestamp exceeds supported microsecond precision"
             )
         if isinstance(value, str):
-            import re
-
-            fraction = re.search(r"[T ]\d{2}:\d{2}:\d{2}[.,](\d+)", value)
+            fraction = _FRACTION.search(value)
             if fraction and any(c != "0" for c in fraction.group(1)[6:]):
                 diagnostics[name] = (
                     "stored timestamp exceeds supported microsecond precision"
