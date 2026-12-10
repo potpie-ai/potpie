@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
+import math
 from typing import Any
 
 from potpie_context_engine.core.ports.claim_query import (
@@ -30,6 +31,7 @@ from potpie_context_engine.core.search_profile import (
 )
 
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
+    usable_query_vector,
     FIND_CLAIMS_CYPHER,
     allowed_params,
     claim_matches_post_filter,
@@ -175,7 +177,12 @@ def _filtering(
 
 
 def _distance_to_similarity(distance: float) -> float:
-    """FalkorDB vector queries return distance; readers expect similarity."""
+    """FalkorDB vector queries return distance; readers expect similarity.
+
+    A non-finite distance carries no evidence of a match.
+    """
+    if not math.isfinite(distance):
+        return 0.0
     return max(0.0, min(1.0, 1.0 - distance))
 
 
@@ -303,11 +310,15 @@ class FalkorDBClaimQueryStore:
         )
         reason = "embedding_error"
         try:
+            embedding = [float(x) for x in self._embedder.embed(filter_.fact_query)]
+            if not usable_query_vector(embedding):
+                # Text the embedder cannot represent (an all-zero vector) has
+                # no direction, so every neighbour would be noise.
+                annotate(fallback_reason="invalid_embedding")
+                return []
             vector_params = {
                 **dict(params),
-                "embedding": [
-                    float(x) for x in self._embedder.embed(filter_.fact_query)
-                ],
+                "embedding": embedding,
                 "k": k,
             }
             reason = "vector_query_error"
