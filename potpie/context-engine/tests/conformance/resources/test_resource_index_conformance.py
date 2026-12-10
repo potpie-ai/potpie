@@ -268,3 +268,59 @@ def test_profile_selection_prefers_env_then_config(monkeypatch, tmp_path):
     monkeypatch.setenv("CONTEXT_ENGINE_RESOURCE_INDEX", "   ")
     monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
     assert default_resource_index_profile() in KNOWN_PROFILES
+
+
+def test_search_status_and_rebuild_catch_index_drift(tmp_path, monkeypatch):
+    from potpie_context_engine.adapters.outbound.resources import LocalResourceStore
+    from potpie_context_engine.adapters.outbound.resources.index import (
+        SqliteFtsResourceIndex,
+    )
+    from potpie_context_engine.application.readers._common import ReadRequest
+    from potpie_context_engine.application.readers.resources import ResourcesReader
+    from potpie_context_engine.application.services.resource_facade import (
+        ResourceFacade,
+    )
+    from potpie_context_engine.domain.ranking import RankingService
+
+    store = LocalResourceStore(home=tmp_path)
+    index = SqliteFtsResourceIndex(home=tmp_path)
+    facade = ResourceFacade(store=store, index=index)
+    reader = ResourcesReader(index=index, ranker=RankingService(), resource_store=store)
+
+    def files(text):
+        return {
+            "meta.json": '{"sections":[{"slug":"body","content_hash":"'
+            + text
+            + '","chunks":[{"seq":0,"label":"Body"}]}]}',
+            "body/0000.txt": f"driftmarker {text}",
+        }
+
+    def found():
+        response = reader.read(ReadRequest(pot_id="p", query="driftmarker"))
+        return sorted(item.candidate.payload["doc"] for item in response.items)
+
+    def fail(*_args, **_kwargs):
+        raise OSError("index unavailable")
+
+    try:
+        for doc in ("deleted", "changed", "kept"):
+            facade.import_dir(pot_id="p", slug=doc, files=files("one"))
+        with monkeypatch.context() as patch:
+            patch.setattr(SqliteFtsResourceIndex, "drop_document", fail)
+            patch.setattr(SqliteFtsResourceIndex, "sync_document", fail)
+            assert facade.delete(pot_id="p", slug="deleted").removed
+            facade.import_dir(pot_id="p", slug="changed", files=files("two"))
+        # The index still holds both documents as they were.
+        assert len(index.search(pot_id="p", query="driftmarker").hits) == 3
+        assert found() == ["kept"]
+        response = reader.read(ReadRequest(pot_id="p", query="driftmarker"))
+        assert response.meta["stale_hits_dropped"] == 2
+        assert facade.index_status(pot_id="p").stale_documents == 2
+
+        reports = facade.index_rebuild(pot_id="p")
+        assert {r.doc for r in reports} == {"deleted", "changed", "kept"}
+        assert index.documents(pot_id="p") == ("changed", "kept")
+        assert facade.index_status(pot_id="p").stale_documents == 0
+        assert found() == ["changed", "kept"]
+    finally:
+        index.close()

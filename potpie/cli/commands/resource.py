@@ -565,6 +565,7 @@ def resource_index_status(
             "location": status.location,
             "replica": status.replica,
             "shared_store": status.shared_store,
+            "stale_documents": status.stale_documents,
             "detail": status.detail,
             "recommended_next_action": _index_next_action(status),
         }
@@ -705,6 +706,11 @@ def _index_next_action(status: Any) -> str:
             "Set a working profile with 'potpie config set resource_index "
             "<qdrant_hybrid|sqlite_fts>' (CONTEXT_ENGINE_RESOURCE_INDEX overrides "
             "it), then run 'potpie resource index rebuild --confirm'."
+        )
+    if status.stale_documents:
+        return (
+            f"{status.stale_documents} indexed document(s) no longer match the "
+            "store. Run 'potpie resource index rebuild --confirm' to resync."
         )
     if status.pending_embeddings:
         return (

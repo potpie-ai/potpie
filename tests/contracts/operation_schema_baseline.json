@@ -8151,6 +8151,13 @@
        }
       ]
      }
+    },
+    {
+     "default": 0,
+     "name": "stale_documents",
+     "schema": {
+      "kind": "integer"
+     }
     }
    ],
    "kind": "object",

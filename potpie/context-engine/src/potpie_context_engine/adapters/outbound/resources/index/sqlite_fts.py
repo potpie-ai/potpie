@@ -1262,6 +1262,19 @@ class SqliteFtsResourceIndex:
             conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
             conn.commit()
 
+    def document_revisions(self, *, pot_id: str) -> dict[str, int]:
+        """The revision indexed for each document of a pot, for drift checks."""
+        conn = self._try_connect()
+        if conn is None:
+            return {}
+        with self._lock:
+            return {
+                str(row["doc"]): int(row["revision"])
+                for row in conn.execute(
+                    "SELECT doc, revision FROM documents WHERE pot_id=?", (pot_id,)
+                ).fetchall()
+            }
+
     def documents(self, *, pot_id: str) -> tuple[str, ...]:
         """Which documents this index holds for a pot, for ``rebuild``."""
         conn = self._try_connect()

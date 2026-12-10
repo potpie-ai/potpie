@@ -32,6 +32,10 @@ from typing import Any, Sequence
 
 from potpie_context_engine.core.agent_envelope import relevance_confidence
 from potpie_context_engine.core.cli_commands import resource_get_command
+from potpie_context_engine.core.ports.resource_store import (
+    RESOURCE_NOT_FOUND,
+    ResourceStoreError,
+)
 from potpie_context_engine.core.ports.resource_index import (
     LEXICAL_RANK_DECAY,
     MATCH_MODE_DISABLED,
@@ -63,6 +67,9 @@ class ResourcesReader:
     ranker: RankingService
     claim_query: Any = None
     """Accepted and unused, so the orchestrator builds every reader alike."""
+
+    resource_store: Any = None
+    """The document store hits are checked against; ``None`` trusts the index."""
 
     family: str = "resources"
 
@@ -103,6 +110,7 @@ class ResourcesReader:
             ),
             doc=_requested_doc(req),
         )
+        result, stale = _current_hits(result, self.resource_store, pot_id=req.pot_id)
         annotate(
             match_mode=result.match_mode,
             lexical_candidates=result.lexical_candidates,
@@ -166,9 +174,49 @@ class ResourcesReader:
                 "query_threshold": threshold,
                 "threshold_mode": "absolute" if threshold is not None else "relative",
                 "similarity_calibrated": result.similarity_calibrated,
-                "warnings": _passage_warnings(result, returned_hits, threshold),
+                "stale_hits_dropped": stale,
+                "warnings": [
+                    *_passage_warnings(result, returned_hits, threshold),
+                    *_stale_warnings(stale),
+                ],
             },
         )
+
+
+def _current_hits(
+    result: IndexSearchResult, store: Any, *, pot_id: str
+) -> tuple[IndexSearchResult, int]:
+    """Drop hits whose document was deleted or replaced after it was indexed.
+
+    The index is derived and can miss a delete or a re-import, while ``resource
+    get`` reads the store. A hit the store no longer holds at that revision
+    would fail to open, so the store decides. One manifest read per document
+    in the result. A store that cannot answer leaves the hits as they are: a
+    diagnostic failure must not empty the read.
+    """
+    if store is None or not result.hits:
+        return result, 0
+    revisions: dict[str, int | None] = {}
+    for doc in dict.fromkeys(hit.doc for hit in result.hits):
+        try:
+            revisions[doc] = store.current_manifest(pot_id=pot_id, slug=doc).revision
+        except ResourceStoreError as exc:
+            if exc.code != RESOURCE_NOT_FOUND:
+                return result, 0
+            revisions[doc] = None
+        except Exception:  # noqa: BLE001 - see the docstring
+            return result, 0
+    hits = tuple(hit for hit in result.hits if revisions[hit.doc] == hit.revision)
+    return replace(result, hits=hits), len(result.hits) - len(hits)
+
+
+def _stale_warnings(stale: int) -> list[str]:
+    if not stale:
+        return []
+    return [
+        f"Skipped {stale} indexed passage(s) from documents deleted or changed since "
+        "they were indexed. Run 'potpie resource index rebuild --confirm' to resync."
+    ]
 
 
 def _passage_warnings(

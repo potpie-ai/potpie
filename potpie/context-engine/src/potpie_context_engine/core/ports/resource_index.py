@@ -389,6 +389,11 @@ class ResourceIndexStatus:
     replica: str | None = None
     shared_store: bool = False
     detail: str | None = None
+    stale_documents: int = 0
+    """Indexed documents the store has deleted or replaced since indexing.
+
+    Search skips their hits, and a rebuild clears them. Counted only for a
+    status scoped to one pot."""
 
 
 # --- Port -------------------------------------------------------------------

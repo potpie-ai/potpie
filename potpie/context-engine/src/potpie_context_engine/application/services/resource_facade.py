@@ -690,7 +690,41 @@ class ResourceFacade:
                 ready=False,
                 detail="no resource index is wired on this host",
             )
-        return self.index.status(pot_id=pot_id)
+        status = self.index.status(pot_id=pot_id)
+        stale = self._stale_documents(pot_id=pot_id) if pot_id else ()
+        if not stale:
+            return status
+        drift = (
+            f"{len(stale)} indexed document(s) were deleted or changed in the store "
+            "since indexing; search skips them until "
+            "'potpie resource index rebuild --confirm' runs"
+        )
+        return replace(
+            status,
+            stale_documents=len(stale),
+            detail="; ".join(part for part in (drift, status.detail) if part),
+        )
+
+    def _stale_documents(self, *, pot_id: str) -> tuple[str, ...]:
+        """Indexed documents whose stored revision is gone or different.
+
+        An index write or drop can fail after the store already changed, and
+        only logs. This is where that drift becomes visible. A store that
+        cannot answer reports no drift rather than failing the diagnostic.
+        """
+        revisions = getattr(self.index, "document_revisions", None)
+        if not callable(revisions):
+            return ()
+        stale = []
+        try:
+            for doc, revision in sorted(revisions(pot_id=pot_id).items()):
+                current = self._current_manifest(pot_id=pot_id, slug=doc)
+                if current is None or current.revision != revision:
+                    stale.append(doc)
+        except Exception as exc:  # noqa: BLE001 - see the docstring
+            logger.warning("resource index drift check failed for %s: %s", pot_id, exc)
+            return ()
+        return tuple(stale)
 
     def index_build(
         self,
@@ -731,6 +765,25 @@ class ResourceFacade:
             return ()
         slugs = (doc,) if doc else self._indexable_documents(pot_id=pot_id)
         reports: list[IndexReport] = []
+        # Rebuilding re-derives what the store holds, and must also remove what
+        # it no longer holds: a document whose index drop failed on delete
+        # would otherwise stay searchable through every rebuild.
+        stored = getattr(self.store, "documents", None)
+        indexed = getattr(self.index, "documents", None)
+        if callable(stored) and callable(indexed):
+            present = set(stored(pot_id=pot_id))
+            for slug in (doc,) if doc else indexed(pot_id=pot_id):
+                if slug in present:
+                    continue
+                self.index.drop_document(pot_id=pot_id, slug=slug)
+                reports.append(
+                    IndexReport(
+                        doc=slug,
+                        profile=_index_profile(self.index),
+                        detail="removed from the index: the store no longer holds it",
+                    )
+                )
+            slugs = tuple(slug for slug in slugs if slug in present)
         for slug in slugs:
             manifest = self._current_manifest(
                 pot_id=pot_id, slug=slug
