@@ -1042,3 +1042,84 @@ def test_failed_projection_initialization_is_retried_on_next_open(
     assert index._open_error is None
     assert index.drain().remaining == 0
     assert index.search(pot_id="p", query="quota").semantic_candidates == 3
+
+
+def test_remote_writes_hold_neither_the_index_lock_nor_a_sqlite_writer(tmp_path):
+    index = make_index(tmp_path)
+    import_doc(index)
+    upsert, delete = index.transport.upsert, index.transport.delete
+    observed = []
+
+    def unblocked():
+        acquired = []
+
+        def try_lock():
+            acquired.append(index._lock.acquire(timeout=0))
+            if acquired[0]:
+                index._lock.release()
+
+        thread = threading.Thread(target=try_lock)
+        thread.start()
+        thread.join()
+        other = sqlite3.connect(index.path, timeout=0)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            other.rollback()
+            observed.append(acquired[0])
+        except sqlite3.OperationalError:
+            observed.append(False)
+        finally:
+            other.close()
+
+    def checked_upsert(collection, points):
+        unblocked()
+        upsert(collection, points)
+
+    def checked_delete(collection, point_ids):
+        unblocked()
+        delete(collection, point_ids)
+
+    index.transport.upsert = checked_upsert
+    index.transport.delete = checked_delete
+    assert index.drain().remaining == 0
+    index.drop_document(pot_id="p", slug="guide")
+    assert index.drain().remaining == 0
+    assert observed == [True, True]
+
+
+def test_delete_during_upload_is_requested_again(tmp_path):
+    index = make_index(tmp_path)
+    import_doc(index)
+    remote = index.transport
+    upsert = remote.upsert
+
+    def delete_first(collection, points):
+        # The document is deleted and its tombstones acknowledged before the
+        # upload lands, so the upload resurrects points SQLite has retired.
+        remote.upsert = upsert
+        index.drop_document(pot_id="p", slug="guide")
+        assert index.drain().remaining == 0
+        upsert(collection, points)
+
+    remote.upsert = delete_first
+    index.drain()
+    assert len(remote.collections[index.collection]) == 5
+    assert index.pending_count() == 5
+    assert index.drain().remaining == 0
+    assert not remote.collections[index.collection]
+
+
+def test_search_does_not_probe_a_healthy_store(tmp_path):
+    index = make_index(tmp_path)
+    import_doc(index)
+    index.drain()
+    remote = index.transport
+    probes = []
+    ensure = remote.ensure_collection
+    remote.ensure_collection = lambda *a, **k: probes.append(1) or ensure(*a, **k)
+    index._health_checked = float("-inf")  # The last probe was long ago.
+    for _ in range(3):
+        assert index.search(pot_id="p", query="quota").semantic_candidates == 3
+    assert probes == []
+    index.drain()
+    assert probes == [1]
