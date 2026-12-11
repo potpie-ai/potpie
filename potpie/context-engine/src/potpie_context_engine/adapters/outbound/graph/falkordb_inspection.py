@@ -265,10 +265,17 @@ class FalkorDBInspection:
                 _edge_key(rec, props) not in edges for rec, props in hop(frontier)
             )
         nodes = self._hydrate_nodes(pot_id, sorted(visited), allowed)
+        # The graph can change between the edge reads and this node load, so
+        # keep only edges whose ends both loaded.
+        loaded = {node.key for node in nodes}
         return GraphSlice(
             pot_id=pot_id,
             nodes=nodes,
-            edges=tuple(edges.values()),
+            edges=tuple(
+                edge
+                for edge in edges.values()
+                if edge.from_key in loaded and edge.to_key in loaded
+            ),
             truncated=truncated,
         )
 

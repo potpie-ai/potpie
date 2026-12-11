@@ -339,3 +339,17 @@ def test_filtered_slice_limit_counts_only_claims_with_shown_ends() -> None:
 
     assert [(e.from_key, e.to_key) for e in sl.edges] == [("a", "b")]
     assert sl.truncated is False
+
+
+def test_neighborhood_drops_edges_whose_ends_vanished_before_loading() -> None:
+    class _ResetBeforeHydrate(_FakeGraph):
+        def query(self, cypher, params=None):
+            if params and "keys" in params:  # the pot was reset meanwhile
+                return _FakeResult(["key", "labels", "props"], [])
+            return super().query(cypher, params)
+
+    insp = FalkorDBInspection(settings=object(), graph=_ResetBeforeHydrate())
+
+    sl = insp.neighborhood(pot_id=POT, entity_key="repo:x", depth=1)
+
+    assert sl.nodes == () and sl.edges == ()
