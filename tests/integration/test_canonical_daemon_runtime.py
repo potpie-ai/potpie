@@ -617,3 +617,40 @@ async def test_a_socket_left_by_a_killed_daemon_does_not_block_the_next_boot(
         _token,
     ):
         assert runtime.lifecycle_state == "ready"
+
+
+@pytest.mark.anyio
+async def test_a_failed_start_holds_ownership_until_its_resources_close(
+    tmp_path: Path,
+) -> None:
+    """A replacement boot must not open the graph the failed one is closing."""
+    lock_path = tmp_path / "runtime.lock"
+    contended_during_cleanup: list[object] = []
+
+    def fail_to_publish(_ownership: RuntimeOwnershipLock) -> None:
+        raise OSError("disk full")
+
+    async def close_resources():
+        contender = RuntimeOwnershipLock(lock_path)
+        contended_during_cleanup.append(contender.acquire())
+        contender.release()
+        return Success(None)
+
+    runtime = CanonicalDaemonRuntime(
+        endpoint=_endpoint("tcp", tmp_path),
+        bearer_token=generate_bearer_token(),
+        operation_handler=_Handler(),
+        ownership=RuntimeOwnershipLock(lock_path),
+        instance_id="instance-1",
+        shutdown_resources=close_resources,
+        after_ownership_acquired=fail_to_publish,
+        coordinator=OperationCoordinator(),
+    )
+    with pytest.raises(OSError, match="disk full"):
+        await runtime.start()
+    await runtime.stop()
+
+    assert isinstance(contended_during_cleanup[0], Failure)
+    after = RuntimeOwnershipLock(lock_path)
+    assert isinstance(after.acquire(), Success)
+    after.release()

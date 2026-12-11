@@ -158,8 +158,10 @@ class CanonicalDaemonRuntime:
             if self._after_ownership_acquired is not None:
                 self._after_ownership_acquired(self._ownership)
         except Exception:
+            # The lock stays held: ``stop`` releases it only after the
+            # resources this boot opened are closed, so a replacement daemon
+            # never opens the graph while this one is still closing it.
             self._operations.set_lifecycle_state("failed")
-            self._ownership.release()
             raise
         # An explicit limit: aiohttp's own default (1 MiB) refused large
         # resource imports as malformed envelopes.
@@ -202,7 +204,6 @@ class CanonicalDaemonRuntime:
                 with contextlib.suppress(FileNotFoundError):
                     Path(self.endpoint.address).unlink()
             self._bound_socket = None
-            self._ownership.release()
             self._runner = None
             raise
 
