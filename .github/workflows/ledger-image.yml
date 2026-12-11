@@ -5,7 +5,7 @@ on:
     paths:
       - '.github/workflows/ledger-image.yml'
       - 'deploy/github-ingestion/Dockerfile'
-      - 'deploy/github-ingestion/rds-us-east-1-bundle.crt'
+      - 'deploy/github-ingestion/rds-global-bundle.crt'
       - 'services/event-ledger/**'
       - 'potpie/context-engine/src/potpie_context_engine/ledger_contract/**'
 
