@@ -23,11 +23,9 @@ def github_scope_name(scope: str) -> str | None:
     return match[1] if match else None
 
 
-# The ports git's transports imply (ssh, http, https, git). They are dropped
-# from every spelling, stored ones included, so ``https://host:443/o/r``,
-# ``ssh://git@host:22/o/r`` and an older ``host:443/o/r`` are one ``host/o/r``.
-_DEFAULT_PORTS = frozenset({22, 80, 443, 9418})
-_HOST_PORT = re.compile(r"(?P<host>[^:/]+):(?P<port>\d+)")
+# Each scheme's own default port: ``https://host:443/o/r`` is ``host/o/r``,
+# while ``https://host:22/o/r`` is another endpoint and keeps its port.
+_DEFAULT_PORTS = {"http": 80, "https": 443, "ssh": 22, "git+ssh": 22, "git": 9418}
 # scp-like ``user@host:path`` (``git@``, ``org-123@`` and so on).
 _SCP_REMOTE = re.compile(r"[^@/:\s]+@(?P<host>[^@/:\s]+):(?P<path>.+)")
 
@@ -37,26 +35,30 @@ def normalize_repo_ref(value: str) -> str | None:
 
     Userinfo never reaches the result: a URL drops it, and any other spelling
     that carries it before the path is not a repository identity (``None``),
-    because the key is persisted and sent to hosts.
+    because the key is persisted and sent to hosts. A spelling without a
+    scheme keeps any port it has, since which default it meant is unknown.
     """
     return _normalize(value, keep_default_port=False)
 
 
 def repo_ref_spellings(value: str) -> tuple[str, ...]:
-    """The identity of ``value`` and the spellings older writes stored for it.
+    """The identity of ``value`` and the spelling older versions stored for it.
 
-    Earlier versions kept a URL's explicit default port (``host:443/o/r``),
-    and graph provenance stores that spelling as written. A filter built from
-    one name must match each of them, or a repository hidden by name stays
-    visible through rows written from a URL that spelled the port out.
+    Older versions kept a URL's explicit port even when it was the scheme's
+    default, so ``https://host:443/o/r`` was stored as ``host:443/o/r``. Only
+    a URL that spells its scheme's default port out has that second spelling;
+    any other value has one.
     """
-    name = normalize_repo_ref(value)
-    if not name:
-        return ()
-    host, sep, path = name.partition("/")
-    if not sep or _HOST_PORT.fullmatch(host):
-        return (name,)
-    return (name, *(f"{host}:{port}/{path}" for port in sorted(_DEFAULT_PORTS)))
+    return tuple(
+        dict.fromkeys(
+            name
+            for name in (
+                _normalize(value, keep_default_port=False),
+                _normalize(value, keep_default_port=True),
+            )
+            if name
+        )
+    )
 
 
 def _normalize(value: str, *, keep_default_port: bool) -> str | None:
@@ -75,19 +77,16 @@ def _normalize(value: str, *, keep_default_port: bool) -> str | None:
             port = parsed.port
         except ValueError:
             port = None
-        if port and (keep_default_port or port not in _DEFAULT_PORTS):
+        default = _DEFAULT_PORTS.get(parsed.scheme.lower())
+        if port and (keep_default_port or port != default):
             host = f"{host}:{port}"
         path = parsed.path.strip("/")
         return f"{host}/{path}".lower() if host and path else None
     if scp := _SCP_REMOTE.fullmatch(raw):
         return f"{scp['host']}/{scp['path'].strip('/')}".lower()
-    host, sep, path = raw.strip("/").partition("/")
-    if "@" in host:
+    if "@" in raw.split("/", 1)[0]:
         return None
-    hostport = _HOST_PORT.fullmatch(host)
-    if hostport and not keep_default_port and int(hostport["port"]) in _DEFAULT_PORTS:
-        host = hostport["host"]
-    return f"{host}{sep}{path}".lower()
+    return raw.strip("/").lower()
 
 
 def repo_identity_key(value: str) -> str | None:

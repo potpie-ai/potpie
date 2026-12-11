@@ -41,6 +41,9 @@ from potpie_context_engine.core.repository_identity import (
 
 from potpie.auth.ports.credentials import CredentialStore
 from potpie.cli.repo_location import current_git_remote as shared_current_git_remote
+from potpie.cli.repo_location import (
+    current_git_remote_spellings as shared_current_git_remote_spellings,
+)
 from potpie.pots.resolution import (
     ARCHIVED_POT_NEXT_ACTION,
     archived_pot_message,
@@ -1159,12 +1162,14 @@ def resolve_pot_scope(
     if explicit:
         return resolve_pot_ref(host, explicit, hint_prefix="--pot").pot_id, "explicit"
     pots = _directory(host)
-    repo_identity = _current_repo_identity() if infer_from_repo else None
     # The answer names the pot every later call uses, so a lookup that fails
     # is refused rather than read as "no match" and sent to the active pot.
-    default_pot = repo_default_pot_id(host, repo_identity, strict=True)
-    if default_pot:
-        return default_pot, "repo_default"
+    # The origin's older spelling (``host:443/o/r``) finds a default stored
+    # before default ports were dropped.
+    for repo_key in _current_repo_keys() if infer_from_repo else ():
+        default_pot = repo_default_pot_id(host, repo_key, strict=True)
+        if default_pot:
+            return default_pot, "repo_default"
     matches = _pots_matching_current_repo(host, strict=True) if infer_from_repo else []
     active = pots.active_pot()
     if len(matches) == 1:
@@ -1743,10 +1748,10 @@ def _pots_matching_current_repo(
         cwd = Path.cwd().resolve()
     except OSError:
         return []
-    remote = _current_git_remote(cwd)
+    remotes = _current_git_remote_spellings(cwd)
     return _pots_matching_repo_source(
         host,
-        lambda ref: _repo_source_matches_cwd(ref, cwd=cwd, remote=remote),
+        lambda ref: _repo_source_matches_cwd(ref, cwd=cwd, remotes=remotes),
         strict=strict,
     )
 
@@ -1786,6 +1791,15 @@ def _pots_matching_repo_source(
             matches.append((pot_id, str(getattr(row, "pot_name", "") or pot_id)))
             matched.add(pot_id)
     return matches
+
+
+def _current_repo_keys() -> tuple[str, ...]:
+    """Every key the working tree's repo may be stored under, newest first."""
+    try:
+        cwd = Path.cwd().resolve()
+    except OSError:
+        return ()
+    return _current_git_remote_spellings(cwd) or (str(cwd),)
 
 
 def _current_repo_identity() -> str | None:
@@ -1860,7 +1874,7 @@ def _lookup(fn, default, *, strict: bool):
 
 
 def _repo_source_matches_cwd(
-    source_name: str, *, cwd: Path, remote: str | None
+    source_name: str, *, cwd: Path, remotes: tuple[str, ...]
 ) -> bool:
     if not source_name:
         return False
@@ -1878,11 +1892,19 @@ def _repo_source_matches_cwd(
             return True
 
     normalized_source = normalize_repo_ref(source_name)
-    return bool(remote and normalized_source and normalized_source == remote)
+    return bool(normalized_source and normalized_source in remotes)
 
 
 def _current_git_remote(cwd: Path) -> str | None:
     return shared_current_git_remote(cwd)
+
+
+def _current_git_remote_spellings(cwd: Path) -> tuple[str, ...]:
+    """The origin's key, then the spelling older versions stored, if any."""
+    remote = _current_git_remote(cwd)
+    if not remote:
+        return ()
+    return tuple(dict.fromkeys((remote, *shared_current_git_remote_spellings(cwd))))
 
 
 _ROUTING_REASON_LABELS: Final[dict[str, str]] = {

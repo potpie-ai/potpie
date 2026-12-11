@@ -38,3 +38,17 @@ def test_credentials_without_a_repository_path_are_not_an_identity(
     value: str,
 ) -> None:
     assert normalize_repo_ref(value) is None
+
+
+@pytest.mark.parametrize(
+    ("value", "identity"),
+    (
+        ("https://github.com:22/acme/shop", "github.com:22/acme/shop"),
+        ("ssh://git@github.com:443/acme/shop", "github.com:443/acme/shop"),
+        ("github.com:443/acme/shop", "github.com:443/acme/shop"),
+    ),
+)
+def test_a_port_that_is_not_the_schemes_default_is_another_endpoint(
+    value: str, identity: str
+) -> None:
+    assert normalize_repo_ref(value) == identity

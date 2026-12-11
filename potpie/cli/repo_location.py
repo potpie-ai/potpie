@@ -6,7 +6,10 @@ import hashlib
 import re
 from pathlib import Path
 
-from potpie_context_engine.core.repository_identity import normalize_repo_ref
+from potpie_context_engine.core.repository_identity import (
+    normalize_repo_ref,
+    repo_ref_spellings,
+)
 from potpie_context_engine.domain.git_probe import run_git_probe, run_git_probe_bytes
 
 
@@ -45,6 +48,17 @@ def current_git_remote(cwd: Path) -> str | None:
     if not remote:
         return None
     return normalize_repo_ref(remote)
+
+
+def current_git_remote_spellings(cwd: Path) -> tuple[str, ...]:
+    """Every key the ``origin`` remote at ``cwd`` was stored under, newest first.
+
+    The scheme is known here, so an ``https://host:443/...`` origin also
+    matches the ``host:443/...`` defaults and sources older versions stored.
+    """
+
+    remote = run_git_probe(["remote", "get-url", "origin"], cwd=cwd, timeout=2)
+    return repo_ref_spellings(remote) if remote else ()
 
 
 def document_source_ref(source: Path, parsed_sha256: str | None) -> str | None:
@@ -91,6 +105,7 @@ def document_source_ref(source: Path, parsed_sha256: str | None) -> str | None:
 
 __all__ = [
     "current_git_remote",
+    "current_git_remote_spellings",
     "current_repo_identity",
     "document_source_ref",
     "resolve_repo_location",

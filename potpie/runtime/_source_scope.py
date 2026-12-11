@@ -34,8 +34,7 @@ def scoped_source_repository(pot_id: str) -> str | None:
 
 
 def scoped_allowed_repositories(pot_id: str) -> frozenset[str] | None:
-    """The repositories, as ``host/owner/repo``, the running operation's scope
-    may read in ``pot_id``.
+    """The repositories the running operation's scope may read in ``pot_id``.
 
     The ``allowed_repositories`` callback for an embedding host's graph
     runtime, read from the scope's ``allowed_repositories`` attribute. A scope
@@ -46,13 +45,12 @@ def scoped_allowed_repositories(pot_id: str) -> frozenset[str] | None:
     names = _scoped_collection(pot_id, "allowed_repositories")
     if names is None:
         return None
-    normalized = set()
+    # Validated but passed through as given: the visibility lookup normalizes
+    # them, and needs a URL's scheme to know which older spelling it had.
     for name in names:
-        repository = normalize_repo_ref(name) if isinstance(name, str) else None
-        if not repository:
+        if not (isinstance(name, str) and normalize_repo_ref(name)):
             raise ValueError(f"an allowed repository must be a name, not {name!r}")
-        normalized.add(repository)
-    return frozenset(normalized)
+    return frozenset(names)
 
 
 def scoped_source_id(pot_id: str) -> int | None:
@@ -104,7 +102,7 @@ def _scoped_collection(pot_id: str, name: str) -> Collection | None:
 
 
 def scoped_hidden_repositories(pot_id: str) -> frozenset[str] | None:
-    """The repositories removed from ``pot_id``, as ``host/owner/repo``.
+    """The repositories removed from ``pot_id``.
 
     The ``hidden_repositories`` callback for an embedding host's graph
     runtime, read from the scope's ``hidden_repositories`` attribute.
@@ -113,10 +111,9 @@ def scoped_hidden_repositories(pot_id: str) -> frozenset[str] | None:
     names = _scoped_collection(pot_id, "hidden_repositories")
     if names is None:
         return None
-    normalized = set()
+    # Validated but passed through as given: the visibility lookup normalizes
+    # them, and needs a URL's scheme to know which older spelling it had.
     for name in names:
-        repository = normalize_repo_ref(name) if isinstance(name, str) else None
-        if not repository:
+        if not (isinstance(name, str) and normalize_repo_ref(name)):
             raise ValueError(f"a hidden repository must be a name, not {name!r}")
-        normalized.add(repository)
-    return frozenset(normalized)
+    return frozenset(names)

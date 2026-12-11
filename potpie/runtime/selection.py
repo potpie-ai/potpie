@@ -103,17 +103,20 @@ class CatalogSelectorResolver:
         active: PotInfo | None,
         repo: str,
     ) -> Success[ContextIdentity] | Failure[SelectionError]:
+        # A lookup that fails is "cannot say": falling back to the active pot
+        # would answer, and write, against a pot the repo may not belong to.
         try:
             default_pot_id = await self._catalog.repo_default_for(actor, repo)
-            # One repo->pot index read, not one source listing per pot.
-            index = tuple(await self._catalog.repo_sources_for(actor))
-        except Exception:  # noqa: BLE001 - any catalog failure is "cannot say"
-            # Falling back to the active pot here would answer, and write,
-            # against a pot the repo may not belong to.
+        except Exception:  # noqa: BLE001
             return Failure(_catalog_unavailable())
         live_ids = {pot.pot_id for pot in pots if not is_archived(pot)}
         if default_pot_id and default_pot_id in live_ids:
             return Success(ContextIdentity(str(default_pot_id)))
+        try:
+            # One repo->pot index read, not one source listing per pot.
+            index = tuple(await self._catalog.repo_sources_for(actor))
+        except Exception:  # noqa: BLE001
+            return Failure(_catalog_unavailable())
 
         # Matching stays here; one entry per pot, in pot order.
         matches: dict[str, str] = {}

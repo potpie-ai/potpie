@@ -324,8 +324,8 @@ def allowed_lookup(
         return found
 
     def repository(item: Any) -> tuple[str, ...]:
-        # Stored provenance is compared as written, so a name also matches the
-        # spelling older writes stored for it.
+        # Stored provenance is compared as written, so a URL that spells its
+        # default port out also matches the ``host:443/o/r`` older writes kept.
         names = repo_ref_spellings(item) if isinstance(item, str) else ()
         if not names:
             raise ValueError(f"an allowed repository must be a name, not {item!r}")

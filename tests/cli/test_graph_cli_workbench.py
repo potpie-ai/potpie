@@ -601,3 +601,28 @@ def test_a_failed_pot_listing_does_not_mark_the_repo_default_stale(
         _common.resolve_pot_id(None)
 
     assert raised.value.error_code == "context_selection_unavailable"
+
+
+def test_a_default_stored_under_the_origins_older_spelling_still_routes(
+    monkeypatch,
+) -> None:
+    """An ``https://host:443`` origin was stored as ``host:443/o/r`` before."""
+    from types import SimpleNamespace
+
+    from potpie.cli import repo_location
+
+    defaults = {"github.com:443/acme/shop": "pot_shop", "github.com/acme/shop": None}
+    directory = SimpleNamespace(
+        active_pot=lambda: SimpleNamespace(pot_id="pot_active"),
+        list_pots=lambda: [SimpleNamespace(pot_id="pot_shop", archived=False)],
+        repo_default=lambda repo: defaults.get(repo),
+        list_repo_sources=lambda: [],
+    )
+    monkeypatch.setattr(_common, "_directory", lambda host=None: directory)
+    monkeypatch.setattr(
+        repo_location,
+        "run_git_probe",
+        lambda *_a, **_k: "https://github.com:443/acme/shop.git",
+    )
+
+    assert _common.resolve_pot_scope(None) == ("pot_shop", "repo_default")

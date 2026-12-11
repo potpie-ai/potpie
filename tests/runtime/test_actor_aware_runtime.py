@@ -216,6 +216,22 @@ async def test_a_failing_repo_lookup_does_not_fall_back_to_the_active_pot(
     assert outcome.error.code == "context_selection_unavailable"
 
 
+@pytest.mark.anyio
+async def test_a_known_repo_default_routes_even_when_the_source_index_fails() -> None:
+    catalog = _catalog()
+    catalog.defaults[("alice", "github.com/acme/shop")] = "pot_b"
+
+    async def _down(*_args):
+        raise OSError("store down")
+
+    catalog.repo_sources_for = _down
+    outcome = await _resolve(
+        catalog, ContextSelector("repository", "github.com/acme/shop"), ALICE
+    )
+
+    assert outcome == Success(ContextIdentity("pot_b"))
+
+
 # --- the Resource Manager authenticates before it selects ----------------------
 
 
@@ -713,7 +729,7 @@ def test_scope_names_source_and_allowed_sources_for_its_own_pot_only():
     assert scoped_allowed_source_ids("pot_a") is None
     with authorization_scope(scope):
         assert scoped_source_repository("pot_a") == "github.com/acme/a"
-        assert scoped_allowed_repositories("pot_a") == {"github.com/acme/b"}
+        assert scoped_allowed_repositories("pot_a") == {"https://github.com/Acme/B.git"}
         assert scoped_source_id("pot_a") == 7
         assert scoped_allowed_source_ids("pot_a") == {8, 9}
         assert scoped_source_repository("pot_b") is None
@@ -743,7 +759,12 @@ def test_a_hidden_repository_also_hides_its_older_default_port_spelling():
             actor_id="alice",
             operation="graph.read",
             context=ContextIdentity("pot_a"),
-            attributes={"hidden_repositories": ["https://git.example.com/acme/r"]},
+            attributes={
+                "hidden_repositories": [
+                    "https://git.example.com:443/acme/r",
+                    "https://other.example.com/acme/r",
+                ]
+            },
         )
     ):
         allowed = lookup("pot_a")
@@ -751,6 +772,10 @@ def test_a_hidden_repository_also_hides_its_older_default_port_spelling():
     assert not allowed.allows_repository("git.example.com/acme/r")
     assert not allowed.allows_repository("git.example.com:443/acme/r")
     assert allowed.allows_repository("git.example.com:8443/acme/r")
+    # No port was spelled out, so no older spelling is guessed: :22 is
+    # another endpoint, not this repository.
+    assert not allowed.allows_repository("other.example.com/acme/r")
+    assert allowed.allows_repository("other.example.com:22/acme/r")
 
 
 def test_a_scope_at_the_repository_limit_still_reads() -> None:
@@ -760,7 +785,7 @@ def test_a_scope_at_the_repository_limit_still_reads() -> None:
         allowed_lookup,
     )
 
-    names = [f"github.com/acme/r{i}" for i in range(MAX_ALLOWED_SOURCES)]
+    names = [f"https://github.com:443/acme/r{i}" for i in range(MAX_ALLOWED_SOURCES)]
     lookup = allowed_lookup(None, None, scoped_hidden_repositories)
     with authorization_scope(
         AuthorizationScope(
