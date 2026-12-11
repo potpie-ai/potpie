@@ -6,6 +6,8 @@ import hashlib
 from dataclasses import asdict
 
 from potpie_context_engine.core.graph_plans import GraphMutationPlanStatus
+from potpie_context_engine.core.mutation_execution import request_fingerprint
+from potpie_context_engine.core.mutation_state import _plan_for_idempotency_key
 from potpie_context_engine.core.ports.agent_context import RecordReceipt, RecordRequest
 from potpie_context_engine.core.semantic_mutations import SemanticMutationRequest
 from potpie_context_engine.core.workbench_service import GraphWorkbenchService
@@ -24,6 +26,7 @@ def record_once(
     *,
     source_id: str,
     workbench: GraphWorkbenchService | None,
+    legacy: tuple[str, SemanticMutationRequest] | None = None,
 ) -> RecordReceipt:
     """Reuse the stored lowering and apply receipt, including after a restart.
 
@@ -36,16 +39,21 @@ def record_once(
             "record idempotency requires a plan store; construct the service with "
             "build_graph_runtime"
         )
-    payload = {
-        "pot_id": request.pot_id,
-        "created_by": asdict(semantic.created_by),
-        "operations": [dict(op.raw) for op in semantic.operations],
-    }
+    replay = False
+    result = None
+    if legacy is not None:
+        # Before automatic keys covered details, this record was stored under
+        # an older key. An identical replay returns that receipt.
+        legacy_id, legacy_semantic = legacy
+        result = _committed_legacy(request, legacy_semantic, workbench)
+        if result is not None:
+            replay, source_id, semantic = True, legacy_id, legacy_semantic
+    payload = _payload(request, semantic)
     key = semantic.idempotency_key
     # Callers may choose any key, so derived keys carry a digest of the
     # original key: no ordinary key collides with one by accident.
     retry_tag = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
-    for attempt in range(_MAX_ATTEMPTS):
+    for attempt in range(0 if replay else _MAX_ATTEMPTS):
         # An idempotency key stays bound to its plan forever. When that plan
         # lost a race (conflict) or timed out (expired) with nothing written,
         # the same record moves on to a derived key. A later retry walks the
@@ -70,18 +78,19 @@ def record_once(
                 result = workbench.commit(proposal.plan_id, pot_id=request.pot_id)
         if result.ok or result.status not in _RETRYABLE_STATUSES:
             break
+        # Only receipt authority says whether a write landed: the plan can read
+        # conflict after its write completed, or after another caller finished
+        # a stale commit of it. Either way the record is already saved.
+        landed = workbench.commit_status(proposal.plan_id, pot_id=request.pot_id)
+        if landed.ok and landed.status == "committed":
+            result, replay = landed, True
+            break
         # A plan taken over from a stale commit keeps that attempt's id; the
         # earlier caller may still write, so a fresh plan could write twice.
         # Atomically refused applies and never-started plans clear or lack it.
-        # Read the stored plan: another caller may have finished that stale
-        # write and marked the plan committed since this commit returned.
         ended = workbench.plan_store.get(
             pot_id=request.pot_id, plan_id=proposal.plan_id
         )
-        if ended is not None and ended.status == GraphMutationPlanStatus.committed:
-            result = workbench.commit_status(proposal.plan_id, pot_id=request.pot_id)
-            replay = result.ok and result.status == "committed"
-            break
         if (
             ended is None
             or ended.status not in _RETRYABLE_STATUSES
@@ -111,3 +120,27 @@ def record_once(
             "auto_committed": accepted,
         },
     )
+
+
+def _payload(request: RecordRequest, semantic: SemanticMutationRequest) -> dict:
+    return {
+        "pot_id": request.pot_id,
+        "idempotency_key": semantic.idempotency_key,
+        "created_by": asdict(semantic.created_by),
+        "operations": [dict(op.raw) for op in semantic.operations],
+    }
+
+
+def _committed_legacy(request, semantic, workbench):
+    """Return the committed receipt stored under a pre-upgrade key, if identical."""
+    existing = _plan_for_idempotency_key(
+        workbench.plan_store,
+        pot_id=request.pot_id,
+        idempotency_key=semantic.idempotency_key,
+    )
+    if existing is None or request_fingerprint(
+        existing.original_payload
+    ) != request_fingerprint(_payload(request, semantic)):
+        return None
+    status = workbench.commit_status(existing.plan_id, pot_id=request.pot_id)
+    return status if status.ok and status.status == "committed" else None

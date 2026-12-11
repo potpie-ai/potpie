@@ -235,3 +235,58 @@ def test_plan_committed_by_another_caller_after_conflict_is_not_retried():
     assert not any(
         ":attempt:" in str(p.original_payload.get("idempotency_key")) for p in plans
     )
+
+
+def test_record_saved_before_details_joined_its_key_replays_as_duplicate(
+    monkeypatch,
+):
+    from potpie_context_engine.application.services import graph_service
+
+    runtime = build_test_graph_runtime()
+    mine = replace(request(), idempotency_key=None)
+    current = graph_service.build_context_record_source_id
+
+    def before_upgrade(**kwargs):
+        kwargs.pop("details", None)
+        return current(**kwargs)
+
+    monkeypatch.setattr(graph_service, "build_context_record_source_id", before_upgrade)
+    first = runtime.record(mine)
+    monkeypatch.setattr(graph_service, "build_context_record_source_id", current)
+    assert first.accepted and first.status == "recorded"
+    version = runtime.backend.mutation.current_version("capture")
+
+    replay = runtime.record(mine)
+    assert replay.accepted and replay.status == "duplicate"
+    assert replay.metadata["mutation_id"] == first.metadata["mutation_id"]
+    assert runtime.backend.mutation.current_version("capture") == version
+    # Edited details are still a different record, not a refused key reuse.
+    edited = runtime.record(
+        replace(mine, details={**mine.details, "root_cause": "Leaked file handles"})
+    )
+    assert edited.accepted and edited.status == "recorded"
+
+
+def test_write_that_lands_but_reports_a_conflict_is_not_written_again(monkeypatch):
+    from potpie_context_engine.core.errors import GraphMutationVersionConflict
+
+    runtime = build_test_graph_runtime()
+    mutation = runtime.backend.mutation
+    apply = mutation.compare_and_apply
+    calls = []
+
+    def lands_then_conflicts(*args, expected_version, **kwargs):
+        # The write completes, then a backend observer fails as if the
+        # version had moved underneath it.
+        result = apply(*args, expected_version=expected_version, **kwargs)
+        calls.append(result.mutation_id)
+        raise GraphMutationVersionConflict(
+            expected=expected_version, current=expected_version + 1
+        )
+
+    monkeypatch.setattr(mutation, "compare_and_apply", lands_then_conflicts)
+    outcome = runtime.record(request())
+    assert len(calls) == 1
+    assert outcome.accepted
+    assert outcome.metadata["mutation_id"] == calls[0]
+    assert mutation.current_version("capture") == 1
