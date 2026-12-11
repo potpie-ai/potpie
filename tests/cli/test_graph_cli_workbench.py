@@ -466,6 +466,29 @@ def test_graph_bulk_apply_records_a_failed_verify_status_in_the_manifest(
     assert "graph status --pot p" in next_action
 
 
+def test_graph_bulk_dry_run_with_failed_verify_does_not_claim_commits(
+    tmp_path,
+) -> None:
+    _common.set_json(True)
+    graph_service = _Graph()
+
+    def unavailable(pot_id):
+        raise ConnectionError("daemon went away")
+
+    graph_service.data_plane_status = unavailable
+    workbench = BulkRecorder(proposal=_proposal(), commit_result=_commit_result())
+    _common.set_runtime(_Host(graph_service, graph_workbench=workbench))
+
+    result, manifest = _run_bulk(tmp_path, "--dry-run", "--verify")
+
+    assert result.exit_code == 1, result.output
+    assert manifest["chunks_committed"] == 0
+    assert workbench.commit_calls == []
+    next_action = json.loads(result.output)["recommended_next_action"]
+    assert "committed" not in next_action.replace("nothing was committed", "")
+    assert "without --dry-run" in next_action
+
+
 def test_graph_bulk_apply_manifest_is_not_terminal_while_verifying(tmp_path) -> None:
     # An interrupted status read must not leave a committed-and-done manifest.
     _common.set_json(True)

@@ -3297,8 +3297,14 @@ def _bulk_next_action(run: Mapping[str, Any]) -> str | None:
         return None
     issues = [i for i in run.get("issues") or () if isinstance(i, Mapping)]
     if issues and all(i.get("code") == "verification_unavailable" for i in issues):
-        # Every chunk committed; only the read-only status check failed.
+        # Every chunk succeeded; only the read-only status check failed.
         pot = shlex.quote(str(run.get("pot_id") or ""))
+        if run.get("dry_run"):
+            return (
+                "All chunks validated and nothing was committed. Once the daemon "
+                f"is ready, check it with 'potpie --json graph status --pot {pot}', "
+                "then rerun without --dry-run to commit."
+            )
         return (
             "All chunks committed; do not rerun them. Once the daemon is ready, "
             f"check the graph with 'potpie --json graph status --pot {pot}'."
