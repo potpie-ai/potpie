@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from typing import Literal, Protocol, cast
 from uuid import uuid4
 
-from potpie.runtime.clients import ClientOutcome
+from potpie.runtime.clients import ClientOutcome, RedactedTracebacks
 from potpie.runtime.codec import decode_request, encode_response
 from potpie.runtime.coordinator import OperationCoordinator
 from potpie.runtime.extensions import HostExtension, extension_registry
@@ -80,6 +80,7 @@ from potpie.runtime.resource_manager import (
 from potpie_context_engine import Failure, Success
 
 logger = logging.getLogger(__name__)
+logger.addFilter(RedactedTracebacks())
 
 #: The compatibility ticket a host that keeps no per-boot state answers with.
 #: The handshake result requires a non-empty ticket; this one authorizes

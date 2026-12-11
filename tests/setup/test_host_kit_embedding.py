@@ -343,8 +343,9 @@ async def test_an_unexpected_engine_failure_names_no_transport(
         assert outcome.error.message == "the engine operation failed"
         assert outcome.error.details == details
     # The caller is told to inspect the logs, so the cause must be in them.
-    logged = [r.exc_info[1] for r in caplog.records if r.exc_info]
-    assert [str(exc) for exc in logged] == ["backend went away", "store went away"]
+    read_log, status_log = [r.getMessage() for r in caplog.records]
+    assert "RuntimeError: backend went away" in read_log
+    assert "RuntimeError: store went away" in status_log
 
 
 class _Raising:

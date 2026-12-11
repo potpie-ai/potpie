@@ -14,7 +14,7 @@ from potpie.pots.resolution import (
     is_archived,
     repo_source_index,
 )
-from potpie.runtime.clients import ClientOutcome
+from potpie.runtime.clients import ClientOutcome, RedactedTracebacks, serving_request
 from potpie.runtime.commit_access import (
     commit_access_for,
     commit_grant,
@@ -286,6 +286,14 @@ ENGINE_OPERATION_FAILED = "engine_operation_failed"
 GRAPH_INTEGRITY_ERROR = "graph_integrity_error"
 
 logger = logging.getLogger(__name__)
+logger.addFilter(RedactedTracebacks())
+
+
+def _serving() -> str:
+    """The operation and request this failure belongs to, for its log line."""
+
+    current = serving_request()
+    return f"{current[0]} (request {current[1]})" if current else "unknown request"
 
 
 class ServiceEngineOperations:
@@ -1314,7 +1322,12 @@ class ServiceEngineOperations:
     async def _dependency_failure(
         self, operation: str, exc: Exception
     ) -> Failure[DependencyError]:
-        logger.error("engine operation %s failed", operation, exc_info=exc)
+        logger.error(
+            "engine operation %s failed while serving %s",
+            operation,
+            _serving(),
+            exc_info=exc,
+        )
         return Failure(
             DependencyError(
                 code=ENGINE_OPERATION_FAILED,
@@ -1436,7 +1449,7 @@ class ServiceEngineOperations:
                 )
             )
         except Exception as exc:
-            logger.exception("engine operation failed")
+            logger.exception("engine operation failed: %s", _serving())
             return Failure(
                 DependencyError(
                     code=ENGINE_OPERATION_FAILED,
@@ -1450,7 +1463,7 @@ class ServiceEngineOperations:
 def _integrity_failure(exc: StoredRecordIntegrityError) -> Failure[DependencyError]:
     """Stored data is malformed: the caller's input cannot fix it, a repair can."""
 
-    logger.error("graph integrity check failed: %s", exc)
+    logger.error("graph integrity check failed: %s: %s", _serving(), exc)
     return Failure(
         DependencyError(
             code=GRAPH_INTEGRITY_ERROR,

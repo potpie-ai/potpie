@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import traceback
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Protocol, TypeAlias, cast
 from uuid import uuid4
@@ -69,6 +71,7 @@ from potpie_context_engine import (
     Outcome,
     Success,
 )
+from potpie_context_engine.domain.error_redaction import redact_secrets
 from potpie_context_engine.requests import (
     ApplyPreviewRequest,
     CatalogRequest,
@@ -122,7 +125,48 @@ from potpie_context_engine.requests import (
     VerifyCommitRequest,
 )
 
+
+class RedactedTracebacks(logging.Filter):
+    """Mask credentials in a record's message and traceback.
+
+    Driver and HTTP client exceptions can carry tokens and credentialed URLs.
+    The traceback moves into the message, redacted with its stack frames
+    intact, so plain and JSON log output both show it without the secrets.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        text = record.getMessage()
+        if record.exc_info:
+            text += "\n" + "".join(traceback.format_exception(*record.exc_info))
+        record.msg, record.args = redact_secrets(text.rstrip()), ()
+        record.exc_info, record.exc_text = None, None
+        return True
+
+
 logger = logging.getLogger(__name__)
+logger.addFilter(RedactedTracebacks())
+
+_SERVING: ContextVar[tuple[str, str] | None] = ContextVar(
+    "potpie_serving_request", default=None
+)
+
+
+@contextlib.contextmanager
+def serving(operation: str, request_id: str) -> Iterator[None]:
+    """Name the request being served, so failures logged below can cite it."""
+
+    token = _SERVING.set((operation, request_id))
+    try:
+        yield
+    finally:
+        _SERVING.reset(token)
+
+
+def serving_request() -> tuple[str, str] | None:
+    """The operation and request id being served, when a dispatcher set them."""
+
+    return _SERVING.get()
+
 
 ClientOutcome: TypeAlias = Success[object] | Failure[RuntimeBoundaryError]
 RequestIdFactory: TypeAlias = Callable[[], str]
@@ -554,7 +598,10 @@ class TypedOperationHandler:
                 ):
                     # Commit access and the acting principal derive from the
                     # scope this request was authorized under.
-                    with authorization_scope(lease.scope):
+                    with (
+                        authorization_scope(lease.scope),
+                        serving(request.operation.value, request.request_id),
+                    ):
                         return await _invoke_engine(
                             lease.engine, request.operation, request.payload
                         )
