@@ -543,10 +543,18 @@ def _env_managed_token(base_url: str) -> tuple[str | None, str | None]:
     stored_url = str(stored.get("managed_url") or "").strip()
     if _address_key(stored_url) == _address_key(base_url):
         return token, None
+    # The registry can be hand-edited, so the stored address is quoted only
+    # when it cannot carry credentials: any '@' may hide a password.
+    if not stored_url:
+        owner = "no stored address"
+    elif "@" in stored_url:
+        owner = "another address"
+    else:
+        owner = stored_url
     return None, (
         f"{MANAGED_URL_ENV}={base_url} is set with no {MANAGED_TOKEN_ENV}, and "
-        f"the stored token belongs to {stored_url or 'no stored address'} rather "
-        f"than to that host. Set {MANAGED_TOKEN_ENV} to the key that host expects"
+        f"the stored token belongs to {owner} rather than to that host. "
+        f"Set {MANAGED_TOKEN_ENV} to the key that host expects"
     )
 
 

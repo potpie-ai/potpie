@@ -708,6 +708,21 @@ def test_a_password_in_an_unusable_managed_url_is_not_echoed(home, monkeypatch) 
         assert "hunter2" not in problem and "tailvalue" not in problem
 
 
+def test_a_hand_edited_stored_url_is_not_quoted_in_a_token_mismatch(
+    home, monkeypatch
+) -> None:
+    hosts._write_state(
+        {"managed_url": "http://user:hunter2/x@svc.example/x", "managed_token": "t"}
+    )
+    monkeypatch.setenv("POTPIE_MANAGED_URL", "https://other.example")
+    monkeypatch.delenv("POTPIE_MANAGED_TOKEN", raising=False)
+
+    problem = hosts.managed_endpoint_problem()
+
+    assert problem is not None and "another address" in problem
+    assert "hunter2" not in problem
+
+
 def test_a_usable_environment_override_wins_over_the_file(
     home, configured, monkeypatch
 ) -> None:
