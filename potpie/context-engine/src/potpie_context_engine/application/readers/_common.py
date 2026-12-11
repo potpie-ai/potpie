@@ -369,7 +369,7 @@ def code_scope_conflicts(
         ):
             return True
     requested_paths = _scope_paths(requested_scope)
-    rule_paths = rule.get("file_path") or rule.get("path") or ()
+    rule_paths = rule.get("file_path", ()) + rule.get("path", ())
     if (
         requested_paths
         and rule_paths

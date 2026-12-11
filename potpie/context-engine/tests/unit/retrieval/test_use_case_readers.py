@@ -200,6 +200,41 @@ def test_coding_preferences_reader_honours_every_listed_repo_and_list_rule_scope
     assert keys == ["policy:api-rule"]
 
 
+def test_coding_preferences_reader_applies_plural_file_paths_and_rejects_unreadable_scopes() -> (
+    None
+):
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:payments-only",
+            object_key="repo:acme/api",
+            fact="payments rule",
+            properties={"code_scope": {"file_paths": ["src/payments/**"]}},
+        )
+    )
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:garbled",
+            object_key="scope:any",
+            fact="garbled rule",
+            properties={"code_scope": {"services": {"name": "ledger"}}},
+        )
+    )
+    reader = CodingPreferencesReader(claim_query=store, ranker=RankingService())
+
+    def keys(scope: dict[str, str]) -> list[str]:
+        response = reader.read(ReadRequest(pot_id="pot-1", scope=scope, max_items=10))
+        return [r.candidate.payload["subject_key"] for r in response.items]
+
+    assert keys({"repo": "acme/api", "file_path": "src/auth/login.py"}) == []
+    assert keys({"repo": "acme/api", "file_path": "src/payments/client.py"}) == [
+        "policy:payments-only"
+    ]
+    assert keys({}) == ["policy:payments-only"]
+
+
 @pytest.mark.parametrize(
     ("fact", "query", "expected"),
     [

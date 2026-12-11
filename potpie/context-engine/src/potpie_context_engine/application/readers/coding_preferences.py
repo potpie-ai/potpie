@@ -229,7 +229,9 @@ def _row_applies(
         # The relation is scoped, but neither its canonical target nor explicit
         # metadata says where. Treating it as global would guess applicability.
         return False
-    return not (scope_keys and _scope_overlap(rule_scope, scope_keys) == 0.0)
+    # Checked even for an unscoped read: a rule whose saved scope cannot be
+    # read scores 0 here instead of passing as global.
+    return _scope_overlap(rule_scope, scope_keys) > 0.0
 
 
 def _scope_conflicts(
@@ -251,6 +253,23 @@ def _scope_conflicts(
     return rule_scope is not None and code_scope_conflicts(task_scope, rule_scope)
 
 
+# Plural spellings a saved rule scope may use, read as their singular.
+_PLURAL_SCOPE_KEYS = frozenset(
+    {
+        "repo",
+        "service",
+        "project",
+        "path",
+        "file_path",
+        "language",
+        "framework",
+        "environment",
+        "audience",
+        "symbol",
+    }
+)
+
+
 def _rule_scope(row: ClaimRow) -> dict[str, Any] | None:
     """Return the rule's authoritative target plus explicit refinements.
 
@@ -270,7 +289,7 @@ def _rule_scope(row: ClaimRow) -> dict[str, Any] | None:
     explicit: dict[str, Any] = {}
     for raw_key, value in raw_items:
         key = str(raw_key)
-        if key.endswith("s") and key[:-1] in {"repo", "service", "project", "path"}:
+        if key.endswith("s") and key[:-1] in _PLURAL_SCOPE_KEYS:
             key = key[:-1]
         if isinstance(value, str):
             if value.strip():
