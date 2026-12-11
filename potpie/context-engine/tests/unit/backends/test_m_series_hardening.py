@@ -21,6 +21,12 @@ def test_redacts_authorization_and_pat():
     assert "ghp_" not in redact_secrets("token=ghp_zzzzzzzzzzzzzzzzzzzzzz")
     out = redact_secrets("Authorization: Bearer sk-secret-value")
     assert "sk-secret-value" not in out
+    # Header mappings print with quoted keys and values.
+    for text in (
+        "{'Authorization': 'Bearer sk-secret-value'}",
+        '{"authorization": "Bearer sk-secret-value"}',
+    ):
+        assert "sk-secret-value" not in redact_secrets(text)
     assert "github_pat_" not in redact_secrets(
         "github_pat_11ABCDEFG0123456789_abcdefghij"
     )

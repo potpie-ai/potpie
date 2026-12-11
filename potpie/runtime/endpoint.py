@@ -473,10 +473,16 @@ class OperationEndpoint:
         if len(body) > self._max_request_bytes:
             return self.refuse_oversized()
         lowered = {str(key).lower(): str(value) for key, value in headers.items()}
+        correlation: tuple[int, str] | None = None
         try:
             authenticated = await self._authenticator.authenticate(lowered)
         except Exception:
-            logger.exception("the daemon authenticator failed")
+            # Only the correlation identity is read from an unauthenticated
+            # body; the 401 below answers with the same request id.
+            correlation = _correlation_identity(_parse(body))
+            logger.exception(
+                "the daemon authenticator failed (request %s)", correlation[1]
+            )
             authenticated = Failure(
                 AuthenticationError(
                     code="authentication_unavailable",
@@ -486,7 +492,9 @@ class OperationEndpoint:
             )
         if isinstance(authenticated, Failure):
             # Only the correlation identity is read from an unauthenticated body.
-            protocol_version, request_id = _correlation_identity(_parse(body))
+            protocol_version, request_id = correlation or _correlation_identity(
+                _parse(body)
+            )
             return self._respond(
                 FailureResponse(
                     protocol_version=protocol_version,

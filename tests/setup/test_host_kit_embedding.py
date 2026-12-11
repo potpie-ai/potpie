@@ -213,6 +213,29 @@ def test_the_host_agent_door_needs_no_pot_or_skill_service(tmp_path: Path) -> No
 # --- a host's contract tests speak the wire with the testing surface ---------------
 
 
+class _BrokenAuthenticator:
+    async def authenticate(self, headers: Any) -> Any:
+        raise RuntimeError("identity provider went away")
+
+
+@pytest.mark.anyio
+async def test_an_authenticator_failure_log_names_the_request(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.ERROR, logger="potpie.runtime.endpoint")
+    host = ReferenceHost.build(tmp_path)
+    host.endpoint._authenticator = _BrokenAuthenticator()
+
+    answer = await host.post(
+        {"protocol_version": PROTOCOL_VERSION, "request_id": "auth-req-1"}
+    )
+
+    assert answer.status == 401
+    (logged,) = [r.getMessage() for r in caplog.records]
+    assert "auth-req-1" in logged
+    assert "identity provider went away" in logged
+
+
 @pytest.mark.anyio
 async def test_a_contract_test_confirms_a_destructive_operation(
     tmp_path: Path,

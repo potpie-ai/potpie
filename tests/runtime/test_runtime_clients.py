@@ -69,7 +69,10 @@ class _RecordingEngine:
     async def record(self, request: RecordRequest):
         self.calls.append(("record", request.to_payload()))
         if self.raise_on_record:
-            raise RuntimeError("sensitive handler detail token=hunter2")
+            raise RuntimeError(
+                "sensitive handler detail token=hunter2 "
+                "headers={'Authorization': 'Bearer sk-quoted-secret'}"
+            )
         return Success({"applied": 1})
 
     async def repair(self, request: RepairRequest):
@@ -329,8 +332,8 @@ async def test_local_client_redacts_handler_defect_and_releases_lease(
         r.getMessage() for r in caplog.records if "Traceback" in r.getMessage()
     ]
     assert "record" in logged and "request-1" in logged
-    assert 'raise RuntimeError("sensitive handler detail' in logged
-    assert "hunter2" not in logged
+    assert ", in record\n" in logged  # the stack frame that raised
+    assert "hunter2" not in logged and "sk-quoted-secret" not in logged
 
 
 @pytest.mark.anyio
