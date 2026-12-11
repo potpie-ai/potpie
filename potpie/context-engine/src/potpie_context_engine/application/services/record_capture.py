@@ -39,21 +39,17 @@ def record_once(
             "record idempotency requires a plan store; construct the service with "
             "build_graph_runtime"
         )
-    replay = False
-    result = None
-    if legacy is not None:
-        # Before automatic keys covered details, this record was stored under
-        # an older key. An identical replay returns that receipt.
-        legacy_id, legacy_semantic = legacy
-        result = _committed_legacy(request, legacy_semantic, workbench)
-        if result is not None:
-            replay, source_id, semantic = True, legacy_id, legacy_semantic
+    if legacy is not None and _matches_legacy(request, legacy[1], workbench):
+        # Before automatic keys covered details, this record was proposed
+        # under an older key. Keep using that identity, saved or still pending,
+        # so the same record never runs under two keys.
+        source_id, semantic = legacy
     payload = _payload(request, semantic)
     key = semantic.idempotency_key
     # Callers may choose any key, so derived keys carry a digest of the
     # original key: no ordinary key collides with one by accident.
     retry_tag = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
-    for attempt in range(0 if replay else _MAX_ATTEMPTS):
+    for attempt in range(_MAX_ATTEMPTS):
         # An idempotency key stays bound to its plan forever. When that plan
         # lost a race (conflict) or timed out (expired) with nothing written,
         # the same record moves on to a derived key. A later retry walks the
@@ -91,6 +87,11 @@ def record_once(
         ended = workbench.plan_store.get(
             pot_id=request.pot_id, plan_id=proposal.plan_id
         )
+        if ended is not None and ended.status == GraphMutationPlanStatus.committed:
+            # A stale write finished and was reconciled after the query above.
+            result = workbench.commit_status(proposal.plan_id, pot_id=request.pot_id)
+            replay = result.ok and result.status == "committed"
+            break
         if (
             ended is None
             or ended.status not in _RETRYABLE_STATUSES
@@ -131,16 +132,13 @@ def _payload(request: RecordRequest, semantic: SemanticMutationRequest) -> dict:
     }
 
 
-def _committed_legacy(request, semantic, workbench):
-    """Return the committed receipt stored under a pre-upgrade key, if identical."""
+def _matches_legacy(request, semantic, workbench) -> bool:
+    """Whether an identical record was proposed under its pre-upgrade key."""
     existing = _plan_for_idempotency_key(
         workbench.plan_store,
         pot_id=request.pot_id,
         idempotency_key=semantic.idempotency_key,
     )
-    if existing is None or request_fingerprint(
+    return existing is not None and request_fingerprint(
         existing.original_payload
-    ) != request_fingerprint(_payload(request, semantic)):
-        return None
-    status = workbench.commit_status(existing.plan_id, pot_id=request.pot_id)
-    return status if status.ok and status.status == "committed" else None
+    ) == request_fingerprint(_payload(request, semantic))

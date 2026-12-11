@@ -290,3 +290,70 @@ def test_write_that_lands_but_reports_a_conflict_is_not_written_again(monkeypatc
     assert outcome.accepted
     assert outcome.metadata["mutation_id"] == calls[0]
     assert mutation.current_version("capture") == 1
+
+
+def _automatic_ids(record):
+    from potpie_context_engine.core.agent_context_port import (
+        build_context_record_source_id,
+    )
+
+    identity = dict(
+        record_type=record.record_type,
+        summary=record.summary,
+        scope=dict(record.scope),
+        source_refs=list(record.source_refs),
+        idempotency_key=None,
+    )
+    return (
+        build_context_record_source_id(**identity),
+        build_context_record_source_id(**identity, details=dict(record.details)),
+    )
+
+
+def test_ingestion_replay_of_a_pre_upgrade_record_is_a_duplicate():
+    # Ingestion forwards the automatic id as the record's key; with no source
+    # refs the lowering hashes that key into the claims it writes.
+    runtime = build_test_graph_runtime()
+    record = replace(request(), source_refs=(), idempotency_key=None)
+    legacy_id, current_id = _automatic_ids(record)
+    first = runtime.record(replace(record, idempotency_key=legacy_id))
+    assert first.accepted and first.status == "recorded"
+    version = runtime.backend.mutation.current_version("capture")
+    replay = runtime.record(replace(record, idempotency_key=current_id))
+    assert replay.accepted and replay.status == "duplicate"
+    assert replay.metadata["mutation_id"] == first.metadata["mutation_id"]
+    assert runtime.backend.mutation.current_version("capture") == version
+
+
+def test_pending_pre_upgrade_record_is_finished_under_its_old_key():
+    from potpie_context_engine.application.services.record_capture import _payload
+    from potpie_context_engine.core.record_to_semantic import (
+        record_to_semantic_request,
+    )
+
+    runtime = build_test_graph_runtime()
+    mine = replace(request(), idempotency_key=None)
+    legacy_id, _ = _automatic_ids(mine)
+    workbench = runtime.graph._mutation_workbench
+    # Before the upgrade the record was proposed under its old key, but its
+    # commit never ran.
+    semantic = record_to_semantic_request(
+        mine,
+        record_type="fix",
+        source_id=legacy_id,
+        definition=runtime.graph.definition,
+    )
+    pending = workbench.propose(
+        _payload(mine, semantic), pot_id="capture", approved_by=semantic.approved_by
+    )
+    assert pending.ok
+
+    saved = runtime.record(mine)
+    assert saved.accepted and saved.record_id == legacy_id
+    assert saved.metadata["plan_id"] == pending.plan_id
+    keys = {
+        p.original_payload.get("idempotency_key")
+        for p in workbench.plan_store.list(pot_id="capture")
+    }
+    assert keys == {legacy_id}
+    assert runtime.backend.mutation.current_version("capture") == 1

@@ -282,7 +282,12 @@ class DefaultGraphService:
             legacy = (
                 legacy_id,
                 record_to_semantic_request(
-                    dataclasses.replace(request, idempotency_key=None),
+                    # Ingestion forwarded the automatic key as the request
+                    # key, and the lowering hashes that key into the claims.
+                    dataclasses.replace(
+                        request,
+                        idempotency_key=legacy_id if request.idempotency_key else None,
+                    ),
                     record_type=record_type,
                     source_id=legacy_id,
                     definition=self.definition,
