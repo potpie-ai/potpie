@@ -11,6 +11,8 @@ Read that README section before you edit the model. It maps each action to code 
 
 The backend door below `commit` (`compare_and_apply`, `mutation.apply`, `reset_pot`) has its own model, `spec/graph-write/GraphWrite.tla`, and its own skill, `.agents/skills/verify-graph-write/SKILL.md`. Use that skill for a change to the door.
 
+`propose` and the idempotency key that binds a retried request to one plan have their own model, `spec/graph-write/IdempotencyKey.tla`, and their own skill, `.agents/skills/verify-idempotency-key/SKILL.md`. That model treats `commit` as one step, so a change to what `commit` does for a row as a whole (which statuses it refuses, when it stores `conflict` or `expired`) needs that skill too.
+
 If covered code changed in commits that nobody checked with this skill, use `/maintain-formal-verification-skill` first.
 
 ## When a change touches this model
@@ -32,9 +34,9 @@ From the repo root:
 make check-graph-write
 ```
 
-The command needs Java and takes about 30 seconds. The script finds Homebrew's `openjdk` on macOS. Set `JAVA=/path/to/java` to use another runtime. The script downloads the pinned `tla2tools.jar` on first run.
+The command needs Java and takes about 45 seconds. The script finds Homebrew's `openjdk` on macOS. Set `JAVA=/path/to/java` to use another runtime. The script downloads the pinned `tla2tools.jar` on first run.
 
-The command runs both models. For this model, `plan commit contract` must pass. This model has no recorded finding. A failure of `plan commit contract` is a bug until you have replayed the trace and found a step that the code cannot take.
+The command runs all three models. For this model, `plan commit contract` must pass. This model has no recorded finding. A failure of `plan commit contract` is a bug until you have replayed the trace and found a step that the code cannot take.
 
 Read every TLC result with the `/statechart` skill. It tells each violation as its shortest path in plain words, and draws the state chart when a check passes.
 

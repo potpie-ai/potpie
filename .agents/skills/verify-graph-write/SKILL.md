@@ -30,9 +30,9 @@ From the repo root:
 make check-graph-write
 ```
 
-The command needs Java and takes about 25 seconds. The script finds Homebrew's `openjdk` on macOS. Set `JAVA=/path/to/java` to use another runtime. The script downloads the pinned `tla2tools.jar` (TLA+ release `v1.7.4`, sha256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`) on first run. Do not pin the `v1.8.0` release: it is rebuilt from `master`, and its jar changes without notice.
+The command needs Java and takes about 45 seconds. The script finds Homebrew's `openjdk` on macOS. Set `JAVA=/path/to/java` to use another runtime. The script downloads the pinned `tla2tools.jar` (TLA+ release `v1.7.4`, sha256 `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`) on first run. Do not pin the `v1.8.0` release: it is rebuilt from `master`, and its jar changes without notice.
 
-The command runs both models. For this model, `graph write contract` must pass. This model has no recorded finding. A failure of `graph write contract` is a bug until you have replayed the trace and found a step that the code cannot take.
+The command runs all three models. For this model, `graph write contract` must pass. This model has no recorded finding. A failure of `graph write contract` is a bug until you have replayed the trace and found a step that the code cannot take.
 
 Read every TLC result with the `/statechart` skill. It tells each violation as its shortest path in plain words, and draws the state chart when a check passes.
 

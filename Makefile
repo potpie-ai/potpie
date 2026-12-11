@@ -106,5 +106,5 @@ cli-status: ## Show the global potpie install + run a quick health check
 
 ##@ Verification
 
-check-graph-write: ## Model-check the pot graph write door and plan commit (needs Java)
+check-graph-write: ## Model-check the pot graph write door, plan commit and idempotency keys (needs Java)
 	./scripts/check-graph-write.sh
