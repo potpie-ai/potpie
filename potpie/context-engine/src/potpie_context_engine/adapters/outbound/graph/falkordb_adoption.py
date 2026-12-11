@@ -18,6 +18,7 @@ import logging
 import re
 import uuid
 from typing import Any
+from urllib.parse import quote
 
 from redis.exceptions import ResponseError, WatchError
 
@@ -39,8 +40,8 @@ _RECORD_PAGE = 2000
 # Receipts carry whole journal entries, so fewer travel per page.
 _RECEIPT_PAGE = 100
 _ATTEMPTS = 5
-# The old node id, kept on copied entities only while their claims are linked.
-_OLD_ID = "__potpie_adopted_from"
+# Pots listed per read of the shared graph.
+_POT_PAGE = 1000
 
 
 def adopted_key(base: str) -> str:
@@ -55,15 +56,40 @@ def shared_graph_exists(database: Any, base: str) -> bool:
 def shared_pot_ids(database: Any, base: str) -> list[str]:
     """Every pot the shared graph holds records or a revision for."""
     shared = database.select_graph(base)
+    page = _page_size(shared, _POT_PAGE)
     found: set[str] = set()
-    for query in (
-        "MATCH (e:Entity) RETURN DISTINCT e.group_id",
-        "MATCH (v:PotpieRevision) RETURN DISTINCT v.pot_id",
-    ):
-        found.update(
-            row[0] for row in _rows(shared, query, {}) if isinstance(row[0], str)
-        )
+    for label, attribute in (("Entity", "group_id"), ("PotpieRevision", "pot_id")):
+        after = ""
+        while True:
+            # Pages smaller than RESULTSET_SIZE come back whole, so a short
+            # page is the last one.
+            rows = _rows(
+                shared,
+                f"MATCH (x:{label}) WHERE x.{attribute} > $after "
+                f"WITH DISTINCT x.{attribute} AS pot ORDER BY pot LIMIT $page "
+                "RETURN pot",
+                {"after": after, "page": page},
+            )
+            found.update(row[0] for row in rows if isinstance(row[0], str))
+            if len(rows) < page:
+                break
+            after = rows[-1][0]
     return sorted(found)
+
+
+def _page_size(graph: Any, wanted: int) -> int:
+    """``wanted``, or less, so FalkorDB never truncates a page."""
+    from .falkordb_journal import result_limit
+
+    limit = result_limit(graph)
+    if limit is None:
+        return wanted
+    if limit < 2:
+        raise GraphSubstrateUnavailable(
+            f"FalkorDB's RESULTSET_SIZE of {limit} is too small to copy pots",
+            recommended_next_action="raise RESULTSET_SIZE, then retry",
+        )
+    return min(wanted, limit - 1)
 
 
 def adopt_shared_pot(
@@ -79,7 +105,9 @@ def adopt_shared_pot(
     shared = database.select_graph(base)
     for _ in range(_ATTEMPTS):
         pipe = client.pipeline()
-        staging = database.select_graph(f"{base}.adopting:{pot_id}:{uuid.uuid4().hex}")
+        staging = database.select_graph(
+            f"{base}.adopting:{quote(pot_id, safe='')}:{uuid.uuid4().hex}"
+        )
         try:
             # Any write to the shared graph during the copy aborts the rename.
             pipe.watch(base, graph.name)
@@ -137,6 +165,7 @@ def _pages(graph: Any, query: str, pot_id: str, size: int):
     """Rows of ``query`` in id order, never more than one result page at once."""
     # The bound is inclusive and starts at 0: FalkorDB 4.16 answers a label
     # scan bounded by ``id(x) > -1`` with no rows at all.
+    size = _page_size(graph, size)
     first = 0
     while True:
         rows = _rows(graph, query, {"pot": pot_id, "first": first, "page": size})
@@ -159,11 +188,14 @@ def _copy_pot(
     shared: Any, staging: Any, pot_id: str, vector_min_facts: int
 ) -> dict[str, int]:
     counts = {"entities": 0, "claims": 0, "receipts": 0}
+    # The old node id, kept on copied entities only while their claims are
+    # linked, under a name no stored property can have.
+    mark = f"__potpie_adopting_{uuid.uuid4().hex}"
     dimensions = None
     # Indexes first: they travel with the rename, and the claim copy below
     # finds its endpoints through one.
     ensure_pot_indexes(staging)
-    staging.query(f"CREATE INDEX FOR (x:Entity) ON (x.{_OLD_ID})")
+    staging.query(f"CREATE INDEX FOR (x:Entity) ON (x.{mark})")
     for rows in _pages(
         shared,
         "MATCH (e:Entity {group_id:$pot}) WHERE id(e)>=$first "
@@ -174,7 +206,7 @@ def _copy_pot(
         groups: dict[str, list[dict[str, Any]]] = {}
         for old_id, labels, props in rows:
             groups.setdefault(_labels(labels), []).append(
-                {"props": {**props, _OLD_ID: old_id}}
+                {"props": {**props, mark: old_id}}
             )
         for labels, items in groups.items():
             staging.query(
@@ -202,8 +234,8 @@ def _copy_pot(
         for (kind, has_vector), items in edges.items():
             staging.query(
                 "UNWIND $rows AS row "
-                f"MATCH (a:Entity {{{_OLD_ID}:row.src}}) "
-                f"MATCH (b:Entity {{{_OLD_ID}:row.dst}}) "
+                f"MATCH (a:Entity {{{mark}:row.src}}) "
+                f"MATCH (b:Entity {{{mark}:row.dst}}) "
                 f"CREATE (a)-[r{kind}]->(b) SET r=row.props "
                 + ("SET r.fact_embedding=vecf32(row.vector)" if has_vector else ""),
                 params={"rows": items},
@@ -212,8 +244,8 @@ def _copy_pot(
     if dimensions is not None and claim_count(staging) >= vector_min_facts:
         # A pot this large is searched through its vector index.
         create_index(staging, vector_index_statement(dimensions))
-    staging.query(f"DROP INDEX FOR (x:Entity) ON (x.{_OLD_ID})")
-    staging.query(f"MATCH (e:Entity) SET e.{_OLD_ID}=NULL")
+    staging.query(f"DROP INDEX FOR (x:Entity) ON (x.{mark})")
+    staging.query(f"MATCH (e:Entity) SET e.{mark}=NULL")
     for (props,) in _rows(
         shared,
         "MATCH (v:PotpieRevision {pot_id:$pot}) RETURN properties(v)",

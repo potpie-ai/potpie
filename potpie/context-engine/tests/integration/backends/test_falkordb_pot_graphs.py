@@ -9,7 +9,6 @@ from redis.exceptions import ResponseError
 
 from potpie_context_engine.adapters.outbound.graph import (
     falkordb_atomic,
-    falkordb_journal,
     falkordb_pots,
 )
 from potpie_context_engine.adapters.outbound.graph.backends.falkordb_backend import (
@@ -29,6 +28,7 @@ from potpie_context_engine.application.services.graph_service import (
 )
 from potpie_context_engine.core.mutation_execution import MutationPersistenceError
 from potpie_context_engine.core.graph_mutations import (
+    EdgeDelete,
     EdgeUpsert,
     EntityUpsert,
     ProvenanceContext,
@@ -363,22 +363,104 @@ def test_provisioning_copies_every_pot_out_of_the_shared_graph(database, base):
     assert objects(backend, "pot-b") == ["service:cache"]
 
 
-def test_a_write_whose_history_read_was_cut_short_is_refused(tmp_path, monkeypatch):
-    # The setting is read again on every write, so lowering it below takes
-    # effect at once.
-    monkeypatch.setattr(falkordb_journal, "_RESULTSET_SIZE_TTL_S", 0.0)
+def test_a_delete_whose_history_read_was_cut_short_is_refused(tmp_path):
     # Its own server: the setting applies to every graph on it.
     with embedded_falkordb(tmp_path / "capped.db") as database:
         backend = pots_backend(database, "capped")
-        for number in range(4):
+        for number in range(8):
             write(backend, "pot", dependency(f"service:{number}"), f"m{number}")
+        # Lowered after earlier writes read the old limit.
         database.connection.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 4)
 
-        # service:web now has four claims, as many as one read returns, so
-        # its history may be incomplete and the write must not be planned.
+        # service:web has eight claims and a read returns four, so the claim
+        # to delete may be missing from its history.
+        delete = MutationBatch(
+            edge_deletes=[EdgeDelete("DEPENDS_ON", "service:web", "service:7")]
+        )
         with pytest.raises(MutationPersistenceError, match="RESULTSET_SIZE of 4"):
-            write(backend, "pot", dependency("service:more"), "m4")
-        assert len(objects(backend, "pot")) == 4
+            write(backend, "pot", delete, "d1")
+        database.connection.execute_command(
+            "GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 10_000
+        )
+        assert "service:7" in objects(backend, "pot")
+
+
+def test_a_pot_id_the_old_engine_accepted_still_opens(database, base):
+    old = shared_backend(database, base)
+    write(old, "team.alpha", dependency("service:db"), "a1")
+    write(old, "team:beta", dependency("service:cache"), "b1")
+
+    backend = pots_backend(database, base)
+    assert backend.mutation.current_version("team.alpha") == 1
+    assert objects(backend, "team.alpha") == ["service:db"]
+    assert objects(backend, "team:beta") == ["service:cache"]
+    assert backend.graph_provider.pot_ids() == ["team.alpha", "team:beta"]
+
+
+def test_provisioning_copies_every_pot_when_pages_are_small(tmp_path):
+    with embedded_falkordb(tmp_path / "small.db") as database:
+        old = shared_backend(database, "small")
+        pots = [f"pot-{number}" for number in range(5)]
+        for pot in pots:
+            write(old, pot, dependency("service:db"), f"m-{pot}")
+        database.connection.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 2)
+
+        backend = pots_backend(database, "small")
+        assert backend.provision().ok
+        assert backend.graph_provider.pot_ids() == pots
+        for pot in pots:
+            graph = database.select_graph(pot_graph_name("small", pot))
+            assert graph.ro_query("MATCH (e:Entity) RETURN count(e)").result_set == [
+                [2]
+            ]
+
+
+def test_copying_a_pot_keeps_every_stored_property(database, base):
+    old = shared_backend(database, base)
+    batch = dependency("service:db")
+    batch.entity_upserts[0].properties["__potpie_adopted_from"] = "kept"
+    write(old, "pot-a", batch, "a1")
+
+    backend = pots_backend(database, base)
+    props = backend.claim_query.entity_properties(
+        pot_id="pot-a", entity_key="service:web"
+    )
+    assert props["__potpie_adopted_from"] == "kept"
+    assert not any(key.startswith("__potpie_adopting_") for key in props)
+
+
+def test_a_path_search_cut_short_by_the_server_says_so(tmp_path):
+    with embedded_falkordb(tmp_path / "paths.db") as database:
+        backend = pots_backend(database, "paths")
+        for number in range(6):
+            write(backend, "pot", dependency(f"service:{number}"), f"m{number}")
+        alone = MutationBatch(
+            entity_upserts=[EntityUpsert("service:alone", ("Entity", "Service"))]
+        )
+        write(backend, "pot", alone, "m-alone")
+        database.connection.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 4)
+
+        # service:web has six claims and a read returns four, so "no path"
+        # is not an answer the search can give.
+        found = backend.inspection.path(
+            pot_id="pot", from_key="service:web", to_key="service:alone"
+        )
+        assert found.edges == ()
+        assert found.truncated is True
+
+
+def test_a_ranked_read_keeps_a_text_match_stored_without_a_vector(database, base):
+    embedded = pots_backend(database, base, embedder=Embedder())
+    write(embedded, "pot", dependency("service:db"), "m1")
+    # Written with no embedder, as claims were before they were embedded.
+    write(pots_backend(database, base), "pot", dependency("service:cache"), "m2")
+
+    found = embedded.claim_query.find_claims(
+        ClaimQueryFilter(pot_id="pot", fact_query="service:cache", limit=5)
+    )
+
+    # The vector ranking alone finds only service:db.
+    assert sorted(row.object_key for row in found) == ["service:cache", "service:db"]
 
 
 def test_a_write_is_refused_when_the_result_limit_cannot_be_read(tmp_path, monkeypatch):

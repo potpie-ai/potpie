@@ -12,10 +12,10 @@ import threading
 import time
 from collections import OrderedDict
 from typing import Any
+from urllib.parse import quote, unquote
 
 from potpie_context_engine.domain.ports.settings import ContextEngineSettingsPort
 
-from .cypher import _require_valid_pot_id
 from .falkordb_connection import transaction_client
 
 logger = logging.getLogger(__name__)
@@ -89,8 +89,20 @@ def read_query(graph: Any, cypher: str, params: dict[str, Any]) -> Any:
 
 
 def pot_graph_name(base: str, pot_id: str) -> str:
-    """The graph key that holds one pot."""
-    return f"{base}:{pot_id}"
+    """The graph key that holds one pot.
+
+    The pot ID is percent-encoded, so any ID an engine ever stored, such as
+    ``team.alpha`` or one with a colon, names exactly one key and can be read
+    back from it. IDs of letters, digits, ``_`` and ``-`` are unchanged.
+    """
+    return f"{base}:{quote(pot_id, safe='')}"
+
+
+def _require_pot_id(pot_id: str) -> None:
+    # An empty or blank ID would act as one pot shared by every caller that
+    # forgot to name theirs.
+    if not isinstance(pot_id, str) or not pot_id.strip():
+        raise ValueError(f"invalid pot_id: {pot_id!r}")
 
 
 def _index_statement(kind: str, label: str, attributes: list[str]) -> str:
@@ -231,7 +243,7 @@ class FalkorDBGraphProvider:
         graph = self._graphs.get(pot_id)
         if graph is not None:
             return graph
-        _require_valid_pot_id(pot_id)
+        _require_pot_id(pot_id)
         database = self.database()
         with self._lock:
             graph = self._graphs.get(pot_id)
@@ -315,7 +327,7 @@ class FalkorDBGraphProvider:
         found = set()
         for key in client.scan_iter(match=escaped + "*", count=1000):
             name = key.decode() if isinstance(key, bytes) else key
-            found.add(name[len(prefix) :])
+            found.add(unquote(name[len(prefix) :]))
         if include_shared and self._has_shared_graph():
             from .falkordb_adoption import shared_pot_ids
 

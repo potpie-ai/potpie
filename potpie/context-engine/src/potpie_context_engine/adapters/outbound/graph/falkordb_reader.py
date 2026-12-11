@@ -294,8 +294,15 @@ class FalkorDBClaimQueryStore:
         query_time = filter_.as_of or datetime.now(timezone.utc)
         if filter_.fact_query and self._embedder is not None:
             rows = self._find_claims_vector(filter_, query_time=query_time)
-            if rows:
+            wanted = (
+                filter_.limit if filter_.limit is not None and filter_.limit > 0 else 10
+            )
+            if len(rows) >= wanted:
                 return rows
+            if rows:
+                return rows + self._text_matches(
+                    filter_, query_time, wanted - len(rows), rows
+                )
 
         limit = (
             filter_.limit if filter_.limit is not None and filter_.limit > 0 else None
@@ -317,6 +324,33 @@ class FalkorDBClaimQueryStore:
         if filter_.fact_query:
             rows = stamp_similarity(rows, filter_.fact_query)
         return rows if limit is None else rows[:limit]
+
+    def _text_matches(
+        self,
+        filter_: ClaimQueryFilter,
+        query_time: datetime,
+        slots: int,
+        ranked: list[ClaimRow],
+    ) -> list[ClaimRow]:
+        """Claims whose text matches, for a ranked page that came back short.
+
+        Claims stored without a vector, such as those written before claims
+        were embedded, are never ranked. One whose text matches the query
+        still belongs on a page the vector ranking left room on.
+        """
+        assert filter_.fact_query is not None
+        seen = {row.record_id or row.claim_key for row in ranked}
+        rows = stamp_similarity(
+            (
+                row
+                for _, row in self._fetch(filter_, query_time=query_time, limit=None)
+                if (row.record_id or row.claim_key) not in seen
+            ),
+            filter_.fact_query,
+        )
+        matches = [row for row in rows if row.properties["semantic_similarity"] > 0]
+        annotate(text_matches=len(matches[:slots]))
+        return matches[:slots]
 
     def _fetch(
         self,

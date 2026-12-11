@@ -480,6 +480,17 @@ class FalkorDBInspection:
         frontiers: dict[str, set[str]] = {"from": {from_key}, "to": {to_key}}
         truncated = False
         meeting: str | None = None
+        # A hop reads at most this many claims. It stays under the server's
+        # RESULTSET_SIZE, so a hop the server would cut short is reported as
+        # truncated instead of as no path.
+        from .falkordb_journal import _resultset_size
+
+        server_limit = _resultset_size(self._get_graph(pot_id))
+        max_steps = (
+            _MAX_PATH_STEPS
+            if server_limit is None
+            else max(1, min(_MAX_PATH_STEPS, server_limit - 1))
+        )
         for _ in range(max_depth):
             side = min(
                 (name for name in ("from", "to") if frontiers[name]),
@@ -496,14 +507,14 @@ class FalkorDBInspection:
                     {
                         "gid": pot_id,
                         "frontier": list(frontiers[side]),
-                        "limit": _MAX_PATH_STEPS + 1,
+                        "limit": max_steps + 1,
                     },
                     allowed,
                     "r",
                     "a",
                     "b",
                 )
-                truncated = truncated or len(recs) > _MAX_PATH_STEPS
+                truncated = truncated or len(recs) > max_steps
                 for rec in recs:
                     src, tgt, pred = rec["source"], rec["target"], rec["predicate"]
                     near, far = (src, tgt) if axis == "out" else (tgt, src)

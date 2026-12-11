@@ -8,7 +8,6 @@ and immutable receipt are published in ONE GRAPH.QUERY. No after-write capture.
 from __future__ import annotations
 
 import json
-import time
 import uuid
 from copy import deepcopy
 from dataclasses import replace
@@ -120,42 +119,48 @@ def _resultset_size(graph):
     return int(value) if int(value) > 0 else None
 
 
-# How long a connection trusts the RESULTSET_SIZE it read, so a lowered
-# setting is noticed.
-_RESULTSET_SIZE_TTL_S = 60.0
+def result_limit(graph):
+    """FalkorDB's RESULTSET_SIZE, None for no limit; raises when unreadable.
+
+    A caller that must see every row cannot tell a whole read from a
+    truncated one without it.
+    """
+    from potpie_context_engine.core.mutation_execution import (
+        MutationPersistenceError,
+    )
+
+    try:
+        value = int(
+            transaction_client(graph).execute_command(
+                "GRAPH.CONFIG", "GET", "RESULTSET_SIZE"
+            )[1]
+        )
+    except Exception as exc:  # noqa: BLE001 - any failure is unknown
+        raise MutationPersistenceError(
+            f"FalkorDB's RESULTSET_SIZE could not be read ({exc}), so a whole "
+            "read cannot be told from a truncated one"
+        ) from exc
+    return value if value > 0 else None
 
 
 def read_whole(graph, pipe, query, params):
     """Rows of ``query``, refusing an answer FalkorDB may have cut short.
 
     A read that returns ``RESULTSET_SIZE`` rows may be missing the rest, and
-    a write planned on it could miss a claim it must see. The setting is
-    read at most once a minute per connection, and a write is refused when
-    it cannot be read at all.
+    a write planned on it could miss a claim it must see. The setting is read
+    once per write attempt, kept on its pipeline, so a lowered limit applies
+    to the next write.
     """
     from potpie_context_engine.core.mutation_execution import (
         MutationPersistenceError,
     )
 
-    client = transaction_client(graph)
-    now = time.monotonic()
-    known = getattr(client, "_potpie_resultset_size", None)
-    if known is None or known[1] <= now:
-        try:
-            value = int(
-                client.execute_command("GRAPH.CONFIG", "GET", "RESULTSET_SIZE")[1]
-            )
-        except Exception as exc:  # noqa: BLE001 - any failure is unknown
-            raise MutationPersistenceError(
-                f"FalkorDB's RESULTSET_SIZE could not be read ({exc}), so a "
-                "write cannot tell a whole read from a truncated one"
-            ) from exc
-        known = (value if value > 0 else None, now + _RESULTSET_SIZE_TTL_S)
-        try:
-            client._potpie_resultset_size = known
-        except AttributeError:
-            pass
-    limit = known[0]
+    holder = pipe if pipe is not None else None
+    limit = getattr(holder, "_potpie_result_limit", False)
+    if limit is False:
+        limit = result_limit(graph)
+        if holder is not None:
+            holder._potpie_result_limit = limit
     rows = _read(graph, pipe, query, params)
     if limit is not None and len(rows) >= limit:
         raise MutationPersistenceError(
