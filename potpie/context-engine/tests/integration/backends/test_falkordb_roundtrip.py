@@ -494,16 +494,17 @@ def test_source_ref_filters_accept_legacy_scalars(shared_graph, fact_query) -> N
     reader = FalkorDBClaimQueryStore(
         settings, graph=shared_graph, embedder=_FakeEmbedder()
     )
-    # The lexical read returns the same claims, so a broken vector filter
-    # would pass unseen: check what the vector query itself returned.
+    # The lexical read and exact ranking return the same claims, so a broken
+    # index filter would pass unseen: check what the index query returned.
     ranked: list[list] = []
-    vector = reader._find_claims_vector
+    nearest = reader._nearest_by_index
 
     def recording(*args, **kwargs):
-        ranked.append(vector(*args, **kwargs))
-        return ranked[-1]
+        scored = nearest(*args, **kwargs)
+        ranked.append([row for _, row in scored])
+        return scored
 
-    reader._find_claims_vector = recording
+    reader._nearest_by_index = recording
     for refs, expected in [
         (("ref:a",), {"scalar"}),
         (("ref:c",), {"array"}),

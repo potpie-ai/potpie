@@ -515,11 +515,11 @@ def test_a_ranked_read_keeps_a_text_match_stored_without_a_vector(database, base
     write(pots_backend(database, base), "pot", dependency("service:cache"), "m2")
 
     found = embedded.claim_query.find_claims(
-        ClaimQueryFilter(pot_id="pot", fact_query="service:cache", limit=5)
+        ClaimQueryFilter(pot_id="pot", fact_query="web service:cache", limit=5)
     )
 
     # The vector ranking finds only service:db, at similarity 0 (the lexical
-    # read would score it above 0), and the text match ranks above it.
+    # read scores it above 0 for "web"), and the text match ranks above it.
     assert [row.object_key for row in found] == ["service:cache", "service:db"]
     assert found[1].properties["semantic_similarity"] == 0.0
     assert found[0].properties["semantic_similarity"] > 0
