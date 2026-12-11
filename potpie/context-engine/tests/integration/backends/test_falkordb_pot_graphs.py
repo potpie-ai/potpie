@@ -448,6 +448,29 @@ def test_a_path_search_cut_short_by_the_server_says_so(tmp_path):
         assert found.edges == ()
         assert found.truncated is True
 
+        # At a limit of 1 no hop is read whole.
+        database.connection.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 1)
+        assert backend.inspection.path(
+            pot_id="pot", from_key="service:web", to_key="service:alone"
+        ).truncated
+
+        # A limit that cannot be read leaves "no path" possibly incomplete.
+        database.connection.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 0)
+        client, run = database.connection, database.connection.execute_command
+
+        def no_config(*args, **kwargs):
+            if args[:2] == ("GRAPH.CONFIG", "GET"):
+                raise ResponseError("unknown command")
+            return run(*args, **kwargs)
+
+        client.execute_command = no_config
+        try:
+            assert backend.inspection.path(
+                pot_id="pot", from_key="service:web", to_key="service:alone"
+            ).truncated
+        finally:
+            del client.execute_command
+
 
 def test_a_ranked_read_keeps_a_text_match_stored_without_a_vector(database, base):
     embedded = pots_backend(database, base, embedder=Embedder())

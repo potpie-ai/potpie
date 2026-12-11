@@ -300,9 +300,14 @@ class FalkorDBClaimQueryStore:
             if len(rows) >= wanted:
                 return rows
             if rows:
-                return rows + self._text_matches(
-                    filter_, query_time, wanted - len(rows), rows
-                )
+                try:
+                    extra = self._text_matches(
+                        filter_, query_time, wanted - len(rows), rows
+                    )
+                except Exception:  # noqa: BLE001 - the vector hits still stand
+                    annotate(fallback_reason="text_match_error")
+                    extra = []
+                return rows + extra
 
         limit = (
             filter_.limit if filter_.limit is not None and filter_.limit > 0 else None

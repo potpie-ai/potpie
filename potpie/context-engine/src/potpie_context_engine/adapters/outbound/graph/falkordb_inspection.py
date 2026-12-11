@@ -483,13 +483,24 @@ class FalkorDBInspection:
         # A hop reads at most this many claims. It stays under the server's
         # RESULTSET_SIZE, so a hop the server would cut short is reported as
         # truncated instead of as no path.
-        from .falkordb_journal import _resultset_size
+        from potpie_context_engine.core.mutation_execution import (
+            MutationPersistenceError,
+        )
 
-        server_limit = _resultset_size(self._get_graph(pot_id))
+        from .falkordb_journal import result_limit
+
+        try:
+            server_limit = result_limit(self._get_graph(pot_id))
+            limit_known = True
+        except MutationPersistenceError:
+            # Without the limit a short hop cannot be told from a whole one,
+            # so "no path" is reported as possibly incomplete.
+            server_limit, limit_known = None, False
+        # At a limit of 1 no hop is read whole: any row marks it truncated.
         max_steps = (
             _MAX_PATH_STEPS
             if server_limit is None
-            else max(1, min(_MAX_PATH_STEPS, server_limit - 1))
+            else min(_MAX_PATH_STEPS, server_limit - 1)
         )
         for _ in range(max_depth):
             side = min(
@@ -533,7 +544,12 @@ class FalkorDBInspection:
         if meeting is None or (
             depths["from"][meeting] + depths["to"][meeting] > max_depth
         ):
-            return GraphSlice(pot_id=pot_id, nodes=(), edges=(), truncated=truncated)
+            return GraphSlice(
+                pot_id=pot_id,
+                nodes=(),
+                edges=(),
+                truncated=truncated or not limit_known,
+            )
 
         def steps(side: str) -> list[tuple[str, str, str]]:
             out: list[tuple[str, str, str]] = []
