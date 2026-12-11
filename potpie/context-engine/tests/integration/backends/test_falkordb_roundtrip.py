@@ -459,7 +459,7 @@ def test_vector_search_orders_by_cosine_distance(shared_graph) -> None:
 
 @pytest.mark.parametrize("fact_query", [None, "login auth"])
 def test_source_ref_filters_accept_legacy_scalars(shared_graph, fact_query) -> None:
-    """Exercise real Cypher with mixed stored types and exact OR matching."""
+    """Exercise real Cypher with mixed stored types and case-insensitive OR matching."""
     settings = _Settings()
     writer = FalkorDBGraphWriter(settings, graph=shared_graph, embedder=_FakeEmbedder())
     assert asyncio.run(writer.ensure_indexes()) is True
@@ -469,6 +469,7 @@ def test_source_ref_filters_accept_legacy_scalars(shared_graph, fact_query) -> N
         ("missing", None, "ref:d", "p1"),
         ("empty", [], "ref:empty", "p1"),
         ("substring", "ref:ab", "ref:none", "p1"),
+        ("mixed", ["Ref:Mixed"], " Ref:Upper ", "p1"),
         ("other-pot", "ref:a", "ref:primary", "p2"),
     ]:
         shared_graph.query(
@@ -494,7 +495,10 @@ def test_source_ref_filters_accept_legacy_scalars(shared_graph, fact_query) -> N
         (("ref:c",), {"array"}),
         (("ref:a", "ref:c", "ref:d"), {"scalar", "array", "missing"}),
         (("ref:primary",), {"scalar"}),
-        ((), {"scalar", "array", "missing", "empty", "substring"}),
+        (("REF:A",), {"scalar"}),
+        (("ref:mixed",), {"mixed"}),
+        (("ref:upper",), {"mixed"}),
+        ((), {"scalar", "array", "missing", "empty", "substring", "mixed"}),
     ]:
         rows = reader.find_claims(
             ClaimQueryFilter(

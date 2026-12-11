@@ -197,6 +197,7 @@ class _EmbeddedMutation:
             provenance_context=ProvenanceContext(mutation_id=mutation_id),
         )
         return {
+            "ok": result.ok,
             "removed_claims": result.administrative_summary["removed_claims"],
             "mutation_id": result.mutation_id,
             "execution": result.execution.to_dict()

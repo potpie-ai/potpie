@@ -71,7 +71,7 @@ WHERE r.group_id = $gid
   AND ($subgraphs IS NULL OR r.subgraph IN $subgraphs)
   AND ($excluded_subgraphs IS NULL OR NOT (r.subgraph IN $excluded_subgraphs))
   AND ($mutation_ids IS NULL OR r.mutation_id IN $mutation_ids)
-  AND ($source_refs IS NULL OR r.source_ref IN $source_refs OR any(ref IN [] + coalesce(r.source_refs, []) WHERE ref IN $source_refs))
+  AND ($source_refs IS NULL OR toLower(trim(r.source_ref)) IN $source_refs OR any(ref IN [] + coalesce(r.source_refs, []) WHERE toLower(trim(ref)) IN $source_refs))
   AND ($sources IS NULL OR r.source_system IN $sources)
 RETURN r{.*, fact_embedding: NULL} AS props, score
 ORDER BY score ASC
@@ -205,12 +205,11 @@ class FalkorDBClaimQueryStore:
         return "vector" if self._embedder is not None else "lexical"
 
     def _get_graph(self) -> Any:
+        if self._graph is None and self._graph_provider is not None:
+            # Asked every time: the provider replaces a handle whose server died.
+            return self._graph_provider()
         if self._graph is None:
-            self._graph = (
-                self._graph_provider()
-                if self._graph_provider is not None
-                else build_falkordb_graph(self._settings)
-            )
+            self._graph = build_falkordb_graph(self._settings)
         return self._graph
 
     def close(self) -> None:
