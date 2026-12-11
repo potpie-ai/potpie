@@ -51,7 +51,7 @@ The command runs all three models. For this model it runs three checks:
 | Check | Must | Meaning of the other result |
 | --- | --- | --- |
 | `idempotency key contract` | pass | A failure is a bug until you have replayed the trace and found a step that the code cannot take. |
-| `idempotency key finding: a failed request stays failed` | fail on `UnappliedRequestCanStillLand` | A pass means that the code or the model changed. See "Open findings". |
+| `idempotency key finding: a failed request stays failed` | fail on `FailedRequestCanBeRetried` | A pass means that the code or the model changed. See "Open findings". |
 | `idempotency key finding: one write reported twice` | fail on `RecordedOnce` | The same. |
 
 The script exits 0 when all three behave as the table says, and prints `contracts passed. 2 open findings are unchanged.`
@@ -74,14 +74,14 @@ Read every TLC result with the `/statechart` skill. It tells each violation as i
 
 The code breaks two more properties. The README section "Open findings" tells each as steps and names the callers it harms. In short:
 
-- `UnappliedRequestCanStillLand`. A keyed request whose plan ends as `conflict` or `expired` is refused on every identical retry. That is the documented contract for a caller that picks its own key. It harms callers that derive the key from the content: `potpie record` without a key, a resource import, and the reconciliation agent.
+- `FailedRequestCanBeRetried`. A keyed request whose plan ends as `conflict` or `expired` gets that plan back on every identical retry, and `commit` refuses it. The property is checked on the step where `propose` answers the retry, not when the first plan fails. That is the documented contract for a caller that picks its own key. It harms callers that derive the key from the content: `potpie record` without a key, a resource import, and the reconciliation agent.
 - `RecordedOnce`. Two overlapping calls of one keyed record are both told `recorded`. The write is in the graph once.
 
 Do not change product code for a finding unless the user asks. When a product change fixes one:
 
 1. Change the model to describe the new code, and run the finding's config. It now passes, so `make check-graph-write` exits non-zero and names the config.
 2. Move the property from its own config into `IdempotencyKey.cfg`, delete the config, and delete its `expect_finding` line in `scripts/check-graph-write.sh`.
-3. A fix for `UnappliedRequestCanStillLand` changes a promise on purpose. `FailedKeyStaysFailed` and `OwnerIsPermanent` must change with it. Write down the old wording, the new wording, and the test or doc that says the change is intended. `RetiresFailedOwner = TRUE` shows one such change and which properties it keeps.
+3. A fix for `FailedRequestCanBeRetried` changes a promise on purpose. `FailedKeyStaysFailed` and `OwnerIsPermanent` must change with it. Write down the old wording, the new wording, and the test or doc that says the change is intended. `RetiresFailedOwner = TRUE` shows one such change and which properties it keeps. With that constant `TRUE` in `IdempotencyKeyRetry.cfg` the finding's config passes, which is how you know that the check reacts to a fix.
 4. Update the README sections "Open findings" and "How to run the checks", and this skill.
 
 ## Tell a bug from a modeling error

@@ -410,12 +410,28 @@ FailedKeyStaysFailed ==
 \* Findings. The code breaks these two. IdempotencyKeyRetry.cfg and
 \* IdempotencyKeyAnswers.cfg check them, and both must fail.
 
-\* A valid request that was never applied can still be applied by sending it
-\* again under its key. A caller that derives the key from the content has no
-\* other key to send.
-UnappliedRequestCanStillLand ==
-  ~\E p \in Owners:
-     landed[p] = 0 /\ plans[p].status \in {"conflict", "expired"}
+\* Plan p failed without writing, and commit refuses it from now on.
+FailedUnapplied(p) ==
+  /\ plans[p] # NoPlan
+  /\ landed[p] = 0
+  /\ plans[p].status \in {"conflict", "expired"}
+
+\* A request whose plan failed without writing can be sent again under its
+\* key: propose does not answer the retry with the failed plan, which commit
+\* would refuse again. A step that takes a caller to "status" is propose's
+\* answer, and mine' is the plan it answered with. The first failure does not
+\* break this. An identical request that gets the failed plan back does. A
+\* caller that derives the key from the content has no other key to send.
+FailedRequestCanBeRetried ==
+  [][\A c \in Callers:
+       pc[c] # "status" /\ pc'[c] = "status" => ~FailedUnapplied(mine'[c])]_vars
+
+\* Not a property of the code, and in no config. A witness for
+\* RetiresFailedOwner = TRUE: TLC violates it by a path on which a retried
+\* request lands after its first plan failed. As the code is, it holds.
+RetriedRequestNeverLands ==
+  \A p, q \in Stored:
+    FailedUnapplied(p) /\ plans[q].body = plans[p].body => landed[q] = 0
 
 \* One write is reported as "recorded" to one caller. Every other caller of
 \* the same request is told "duplicate".

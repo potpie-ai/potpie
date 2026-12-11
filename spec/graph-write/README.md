@@ -27,12 +27,12 @@ The script runs five checks and takes about 45 seconds:
 | graph write contract | `GraphWrite.cfg` | pass |
 | plan commit contract | `PlanCommit.cfg` | pass |
 | idempotency key contract | `IdempotencyKey.cfg` | pass |
-| idempotency key finding: a failed request stays failed | `IdempotencyKeyRetry.cfg` | fail on `UnappliedRequestCanStillLand` |
+| idempotency key finding: a failed request stays failed | `IdempotencyKeyRetry.cfg` | fail on `FailedRequestCanBeRetried` |
 | idempotency key finding: one write reported twice | `IdempotencyKeyAnswers.cfg` | fail on `RecordedOnce` |
 
 A failure of a check that must pass means that the code breaks a property or that the model and the code have diverged. The script exits non-zero.
 
-The last two checks record open findings: behavior of the code today that breaks a property somebody may want. Each must fail on the invariant named in the table, and the script prints the shortest path to the violation. If one of them passes, or fails on another property, the code or the model changed and the script exits non-zero. See "Open findings" in the idempotency key section.
+The last two checks record open findings: behavior of the code today that breaks a property somebody may want. Each must fail on the property named in the table, and the script prints the shortest path to the violation. If one of them passes, or fails on another property, the code or the model changed and the script exits non-zero. See "Open findings" in the idempotency key section.
 
 `-deadlock` is set because a state at the revision bound has no next step. That state is the bound, not a stuck protocol.
 
@@ -263,7 +263,7 @@ Bounds: three callers, one key, two contents, three plan rows, revision `0..2`. 
 
 The code breaks two more properties. Both were replayed on the real code at this commit and at `origin/main` `3bab146e`. Neither writes anything twice.
 
-**A request that failed once can never be applied under its key.** `UnappliedRequestCanStillLand` says that a valid request that was never applied can still be applied by sending it again under its key. TLC's shortest path: a caller reads the revision, finds no owner, another write lands, lowering sees the moved revision, and `reserve_idempotency` stores the `conflict` row as the key's permanent owner. Every later identical request gets that plan back, and `commit` refuses it: "plan is conflict and cannot be committed". The same happens when the other write lands between `propose` and `commit`, and when the plan expires.
+**A request that failed once can never be applied under its key.** `FailedRequestCanBeRetried` says that when a request's plan failed without writing, `propose` does not answer an identical request with that failed plan. The property looks at the step where `propose` answers, so the first failure does not break it. The retry does. TLC's shortest path: a caller reads the revision, finds no owner, another write lands, lowering sees the moved revision, and `reserve_idempotency` stores the `conflict` row as the key's permanent owner. A second caller with the same request then looks the key up and gets that plan back. `commit` refuses it: "plan is conflict and cannot be committed". Every later identical request ends the same way. The same happens when the other write lands between `propose` and `commit`, and when the plan expires.
 
 For a caller that picks its own key this is the documented contract, and `FailedKeyStaysFailed` and `test_conflicted_idempotent_request_requires_new_identity_after_restart` pin it. The harm is to callers that derive the key from the content, because they have no other key to send:
 
@@ -272,6 +272,8 @@ For a caller that picks its own key this is the documented contract, and `Failed
 - A resource import. `resource_import_to_semantic_request` uses `resource-import:<doc>:<revision>` as the key. After one conflict the resource store holds the new revision, the graph holds the sections of the old one, and importing the same source again changes nothing. `test_terminal_preparation_conflict_never_rebases_on_an_identical_retry` in `tests/unit/resources/test_resource_mutation_recovery.py` asserts this state, so this is a decision to revisit and not an accident.
 
 `RetiresFailedOwner = TRUE` sketches one change: an identical retry prepares the request again and replaces an owner that is `conflict` or `expired`. In the model that change keeps `OneOwnerPerKey`, `KeyAppliedAtMostOnce`, `OnlyOwnerLands`, and `AcceptedMeansLanded`, and breaks `FailedKeyStaysFailed`, `OwnerIsPermanent`, and `ReplayGetsOwner`, as it must. Nobody has decided to make it.
+
+The same constant shows that the finding check can tell the two behaviors apart. With `RetiresFailedOwner = TRUE` in `IdempotencyKeyRetry.cfg`, `FailedRequestCanBeRetried` holds in every reachable state, so the check passes and the script exits non-zero. That run visits the whole state space and takes a few minutes. The retried request also lands: list `RetriedRequestNeverLands` as the only `INVARIANT` with the constant `TRUE`, and TLC violates it by a path that ends with the second plan's write. With the constant `FALSE` that invariant holds. It is a witness, not a property of the code, and no config lists it.
 
 **Two overlapping calls of one keyed record are both told `recorded`.** `RecordedOnce` says that one write is reported as `recorded` to one caller and as `duplicate` to every other. TLC's path: both callers get the same plan from `propose`, both run `commit_status` before the write and find no receipt, and both run `commit`. The first writes. The second gets the receipt from `commit`, which answers `committed`, and `record_once` reports `recorded` with a non-zero `mutations_applied`. The write is in the graph once. The second answer and its count are wrong.
 

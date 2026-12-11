@@ -64,24 +64,24 @@ run_tlc() {
     "$SPEC_DIR/$module.tla"
 }
 
-# An open finding: TLC must violate the named invariant. A pass means that
+# An open finding: TLC must violate the named property. A pass means that
 # the code or the model changed, and the finding needs another look.
 expect_finding() {
-  local module="$1" cfg="$2" invariant="$3" out
+  local module="$1" cfg="$2" property="$3" out
   out="$(mktemp)"
   if run_tlc "$module" "$cfg" >"$out" 2>&1; then
     cat "$out"
     rm -f "$out"
-    echo "$cfg passed, but $invariant is an open finding: see spec/graph-write/README.md" >&2
+    echo "$cfg passed, but $property is an open finding: see spec/graph-write/README.md" >&2
     exit 1
   fi
-  if ! grep -q "Invariant $invariant is violated" "$out"; then
+  if ! grep -Eq "(Invariant|Action property) $property is violated" "$out"; then
     cat "$out"
     rm -f "$out"
-    echo "$cfg failed, but not on $invariant" >&2
+    echo "$cfg failed, but not on $property" >&2
     exit 1
   fi
-  echo "$invariant is violated, as recorded. The shortest path:"
+  echo "$property is violated, as recorded. The shortest path:"
   sed -n -E 's/^State ([0-9]+): <([A-Za-z]+) .*/  \1. \2/p' "$out"
   rm -f "$out"
 }
@@ -99,7 +99,7 @@ run_tlc IdempotencyKey IdempotencyKey.cfg
 
 echo
 echo "== idempotency key finding: a failed request stays failed (must fail) =="
-expect_finding IdempotencyKey IdempotencyKeyRetry.cfg UnappliedRequestCanStillLand
+expect_finding IdempotencyKey IdempotencyKeyRetry.cfg FailedRequestCanBeRetried
 
 echo
 echo "== idempotency key finding: one write reported twice (must fail) =="
