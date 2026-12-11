@@ -543,19 +543,26 @@ def _env_managed_token(base_url: str) -> tuple[str | None, str | None]:
     stored_url = str(stored.get("managed_url") or "").strip()
     if _address_key(stored_url) == _address_key(base_url):
         return token, None
-    # The registry can be hand-edited, so the stored address is quoted only
-    # when it cannot carry credentials: any '@' may hide a password.
-    if not stored_url:
-        owner = "no stored address"
-    elif "@" in stored_url:
-        owner = "another address"
-    else:
-        owner = stored_url
+    # The registry can be hand-edited, so only the stored address's origin
+    # is named: userinfo, path and query may all carry a secret.
+    owner = _safe_origin(stored_url) if stored_url else "no stored address"
     return None, (
         f"{MANAGED_URL_ENV}={base_url} is set with no {MANAGED_TOKEN_ENV}, and "
         f"the stored token belongs to {owner} rather than to that host. "
         f"Set {MANAGED_TOKEN_ENV} to the key that host expects"
     )
+
+
+def _safe_origin(url: str) -> str:
+    """``scheme://host[:port]`` of an unvalidated URL, or a neutral phrase."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return "another address"
+    if "@" in parts.netloc or not parts.scheme or not parts.hostname:
+        return "another address"
+    return f"{parts.scheme}://{parts.hostname}" + (f":{port}" if port else "")
 
 
 def _address_key(value: str) -> str:
