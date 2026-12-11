@@ -551,6 +551,9 @@ class LocalResourceStore:
         ):
             manifest = replace(manifest, revision=counter + 1)
         manifest = _with_pending_review(prior, manifest)
+        manifest = replace(
+            manifest, fingerprint=_document_fingerprint(manifest, source.texts)
+        )
         if (
             prior is not None
             and manifest.revision == prior.revision
@@ -1130,6 +1133,7 @@ def _load_manifest(doc_dir: Path, *, pot_id: str, doc: str) -> DocumentManifest 
         pending_review_refs=tuple(data.get("pending_review_refs") or ()),
         pending_review_sections=tuple(data.get("pending_review_sections") or ()),
         pending_review_reason=data.get("pending_review_reason"),
+        fingerprint=data.get("fingerprint"),
     )
 
 
@@ -1139,6 +1143,7 @@ def _manifest_to_json(manifest: DocumentManifest) -> dict[str, Any]:
         "revision": manifest.revision,
         "source_ref": manifest.source_ref,
         "source_kind": manifest.source_kind,
+        "fingerprint": manifest.fingerprint,
         "sections": [
             {
                 "slug": section.slug,

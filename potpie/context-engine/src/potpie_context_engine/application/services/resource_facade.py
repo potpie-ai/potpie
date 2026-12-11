@@ -718,7 +718,7 @@ class ResourceFacade:
         )
 
     def _stale_documents(self, *, pot_id: str) -> tuple[tuple[str, ...], int | None]:
-        """Indexed documents whose stored revision is gone or different.
+        """Indexed documents whose stored version is gone or different.
 
         An index write or drop can fail after the store already changed, and
         only logs. This is where that drift becomes visible. Returns the stale
@@ -726,24 +726,24 @@ class ResourceFacade:
         index could not list its documents: neither may fail the diagnostic,
         and one unreadable document must not hide the others.
         """
-        revisions = getattr(self.index, "document_revisions", None)
-        if not callable(revisions):
+        versions = getattr(self.index, "document_versions", None)
+        if not callable(versions):
             return (), 0
         try:
-            indexed = sorted(revisions(pot_id=pot_id).items())
+            indexed = sorted(versions(pot_id=pot_id).items())
         except Exception as exc:  # noqa: BLE001 - see the docstring
             logger.warning("resource index drift check failed for %s: %s", pot_id, exc)
             return (), None
         stale = []
         unchecked = 0
-        for doc, revision in indexed:
+        for doc, version in indexed:
             try:
                 current = self._current_manifest(pot_id=pot_id, slug=doc)
             except Exception as exc:  # noqa: BLE001 - see the docstring
                 logger.warning("resource index drift check failed for %s: %s", doc, exc)
                 unchecked += 1
                 continue
-            if current is None or current.revision != revision:
+            if current is None or (current.revision, current.fingerprint) != version:
                 stale.append(doc)
         return tuple(stale), unchecked
 

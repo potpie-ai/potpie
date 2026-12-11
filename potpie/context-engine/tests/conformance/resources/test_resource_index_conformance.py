@@ -436,7 +436,7 @@ def test_drift_check_and_cleanup_report_an_unavailable_index(tmp_path, monkeypat
         def unavailable(*_args, **_kwargs):
             raise sqlite3.OperationalError("no such table: documents")
 
-        monkeypatch.setattr(SqliteFtsResourceIndex, "document_revisions", unavailable)
+        monkeypatch.setattr(SqliteFtsResourceIndex, "document_versions", unavailable)
         status = facade.index_status(pot_id="p")
         assert "could not be checked" in status.detail
         monkeypatch.undo()
@@ -519,5 +519,58 @@ def test_rebuild_fails_when_the_index_cannot_open(tmp_path, monkeypatch):
                 facade.index_rebuild(pot_id="p", doc="gone")
         assert exc.value.code == "resource_index_unavailable"
         assert index.documents(pot_id="p") == ("gone",)
+    finally:
+        index.close()
+
+
+def test_restored_text_at_the_same_revision_is_stale(tmp_path, monkeypatch):
+    from potpie_context_engine.adapters.outbound.resources import LocalResourceStore
+    from potpie_context_engine.adapters.outbound.resources.index import (
+        SqliteFtsResourceIndex,
+    )
+    from potpie_context_engine.application.readers._common import ReadRequest
+    from potpie_context_engine.application.readers.resources import ResourcesReader
+    from potpie_context_engine.application.services.resource_facade import (
+        ResourceFacade,
+    )
+    from potpie_context_engine.domain.ranking import RankingService
+
+    def files(text):
+        return {
+            "meta.json": '{"sections":[{"slug":"body","content_hash":"same",'
+            '"chunks":[{"seq":0,"label":"Body"}]}]}',
+            "body/0000.txt": f"restoremarker {text}",
+        }
+
+    other = LocalResourceStore(home=tmp_path / "other")
+    other.import_dir(pot_id="p", slug="guide", files=files("newtext"))
+    snapshot = other.export_snapshot(pot_id="p")
+
+    store = LocalResourceStore(home=tmp_path / "store")
+    index = SqliteFtsResourceIndex(home=tmp_path / "index")
+    facade = ResourceFacade(store=store, index=index)
+    reader = ResourcesReader(index=index, ranker=RankingService(), resource_store=store)
+    try:
+        facade.import_dir(pot_id="p", slug="guide", files=files("oldtext"))
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                SqliteFtsResourceIndex, "drop_document", lambda *a, **k: False
+            )
+            facade.delete(pot_id="p", slug="guide")
+        with store.restore_snapshot(pot_id="p", payload=snapshot):
+            pass
+        assert store.current_manifest(pot_id="p", slug="guide").revision == 1
+        assert index.search(pot_id="p", query="oldtext").hits[0].revision == 1
+
+        response = reader.read(ReadRequest(pot_id="p", query="oldtext"))
+        assert response.items == ()
+        assert response.meta["stale_hits_dropped"] == 1
+        assert facade.index_status(pot_id="p").stale_documents == 1
+
+        facade.index_rebuild(pot_id="p")
+        assert facade.index_status(pot_id="p").stale_documents == 0
+        assert not index.search(pot_id="p", query="oldtext").hits
+        response = reader.read(ReadRequest(pot_id="p", query="newtext"))
+        assert len(response.items) == 1
     finally:
         index.close()

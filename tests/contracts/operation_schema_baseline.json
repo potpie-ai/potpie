@@ -1996,6 +1996,21 @@
        }
       ]
      }
+    },
+    {
+     "default": null,
+     "name": "fingerprint",
+     "schema": {
+      "kind": "union",
+      "options": [
+       {
+        "kind": "string"
+       },
+       {
+        "kind": "null"
+       }
+      ]
+     }
     }
    ],
    "kind": "object",
