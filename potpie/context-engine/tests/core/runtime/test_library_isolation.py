@@ -31,6 +31,7 @@ _FORBIDDEN_TOP_LEVEL = (
     "opentelemetry",
     "sentry_sdk",
     "sentence_transformers",
+    "onnxruntime",
     "httpx",
     "aiohttp",
 )

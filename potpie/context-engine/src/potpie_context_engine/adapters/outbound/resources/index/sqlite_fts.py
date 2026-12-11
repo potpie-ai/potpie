@@ -38,7 +38,9 @@ import re
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from bisect import bisect_left
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -124,6 +126,27 @@ def _plan_operator(detail: str) -> str:
     return label
 
 
+# External content: the postings reference ``chunks`` by rowid rather than
+# keeping a second copy of every chunk body. That is ~200MB saved on a
+# 50k-chunk corpus, at the cost of deletes having to hand FTS5 the original
+# column values — which ``_delete_document_rows`` does, because it has read them
+# already.
+#
+# ``pot_id`` is indexed so a search can AND the pot into the MATCH expression.
+# Without it FTS5 walks every pot's matches and the pot filter runs once per
+# match against ``chunks``, so a ten-document pot pays for the whole corpus.
+_FTS_TABLE = """
+    CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+        text,
+        label,
+        section_title,
+        pot_id,
+        content='chunks',
+        content_rowid='id',
+        tokenize="unicode61 tokenchars '_'"
+    )
+    """
+
 #: Windows of a chunk (embedded in slices) versus a section's agent-authored
 #: summary (embedded whole). Sections give paraphrase recall at ~25x fewer
 #: vectors; chunk windows give passage precision. Both resolve to a chunk id.
@@ -144,6 +167,9 @@ ARM_CANDIDATE_MINIMUM = 50
 #: signal, since a human named the section that. BM25's length normalization
 #: already favours short fields; this says the field also *means* more.
 BM25_COLUMN_WEIGHTS: tuple[float, float, float] = (1.0, 2.0, 3.0)
+
+#: The ``pot_id`` column selects rows and must never rank them.
+_POT_COLUMN_WEIGHT = 0.0
 
 _SCHEMA = (
     """
@@ -182,21 +208,7 @@ _SCHEMA = (
     """,
     "CREATE UNIQUE INDEX IF NOT EXISTS chunks_resource ON chunks(pot_id, resource_id)",
     "CREATE INDEX IF NOT EXISTS chunks_doc ON chunks(pot_id, doc)",
-    # External content: the postings reference ``chunks`` by rowid rather than
-    # keeping a second copy of every chunk body. That is ~200MB saved on a
-    # 50k-chunk corpus, at the cost of deletes having to hand FTS5 the original
-    # column values — which :meth:`_delete_document_rows` does, because it has
-    # read them already.
-    """
-    CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
-        text,
-        label,
-        section_title,
-        content='chunks',
-        content_rowid='id',
-        tokenize="unicode61 tokenchars '_'"
-    )
-    """,
+    _FTS_TABLE,
     """
     CREATE TABLE IF NOT EXISTS windows(
         id         INTEGER PRIMARY KEY,
@@ -220,9 +232,17 @@ _SCHEMA = (
     # ``SELECT``, and this is what keeps that ``SELECT`` from scanning every
     # window in the corpus once the backlog is empty.
     "CREATE INDEX IF NOT EXISTS windows_pending ON windows(pot_id) WHERE embedding IS NULL",
+    # The drain takes pending windows in id order. Ordered by the primary key
+    # alone, each batch walks every window already embedded before it reaches
+    # the first pending one, so a large import slows down as it proceeds.
+    "CREATE INDEX IF NOT EXISTS windows_pending_id ON windows(id) WHERE embedding IS NULL",
 )
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+
+#: Idle read connections kept for reuse. More concurrent searches than this
+#: still run; their connections are closed instead of pooled.
+_MAX_IDLE_READERS = 8
 
 # Function words, dropped from the lexical arm's MATCH expression.
 #
@@ -266,6 +286,14 @@ class ArmMatch:
 
     snippet: str
     similarity: float | None = None
+    window: int | None = None
+    """The window a semantic match came from, so its snippet can be cut later."""
+
+
+_NO_MATCH = ArmMatch(snippet="")
+
+#: ``(embedding, embedder, dimensions)`` of a window the drain has yet to embed.
+_NO_VECTOR: tuple[None, None, None] = (None, None, None)
 
 
 # --- query preparation ------------------------------------------------------
@@ -315,19 +343,26 @@ def term_coverage(text: str, terms: Sequence[str]) -> float | None:
     if not terms:
         return None
     present = {token.lower() for token in _TOKEN_RE.findall(text or "")}
-    return sum(1 for term in terms if _covers(present, term.lower())) / len(terms)
-
-
-def _covers(present: frozenset[str] | set[str], term: str) -> bool:
-    if term in present:
-        return True
-    if len(term) < _PREFIX_MIN_CHARS:
-        return False
-    return any(
-        token.startswith(term)
-        or (len(token) >= _PREFIX_MIN_CHARS and term.startswith(token))
-        for token in present
-    )
+    ordered: list[str] = []
+    covered = 0
+    for term in terms:
+        term = term.lower()
+        if term in present:
+            covered += 1
+            continue
+        if len(term) < _PREFIX_MIN_CHARS:
+            continue
+        # A chunk token that is a prefix of the term: one set probe per length.
+        if any(term[:size] in present for size in range(_PREFIX_MIN_CHARS, len(term))):
+            covered += 1
+            continue
+        # The term as a prefix of a chunk token: its first sorted successor.
+        if not ordered:
+            ordered = sorted(present)
+        position = bisect_left(ordered, term)
+        if position < len(ordered) and ordered[position].startswith(term):
+            covered += 1
+    return covered / len(terms)
 
 
 def fts_match_expression(query: str) -> str | None:
@@ -365,6 +400,21 @@ def fts_match_expression(query: str) -> str | None:
         f'"{token}"*' if len(token) >= _PREFIX_MIN_CHARS else f'"{token}"'
         for token in tokens[:64]
     )
+
+
+def _pot_match_expression(pot_id: str, query: str) -> str | None:
+    """:func:`fts_match_expression`, restricted to one pot's rows.
+
+    FTS5 tokenizes the quoted pot id itself, so the phrase always agrees with
+    what was indexed. It narrows the scan and is not the isolation check: a
+    phrase also matches a longer pot id that starts with the same tokens, so
+    every statement that returns chunk ids still tests ``chunks.pot_id``.
+    """
+    expression = fts_match_expression(query)
+    if expression is None or _TOKEN_RE.search(pot_id) is None:
+        return expression
+    quoted = pot_id.replace('"', '""')
+    return f'pot_id : "{quoted}" AND ({expression})'
 
 
 def embed_windows(text: str) -> tuple[tuple[int, int], ...]:
@@ -418,11 +468,15 @@ def reciprocal_rank_fusion(
 class SqliteFtsResourceIndex:
     """Lexical retrieval over stored chunks, plus the shared schema.
 
-    One connection, opened lazily and guarded by a lock. Lazily because
+    One write connection, opened lazily and guarded by a lock. Lazily because
     :meth:`status` must answer on a machine where the database cannot be
     created at all, and constructing the object is not the moment to find that
     out. Guarded because the drain runs on its own thread while RPC handlers
-    read on another, and SQLite's own thread check would reject the second one.
+    write on another, and SQLite's own thread check would reject the second one.
+
+    Searches do not use it. Each takes a read-only connection from a small pool
+    and holds no lock, so under WAL a search neither waits for an import or the
+    drain nor makes them wait, and concurrent searches do not queue.
     """
 
     home: Path = field(default_factory=default_home)
@@ -441,6 +495,9 @@ class SqliteFtsResourceIndex:
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
     _conn: sqlite3.Connection | None = field(default=None, repr=False)
     _open_error: str | None = field(default=None, repr=False)
+    _readers: list[sqlite3.Connection] = field(default_factory=list, repr=False)
+    _readers_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _generation: int = field(default=0, repr=False)
 
     # --- capabilities -------------------------------------------------------
 
@@ -465,6 +522,11 @@ class SqliteFtsResourceIndex:
 
     def _connect(self) -> sqlite3.Connection:
         """Open (and migrate) the database, or raise the reason it cannot be."""
+        # Checked before the lock: a search only needs to know the schema
+        # exists, and must not queue behind a writer to learn it.
+        conn = self._conn
+        if conn is not None:
+            return conn
         with self._lock:
             if self._conn is not None:
                 return self._conn
@@ -487,6 +549,7 @@ class SqliteFtsResourceIndex:
                 for statement in _SCHEMA:
                     conn.execute(statement)
                 conn.commit()
+                _add_pot_to_postings(conn)
             except sqlite3.OperationalError:
                 conn.close()
                 raise
@@ -575,6 +638,45 @@ class SqliteFtsResourceIndex:
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
+        with self._readers_lock:
+            # A search still running keeps its connection and closes it itself.
+            self._generation += 1
+            idle, self._readers = self._readers, []
+        for reader in idle:
+            reader.close()
+
+    @contextmanager
+    def _read_snapshot(self) -> Iterator[sqlite3.Connection]:
+        """A read-only connection inside one read transaction.
+
+        The deferred transaction keeps ranking and citation lookup on the same
+        revision while other connections replace documents. The caller must
+        have opened the index first, so the schema exists.
+        """
+        with self._readers_lock:
+            generation = self._generation
+            conn = self._readers.pop() if self._readers else None
+        if conn is None:
+            conn = sqlite3.connect(self.path, check_same_thread=False, timeout=30.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+        try:
+            conn.execute("BEGIN")
+            try:
+                yield conn
+            finally:
+                conn.rollback()
+        except BaseException:
+            conn.close()
+            raise
+        with self._readers_lock:
+            if (
+                generation == self._generation
+                and len(self._readers) < _MAX_IDLE_READERS
+            ):
+                self._readers.append(conn)
+                return
+        conn.close()
 
     # --- writes -------------------------------------------------------------
 
@@ -670,7 +772,19 @@ class SqliteFtsResourceIndex:
                             chunks=len(chunks),
                             pending_embeddings=pending,
                         )
+                # A changed revision keeps the vectors of the text it did not
+                # change. An explicit rebuild computes everything again.
+                vectors = (
+                    self._reusable_vectors(conn, pot_id=pot_id, doc=doc)
+                    if current is not None and not force
+                    else {}
+                )
                 removed = self._delete_document_rows(conn, pot_id=pot_id, doc=doc)
+                first_window = 1 + int(
+                    conn.execute("SELECT COALESCE(MAX(id),0) FROM windows").fetchone()[
+                        0
+                    ]
+                )
                 first_chunk_of_section: dict[str, int] = {}
                 for chunk in chunks:
                     cursor = conn.execute(
@@ -693,13 +807,14 @@ class SqliteFtsResourceIndex:
                     )
                     chunk_id = int(cursor.lastrowid or 0)
                     conn.execute(
-                        "INSERT INTO chunks_fts(rowid, text, label, section_title) "
-                        "VALUES(?,?,?,?)",
+                        "INSERT INTO chunks_fts(rowid, text, label, section_title, "
+                        "pot_id) VALUES(?,?,?,?,?)",
                         (
                             chunk_id,
                             chunk.text,
                             labels.get((chunk.section, chunk.seq), ""),
                             titles.get(chunk.section, ""),
+                            pot_id,
                         ),
                     )
                     first_chunk_of_section.setdefault(chunk.section, chunk_id)
@@ -710,6 +825,7 @@ class SqliteFtsResourceIndex:
                         section=chunk.section,
                         chunk_id=chunk_id,
                         text=chunk.text,
+                        vectors=vectors,
                     )
                 windows_written += self._write_section_windows(
                     conn,
@@ -717,7 +833,10 @@ class SqliteFtsResourceIndex:
                     doc=doc,
                     manifest=manifest,
                     anchors=first_chunk_of_section,
+                    vectors=vectors,
                 )
+                if vectors:
+                    self._vectors_added(first_window)
                 conn.execute(
                     "INSERT INTO documents(pot_id, doc, revision, source_ref, "
                     "source_kind, sections, indexed_at) VALUES(?,?,?,?,?,?,?) "
@@ -774,11 +893,13 @@ class SqliteFtsResourceIndex:
         section: str,
         chunk_id: int,
         text: str,
+        vectors: Mapping[str, tuple[Any, ...]],
     ) -> int:
         spans = embed_windows(text)
         conn.executemany(
             "INSERT INTO windows(pot_id, doc, section, chunk_id, kind, ordinal, "
-            "start, length, text) VALUES(?,?,?,?,?,?,?,?,NULL)",
+            "start, length, text, embedding, embedder, dimensions) "
+            "VALUES(?,?,?,?,?,?,?,?,NULL,?,?,?)",
             [
                 (
                     pot_id,
@@ -789,11 +910,43 @@ class SqliteFtsResourceIndex:
                     ordinal,
                     start,
                     length,
+                    *vectors.get(text[start : start + length], _NO_VECTOR),
                 )
                 for ordinal, (start, length) in enumerate(spans)
             ],
         )
         return len(spans)
+
+    def _reusable_vectors(
+        self, conn: sqlite3.Connection, *, pot_id: str, doc: str
+    ) -> dict[str, tuple[Any, ...]]:
+        """The document's current vectors, keyed by the exact text they embed.
+
+        A vector depends only on its text and the model, so a window of the
+        next revision with the same text takes it as is. Without this, editing
+        one section sent every window of the document back through the model.
+        """
+        identity = self._embedder_identity()
+        if identity[0] is None:
+            return {}
+        rows = conn.execute(
+            "SELECT w.chunk_id,w.kind,w.start,w.length,w.text,w.embedding,"
+            "c.text AS body FROM windows w JOIN chunks c ON c.id=w.chunk_id "
+            "WHERE w.pot_id=? AND w.doc=? AND w.embedding IS NOT NULL "
+            "AND w.embedder=? AND w.dimensions=?",
+            (pot_id, doc, *identity),
+        ).fetchall()
+        texts = iter_window_texts(
+            rows, bodies={int(row["chunk_id"]): str(row["body"]) for row in rows}
+        )
+        return {
+            text: (row["embedding"], *identity)
+            for row, text in zip(rows, texts, strict=True)
+        }
+
+    def _vectors_added(self, first_window_id: int) -> None:
+        """Windows from ``first_window_id`` up were written with vectors."""
+        del first_window_id
 
     def _write_section_windows(
         self,
@@ -803,6 +956,7 @@ class SqliteFtsResourceIndex:
         doc: str,
         manifest: DocumentManifest,
         anchors: Mapping[str, int],
+        vectors: Mapping[str, tuple[Any, ...]],
     ) -> int:
         """Embed each section's summary, anchored to its first chunk.
 
@@ -823,14 +977,16 @@ class SqliteFtsResourceIndex:
                 0,
                 0,
                 0,
-                f"{row.title}\n{row.summary}".strip(),
+                text,
+                *vectors.get(text, _NO_VECTOR),
             )
             for row in manifest.sections
-            if row.slug in anchors and (row.summary.strip() or row.title.strip())
+            if row.slug in anchors and (text := f"{row.title}\n{row.summary}".strip())
         ]
         conn.executemany(
             "INSERT INTO windows(pot_id, doc, section, chunk_id, kind, ordinal, "
-            "start, length, text) VALUES(?,?,?,?,?,?,?,?,?)",
+            "start, length, text, embedding, embedder, dimensions) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             rows,
         )
         return len(rows)
@@ -851,9 +1007,12 @@ class SqliteFtsResourceIndex:
         ).fetchall()
         if rows:
             conn.executemany(
-                "INSERT INTO chunks_fts(chunks_fts, rowid, text, label, section_title) "
-                "VALUES('delete', ?, ?, ?, ?)",
-                [(r["id"], r["text"], r["label"], r["section_title"]) for r in rows],
+                "INSERT INTO chunks_fts(chunks_fts, rowid, text, label, "
+                "section_title, pot_id) VALUES('delete', ?, ?, ?, ?, ?)",
+                [
+                    (r["id"], r["text"], r["label"], r["section_title"], pot_id)
+                    for r in rows
+                ],
             )
             conn.executemany(
                 "DELETE FROM windows WHERE chunk_id=?", [(r["id"],) for r in rows]
@@ -929,11 +1088,14 @@ class SqliteFtsResourceIndex:
             return rows
 
     def _explain(self, conn, sql, params):
-        # The original search lock/transaction has ended. The shared handle is
-        # also used by the drain thread. Explain the actual SQL (including IN
-        # placeholders), not its display template, without fetching data again.
+        # The search's transaction has ended and its connection is back in the
+        # pool, so plan on the write connection. Explain the actual SQL
+        # (including IN placeholders), not its display template, without
+        # fetching data again.
+        del conn
         with self._lock:
-            rows = conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
+            rows = self._connect().execute("EXPLAIN QUERY PLAN " + sql, params)
+            rows = rows.fetchall()
         depths: dict[int, int] = {}
         for node, parent, _, detail in rows:
             depth = depths[node] = depths.get(parent, -1) + 1
@@ -956,16 +1118,10 @@ class SqliteFtsResourceIndex:
                 match_mode=MATCH_MODE_DISABLED,
                 detail=self._open_error or "resource index is unavailable",
             )
-        with self._lock:
-            # A deferred read transaction keeps ranking and citation lookup
-            # on the same revision while other connections replace documents.
-            conn.execute("BEGIN")
-            try:
-                return self._search_snapshot(
-                    conn, caps, pot_id=pot_id, query=query, limit=limit, doc=doc
-                )
-            finally:
-                conn.rollback()
+        with self._read_snapshot() as reader:
+            return self._search_snapshot(
+                reader, caps, pot_id=pot_id, query=query, limit=limit, doc=doc
+            )
 
     def _search_snapshot(
         self,
@@ -1000,6 +1156,28 @@ class SqliteFtsResourceIndex:
             # same corpus return the same order.
             key=lambda item: (-item[1][0], item[0]),
         )[:limit]
+        # Snippets cost a tokenizer pass over the chunk, so they are cut for the
+        # hits that are returned, not for every candidate the arm ranked.
+        lexical = {
+            **lexical,
+            **self._lexical_snippets(
+                conn,
+                pot_id,
+                query,
+                [row_id for row_id, _ in ordered if row_id in lexical],
+            ),
+        }
+        semantic = {
+            **semantic,
+            **self._semantic_snippets(
+                conn,
+                {
+                    row_id: semantic[row_id]
+                    for row_id, _ in ordered
+                    if row_id in semantic and not lexical.get(row_id, _NO_MATCH).snippet
+                },
+            ),
+        }
         hits = self._hydrate(
             conn,
             ordered=ordered,
@@ -1057,35 +1235,68 @@ class SqliteFtsResourceIndex:
         limit: int,
         doc: str | None,
     ) -> dict[int, ArmMatch]:
-        """BM25 over chunk text, in rank order. Insertion order *is* the rank."""
-        expression = fts_match_expression(query)
+        """BM25 over chunk text, in rank order. Insertion order *is* the rank.
+
+        Snippets are left empty here; :meth:`_lexical_snippets` fills them for
+        the hits that survive fusion.
+        """
+        expression = _pot_match_expression(pot_id, query)
         if expression is None:
             return {}
         sql = (
-            "SELECT c.id AS id, "
-            "snippet(chunks_fts, 0, '', '', '…', 16) AS snip, "
-            "bm25(chunks_fts, ?, ?, ?) AS relevance "
+            "SELECT c.id AS id, bm25(chunks_fts, ?, ?, ?, ?) AS relevance "
             "FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid "
             "WHERE chunks_fts MATCH ? AND c.pot_id = ?"
         )
         # Parameters bind in the order they appear in the statement text, so the
         # column weights lead and the ordering runs off the alias.
-        params: list[Any] = [*BM25_COLUMN_WEIGHTS, expression, pot_id]
+        params: list[Any] = [
+            *BM25_COLUMN_WEIGHTS,
+            _POT_COLUMN_WEIGHT,
+            expression,
+            pot_id,
+        ]
         if doc:
             sql += " AND c.doc = ?"
             params.append(doc)
         sql += " ORDER BY relevance LIMIT ?"
         params.append(limit)
-        with self._lock:
-            try:
-                rows = self._search_rows(conn, "bm25", sql, params)
-            except sqlite3.OperationalError as exc:
-                # A malformed MATCH is a defect in :func:`fts_match_expression`,
-                # not the caller's problem, and a search that raises would fail
-                # a whole envelope. Log it and answer with the other arm.
-                annotate(fallback_reason="fts_error")
-                logger.warning("resource index lexical arm failed: %s", exc)
-                return {}
+        try:
+            rows = self._search_rows(conn, "bm25", sql, params)
+        except sqlite3.OperationalError as exc:
+            # A malformed MATCH is a defect in :func:`fts_match_expression`,
+            # not the caller's problem, and a search that raises would fail
+            # a whole envelope. Log it and answer with the other arm.
+            annotate(fallback_reason="fts_error")
+            logger.warning("resource index lexical arm failed: %s", exc)
+            return {}
+        return {int(row["id"]): ArmMatch(snippet="") for row in rows}
+
+    def _lexical_snippets(
+        self, conn: sqlite3.Connection, pot_id: str, query: str, ids: Sequence[int]
+    ) -> dict[int, ArmMatch]:
+        """The passage around the query's terms, for each of ``ids``."""
+        expression = _pot_match_expression(pot_id, query)
+        if expression is None or not ids:
+            return {}
+        # The unary plus matters: a bare ``rowid IN`` makes FTS5 restart the
+        # whole MATCH once per id, 18 ms for 14 hits against 1.7 ms for one
+        # pass over the pot's matches.
+        template = (
+            "SELECT rowid AS id, snippet(chunks_fts, 0, '', '', '…', 16) AS snip "
+            "FROM chunks_fts WHERE chunks_fts MATCH ? AND +rowid IN ({ids})"
+        )
+        try:
+            rows = self._search_rows(
+                conn,
+                "snippets",
+                template.format(ids=",".join("?" * len(ids))),
+                [expression, *ids],
+                template=template,
+            )
+        except sqlite3.OperationalError as exc:
+            logger.warning("resource index snippets failed: %s", exc)
+            return {}
         return {
             int(row["id"]): ArmMatch(snippet=str(row["snip"] or "")) for row in rows
         }
@@ -1101,6 +1312,13 @@ class SqliteFtsResourceIndex:
     ) -> dict[int, ArmMatch]:
         """Vector arm — empty here; ``qdrant_hybrid`` overrides it."""
         del conn, pot_id, query, limit, doc
+        return {}
+
+    def _semantic_snippets(
+        self, conn: sqlite3.Connection, matches: Mapping[int, ArmMatch]
+    ) -> dict[int, ArmMatch]:
+        """Fill the snippets of returned semantic matches; none in this profile."""
+        del conn, matches
         return {}
 
     def _hydrate(
@@ -1122,17 +1340,16 @@ class SqliteFtsResourceIndex:
             "SELECT id, doc, section, seq, resource_id, section_title, label, "
             "text, chars, revision, source_ref FROM chunks WHERE id IN ({ids})"
         )
-        with self._lock:
-            rows = {
-                int(row["id"]): row
-                for row in self._search_rows(
-                    conn,
-                    "hydrate_chunks",
-                    template.format(ids=placeholders),
-                    ids,
-                    template=template,
-                )
-            }
+        rows = {
+            int(row["id"]): row
+            for row in self._search_rows(
+                conn,
+                "hydrate_chunks",
+                template.format(ids=placeholders),
+                ids,
+                template=template,
+            )
+        }
         hits: list[ChunkHit] = []
         for rank, (row_id, (score, arm_ranks)) in enumerate(ordered, start=1):
             row = rows.get(row_id)
@@ -1277,6 +1494,27 @@ class SqliteFtsResourceIndex:
 
 
 # --- helpers ----------------------------------------------------------------
+
+
+def _add_pot_to_postings(conn: sqlite3.Connection) -> None:
+    """Rebuild postings written before ``pot_id`` was an FTS column.
+
+    The index is derived, so there is nothing to migrate: the table is dropped
+    and ``'rebuild'`` re-reads every chunk from ``chunks``.
+    """
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(chunks_fts)")}
+    if "pot_id" in columns:
+        return
+    logger.info("resource index: rebuilding postings with the pot column")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute("DROP TABLE chunks_fts")
+        conn.execute(_FTS_TABLE)
+        conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
 
 
 def replica_identity() -> str:

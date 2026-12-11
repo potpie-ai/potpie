@@ -57,12 +57,12 @@ git remote add upstream https://github.com/potpie-ai/potpie.git
 
 ### Set up your environment
 
-Install the workspace packages and development dependencies using the same sync
-command as the regression workflow. This includes optional features and their ML
-dependencies.
+Install the workspace packages and development dependencies. This includes every
+optional feature except torch: semantic search runs on ONNX Runtime, and no test
+needs torch. Drop `--no-extra embeddings-torch` to install it as well.
 
 ```bash
-uv sync --frozen --all-packages --all-extras
+uv sync --frozen --all-packages --all-extras --no-extra embeddings-torch
 uv run pre-commit install
 ```
 
@@ -106,7 +106,8 @@ make cli-status
 
 `make cli-install` builds the UI, stops an existing detached Potpie daemon, and
 replaces the global `uv` tool installation with an editable install of this
-checkout. It includes all optional features. Use `make cli-install CLI_EXTRAS=`
+checkout. It includes all optional features except torch
+(`make cli-install CLI_EXTRAS=all,embeddings-torch` adds it). Use `make cli-install CLI_EXTRAS=`
 for a base installation without those extras. The root package is editable; use
 the checkout environment above when changing workspace packages. Rerun the target
 after dependency or entrypoint changes.

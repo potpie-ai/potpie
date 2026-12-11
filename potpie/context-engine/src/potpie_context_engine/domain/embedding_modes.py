@@ -49,12 +49,20 @@ EMBEDDING_MODEL_PREP_SKIPPED_ALIASES = DISABLED_EMBEDDER_ALIASES | frozenset(
     }
 )
 
-#: The repair when a semantic mode is selected but sentence-transformers is not
-#: installed. The `potpie` base install leaves it out (it pulls in torch), so
-#: this is the expected state of a bare install, not a fault.
+#: The repair when a semantic mode is selected but nothing installed can run the
+#: model. The `potpie` base install leaves the runtime out, so this is the
+#: expected state of a bare install, not a fault.
 SEMANTIC_EMBEDDINGS_INSTALL_HINT = (
     "install the embeddings extra for semantic search: "
     "`potpie[embeddings]` (or `potpie-context-engine[embeddings]`)"
+)
+
+#: The repair when the model needs torch: it ships no ONNX export, has a layout
+#: the ONNX encoder does not handle, or is asked to run on a GPU. The
+#: `embeddings` extra leaves torch out because it is over a gigabyte to install.
+TORCH_EMBEDDINGS_INSTALL_HINT = (
+    "install the embeddings-torch extra to run it on torch: "
+    "`potpie[embeddings-torch]` (or `potpie-context-engine[embeddings-torch]`)"
 )
 
 
@@ -70,5 +78,6 @@ __all__ = [
     "HASHING_EMBEDDER_ALIASES",
     "SEMANTIC_EMBEDDER_ALIASES",
     "SEMANTIC_EMBEDDINGS_INSTALL_HINT",
+    "TORCH_EMBEDDINGS_INSTALL_HINT",
     "normalize_embedding_mode",
 ]

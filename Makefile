@@ -36,8 +36,9 @@ UI_FRONTEND_DIR := potpie/daemon/http/ui/frontend
 CLI_TOOL := potpie
 CLI_PYTHON ?= >=3.12,<3.14
 # Extras for the editable install. The base package leaves out embeddings
-# (torch), ingestion, telemetry and the CLI logo; a dev checkout wants them all.
-# `make cli-install CLI_EXTRAS=` installs the lean base instead.
+# (ONNX Runtime), ingestion, telemetry and the CLI logo; a dev checkout wants
+# them all. `all` leaves out torch: `make cli-install CLI_EXTRAS=all,embeddings-torch`
+# adds it. `make cli-install CLI_EXTRAS=` installs the lean base instead.
 CLI_EXTRAS ?= all
 CLI_TARGET := $(if $(strip $(CLI_EXTRAS)),.[$(strip $(CLI_EXTRAS))],.)
 
@@ -50,10 +51,10 @@ TEST_TIER ?=
 test-root: test-product test-parsing test-integrations ## Test the complete root owner in separate component environments
 
 test-product: ## Test root CLI/runtime behavior, artifact controls, docs and graph UI
-	uv run --isolated --frozen --all-extras python scripts/test_suites.py root --profile $(TEST_PROFILE) --checks $(TEST_CHECKS)
+	uv run --isolated --frozen --all-extras --no-extra embeddings-torch python scripts/test_suites.py root --profile $(TEST_PROFILE) --checks $(TEST_CHECKS)
 
 test-context-engine: ## Test the engine independently; TEST_TIER selects a CI acceptance tier
-	uv run --isolated --frozen --package potpie-context-engine --all-extras python scripts/test_suites.py engine --profile $(TEST_PROFILE) $(if $(TEST_TIER),--tier $(TEST_TIER),)
+	uv run --isolated --frozen --package potpie-context-engine --all-extras --no-extra embeddings-torch python scripts/test_suites.py engine --profile $(TEST_PROFILE) $(if $(TEST_TIER),--tier $(TEST_TIER),)
 
 test-parsing: ## Test parsing's Python bindings and native Rust contracts
 	uv run --isolated --frozen --package potpie-parsing python scripts/test_suites.py parsing --profile $(TEST_PROFILE) --checks $(TEST_CHECKS)

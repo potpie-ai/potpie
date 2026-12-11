@@ -40,6 +40,13 @@ except ImportError:  # pragma: no cover - POSIX
 
 _CONFIG_FILE = "edge_config.json"
 
+#: Payload fields every query filters on. Without a keyword index Edge reads
+#: each point's payload from disk to test the filter, so a search of a
+#: ten-document pot costs a scan of every pot's vectors: 85 ms against 0.3 ms
+#: on 80,000 points. ``pot_id`` is the tenant key, which also stores a pot's
+#: vectors together.
+_FILTER_FIELDS = ("pot_id", "doc", "namespace")
+
 
 def _edge() -> Any:
     try:
@@ -150,7 +157,7 @@ class QdrantEmbedded:
         shard = held.shards.get(name)
         if shard is None and _has_config(self._path(name)):
             shard = _call(_edge().EdgeShard.load, str(self._path(name)))
-            held.shards[name] = shard
+            held.shards[name] = _index_filter_fields(shard)
         return shard
 
     def ensure_collection(
@@ -194,12 +201,16 @@ class QdrantEmbedded:
             )
             if _has_config(path):
                 # Passing the config makes Edge reject other dimensions/distance.
-                held.shards[name] = _call(edge.EdgeShard.load, str(path), config)
+                held.shards[name] = _index_filter_fields(
+                    _call(edge.EdgeShard.load, str(path), config)
+                )
                 return False
             # A crash during create can leave segments without a config; the
             # republication obligation is already durable, so start clean.
             shutil.rmtree(path, ignore_errors=True)
-            held.shards[name] = _call(edge.EdgeShard.create, str(path), config)
+            held.shards[name] = _index_filter_fields(
+                _call(edge.EdgeShard.create, str(path), config)
+            )
             return True
 
     def upsert(self, collection: str, points: Sequence[VectorPoint]) -> None:
@@ -252,7 +263,9 @@ class QdrantEmbedded:
                         for key, value in match.items()
                     ]
                 ),
-                with_payload=True,
+                # Callers resolve a hit by its id. Payloads live on disk, and
+                # reading 240 of them took 9 of an 11 ms query.
+                with_payload=False,
                 with_vector=False,
                 params=edge.SearchParams(exact=True),
             )
@@ -262,9 +275,7 @@ class QdrantEmbedded:
             score = float(point.score)
             if not math.isfinite(score):
                 raise QdrantError("Qdrant returned an invalid scored point")
-            hits.append(
-                {"id": str(point.id), "score": score, "payload": point.payload or {}}
-            )
+            hits.append({"id": str(point.id), "score": score, "payload": {}})
         return hits
 
     def optimize(self) -> None:
@@ -300,6 +311,17 @@ class QdrantEmbedded:
                 held.shards.clear()
             finally:
                 _unlock(held.descriptor)
+
+
+def _index_filter_fields(shard: Any) -> Any:
+    """Add the keyword indexes a shard lacks; shards made before them gain them."""
+    edge = _edge()
+    indexed = _call(shard.info).payload_schema
+    for name in _FILTER_FIELDS:
+        if name not in indexed:
+            params = edge.KeywordIndexParams(is_tenant=name == "pot_id")
+            _call(shard.update, edge.UpdateOperation.create_field_index(name, params))
+    return shard
 
 
 def _call(function: Callable[..., Any], *args: Any) -> Any:

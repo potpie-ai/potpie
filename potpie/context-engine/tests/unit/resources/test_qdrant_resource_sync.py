@@ -957,6 +957,7 @@ def test_incomplete_projection_schema_is_rejected(tmp_path):
     conn = index._connect()
     # Model the schema shipped before durable per-window skip state existed.
     conn.execute("DROP TRIGGER qdrant_skipped_vector_change")
+    conn.execute("DROP INDEX qdrant_windows_skipped")
     conn.execute("ALTER TABLE qdrant_windows DROP COLUMN skipped_collection")
     conn.commit()
     remote = index.transport
@@ -1042,3 +1043,122 @@ def test_failed_projection_initialization_is_retried_on_next_open(
     assert index._open_error is None
     assert index.drain().remaining == 0
     assert index.search(pot_id="p", query="quota").semantic_candidates == 3
+
+
+def test_changed_revision_embeds_only_the_text_that_changed(tmp_path):
+    class Recording(Embedder):
+        def __init__(self):
+            super().__init__()
+            self.texts = []
+
+        def embed_many(self, texts):
+            self.texts.extend(texts)
+            return super().embed_many(texts)
+
+    index = make_index(tmp_path, embedder=Recording())
+    import_doc(index)
+    index.drain()
+    index.embedder.texts.clear()
+    manifest, chunks = build_conformance_document(pot_id="p", doc="guide")
+    edited = "The damages cap excludes third-party patent claims."
+    chunks = tuple(
+        dataclasses.replace(
+            chunk,
+            revision=2,
+            **({"text": edited, "chars": len(edited)} if chunk.seq == 1 else {}),
+        )
+        for chunk in chunks
+    )
+    index.sync_document(
+        pot_id="p",
+        manifest=dataclasses.replace(manifest, revision=2),
+        chunks=chunks,
+        current_revision=lambda: 2,
+    )
+    assert index.drain().remaining == 0
+    assert index.embedder.texts == [edited]
+    # The kept vectors answer for the new revision's chunks, not the old one's.
+    result = index.search(pot_id="p", query="quota")
+    assert result.semantic_candidates == 3
+    assert {hit.revision for hit in result.hits} == {2}
+    assert len(index.transport.collections[index.collection]) == 5
+    # An explicit rebuild still computes every vector again.
+    index.embedder.texts.clear()
+    index.sync_document(
+        pot_id="p",
+        manifest=dataclasses.replace(manifest, revision=2),
+        chunks=chunks,
+        current_revision=lambda: 2,
+        rebuild=True,
+    )
+    assert index.drain().remaining == 0
+    assert len(index.embedder.texts) == 5
+
+
+def test_keyword_search_stays_inside_a_pot_whose_id_prefixes_another(tmp_path):
+    index = make_index(tmp_path)
+    # "team" is the first token of "team-a", so the pot phrase matches both.
+    import_doc(index, pot="team", doc="mine")
+    import_doc(index, pot="team-a", doc="theirs")
+    import_doc(index, pot="---", doc="unnamed")
+    assert {h.doc for h in index.search(pot_id="team", query="quota").hits} == {"mine"}
+    assert {h.doc for h in index.search(pot_id="team-a", query="quota").hits} == {
+        "theirs"
+    }
+    # A pot id with no indexable token still finds its own documents.
+    assert {h.doc for h in index.search(pot_id="---", query="quota").hits} == {
+        "unnamed"
+    }
+
+
+def test_search_does_not_wait_for_a_writer_in_the_same_process(tmp_path):
+    index = make_index(tmp_path)
+    import_doc(index)
+    index.drain()
+    index.search(pot_id="p", query="quota")
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold_the_write_lock():
+        with index._lock:
+            held.set()
+            release.wait(timeout=5)
+
+    writer = threading.Thread(target=hold_the_write_lock)
+    writer.start()
+    try:
+        assert held.wait(timeout=5)
+        found = []
+        reader = threading.Thread(
+            target=lambda: found.append(index.search(pot_id="p", query="quota"))
+        )
+        reader.start()
+        reader.join(timeout=2)
+        assert found and found[0].hits and found[0].semantic_candidates == 3
+    finally:
+        release.set()
+        writer.join(timeout=5)
+
+
+def test_an_index_written_before_pot_scoped_postings_is_upgraded_on_open(tmp_path):
+    index = make_index(tmp_path)
+    import_doc(index, pot="p", doc="guide")
+    import_doc(index, pot="other", doc="theirs")
+    conn = index._connect()
+    # The postings table as earlier versions created it: no pot column.
+    conn.execute("DROP TABLE chunks_fts")
+    conn.execute(
+        "CREATE VIRTUAL TABLE chunks_fts USING fts5(text, label, section_title, "
+        "content='chunks', content_rowid='id', tokenize=\"unicode61 tokenchars '_'\")"
+    )
+    conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
+    conn.commit()
+    remote = index.transport
+    index.close()
+    upgraded = make_index(tmp_path, remote)
+    result = upgraded.search(pot_id="p", query="ERR_QUOTA_EXCEEDED")
+    assert [hit.doc for hit in result.hits] == ["guide"]
+    assert "ERR_QUOTA_EXCEEDED" in result.hits[0].snippet
+    # Replacing a document retires its upgraded postings cleanly.
+    import_doc(upgraded, pot="p", doc="guide", text="nothing about limits here")
+    assert not upgraded.search(pot_id="p", query="ERR_QUOTA_EXCEEDED").hits

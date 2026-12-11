@@ -449,7 +449,12 @@ limits        import 64 MiB of UTF-8 per call; get at most 128 ids per call
   resource text remains in SQLite. If Qdrant is
   unavailable, retrieval remains lexical and reports a reason. The worker
   retries failures with a five-second backoff and resumes pending publication
-  from cached embeddings, without re-embedding them. See the
+  from cached embeddings, without re-embedding them. A changed revision
+  re-embeds only the windows whose text changed; an explicit rebuild re-embeds
+  everything. Both arms scope to the pot inside the index: the pot id is an FTS
+  column matched with the query and a Qdrant tenant payload index. Searches read
+  SQLite on pooled read-only connections and do not wait for imports or the
+  vector drain. See the
   [Qdrant setup](../getting-started/installation.md#resource-semantic-search).
   Similarity bands are calibrated for
   `all-MiniLM-L6-v2` only: other embedders get rank-and-coverage relevance and
@@ -544,6 +549,7 @@ by [ingestion-nudge.md](./ingestion-nudge.md).
 | `CONTEXT_ENGINE_BACKEND` | Backend profile | `ladybug` (Windows host), `falkordb_lite` (macOS/Linux host), `neo4j` (ingestion server) |
 | `CONTEXT_ENGINE_HOST_MODE` | `daemon` \| `in_process` | `daemon` |
 | `CONTEXT_ENGINE_EMBEDDER` | `none` disables the bundled local embedder | bundled local embedder |
+| `CONTEXT_ENGINE_EMBEDDING_RUNTIME` | What runs the sentence-transformers model: `onnx`, `torch`, or `auto` (ONNX Runtime when the model ships an ONNX export, otherwise torch, which needs the `embeddings-torch` extra; same vectors) | `auto` |
 | `CONTEXT_ENGINE_ONTOLOGY_SOFT_FAIL` | Downgrade instead of reject on ontology drift at apply time | off |
 | `CONTEXT_ENGINE_AGENT_PLANNER_ENABLED` | Enable service-side LLM reconciliation | **off** |
 | `CONTEXT_ENGINE_MAX_CHUNK_EVENTS` | Reconciliation chunk size | 20 |

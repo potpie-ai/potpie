@@ -35,9 +35,15 @@ _SCHEMA = (
         PRIMARY KEY(window_id, collection))""",
     """CREATE INDEX IF NOT EXISTS qdrant_pending
         ON qdrant_points(collection, pot_id) WHERE synced=0""",
+    # Every search counts a pot's points and tombstones to bound its paging.
+    # Unindexed, that count reads every stored vector in the database.
+    """CREATE INDEX IF NOT EXISTS qdrant_points_state
+        ON qdrant_points(collection, pot_id, synced)""",
     """CREATE TABLE IF NOT EXISTS qdrant_deletes(
         point_id TEXT PRIMARY KEY, collection TEXT NOT NULL, pot_id TEXT NOT NULL,
         completed INTEGER NOT NULL DEFAULT 0)""",
+    """CREATE INDEX IF NOT EXISTS qdrant_deletes_pot
+        ON qdrant_deletes(collection, pot_id)""",
     # The store each collection was published to. A tombstone can only be
     # acknowledged by the store that holds its vector.
     """CREATE TABLE IF NOT EXISTS qdrant_collections(
@@ -86,6 +92,12 @@ def initialize(conn: sqlite3.Connection) -> str:
             row[1] for row in conn.execute("PRAGMA table_info(qdrant_deletes)")
         }:
             raise sqlite3.DatabaseError("unsupported Qdrant deletion schema")
+        # After the column checks, so an old schema reports itself as one.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS qdrant_windows_skipped "
+            "ON qdrant_windows(skipped_collection) "
+            "WHERE skipped_collection IS NOT NULL"
+        )
         conn.execute(
             "INSERT OR IGNORE INTO qdrant_windows(window_id,token) "
             "SELECT id,lower(hex(randomblob(16))) FROM windows"
@@ -133,7 +145,11 @@ def _owned_by(destination: str) -> tuple[str, list[Any]]:
 
 def pack_vector(values: Sequence[float]) -> bytes:
     """Keep the existing SQLite float32 representation for offline recovery."""
-    return array("f", [float(value) for value in values]).tobytes()
+    try:
+        return array("f", values).tobytes()
+    except TypeError:
+        # Not plain numbers (or not a sequence ``array`` reads): convert each.
+        return array("f", [float(value) for value in values]).tobytes()
 
 
 def unpack_vector(blob: bytes, dimensions: int) -> list[float]:
@@ -142,7 +158,9 @@ def unpack_vector(blob: bytes, dimensions: int) -> list[float]:
         vector.frombytes(blob)
     except (ValueError, TypeError):
         raise QdrantError("stored embedding has an invalid float32 encoding") from None
-    if len(vector) != dimensions or any(not math.isfinite(v) for v in vector):
+    # One infinity or NaN makes the sum non-finite, and float32 values cannot
+    # overflow a double sum, so this tests every element in one C loop.
+    if len(vector) != dimensions or not math.isfinite(sum(vector)):
         raise QdrantError("stored embedding has invalid dimensions or values")
     return list(vector)
 
@@ -165,10 +183,17 @@ def prepare_points(
     dimensions: int,
     pot_id: str | None,
     size: int,
-) -> None:
-    """Commit stable retry identities before a remote operation can start."""
+    after_id: int = 0,
+) -> int:
+    """Commit stable retry identities before a remote operation can start.
+
+    Only windows above ``after_id`` are examined. Returns the id to pass next
+    time: every window up to it either has a point now or did not need one, so
+    a caller that remembers it does not rescan the whole table per batch. A
+    window at or below it that gains a vector later must lower it again.
+    """
     scope = " AND w.pot_id=?" if pot_id else ""
-    params: list[Any] = [collection, model, dimensions, collection]
+    params: list[Any] = [collection, model, dimensions, collection, after_id]
     if pot_id:
         params.append(pot_id)
     params.append(size)
@@ -185,9 +210,8 @@ def prepare_points(
             "JOIN qdrant_windows i ON i.window_id=w.id "
             "LEFT JOIN qdrant_points p ON p.window_id=w.id AND p.collection=? "
             "WHERE p.point_id IS NULL AND w.embedding IS NOT NULL "
-            "AND w.embedder=? AND w.dimensions=? AND i.skipped_collection IS NOT ?"
-            + scope
-            + " ORDER BY w.id LIMIT ?",
+            "AND w.embedder=? AND w.dimensions=? AND i.skipped_collection IS NOT ? "
+            "AND w.id>?" + scope + " ORDER BY w.id LIMIT ?",
             params,
         ).fetchall()
         conn.executemany(
@@ -197,6 +221,12 @@ def prepare_points(
                 (r["id"], collection, str(uuid.uuid4()), r["pot_id"], r["embedding"])
                 for r in rows
             ],
+        )
+        if len(rows) == size:
+            return int(rows[-1]["id"])
+        # The scan ran off the end of the table: everything is covered.
+        return int(
+            conn.execute("SELECT COALESCE(MAX(id),0) FROM windows").fetchone()[0]
         )
 
 
@@ -220,7 +250,10 @@ def publish(
         if not model_matches(conn, model, dimensions):
             raise QdrantError("resource embedder changed; reopen the index")
         rows = conn.execute(
-            "SELECT p.point_id,p.window_id,p.embedding,w.pot_id,w.doc FROM qdrant_points p "
+            # The partial index holds only unpublished points; any other index
+            # would visit every published one to find them.
+            "SELECT p.point_id,p.window_id,p.embedding,w.pot_id,w.doc "
+            "FROM qdrant_points p INDEXED BY qdrant_pending "
             "JOIN windows w ON w.id=p.window_id "
             "WHERE p.collection=? AND p.synced=0" + scope + " ORDER BY w.id LIMIT ?",
             params,
@@ -311,13 +344,14 @@ def pending_window_count(
     pot_id: str | None,
     doc: str | None = None,
 ) -> int:
+    if doc is None:
+        return _pending_windows(conn, collection=collection, pot_id=pot_id)
     scope = " AND w.pot_id=?" if pot_id else ""
     params: list[Any] = [collection, collection]
     if pot_id:
         params.append(pot_id)
-    if doc is not None:
-        scope += " AND w.doc=?"
-        params.append(doc)
+    scope += " AND w.doc=?"
+    params.append(doc)
     return int(
         conn.execute(
             "SELECT COUNT(*) FROM windows w JOIN qdrant_windows i ON i.window_id=w.id "
@@ -328,6 +362,40 @@ def pending_window_count(
             params,
         ).fetchone()[0]
     )
+
+
+def _pending_windows(
+    conn: sqlite3.Connection, *, collection: str, pot_id: str | None
+) -> int:
+    """Windows of a pot, or of every pot, still waiting on the drain.
+
+    The drain asks after every pass, so this counts index entries instead of
+    joining three tables row by row. That is sound because a point never
+    outlives its window or its window's vector: a window is settled when it
+    has a point the store answered for (``synced`` 1 or 2) or is skipped for
+    this collection.
+    """
+    scope = " AND pot_id=?" if pot_id else ""
+    pot = [pot_id] if pot_id else []
+    windows = conn.execute(
+        "SELECT COUNT(*) FROM windows WHERE 1" + scope, pot
+    ).fetchone()[0]
+    settled = conn.execute(
+        "SELECT COUNT(*) FROM qdrant_points WHERE collection=?"
+        + scope
+        + " AND synced IN (1,2)",
+        [collection, *pot],
+    ).fetchone()[0]
+    # Skipped windows are few; each is checked against its own point.
+    skipped_unsettled = conn.execute(
+        "SELECT COUNT(*) FROM qdrant_windows i JOIN windows w ON w.id=i.window_id "
+        "WHERE i.skipped_collection=?"
+        + (" AND w.pot_id=?" if pot_id else "")
+        + " AND NOT EXISTS(SELECT 1 FROM qdrant_points p WHERE p.window_id=w.id "
+        "AND p.collection=? AND p.synced IN (1,2))",
+        [collection, *pot, collection],
+    ).fetchone()[0]
+    return int(windows - settled - skipped_unsettled)
 
 
 def pending_delete_count(

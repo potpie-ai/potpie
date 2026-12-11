@@ -20,6 +20,9 @@ It is intentionally swappable: ``build_embedder`` reads ``CONTEXT_ENGINE_EMBEDDE
 first, then Potpie's local setup config. Before setup, the dependency-free hashing
 embedder remains the no-config fallback. ``potpie setup`` can persist
 ``sentence-transformers`` so normal ingestion/search uses the stronger local model.
+That model runs on ONNX Runtime, which the ``embeddings`` extra installs, when
+the model ships an ONNX export. Otherwise it runs on torch, which needs the
+``embeddings-torch`` extra; both produce the same vectors.
 ``CONTEXT_ENGINE_EMBEDDER=none`` disables embeddings and the store falls back to a
 *labeled* lexical match.
 """
@@ -28,6 +31,8 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import threading
+from functools import lru_cache
 import json
 import logging
 import math
@@ -35,7 +40,7 @@ import os
 import re
 import warnings
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
@@ -46,12 +51,21 @@ from potpie_context_engine.domain.embedding_modes import (
     HASHING_EMBEDDER_ALIASES,
     SEMANTIC_EMBEDDER_ALIASES,
     SEMANTIC_EMBEDDINGS_INSTALL_HINT,
+    TORCH_EMBEDDINGS_INSTALL_HINT,
     normalize_embedding_mode,
 )
 from potpie_context_engine.core.ports.resource_index import (
     embedding_model_is_calibrated,
 )
 from potpie_context_engine.domain.ports.embedder import EmbedderPort
+
+from potpie_context_engine.adapters.outbound.intelligence.onnx_sentence_encoder import (
+    OnnxEncoderUnavailable,
+    OnnxModelUnreachable,
+    OnnxSentenceEncoder,
+    load_onnx_encoder,
+    onnx_runtime_installed,
+)
 
 _DEFAULT_DIMENSIONS = 256
 DEFAULT_SENTENCE_TRANSFORMER_MODEL = "all-MiniLM-L6-v2"
@@ -89,9 +103,10 @@ class HashingEmbedder:
 
     def embed(self, text: str) -> tuple[float, ...]:
         vec = [0.0] * self.dimensions
-        for token, weight in _features(text):
-            idx, sign = _bucket(token, self.dimensions)
-            vec[idx] += sign * weight
+        if text:
+            for word in _WORD_RE.findall(text.lower()):
+                for idx, value in _word_contributions(word, self.dimensions):
+                    vec[idx] += value
         return _l2_normalize(vec)
 
     def embed_many(self, texts: Sequence[str]) -> list[tuple[float, ...]]:
@@ -100,12 +115,24 @@ class HashingEmbedder:
 
 @dataclass(slots=True)
 class SentenceTransformerEmbedder:
-    """Local embedder backed by ``sentence-transformers``."""
+    """Local embedder for a ``sentence-transformers`` model.
+
+    ``runtime`` picks what executes it: ``onnx`` (ONNX Runtime, torch is never
+    imported), ``torch`` (the sentence-transformers library, which only the
+    ``embeddings-torch`` extra installs), or ``auto``, which uses ONNX Runtime
+    on CPU when it can load the model and torch otherwise.
+    The vectors are the same, so the name and the stored index do not depend
+    on the runtime.
+    """
 
     model_name: str = DEFAULT_SENTENCE_TRANSFORMER_MODEL
     device: str = "cpu"
     cache_folder: str | None = None
+    runtime: str = "auto"
     _model: object | None = None
+    _load_lock: threading.Lock = field(
+        default_factory=threading.Lock, repr=False, compare=False
+    )
 
     @property
     def name(self) -> str:
@@ -150,36 +177,82 @@ class SentenceTransformerEmbedder:
         return [tuple(float(x) for x in emb.tolist()) for emb in embeddings]
 
     def _get_model(self):
-        if self._model is None:
+        if self._model is not None:
+            return self._model
+        # The drain thread and a search can both arrive before the first load;
+        # without the lock each would read the weights into memory.
+        with self._load_lock:
+            if self._model is not None:
+                return self._model
             with _quiet_transformer_progress():
-                try:
-                    from sentence_transformers import SentenceTransformer
-                except Exception as exc:  # noqa: BLE001
-                    raise RuntimeError(
-                        "CONTEXT_ENGINE_EMBEDDER=sentence-transformers requires sentence-transformers. "
-                        "Install the embeddings extra."
-                    ) from exc
-                kwargs = {"device": self.device}
-                if self.cache_folder:
-                    kwargs["cache_folder"] = str(Path(self.cache_folder).expanduser())
-                self._model = SentenceTransformer(self.model_name, **kwargs)
+                model, onnx_skipped = self._load_model()
+            if onnx_skipped:
+                # Logged outside the quiet block, which drops log records.
+                logger.info("running %s on torch: %s", self.model_name, onnx_skipped)
+            self._model = model
         return self._model
 
-    def _encode(self, inputs: str | list[str]) -> Any:
-        with _quiet_transformer_progress():
-            model = self._get_model()
+    def _load_model(self) -> tuple[object, str | None]:
+        """The loaded model, and why ONNX Runtime was passed over if it was."""
+        onnx_skipped = None
+        unreachable = False
+        if self.runtime == "onnx" or (self.runtime == "auto" and self.device == "cpu"):
             try:
-                return model.encode(inputs, show_progress_bar=False)
-            except TypeError as exc:
-                if "show_progress_bar" not in str(exc):
+                return (
+                    load_onnx_encoder(self.model_name, cache_folder=self.cache_folder),
+                    None,
+                )
+            except OnnxEncoderUnavailable as exc:
+                if self.runtime == "onnx":
                     raise
-                return model.encode(inputs)
+                onnx_skipped = str(exc)
+                unreachable = isinstance(exc, OnnxModelUnreachable)
+        try:
+            from sentence_transformers import SentenceTransformer
+        except Exception as exc:  # noqa: BLE001
+            if unreachable:
+                # Torch would need the same download, so it is not the repair.
+                raise RuntimeError(onnx_skipped) from exc
+            if onnx_skipped and onnx_runtime_installed():
+                problem = f"ONNX Runtime cannot run {self.model_name} ({onnx_skipped})"
+            elif onnx_skipped:
+                # Neither runtime is here; the lighter one is the repair.
+                raise RuntimeError(
+                    f"nothing installed can run {self.model_name}; "
+                    f"{SEMANTIC_EMBEDDINGS_INSTALL_HINT}"
+                ) from exc
+            else:
+                problem = (
+                    f"running {self.model_name} on torch needs sentence-transformers"
+                )
+            raise RuntimeError(f"{problem}; {TORCH_EMBEDDINGS_INSTALL_HINT}") from exc
+        kwargs = {"device": self.device}
+        if self.cache_folder:
+            kwargs["cache_folder"] = str(Path(self.cache_folder).expanduser())
+        return SentenceTransformer(self.model_name, **kwargs), onnx_skipped
+
+    def _encode(self, inputs: str | list[str]) -> Any:
+        # Only the load is quieted. Quieting each encode disabled WARNING logs
+        # for the whole process while it ran, which during a long drain is most
+        # of the time, and two overlapping calls could leave them disabled.
+        model = self._get_model()
+        try:
+            return model.encode(inputs, show_progress_bar=False)
+        except TypeError as exc:
+            if "show_progress_bar" not in str(exc):
+                raise
+            return model.encode(inputs)
 
     def prepare(self) -> dict[str, object]:
         """Download/load the model and verify a small embedding end to end."""
-        probe = self.embed("potpie context graph semantic search")
+        # Setup owns the terminal here, so this one encode stays quiet too.
+        with _quiet_transformer_progress():
+            probe = self.embed("potpie context graph semantic search")
         return {
             "provider": "sentence-transformers",
+            "runtime": "onnx"
+            if isinstance(self._model, OnnxSentenceEncoder)
+            else "torch",
             "model": self.model_name,
             "dimensions": len(probe),
             "cache_folder": str(Path(self.cache_folder).expanduser())
@@ -188,24 +261,34 @@ class SentenceTransformerEmbedder:
         }
 
 
-def _features(text: str):
-    """Yield (token, weight) features: whole words plus char n-grams.
+def _word_features(word: str):
+    """Yield (token, weight) features of one word: the word plus char n-grams.
 
     Words carry full weight; subword n-grams carry a smaller weight so exact
     word matches dominate but morphological variants still contribute.
     """
-    if not text:
-        return
-    words = _WORD_RE.findall(text.lower())
-    for word in words:
-        yield (f"w:{word}", 1.0)
-        # Bound the n-gram cost on very long tokens.
-        padded = f"^{word}$"
-        for n in range(_CHAR_NGRAM_MIN, _CHAR_NGRAM_MAX + 1):
-            if len(padded) < n:
-                continue
-            for i in range(len(padded) - n + 1):
-                yield (f"c{n}:{padded[i : i + n]}", 0.45)
+    yield (f"w:{word}", 1.0)
+    padded = f"^{word}$"
+    for n in range(_CHAR_NGRAM_MIN, _CHAR_NGRAM_MAX + 1):
+        if len(padded) < n:
+            continue
+        for i in range(len(padded) - n + 1):
+            yield (f"c{n}:{padded[i : i + n]}", 0.45)
+
+
+@lru_cache(maxsize=1 << 15)
+def _word_contributions(word: str, dimensions: int) -> tuple[tuple[int, float], ...]:
+    """What one occurrence of ``word`` adds to a vector, in feature order.
+
+    Cached per word because text repeats its words: hashing every feature of
+    every occurrence was nearly all of the time to embed a passage. Applying
+    the cached values in the same order gives the same floats as before.
+    """
+    contributions = []
+    for token, weight in _word_features(word):
+        idx, sign = _bucket(token, dimensions)
+        contributions.append((idx, sign * weight))
+    return tuple(contributions)
 
 
 def _bucket(token: str, dimensions: int) -> tuple[int, float]:
@@ -309,11 +392,14 @@ def build_embedder() -> EmbedderPort | None:
     ``CONTEXT_ENGINE_EMBEDDER``:
       - unset with no setup config / ``local`` / ``hashing`` → :class:`HashingEmbedder`
       - ``sentence-transformers`` → all-MiniLM-L6-v2 by default
-      - ``auto`` → sentence-transformers when installed, otherwise hashing
+      - ``auto`` → the sentence-transformers model when ONNX Runtime or
+        sentence-transformers is installed, otherwise hashing
       - ``none`` / ``off`` / ``lexical`` → ``None`` (labeled lexical fallback)
 
     ``CONTEXT_ENGINE_EMBEDDING_MODEL`` overrides the SentenceTransformer model
-    name when the sentence-transformers embedder is selected.
+    name when the sentence-transformers embedder is selected, and
+    ``CONTEXT_ENGINE_EMBEDDING_RUNTIME`` (``auto`` / ``onnx`` / ``torch``) what
+    runs it.
     """
     choice = normalize_embedding_mode(configured_embedder_choice() or "local")
     if choice in DISABLED_EMBEDDER_ALIASES:
@@ -321,14 +407,14 @@ def build_embedder() -> EmbedderPort | None:
     if choice in HASHING_EMBEDDER_ALIASES:
         return HashingEmbedder()
     if choice in AUTO_SENTENCE_TRANSFORMER_ALIASES:
-        if _sentence_transformers_installed():
+        if _semantic_runtime_installed():
             return _sentence_transformer_embedder()
         return HashingEmbedder()
     if choice in EXPLICIT_SENTENCE_TRANSFORMER_ALIASES:
-        if not _sentence_transformers_installed():
+        if not _semantic_runtime_installed():
             logger.warning(
-                "sentence-transformers is not installed; using local hashing "
-                "embedder — %s",
+                "nothing installed can run a sentence-transformers model; using "
+                "local hashing embedder — %s",
                 SEMANTIC_EMBEDDINGS_INSTALL_HINT,
             )
             return HashingEmbedder()
@@ -390,11 +476,28 @@ def default_sentence_transformer_cache(*, include_env: bool = True) -> str:
     return str(_default_home() / "models" / "sentence-transformers")
 
 
+#: Env choice of what runs the sentence-transformers model: ``auto`` (default),
+#: ``onnx`` or ``torch``.
+EMBEDDING_RUNTIME_ENV = "CONTEXT_ENGINE_EMBEDDING_RUNTIME"
+_EMBEDDING_RUNTIMES = frozenset({"auto", "onnx", "torch"})
+
+
 def _sentence_transformer_embedder() -> SentenceTransformerEmbedder:
+    runtime = (os.getenv(EMBEDDING_RUNTIME_ENV) or "").strip().lower()
     return SentenceTransformerEmbedder(
         model_name=configured_embedding_model(),
         cache_folder=default_sentence_transformer_cache(),
+        runtime=runtime if runtime in _EMBEDDING_RUNTIMES else "auto",
     )
+
+
+def _semantic_runtime_installed() -> bool:
+    """Whether something here can run a sentence-transformers model.
+
+    Either runtime counts: the ``embeddings`` extra installs ONNX Runtime and
+    not sentence-transformers.
+    """
+    return onnx_runtime_installed() or _sentence_transformers_installed()
 
 
 def _sentence_transformers_installed() -> bool:
@@ -437,6 +540,7 @@ def _default_home() -> Path:
 __all__ = [
     "DEFAULT_SENTENCE_TRANSFORMER_MODEL",
     "EMBEDDING_CACHE_ENV",
+    "EMBEDDING_RUNTIME_ENV",
     "HashingEmbedder",
     "SEMANTIC_EMBEDDER_ALIASES",
     "SentenceTransformerEmbedder",
