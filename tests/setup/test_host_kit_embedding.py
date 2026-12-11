@@ -237,6 +237,28 @@ async def test_an_authenticator_failure_log_names_the_request(
 
 
 @pytest.mark.anyio
+async def test_a_request_id_cannot_forge_a_log_line(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.ERROR, logger="potpie.runtime.endpoint")
+    host = ReferenceHost.build(tmp_path)
+    host.endpoint._authenticator = _BrokenAuthenticator()
+
+    await host.post(
+        {
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": "evil\nERROR forged entry\r\u2028",
+        }
+    )
+
+    (logged,) = [r.getMessage() for r in caplog.records]
+    first_line = logged.split("\n", 1)[0]
+    assert first_line == (
+        "the daemon authenticator failed (request evil\\nERROR forged entry\\r\\u2028)"
+    )
+
+
+@pytest.mark.anyio
 async def test_a_contract_test_confirms_a_destructive_operation(
     tmp_path: Path,
 ) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import re
 import traceback
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
@@ -126,6 +127,9 @@ from potpie_context_engine.requests import (
 )
 
 
+_CONTROL_CHARS = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
 class RedactedTracebacks(logging.Filter):
     """Mask credentials in a record's message and traceback.
 
@@ -135,6 +139,15 @@ class RedactedTracebacks(logging.Filter):
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            # Arguments such as a request id come from callers; escaping their
+            # control characters keeps one record on one log line.
+            record.args = tuple(
+                _CONTROL_CHARS.sub(lambda m: repr(m.group())[1:-1], arg)
+                if isinstance(arg, str)
+                else arg
+                for arg in record.args
+            )
         text = record.getMessage()
         if record.exc_info:
             text += "\n" + "".join(traceback.format_exception(*record.exc_info))
