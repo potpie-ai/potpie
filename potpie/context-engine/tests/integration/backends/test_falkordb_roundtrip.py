@@ -494,12 +494,16 @@ def test_source_ref_filters_accept_legacy_scalars(shared_graph, fact_query) -> N
     reader = FalkorDBClaimQueryStore(
         settings, graph=shared_graph, embedder=_FakeEmbedder()
     )
-    if fact_query:
-        # Do not let the adapter's lexical fallback mask a broken vector filter.
-        def no_fallback(_params):
-            raise AssertionError("vector query unexpectedly fell back to lexical")
+    # The lexical read returns the same claims, so a broken vector filter
+    # would pass unseen: check what the vector query itself returned.
+    ranked: list[list] = []
+    vector = reader._find_claims_vector
 
-        reader._find_claims_lexical = no_fallback
+    def recording(*args, **kwargs):
+        ranked.append(vector(*args, **kwargs))
+        return ranked[-1]
+
+    reader._find_claims_vector = recording
     for refs, expected in [
         (("ref:a",), {"scalar"}),
         (("ref:c",), {"array"}),
@@ -516,6 +520,8 @@ def test_source_ref_filters_accept_legacy_scalars(shared_graph, fact_query) -> N
             )
         )
         assert {row.claim_key for row in rows} == expected
+        if fact_query:
+            assert {row.claim_key for row in ranked.pop()} == expected
         if "scalar" in expected:
             assert next(
                 row for row in rows if row.claim_key == "scalar"

@@ -60,8 +60,10 @@ from potpie_context_engine.adapters.outbound.graph.cypher import (
 )
 from potpie_context_engine.adapters.outbound.graph.writer_port import GraphWriterPort
 from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
+    NO_GRAPH,
     FalkorDBGraphProvider,
     ensure_pot_indexes,
+    read_query,
 )
 from potpie_context_engine.adapters.outbound.graph.falkordb_native import (
     validate_falkordb_lite_binaries,
@@ -694,8 +696,14 @@ class FalkorDBGraphWriter(GraphWriterPort):
     async def _with_driver(
         self, pot_id: str, fn: Callable[[Any], Coroutine[Any, Any, _T]]
     ) -> _T:
-        driver = _FalkorAsyncDriver(self._get_graph(pot_id))
-        return await fn(driver)
+        # Opening a pot can copy it out of the shared graph and create its
+        # indexes, which must not stall the event loop.
+        graph = (
+            self._graph
+            if self._graph is not None
+            else await asyncio.to_thread(self._get_graph, pot_id)
+        )
+        return await fn(_FalkorAsyncDriver(graph))
 
     async def ensure_indexes(self) -> bool:
         if not self.enabled:
@@ -712,6 +720,12 @@ class FalkorDBGraphWriter(GraphWriterPort):
         if self._graph_provider is None:
             self._graph_provider = FalkorDBGraphProvider(self._settings)
         provider = self._graph_provider
+        if not isinstance(provider, FalkorDBGraphProvider):
+            # A plain callable opens a pot's graph but cannot list the pots.
+            raise TypeError(
+                "provisioning indexes every pot, so it needs a FalkorDBGraphProvider "
+                f"or an injected graph, not {type(provider).__name__}"
+            )
         for pot_id in provider.pot_ids(include_shared=True):
             ensure_pot_indexes(
                 provider(pot_id),
@@ -741,12 +755,16 @@ class FalkorDBGraphWriter(GraphWriterPort):
             return []
         cypher, params = query
 
-        async def read(driver: Any) -> list[ClaimRow]:
-            async with driver.session() as session:
-                result = await session.run(cypher, **params)
-                return [row_from_record(record) async for record in result]
+        def read() -> list[ClaimRow]:
+            # A read: a pot nobody has written gets no graph or indexes from it.
+            result = read_query(
+                self._get_graph(pot_id, for_write=False), cypher, params
+            )
+            if result is NO_GRAPH:
+                return []
+            return [row_from_record(record) for record in _records_from_result(result)]
 
-        return await self._with_driver(pot_id, read)
+        return await asyncio.to_thread(read)
 
     async def upsert_entities(
         self, pot_id: str, items: list[EntityUpsert], provenance: ProvenanceRef

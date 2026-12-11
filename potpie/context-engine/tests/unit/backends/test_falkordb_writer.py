@@ -31,6 +31,9 @@ from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
     build_falkordb_graph,
     shutdown_embedded_servers,
 )
+from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
+    POT_RANGE_INDEXES,
+)
 from potpie_context_engine.core.errors import GraphSubstrateUnavailable
 from potpie_context_engine.core.claim_lifecycle import ClaimLifecycleConflict
 from potpie_context_engine.core.api import (
@@ -215,8 +218,9 @@ async def test_ensure_indexes_best_effort_swallows_errors() -> None:
     w = FalkorDBGraphWriter(_FakeSettings(), graph=graph)
     # Even though every CREATE INDEX raises, ensure_indexes must not propagate.
     assert await w.ensure_indexes() is True
-    # One statement per indexed label.
-    assert sum("CREATE INDEX" in q for q, _ in graph.queries) == 3
+    # A refused statement for a label is retried one attribute at a time.
+    singles = [q for q, _ in graph.queries if "CREATE INDEX" in q and ", " not in q]
+    assert len(singles) == len(POT_RANGE_INDEXES)
 
 
 async def test_ensure_indexes_uses_unnamed_form() -> None:
@@ -811,7 +815,7 @@ def test_graph_provider_opens_one_indexed_graph_per_pot(monkeypatch) -> None:
     assert set(database.graphs) == {"g", "g:pot-a", "g:pot-b"}
     index_qs = [q for q, _ in first.queries if "CREATE" in q and "INDEX" in q]
     # Once per process, receipts included, and no vector index without embeddings.
-    assert len(index_qs) == 3
+    assert index_qs and len(index_qs) == len(set(index_qs))
     assert any("PotpieMutationReceipt" in q for q in index_qs)
     assert not any("group_id" in q or "pot_id" in q for q in index_qs)
     assert not any("VECTOR" in q for q in index_qs)

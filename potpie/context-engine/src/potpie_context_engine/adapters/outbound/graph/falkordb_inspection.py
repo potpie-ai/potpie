@@ -570,7 +570,13 @@ class FalkorDBInspection:
         # The graph returns the entities in its own order; a path has one.
         found = {node.key: node for node in self._hydrate_nodes(pot_id, keys, allowed)}
         nodes = tuple(found[key] for key in keys if key in found)
-        return GraphSlice(pot_id=pot_id, nodes=nodes, edges=edges, truncated=truncated)
+        # Without the limit a hop the server cut short can hide a shorter path.
+        return GraphSlice(
+            pot_id=pot_id,
+            nodes=nodes,
+            edges=edges,
+            truncated=truncated or not limit_known,
+        )
 
 
 __all__ = ["FalkorDBInspection"]

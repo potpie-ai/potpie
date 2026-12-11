@@ -1,5 +1,6 @@
 """One FalkorDB graph per pot, on an isolated server and on Lite."""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import os
 import uuid
@@ -173,16 +174,17 @@ def test_an_index_a_busy_server_refused_is_created_by_the_next_write(
 ):
     backend = pots_backend(database, base)
     graph = backend.graph_provider("pot-a")
-    run, refused = graph.query, []
+    run, refused, busy = graph.query, [], [True]
 
-    def busy_once(statement, *args, **kwargs):
-        if "CREATE INDEX" in statement and "RELATES_TO" in statement and not refused:
+    def busy_during_first_write(statement, *args, **kwargs):
+        if busy[0] and "RELATES_TO" in statement and "x.record_id" in statement:
             refused.append(statement)
             raise ResponseError("Max pending queries exceeded")
         return run(statement, *args, **kwargs)
 
-    monkeypatch.setattr(graph, "query", busy_once)
+    monkeypatch.setattr(graph, "query", busy_during_first_write)
     write(backend, "pot-a", dependency("service:db"), "a1")
+    busy[0] = False
     assert refused
     assert ("RELATIONSHIP", "RELATES_TO", "record_id") not in existing_indexes(graph)
 
@@ -216,7 +218,35 @@ def test_reading_a_pot_nobody_wrote_creates_no_graph(database, base):
         )
     )
     assert profiled.items == ()
+    # The history read a mutation makes before it writes.
+    assert (
+        asyncio.run(
+            backend.writer.claim_rows(
+                "never-written", history_scopes=[("service:web", "DEPENDS_ON")]
+            )
+        )
+        == []
+    )
     assert backend.graph_provider.pot_ids() == []
+
+
+def test_indexes_missing_from_a_cut_short_catalog_are_still_created(
+    database, base, monkeypatch
+):
+    graph = database.select_graph(f"{base}:indexes")
+    graph.query("CREATE INDEX FOR (x:Entity) ON (x.entity_key)")
+    present = falkordb_pots.existing_indexes(graph)
+    # A catalog cut short by RESULTSET_SIZE omits the index that exists.
+    monkeypatch.setattr(falkordb_pots, "existing_indexes", lambda _graph: set())
+
+    ranged, _ = falkordb_pots.ensure_pot_indexes(graph)
+
+    monkeypatch.undo()
+    assert ranged
+    assert falkordb_pots.existing_indexes(graph) == {
+        *present,
+        *falkordb_pots.POT_RANGE_INDEXES,
+    }
 
 
 def test_a_pot_gets_its_vector_index_once_it_holds_enough_claims(
@@ -306,7 +336,8 @@ def test_writers_to_one_pot_all_land_without_losing_an_update(database, base):
 
 def test_a_pot_in_the_shared_graph_is_copied_to_its_own_on_first_use(database, base):
     old = shared_backend(database, base, embedder=Embedder())
-    old.provision()
+    # A plain callable cannot list the pots provisioning would index.
+    assert "FalkorDBGraphProvider" in old.provision().detail
     first = write(old, "pot-a", dependency("service:db"), "a1")
     old.journal.activate(pot_id="pot-a", rollback_enabled=True)
     write(old, "pot-a", dependency("service:db", summary="changed"), "a2")
@@ -455,7 +486,7 @@ def test_a_path_search_cut_short_by_the_server_says_so(tmp_path):
         ).truncated
 
         # A limit that cannot be read leaves "no path" possibly incomplete.
-        database.connection.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 0)
+        database.connection.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", -1)
         client, run = database.connection, database.connection.execute_command
 
         def no_config(*args, **kwargs):
@@ -468,6 +499,11 @@ def test_a_path_search_cut_short_by_the_server_says_so(tmp_path):
             assert backend.inspection.path(
                 pot_id="pot", from_key="service:web", to_key="service:alone"
             ).truncated
+            # A path found that way may not be the shortest.
+            direct = backend.inspection.path(
+                pot_id="pot", from_key="service:web", to_key="service:0"
+            )
+            assert direct.edges and direct.truncated
         finally:
             del client.execute_command
 
@@ -482,8 +518,11 @@ def test_a_ranked_read_keeps_a_text_match_stored_without_a_vector(database, base
         ClaimQueryFilter(pot_id="pot", fact_query="service:cache", limit=5)
     )
 
-    # The vector ranking alone finds only service:db.
-    assert sorted(row.object_key for row in found) == ["service:cache", "service:db"]
+    # The vector ranking finds only service:db, at similarity 0 (the lexical
+    # read would score it above 0), and the text match ranks above it.
+    assert [row.object_key for row in found] == ["service:cache", "service:db"]
+    assert found[1].properties["semantic_similarity"] == 0.0
+    assert found[0].properties["semantic_similarity"] > 0
 
 
 def test_a_write_is_refused_when_the_result_limit_cannot_be_read(tmp_path, monkeypatch):

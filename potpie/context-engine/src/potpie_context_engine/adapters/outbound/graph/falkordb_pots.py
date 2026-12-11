@@ -182,9 +182,18 @@ def ensure_pot_indexes(
             missing.setdefault((kind, label), []).append(attribute)
     ranged = True
     for (kind, label), attributes in missing.items():
-        # FalkorDB refuses a statement naming an attribute that is already
-        # indexed, so each statement names only missing ones.
-        ranged &= create_index(graph, _index_statement(kind, label, attributes))
+        if len(attributes) > 1:
+            try:
+                graph.query(_index_statement(kind, label, attributes))
+                continue
+            except Exception:  # noqa: BLE001 - retried one attribute at a time
+                # FalkorDB refuses a statement naming an attribute that is
+                # already indexed, which a catalog cut short by RESULTSET_SIZE
+                # can list as missing; alone, each one says whether it is in
+                # place.
+                pass
+        for attribute in attributes:
+            ranged &= create_index(graph, _index_statement(kind, label, [attribute]))
     vector = _VECTOR_INDEX in present
     if (
         not vector

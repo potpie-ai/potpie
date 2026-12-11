@@ -24,6 +24,7 @@ labeled lexical scorer so local/dev profiles still return useful rows.
 
 from __future__ import annotations
 
+import heapq
 import threading
 import time
 from collections import OrderedDict
@@ -48,6 +49,7 @@ from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import 
     FIND_CLAIMS_CYPHER,
     allowed_params,
     claim_matches_post_filter,
+    embedding_score,
     row_from_record,
     stamp_scored_rows,
     stamp_similarity,
@@ -307,7 +309,12 @@ class FalkorDBClaimQueryStore:
                 except Exception:  # noqa: BLE001 - the vector hits still stand
                     annotate(fallback_reason="text_match_error")
                     extra = []
-                return rows + extra
+                # One page ordered by similarity, as the filter promises.
+                return sorted(
+                    rows + extra,
+                    key=lambda row: row.properties["semantic_similarity"],
+                    reverse=True,
+                )
 
         limit = (
             filter_.limit if filter_.limit is not None and filter_.limit > 0 else None
@@ -345,17 +352,22 @@ class FalkorDBClaimQueryStore:
         """
         assert filter_.fact_query is not None
         seen = {row.record_id or row.claim_key for row in ranked}
-        rows = stamp_similarity(
-            (
-                row
-                for _, row in self._fetch(filter_, query_time=query_time, limit=None)
-                if (row.record_id or row.claim_key) not in seen
-            ),
-            filter_.fact_query,
+        # Scores every candidate, as the lexical read does, but stamps only
+        # the few that fill the page.
+        scored = (
+            (embedding_score(row.fact, filter_.fact_query), row)
+            for _, row in self._fetch(filter_, query_time=query_time, limit=None)
+            if (row.record_id or row.claim_key) not in seen
         )
-        matches = [row for row in rows if row.properties["semantic_similarity"] > 0]
-        annotate(text_matches=len(matches[:slots]))
-        return matches[:slots]
+        matches = stamp_scored_rows(
+            heapq.nlargest(
+                slots,
+                (pair for pair in scored if pair[0] > 0),
+                key=lambda pair: pair[0],
+            )
+        )
+        annotate(text_matches=len(matches))
+        return matches
 
     def _fetch(
         self,
