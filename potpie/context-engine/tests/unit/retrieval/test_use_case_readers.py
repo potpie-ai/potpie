@@ -1325,6 +1325,7 @@ def test_decisions_reader_ranks_claims_backed_by_more_sources_and_confidence() -
         predicate="DECIDED",
         subject_key="decision:a-single-source",
         object_key="service:ledger",
+        claim_key="claim:single-source",
     )
     store.add(single)
     store.add(
