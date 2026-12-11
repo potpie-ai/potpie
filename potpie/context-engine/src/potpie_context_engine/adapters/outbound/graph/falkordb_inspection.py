@@ -24,6 +24,7 @@ from potpie_context_engine.core.ports.claim_query import (
     AllowedSources,
     ClaimQueryFilter,
     ClaimQueryPort,
+    ClaimRow,
 )
 from potpie_context_engine.core.ports.graph.inspection import (
     MAX_INSPECTION_DEPTH as _MAX_DEPTH,
@@ -83,6 +84,11 @@ ORDER BY a.entity_key, b.entity_key, r.name, r.claim_key, coalesce(r.record_id, 
 SKIP $skip
 LIMIT $limit
 """
+
+# Fewest rows one paged edge read asks for, and most claims whose ends one
+# node load covers.
+_MIN_PAGE = 500
+_HYDRATE_BATCH = 500
 
 _HYDRATE_CYPHER = """
 MATCH (e:Entity {group_id: $gid})
@@ -293,6 +299,9 @@ class FalkorDBInspection:
         Validity compares parsed instants after the query, so a page can hold
         fewer current edges than it read; the next page fills the gap.
         """
+        # Rows rejected after the query still cost a round trip each page,
+        # so a small limit never means tiny pages.
+        page = max(page, _MIN_PAGE)
         skip = 0
         while True:
             recs = self._query(
@@ -376,31 +385,16 @@ class FalkorDBInspection:
             if filter_.limit is not None and filter_.limit >= 0
             else _MAX_EDGES
         )
-        # Claims with a hidden or retired end are dropped after the query, so
-        # ask for more until enough claims have both ends shown or the store
-        # has no more.
+        # Claims with a hidden or retired end are dropped after the query.
+        # When too many are dropped, read the rest once rather than in
+        # growing rounds: the store may scan every claim on each call.
         probe = requested_limit + 1
-        while True:
-            found = self._claim_query.find_claims(replace(filter_, limit=probe))
-            hydrated = {
-                node.key: node
-                for node in self._hydrate_nodes(
-                    pot_id,
-                    sorted(
-                        {k for row in found for k in (row.subject_key, row.object_key)}
-                    ),
-                    filter_.allowed,
-                    include_retired=filter_.include_retired,
-                )
-            }
-            rows = [
-                row
-                for row in found
-                if {row.subject_key, row.object_key} <= hydrated.keys()
-            ]
-            if len(rows) > requested_limit or len(found) < probe:
-                break
-            probe *= 4
+        found = self._claim_query.find_claims(replace(filter_, limit=probe))
+        hydrated: dict[str, GraphNode] = {}
+        rows = self._shown_claims(pot_id, filter_, found, hydrated, want=probe)
+        if len(rows) < probe and len(found) >= probe:
+            found = self._claim_query.find_claims(replace(filter_, limit=None))
+            rows = self._shown_claims(pot_id, filter_, found, hydrated, want=probe)
         truncated = len(rows) > requested_limit
         rows = rows[:requested_limit]
         # Keep each claim with both its ends, within the node cap.
@@ -428,6 +422,41 @@ class FalkorDBInspection:
             ),
             truncated=truncated,
         )
+
+    def _shown_claims(
+        self,
+        pot_id: str,
+        filter_: ClaimQueryFilter,
+        claims: list[ClaimRow],
+        hydrated: dict[str, GraphNode],
+        *,
+        want: int,
+    ) -> list[ClaimRow]:
+        """The first ``want`` claims whose ends both load, loading in batches.
+
+        ``hydrated`` collects the loaded nodes, shared across calls.
+        """
+        tried: set[str] = set(hydrated)
+        shown: list[ClaimRow] = []
+        for start in range(0, len(claims), _HYDRATE_BATCH):
+            batch = claims[start : start + _HYDRATE_BATCH]
+            keys = {k for row in batch for k in (row.subject_key, row.object_key)}
+            for node in self._hydrate_nodes(
+                pot_id,
+                sorted(keys - tried),
+                filter_.allowed,
+                include_retired=filter_.include_retired,
+            ):
+                hydrated[node.key] = node
+            tried |= keys
+            shown.extend(
+                row
+                for row in batch
+                if row.subject_key in hydrated and row.object_key in hydrated
+            )
+            if len(shown) >= want:
+                return shown[:want]
+        return shown
 
     @staticmethod
     def _requires_filtered_slice(filter_: ClaimQueryFilter) -> bool:

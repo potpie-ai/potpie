@@ -353,3 +353,65 @@ def test_neighborhood_drops_edges_whose_ends_vanished_before_loading() -> None:
     sl = insp.neighborhood(pot_id=POT, entity_key="repo:x", depth=1)
 
     assert sl.nodes == () and sl.edges == ()
+
+
+def test_small_limits_still_read_edges_in_large_pages() -> None:
+    expired = {"valid_until": "2000-01-01T00:00:00+00:00"}
+
+    class _ManyExpired(_FakeGraph):
+        def query(self, cypher, params=None):
+            if "a.entity_key AS source" in cypher:
+                self.queries.append(cypher)
+                rows = [["a", f"b{i}", "LINKS", expired] for i in range(2000)]
+                page = rows[params["skip"] : params["skip"] + params["limit"]]
+                return _FakeResult(["source", "target", "predicate", "props"], page)
+            return super().query(cypher, params)
+
+    graph = _ManyExpired()
+    insp = FalkorDBInspection(settings=object(), graph=graph)
+
+    sl = insp.slice(pot_id=POT, filter_=ClaimQueryFilter(pot_id=POT, limit=0))
+
+    assert sl.edges == ()
+    # 2000 rejected rows take five pages, not one query each.
+    assert sum("$skip" in q for q in graph.queries) == 5
+
+
+def test_filtered_slice_refills_with_at_most_one_more_read() -> None:
+    class _MostlyHidden:
+        def __init__(self) -> None:
+            self.limits: list[int | None] = []
+
+        def find_claims(self, filter_: ClaimQueryFilter) -> list[ClaimRow]:
+            self.limits.append(filter_.limit)
+            rows = [
+                ClaimRow(
+                    pot_id=POT,
+                    predicate="LINKS",
+                    subject_key="a",
+                    object_key=f"hidden{i}" if i < 5000 else "b",
+                    claim_key=str(i),
+                )
+                for i in range(5001)
+            ]
+            return rows[: filter_.limit]
+
+    class _HidesMost(_FakeGraph):
+        def query(self, cypher, params=None):
+            if params and "keys" in params:
+                params = {
+                    **params,
+                    "keys": [k for k in params["keys"] if not k.startswith("hidden")],
+                }
+            return super().query(cypher, params)
+
+    claims = _MostlyHidden()
+    insp = FalkorDBInspection(settings=object(), graph=_HidesMost(), claim_query=claims)
+
+    sl = insp.slice(
+        pot_id=POT,
+        filter_=ClaimQueryFilter(pot_id=POT, environment_in=("prod",), limit=1),
+    )
+
+    assert [(e.from_key, e.to_key) for e in sl.edges] == [("a", "b")]
+    assert claims.limits == [2, None]
