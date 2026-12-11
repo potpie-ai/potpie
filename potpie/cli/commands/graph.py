@@ -1852,7 +1852,7 @@ def graph_bulk_apply(
         )
         client = get_engine_client(pot)
         ok = True
-        from potpie.cli.commit_recovery import commit_with_recovery
+        from potpie.cli.commit_recovery import commit_with_recovery, outcome_unknown
 
         # A resume script reads this file, so it exists before the first
         # engine call and is rewritten after every chunk, including one the
@@ -1930,6 +1930,9 @@ def graph_bulk_apply(
                 continue
 
             quoted_plan = shlex.quote(proposal.plan_id)
+            history_command = (
+                f"potpie --json graph history --plan {quoted_plan} --pot {quoted_pot}"
+            )
             try:
                 commit = commit_with_recovery(
                     client,
@@ -1937,10 +1940,7 @@ def graph_bulk_apply(
                     pot_id=pot_id,
                     approved_by=approved_by,
                     verify=verify,
-                    history_command=(
-                        f"potpie --json graph history --plan {quoted_plan} "
-                        f"--pot {quoted_pot}"
-                    ),
+                    history_command=history_command,
                     retry_command=(
                         f"potpie --json graph commit {quoted_plan} --verify "
                         f"--pot {quoted_pot}"
@@ -1949,7 +1949,17 @@ def graph_bulk_apply(
                 )
             except EngineClientError as exc:
                 ok = False
-                _bulk_record_engine_error(run, entry, exc, status="commit_failed")
+                if outcome_unknown(exc.error):
+                    # The chunk may have landed. Say so, and name the read that
+                    # settles it, so a resume does not apply it a second time.
+                    _bulk_record_engine_error(
+                        run, entry, exc, status="commit_outcome_unknown"
+                    )
+                    entry["outcome_unknown"] = True
+                    entry["history_command"] = history_command
+                    run["issues"][-1]["code"] = "commit_outcome_unknown"
+                else:
+                    _bulk_record_engine_error(run, entry, exc, status="commit_failed")
                 _write_bulk_manifest(manifest, run)
                 if not continue_on_error:
                     break
@@ -1992,10 +2002,29 @@ def graph_bulk_apply(
         run["status"] = _bulk_run_status(run, dry_run=dry_run, ok=ok)
         _write_bulk_manifest(manifest, run)
         if verify:
-            status = run_engine_operation(
-                client.data_plane_status(EngineDataPlaneStatusRequest())
-            )
-            run["verification"] = _data_plane_status_payload(status)
+            try:
+                status = run_engine_operation(
+                    client.data_plane_status(EngineDataPlaneStatusRequest())
+                )
+                run["verification"] = _data_plane_status_payload(status)
+            except EngineClientError as exc:
+                # The committed counts stand; the run is not verified.
+                ok = False
+                code = str(getattr(exc.error, "code", "context_operation_failed"))
+                run["verification"] = {
+                    "ok": False,
+                    "status": "unavailable",
+                    "error": {"code": code, "message": str(exc)},
+                }
+                run["issues"].append(
+                    {
+                        "code": "verification_unavailable",
+                        "message": f"graph data-plane status failed: {exc}",
+                        "severity": "error",
+                    }
+                )
+                run["ok"] = ok
+                run["status"] = _bulk_run_status(run, dry_run=dry_run, ok=ok)
 
         _write_bulk_manifest(manifest, run)
         _emit_graph_result(
@@ -3264,6 +3293,12 @@ def _bulk_next_action(run: Mapping[str, Any]) -> str | None:
         if run.get("dry_run"):
             return "Rerun without --dry-run to commit the proposed chunks."
         return None
+    for chunk in run.get("chunks") or ():
+        if isinstance(chunk, Mapping) and chunk.get("outcome_unknown"):
+            return (
+                f"Chunk {chunk.get('index')} may already be applied: check with "
+                f"'{chunk.get('history_command')}' before rerunning with --start-chunk."
+            )
     for issue in run.get("issues") or ():
         if isinstance(issue, Mapping) and issue.get("code") == "approval_required":
             return "Review the chunk plan, then rerun with --approved-by when policy allows."
