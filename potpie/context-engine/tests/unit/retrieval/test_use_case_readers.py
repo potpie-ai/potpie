@@ -1372,6 +1372,25 @@ def test_decisions_reader_query_drops_far_rows_and_reports_coverage_by_match() -
     assert response.meta["best_similarity"] > 0.5
 
 
+def test_decisions_reader_does_not_report_a_filler_word_overlap_as_complete() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="DECIDED",
+            subject_key="decision:tooltip",
+            object_key="service:web",
+            fact="the tooltip uses blue lettering",
+        )
+    )
+    reader = DecisionsReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(
+        ReadRequest(pot_id="pot-1", query="does the payment endpoint allow retries")
+    )
+
+    assert response.coverage_status != "complete"
+
+
 def test_new_use_case_readers_owners_reader_returns_owner_and_team_context() -> None:
     store = InMemoryClaimQueryStore()
     store.add(

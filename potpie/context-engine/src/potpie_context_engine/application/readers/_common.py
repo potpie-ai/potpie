@@ -428,7 +428,12 @@ def best_similarity(rows: Iterable[ClaimRow]) -> float | None:
     return max(scores) if scores else None
 
 
-def coverage_status_for(*, items: Iterable[RankedItem], req: ReadRequest) -> str:
+def coverage_status_for(
+    *,
+    items: Iterable[RankedItem],
+    req: ReadRequest,
+    match_mode: str | None = None,
+) -> str:
     """Coverage label for a reader's final items.
 
     Without a query this is :func:`coverage_status_from_count`. With one,
@@ -437,6 +442,10 @@ def coverage_status_for(*, items: Iterable[RankedItem], req: ReadRequest) -> str
     not. It is ``complete`` when a kept row matched the query by similarity
     (at the caller's ``query_threshold``, if set), ``sparse`` when rows came
     back but none was measured as a match.
+
+    When the store scored by word overlap (``match_mode == "lexical"``), a
+    match must also share a content word with the query: sharing only "the"
+    earns a score but answers nothing.
     """
     found = list(items)
     if not (req.query and req.query.strip()):
@@ -448,12 +457,41 @@ def coverage_status_for(*, items: Iterable[RankedItem], req: ReadRequest) -> str
         if req.query_threshold is not None
         else RELEVANCE_FLOOR_MINIMUM
     )
+    query_words = _content_words(req.query) if match_mode == "lexical" else set()
     matched = any(
         item.candidate.semantic_similarity is not None
         and item.candidate.semantic_similarity >= floor
+        and (
+            not query_words
+            or query_words & _content_words(str(item.candidate.payload.get("fact")))
+        )
         for item in found
     )
     return "complete" if matched else "sparse"
+
+
+# Closed-class words that carry no topic, the same set the resource index
+# leaves out of its search terms.
+_FILLER_WORDS = frozenset(
+    """
+    a an the this that these those
+    i we you he she it they them us me my our your its their
+    is am are was were be been being do does did doing done
+    have has had having will would shall should can could may might must
+    of in on at to from by for with without into onto over under about as
+    and or but if then than so because while during before after
+    what when where which who whom whose why how
+    there here any some each every
+    """.split()
+)
+
+
+def _content_words(text: str) -> set[str]:
+    return {
+        word
+        for word in re.findall(r"\w+", text.casefold())
+        if word not in _FILLER_WORDS
+    }
 
 
 def row_matches_query(

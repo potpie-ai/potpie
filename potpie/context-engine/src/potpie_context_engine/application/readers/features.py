@@ -74,7 +74,11 @@ class FeaturesReader:
         return ReadResponse(
             family=self.family,
             items=tuple(ranked),
-            coverage_status=coverage_status_for(items=ranked, req=req),
+            coverage_status=coverage_status_for(
+                items=ranked,
+                req=req,
+                match_mode=getattr(self.claim_query, "match_mode", None),
+            ),
             meta={
                 "best_similarity": best,
                 "anchor_keys": list(anchor_keys),

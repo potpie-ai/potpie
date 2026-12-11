@@ -184,7 +184,11 @@ class PriorBugsReader:
         return ReadResponse(
             family=self.family,
             items=tuple(ranked),
-            coverage_status=coverage_status_for(items=ranked, req=req),
+            coverage_status=coverage_status_for(
+                items=ranked,
+                req=req,
+                match_mode=getattr(self.claim_query, "match_mode", None),
+            ),
             meta={
                 "best_similarity": best,
                 "ranking_omitted": max(0, len(candidates) - len(ranked)),
