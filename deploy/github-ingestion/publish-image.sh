@@ -46,7 +46,7 @@ lookup_digest() {
 
 build_context() {
     local -a inputs
-    inputs=(deploy/github-ingestion/Dockerfile deploy/github-ingestion/rds-us-east-1-bundle.crt
+    inputs=(deploy/github-ingestion/Dockerfile deploy/github-ingestion/rds-global-bundle.crt
         services/event-ledger/pyproject.toml services/event-ledger/uv.lock services/event-ledger/README.md
         services/event-ledger/LICENSE services/event-ledger/src)
     if [[ -f SOURCE_REVISION ]]; then

@@ -312,13 +312,11 @@ def test_standalone_writer_accepts_ecs_database_secret_formats(monkeypatch, shap
     for name in ("DATABASE_URL", "DATABASE_SECRET_ARN"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("LEDGER_DB_SECRET_ARN", "db")
-    monkeypatch.setenv("PGSSLROOTCERT", "/opt/ledger/rds-us-east-1-bundle.pem")
+    monkeypatch.setenv("PGSSLROOTCERT", "/opt/ledger/rds-global-bundle.pem")
     writer.runtime_dsn.cache_clear()
     try:
         assert writer.runtime_dsn() == dsn
-        assert (
-            writer.os.environ["PGSSLROOTCERT"] == "/opt/ledger/rds-us-east-1-bundle.pem"
-        )
+        assert writer.os.environ["PGSSLROOTCERT"] == "/opt/ledger/rds-global-bundle.pem"
     finally:
         writer.runtime_dsn.cache_clear()
 
