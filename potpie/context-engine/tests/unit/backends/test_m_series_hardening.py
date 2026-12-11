@@ -27,6 +27,15 @@ def test_redacts_authorization_and_pat():
         '{"authorization": "Bearer sk-secret-value"}',
     ):
         assert "sk-secret-value" not in redact_secrets(text)
+    # A quoted value is masked whole, even past commas, semicolons and
+    # escaped quotes, and what follows it survives.
+    for text, secret in (
+        ("{'password': 'hunt,er2'}", "er2"),
+        ("{'password': 'k1;k2;k3'}", "k3"),
+        ('{"token": "q1\\"q2,q3"}', "q3"),
+    ):
+        out = redact_secrets(text + ", 'user': 'alice'")
+        assert secret not in out and "alice" in out
     assert "github_pat_" not in redact_secrets(
         "github_pat_11ABCDEFG0123456789_abcdefghij"
     )

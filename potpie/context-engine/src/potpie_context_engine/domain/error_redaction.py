@@ -25,8 +25,10 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
             r"(?i)\b(authorization|bearer|token|api[_-]?key|secret|"
-            r"password|access[_-]?token)\b[\"']?\s*[:=]\s*[\"']?"
-            r"[^\r\n,;\"'\s][^\r\n,;\"']*"
+            r"password|access[_-]?token)\b[\"']?\s*[:=]\s*"
+            # A quoted value runs to its closing quote, past any delimiter.
+            r"(?:\"(?:[^\"\\\r\n]|\\.)*\"?|'(?:[^'\\\r\n]|\\.)*'?"
+            r"|[^\r\n,;\"'\s][^\r\n,;\"']*)"
         ),
         r"\1=***",
     ),
