@@ -371,6 +371,22 @@ def test_unscored_rows_do_not_outrank_measured_matches() -> None:
     assert scores["neighbour"] <= scores["weak_match"]
 
 
+def test_unscored_neighbour_does_not_borrow_a_strong_match_score() -> None:
+    """A neighbour that wins on every other factor still sorts below a 0.9 hit."""
+    ranked = RankingService().rank(
+        [
+            _make_candidate(
+                key="neighbour", strength="deterministic", scope_overlap=1.0
+            ),
+            _make_candidate(
+                key="strong_match", strength="stated", semantic_similarity=0.9
+            ),
+        ],
+        _ctx(query="retry budget"),
+    )
+    assert ranked[0].candidate.candidate_key == "strong_match"
+
+
 def test_low_confidence_claim_ranks_below_an_unqualified_one() -> None:
     ranked = RankingService().rank(
         [

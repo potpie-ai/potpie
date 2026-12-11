@@ -127,8 +127,8 @@ class Candidate:
     Each per-factor input is optional. When absent, the ranker uses a
     neutral midpoint (0.5) so a missing signal neither helps nor hurts, with
     one exception: a missing ``semantic_similarity`` in a pool where other
-    candidates were measured takes the weakest measured value, since an
-    unmeasured row has shown no relevance at all. Readers are expected to
+    candidates were measured takes the weakest measured value (at most 0.5),
+    since an unmeasured row has shown no relevance at all. Readers are expected to
     populate the factors they can compute deterministically and leave the
     rest unset.
     """
@@ -191,9 +191,10 @@ class RankingService:
             and math.isfinite(c.semantic_similarity)
         ]
         # Rows a reader fetched as neighbours of a match carry no similarity.
-        # The 0.5 midpoint sits above most real matches, so they would outrank
-        # the rows that actually answered; the weakest measured score does not.
-        unscored_similarity = min(measured) if measured else 0.5
+        # They get the weakest measured score, so they never outrank a weak
+        # match, capped at the 0.5 midpoint so a pool of strong matches does
+        # not lend them a strong score either.
+        unscored_similarity = min(min(measured), 0.5) if measured else 0.5
         ranked: list[RankedItem] = []
         for cand in pool:
             breakdown = self._score_one(
