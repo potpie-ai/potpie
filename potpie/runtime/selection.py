@@ -29,7 +29,10 @@ from potpie.runtime.resource_manager import (
     SelectionError,
 )
 from potpie_context_engine import ContextIdentity, Failure, Success
-from potpie_context_engine.core.repository_identity import repo_identity_key
+from potpie_context_engine.core.repository_identity import (
+    repo_identity_key,
+    repo_ref_spellings,
+)
 
 
 class ActorPotCatalog(Protocol):
@@ -105,13 +108,17 @@ class CatalogSelectorResolver:
     ) -> Success[ContextIdentity] | Failure[SelectionError]:
         # A lookup that fails is "cannot say": falling back to the active pot
         # would answer, and write, against a pot the repo may not belong to.
+        # A URL selector (sent when the origin spells out its default port)
+        # also names the ``host:443/o/r`` key older versions stored.
+        keys = repo_ref_spellings(repo) if "://" in repo else (repo,)
+        live_ids = {pot.pot_id for pot in pots if not is_archived(pot)}
         try:
-            default_pot_id = await self._catalog.repo_default_for(actor, repo)
+            for key in keys:
+                default_pot_id = await self._catalog.repo_default_for(actor, key)
+                if default_pot_id and default_pot_id in live_ids:
+                    return Success(ContextIdentity(str(default_pot_id)))
         except Exception:  # noqa: BLE001
             return Failure(_catalog_unavailable())
-        live_ids = {pot.pot_id for pot in pots if not is_archived(pot)}
-        if default_pot_id and default_pot_id in live_ids:
-            return Success(ContextIdentity(str(default_pot_id)))
         try:
             # One repo->pot index read, not one source listing per pot.
             index = tuple(await self._catalog.repo_sources_for(actor))
@@ -124,7 +131,7 @@ class CatalogSelectorResolver:
             if row.pot_id in matches or row.pot_id not in live_ids:
                 continue
             if any(
-                repo_identity_key(ref) == repo
+                repo_identity_key(ref) in keys
                 for ref in (row.name, row.location)
                 if ref
             ):

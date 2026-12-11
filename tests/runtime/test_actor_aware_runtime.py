@@ -232,6 +232,19 @@ async def test_a_known_repo_default_routes_even_when_the_source_index_fails() ->
     assert outcome == Success(ContextIdentity("pot_b"))
 
 
+@pytest.mark.anyio
+async def test_a_url_selector_also_matches_the_older_default_port_spelling() -> None:
+    """``https://host:443`` was stored as ``host:443/o/r`` by older versions."""
+    catalog = _catalog()
+    catalog.defaults[("alice", "github.com:443/acme/tools")] = "pot_b"
+    url = ContextSelector("repository", "https://github.com:443/acme/tools")
+    bare = ContextSelector("repository", "github.com/acme/tools")
+
+    assert await _resolve(catalog, url, ALICE) == Success(ContextIdentity("pot_b"))
+    # The bare key cannot tell which default port it dropped, so no guess.
+    assert await _resolve(catalog, bare, ALICE) == Success(ContextIdentity("pot_a"))
+
+
 # --- the Resource Manager authenticates before it selects ----------------------
 
 

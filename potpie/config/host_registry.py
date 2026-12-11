@@ -389,6 +389,13 @@ def normalize_managed_url(url: str, *, allow_insecure_host: str | None = None) -
     raw = (url or "").strip()
     if not raw:
         raise ValueError("Managed host URL is empty.")
+    if "@" in raw:
+        # Refused without quoting the URL: any part of it may be a password,
+        # and no redaction pattern covers every way to spell one.
+        raise ValueError(
+            "Managed host URL must not contain '@' or credentials; pass the "
+            f"API key with '--token -' or {MANAGED_TOKEN_ENV}."
+        )
     try:
         parts = urlsplit(raw)
     except ValueError as exc:

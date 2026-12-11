@@ -8,6 +8,7 @@ import typer
 
 from potpie.cli.commands._common import (
     EXIT_UNAVAILABLE,
+    repo_keys_from_option,
     confirm_destructive_operation,
     contract,
     current_repo_identity_for_cli,
@@ -553,7 +554,12 @@ def pot_default_clear(repo: str = typer.Option("current", "--repo")) -> None:
     with contract():
         host = get_root_runtime()
         repo_key = _repo_key_from_option(repo)
-        cleared = pot_directory(runtime=host).clear_repo_default(repo=repo_key)
+        directory = pot_directory(runtime=host)
+        # Every spelling, so a binding stored as ``host:443/o/r`` by an older
+        # version is cleared too, not left routing behind a "not set".
+        cleared = False
+        for key in repo_keys_from_option(repo) or (repo_key,):
+            cleared = directory.clear_repo_default(repo=key) or cleared
         emit(
             {"repo": repo_key, "cleared": cleared},
             human=(

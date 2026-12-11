@@ -695,14 +695,17 @@ def test_a_password_in_an_unusable_managed_url_is_not_echoed(home, monkeypatch) 
         "http://user:hunter2@svc.example/x",
         "http://:hunter2@svc.example/x",
         "https://user:hunter2@svc.example",
+        "http://user:hunter2/x@svc.example/x",
+        "http://user:hunter2@tailvalue@svc.example/x",
+        "http://user:hunter2@svc.example:80x/x",
     ):
         monkeypatch.setenv("POTPIE_MANAGED_URL", url)
         monkeypatch.setenv("POTPIE_MANAGED_TOKEN", "")
 
         problem = hosts.managed_endpoint_problem()
 
-        assert problem is not None and "svc.example" in problem
-        assert "hunter2" not in problem
+        assert problem is not None
+        assert "hunter2" not in problem and "tailvalue" not in problem
 
 
 def test_a_usable_environment_override_wins_over_the_file(

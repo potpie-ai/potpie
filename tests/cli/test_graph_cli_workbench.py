@@ -626,3 +626,60 @@ def test_a_default_stored_under_the_origins_older_spelling_still_routes(
     )
 
     assert _common.resolve_pot_scope(None) == ("pot_shop", "repo_default")
+
+
+def test_default_show_and_clear_cover_the_older_spelling(monkeypatch) -> None:
+    """A binding stored as ``host:443/o/r`` is shown and cleared, not hidden."""
+    from types import SimpleNamespace
+
+    from potpie.cli.commands import pots
+    from potpie.cli.main import app
+
+    defaults = {"github.com:443/acme/shop": "pot_shop"}
+
+    def _clear(*, repo):
+        return defaults.pop(repo, None) is not None
+
+    directory = SimpleNamespace(
+        active_pot=lambda: None,
+        list_pots=lambda: [
+            SimpleNamespace(pot_id="pot_shop", name="shop", archived=False)
+        ],
+        repo_default=lambda repo: defaults.get(repo),
+        clear_repo_default=_clear,
+        list_repo_sources=lambda: [],
+        list_sources=lambda pot_id: [],
+    )
+    monkeypatch.setattr(_common, "_directory", lambda host=None: directory)
+    monkeypatch.setattr(pots, "pot_directory", lambda **_k: directory)
+    monkeypatch.setattr(pots, "get_root_runtime", lambda: None)
+    url = "https://github.com:443/acme/shop.git"
+
+    linked = _common.repo_pot_candidates(None, url, include_counts=False)
+    assert linked["default_pot_id"] == "pot_shop"
+
+    result = CliRunner().invoke(
+        app, ["--json", "pot", "default", "clear", "--repo", url]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["cleared"] is True
+    assert defaults == {}
+
+
+def test_the_daemon_selector_keeps_the_scheme_when_an_older_spelling_exists(
+    monkeypatch,
+) -> None:
+    from potpie.cli import repo_location
+
+    monkeypatch.setattr(
+        repo_location,
+        "run_git_probe",
+        lambda *_a, **_k: "https://user:tok@github.com:443/acme/shop.git",
+    )
+
+    selector = _common._context_selector(None)
+
+    assert (selector.kind, selector.value) == (
+        "repository",
+        "https://github.com:443/acme/shop",
+    )

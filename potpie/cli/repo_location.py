@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 from pathlib import Path
+from urllib.parse import urlparse
 
 from potpie_context_engine.core.repository_identity import (
     normalize_repo_ref,
@@ -61,6 +62,18 @@ def current_git_remote_spellings(cwd: Path) -> tuple[str, ...]:
     return repo_ref_spellings(remote) if remote else ()
 
 
+def current_git_remote_locator(cwd: Path) -> str | None:
+    """The ``origin`` URL without credentials, only when it spells out its
+    scheme's default port (so it has an older ``host:port`` spelling)."""
+
+    remote = run_git_probe(["remote", "get-url", "origin"], cwd=cwd, timeout=2)
+    if not remote or len(repo_ref_spellings(remote)) < 2:
+        return None
+    parsed = urlparse(remote.strip())
+    path = parsed.path.strip("/").removesuffix(".git")
+    return f"{parsed.scheme.lower()}://{parsed.hostname}:{parsed.port}/{path}"
+
+
 def document_source_ref(source: Path, parsed_sha256: str | None) -> str | None:
     """Return an origin reference tied to the bytes the native parser read."""
     if parsed_sha256 is None:
@@ -105,6 +118,7 @@ def document_source_ref(source: Path, parsed_sha256: str | None) -> str | None:
 
 __all__ = [
     "current_git_remote",
+    "current_git_remote_locator",
     "current_git_remote_spellings",
     "current_repo_identity",
     "document_source_ref",
