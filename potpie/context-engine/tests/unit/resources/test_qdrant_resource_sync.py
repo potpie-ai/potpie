@@ -1154,3 +1154,28 @@ def test_invalid_service_url_keeps_lexical_search(tmp_path):
     assert not index.capabilities().semantic
     assert index.search(pot_id="p", query="ERR_QUOTA_EXCEEDED").hits
     assert index.status().ready
+
+
+def test_upload_interrupted_after_landing_is_reconciled_on_restart(tmp_path):
+    index = make_index(tmp_path)
+    import_doc(index)
+    remote = index.transport
+    upsert = remote.upsert
+
+    def delete_land_then_stop(collection, points):
+        remote.upsert = upsert
+        index.drop_document(pot_id="p", slug="guide")
+        assert index.drain().remaining == 0
+        upsert(collection, points)
+        # The process stops before it can record the result.
+        index._conn.close()
+
+    remote.upsert = delete_land_then_stop
+    with pytest.raises(sqlite3.ProgrammingError):
+        index.drain()
+    assert len(remote.collections[index.collection]) == 5
+
+    restarted = make_index(tmp_path, remote)
+    assert restarted.pending_count() == 5
+    assert restarted.drain().remaining == 0
+    assert not remote.collections[restarted.collection]
