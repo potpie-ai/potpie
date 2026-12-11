@@ -35,21 +35,22 @@ class LadybugGraphBackend(EmbeddedGraphBackend):
     Each operation opens under the process lock and closes before releasing it.
     This permits independent CLI and daemon processes to share an embedded DB.
 
-    Every committed write bumps a generation counter in the database. The
-    graph as last read is kept with its generation, so a read reloads only
-    when some process has written since, and a write stores only the records
-    that differ from what its transaction read.
+    Every committed write stores a fresh token in the database. The graph as
+    last read is kept with its token, so a read reloads only when some process
+    has written since, and a write stores only the records that differ from
+    what its transaction read. A database an older release wrote last has no
+    token and is always reloaded.
     """
 
     db_path: Path | None = None
     _connection: Any = field(default=None, init=False, repr=False)
     _transaction_open: bool = field(default=False, init=False, repr=False)
     # (generation, encoded payload) exactly as last read from the database.
-    _cached: tuple[int, str] | None = field(default=None, init=False, repr=False)
+    _cached: tuple[str, str] | None = field(default=None, init=False, repr=False)
     # The generation read in the open transaction, and the one the shared
     # store last adopted.
-    _loaded_generation: int | None = field(default=None, init=False, repr=False)
-    _adopted_generation: int | None = field(default=None, init=False, repr=False)
+    _loaded_generation: str | None = field(default=None, init=False, repr=False)
+    _adopted_generation: str | None = field(default=None, init=False, repr=False)
 
     @property
     def profile(self) -> str:
@@ -103,10 +104,17 @@ class LadybugGraphBackend(EmbeddedGraphBackend):
     def _load_state(self):
         try:
             generation = read_generation(self._connection)
-            if self._cached is None or self._cached[0] != generation:
-                self._cached = (generation, encode(read_payload(self._connection)))
+            if (
+                generation is None
+                or self._cached is None
+                or self._cached[0] != generation
+            ):
+                stored = encode(read_payload(self._connection))
+                self._cached = (generation, stored) if generation else None
+            else:
+                stored = self._cached[1]
             # Decoded afresh each time: the operation mutates what it is given.
-            state = self._decode_state(decode(self._cached[1]))
+            state = self._decode_state(decode(stored))
         except MutationPersistenceError:
             raise
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
@@ -117,7 +125,8 @@ class LadybugGraphBackend(EmbeddedGraphBackend):
 
     def _refresh(self) -> None:
         with self._locked_store():
-            if read_generation(self._connection) == self._adopted_generation:
+            generation = read_generation(self._connection)
+            if generation is not None and generation == self._adopted_generation:
                 return
             self._adopt_state(self._transaction_backend(self._load_state()))
 
@@ -140,7 +149,11 @@ class LadybugGraphBackend(EmbeddedGraphBackend):
             ),
         }
         previous = None
-        if self._cached is not None and self._cached[0] == self._loaded_generation:
+        if (
+            self._cached is not None
+            and self._loaded_generation is not None
+            and self._cached[0] == self._loaded_generation
+        ):
             previous = decode(self._cached[1])
         # Whether or not it commits, the database no longer matches the cache.
         self._cached = None

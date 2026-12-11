@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from uuid import uuid4
 
 from potpie_context_engine.core.search_profile import statement
 
@@ -87,7 +88,6 @@ def ensure_schema(conn) -> None:
         "CREATE NODE TABLE IF NOT EXISTS GraphRevision(pot_id STRING PRIMARY KEY, version INT64)",
         "CREATE NODE TABLE IF NOT EXISTS ExecutionReceipt(storage_id STRING PRIMARY KEY, pot_id STRING, mutation_id STRING, payload STRING)",
         "CREATE NODE TABLE IF NOT EXISTS JournalEntry(storage_id STRING PRIMARY KEY, category STRING, pot_id STRING, ordinal INT64, payload STRING)",
-        "CREATE NODE TABLE IF NOT EXISTS GraphGeneration(key STRING PRIMARY KEY, value INT64)",
     ):
         execute(conn, ddl)
     versions = execute(
@@ -181,13 +181,21 @@ _TABLE_KEYS = {
 }
 
 
-def read_generation(conn) -> int:
-    """How many writes this database has committed; reads compare it to skip
-    reloading a graph nothing has changed."""
+#: A write's token lives on an Entity row with no labels or properties, which
+#: every reader skips. Releases before this token rewrote the Entity table on
+#: every write, so their writes erase it and the next reader reloads.
+_GENERATION_ID = "potpie:generation"
+
+
+def read_generation(conn) -> str | None:
+    """The token of the last write, or ``None`` when no current release wrote
+    last and the stored graph must be reloaded."""
     rows = execute(
-        conn, "MATCH (g:GraphGeneration {key: 'graph'}) RETURN g.value AS value"
+        conn,
+        "MATCH (e:Entity {storage_id: $id}) RETURN e.properties AS token",
+        {"id": _GENERATION_ID},
     )
-    return rows[0]["value"] if rows else 0
+    return rows[0]["token"] if rows else None
 
 
 def write_payload(
@@ -262,8 +270,10 @@ def write_payload(
                 create(table, params)
     execute(
         conn,
-        "MERGE (g:GraphGeneration {key: 'graph'}) SET g.value = $value",
-        {"value": read_generation(conn) + 1},
+        "MERGE (e:Entity {storage_id: $id}) SET e.pot_id = '', e.entity_key = '', "
+        "e.labels = [], e.properties = $token, e.labels_present = false, "
+        "e.properties_present = false",
+        {"id": _GENERATION_ID, "token": uuid4().hex},
     )
 
 

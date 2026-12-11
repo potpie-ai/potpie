@@ -79,7 +79,7 @@ def test_reopen_receipt_revision_and_native_graph(tmp_path):
     with reopened._locked_store():
         conn = reopened._connection
         for table, expected in (
-            ("Entity", 2),
+            ("Entity", 3),  # two services and the write token
             ("Claim", 1),
             ("ExecutionReceipt", 1),
             ("GraphRevision", 1),
@@ -134,6 +134,39 @@ def test_a_reader_sees_a_write_from_another_backend_on_the_same_db(tmp_path):
     (claim,) = rows(reader)
     assert claim.invalid_at is not None
     assert reader.mutation.current_version("p") == 2
+
+
+def test_a_write_from_an_older_release_is_not_hidden_by_the_read_cache(tmp_path):
+    backend = LadybugGraphBackend(home=tmp_path)
+    apply(backend, mutation="first")
+    assert len(rows(backend)) == 1  # loaded and cached
+
+    # An older release resets the pot: it rewrites every table and, knowing
+    # nothing of the write token, leaves none behind.
+    older = LadybugGraphBackend(home=tmp_path)
+    with older._locked_store():
+        conn = older._connection
+        payload = ladybug_storage.read_payload(conn)
+        payload["rows"] = []
+        payload["graph_revisions"]["p"] = 2
+        ladybug_storage.write_payload(conn, payload)
+        ladybug_storage.execute(
+            conn,
+            "MATCH (e:Entity {storage_id: $id}) DETACH DELETE e",
+            {"id": ladybug_storage._GENERATION_ID},
+        )
+        ladybug_storage.execute(conn, "COMMIT")
+        older._transaction_open = False
+
+    assert rows(backend) == []
+    assert backend.mutation.current_version("p") == 2
+    apply(
+        backend,
+        mutation="after-reset",
+        plan=MutationBatch(entity_upserts=[EntityUpsert("service:api", ("Service",))]),
+    )
+    assert rows(LadybugGraphBackend(home=tmp_path)) == []
+    assert backend.mutation.current_version("p") == 3
 
 
 def _stored(path):
