@@ -169,11 +169,12 @@ def _edge_filters(filter_: ClaimQueryFilter, params: dict[str, Any]) -> list[str
         ("mutation_ids", filter_.mutation_id_in, "r.mutation_id IN $mutation_ids"),
         (
             "source_refs",
-            filter_.source_ref_in,
+            # Matched ignoring case and surrounding whitespace on both sides.
+            [ref.strip().lower() for ref in filter_.source_ref_in if ref.strip()],
             # Concatenating with [] wraps a legacy scalar source_refs as one
             # element before any().
-            "(r.source_ref IN $source_refs OR any(ref IN [] + "
-            "coalesce(r.source_refs, []) WHERE ref IN $source_refs))",
+            "(toLower(trim(r.source_ref)) IN $source_refs OR any(ref IN [] + "
+            "coalesce(r.source_refs, []) WHERE toLower(trim(ref)) IN $source_refs))",
         ),
         ("sources", filter_.source_system_in, "r.source_system IN $sources"),
     ):

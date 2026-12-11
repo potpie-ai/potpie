@@ -492,11 +492,19 @@ def main() -> None:
         artifacts, args.profile, python, args.target
     )
     binary_only = ["--only-binary=:all:"] if args.profile in {"base", "engine"} else []
+    # --no-config keeps the checkout's [tool.uv] overrides out of the install.
+    pip = ["uv", "pip"]
     subprocess.run(
-        [sys.executable, "-m", "pip", "install", *binary_only, *requirements],
+        pip
+        + ["install", "--no-config", "--python", sys.executable]
+        + ["--torch-backend=cpu"]
+        + binary_only
+        + requirements,
         check=True,
     )
-    subprocess.run([sys.executable, "-m", "pip", "check"], check=True)
+    subprocess.run(
+        pip + ["check", "--no-config", "--python", sys.executable], check=True
+    )
     with tempfile.TemporaryDirectory(prefix="potpie-install-origin-") as temporary:
         previous = Path.cwd()
         try:

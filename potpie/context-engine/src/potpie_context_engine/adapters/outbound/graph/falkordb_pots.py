@@ -202,6 +202,14 @@ class FalkorDBGraphProvider:
     embedded FalkorDBLite instance (two connections on one db file would each
     spawn a redis-server). Lazy so ``build_container`` never connects at
     wiring time.
+
+    The connection is built under a lock, since backends call the provider
+    from worker threads. An embedded server that died (killed, out of memory)
+    leaves the connection answering every query with a connection error, so in
+    lite mode it is pinged before reuse and rebuilt once, with every pot's
+    handle, when its server is gone. Rebuilding goes through
+    :func:`build_falkordb_database`, which refuses a db whose server died
+    without saving.
     """
 
     def __init__(
@@ -231,25 +239,53 @@ class FalkorDBGraphProvider:
         return self._settings.falkordb_graph_name()
 
     def database(self) -> Any:
-        if self._database is None:
-            with self._lock:
-                if self._database is None:
-                    from .falkordb_writer import build_falkordb_database
+        with self._lock:
+            return self._live_database()
 
-                    self._database = build_falkordb_database(self._settings)
+    def _live_database(self) -> Any:
+        """The shared connection, rebuilt when its embedded server died.
+
+        Called with the lock held.
+        """
+        if self._database is not None and not self._server_answers(self._database):
+            self._database = None
+            self._graphs.clear()
+            self._indexed.clear()
+            self._vector_indexed.clear()
+            self._vector_recheck.clear()
+            self._shared = None
+        if self._database is None:
+            from .falkordb_writer import build_falkordb_database
+
+            self._database = build_falkordb_database(self._settings)
         return self._database
 
+    def _server_answers(self, database: Any) -> bool:
+        # A server-mode client reconnects by itself; only the embedded server
+        # can vanish from under its handle.
+        if self._settings.falkordb_mode() == "server":
+            return True
+        from redis.exceptions import ConnectionError as RedisConnectionError
+
+        try:
+            transaction_client(database.select_graph(self.base_name)).ping()
+        except RedisConnectionError:
+            logger.warning("embedded FalkorDB server stopped answering; reconnecting")
+            return False
+        return True
+
     def __call__(self, pot_id: str) -> Any:
-        graph = self._graphs.get(pot_id)
-        if graph is not None:
-            return graph
+        if self._settings.falkordb_mode() == "server":
+            graph = self._graphs.get(pot_id)
+            if graph is not None:
+                return graph
         _require_pot_id(pot_id)
-        database = self.database()
         with self._lock:
+            database = self._live_database()
             graph = self._graphs.get(pot_id)
             if graph is None:
                 graph = database.select_graph(pot_graph_name(self.base_name, pot_id))
-                if self._has_shared_graph():
+                if self._has_shared_graph(database):
                     from .falkordb_adoption import adopt_shared_pot
 
                     adopt_shared_pot(
@@ -310,11 +346,11 @@ class FalkorDBGraphProvider:
             self._vector_recheck[pot_id] = time.monotonic() + _VECTOR_RECHECK_S
         return graph
 
-    def _has_shared_graph(self) -> bool:
+    def _has_shared_graph(self, database: Any) -> bool:
         if self._shared is None:
             from .falkordb_adoption import shared_graph_exists
 
-            self._shared = shared_graph_exists(self.database(), self.base_name)
+            self._shared = shared_graph_exists(database, self.base_name)
         return self._shared
 
     def pot_ids(self, *, include_shared: bool = False) -> list[str]:
@@ -328,7 +364,7 @@ class FalkorDBGraphProvider:
         for key in client.scan_iter(match=escaped + "*", count=1000):
             name = key.decode() if isinstance(key, bytes) else key
             found.add(unquote(name[len(prefix) :]))
-        if include_shared and self._has_shared_graph():
+        if include_shared and self._has_shared_graph(database):
             from .falkordb_adoption import shared_pot_ids
 
             found.update(shared_pot_ids(database, self.base_name))

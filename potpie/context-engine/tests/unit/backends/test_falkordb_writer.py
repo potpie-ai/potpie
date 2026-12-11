@@ -845,6 +845,89 @@ def test_graph_provider_rejects_a_pot_id_that_cannot_name_a_graph(monkeypatch) -
         FalkorDBGraphProvider(_FakeSettings())("")
 
 
+class _LiteDatabase(_FakeDatabase):
+    """A lite connection whose embedded server can be killed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.alive = True
+
+    def select_graph(self, name: str) -> _FakeGraph:
+        graph = super().select_graph(name)
+        graph.client = SimpleNamespace(ping=self._ping, exists=lambda _: 0)
+        return graph
+
+    def _ping(self) -> bool:
+        from redis.exceptions import ConnectionError as RedisConnectionError
+
+        if not self.alive:
+            raise RedisConnectionError("Error 2 connecting to unix socket")
+        return True
+
+
+def test_concurrent_first_calls_build_one_connection(monkeypatch) -> None:
+    import threading
+    import time
+
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+    from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
+        FalkorDBGraphProvider,
+    )
+
+    built: list[_LiteDatabase] = []
+
+    def _build(_settings):
+        time.sleep(0.05)  # spawning the embedded server takes a while
+        built.append(_LiteDatabase())
+        return built[-1]
+
+    monkeypatch.setattr(falkordb_writer, "build_falkordb_database", _build)
+    provider = FalkorDBGraphProvider(_FakeSettings(mode="lite"))
+    start = threading.Barrier(8)
+    handles: list[object] = []
+
+    def _first_call(pot_id: str) -> None:
+        start.wait()
+        handles.append(provider(pot_id))
+
+    threads = [
+        threading.Thread(target=_first_call, args=(f"pot-{i % 2}",)) for i in range(8)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(built) == 1
+    assert len({id(handle) for handle in handles}) == 2
+
+
+def test_a_dead_embedded_server_is_replaced_on_the_next_call(monkeypatch) -> None:
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+    from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
+        FalkorDBGraphProvider,
+    )
+
+    built: list[_LiteDatabase] = []
+    monkeypatch.setattr(
+        falkordb_writer,
+        "build_falkordb_database",
+        lambda _s: built.append(_LiteDatabase()) or built[-1],
+    )
+    provider = FalkorDBGraphProvider(_FakeSettings(mode="lite"))
+    first = provider("pot-a")
+    assert provider("pot-a") is first
+
+    built[0].alive = False
+
+    # Every pot's handle is replaced, not only the one asked for first.
+    second = provider("pot-a")
+    assert second is not first
+    assert second is built[1].graphs["g:pot-a"]
+    assert provider("pot-a") is second
+    assert len(built) == 2
+
+
 def test_index_failures_other_than_already_indexed_log_a_warning(caplog) -> None:
     import logging
 
