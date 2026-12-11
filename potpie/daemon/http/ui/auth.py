@@ -3,8 +3,8 @@
 The graph-explorer server binds loopback, but loopback is not a credential:
 every other program on this machine can reach it, and so can any web page the
 user visits (directly, or through a DNS name re-pointed at ``127.0.0.1``).
-Without a gate, any of them could read the whole project-memory graph and
-``POST /ui/api/pots/use`` to move the active pot the CLI works against.
+Without a gate, any of them could read the whole project-memory graph, and
+proxying a managed host would spend its stored key for them.
 
 Two credentials are accepted, because a browser *navigation* cannot carry a
 header:

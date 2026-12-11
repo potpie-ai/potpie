@@ -481,7 +481,9 @@ class OperationEndpoint:
             )
         if isinstance(authenticated, Failure):
             # Only the correlation identity is read from an unauthenticated body.
-            protocol_version, request_id = _correlation_identity(_parse(body))
+            protocol_version, request_id = _correlation_identity(
+                await _parse_off_loop(body)
+            )
             return self._respond(
                 FailureResponse(
                     protocol_version=protocol_version,
@@ -492,7 +494,7 @@ class OperationEndpoint:
             )
         actor = authenticated.value
 
-        document = _parse(body)
+        document = await _parse_off_loop(body)
         protocol_version, request_id = _correlation_identity(document)
         decoded = decode_request(
             document,
@@ -708,6 +710,18 @@ class _TypedHandler(Protocol):
     async def handle(
         self, request: object, *, authentication: object, **routing: object
     ) -> ClientOutcome: ...
+
+
+#: Larger bodies are decoded on a worker thread. The daemon's one event loop
+#: also serves the graph explorer and every other request, and decoding a body
+#: near the request limit takes long enough to stall them all.
+_INLINE_PARSE_MAX_BYTES = 1024 * 1024
+
+
+async def _parse_off_loop(body: bytes) -> object:
+    if len(body) <= _INLINE_PARSE_MAX_BYTES:
+        return _parse(body)
+    return await asyncio.to_thread(_parse, body)
 
 
 def _parse(body: bytes) -> object:

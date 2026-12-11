@@ -94,8 +94,13 @@ def pid_path(home: Path) -> Path:
     return Path(home) / PID_FILENAME
 
 
-def select_runtime_endpoint(home: Path, *, instance_id: str) -> RuntimeEndpoint:
-    """Prefer a private UDS and use authenticated loopback TCP as fallback."""
+def select_runtime_endpoint(home: Path, *, instance_id: str) -> RuntimeEndpoint | None:
+    """Prefer a private UDS; ``None`` falls back to authenticated loopback TCP.
+
+    The TCP port is not chosen here: a port probed free and then released can be
+    taken before the daemon binds it. The daemon binds port ``0`` itself and
+    publishes the port the OS gave it in its discovery record.
+    """
 
     home = Path(home).resolve()
     if os.name == "posix" and hasattr(socket, "AF_UNIX"):
@@ -105,11 +110,7 @@ def select_runtime_endpoint(home: Path, *, instance_id: str) -> RuntimeEndpoint:
             return RuntimeEndpoint(kind="uds", address=str(socket_path))
         except (OSError, RuntimeError, ValueError):
             pass
-    return RuntimeEndpoint(
-        kind="tcp",
-        address="127.0.0.1",
-        port=_available_loopback_port(),
-    )
+    return None
 
 
 def write_daemon_credential(home: Path, bearer_token: str) -> Path:
@@ -282,12 +283,6 @@ def _uds_path(home: Path, *, instance_id: str) -> Path:
     private_tmp = Path(tempfile.gettempdir()) / f"potpie-runtime-{uid}"
     digest = hashlib.sha256(str(home).encode()).hexdigest()[:16]
     return private_tmp / f"{digest}-{instance_id[:8]}.sock"
-
-
-def _available_loopback_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _prepare_private_directory(path: Path) -> None:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import socket
 import sys
 import time
 from collections.abc import Iterator
@@ -39,8 +38,13 @@ from potpie.runtime.controller import (
     DaemonController,
     DaemonLaunchSpec,
     DaemonObserver,
+    DaemonProcessHandle,
 )
-from potpie.runtime.protocol import DaemonStatusResult
+from potpie.runtime.protocol import (
+    DaemonStatusResult,
+    ProtocolTransportError,
+    RuntimeBoundaryError,
+)
 from potpie.runtime.resource_manager import ResourceLifecycleError
 from potpie.runtime.ownership import RuntimeOwnershipLock
 from potpie.runtime.transport import RuntimeEndpoint, generate_bearer_token
@@ -124,7 +128,7 @@ class Daemon:
         default=None, init=False, repr=False
     )
     _pending_instance_id: str | None = field(default=None, init=False, repr=False)
-    _pending_observer: DaemonObserver | None = field(
+    _pending_observer: DaemonObserver | _PublishedEndpointObserver | None = field(
         default=None, init=False, repr=False
     )
     #: The PID recorded for the daemon ``_controller`` drives. For a daemon
@@ -300,8 +304,12 @@ class Daemon:
                 outcome.error.message,
                 log_path=self.home / "logs" / "potpied.log",
             )
-        endpoint = self._pending_endpoint
         instance_id = self._pending_instance_id
+        endpoint = self._pending_endpoint or (
+            _published_endpoint(self.home, instance_id=instance_id)
+            if instance_id is not None
+            else None
+        )
         if endpoint is None or instance_id is None or outcome.value.pid is None:
             self._run(controller.stop())
             self._cleanup_runtime_records()
@@ -479,10 +487,18 @@ class Daemon:
         instance_id = str(uuid4())
         endpoint = select_runtime_endpoint(self.home, instance_id=instance_id)
         bearer_token = generate_bearer_token()
-        observer = DaemonObserver(
-            endpoint=endpoint,
-            bearer_token=bearer_token,
-            expected_instance_id=instance_id,
+        observer: DaemonObserver | _PublishedEndpointObserver = (
+            DaemonObserver(
+                endpoint=endpoint,
+                bearer_token=bearer_token,
+                expected_instance_id=instance_id,
+            )
+            if endpoint is not None
+            else _PublishedEndpointObserver(
+                home=self.home,
+                bearer_token=bearer_token,
+                expected_instance_id=instance_id,
+            )
         )
         self._pending_endpoint = endpoint
         self._pending_instance_id = instance_id
@@ -492,7 +508,6 @@ class Daemon:
                 backend=backend,
                 endpoint=endpoint,
                 instance_id=instance_id,
-                ui_port=_available_loopback_port(),
                 bearer_token=bearer_token,
             ),
             observer=observer,
@@ -502,9 +517,8 @@ class Daemon:
         self,
         *,
         backend: str | None,
-        endpoint: RuntimeEndpoint,
+        endpoint: RuntimeEndpoint | None,
         instance_id: str,
-        ui_port: int,
         bearer_token: str,
     ) -> DaemonLaunchSpec:
         from potpie.cli.telemetry.settings import load_cli_runtime_settings
@@ -514,16 +528,15 @@ class Daemon:
 
         overrides = {
             "CONTEXT_ENGINE_HOME": str(self.home.resolve()),
-            "POTPIE_DAEMON_ENDPOINT_KIND": endpoint.kind,
-            "POTPIE_DAEMON_ENDPOINT_ADDRESS": endpoint.address,
-            "POTPIE_DAEMON_INSTANCE_ID": instance_id,
-            "POTPIE_DAEMON_UI_PORT": str(ui_port),
-            "POTPIE_DAEMON_BEARER_TOKEN": bearer_token,
+            # Without a socket path the daemon binds a loopback TCP port the OS
+            # picks, and the explorer always does: a port probed free here
+            # could be taken before the daemon binds it.
+            "POTPIE_DAEMON_ENDPOINT_KIND": endpoint.kind if endpoint else "tcp",
             **(
-                {"POTPIE_DAEMON_ENDPOINT_PORT": str(endpoint.port)}
-                if endpoint.port
-                else {}
+                {"POTPIE_DAEMON_ENDPOINT_ADDRESS": endpoint.address} if endpoint else {}
             ),
+            "POTPIE_DAEMON_INSTANCE_ID": instance_id,
+            "POTPIE_DAEMON_BEARER_TOKEN": bearer_token,
             **({"CONTEXT_ENGINE_BACKEND": backend} if backend else {}),
         }
         environment = project_child_environment(
@@ -631,10 +644,103 @@ def _daemon_creationflags() -> int:
     return WINDOWS_DAEMON_CREATIONFLAGS if os.name == "nt" else 0
 
 
-def _available_loopback_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+def _published_endpoint(home: Path, *, instance_id: str) -> RuntimeEndpoint | None:
+    """The endpoint one daemon boot published in its discovery record."""
+
+    try:
+        discovery = read_daemon_discovery(home)
+    except DaemonDiscoveryError:
+        return None
+    if discovery is None or discovery.instance_id != instance_id:
+        return None
+    return discovery.endpoint
+
+
+class _PublishedEndpointObserver:
+    """Observe a daemon that binds a loopback TCP port of its own choosing.
+
+    The port exists only once the daemon has bound it, so the endpoint is read
+    from the discovery record the daemon writes under its ownership lock, and
+    only a record naming this boot counts. Until then nothing can be sent.
+    """
+
+    def __init__(
+        self,
+        *,
+        home: Path,
+        bearer_token: str,
+        expected_instance_id: str,
+        poll_interval_s: float = 0.05,
+    ) -> None:
+        self._home = home
+        self._bearer_token = bearer_token
+        self._instance_id = expected_instance_id
+        self._poll_interval_s = poll_interval_s
+        self._observer: DaemonObserver | None = None
+
+    @property
+    def instance_id(self) -> str:
+        return self._instance_id
+
+    @property
+    def catalog_compatible(self) -> bool | None:
+        return self._observer.catalog_compatible if self._observer else None
+
+    def _resolved(self) -> DaemonObserver | None:
+        if self._observer is None:
+            endpoint = _published_endpoint(self._home, instance_id=self._instance_id)
+            if endpoint is not None:
+                self._observer = DaemonObserver(
+                    endpoint=endpoint,
+                    bearer_token=self._bearer_token,
+                    expected_instance_id=self._instance_id,
+                )
+        return self._observer
+
+    async def wait_ready(
+        self, process: DaemonProcessHandle, *, timeout_s: float
+    ) -> Success[None] | Failure[RuntimeBoundaryError]:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
+        while (observer := self._resolved()) is None:
+            if process.returncode is not None or loop.time() >= deadline:
+                return Failure(
+                    ResourceLifecycleError(
+                        code="daemon_exited_before_ready",
+                        message="daemon did not publish its endpoint before readiness",
+                        details={"exit_code": process.returncode},
+                    )
+                )
+            await asyncio.sleep(self._poll_interval_s)
+        return await observer.wait_ready(
+            process, timeout_s=max(deadline - loop.time(), self._poll_interval_s)
+        )
+
+    async def request_stop(self) -> Success[object] | Failure[RuntimeBoundaryError]:
+        observer = self._resolved()
+        if observer is None:
+            return self._unpublished()
+        return await observer.request_stop()
+
+    async def status(self):
+        observer = self._resolved()
+        if observer is None:
+            return self._unpublished()
+        return await observer.status()
+
+    async def close(self) -> None:
+        if self._observer is not None:
+            await self._observer.close()
+
+    @staticmethod
+    def _unpublished() -> Failure[RuntimeBoundaryError]:
+        return Failure(
+            ProtocolTransportError(
+                code="daemon_unavailable",
+                message="the daemon has not published its endpoint",
+                retry_posture="safe",
+            )
+        )
 
 
 __all__ = ["Daemon", "DaemonStartError", "DaemonStopError"]

@@ -19,6 +19,7 @@ import {
   parsePotKey,
   potKey,
   potLabel,
+  sameTarget,
   type PotTarget,
 } from "./hosts";
 import {
@@ -202,27 +203,17 @@ export default function App() {
     })();
   }, [loadPot]);
 
+  // Picking a pot changes only this page; `potpie pot use` moves the CLI. The
+  // choice is kept in the address, so a reload shows the same pot.
   const switchPot = async (key: string) => {
     const target = parsePotKey(key);
-    const ref = target
-      ? pots.find((p) => p.id === target.id && p.origin === target.origin)
-      : undefined;
-    if (!target || !ref) return;
-    setBusy(true);
-    try {
-      await api.usePot(ref.id, ref.origin);
-      setActive(target);
-      // Each host keeps its own pointer: only this host's pots change.
-      setPots((ps) =>
-        ps.map((p) =>
-          p.origin === target.origin ? { ...p, active: p.id === target.id } : p,
-        ),
-      );
-      await loadPot(target);
-    } catch (e: any) {
-      setError(e?.message || String(e));
-      setBusy(false);
-    }
+    if (!target || !pots.some((p) => sameTarget(p, target))) return;
+    setActive(target);
+    const url = new URL(location.href);
+    url.searchParams.set("host", target.origin);
+    url.searchParams.set("pot", target.id);
+    history.replaceState(history.state, "", url);
+    await loadPot(target);
   };
 
   const expand = useCallback(

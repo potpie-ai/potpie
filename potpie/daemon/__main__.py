@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import socket
 from collections.abc import Awaitable, Callable
 from typing import Any
 from pathlib import Path
@@ -34,9 +35,7 @@ from potpie_context_engine.bootstrap.logging_setup import configure_logging
 
 _ENV_ENDPOINT_KIND = "POTPIE_DAEMON_ENDPOINT_KIND"
 _ENV_ENDPOINT_ADDRESS = "POTPIE_DAEMON_ENDPOINT_ADDRESS"
-_ENV_ENDPOINT_PORT = "POTPIE_DAEMON_ENDPOINT_PORT"
 _ENV_INSTANCE_ID = "POTPIE_DAEMON_INSTANCE_ID"
-_ENV_UI_PORT = "POTPIE_DAEMON_UI_PORT"
 _ENV_BEARER_TOKEN = "POTPIE_DAEMON_BEARER_TOKEN"  # noqa: S105 - env key name
 _OWNERSHIP_RETRY_S = 1.0
 
@@ -76,7 +75,6 @@ async def _run() -> None:
     home = Path(_required_env("CONTEXT_ENGINE_HOME")).resolve()
     instance_id = _required_env(_ENV_INSTANCE_ID)
     endpoint = _endpoint_from_environment()
-    ui_port = int(_required_env(_ENV_UI_PORT))
     bearer_token = _consume_required_env(_ENV_BEARER_TOKEN)
     # Read at boot: an editable install reads its stamp from git, and the
     # checkout may move on while this process keeps serving the code it
@@ -93,7 +91,6 @@ async def _run() -> None:
             ownership=ownership,
             instance_id=instance_id,
             endpoint=endpoint,
-            ui_port=ui_port,
             bearer_token=bearer_token,
             stamp=stamp,
         )
@@ -124,12 +121,21 @@ async def _serve(
     home: Path,
     ownership: RuntimeOwnershipLock,
     instance_id: str,
-    endpoint: RuntimeEndpoint,
-    ui_port: int,
+    endpoint: RuntimeEndpoint | None,
     bearer_token: str,
     stamp: dict[str, Any],
 ) -> None:
-    ui_url = f"http://127.0.0.1:{ui_port}"
+    # Both ports are bound here and served as bound, and the CLI learns them
+    # from what this daemon reports. A port the CLI probed free and passed in
+    # could be taken by another program before this process bound it.
+    ui_socket = _bind_loopback()
+    ui_url = f"http://127.0.0.1:{ui_socket.getsockname()[1]}"
+    endpoint_socket: socket.socket | None = None
+    if endpoint is None:
+        endpoint_socket = _bind_loopback()
+        endpoint = RuntimeEndpoint(
+            kind="tcp", address="127.0.0.1", port=endpoint_socket.getsockname()[1]
+        )
     composition = build_local_runtime()
     # The daemon serves engine operations for its whole life, so it owns the
     # resource-index drain: pending embeddings from earlier imports resume here.
@@ -137,11 +143,10 @@ async def _serve(
     resource_manager = build_local_resource_manager(composition.engine)
     ui_server = _build_ui_server(
         composition=composition,
-        port=ui_port,
         bearer_token=bearer_token,
         resource_manager=resource_manager,
     )
-    ui_task = asyncio.create_task(ui_server.serve())
+    ui_task = asyncio.create_task(ui_server.serve(sockets=[ui_socket]))
     sync = DaemonLedgerSync(
         home, _local_engine_client(composition, resource_manager, "ledger_sync")
     )
@@ -201,6 +206,7 @@ async def _serve(
             built_at=stamp.get("built_at"),
         ),
         coordinator=composition.coordinator,
+        listen_socket=endpoint_socket,
     )
     try:
         await _wait_for_ui_start(ui_server, ui_task)
@@ -278,7 +284,6 @@ def _stop_embedded_graph_servers() -> None:
 def _build_ui_server(
     *,
     composition: LocalRuntimeComposition,
-    port: int,
     bearer_token: str,
     resource_manager: ContextResourceManager,
 ) -> uvicorn.Server:
@@ -292,10 +297,9 @@ def _build_ui_server(
         bearer_token=bearer_token,
         engine_client=_local_engine_client(composition, resource_manager, "daemon_ui"),
     )
+    # Served on a socket the daemon already bound, so no host or port here.
     config = uvicorn.Config(
         app,
-        host="127.0.0.1",
-        port=port,
         log_level="info",
         access_log=False,
     )
@@ -339,18 +343,27 @@ async def _wait_for_ui_start(
         await asyncio.sleep(0.01)
 
 
-def _endpoint_from_environment() -> RuntimeEndpoint:
+def _endpoint_from_environment() -> RuntimeEndpoint | None:
+    """The socket path to serve, or ``None`` for a loopback TCP port."""
+
     kind = _required_env(_ENV_ENDPOINT_KIND)
-    address = _required_env(_ENV_ENDPOINT_ADDRESS)
     if kind == "uds":
-        return RuntimeEndpoint(kind="uds", address=address)
+        return RuntimeEndpoint(kind="uds", address=_required_env(_ENV_ENDPOINT_ADDRESS))
     if kind == "tcp":
-        return RuntimeEndpoint(
-            kind="tcp",
-            address=address,
-            port=int(_required_env(_ENV_ENDPOINT_PORT)),
-        )
+        return None
     raise RuntimeError("unsupported daemon endpoint kind")
+
+
+def _bind_loopback() -> socket.socket:
+    """A loopback TCP socket on a port the OS picks, bound and kept open."""
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+    except OSError:
+        sock.close()
+        raise
+    return sock
 
 
 def _required_env(name: str) -> str:
