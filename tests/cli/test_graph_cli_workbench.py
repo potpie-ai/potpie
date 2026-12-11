@@ -461,6 +461,35 @@ def test_graph_bulk_apply_records_a_failed_verify_status_in_the_manifest(
     assert manifest["chunks_committed"] == 2
     assert manifest["verification"]["status"] == "unavailable"
     assert manifest["issues"][-1]["code"] == "verification_unavailable"
+    next_action = json.loads(result.output)["recommended_next_action"]
+    assert "do not rerun" in next_action
+    assert "graph status --pot p" in next_action
+
+
+def test_graph_bulk_apply_manifest_is_not_terminal_while_verifying(tmp_path) -> None:
+    # An interrupted status read must not leave a committed-and-done manifest.
+    _common.set_json(True)
+    graph_service = _Graph()
+    seen = {}
+    manifest_file = tmp_path / "manifest.json"
+    real_status = graph_service.data_plane_status
+
+    def observe(pot_id):
+        seen.update(json.loads(manifest_file.read_text(encoding="utf-8")))
+        return real_status(pot_id)
+
+    graph_service.data_plane_status = observe
+    workbench = BulkRecorder(proposal=_proposal(), commit_result=_commit_result())
+    _common.set_runtime(_Host(graph_service, graph_workbench=workbench))
+
+    result, manifest = _run_bulk(tmp_path, "--verify")
+
+    assert result.exit_code == 0, result.output
+    assert seen["status"] == "running"
+    assert seen["chunks_committed"] == 2
+    assert seen["verification"] == {"status": "pending"}
+    assert manifest["status"] == "committed"
+    assert manifest["verification"]["counts"]
 
 
 def test_graph_bulk_apply_dry_run_does_not_commit(tmp_path) -> None:

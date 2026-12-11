@@ -2022,10 +2022,12 @@ def graph_bulk_apply(
             if not entry["ok"] and not continue_on_error:
                 break
 
-        run["ok"] = ok
-        run["status"] = _bulk_run_status(run, dry_run=dry_run, ok=ok)
-        _write_bulk_manifest(manifest, run)
         if verify:
+            # Committed counts are saved now, but the run stays nonterminal
+            # until the status read settles, so an interrupted read cannot
+            # leave a finished-and-verified manifest behind.
+            run["verification"] = {"status": "pending"}
+            _write_bulk_manifest(manifest, run)
             try:
                 status = run_engine_operation(
                     client.data_plane_status(EngineDataPlaneStatusRequest())
@@ -2047,9 +2049,9 @@ def graph_bulk_apply(
                         "severity": "error",
                     }
                 )
-                run["ok"] = ok
-                run["status"] = _bulk_run_status(run, dry_run=dry_run, ok=ok)
 
+        run["ok"] = ok
+        run["status"] = _bulk_run_status(run, dry_run=dry_run, ok=ok)
         _write_bulk_manifest(manifest, run)
         _emit_graph_result(
             ctx,
@@ -3318,6 +3320,14 @@ def _bulk_next_action(run: Mapping[str, Any]) -> str | None:
         if run.get("dry_run"):
             return "Rerun without --dry-run to commit the proposed chunks."
         return None
+    issues = [i for i in run.get("issues") or () if isinstance(i, Mapping)]
+    if issues and all(i.get("code") == "verification_unavailable" for i in issues):
+        # Every chunk committed; only the read-only status check failed.
+        pot = shlex.quote(str(run.get("pot_id") or ""))
+        return (
+            "All chunks committed; do not rerun them. Once the daemon is ready, "
+            f"check the graph with 'potpie --json graph status --pot {pot}'."
+        )
     for chunk in run.get("chunks") or ():
         if isinstance(chunk, Mapping) and chunk.get("outcome_unknown"):
             return (
