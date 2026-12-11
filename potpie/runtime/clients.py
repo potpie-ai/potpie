@@ -568,9 +568,10 @@ class TypedOperationHandler:
                     )
                 )
             try:
-                return await self._context_free_handler.handle(
-                    request.operation, request.payload
-                )
+                with serving(request.operation.value, request.request_id):
+                    return await self._context_free_handler.handle(
+                        request.operation, request.payload
+                    )
             except Exception:
                 return _handler_failed(request)
         try:

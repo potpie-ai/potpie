@@ -8,6 +8,8 @@ from typing import cast
 
 import pytest
 
+from potpie.runtime.clients import serving_request
+
 from potpie.runtime import (
     ENGINE_OPERATION_CATALOG,
     PROTOCOL_VERSION,
@@ -127,9 +129,11 @@ class _Transport:
 class _ContextFreeHandler:
     def __init__(self) -> None:
         self.calls = []
+        self.serving = None
 
     async def handle(self, operation, request):
         self.calls.append((operation, request))
+        self.serving = serving_request()
         return Success({"subgraph": {"name": "project"}})
 
 
@@ -237,6 +241,8 @@ async def test_context_free_describe_skips_selection_engine_and_lease() -> None:
     assert manager.requests == []
     assert metadata.calls[0][0] is EngineOperation.DESCRIBE
     assert metadata.calls[0][1] == DescribeRequest(subgraph="project")
+    # A failure logged inside the handler can name the request it served.
+    assert metadata.serving == ("describe", "describe-request")
     assert ENGINE_OPERATION_CATALOG[EngineOperation.DESCRIBE].context_required is False
 
 
