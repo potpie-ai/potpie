@@ -141,9 +141,10 @@ class RedactedTracebacks(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.args, tuple):
             # Arguments such as a request id come from callers; escaping their
-            # control characters keeps one record on one log line.
+            # control characters keeps one record on one log line. Redact
+            # first: an escaped tab would hide `Authorization\t: Bearer ...`.
             record.args = tuple(
-                _CONTROL_CHARS.sub(lambda m: repr(m.group())[1:-1], arg)
+                _CONTROL_CHARS.sub(lambda m: repr(m.group())[1:-1], redact_secrets(arg))
                 if isinstance(arg, str)
                 else arg
                 for arg in record.args

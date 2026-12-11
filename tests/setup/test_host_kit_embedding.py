@@ -250,12 +250,19 @@ async def test_a_request_id_cannot_forge_a_log_line(
             "request_id": "evil\nERROR forged entry\r\u2028",
         }
     )
+    await host.post(
+        {
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": "Authorization\t: Bearer private-value",
+        }
+    )
 
-    (logged,) = [r.getMessage() for r in caplog.records]
-    first_line = logged.split("\n", 1)[0]
-    assert first_line == (
+    forged, credential = [r.getMessage().split("\n", 1)[0] for r in caplog.records]
+    assert forged == (
         "the daemon authenticator failed (request evil\\nERROR forged entry\\r\\u2028)"
     )
+    assert credential.startswith("the daemon authenticator failed (request ")
+    assert "Authorization=***" in credential and "private-value" not in credential
 
 
 @pytest.mark.anyio
