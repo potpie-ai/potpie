@@ -787,6 +787,74 @@ def test_backend_graph_provider_creates_range_indexes_on_open(monkeypatch) -> No
     assert not any("VECTOR" in q for q in index_qs)
 
 
+class _LiteGraph:
+    """A lite handle whose embedded server can be killed."""
+
+    def __init__(self) -> None:
+        self.alive = True
+        self.client = SimpleNamespace(ping=self._ping)
+
+    def _ping(self) -> bool:
+        from redis.exceptions import ConnectionError as RedisConnectionError
+
+        if not self.alive:
+            raise RedisConnectionError("Error 2 connecting to unix socket")
+        return True
+
+
+def test_concurrent_first_calls_build_one_graph(monkeypatch) -> None:
+    import threading
+    import time
+
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    built: list[_LiteGraph] = []
+
+    def _build(_settings):
+        time.sleep(0.05)  # spawning the embedded server takes a while
+        built.append(_LiteGraph())
+        return built[-1]
+
+    monkeypatch.setattr(falkordb_writer, "build_falkordb_graph", _build)
+    provider = falkordb_writer.FalkorDBGraphProvider(_FakeSettings(mode="lite"))
+    start = threading.Barrier(8)
+    handles: list[object] = []
+
+    def _first_call() -> None:
+        start.wait()
+        handles.append(provider())
+
+    threads = [threading.Thread(target=_first_call) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(built) == 1
+    assert handles == [built[0]] * 8
+
+
+def test_a_dead_embedded_server_is_replaced_on_the_next_call(monkeypatch) -> None:
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    built: list[_LiteGraph] = []
+    monkeypatch.setattr(
+        falkordb_writer,
+        "build_falkordb_graph",
+        lambda _s: built.append(_LiteGraph()) or built[-1],
+    )
+    provider = falkordb_writer.FalkorDBGraphProvider(_FakeSettings(mode="lite"))
+    first = provider()
+    assert provider() is first
+
+    first.alive = False
+
+    second = provider()
+    assert second is not first and second.alive
+    assert provider() is second
+    assert len(built) == 2
+
+
 def test_index_failures_other_than_already_indexed_log_a_warning(caplog) -> None:
     import logging
 

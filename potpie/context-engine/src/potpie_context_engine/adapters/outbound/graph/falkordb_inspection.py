@@ -136,12 +136,11 @@ class FalkorDBInspection:
         self._claim_query = claim_query
 
     def _get_graph(self) -> Any:
+        if self._graph is None and self._graph_provider is not None:
+            # Asked every time: the provider replaces a handle whose server died.
+            return self._graph_provider()
         if self._graph is None:
-            self._graph = (
-                self._graph_provider()
-                if self._graph_provider is not None
-                else build_falkordb_graph(self._settings)
-            )
+            self._graph = build_falkordb_graph(self._settings)
         return self._graph
 
     def _query(
