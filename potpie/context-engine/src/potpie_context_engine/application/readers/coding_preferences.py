@@ -31,6 +31,7 @@ from potpie_context_engine.application.readers._common import (
     graph_read_scope,
     rank_candidates,
     row_matches_query,
+    scope_values,
 )
 from potpie_context_engine.core.ports.claim_query import (
     ClaimQueryFilter,
@@ -74,7 +75,11 @@ class CodingPreferencesReader:
         if "project" in scope_keys:
             hard_scope["project"] = scope_keys["project"]
         if "repo" in hard_scope:
-            hard_scope["repo"] = normalize_repo_ref(hard_scope["repo"]) or ""
+            repos = tuple(
+                normalize_repo_ref(repo) or ""
+                for repo in scope_values(hard_scope["repo"])
+            )
+            hard_scope["repo"] = repos[0] if len(repos) == 1 else repos
         scoped_rows = [
             row
             for row in all_rows
@@ -150,7 +155,7 @@ class CodingPreferencesReader:
 # ---------------------------------------------------------------------------
 
 
-def _normalise_scope_for_overlap(scope: Mapping[str, Any]) -> dict[str, str]:
+def _normalise_scope_for_overlap(scope: Mapping[str, Any]) -> dict[str, Any]:
     """Pick the scope keys preferences care about; lowercase + strip."""
     interesting = (
         "language",
@@ -165,23 +170,37 @@ def _normalise_scope_for_overlap(scope: Mapping[str, Any]) -> dict[str, str]:
         "audience",
         "environment",
     )
-    out: dict[str, str] = {}
+    out: dict[str, Any] = {}
     for key in interesting:
-        val = scope.get(key)
-        if isinstance(val, str) and val.strip():
-            normalized = val.strip().lower()
-            if key == "repo":
-                normalized = normalize_repo_ref(val)
-            elif key == "project":
-                normalized = _slugify(normalized.removeprefix("project:"))
-            elif key == "service":
-                normalized = _slugify(normalized.removeprefix("service:"))
-            out[key] = normalized
+        val = scope.get(key) or scope.get(f"{key}s")
+        raw = (val,) if isinstance(val, str) else val
+        if not isinstance(raw, (list, tuple)):
+            continue
+        values = tuple(
+            dict.fromkeys(
+                _normalise_scope_value(key, item)
+                for item in raw
+                if isinstance(item, str) and item.strip()
+            )
+        )
+        if values:
+            out[key] = values[0] if len(values) == 1 else values
     return out
 
 
+def _normalise_scope_value(key: str, value: str) -> str:
+    normalized = value.strip().lower()
+    if key == "repo":
+        return normalize_repo_ref(value)
+    if key == "project":
+        return _slugify(normalized.removeprefix("project:"))
+    if key == "service":
+        return _slugify(normalized.removeprefix("service:"))
+    return normalized
+
+
 def _scope_overlap(
-    rule_scope: Mapping[str, str] | None, task_scope: Mapping[str, str]
+    rule_scope: Mapping[str, Any] | None, task_scope: Mapping[str, Any]
 ) -> float:
     """Hierarchical task-scope ↔ rule-scope overlap in [0, 1] (R4).
 
@@ -200,8 +219,8 @@ def _scope_overlap(
 def _row_applies(
     row: ClaimRow,
     *,
-    hard_scope: Mapping[str, str],
-    scope_keys: Mapping[str, str],
+    hard_scope: Mapping[str, Any],
+    scope_keys: Mapping[str, Any],
 ) -> bool:
     rule_scope = _rule_scope(row)
     if _scope_conflicts(row, hard_scope, rule_scope=rule_scope):
@@ -210,14 +229,16 @@ def _row_applies(
         # The relation is scoped, but neither its canonical target nor explicit
         # metadata says where. Treating it as global would guess applicability.
         return False
-    return not (scope_keys and _scope_overlap(rule_scope, scope_keys) == 0.0)
+    # Checked even for an unscoped read: a rule whose saved scope cannot be
+    # read scores 0 here instead of passing as global.
+    return _scope_overlap(rule_scope, scope_keys) > 0.0
 
 
 def _scope_conflicts(
     row: ClaimRow,
-    task_scope: Mapping[str, str],
+    task_scope: Mapping[str, Any],
     *,
-    rule_scope: Mapping[str, str] | None,
+    rule_scope: Mapping[str, Any] | None,
 ) -> bool:
     if not task_scope:
         return False
@@ -225,13 +246,31 @@ def _scope_conflicts(
         rule_scope is not None
         and "project" in task_scope
         and "project" in rule_scope
-        and task_scope["project"] != rule_scope["project"]
+        and not set(scope_values(task_scope["project"]))
+        & set(scope_values(rule_scope["project"]))
     ):
         return True
     return rule_scope is not None and code_scope_conflicts(task_scope, rule_scope)
 
 
-def _rule_scope(row: ClaimRow) -> dict[str, str] | None:
+# Plural spellings a saved rule scope may use, read as their singular.
+_PLURAL_SCOPE_KEYS = frozenset(
+    {
+        "repo",
+        "service",
+        "project",
+        "path",
+        "file_path",
+        "language",
+        "framework",
+        "environment",
+        "audience",
+        "symbol",
+    }
+)
+
+
+def _rule_scope(row: ClaimRow) -> dict[str, Any] | None:
     """Return the rule's authoritative target plus explicit refinements.
 
     ``POLICY_APPLIES_TO`` already names the repository, service, or code asset
@@ -239,34 +278,54 @@ def _rule_scope(row: ClaimRow) -> dict[str, str] | None:
     environment; it is not a second, competing source of target identity.
     Contradictory duplicate metadata is left in the merged scope so normal
     conflict checking rejects it for either target rather than guessing.
+
+    A list value (or plural key such as ``services``) applies to any of its
+    values. A value that is neither text nor a list of text is kept as is, so
+    the scope matcher refuses it instead of treating the rule as global.
     """
     target_scope = _scope_from_target(row.object_key)
     raw = row.properties.get("code_scope")
     raw_items = raw.items() if isinstance(raw, Mapping) else ()
-    explicit = {
-        str(key): (
-            normalize_repo_ref(value) if str(key) == "repo" else value.strip().lower()
-        )
-        for key, value in raw_items
-        if isinstance(value, str) and value.strip()
-    }
+    explicit: dict[str, Any] = {}
+    for raw_key, value in raw_items:
+        key = str(raw_key)
+        if key.endswith("s") and key[:-1] in _PLURAL_SCOPE_KEYS:
+            key = key[:-1]
+        if isinstance(value, str):
+            if value.strip():
+                explicit[key] = _normalise_scope_value(key, value)
+        elif isinstance(value, (list, tuple)) and all(
+            isinstance(item, str) for item in value
+        ):
+            values = tuple(
+                dict.fromkeys(
+                    _normalise_scope_value(key, item) for item in value if item.strip()
+                )
+            )
+            if values:
+                explicit[key] = values[0] if len(values) == 1 else values
+        elif value is not None:
+            explicit[key] = value
     if row.environment:
         explicit.setdefault("environment", row.environment.strip().lower())
-    if "project" in explicit:
-        explicit["project"] = _slugify(explicit["project"].removeprefix("project:"))
-    if "service" in explicit:
-        explicit["service"] = _slugify(explicit["service"].removeprefix("service:"))
 
     if target_scope is None:
         return explicit or None
     if not target_scope:  # scope:any is an explicitly shared rule.
         return explicit
 
-    merged = dict(target_scope)
+    merged: dict[str, Any] = dict(target_scope)
     for key, value in explicit.items():
         if key not in merged:
             merged[key] = value
-        elif key in {"file_path", "path"} and _equivalent_paths(merged[key], value):
+        elif isinstance(value, tuple) and merged[key] in value:
+            # The relation target already names one of the listed values.
+            continue
+        elif (
+            key in {"file_path", "path"}
+            and isinstance(value, str)
+            and _equivalent_paths(merged[key], value)
+        ):
             # CodeAsset keys can be relative to a package while explicit scope
             # is relative to the repository root.  Keep the more specific
             # spelling when one is a complete trailing path of the other.
@@ -274,7 +333,7 @@ def _rule_scope(row: ClaimRow) -> dict[str, str] | None:
         elif merged[key] != value:
             # Preserve both facts as an impossible value.  This ensures the
             # rule cannot match either contradictory scope accidentally.
-            merged[key] = f"{merged[key]}\0{value}"
+            merged[key] = f"{merged[key]}\0{value!s}"
     return merged
 
 

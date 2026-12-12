@@ -55,7 +55,9 @@ from potpie_context_engine.domain.ports.embedder import EmbedderPort
 
 _DEFAULT_DIMENSIONS = 256
 DEFAULT_SENTENCE_TRANSFORMER_MODEL = "all-MiniLM-L6-v2"
-_WORD_RE = re.compile(r"[a-z0-9]+")
+# Letters and digits in any script. Underscore still separates words, as the
+# ASCII-only pattern did, so ASCII text hashes exactly as before.
+_WORD_RE = re.compile(r"[^\W_]+")
 _CHAR_NGRAM_MIN = 3
 _CHAR_NGRAM_MAX = 4
 _KNOWN_SENTENCE_TRANSFORMER_DIMS = {
@@ -196,7 +198,7 @@ def _features(text: str):
     """
     if not text:
         return
-    words = _WORD_RE.findall(text.lower())
+    words = _WORD_RE.findall(text.casefold())
     for word in words:
         yield (f"w:{word}", 1.0)
         # Bound the n-gram cost on very long tokens.

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
+import math
 from typing import Any
 
 from potpie_context_engine.core.ports.claim_query import (
@@ -175,7 +176,12 @@ def _filtering(
 
 
 def _distance_to_similarity(distance: float) -> float:
-    """FalkorDB vector queries return distance; readers expect similarity."""
+    """FalkorDB vector queries return distance; readers expect similarity.
+
+    A non-finite distance carries no evidence of a match.
+    """
+    if not math.isfinite(distance):
+        return 0.0
     return max(0.0, min(1.0, 1.0 - distance))
 
 

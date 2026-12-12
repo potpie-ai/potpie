@@ -13,6 +13,8 @@ from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from potpie_context_engine.adapters.outbound.graph.in_memory_reader import (
     InMemoryClaimQueryStore,
 )
@@ -161,6 +163,101 @@ def test_coding_preferences_reader_scope_filters_off_irrelevant_policies() -> No
     keys = [r.candidate.payload["subject_key"] for r in response.items]
     assert "policy:use-httpx" in keys
     assert "policy:no-eval" not in keys
+
+
+def test_coding_preferences_reader_honours_every_listed_repo_and_list_rule_scopes() -> (
+    None
+):
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:api-rule",
+            object_key="repo:acme/api",
+            fact="api rule",
+        )
+    )
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:ledger-only",
+            object_key="scope:any",
+            fact="ledger rule",
+            properties={"code_scope": {"services": ["ledger"]}},
+        )
+    )
+    reader = CodingPreferencesReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(
+        ReadRequest(
+            pot_id="pot-1",
+            scope={"repos": ["acme/web", "acme/api"], "service": "payments"},
+            max_items=10,
+        )
+    )
+
+    keys = [r.candidate.payload["subject_key"] for r in response.items]
+    assert keys == ["policy:api-rule"]
+
+
+def test_coding_preferences_reader_applies_plural_file_paths_and_rejects_unreadable_scopes() -> (
+    None
+):
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:payments-only",
+            object_key="repo:acme/api",
+            fact="payments rule",
+            properties={"code_scope": {"file_paths": ["src/payments/**"]}},
+        )
+    )
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:garbled",
+            object_key="scope:any",
+            fact="garbled rule",
+            properties={"code_scope": {"services": {"name": "ledger"}}},
+        )
+    )
+    reader = CodingPreferencesReader(claim_query=store, ranker=RankingService())
+
+    def keys(scope: dict[str, str]) -> list[str]:
+        response = reader.read(ReadRequest(pot_id="pot-1", scope=scope, max_items=10))
+        return [r.candidate.payload["subject_key"] for r in response.items]
+
+    assert keys({"repo": "acme/api", "file_path": "src/auth/login.py"}) == []
+    assert keys({"repo": "acme/api", "file_path": "src/payments/client.py"}) == [
+        "policy:payments-only"
+    ]
+    assert keys({}) == ["policy:payments-only"]
+
+
+@pytest.mark.parametrize(
+    ("fact", "query", "expected"),
+    [
+        ("Retry after a timeout.", "timeout retry", True),
+        ("Raise the DB pool size", "db pool", True),
+        ("Request timeout in the UI", "db timeout", False),
+        ("The decision was made last week", "ci", False),
+        ("Fix the flaky CI/CD pipeline", "ci", True),
+        ("ログイン 失敗 タイムアウト", "タイムアウト", True),
+    ],
+)
+def test_row_matches_query_compares_whole_words(
+    fact: str, query: str, expected: bool
+) -> None:
+    row = _row(
+        predicate="DECIDED",
+        subject_key="decision:x",
+        object_key="service:x",
+        fact=fact,
+        source_ref="src:1",
+        claim_key="claim:1",
+    )
+    assert row_matches_query(row, query, threshold=1.1) is expected
 
 
 def test_coding_preferences_reader_semantic_query_surfaces_matching_fact() -> None:

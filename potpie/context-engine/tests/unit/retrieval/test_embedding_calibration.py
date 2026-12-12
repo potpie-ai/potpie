@@ -83,3 +83,23 @@ def test_the_index_reports_its_embedders_calibration(
 
 def test_a_lexical_index_is_never_calibrated(tmp_path) -> None:
     assert SqliteFtsResourceIndex(home=tmp_path).similarity_calibrated() is False
+
+
+def test_hashing_embedder_embeds_non_latin_text() -> None:
+    from potpie_context_engine.adapters.outbound.intelligence.local_embedder import (
+        HashingEmbedder,
+    )
+
+    embedder = HashingEmbedder()
+    for text in ("データベース接続のタイムアウト", "Тайм-аут подключения к базе"):
+        assert any(embedder.embed(text))
+    assert embedder.embed("snake_case Value") == embedder.embed("snake case value")
+
+
+def test_nan_vector_distance_is_not_a_perfect_match() -> None:
+    from potpie_context_engine.adapters.outbound.graph.falkordb_reader import (
+        _distance_to_similarity,
+    )
+
+    assert _distance_to_similarity(float("nan")) == 0.0
+    assert _distance_to_similarity(0.25) == 0.75

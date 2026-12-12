@@ -23,6 +23,7 @@ from potpie_context_engine.core.search_profile import (
 )
 
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
+    usable_query_vector,
     ENTITY_LABELS_CYPHER as _ENTITY_LABELS_CYPHER,
 )
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
@@ -182,12 +183,16 @@ class Neo4jClaimQueryStore:
         annotate(candidate_k=k)
         reason = "embedding_error"
         try:
+            embedding = [float(x) for x in self._embedder.embed(filter_.fact_query)]
+            if not usable_query_vector(embedding):
+                # Text the embedder cannot represent (an all-zero vector) has
+                # no direction, so every neighbour would be noise.
+                annotate(fallback_reason="invalid_embedding")
+                return []
             vector_params = {
                 **dict(params),
                 "index_name": _VECTOR_INDEX_NAME,
-                "embedding": [
-                    float(x) for x in self._embedder.embed(filter_.fact_query)
-                ],
+                "embedding": embedding,
                 "k": k,
             }
             reason = "vector_query_error"

@@ -18,6 +18,7 @@ from potpie_context_engine.domain.ranking import (
     RankingService,
     TaskContext,
 )
+from potpie_context_engine.domain.scope_match import path_contains
 
 
 # Resource-store section claims live under the knowledge subgraph. Non-docs
@@ -257,9 +258,23 @@ RELEVANCE_FLOOR_FRACTION = 0.5
 RELEVANCE_FLOOR_MINIMUM = 0.05
 
 
-def graph_read_scope(scope: Mapping[str, Any]) -> dict[str, str]:
-    """Normalize scope keys used as hard filters by graph-read readers."""
-    out: dict[str, str] = {}
+ScopeValue = str | tuple[str, ...]
+"""One requested scope value, or several that the read accepts any of."""
+
+
+def scope_values(value: ScopeValue | None) -> tuple[str, ...]:
+    """Every value a requested scope key accepts."""
+    if value is None:
+        return ()
+    return (value,) if isinstance(value, str) else tuple(value)
+
+
+def graph_read_scope(scope: Mapping[str, Any]) -> dict[str, ScopeValue]:
+    """Normalize scope keys used as hard filters by graph-read readers.
+
+    A list keeps every value, and the read matches any of them.
+    """
+    out: dict[str, ScopeValue] = {}
     for key in (
         "repo",
         "service",
@@ -271,21 +286,41 @@ def graph_read_scope(scope: Mapping[str, Any]) -> dict[str, str]:
         "environment",
     ):
         value = scope.get(key) or scope.get(f"{key}s")
-        if isinstance(value, Iterable) and not isinstance(value, (str, Mapping)):
-            value = next(
-                (item for item in value if isinstance(item, str) and item.strip()),
-                None,
+        if isinstance(value, str):
+            value = (value,)
+        elif not isinstance(value, Iterable) or isinstance(value, Mapping):
+            continue
+        values = tuple(
+            dict.fromkeys(
+                item.strip().lower()
+                for item in value
+                if isinstance(item, str) and item.strip()
             )
-        if isinstance(value, str) and value.strip():
-            out[key] = value.strip().lower()
+        )
+        if len(values) == 1:
+            out[key] = values[0]
+        elif values:
+            out[key] = values
     return out
 
 
-def scope_ref_matches(row: ClaimRow, scope: Mapping[str, str], key: str) -> bool:
+def scope_ref_matches(row: ClaimRow, scope: Mapping[str, ScopeValue], key: str) -> bool:
     """Whether either endpoint of a claim row matches one requested scope key."""
+    if key in _PATH_SCOPE_KEYS:
+        return any(
+            _code_asset_key_matches_path(endpoint, requested)
+            for requested in _scope_paths(scope)
+            for endpoint in _endpoints(row)
+        )
+    return any(
+        _scope_value_matches(row, key, value) for value in scope_values(scope.get(key))
+    )
+
+
+def _scope_value_matches(row: ClaimRow, key: str, value: str) -> bool:
     if key == "repo":
         # URL-style scopes from older clients still identify a canonical GitHub PR exactly.
-        github = github_scope_name(scope["repo"])
+        github = github_scope_name(value)
         if github and any(
             re.fullmatch(
                 r"activity:github:pr:" + re.escape(github) + r":[0-9]+",
@@ -294,51 +329,56 @@ def scope_ref_matches(row: ClaimRow, scope: Mapping[str, str], key: str) -> bool
             for endpoint in _endpoints(row)
         ):
             return True
-        return any(
-            _repo_key_matches(endpoint, scope["repo"]) for endpoint in _endpoints(row)
-        )
+        return any(_repo_key_matches(endpoint, value) for endpoint in _endpoints(row))
     if key == "service":
         return any(
-            _scope_entity_key_matches(endpoint, scope["service"], prefix="service")
-            for endpoint in _endpoints(row)
-        )
-    if key in _PATH_SCOPE_KEYS:
-        requested = _scope_path(scope)
-        return bool(requested) and any(
-            _code_asset_key_matches_path(endpoint, requested)
+            _scope_entity_key_matches(endpoint, value, prefix="service")
             for endpoint in _endpoints(row)
         )
     return False
 
 
 def code_scope_conflicts(
-    requested_scope: Mapping[str, str], rule_scope: Mapping[str, Any]
+    requested_scope: Mapping[str, ScopeValue], rule_scope: Mapping[str, Any]
 ) -> bool:
-    """True when a stored rule scope cannot apply to the requested task scope."""
-    requested = dict(requested_scope)
-    rule = {
-        str(k): v.strip().lower()
-        for k, v in rule_scope.items()
-        if isinstance(v, str) and v.strip()
-    }
+    """True when a stored rule scope cannot apply to the requested task scope.
+
+    A key the task names several values for conflicts only when the rule
+    matches none of them.
+    """
+    rule: dict[str, tuple[str, ...]] = {}
+    for k, v in rule_scope.items():
+        values = (v,) if isinstance(v, str) else v if isinstance(v, tuple) else ()
+        clean = tuple(
+            item.strip().lower()
+            for item in values
+            if isinstance(item, str) and item.strip()
+        )
+        if clean:
+            rule[str(k)] = clean
     for key in ("language", "framework", "audience", "environment"):
-        if key in requested and key in rule and requested[key] != rule[key]:
+        wanted = scope_values(requested_scope.get(key))
+        if wanted and key in rule and not set(rule[key]) & set(wanted):
             return True
+    for key, same in (("repo", _repo_values_match), ("service", _service_values_match)):
+        wanted = scope_values(requested_scope.get(key))
+        if (
+            wanted
+            and key in rule
+            and not any(same(w, r) for w in wanted for r in rule[key])
+        ):
+            return True
+    requested_paths = _scope_paths(requested_scope)
+    rule_paths = rule.get("file_path", ()) + rule.get("path", ())
     if (
-        "repo" in requested
-        and "repo" in rule
-        and not _repo_values_match(requested["repo"], rule["repo"])
+        requested_paths
+        and rule_paths
+        and not any(
+            _paths_overlap(rule_path, path)
+            for rule_path in rule_paths
+            for path in requested_paths
+        )
     ):
-        return True
-    if (
-        "service" in requested
-        and "service" in rule
-        and not _service_values_match(requested["service"], rule["service"])
-    ):
-        return True
-    requested_path = _scope_path(requested)
-    rule_path = _scope_path(rule)
-    if requested_path and rule_path and not _paths_overlap(rule_path, requested_path):
         return True
     return False
 
@@ -409,13 +449,19 @@ def _clean_query(query: str | None) -> str | None:
 
 
 def _query_text_matches(row: ClaimRow, query: str) -> bool:
-    haystack = _query_haystack(row)
-    if query in haystack:
+    haystack = _words(_query_haystack(row))
+    phrase = _words(query)
+    # The whole query as consecutive words: "ci" matches "ci pipeline" and
+    # "ci/cd", never "decision".
+    if phrase and any(
+        haystack[i : i + len(phrase)] == phrase
+        for i in range(len(haystack) - len(phrase) + 1)
+    ):
         return True
     query_tokens = _query_tokens(query)
     if not query_tokens:
         return False
-    haystack_tokens = set(_query_tokens(haystack))
+    haystack_tokens = set(haystack)
     return all(token in haystack_tokens for token in query_tokens)
 
 
@@ -435,11 +481,26 @@ def _query_haystack(row: ClaimRow) -> str:
     return " ".join(part for part in parts if part).lower()
 
 
+# Words in any script; punctuation, slashes and dashes separate them.
+_WORD_RE = re.compile(r"\w+")
+
+# Two-letter words that carry no topic. Other short words ("db", "ui", "go",
+# "ci") are what the user is asking about and must match.
+_SHORT_STOPWORDS = frozenset(
+    {"a", "an", "as", "at", "be", "by", "do", "if", "in", "is", "it", "of"}
+    | {"on", "or", "so", "to", "up", "we"}
+)
+
+
+def _words(value: str) -> tuple[str, ...]:
+    return tuple(_WORD_RE.findall(value.casefold()))
+
+
 def _query_tokens(value: str) -> tuple[str, ...]:
     return tuple(
         token
-        for token in re.findall(r"[a-z0-9_./:-]+", value.lower())
-        if len(token) >= 3
+        for token in _words(value)
+        if token not in _SHORT_STOPWORDS and (len(token) >= 2 or not token.isascii())
     )
 
 
@@ -497,33 +558,16 @@ def _path_from_code_asset_key(endpoint: str) -> str | None:
     return path or None
 
 
-def _scope_path(scope: Mapping[str, str]) -> str | None:
+def _scope_paths(scope: Mapping[str, Any]) -> tuple[str, ...]:
     value = scope.get("file_path") or scope.get("path")
-    return _clean_path(value) if isinstance(value, str) else None
-
-
-def _clean_path(value: str) -> str:
-    return value.strip().lower().strip("/")
+    if isinstance(value, (str, tuple)):
+        return scope_values(value)
+    return ()
 
 
 def _paths_overlap(left: str, right: str) -> bool:
-    left_clean = _strip_glob(_clean_path(left))
-    right_clean = _strip_glob(_clean_path(right))
-    if not left_clean or not right_clean:
-        return True
-    return (
-        left_clean == right_clean
-        or left_clean.startswith(right_clean + "/")
-        or right_clean.startswith(left_clean + "/")
-    )
-
-
-def _strip_glob(path: str) -> str:
-    out = path.rstrip("/")
-    for suffix in ("/**", "/*", "**", "*"):
-        if out.endswith(suffix):
-            out = out[: -len(suffix)].rstrip("/")
-    return out
+    """Whether either path, directory or glob covers the other."""
+    return path_contains(left, right) or path_contains(right, left)
 
 
 __all__ = [
@@ -543,6 +587,8 @@ __all__ = [
     "make_task_context",
     "rank_candidates",
     "relative_relevance_floor",
+    "ScopeValue",
+    "scope_values",
     "row_in_anchor_set",
     "row_matches_query",
     "scope_ref_matches",

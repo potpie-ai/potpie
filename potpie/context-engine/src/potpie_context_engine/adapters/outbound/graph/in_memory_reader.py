@@ -30,6 +30,7 @@ from potpie_context_engine.core.search_profile import annotate, profile_claim_lo
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
     claim_matches_post_filter,
     embedding_score,
+    usable_query_vector,
 )
 
 from potpie_context_engine.domain.ports.embedder import EmbedderPort
@@ -191,6 +192,8 @@ class InMemoryClaimQueryStore:
         if self.embedder is not None:
             try:
                 qvec = self.embedder.embed(query)
+                if not usable_query_vector(qvec):
+                    raise ValueError("query has no usable embedding")
                 scored = [
                     (row, cosine_similarity(qvec, self._row_vector(row)))
                     for row in candidates

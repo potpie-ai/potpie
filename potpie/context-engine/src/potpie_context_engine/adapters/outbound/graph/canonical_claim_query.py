@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timezone
 
 from potpie_context_engine.core.repository_visibility import NO_REPOSITORY
@@ -165,12 +165,22 @@ def stamp_similarity(rows: Iterable[ClaimRow], query: str) -> list[ClaimRow]:
     return stamp_scored_rows(scored)
 
 
+def usable_query_vector(vector: Sequence[float]) -> bool:
+    """Whether a query embedding has a direction a vector search can use."""
+    return all(math.isfinite(x) for x in vector) and any(vector)
+
+
 def stamp_scored_rows(scored: Iterable[tuple[float, ClaimRow]]) -> list[ClaimRow]:
-    """Stamp precomputed scores onto rows, preserving score order."""
+    """Stamp precomputed scores onto rows, preserving score order.
+
+    A non-finite score (NaN from a degenerate vector) is stamped as 0.0.
+    """
     out: list[ClaimRow] = []
     for score, row in scored:
         props = dict(row.properties)
-        props["semantic_similarity"] = float(score)
+        props["semantic_similarity"] = (
+            float(score) if math.isfinite(float(score)) else 0.0
+        )
         out.append(dataclasses.replace(row, properties=props))
     return out
 
