@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import typer
@@ -107,10 +108,12 @@ def test_the_opened_url_carries_a_handoff_code_not_the_token(calls, capsys) -> N
     assert calls["post"] == (f"{BASE}/ui/api/handoff", BEARER)
 
 
-def test_no_open_json_keeps_the_url_and_warning_contract(calls) -> None:
+def test_no_open_json_keeps_the_url_and_warning_contract(calls, monkeypatch) -> None:
     """Callers that open the page themselves read ``url`` and ``warning``. The
     URL must carry the code (the page is useless without a session) and must
     never carry the daemon token."""
+    launch = Mock()
+    monkeypatch.setattr(ui_cmd.webbrowser, "open", launch)
     payload = _run_json("--no-open")
 
     assert payload == {
@@ -119,16 +122,38 @@ def test_no_open_json_keeps_the_url_and_warning_contract(calls) -> None:
         "origin": "local",
         "warning": None,
     }
+    launch.assert_not_called()
     assert TOKEN not in json.dumps(payload)
 
 
-def test_the_browser_is_opened_on_the_handoff_url(calls, monkeypatch) -> None:
-    opened: list[str] = []
-    monkeypatch.setattr(ui_cmd.webbrowser, "open", opened.append)
+def test_the_browser_is_opened_on_the_handoff_url(calls, monkeypatch, capsys) -> None:
+    launch = Mock(return_value=True)
+    monkeypatch.setattr(ui_cmd.webbrowser, "open", launch)
 
     ui_cmd.ui_command(open_browser=True, pot=None)
 
-    assert opened == [f"{BASE}/ui?host=local&k=handoff-code"]
+    launch.assert_called_once_with(f"{BASE}/ui?host=local&k=handoff-code")
+    assert "opening in your browser" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "error", [None, OSError("browser unavailable")], ids=["returns-false", "raises"]
+)
+def test_browser_launch_failure_keeps_the_handoff_url(
+    calls, monkeypatch, capsys, error
+) -> None:
+    launch = Mock(return_value=False, side_effect=error)
+    monkeypatch.setattr(ui_cmd.webbrowser, "open", launch)
+
+    ui_cmd.ui_command(open_browser=True, pot=None)
+    printed = capsys.readouterr().out
+
+    assert "open the URL above yourself" in printed
+    assert "opening in your browser" not in printed
+    payload = _run_json("--open")
+    assert payload["url"] == f"{BASE}/ui?host=local&k=handoff-code"
+    assert payload["url"] in printed
+    assert "open the URL above yourself" in payload["warning"]
 
 
 def test_a_daemon_that_rejects_the_credential_is_reported(calls, monkeypatch) -> None:

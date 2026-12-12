@@ -1681,6 +1681,7 @@
         "test_the_opened_url_carries_a_handoff_code_not_the_token",
         "test_no_open_json_keeps_the_url_and_warning_contract",
         "test_the_browser_is_opened_on_the_handoff_url",
+        "test_browser_launch_failure_keeps_the_handoff_url",
         "test_a_daemon_that_rejects_the_credential_is_reported",
         "test_an_unreadable_credential_sends_no_header_and_is_reported",
         "test_a_daemon_that_refuses_a_session_is_reported",

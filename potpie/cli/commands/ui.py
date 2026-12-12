@@ -96,9 +96,11 @@ def ui_command(
         url = f"{base}/ui?{urlencode(params)}"
         if open_browser and warning is None:
             try:
-                webbrowser.open(url)
+                opened = webbrowser.open(url)
             except Exception:  # noqa: BLE001
-                pass
+                opened = False
+            if not opened:
+                warning = "could not open a browser — open the URL above yourself."
         lines = [
             f"Potpie Graph Explorer → {url}",
             f"  host: {host_registry.origin_label(target)}",
