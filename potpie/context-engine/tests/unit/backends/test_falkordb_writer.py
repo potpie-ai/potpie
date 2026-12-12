@@ -607,6 +607,108 @@ def test_ensure_lite_durability_enables_aof_and_waits_for_the_rewrite(
     assert _aof_is_ready(path), "must not return before the manifest exists"
 
 
+def test_ensure_lite_durability_waits_for_a_rewrite_however_long_it_runs(
+    tmp_path, monkeypatch
+) -> None:
+    # A big graph rewrites for longer than any fixed bound. Returning early
+    # lets the caller acknowledge writes that a crash then loses.
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    clock = {"now": 0.0}
+
+    def _tick() -> float:
+        clock["now"] += 10.0  # every poll looks ten seconds later
+        return clock["now"]
+
+    monkeypatch.setattr(
+        falkordb_writer, "time", SimpleNamespace(monotonic=_tick, sleep=lambda _s: None)
+    )
+    path = _lite_db(tmp_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    polls = {"n": 0}
+
+    def _info(_section: str) -> dict[str, object]:
+        polls["n"] += 1
+        if polls["n"] < 30:  # about five minutes of rewriting
+            return {"aof_rewrite_in_progress": 1, "aof_last_bgrewrite_status": "ok"}
+        aof = _aof_dir(path)
+        os.makedirs(aof, exist_ok=True)
+        open(os.path.join(aof, "appendonly.aof.manifest"), "w").write("x")
+        return {"aof_rewrite_in_progress": 0, "aof_last_bgrewrite_status": "ok"}
+
+    db = SimpleNamespace(
+        connection=SimpleNamespace(config_set=lambda _k, _v: None, info=_info)
+    )
+    _ensure_lite_durability(db, path)
+
+    assert _aof_is_ready(path), "returned before a still-running rewrite finished"
+
+
+def test_ensure_lite_durability_stops_waiting_when_the_rewrite_fails(
+    tmp_path, monkeypatch
+) -> None:
+    # Redis retries a failed rewrite with a growing backoff, so the rewrite
+    # still looks scheduled; the failure status must end the wait.
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    clock = {"now": 0.0}
+
+    def _tick() -> float:
+        clock["now"] += 10.0
+        return clock["now"]
+
+    monkeypatch.setattr(
+        falkordb_writer, "time", SimpleNamespace(monotonic=_tick, sleep=lambda _s: None)
+    )
+    path = _lite_db(tmp_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    db = SimpleNamespace(
+        connection=SimpleNamespace(
+            config_set=lambda _k, _v: None,
+            # What Redis reports between a failed rewrite and its retry.
+            info=lambda _section: {
+                "aof_rewrite_in_progress": 0,
+                "aof_rewrite_scheduled": 1,
+                "aof_last_bgrewrite_status": "err",
+            },
+        )
+    )
+    _ensure_lite_durability(db, path)
+    assert _aof_is_ready(path) is False
+
+
+def test_ensure_lite_durability_waits_for_a_retry_already_running(
+    tmp_path, monkeypatch
+) -> None:
+    # A second open can attach while Redis retries an earlier failure. The
+    # status still says "err" then, but the retry may yet finish the AOF.
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    monkeypatch.setattr(
+        falkordb_writer,
+        "time",
+        SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda _s: None),
+    )
+    path = _lite_db(tmp_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    polls = {"n": 0}
+
+    def _info(_section: str) -> dict[str, object]:
+        polls["n"] += 1
+        if polls["n"] < 5:
+            return {"aof_rewrite_in_progress": 1, "aof_last_bgrewrite_status": "err"}
+        aof = _aof_dir(path)
+        os.makedirs(aof, exist_ok=True)
+        open(os.path.join(aof, "appendonly.aof.manifest"), "w").write("x")
+        return {"aof_rewrite_in_progress": 0, "aof_last_bgrewrite_status": "ok"}
+
+    db = SimpleNamespace(
+        connection=SimpleNamespace(config_set=lambda _k, _v: None, info=_info)
+    )
+    _ensure_lite_durability(db, path)
+    assert _aof_is_ready(path), "stopped waiting while a retry was running"
+
+
 def test_ensure_lite_durability_warns_but_never_blocks_startup(tmp_path) -> None:
     # A store that will not take the setting is exactly as usable as before, so
     # this degrades rather than bricking the CLI.
