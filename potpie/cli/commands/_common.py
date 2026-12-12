@@ -34,12 +34,19 @@ from potpie_context_engine.core.errors import (
     PotNameConflict,
     PotNotFound,
 )
+from potpie_context_engine.core.repository_identity import (
+    normalize_repo_ref,
+    repo_identity_key,
+    repo_ref_spellings,
+)
 
 from potpie.auth.ports.credentials import CredentialStore
+from potpie.cli.repo_location import current_git_remote as shared_current_git_remote
 from potpie.cli.repo_location import (
-    current_git_remote as shared_current_git_remote,
-    normalize_repo_ref as shared_normalize_repo_ref,
-    repo_identity_key,
+    current_git_remote_locator as shared_current_git_remote_locator,
+)
+from potpie.cli.repo_location import (
+    current_git_remote_spellings as shared_current_git_remote_spellings,
 )
 from potpie.pots.resolution import (
     ARCHIVED_POT_NEXT_ACTION,
@@ -784,7 +791,13 @@ def _context_selector(explicit_pot: str | None):
         return ContextSelector(kind="explicit", value=explicit_pot)
     repo = current_repo_identity_for_cli()
     if repo:
-        return ContextSelector(kind="repository", value=repo_identity_key(repo))
+        # An origin that spells out its default port goes as a credential-free
+        # URL, so the daemon also matches the ``host:443/o/r`` older versions
+        # stored; the bare key alone cannot say which default it dropped.
+        return ContextSelector(
+            kind="repository",
+            value=_current_repo_locator() or repo_identity_key(repo),
+        )
     return ContextSelector(kind="active")
 
 
@@ -1159,11 +1172,15 @@ def resolve_pot_scope(
     if explicit:
         return resolve_pot_ref(host, explicit, hint_prefix="--pot").pot_id, "explicit"
     pots = _directory(host)
-    repo_identity = _current_repo_identity() if infer_from_repo else None
-    default_pot = _repo_default_pot_id(host, repo_identity)
-    if default_pot:
-        return default_pot, "repo_default"
-    matches = _pots_matching_current_repo(host) if infer_from_repo else []
+    # The answer names the pot every later call uses, so a lookup that fails
+    # is refused rather than read as "no match" and sent to the active pot.
+    # The origin's older spelling (``host:443/o/r``) finds a default stored
+    # before default ports were dropped.
+    for repo_key in _current_repo_keys() if infer_from_repo else ():
+        default_pot = repo_default_pot_id(host, repo_key, strict=True)
+        if default_pot:
+            return default_pot, "repo_default"
+    matches = _pots_matching_current_repo(host, strict=True) if infer_from_repo else []
     active = pots.active_pot()
     if len(matches) == 1:
         return matches[0][0], "linked_repo"
@@ -1335,12 +1352,13 @@ def repo_pot_candidates(
     host: Any, repo: str | None = None, *, include_counts: bool = True
 ) -> dict[str, Any]:
     repo_identity = _repo_identity_from_option(repo)
+    keys = repo_keys_from_option(repo)
     matches = (
         _pots_matching_current_repo(host)
         if repo in (None, "", ".", "current")
-        else _pots_matching_repo_identity(host, repo_identity)
+        else _pots_matching_repo_keys(host, keys)
     )
-    default_pot_id = _repo_default_pot_id(host, repo_identity)
+    default_pot_id = _repo_default_for_keys(host, keys)
     active = _safe_call(lambda: _directory(host).active_pot(), None)
     rows: list[dict[str, Any]] = []
     for pot_id, name in matches:
@@ -1365,12 +1383,13 @@ def repo_pot_candidates(
 
 def repo_effective_pot_info(host: Any, repo: str | None = None) -> dict[str, Any]:
     repo_identity = _repo_identity_from_option(repo)
+    keys = repo_keys_from_option(repo)
     matches = (
         _pots_matching_current_repo(host)
         if repo in (None, "", ".", "current")
-        else _pots_matching_repo_identity(host, repo_identity)
+        else _pots_matching_repo_keys(host, keys)
     )
-    default_pot_id = _repo_default_pot_id(host, repo_identity)
+    default_pot_id = _repo_default_for_keys(host, keys)
     active = _safe_call(lambda: _directory(host).active_pot(), None)
     active_id = getattr(active, "pot_id", None) if active is not None else None
     match_ids = {pot_id for pot_id, _ in matches}
@@ -1705,6 +1724,31 @@ def pot_source_count(host: Any, pot_id: str) -> int:
     )
 
 
+def repo_keys_from_option(repo: str | None) -> tuple[str, ...]:
+    """Every key ``--repo`` (or the current repo) may be stored under.
+
+    The canonical key comes first. A URL that spells out its scheme's default
+    port also has the ``host:443/o/r`` key older versions stored.
+    """
+    if repo in (None, "", ".", "current"):
+        return _current_repo_keys()
+    value = (repo or "").strip()
+    key = repo_identity_key(value)
+    if not key:
+        return ()
+    if "://" in value:
+        return tuple(dict.fromkeys((key, *repo_ref_spellings(value))))
+    return (key,)
+
+
+def _repo_default_for_keys(host: Any, keys: tuple[str, ...]) -> str | None:
+    for key in keys:
+        pot_id = _repo_default_pot_id(host, key)
+        if pot_id:
+            return pot_id
+    return None
+
+
 def _repo_identity_from_option(repo: str | None) -> str | None:
     return (
         _current_repo_identity()
@@ -1724,7 +1768,9 @@ def _pot_summary(host: Any, pot_id: str | None) -> dict[str, Any] | None:
     }
 
 
-def _pots_matching_current_repo(host: Any) -> list[tuple[str, str]]:
+def _pots_matching_current_repo(
+    host: Any, *, strict: bool = False
+) -> list[tuple[str, str]]:
     """Return ``(pot_id, name)`` for every pot whose repo source matches cwd.
 
     A pot is the project boundary, not a single repository. This helper only
@@ -1739,24 +1785,22 @@ def _pots_matching_current_repo(host: Any) -> list[tuple[str, str]]:
         cwd = Path.cwd().resolve()
     except OSError:
         return []
-    remote = _current_git_remote(cwd)
+    remotes = _current_git_remote_spellings(cwd)
     return _pots_matching_repo_source(
-        host, lambda ref: _repo_source_matches_cwd(ref, cwd=cwd, remote=remote)
+        host,
+        lambda ref: _repo_source_matches_cwd(ref, cwd=cwd, remotes=remotes),
+        strict=strict,
     )
 
 
-def _pots_matching_repo_identity(
-    host: Any, repo_identity: str | None
-) -> list[tuple[str, str]]:
-    if not repo_identity:
+def _pots_matching_repo_keys(host: Any, keys: tuple[str, ...]) -> list[tuple[str, str]]:
+    if not keys:
         return []
-    return _pots_matching_repo_source(
-        host, lambda ref: repo_identity_key(ref) == repo_identity
-    )
+    return _pots_matching_repo_source(host, lambda ref: repo_identity_key(ref) in keys)
 
 
 def _pots_matching_repo_source(
-    host: Any, matches_ref: Callable[[str], bool]
+    host: Any, matches_ref: Callable[[str], bool], *, strict: bool = False
 ) -> list[tuple[str, str]]:
     """``(pot_id, name)`` for each live pot with a repo source ``matches_ref`` accepts.
 
@@ -1765,7 +1809,7 @@ def _pots_matching_repo_source(
     directory contains the cwd, or which remote the tree has, is a client-side
     fact. One entry per pot, in pot order, as the per-pot walk produced.
     """
-    index = _safe_call(lambda: _directory(host).list_repo_sources(), [])
+    index = _lookup(lambda: _directory(host).list_repo_sources(), [], strict=strict)
     matches: list[tuple[str, str]] = []
     matched: set[str] = set()
     for row in index or ():
@@ -1782,6 +1826,24 @@ def _pots_matching_repo_source(
     return matches
 
 
+def _current_repo_locator() -> str | None:
+    """The origin as ``scheme://host:port/path`` when it has an older spelling."""
+    try:
+        cwd = Path.cwd().resolve()
+    except OSError:
+        return None
+    return shared_current_git_remote_locator(cwd)
+
+
+def _current_repo_keys() -> tuple[str, ...]:
+    """Every key the working tree's repo may be stored under, newest first."""
+    try:
+        cwd = Path.cwd().resolve()
+    except OSError:
+        return ()
+    return _current_git_remote_spellings(cwd) or (str(cwd),)
+
+
 def _current_repo_identity() -> str | None:
     try:
         cwd = Path.cwd().resolve()
@@ -1790,18 +1852,20 @@ def _current_repo_identity() -> str | None:
     return _current_git_remote(cwd) or str(cwd)
 
 
-def repo_default_pot_id(host: Any, repo_identity: str | None) -> str | None:
+def repo_default_pot_id(
+    host: Any, repo_identity: str | None, *, strict: bool = False
+) -> str | None:
     """Return the locally persisted default pot id for a repo identity, if valid."""
     if not repo_identity:
         return None
     getter = getattr(_directory(host), "repo_default", None)
     if not callable(getter):
         return None
-    pot_id = _safe_call(lambda: getter(repo=repo_identity), None)
+    pot_id = _lookup(lambda: getter(repo=repo_identity), None, strict=strict)
     if not pot_id:
         return None
     pot_id = str(pot_id)
-    pot = _pot_for_id(host, pot_id)
+    pot = _pot_for_id(host, pot_id, strict=strict)
     # A pointer at a pot that is gone or archived is stale, not authoritative:
     # an archived pot's graph state was cleared, so routing there answers empty.
     if pot is None or is_archived(pot):
@@ -1819,8 +1883,8 @@ def _repo_default_pot_id(host: Any, repo_identity: str | None) -> str | None:
     return repo_default_pot_id(host, repo_identity)
 
 
-def _pot_for_id(host: Any, pot_id: str):
-    for pot in _safe_call(lambda: _directory(host).list_pots(), []) or []:
+def _pot_for_id(host: Any, pot_id: str, *, strict: bool = False):
+    for pot in _lookup(lambda: _directory(host).list_pots(), [], strict=strict) or []:
         if getattr(pot, "pot_id", None) == pot_id:
             return pot
     return None
@@ -1833,8 +1897,26 @@ def _safe_call(fn, default):
         return default
 
 
+def _lookup(fn, default, *, strict: bool):
+    """``fn()``; on failure ``default``, or with ``strict`` a refusal."""
+    if not strict:
+        return _safe_call(fn, default)
+    try:
+        return fn()
+    except Exception:  # noqa: BLE001 - any lookup failure is "cannot say"
+        fail(
+            code="context_selection_unavailable",
+            message="Potpie could not read which pot this repo belongs to.",
+            next_action=(
+                "check daemon readiness with 'potpie doctor', or name the pot "
+                "with '--pot <id-or-name>'"
+            ),
+            exit_code=EXIT_UNAVAILABLE,
+        )
+
+
 def _repo_source_matches_cwd(
-    source_name: str, *, cwd: Path, remote: str | None
+    source_name: str, *, cwd: Path, remotes: tuple[str, ...]
 ) -> bool:
     if not source_name:
         return False
@@ -1851,16 +1933,20 @@ def _repo_source_matches_cwd(
         ):
             return True
 
-    normalized_source = _normalize_repo_ref(source_name)
-    return bool(remote and normalized_source and normalized_source == remote)
+    normalized_source = normalize_repo_ref(source_name)
+    return bool(normalized_source and normalized_source in remotes)
 
 
 def _current_git_remote(cwd: Path) -> str | None:
     return shared_current_git_remote(cwd)
 
 
-def _normalize_repo_ref(value: str) -> str | None:
-    return shared_normalize_repo_ref(value)
+def _current_git_remote_spellings(cwd: Path) -> tuple[str, ...]:
+    """The origin's key, then the spelling older versions stored, if any."""
+    remote = _current_git_remote(cwd)
+    if not remote:
+        return ()
+    return tuple(dict.fromkeys((remote, *shared_current_git_remote_spellings(cwd))))
 
 
 _ROUTING_REASON_LABELS: Final[dict[str, str]] = {

@@ -508,3 +508,178 @@ def test_graph_history_plan_returns_envelope() -> None:
             "include_claims": True,
         }
     ]
+
+
+@pytest.mark.parametrize(
+    ("app_name", "argv"),
+    [
+        ("graph", ["propose", "--file", "{file}"]),
+        (
+            "root",
+            ["record", "--type", "feature_note", "--summary", "retry with backoff"],
+        ),
+    ],
+)
+def test_engine_calls_go_to_the_pot_the_cli_resolved(
+    monkeypatch, tmp_path, app_name, argv
+) -> None:
+    """The engine is asked for the pot the CLI resolved, not for raw ``--pot``.
+
+    Without ``--pot`` the engine used to receive a repository selector it
+    matched differently (exact keys only, else the active pot), so a command
+    run in a subdirectory of a linked repo reported one pot and wrote another.
+    """
+    from potpie.cli.commands import query
+    from potpie.cli.main import app as root_app
+
+    seen: list[str | None] = []
+
+    class _Stop(Exception):
+        pass
+
+    def _client(pot=None, **_kwargs):
+        seen.append(pot)
+        raise _Stop
+
+    monkeypatch.setattr(graph, "get_root_runtime", lambda: None)
+    for module in (graph, query):
+        monkeypatch.setattr(module, "resolve_pot_id", lambda *_a, **_k: "pot_linked")
+        monkeypatch.setattr(module, "get_engine_client", _client)
+    payload_file = tmp_path / "mutation.json"
+    payload_file.write_text(json.dumps(_valid_mutation_payload()), encoding="utf-8")
+    argv = [arg.format(file=payload_file) for arg in argv]
+
+    CliRunner().invoke(graph.graph_app if app_name == "graph" else root_app, argv)
+
+    assert seen == ["pot_linked"]
+
+
+def test_a_failed_repo_lookup_is_refused_not_sent_to_the_active_pot(
+    monkeypatch,
+) -> None:
+    """The resolved pot is authoritative now, so a failed lookup cannot guess."""
+    from types import SimpleNamespace
+
+    def _down():
+        raise OSError("store down")
+
+    directory = SimpleNamespace(
+        active_pot=lambda: SimpleNamespace(pot_id="pot_active"),
+        list_pots=lambda: [],
+        repo_default=lambda repo: None,
+        list_repo_sources=_down,
+    )
+    monkeypatch.setattr(_common, "_directory", lambda host=None: directory)
+    monkeypatch.setattr(_common, "_current_repo_identity", lambda: "/srv/shop")
+
+    with pytest.raises(_common.CliExpectedFailureExit) as raised:
+        _common.resolve_pot_id(None)
+
+    assert raised.value.error_code == "context_selection_unavailable"
+    assert raised.value.exit_code == _common.EXIT_UNAVAILABLE
+
+
+def test_a_failed_pot_listing_does_not_mark_the_repo_default_stale(
+    monkeypatch,
+) -> None:
+    """A default that cannot be checked is refused, not skipped for the active pot."""
+    from types import SimpleNamespace
+
+    def _down():
+        raise OSError("store down")
+
+    directory = SimpleNamespace(
+        active_pot=lambda: SimpleNamespace(pot_id="pot_active"),
+        list_pots=_down,
+        repo_default=lambda repo: "pot_default",
+        list_repo_sources=lambda: [],
+    )
+    monkeypatch.setattr(_common, "_directory", lambda host=None: directory)
+    monkeypatch.setattr(_common, "_current_repo_identity", lambda: "/srv/shop")
+
+    with pytest.raises(_common.CliExpectedFailureExit) as raised:
+        _common.resolve_pot_id(None)
+
+    assert raised.value.error_code == "context_selection_unavailable"
+
+
+def test_a_default_stored_under_the_origins_older_spelling_still_routes(
+    monkeypatch,
+) -> None:
+    """An ``https://host:443`` origin was stored as ``host:443/o/r`` before."""
+    from types import SimpleNamespace
+
+    from potpie.cli import repo_location
+
+    defaults = {"github.com:443/acme/shop": "pot_shop", "github.com/acme/shop": None}
+    directory = SimpleNamespace(
+        active_pot=lambda: SimpleNamespace(pot_id="pot_active"),
+        list_pots=lambda: [SimpleNamespace(pot_id="pot_shop", archived=False)],
+        repo_default=lambda repo: defaults.get(repo),
+        list_repo_sources=lambda: [],
+    )
+    monkeypatch.setattr(_common, "_directory", lambda host=None: directory)
+    monkeypatch.setattr(
+        repo_location,
+        "run_git_probe",
+        lambda *_a, **_k: "https://github.com:443/acme/shop.git",
+    )
+
+    assert _common.resolve_pot_scope(None) == ("pot_shop", "repo_default")
+
+
+def test_default_show_and_clear_cover_the_older_spelling(monkeypatch) -> None:
+    """A binding stored as ``host:443/o/r`` is shown and cleared, not hidden."""
+    from types import SimpleNamespace
+
+    from potpie.cli.commands import pots
+    from potpie.cli.main import app
+
+    defaults = {"github.com:443/acme/shop": "pot_shop"}
+
+    def _clear(*, repo):
+        return defaults.pop(repo, None) is not None
+
+    directory = SimpleNamespace(
+        active_pot=lambda: None,
+        list_pots=lambda: [
+            SimpleNamespace(pot_id="pot_shop", name="shop", archived=False)
+        ],
+        repo_default=lambda repo: defaults.get(repo),
+        clear_repo_default=_clear,
+        list_repo_sources=lambda: [],
+        list_sources=lambda pot_id: [],
+    )
+    monkeypatch.setattr(_common, "_directory", lambda host=None: directory)
+    monkeypatch.setattr(pots, "pot_directory", lambda **_k: directory)
+    monkeypatch.setattr(pots, "get_root_runtime", lambda: None)
+    url = "https://github.com:443/acme/shop.git"
+
+    linked = _common.repo_pot_candidates(None, url, include_counts=False)
+    assert linked["default_pot_id"] == "pot_shop"
+
+    result = CliRunner().invoke(
+        app, ["--json", "pot", "default", "clear", "--repo", url]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["cleared"] is True
+    assert defaults == {}
+
+
+def test_the_daemon_selector_keeps_the_scheme_when_an_older_spelling_exists(
+    monkeypatch,
+) -> None:
+    from potpie.cli import repo_location
+
+    monkeypatch.setattr(
+        repo_location,
+        "run_git_probe",
+        lambda *_a, **_k: "https://user:tok@github.com:443/acme/shop.git",
+    )
+
+    selector = _common._context_selector(None)
+
+    assert (selector.kind, selector.value) == (
+        "repository",
+        "https://github.com:443/acme/shop",
+    )

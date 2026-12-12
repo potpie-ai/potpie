@@ -21,6 +21,7 @@ runner = CliRunner()
 def fake_sink(monkeypatch: pytest.MonkeyPatch) -> RecordingAnalyticsSink:
     sink = RecordingAnalyticsSink()
     monkeypatch.setattr(product_analytics, "_sink", sink)
+    monkeypatch.setattr(query, "resolve_pot_id", lambda _host, _pot: "pot_1")
     monkeypatch.setattr(
         product_analytics,
         "current_telemetry_context",
@@ -39,6 +40,11 @@ def fake_sink(monkeypatch: pytest.MonkeyPatch) -> RecordingAnalyticsSink:
         ),
     )
     return sink
+
+
+def _resolved(pot: str | None, client: object) -> object:
+    assert pot == "pot_1", "the engine client must get the pot the CLI resolved"
+    return client
 
 
 def _query_app() -> typer.Typer:
@@ -92,7 +98,7 @@ def test_context_commands_emit_canonical_activation_events(
         resolve=lambda _request: envelope,
         search=lambda _request: envelope,
     )
-    monkeypatch.setattr(query, "get_engine_client", lambda _pot: client)
+    monkeypatch.setattr(query, "get_engine_client", lambda pot: _resolved(pot, client))
     monkeypatch.setattr(query, "run_engine_operation", lambda result: result)
 
     result = runner.invoke(_query_app(), [command, argument])
@@ -132,7 +138,7 @@ def test_non_activation_command_emits_no_activation_events(
         mutations_applied=1,
     )
     client = SimpleNamespace(record=lambda _request: receipt)
-    monkeypatch.setattr(query, "get_engine_client", lambda _pot: client)
+    monkeypatch.setattr(query, "get_engine_client", lambda pot: _resolved(pot, client))
     monkeypatch.setattr(query, "run_engine_operation", lambda result: result)
 
     result = runner.invoke(

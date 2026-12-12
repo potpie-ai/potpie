@@ -690,6 +690,42 @@ def test_an_unusable_environment_override_is_reported_not_counted_as_configured(
     assert "POTPIE_MANAGED_URL" in _run("host", "list").output
 
 
+def test_a_password_in_an_unusable_managed_url_is_not_echoed(home, monkeypatch) -> None:
+    for url in (
+        "http://user:hunter2@svc.example/x",
+        "http://:hunter2@svc.example/x",
+        "https://user:hunter2@svc.example",
+        "http://user:hunter2/x@svc.example/x",
+        "http://user:hunter2@tailvalue@svc.example/x",
+        "http://user:hunter2@svc.example:80x/x",
+    ):
+        monkeypatch.setenv("POTPIE_MANAGED_URL", url)
+        monkeypatch.setenv("POTPIE_MANAGED_TOKEN", "")
+
+        problem = hosts.managed_endpoint_problem()
+
+        assert problem is not None
+        assert "hunter2" not in problem and "tailvalue" not in problem
+
+
+def test_a_hand_edited_stored_url_is_not_quoted_in_a_token_mismatch(
+    home, monkeypatch
+) -> None:
+    monkeypatch.setenv("POTPIE_MANAGED_URL", "https://other.example")
+    monkeypatch.delenv("POTPIE_MANAGED_TOKEN", raising=False)
+    for stored in (
+        "http://user:hunter2/x@svc.example/x",
+        "https://svc.example/?pwd=hunter2",
+        "https://svc.example/hunter2",
+    ):
+        hosts._write_state({"managed_url": stored, "managed_token": "t"})
+
+        problem = hosts.managed_endpoint_problem()
+
+        assert problem is not None and "stored token belongs to" in problem
+        assert "hunter2" not in problem
+
+
 def test_a_usable_environment_override_wins_over_the_file(
     home, configured, monkeypatch
 ) -> None:

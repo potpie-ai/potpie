@@ -33,7 +33,7 @@ from .ports.claim_query import (
     entity_properties_many,
 )
 from .reconciliation import MutationBatch
-from .repository_identity import normalize_repo_ref
+from .repository_identity import normalize_repo_ref, repo_ref_spellings
 
 #: The stored list of contributing repositories, each ``host/owner/repo``.
 REPOSITORIES_PROPERTY = "prov_repositories"
@@ -323,17 +323,21 @@ def allowed_lookup(
             )
         return found
 
-    def repository(item: Any) -> str:
-        name = normalize_repo_ref(item) if isinstance(item, str) else None
-        if not name:
+    def repository(item: Any) -> tuple[str, ...]:
+        # Stored provenance is compared as written, so a URL that spells its
+        # default port out also matches the ``host:443/o/r`` older writes kept.
+        names = repo_ref_spellings(item) if isinstance(item, str) else ()
+        if not names:
             raise ValueError(f"an allowed repository must be a name, not {item!r}")
-        return name
+        return names
 
     def lookup(pot_id: str) -> AllowedSources | None:
         ids = answer(source_ids, pot_id)
         names = answer(repositories, pot_id)
         hidden = frozenset(
-            repository(item) for item in answer(hidden_repositories, pot_id) or ()
+            name
+            for item in answer(hidden_repositories, pot_id) or ()
+            for name in repository(item)
         )
         if ids is None and names is None:
             # No allow list: everything is shown but what was removed.
@@ -348,7 +352,9 @@ def allowed_lookup(
                 raise ValueError("an allowed source id must be a positive integer")
         return AllowedSources(
             ids=frozenset(ids or ()),
-            repositories=frozenset(repository(item) for item in names or ()),
+            repositories=frozenset(
+                name for item in names or () for name in repository(item)
+            ),
             hidden_repositories=hidden,
         )
 

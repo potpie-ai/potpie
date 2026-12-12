@@ -414,7 +414,7 @@ def register(root: typer.Typer) -> None:
 
                 shell = get_root_runtime()
                 pot_id = resolve_pot_id(shell, pot)
-                client = get_engine_client(pot)
+                client = get_engine_client(pot_id)
                 data_plane = run_engine_operation(
                     client.data_plane_status(DataPlaneStatusRequest())
                 )

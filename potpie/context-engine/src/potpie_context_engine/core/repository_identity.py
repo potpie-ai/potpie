@@ -23,8 +23,45 @@ def github_scope_name(scope: str) -> str | None:
     return match[1] if match else None
 
 
+# Each scheme's own default port: ``https://host:443/o/r`` is ``host/o/r``,
+# while ``https://host:22/o/r`` is another endpoint and keeps its port.
+_DEFAULT_PORTS = {"http": 80, "https": 443, "ssh": 22, "git+ssh": 22, "git": 9418}
+# scp-like ``user@host:path`` (``git@``, ``org-123@`` and so on).
+_SCP_REMOTE = re.compile(r"[^@/:\s]+@(?P<host>[^@/:\s]+):(?P<path>.+)")
+
+
 def normalize_repo_ref(value: str) -> str | None:
-    """Collapse a git remote to a comparable ``host/owner/repo`` spelling."""
+    """Collapse a git remote to a comparable ``host/owner/repo`` spelling.
+
+    Userinfo never reaches the result: a URL drops it, and any other spelling
+    that carries it before the path is not a repository identity (``None``),
+    because the key is persisted and sent to hosts. A spelling without a
+    scheme keeps any port it has, since which default it meant is unknown.
+    """
+    return _normalize(value, keep_default_port=False)
+
+
+def repo_ref_spellings(value: str) -> tuple[str, ...]:
+    """The identity of ``value`` and the spelling older versions stored for it.
+
+    Older versions kept a URL's explicit port even when it was the scheme's
+    default, so ``https://host:443/o/r`` was stored as ``host:443/o/r``. Only
+    a URL that spells its scheme's default port out has that second spelling;
+    any other value has one.
+    """
+    return tuple(
+        dict.fromkeys(
+            name
+            for name in (
+                _normalize(value, keep_default_port=False),
+                _normalize(value, keep_default_port=True),
+            )
+            if name
+        )
+    )
+
+
+def _normalize(value: str, *, keep_default_port: bool) -> str | None:
     raw = (value or "").strip()
     if not raw:
         return None
@@ -33,9 +70,6 @@ def normalize_repo_ref(value: str) -> str | None:
     raw = raw.rstrip("/")
     if raw.endswith(".git"):
         raw = raw[:-4]
-    if raw.startswith("git@") and ":" in raw:
-        host, path = raw[4:].split(":", 1)
-        return f"{host}/{path}".strip("/").lower()
     if "://" in raw:
         parsed = urlparse(raw)
         host = parsed.hostname or ""
@@ -43,10 +77,15 @@ def normalize_repo_ref(value: str) -> str | None:
             port = parsed.port
         except ValueError:
             port = None
-        if port:
+        default = _DEFAULT_PORTS.get(parsed.scheme.lower())
+        if port and (keep_default_port or port != default):
             host = f"{host}:{port}"
-        if host and parsed.path:
-            return f"{host}/{parsed.path.strip('/')}".lower()
+        path = parsed.path.strip("/")
+        return f"{host}/{path}".lower() if host and path else None
+    if scp := _SCP_REMOTE.fullmatch(raw):
+        return f"{scp['host']}/{scp['path'].strip('/')}".lower()
+    if "@" in raw.split("/", 1)[0]:
+        return None
     return raw.strip("/").lower()
 
 
@@ -60,4 +99,4 @@ def repo_identity_key(value: str) -> str | None:
     return normalize_repo_ref(raw)
 
 
-__all__ = ["normalize_repo_ref", "repo_identity_key"]
+__all__ = ["normalize_repo_ref", "repo_identity_key", "repo_ref_spellings"]

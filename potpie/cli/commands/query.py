@@ -48,6 +48,7 @@ from potpie.cli.commands._common import (
     is_json,
     parse_scope_pairs,
     require_text,
+    resolve_pot_id,
     run_engine_operation,
 )
 from potpie.cli.telemetry.onboarding_events import (
@@ -249,8 +250,9 @@ def register(root: typer.Typer) -> None:
                     example="--mode balanced",
                 )
                 _require_limit(limit)
-                includes = _split(include, pot=pot)
-                client = get_engine_client(pot)
+                pot_id = resolve_pot_id(None, pot)
+                includes = _split(include, pot=pot_id)
+                client = get_engine_client(pot_id)
                 env = run_engine_operation(
                     client.resolve(
                         EngineResolveRequest(
@@ -325,7 +327,8 @@ def register(root: typer.Typer) -> None:
                     raise ValueError(
                         "--profile-plan must be a positive statement number from --profile"
                     )
-                includes = _split(include, pot=pot)
+                pot_id = resolve_pot_id(None, pot)
+                includes = _split(include, pot=pot_id)
                 search_scope = parse_scope_pairs(scope)
                 if {"doc", "document"} & search_scope.keys() and set(includes) != {
                     "resources"
@@ -334,7 +337,7 @@ def register(root: typer.Typer) -> None:
                         "Document scope is supported only with --include resources. "
                         "Remove the document scope to search summaries or other families."
                     )
-                client = get_engine_client(pot)
+                client = get_engine_client(pot_id)
                 env = run_engine_operation(
                     client.search(
                         EngineSearchRequest(
@@ -404,8 +407,9 @@ def register(root: typer.Typer) -> None:
                 argument="--summary",
                 example="--summary 'retries need a jittered backoff'",
             )
+            pot_id = resolve_pot_id(None, pot)
             receipt = run_engine_operation(
-                get_engine_client(pot).record(
+                get_engine_client(pot_id).record(
                     EngineRecordRequest(
                         record_type=type,
                         summary=summary,

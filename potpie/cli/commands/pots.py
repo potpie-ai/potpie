@@ -8,6 +8,7 @@ import typer
 
 from potpie.cli.commands._common import (
     EXIT_UNAVAILABLE,
+    repo_keys_from_option,
     confirm_destructive_operation,
     contract,
     current_repo_identity_for_cli,
@@ -40,7 +41,7 @@ from potpie.cli.telemetry.onboarding_events import (
     sanitized_failure_kind,
 )
 from potpie.cli.telemetry.usage_events import capture_usage_command_succeeded
-from potpie.cli.repo_location import repo_identity_key, resolve_repo_location
+from potpie.cli.repo_location import resolve_repo_location
 from potpie.cli.source_kinds import (
     SourceKind,
     known_tokens,
@@ -50,6 +51,7 @@ from potpie.cli.source_kinds import (
 from potpie.pots.directory import is_remote_repo_key
 from potpie.pots.resolution import is_archived, match_pot_ref
 from potpie_context_engine.core.errors import CapabilityNotImplemented
+from potpie_context_engine.core.repository_identity import repo_identity_key
 from potpie_context_engine.requests import ResetContextRequest
 
 pot_app = typer.Typer(help="Pots: workspace/tenant boundaries.")
@@ -552,7 +554,12 @@ def pot_default_clear(repo: str = typer.Option("current", "--repo")) -> None:
     with contract():
         host = get_root_runtime()
         repo_key = _repo_key_from_option(repo)
-        cleared = pot_directory(runtime=host).clear_repo_default(repo=repo_key)
+        directory = pot_directory(runtime=host)
+        # Every spelling, so a binding stored as ``host:443/o/r`` by an older
+        # version is cleared too, not left routing behind a "not set".
+        cleared = False
+        for key in repo_keys_from_option(repo) or (repo_key,):
+            cleared = directory.clear_repo_default(repo=key) or cleared
         emit(
             {"repo": repo_key, "cleared": cleared},
             human=(

@@ -5,7 +5,12 @@ from __future__ import annotations
 import hashlib
 import re
 from pathlib import Path
+from urllib.parse import urlparse
 
+from potpie_context_engine.core.repository_identity import (
+    normalize_repo_ref,
+    repo_ref_spellings,
+)
 from potpie_context_engine.domain.git_probe import run_git_probe, run_git_probe_bytes
 
 
@@ -27,21 +32,6 @@ def resolve_repo_location(location: str) -> str:
     return raw
 
 
-def repo_identity_key(value: str) -> str | None:
-    """Stable local key for matching repo sources/defaults.
-
-    Git remotes are normalized to ``host/owner/repo`` and lower-cased. Paths are
-    resolved but keep their original casing because filesystem semantics vary.
-    """
-
-    raw = (value or "").strip()
-    if not raw:
-        return None
-    if raw.startswith((".", "~")) or Path(raw).is_absolute():
-        return str(Path(raw).expanduser().resolve(strict=False))
-    return normalize_repo_ref(raw)
-
-
 def current_repo_identity(cwd: Path) -> str | None:
     remote = current_git_remote(cwd)
     if remote:
@@ -61,29 +51,27 @@ def current_git_remote(cwd: Path) -> str | None:
     return normalize_repo_ref(remote)
 
 
-def normalize_repo_ref(value: str) -> str | None:
-    raw = (value or "").strip()
-    if not raw:
-        return None
-    if raw.endswith(".git"):
-        raw = raw[:-4]
-    if raw.startswith("git@") and ":" in raw:
-        host, path = raw[4:].split(":", 1)
-        return f"{host}/{path}".strip("/").lower()
-    if "://" in raw:
-        from urllib.parse import urlparse
+def current_git_remote_spellings(cwd: Path) -> tuple[str, ...]:
+    """Every key the ``origin`` remote at ``cwd`` was stored under, newest first.
 
-        parsed = urlparse(raw)
-        host = parsed.hostname or ""
-        try:
-            port = parsed.port
-        except ValueError:
-            port = None
-        if port:
-            host = f"{host}:{port}"
-        if host and parsed.path:
-            return f"{host}/{parsed.path.strip('/')}".lower()
-    return raw.strip("/").lower()
+    The scheme is known here, so an ``https://host:443/...`` origin also
+    matches the ``host:443/...`` defaults and sources older versions stored.
+    """
+
+    remote = run_git_probe(["remote", "get-url", "origin"], cwd=cwd, timeout=2)
+    return repo_ref_spellings(remote) if remote else ()
+
+
+def current_git_remote_locator(cwd: Path) -> str | None:
+    """The ``origin`` URL without credentials, only when it spells out its
+    scheme's default port (so it has an older ``host:port`` spelling)."""
+
+    remote = run_git_probe(["remote", "get-url", "origin"], cwd=cwd, timeout=2)
+    if not remote or len(repo_ref_spellings(remote)) < 2:
+        return None
+    parsed = urlparse(remote.strip())
+    path = parsed.path.strip("/").removesuffix(".git")
+    return f"{parsed.scheme.lower()}://{parsed.hostname}:{parsed.port}/{path}"
 
 
 def document_source_ref(source: Path, parsed_sha256: str | None) -> str | None:
@@ -130,9 +118,9 @@ def document_source_ref(source: Path, parsed_sha256: str | None) -> str | None:
 
 __all__ = [
     "current_git_remote",
+    "current_git_remote_locator",
+    "current_git_remote_spellings",
     "current_repo_identity",
     "document_source_ref",
-    "normalize_repo_ref",
-    "repo_identity_key",
     "resolve_repo_location",
 ]
