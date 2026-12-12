@@ -121,6 +121,9 @@ def capture_changes(
     semantic, audit = [], []
     for record_id in sorted(before.keys() | after.keys()):
         old, new = before.get(record_id), after.get(record_id)
+        if old is new:
+            # The same record on both sides has no changed field.
+            continue
         record = new or old
         assert record is not None
         if old is None or new is None:
@@ -184,11 +187,31 @@ def capture_changes(
     return tuple(semantic), tuple(audit)
 
 
-def check_receipt_limits(receipt: CommitReceipt, limits) -> None:
+def check_receipt_limits(receipt: CommitReceipt, limits) -> str:
+    """Refuse an oversized receipt; return the journal JSON that was measured."""
     if receipt.affected_record_count > limits.max_records:
         raise JournalError("atomic record limit exceeded")
-    if len(journal_json(receipt).encode()) > limits.max_bytes:
+    encoded = journal_json(receipt)
+    if len(encoded.encode()) > limits.max_bytes:
         raise JournalError("atomic journal byte limit exceeded")
+    return encoded
+
+
+# Types whose journal JSON is equal exactly when the values are.
+_PLAIN = frozenset({str, int, bool, type(None)})
+
+
+def _same_journal_json(left: FieldValue, right: FieldValue) -> bool:
+    """Whether two field values have the same journal JSON, encoding only when
+    the answer is not already plain from the values."""
+    if left.present != right.present:
+        return False
+    if left.value is right.value:
+        return True
+    kind, other = type(left.value), type(right.value)
+    if kind in _PLAIN and other in _PLAIN:
+        return kind is other and left.value == right.value
+    return journal_json(left) == journal_json(right)
 
 
 def changed_values(before, after, prefix=()):
@@ -198,7 +221,7 @@ def changed_values(before, after, prefix=()):
             FieldValue(name in before, before.get(name)),
             FieldValue(name in after, after.get(name)),
         )
-        if journal_json(left) == journal_json(right):
+        if _same_journal_json(left, right):
             continue
         if (
             left.present
@@ -211,20 +234,31 @@ def changed_values(before, after, prefix=()):
             yield path, left, right
 
 
+def _without_groups(value: Mapping[str, Any], groups, prefix=()) -> dict:
+    """A copy of ``value`` without the leaves whose field group is in ``groups``.
+
+    A leaf is what :func:`leaf_values` calls one: anything but a non-empty map.
+    """
+    result = {}
+    for name, item in value.items():
+        path = (*prefix, name)
+        if isinstance(item, Mapping) and item:
+            result[name] = _without_groups(item, groups, path)
+        elif field_group(path) not in groups:
+            result[name] = item if type(item) in _PLAIN else deepcopy(item)
+    return result
+
+
+_NOT_SEMANTIC = frozenset({"derived", "audit"})
+_DERIVED = frozenset({"derived"})
+
+
 def semantic_record(record):
     if record is None:
         return None
-    result = deepcopy(record)
-    for path in sorted(leaf_values(record.fields), reverse=True):
-        if field_group(path) in {"derived", "audit"}:
-            result = set_field(result, path, FieldValue(False))
-    return result
+    return replace(record, fields=_without_groups(record.fields, _NOT_SEMANTIC))
 
 
 def clear_derived(record: JournalRecord) -> JournalRecord:
     """Invalidate current retrieval caches after exact semantic restoration."""
-    result = record
-    for path in sorted(leaf_values(record.fields), reverse=True):
-        if field_group(path) == "derived":
-            result = set_field(result, path, FieldValue(False))
-    return result
+    return replace(record, fields=_without_groups(record.fields, _DERIVED))

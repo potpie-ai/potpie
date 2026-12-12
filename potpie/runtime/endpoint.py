@@ -25,6 +25,7 @@ import asyncio
 import contextlib
 import hmac
 import json
+import logging
 import os
 import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
@@ -33,7 +34,7 @@ from dataclasses import dataclass, field
 from typing import Literal, Protocol, cast
 from uuid import uuid4
 
-from potpie.runtime.clients import ClientOutcome
+from potpie.runtime.clients import ClientOutcome, RedactedTracebacks
 from potpie.runtime.codec import decode_request, encode_response
 from potpie.runtime.coordinator import OperationCoordinator
 from potpie.runtime.extensions import HostExtension, extension_registry
@@ -77,6 +78,9 @@ from potpie.runtime.resource_manager import (
     AuthorizationError,
 )
 from potpie_context_engine import Failure, Success
+
+logger = logging.getLogger(__name__)
+logger.addFilter(RedactedTracebacks())
 
 #: The compatibility ticket a host that keeps no per-boot state answers with.
 #: The handshake result requires a non-empty ticket; this one authorizes
@@ -469,9 +473,16 @@ class OperationEndpoint:
         if len(body) > self._max_request_bytes:
             return self.refuse_oversized()
         lowered = {str(key).lower(): str(value) for key, value in headers.items()}
+        correlation: tuple[int, str] | None = None
         try:
             authenticated = await self._authenticator.authenticate(lowered)
         except Exception:
+            # Only the correlation identity is read from an unauthenticated
+            # body; the 401 below answers with the same request id.
+            correlation = _correlation_identity(_parse(body))
+            logger.exception(
+                "the daemon authenticator failed (request %s)", correlation[1]
+            )
             authenticated = Failure(
                 AuthenticationError(
                     code="authentication_unavailable",
@@ -481,7 +492,9 @@ class OperationEndpoint:
             )
         if isinstance(authenticated, Failure):
             # Only the correlation identity is read from an unauthenticated body.
-            protocol_version, request_id = _correlation_identity(_parse(body))
+            protocol_version, request_id = correlation or _correlation_identity(
+                _parse(body)
+            )
             return self._respond(
                 FailureResponse(
                     protocol_version=protocol_version,
@@ -530,6 +543,11 @@ class OperationEndpoint:
         try:
             response, status = await self._execute(request, actor)
         except Exception:
+            logger.exception(
+                "daemon failed to process %s (request %s)",
+                request.operation,
+                request.request_id,
+            )
             response = _failure_response(
                 request,
                 DaemonInternalError(
@@ -545,6 +563,10 @@ class OperationEndpoint:
         try:
             return self._respond(response, status=status)
         except Exception:
+            logger.exception(
+                "daemon could not encode the response to request %s",
+                request.request_id,
+            )
             return self._respond(
                 _failure_response(
                     request,

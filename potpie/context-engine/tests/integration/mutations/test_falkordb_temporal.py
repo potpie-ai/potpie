@@ -111,7 +111,7 @@ def test_vector_reader_waits_for_its_index_to_be_operational(monkeypatch):
     query = reader(graph, vector=True)
 
     assert graph.last_status == [["OPERATIONAL"]]
-    assert query._get_graph() is graph
+    assert query._get_graph("pot") is graph
 
 
 def test_vector_reader_reports_index_state_when_readiness_times_out(monkeypatch):
@@ -252,7 +252,7 @@ def test_label_filters_honor_explicit_retired_endpoint_inclusion(
 @pytest.mark.parametrize("vector", (False, True), ids=("lexical", "vector"))
 def test_limit_zero_does_not_query_or_embed(graph, vector):
     query = reader(graph, vector=vector)
-    query._get_graph = lambda: pytest.fail("limit zero queried the graph")
+    query._get_graph = lambda _pot: pytest.fail("limit zero queried the graph")
     assert (
         query.find_claims(
             ClaimQueryFilter(

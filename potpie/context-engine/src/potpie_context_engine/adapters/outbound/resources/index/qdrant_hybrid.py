@@ -38,6 +38,9 @@ from .sqlite_fts import (
 )
 
 EMBED_BATCH = 64
+#: How often a read may re-probe a store that failed. The drain probes on
+#: every pass, so this only bounds recovery where no drain is running.
+HEALTH_RETRY_SECONDS = 30.0
 pack_vector = sync.pack_vector
 logger = logging.getLogger(__name__)
 
@@ -71,6 +74,8 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
     _health_checked: float = field(default=float("-inf"), init=False, repr=False)
     _owns_transport: bool = field(default=False, init=False, repr=False)
     _stale_point_ids: set[str] = field(default_factory=set, init=False, repr=False)
+    _unacknowledged: set[str] = field(default_factory=set, init=False, repr=False)
+    """Upload attempts whose failure could not be recorded; the drain retries."""
 
     def _reconcile_embedder(self, conn: sqlite3.Connection) -> None:
         self._namespace = sync.initialize(conn)
@@ -146,32 +151,34 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                     QdrantError("resource embedder changed; reopen the index")
                 )
             # Search already holds a SQLite snapshot; never open a nested write
-            # transaction or repeat a health probe inside that snapshot.
+            # transaction or repeat a health probe inside that snapshot. Outside
+            # the drain, a healthy store is not probed again: a failed query
+            # marks it unhealthy, and only then may a read retry, rate-limited.
             age = time.monotonic() - self._health_checked
             if conn.in_transaction or (
-                not refresh and age < (1 if self._health_error else 2)
+                not refresh
+                and (self._health_error is None or age < HEALTH_RETRY_SECONDS)
             ):
                 return self._health_error
+            collection = self.collection
             try:
+                client = self._client()
+            except QdrantError as exc:
+                return self._failed(exc)
 
-                def before_create() -> None:
-                    # Commit before remote creation: a lost response or process
-                    # crash must leave a durable republish obligation.
-                    with sync.write_transaction(conn):
-                        conn.execute(
-                            "UPDATE qdrant_points SET synced=0 "
-                            "WHERE collection=? AND synced=1",
-                            (self.collection,),
-                        )
+        def before_create() -> None:
+            with self._lock, sync.write_transaction(conn):
+                sync.mark_collection_created(conn, collection)
 
-                self._client().ensure_collection(
-                    self.collection, dimensions, on_missing=before_create
-                )
-                self._health_error = None
-                self._health_checked = time.monotonic()
-            except (QdrantError, sqlite3.Error) as exc:
+        try:
+            client.ensure_collection(collection, dimensions, on_missing=before_create)
+        except (QdrantError, sqlite3.Error) as exc:
+            with self._lock:
                 return self._failed(QdrantError(str(exc)))
-            return self._health_error
+        with self._lock:
+            self._health_error = None
+            self._health_checked = time.monotonic()
+            return None
 
     def capabilities(self) -> IndexCapabilities:
         vectors = self._vector_error() is None
@@ -208,10 +215,7 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             # Keep the ids for another search if a writer currently owns SQLite.
             conn.execute("PRAGMA busy_timeout=0")
             with sync.write_transaction(conn):
-                conn.executemany(
-                    "UPDATE qdrant_deletes SET completed=0 WHERE point_id=?",
-                    [(point_id,) for point_id in self._stale_point_ids],
-                )
+                sync.rearm_deletes(conn, self._stale_point_ids)
             self._stale_point_ids.clear()
         except sqlite3.Error as exc:
             logger.debug("resource stale-point cleanup deferred: %s", exc)
@@ -276,29 +280,37 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                         span.set_attribute("rows_returned", len(hits))
                 if not hits:
                     break
-                for hit in hits:
-                    rows = self._search_rows(
+                point_ids = [str(hit["id"]) for hit in hits]
+                template = (
+                    "SELECT p.point_id,w.*,c.text AS body FROM qdrant_points p "
+                    "JOIN windows w ON w.id=p.window_id JOIN chunks c ON c.id=w.chunk_id "
+                    "WHERE p.point_id IN ({ids}) AND p.collection=? AND p.synced=1 "
+                    "AND p.embedding=w.embedding AND w.pot_id=? "
+                    "AND w.embedder=? AND w.dimensions=?"
+                )
+                resolved = {
+                    str(row["point_id"]): row
+                    for row in self._search_rows(
                         conn,
-                        "resolve_point",
-                        "SELECT w.*,c.text AS body FROM qdrant_points p "
-                        "JOIN windows w ON w.id=p.window_id JOIN chunks c ON c.id=w.chunk_id "
-                        "WHERE p.point_id=? AND p.collection=? AND p.synced=1 "
-                        "AND p.embedding=w.embedding AND w.pot_id=? "
-                        "AND w.embedder=? AND w.dimensions=?",
+                        "resolve_points",
+                        template.format(ids=",".join("?" * len(point_ids))),
                         (
-                            str(hit["id"]),
+                            *point_ids,
                             self.collection,
                             pot_id,
                             *self._embedder_identity(),
                         ),
+                        template=template,
                     )
-                    if not rows:
+                }
+                for hit in hits:
+                    row = resolved.get(str(hit["id"]))
+                    if row is None:
                         # A timed-out upsert may complete after a deletion ACK.
                         # Retained identities keep paging complete and let a
                         # later sighting durably request another delete.
                         self._stale_point_ids.add(str(hit["id"]))
                         continue
-                    row = rows[0]
                     if doc and row["doc"] != doc:
                         continue
                     chunk_id = int(row["chunk_id"])
@@ -430,14 +442,15 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             error = None
             if conn is not None and budget > 0:
                 try:
-                    with self._lock:
-                        processed += sync.delete_pending(
-                            conn,
-                            self._client(),
-                            destination=self.destination,
-                            pot_id=pot_id,
-                            size=budget,
-                        )
+                    self._reconcile_unacknowledged(conn)
+                    processed += sync.delete_pending(
+                        conn,
+                        self._client(),
+                        destination=self.destination,
+                        pot_id=pot_id,
+                        size=budget,
+                        lock=self._lock,
+                    )
                 except QdrantError as exc:
                     error = self._failed(exc)
             remaining = self.pending_count(pot_id=pot_id)
@@ -455,14 +468,15 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             try:
                 # Each category has a finite budget, so deletion/migration cannot
                 # starve embedding or make a pass run indefinitely.
-                with self._lock:
-                    processed += sync.delete_pending(
-                        conn,
-                        self._client(),
-                        destination=self.destination,
-                        pot_id=pot_id,
-                        size=budget,
-                    )
+                self._reconcile_unacknowledged(conn)
+                processed += sync.delete_pending(
+                    conn,
+                    self._client(),
+                    destination=self.destination,
+                    pot_id=pot_id,
+                    size=budget,
+                    lock=self._lock,
+                )
                 attempted = after_id = 0
                 while attempted < budget:
                     batch = self._drain_batch(
@@ -499,16 +513,18 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                             pot_id=pot_id,
                             size=size,
                         )
-                        count = sync.publish(
-                            conn,
-                            self._client(),
-                            collection=self.collection,
-                            namespace=self._namespace,
-                            model=name,
-                            dimensions=dimensions,
-                            pot_id=pot_id,
-                            size=size,
-                        )
+                    count = sync.publish(
+                        conn,
+                        self._client(),
+                        collection=self.collection,
+                        namespace=self._namespace,
+                        model=name,
+                        dimensions=dimensions,
+                        pot_id=pot_id,
+                        size=size,
+                        lock=self._lock,
+                        unacknowledged=self._unacknowledged,
+                    )
                     if not count:
                         break
                     published += count
@@ -526,6 +542,14 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             detail=error,
             processed=processed,
         )
+
+    def _reconcile_unacknowledged(self, conn: sqlite3.Connection) -> None:
+        if not self._unacknowledged:
+            return
+        try:
+            sync.reconcile_attempts(conn, self._unacknowledged, lock=self._lock)
+        except sqlite3.Error as exc:
+            raise QdrantError(f"upload record still unavailable: {exc}") from exc
 
     def _compact(self, processed: int, remaining: int, error: str | None) -> None:
         """Compact the vector store once a pass's writes have settled.
@@ -562,11 +586,14 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
         if conn is None:
             return 0
         with self._lock:
+            # An unrecorded upload outcome is outstanding work until the
+            # drain records it.
+            unrecorded = len(self._unacknowledged)
             if self.embedder is None:
-                return sync.pending_delete_count(
+                return unrecorded + sync.pending_delete_count(
                     conn, destination=self.destination, pot_id=pot_id
                 )
-            return sync.pending_count(
+            return unrecorded + sync.pending_count(
                 conn,
                 collection=self.collection,
                 destination=self.destination,

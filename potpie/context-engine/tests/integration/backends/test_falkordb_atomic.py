@@ -53,7 +53,7 @@ def _context(mid: str) -> ProvenanceContext:
 
 
 def test_stale_parallel_apply_has_one_winner(graph) -> None:
-    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [
             pool.submit(
@@ -76,14 +76,14 @@ def test_stale_parallel_apply_has_one_winner(graph) -> None:
 
 
 def test_entity_update_and_receipt_survive_backend_recreation(graph) -> None:
-    first = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    first = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
     result = first.mutation.compare_and_apply(
         _plan("updated"),
         expected_pot_id="p",
         expected_version=0,
         provenance_context=_context("m1"),
     )
-    second = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    second = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
     replay = second.mutation.compare_and_apply(
         _plan("updated"),
         expected_pot_id="p",
@@ -97,7 +97,7 @@ def test_entity_update_and_receipt_survive_backend_recreation(graph) -> None:
 
 
 def test_same_source_environment_claim_keys_remain_distinct(graph) -> None:
-    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
     plan = MutationBatch(
         entity_upserts=[
             EntityUpsert("service:web", ("Entity", "Service")),
@@ -137,7 +137,7 @@ def test_same_source_environment_claim_keys_remain_distinct(graph) -> None:
 def test_reset_advances_revision_preserves_receipt_and_blocks_stale_write(
     graph,
 ) -> None:
-    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
     plan = _plan("before reset")
     original = backend.mutation.compare_and_apply(
         plan,
@@ -170,7 +170,7 @@ def test_reset_advances_revision_preserves_receipt_and_blocks_stale_write(
 
 
 def test_raw_invalidation_is_atomic_and_advances_revision(graph) -> None:
-    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
     plan = MutationBatch(
         entity_upserts=[
             EntityUpsert("service:web", ("Entity", "Service")),
@@ -209,7 +209,7 @@ def test_raw_invalidation_is_atomic_and_advances_revision(graph) -> None:
 def test_evidence_marker_refresh_preserves_invalidation_and_claim(
     graph, expiry_days
 ) -> None:
-    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
     invalid_at = (datetime.now(timezone.utc) + timedelta(days=expiry_days)).isoformat()
 
     def batch(properties):
@@ -319,7 +319,7 @@ def test_single_query_failure_rolls_back_graph_revision_and_receipt(
         )
 
     monkeypatch.setattr(falkordb_atomic, "_compile", broken)
-    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
     mixed = MutationBatch(
         entity_upserts=[
             EntityUpsert("service:web", ("Entity", "Service")),
@@ -362,7 +362,7 @@ def test_receipt_from_the_earlier_engine_does_not_block_later_writes(graph) -> N
         "entities:1,edges:0,deletes:0,invalidations:0})",
         params={"payload": payload},
     )
-    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
 
     result = backend.mutation.compare_and_apply(
         _plan("after upgrade"),
@@ -383,7 +383,7 @@ def test_replaying_a_reset_recorded_before_execution_metadata_fails_typed(
         MutationPersistenceError,
     )
 
-    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
     backend.mutation.reset_pot("p", mutation_id="reset-1")
     # Rewrite its receipt as the earlier engine stored receipts.
     graph.query(
