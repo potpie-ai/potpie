@@ -148,12 +148,12 @@ def test_browser_launch_failure_keeps_the_handoff_url(
     ui_cmd.ui_command(open_browser=True, pot=None)
     printed = capsys.readouterr().out
 
-    assert "Open the URL manually" in printed
+    assert "open the URL above yourself" in printed
     assert "opening in your browser" not in printed
     payload = _run_json("--open")
     assert payload["url"] == f"{BASE}/ui?host=local&k=handoff-code"
     assert payload["url"] in printed
-    assert "Open the URL manually" in payload["warning"]
+    assert "open the URL above yourself" in payload["warning"]
 
 
 def test_a_daemon_that_rejects_the_credential_is_reported(calls, monkeypatch) -> None:

@@ -100,7 +100,7 @@ def ui_command(
             except Exception:  # noqa: BLE001
                 opened = False
             if not opened:
-                warning = "Could not open your browser. Open the URL manually."
+                warning = "could not open a browser — open the URL above yourself."
         lines = [
             f"Potpie Graph Explorer → {url}",
             f"  host: {host_registry.origin_label(target)}",
