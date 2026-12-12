@@ -177,3 +177,26 @@ def test_pot_create_repo_no_default_skips_repo_default(monkeypatch) -> None:
     assert payload["repo_key"] == "github.com/acme/shop"
     assert payload["source"]["repo_key"] == "github.com/acme/shop"
     assert fake_pots.repo_defaults == {}
+
+
+def test_pot_create_repo_refused_by_the_host_creates_no_pot(
+    monkeypatch, tmp_path
+) -> None:
+    # A managed host refuses a local path. The refusal needs no server state,
+    # so it must come before the pot is created and made active.
+    monkeypatch.setattr(repo_location, "current_git_remote", lambda cwd: None)
+    monkeypatch.setattr(pots, "current_origin", lambda: "managed")
+    monkeypatch.chdir(tmp_path)
+    fake_pots = _Pots()
+    _common.set_runtime(_Host(pots=fake_pots))
+    _common.set_json(True)
+
+    result = CliRunner().invoke(
+        pots.pot_app, ["create", "flow-test", "--use", "--repo", "."]
+    )
+
+    assert result.exit_code != 0
+    assert "is a local path" in json.loads(result.output)["message"]
+    assert fake_pots.created == []
+    assert fake_pots.active_id is None
+    assert fake_pots.sources == []
