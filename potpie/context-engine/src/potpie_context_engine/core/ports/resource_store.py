@@ -197,6 +197,12 @@ class DocumentManifest:
     pending_review_refs: tuple[str, ...] = ()
     pending_review_sections: tuple[str, ...] = ()
     pending_review_reason: str | None = None
+    fingerprint: str | None = None
+    """Digest of the stored text and citation metadata, recorded at import.
+
+    A revision number alone can repeat with different text, for example when
+    a snapshot is restored. ``None`` for documents stored before it was
+    recorded."""
 
 
 @dataclass(frozen=True, slots=True)

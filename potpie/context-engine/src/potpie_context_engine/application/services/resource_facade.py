@@ -25,8 +25,10 @@ from potpie_context_engine.core.ports.graph.snapshot import (
 from potpie_context_engine.core.ports.graph_service import GraphService
 from potpie_context_engine.core.ports.resource_index import (
     DEFAULT_DRAIN_BUDGET,
+    RESOURCE_INDEX_UNAVAILABLE,
     DrainReport,
     IndexReport,
+    ResourceIndexError,
     ResourceIndexPort,
     ResourceIndexStatus,
 )
@@ -690,7 +692,60 @@ class ResourceFacade:
                 ready=False,
                 detail="no resource index is wired on this host",
             )
-        return self.index.status(pot_id=pot_id)
+        status = self.index.status(pot_id=pot_id)
+        if not pot_id:
+            return status
+        stale, unchecked = self._stale_documents(pot_id=pot_id)
+        notes = []
+        if stale:
+            notes.append(
+                f"{len(stale)} indexed document(s) were deleted or changed in the "
+                "store since indexing; search skips them until "
+                f"'potpie resource index rebuild --confirm --pot {pot_id}' runs"
+            )
+        if unchecked is None:
+            notes.append("indexed documents could not be checked against the store")
+        elif unchecked:
+            notes.append(
+                f"{unchecked} indexed document(s) could not be checked against the store"
+            )
+        if not notes:
+            return status
+        return replace(
+            status,
+            stale_documents=len(stale),
+            detail="; ".join(part for part in (*notes, status.detail) if part),
+        )
+
+    def _stale_documents(self, *, pot_id: str) -> tuple[tuple[str, ...], int | None]:
+        """Indexed documents whose stored version is gone or different.
+
+        An index write or drop can fail after the store already changed, and
+        only logs. This is where that drift becomes visible. Returns the stale
+        documents and how many could not be checked, or ``None`` when the
+        index could not list its documents: neither may fail the diagnostic,
+        and one unreadable document must not hide the others.
+        """
+        versions = getattr(self.index, "document_versions", None)
+        if not callable(versions):
+            return (), 0
+        try:
+            indexed = sorted(versions(pot_id=pot_id).items())
+        except Exception as exc:  # noqa: BLE001 - see the docstring
+            logger.warning("resource index drift check failed for %s: %s", pot_id, exc)
+            return (), None
+        stale = []
+        unchecked = 0
+        for doc, version in indexed:
+            try:
+                current = self._current_manifest(pot_id=pot_id, slug=doc)
+            except Exception as exc:  # noqa: BLE001 - see the docstring
+                logger.warning("resource index drift check failed for %s: %s", doc, exc)
+                unchecked += 1
+                continue
+            if current is None or (current.revision, current.fingerprint) != version:
+                stale.append(doc)
+        return tuple(stale), unchecked
 
     def index_build(
         self,
@@ -731,6 +786,55 @@ class ResourceFacade:
             return ()
         slugs = (doc,) if doc else self._indexable_documents(pot_id=pot_id)
         reports: list[IndexReport] = []
+        # Rebuilding re-derives what the store holds, and must also remove what
+        # it no longer holds: a document whose index drop failed on delete
+        # would otherwise stay searchable through every rebuild. A listing
+        # that fails comes back empty, so absence is confirmed per document.
+        stored = getattr(self.store, "documents", None)
+        indexed = getattr(self.index, "documents", None)
+        if callable(stored) and callable(indexed):
+            present = set(stored(pot_id=pot_id))
+            # An index that cannot open lists no documents, which must not
+            # read as "nothing to remove". Fail like an index write would.
+            status = self.index.status(pot_id=pot_id)
+            if not status.ready:
+                raise ResourceIndexError(
+                    RESOURCE_INDEX_UNAVAILABLE,
+                    "The resource index is unavailable, so the rebuild cannot run.",
+                    detail=status.detail,
+                    recommended_next_action=(
+                        "Fix the index location, then run the rebuild again."
+                    ),
+                )
+            held = indexed(pot_id=pot_id)
+            for slug in (doc,) if doc else held:
+                if slug in present or not self._store_lacks(pot_id=pot_id, slug=slug):
+                    present.add(slug)
+                    continue
+                if slug not in held:
+                    continue
+                drop = getattr(self.index, "drop_absent_document", None)
+                if callable(drop) and not drop(
+                    pot_id=pot_id,
+                    slug=slug,
+                    absent=lambda slug=slug: self._store_lacks(
+                        pot_id=pot_id, slug=slug
+                    ),
+                ):
+                    # Re-imported while this rebuild ran: index it below.
+                    present.add(slug)
+                    slugs = (*slugs, slug) if slug not in slugs else slugs
+                    continue
+                if not callable(drop):
+                    self.index.drop_document(pot_id=pot_id, slug=slug)
+                reports.append(
+                    IndexReport(
+                        doc=slug,
+                        profile=_index_profile(self.index),
+                        detail="removed from the index: the store no longer holds it",
+                    )
+                )
+            slugs = tuple(slug for slug in slugs if slug in present)
         for slug in slugs:
             manifest = self._current_manifest(
                 pot_id=pot_id, slug=slug
@@ -775,6 +879,13 @@ class ResourceFacade:
         if self.drain is not None and any(r.pending_embeddings for r in reports):
             self.drain.signal()
         return tuple(reports)
+
+    def _store_lacks(self, *, pot_id: str, slug: str) -> bool:
+        """Whether the store confirms it holds no such document."""
+        try:
+            return self._current_manifest(pot_id=pot_id, slug=slug) is None
+        except Exception:  # noqa: BLE001 - unconfirmed absence keeps the entry
+            return False
 
     def _indexable_documents(self, *, pot_id: str) -> tuple[str, ...]:
         """Every document a rebuild should cover, from the store where possible.

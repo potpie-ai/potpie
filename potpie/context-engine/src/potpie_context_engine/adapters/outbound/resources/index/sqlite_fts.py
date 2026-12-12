@@ -161,6 +161,7 @@ _SCHEMA = (
         source_kind TEXT,
         sections    INTEGER NOT NULL DEFAULT 0,
         indexed_at  REAL    NOT NULL,
+        fingerprint TEXT,
         PRIMARY KEY (pot_id, doc)
     )
     """,
@@ -486,6 +487,10 @@ class SqliteFtsResourceIndex:
             try:
                 for statement in _SCHEMA:
                     conn.execute(statement)
+                if "fingerprint" not in {
+                    row[1] for row in conn.execute("PRAGMA table_info(documents)")
+                }:
+                    conn.execute("ALTER TABLE documents ADD COLUMN fingerprint TEXT")
                 conn.commit()
             except sqlite3.OperationalError:
                 conn.close()
@@ -646,7 +651,8 @@ class SqliteFtsResourceIndex:
                         detail="stored revision changed before indexing",
                     )
                 current = conn.execute(
-                    "SELECT revision FROM documents WHERE pot_id=? AND doc=?",
+                    "SELECT revision, fingerprint FROM documents "
+                    "WHERE pot_id=? AND doc=?",
                     (pot_id, doc),
                 ).fetchone()
                 if current is not None:
@@ -660,7 +666,11 @@ class SqliteFtsResourceIndex:
                             profile=self.profile,
                             detail=f"newer revision {indexed_revision} is already indexed",
                         )
-                    if not force and indexed_revision == manifest.revision:
+                    if (
+                        not force
+                        and indexed_revision == manifest.revision
+                        and current["fingerprint"] == manifest.fingerprint
+                    ):
                         pending = self._pending_document_windows(conn, pot_id, doc)
                         conn.commit()
                         return IndexReport(
@@ -720,11 +730,12 @@ class SqliteFtsResourceIndex:
                 )
                 conn.execute(
                     "INSERT INTO documents(pot_id, doc, revision, source_ref, "
-                    "source_kind, sections, indexed_at) VALUES(?,?,?,?,?,?,?) "
+                    "source_kind, sections, indexed_at, fingerprint) "
+                    "VALUES(?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(pot_id, doc) DO UPDATE SET "
                     "revision=excluded.revision, source_ref=excluded.source_ref, "
                     "source_kind=excluded.source_kind, sections=excluded.sections, "
-                    "indexed_at=excluded.indexed_at",
+                    "indexed_at=excluded.indexed_at, fingerprint=excluded.fingerprint",
                     (
                         pot_id,
                         doc,
@@ -733,6 +744,7 @@ class SqliteFtsResourceIndex:
                         manifest.source_kind,
                         len(manifest.sections),
                         time.time(),
+                        manifest.fingerprint,
                     ),
                 )
                 conn.commit()
@@ -876,6 +888,31 @@ class SqliteFtsResourceIndex:
                 conn.rollback()
                 raise
         return removed > 0
+
+    def drop_absent_document(
+        self, *, pot_id: str, slug: str, absent: Callable[[], bool]
+    ) -> bool:
+        """Drop a document the store no longer holds; ``False`` if it came back.
+
+        ``absent`` is asked again under the writer lock, which an import also
+        takes before it indexes, so a re-import that finished first is kept and
+        one that finishes later re-indexes afterwards. Raises when the index
+        cannot open, since an unopened index proves nothing was removed.
+        """
+        doc = require_resource_slug(slug, kind="document")
+        conn = self._connect()
+        with self._lock:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if not absent():
+                    conn.rollback()
+                    return False
+                self._delete_document_rows(conn, pot_id=pot_id, doc=doc)
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+        return True
 
     def purge_pot(self, pot_id: str) -> bool:
         conn = self._try_connect()
@@ -1261,6 +1298,20 @@ class SqliteFtsResourceIndex:
         with self._lock:
             conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
             conn.commit()
+
+    def document_versions(self, *, pot_id: str) -> dict[str, tuple[int, str | None]]:
+        """The revision and fingerprint indexed for each document of a pot."""
+        conn = self._try_connect()
+        if conn is None:
+            return {}
+        with self._lock:
+            return {
+                str(row["doc"]): (int(row["revision"]), row["fingerprint"])
+                for row in conn.execute(
+                    "SELECT doc, revision, fingerprint FROM documents WHERE pot_id=?",
+                    (pot_id,),
+                ).fetchall()
+            }
 
     def documents(self, *, pot_id: str) -> tuple[str, ...]:
         """Which documents this index holds for a pot, for ``rebuild``."""
