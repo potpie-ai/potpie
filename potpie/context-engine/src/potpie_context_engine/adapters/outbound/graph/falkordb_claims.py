@@ -217,12 +217,13 @@ def _encode_writes(plan, params, provenance, embedder, original, rows, embedding
 _CLAIM_ALIASES = " UNION ALL ".join(
     "MATCH ()-[r:RELATES_TO {group_id:$pot}]->() "
     f"WHERE r.{name} IN $identities "
-    "RETURN id(r) AS locator,r.record_id AS record_id,r.uuid AS uuid"
+    # Collected, so read_whole can tell a whole reply.
+    "RETURN collect([id(r),r.record_id,r.uuid]) AS rows"
     for name in ("record_id", "uuid")
 )
 _ENTITY_ALIASES = " UNION ALL ".join(
     f"MATCH (e:Entity {{group_id:$pot}}) WHERE e.{name} IN ${values} "
-    "RETURN id(e) AS locator,e.entity_key AS key,properties(e) AS props"
+    "RETURN collect([id(e),e.entity_key,properties(e)]) AS rows"
     for name, values in (
         ("record_id", "identities"),
         ("uuid", "identities"),

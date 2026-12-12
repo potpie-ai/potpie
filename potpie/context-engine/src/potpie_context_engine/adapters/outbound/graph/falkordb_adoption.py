@@ -61,8 +61,8 @@ def shared_pot_ids(database: Any, base: str) -> list[str]:
     for label, attribute in (("Entity", "group_id"), ("PotpieRevision", "pot_id")):
         after = ""
         while True:
-            # Pages smaller than RESULTSET_SIZE come back whole, so a short
-            # page is the last one.
+            # Only an empty page ends the listing: RESULTSET_SIZE can be
+            # lowered after the page size was chosen, cutting a page short.
             rows = _rows(
                 shared,
                 f"MATCH (x:{label}) WHERE x.{attribute} > $after "
@@ -71,7 +71,7 @@ def shared_pot_ids(database: Any, base: str) -> list[str]:
                 {"after": after, "page": page},
             )
             found.update(row[0] for row in rows if isinstance(row[0], str))
-            if len(rows) < page:
+            if not rows:
                 break
             after = rows[-1][0]
     return sorted(found)

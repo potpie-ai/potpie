@@ -45,7 +45,7 @@ _STATE = "PotpieRevision"
 _RECEIPT = "PotpieMutationReceipt"
 
 
-def _read(graph, pipe, query, params):
+def _read(graph, pipe, query, params, *, none_without_graph=False):
     from .falkordb_atomic import _rows
 
     # A graph key that does not exist yet answers every read with "empty key",
@@ -64,7 +64,7 @@ def _read(graph, pipe, query, params):
         )
     except ResponseError as exc:
         if "empty key" in str(exc).lower():
-            return []
+            return None if none_without_graph else []
         raise
 
 
@@ -144,30 +144,28 @@ def result_limit(graph):
 
 
 def read_whole(graph, pipe, query, params):
-    """Rows of ``query``, refusing an answer FalkorDB may have cut short.
+    """Rows of a ``query`` whose every UNION ALL branch returns one row.
 
-    A read that returns ``RESULTSET_SIZE`` rows may be missing the rest, and
-    a write planned on it could miss a claim it must see. The setting is read
-    once per write attempt, kept on its pipeline, so a lowered limit applies
-    to the next write.
+    Each branch collects its rows into one list (``RETURN collect([...])``),
+    and an aggregate answers with one row even when nothing matched, so a
+    whole reply has one row per branch. ``RESULTSET_SIZE`` cuts rows, never a
+    list inside one, so a reply with fewer rows was cut short; a write planned
+    on it could miss a claim it must see, and is refused. The check reads the
+    reply itself, so a limit changed while the write runs cannot fool it.
     """
     from potpie_context_engine.core.mutation_execution import (
         MutationPersistenceError,
     )
 
-    holder = pipe if pipe is not None else None
-    limit = getattr(holder, "_potpie_result_limit", False)
-    if limit is False:
-        limit = result_limit(graph)
-        if holder is not None:
-            holder._potpie_result_limit = limit
-    rows = _read(graph, pipe, query, params)
-    if limit is not None and len(rows) >= limit:
+    rows = _read(graph, pipe, query, params, none_without_graph=True)
+    if rows is None:  # the pot has no graph yet
+        return []
+    if len(rows) != query.count(" UNION ALL ") + 1:
         raise MutationPersistenceError(
-            f"a write's read reached FalkorDB's RESULTSET_SIZE of {limit} rows; "
-            "raise RESULTSET_SIZE or write fewer records at once"
+            "FalkorDB's RESULTSET_SIZE cut a write's read short; raise "
+            "RESULTSET_SIZE, then retry"
         )
-    return rows
+    return [tuple(item) for row in rows for item in row[0]]
 
 
 def _windows(graph, pipe, query, pot_id, *, last, limit):

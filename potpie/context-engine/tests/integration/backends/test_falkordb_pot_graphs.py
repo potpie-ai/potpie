@@ -9,7 +9,9 @@ import pytest
 from redis.exceptions import ResponseError
 
 from potpie_context_engine.adapters.outbound.graph import (
+    falkordb_adoption,
     falkordb_atomic,
+    falkordb_journal,
     falkordb_pots,
 )
 from potpie_context_engine.adapters.outbound.graph.backends.falkordb_backend import (
@@ -394,26 +396,45 @@ def test_provisioning_copies_every_pot_out_of_the_shared_graph(database, base):
     assert objects(backend, "pot-b") == ["service:cache"]
 
 
-def test_a_delete_whose_history_read_was_cut_short_is_refused(tmp_path):
+def test_a_delete_sees_the_whole_history_whatever_the_limit_does(tmp_path, monkeypatch):
     # Its own server: the setting applies to every graph on it.
     with embedded_falkordb(tmp_path / "capped.db") as database:
         backend = pots_backend(database, "capped")
         for number in range(8):
             write(backend, "pot", dependency(f"service:{number}"), f"m{number}")
-        # Lowered after earlier writes read the old limit.
-        database.connection.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 4)
+        config = database.connection.execute_command
+        # service:web has eight claims and a read returns four rows. The limit
+        # is raised again before anything could ask for it, as when an
+        # operator changes it while the write runs.
+        config("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 4)
+        limit = falkordb_journal.result_limit
 
-        # service:web has eight claims and a read returns four, so the claim
-        # to delete may be missing from its history.
+        def raised(graph):
+            config("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 10_000)
+            return limit(graph)
+
+        monkeypatch.setattr(falkordb_journal, "result_limit", raised)
+
         delete = MutationBatch(
             edge_deletes=[EdgeDelete("DEPENDS_ON", "service:web", "service:7")]
         )
-        with pytest.raises(MutationPersistenceError, match="RESULTSET_SIZE of 4"):
-            write(backend, "pot", delete, "d1")
+        assert write(backend, "pot", delete, "d1").ok
+        config("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 10_000)
+        assert "service:7" not in objects(backend, "pot")
+
+
+def test_a_write_whose_read_was_cut_short_is_refused(tmp_path):
+    with embedded_falkordb(tmp_path / "tiny.db") as database:
+        backend = pots_backend(database, "tiny")
+        write(backend, "pot", dependency("service:db"), "m1")
+        # Fewer rows than a write's reads have branches.
+        database.connection.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 1)
+        with pytest.raises(MutationPersistenceError, match="cut a write's read short"):
+            write(backend, "pot", dependency("service:cache"), "m2")
         database.connection.execute_command(
             "GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 10_000
         )
-        assert "service:7" in objects(backend, "pot")
+        assert objects(backend, "pot") == ["service:db"]
 
 
 def test_a_pot_id_the_old_engine_accepted_still_opens(database, base):
@@ -441,6 +462,36 @@ def test_provisioning_copies_every_pot_when_pages_are_small(tmp_path):
         assert backend.graph_provider.pot_ids() == pots
         for pot in pots:
             graph = database.select_graph(pot_graph_name("small", pot))
+            assert graph.ro_query("MATCH (e:Entity) RETURN count(e)").result_set == [
+                [2]
+            ]
+
+
+def test_provisioning_lists_every_pot_when_the_limit_drops_midway(
+    tmp_path, monkeypatch
+):
+    with embedded_falkordb(tmp_path / "dropping.db") as database:
+        old = shared_backend(database, "dropping")
+        pots = [f"pot-{number}" for number in range(5)]
+        for pot in pots:
+            write(old, pot, dependency("service:db"), f"m-{pot}")
+        page_size = falkordb_adoption._page_size
+
+        def then_lowered(graph, wanted):
+            # The page is sized for the old limit, then the limit drops.
+            size = page_size(graph, wanted)
+            database.connection.execute_command(
+                "GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 2
+            )
+            return size
+
+        monkeypatch.setattr(falkordb_adoption, "_page_size", then_lowered)
+
+        backend = pots_backend(database, "dropping")
+        assert backend.provision().ok
+        assert backend.graph_provider.pot_ids() == pots
+        for pot in pots:
+            graph = database.select_graph(pot_graph_name("dropping", pot))
             assert graph.ro_query("MATCH (e:Entity) RETURN count(e)").result_set == [
                 [2]
             ]
@@ -525,7 +576,7 @@ def test_a_ranked_read_keeps_a_text_match_stored_without_a_vector(database, base
     assert found[0].properties["semantic_similarity"] > 0
 
 
-def test_a_write_is_refused_when_the_result_limit_cannot_be_read(tmp_path, monkeypatch):
+def test_a_write_does_not_need_the_result_limit(tmp_path, monkeypatch):
     with embedded_falkordb(tmp_path / "unreadable.db") as database:
         backend = pots_backend(database, "unreadable")
         client = database.connection
@@ -537,5 +588,7 @@ def test_a_write_is_refused_when_the_result_limit_cannot_be_read(tmp_path, monke
             return run(*args, **kwargs)
 
         monkeypatch.setattr(client, "execute_command", no_config)
-        with pytest.raises(MutationPersistenceError, match="could not be read"):
-            write(backend, "pot", dependency("service:db"), "m1")
+        # Each read shows by its own shape whether it came back whole.
+        write(backend, "pot", dependency("service:db"), "m1")
+        write(backend, "pot", dependency("service:cache"), "m2")
+        assert objects(backend, "pot") == ["service:cache", "service:db"]

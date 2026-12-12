@@ -190,7 +190,7 @@ class _Selection:
         return (
             "MATCH ()-[r:RELATES_TO {group_id:$pot}]->() WHERE "
             + " OR ".join(self.scans)
-            + " RETURN id(r) AS locator,properties(r) AS props",
+            + " RETURN collect([id(r),properties(r)]) AS rows",
             {"pot": pot_id, **self.scan_params},
         )
 
@@ -218,7 +218,8 @@ def _indexed_request(pot_id, *, subjects=(), identities=(), claim_keys=()):
             branches.extend(
                 "MATCH ()-[r:RELATES_TO {group_id:$pot}]->() "
                 f"WHERE r.{attribute} IN ${name} "
-                "RETURN id(r) AS locator,properties(r) AS props"
+                # Collected, so read_whole can tell a whole reply.
+                "RETURN collect([id(r),properties(r)]) AS rows"
                 for attribute in attributes
             )
     if not branches:
