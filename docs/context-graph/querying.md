@@ -172,6 +172,7 @@ The 10 readers map one-to-one onto the 10 named views (§8):
 | `owners` | `OWNED_BY`, `MEMBER_OF` | ownership by scope/path |
 | `docs` | `Document\|DocumentSection DOCUMENTS scope`, expanded one hop over `SECTION_OF` | scoped reference material — see the resource store in [architecture.md](./architecture.md) |
 | `resources` | none — reads the resource index, not the claim store | passages from ingested documents, each with the chunk id `potpie resource get` takes — see the resource store in [architecture.md](./architecture.md) |
+| `code` | none — reads the pot's local checkouts through a code index | definitions by name, files by path and lines by text, each collapsed to its enclosing definition with a path, line range, snippet and `code:<repo>:<path>#<symbol>` key. Off in default reads; see §10 |
 | `raw_graph` | every live `:RELATES_TO` edge (incl. generic `RELATED_TO`) | unscoped, for the explorer UI — **not** an agent retrieval family |
 
 > The `service_neighborhood` view spec (`domain/graph_views.py` `inline_relations`)
@@ -441,6 +442,29 @@ the composite readiness/nudge command. The workbench adds the Filter and Travers
 axes through `graph search-entities` and `graph neighborhood`.
 
 ---
+
+## 10. Searching code with memory
+
+`potpie search` and `potpie resolve` also search code when asked. `--code`
+adds the `code` family, `--no-code` removes it, and without either the
+`search.code` setting decides: `on`, `off` (the default) or `auto`, which
+searches code when the query is one identifier or path (`retry_budget`,
+`billing/retry.py`) or the intent is feature, debugging, refactor, test or
+review. Set it per pot with `potpie config set search.code auto --pot <pot>`.
+
+Code is read only from checkouts registered to the pot: a repo source
+registered by path, or the caller's checkout when its `origin` is a
+registered remote. Anywhere else the family answers `match_mode="disabled"`
+with the reason. Every envelope says what happened in
+`metadata.sources.code` (`enabled`, `reason`, `roots`).
+
+Code items are scored by the same ranker as everything else (an exact
+definition name scores 1.0). When other families answer too, code takes at
+most `search.code.max_share` of the result budget (0.33; 0.25 for `resolve`
+through `search.code.resolve_max_share`). Held-back matches count as omitted,
+so `more_results_by_family` tells the caller to raise `--limit` or narrow to
+`--include code`. `search.fusion` picks how families merge: `score`, the
+default, or `weighted_rrf`, which orders by reciprocal rank within each family.
 
 ## See also
 

@@ -498,11 +498,21 @@ def test_config_set_accepts_every_known_key(
 
     _real_config(tmp_path, monkeypatch)
 
-    # ``resource_index`` only takes an index profile and ``graph.protocols``
-    # only on/off; their validation is covered by their own tests.
-    values = {"resource_index": "sqlite_fts", "graph.protocols": "on"}
+    from potpie.config.settings import SETTINGS
+
+    # A key with allowed values takes its first one, or its default; their
+    # validation is covered by their own tests.
+    values = {"resource_index": "sqlite_fts"}
     for key in KNOWN_CONFIG_KEYS:
-        value = values.get(key, "x")
+        setting = SETTINGS.require(key)
+        if key in values:
+            value = values[key]
+        elif setting.choices:
+            value = setting.choices[0]
+        elif setting.validate is not None:
+            value = setting.default
+        else:
+            value = "x"
         result = runner.invoke(cli_main.app, ["config", "set", key, value])
         assert result.exit_code == 0, (key, result.output)
         assert LocalConfigService(home=tmp_path).get(key) == value

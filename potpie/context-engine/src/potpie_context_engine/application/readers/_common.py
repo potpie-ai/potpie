@@ -48,6 +48,8 @@ class ReadRequest:
     # these; other readers ignore them.
     depth: int | None = None
     direction: str | None = None  # "out" | "in" | "both"
+    # Local checkouts the ``code`` family may read, chosen by the host.
+    code_roots: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

@@ -330,6 +330,8 @@ class ServiceEngineOperations:
                     include_invalidated=request.include_invalidated,
                     freshness_preference=request.freshness_preference,
                     metadata=request.metadata,
+                    code=request.code,
+                    code_roots=tuple(request.code_roots),
                 )
             )
         )
@@ -351,6 +353,8 @@ class ServiceEngineOperations:
                     metadata=request.metadata,
                     profile=request.profile,
                     profile_plan=request.profile_plan,
+                    code=request.code,
+                    code_roots=tuple(request.code_roots),
                 )
             )
         )

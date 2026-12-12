@@ -69,6 +69,10 @@ class ResolveRequest:
     include_invalidated: bool = False
     freshness_preference: str = "balanced"
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    code: bool | None = None
+    """Search code too (``True``), never (``False``), or as configured (``None``)."""
+    code_roots: tuple[str, ...] = ()
+    """Checkouts the ``code`` family may read. A host fills or checks these."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +93,8 @@ class SearchRequest:
     metadata: Mapping[str, Any] = field(default_factory=dict)
     profile: bool = False
     profile_plan: int | None = None
+    code: bool | None = None
+    code_roots: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

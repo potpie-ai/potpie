@@ -18,10 +18,13 @@ composition or define new agent tools through it.
 from __future__ import annotations
 
 import dataclasses
+import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Mapping, TypeVar
 
 from potpie_context_engine.core.agent_context_port import (
+    includes_for_request,
     infer_context_intent,
     normalize_context_intent,
     normalize_context_values,
@@ -38,12 +41,19 @@ from potpie_context_engine.core.ports.agent_context import (
     StatusRequest,
 )
 from potpie_context_engine.core.ports.graph_service import GraphService
+from potpie_context_engine.core.repository_identity import repo_identity_key
+from potpie_context_engine.domain.git_probe import current_git_remote
 from potpie.pots.contracts import (
     PotManagementService,
 )
 from potpie.skills.contracts import SkillManager
 
 _RequestT = TypeVar("_RequestT", ResolveRequest, SearchRequest)
+
+#: Intents whose work is usually in the code, so ``search.code=auto`` searches it.
+CODE_INTENTS = frozenset({"feature", "debugging", "refactor", "test", "review"})
+_CODE_LIKE = re.compile(r"[\w./:#-]+")
+_CODE_MARK = re.compile(r"[_/]|\.\w|[a-z][A-Z]|::|\(\)")
 
 QUALITY_SUMMARY_LIMIT = 20
 LOW_CONFIDENCE_THRESHOLD = 0.5
@@ -70,6 +80,9 @@ class AgentContextService:
     ``status`` reports a healthy graph however many findings ``graph quality``
     has open. When it is wired, status asks the same summary question the
     quality command asks."""
+    settings: Any = None
+    """A :class:`~potpie.config.settings.SettingsResolver` for the ``search.*``
+    settings. Without it code is searched only when a request asks."""
 
     @classmethod
     def for_graph_runtime(
@@ -90,8 +103,9 @@ class AgentContextService:
         )
 
     def resolve(self, request: ResolveRequest) -> AgentEnvelope:
+        request = _with_document_includes(_with_effective_intent(request))
         return self.graph.resolve(
-            _with_document_includes(_with_effective_intent(request))
+            self._with_code_plan(request, request.task, "search.code.resolve_max_share")
         )
 
     def search(self, request: SearchRequest) -> AgentEnvelope:
@@ -99,11 +113,97 @@ class AgentContextService:
         intent = explicit or (
             "definition" if definition_subject(request.query) else "unknown"
         )
-        return self.graph.search(
-            _with_document_includes(
-                _with_intent(request, intent, explicit=bool(explicit))
-            )
+        request = _with_document_includes(
+            _with_intent(request, intent, explicit=bool(explicit))
         )
+        return self.graph.search(
+            self._with_code_plan(request, request.query, "search.code.max_share")
+        )
+
+    def _setting(self, key: str, pot_id: str) -> str | None:
+        if self.settings is None:
+            return None
+        return self.settings.resolve(key, pot_id=pot_id).value
+
+    def _with_code_plan(self, request: _RequestT, query: str | None, share_key: str):
+        """Decide whether ``code`` runs, which checkouts it reads, and how it merges.
+
+        An explicit ``code`` flag wins, then ``code`` named in ``include``, then
+        the ``search.code`` setting (pot, env, global, default). The decision
+        and its reason ride in ``metadata.sources`` so nobody has to guess why
+        code did or did not appear.
+        """
+        include = tuple(request.include)
+        named = "code" in normalize_context_values(include)
+        if request.code is not None:
+            enabled, reason = request.code, "request"
+        elif named:
+            enabled, reason = True, "include"
+        else:
+            mode = self._setting("search.code", request.pot_id) or "off"
+            source = (
+                self.settings.resolve("search.code", pot_id=request.pot_id).source
+                if self.settings is not None
+                else "default"
+            )
+            if mode == "auto":
+                enabled = request.intent in CODE_INTENTS or _looks_like_code(query)
+                reason = (
+                    f"auto:{'intent' if request.intent in CODE_INTENTS else 'query'}"
+                )
+                if not enabled:
+                    reason = "auto:no_match"
+            else:
+                enabled, reason = mode == "on", source
+        families = includes_for_request(request.intent, list(include), [])
+        if enabled and "code" not in families:
+            include = (*families, "code")
+        elif not enabled and named:
+            include = tuple(f for f in families if f != "code")
+        roots = self._code_roots(request.pot_id, request.code_roots) if enabled else ()
+        code_source: dict[str, Any] = {"enabled": enabled, "reason": reason}
+        if enabled:
+            code_source["roots"] = len(roots)
+        metadata: dict[str, Any] = {
+            **dict(request.metadata),
+            "sources": {"code": code_source},
+        }
+        if enabled:
+            share = self._setting(share_key, request.pot_id)
+            metadata["family_max_share"] = {"code": float(share or 0.33)}
+        fusion = self._setting("search.fusion", request.pot_id)
+        if fusion and fusion != "score":
+            metadata["fusion"] = fusion
+        return dataclasses.replace(
+            request, include=include, code_roots=roots, metadata=metadata
+        )
+
+    def _code_roots(self, pot_id: str, candidates: tuple[str, ...]) -> tuple[str, ...]:
+        """Checkouts of this pot's registered repos, and nothing else.
+
+        A source registered by path is searched where it is. A source
+        registered by remote is searched only in a candidate checkout (the
+        caller's working tree) whose ``origin`` is that remote.
+        """
+        if self.pots is None:
+            return ()
+        sources = [s for s in self.pots.list_sources(pot_id=pot_id) if s.kind == "repo"]
+        allowed = {repo_identity_key(s.location or "") for s in sources} - {None}
+        roots = [
+            s.location
+            for s in sources
+            if s.location
+            and Path(s.location).is_absolute()
+            and Path(s.location).is_dir()
+        ]
+        for candidate in candidates:
+            path = Path(candidate)
+            if not path.is_dir():
+                continue
+            keys = {repo_identity_key(str(path)), current_git_remote(path)}
+            if keys & allowed:
+                roots.append(str(path.resolve()))
+        return tuple(dict.fromkeys(roots))
 
     def record(self, request: RecordRequest) -> RecordReceipt:
         return self.graph.record(request)
@@ -150,6 +250,12 @@ class AgentContextService:
             ),
             metadata={"intent": normalize_context_intent(request.intent)},
         )
+
+
+def _looks_like_code(query: str | None) -> bool:
+    """One identifier or path, such as ``retry_budget`` or ``refunds/retry.py``."""
+    text = (query or "").strip()
+    return bool(_CODE_LIKE.fullmatch(text) and _CODE_MARK.search(text))
 
 
 def _with_document_includes(request: _RequestT) -> _RequestT:

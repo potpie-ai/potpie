@@ -316,6 +316,9 @@ def test_agent_context_reports_quality_through_the_composed_workbench(
     assert runtime.engine.agent_context.workbench is runtime.engine.graph_workbench
 
 
+_CODE_OFF = {"code": {"enabled": False, "reason": "default"}}
+
+
 def test_agent_context_delegates_and_composes_status(runtime) -> None:
     graph = MagicMock()
     pots = MagicMock()
@@ -342,20 +345,20 @@ def test_agent_context_delegates_and_composes_status(runtime) -> None:
     assert service.resolve(resolve_request) is resolve_result
     assert service.search(search_request) is search_result
     assert service.record(record_request) is record_result
-    # The agent door fills an unset intent and says it did; everything else
-    # reaches the graph service unchanged.
+    # The agent door fills an unset intent and says it did, and says whether
+    # it searched code; everything else reaches the graph service unchanged.
     graph.resolve.assert_called_once_with(
         replace(
             resolve_request,
             intent="feature",
-            metadata={"intent_source": "inferred"},
+            metadata={"intent_source": "inferred", "sources": _CODE_OFF},
         )
     )
     graph.search.assert_called_once_with(
         replace(
             search_request,
             intent="unknown",
-            metadata={"intent_source": "inferred"},
+            metadata={"intent_source": "inferred", "sources": _CODE_OFF},
         )
     )
     graph.record.assert_called_once_with(record_request)

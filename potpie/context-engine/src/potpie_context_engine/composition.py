@@ -24,6 +24,7 @@ def build_graph_service(
     reconciliation_config: ReconciliationConfig | None = None,
     resource_index: Any = None,
     resource_store: Any = None,
+    code_index: Any = None,
     record_workbench: GraphWorkbenchService | None = None,
 ) -> DefaultGraphService:
     return DefaultGraphService(
@@ -38,6 +39,7 @@ def build_graph_service(
         # store: the ``resources`` family then answers ``match_mode="disabled"``
         # rather than disappearing from the contract.
         resource_index=resource_index,
+        code_index=code_index,
         **({"resource_store": resource_store} if resource_store is not None else {}),
     )
 

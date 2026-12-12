@@ -70,6 +70,9 @@ READER_BACKED_INCLUDES: frozenset[str] = frozenset(
         # moving the key in and out of this set with the deployment would make
         # the family look unimplemented and trip the coherence check.
         "resources",
+        # Source code, served by CodeReader over a CodeIndexPort. Always
+        # registered; a host without a code index answers match_mode="disabled".
+        "code",
         # Visualization read: the full canonical subgraph (all RELATES_TO,
         # incl. generic RELATED_TO). Backed by RawGraphReader; used by the
         # graph explorer, not an agent use-case family.
