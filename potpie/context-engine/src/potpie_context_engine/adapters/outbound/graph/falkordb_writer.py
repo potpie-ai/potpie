@@ -77,10 +77,13 @@ logger = logging.getLogger(__name__)
 _AOF_DIRNAME = "appendonlydir"
 _AOF_MANIFEST = "appendonly.aof.manifest"
 
-# A rewrite of a local graph is sub-second; this bound only exists so a wedged
-# rewrite degrades instead of hanging the CLI.
-_AOF_REWRITE_TIMEOUT_S = 30.0
+# A rewrite takes about 1.6 s per million claims. It is waited for however long
+# it runs; this is only how often a long one is logged.
+_AOF_PROGRESS_LOG_S = 30.0
 _AOF_POLL_S = 0.05
+# How long the server may report no rewrite at all, finished or running, before
+# the migration counts as stopped.
+_AOF_IDLE_S = 1.0
 
 # ``redislite`` writes this handshake file beside the db so a second process
 # attaches to the running server instead of spawning its own, and removes it
@@ -575,8 +578,13 @@ def _ensure_lite_durability(db: Any, path: str) -> None:
     handful of claims per interaction — the per-write fsync is affordable at
     that volume, and it makes "committed" mean durable.
 
-    Best-effort: a store that will not take the setting is still usable exactly
-    as it was before, so this warns rather than failing startup.
+    So the wait has no deadline while the server is still rewriting: giving up
+    on a healthy rewrite would acknowledge writes a crash then loses. It ends
+    when the rewrite fails or stops without a manifest.
+
+    Best-effort: a store that will not take the setting, or whose rewrite
+    fails, is still usable exactly as it was before, so this warns rather than
+    failing startup.
     """
     if _aof_is_ready(path):
         return
@@ -584,17 +592,43 @@ def _ensure_lite_durability(db: Any, path: str) -> None:
         conn = db.connection
         conn.config_set("appendfsync", "always")
         conn.config_set("appendonly", "yes")
-        deadline = time.monotonic() + _AOF_REWRITE_TIMEOUT_S
-        while time.monotonic() < deadline:
+        started = time.monotonic()
+        next_log = started + _AOF_PROGRESS_LOG_S
+        idle_since: float | None = None
+        while True:
             info = conn.info("persistence")
-            if not info.get("aof_rewrite_in_progress") and _aof_is_ready(path):
+            rewriting = info.get("aof_rewrite_in_progress") or info.get(
+                "aof_rewrite_scheduled"
+            )
+            if not rewriting and _aof_is_ready(path):
                 return
+            # A failed rewrite is retried with a growing backoff, which can
+            # outlast any reasonable wait, so the first failure ends it.
+            if info.get("aof_last_bgrewrite_status") == "err":
+                reason = "failed"
+                break
+            now = time.monotonic()
+            if rewriting:
+                idle_since = None
+            elif idle_since is None:
+                idle_since = now
+            elif now - idle_since >= _AOF_IDLE_S:
+                reason = "stopped without finishing"
+                break
+            if now >= next_log:
+                logger.warning(
+                    "falkordb_lite: still turning on crash-safe writes at %s "
+                    "after %.0fs; the graph opens once the rewrite finishes",
+                    _aof_dir(path),
+                    now - started,
+                )
+                next_log = now + _AOF_PROGRESS_LOG_S
             time.sleep(_AOF_POLL_S)
         logger.warning(
-            "falkordb_lite: AOF rewrite at %s did not complete within %.0fs; "
-            "the graph persists only on clean shutdown until it does",
+            "falkordb_lite: AOF rewrite at %s %s; the graph persists only on "
+            "clean shutdown until it succeeds",
             _aof_dir(path),
-            _AOF_REWRITE_TIMEOUT_S,
+            reason,
         )
     except Exception as exc:  # noqa: BLE001 - degrade, never block startup
         logger.warning(
