@@ -83,7 +83,6 @@ def main():
         )
     secrets = {
         "LEDGER_ADMIN_JSON": db["MasterUserSecret"]["SecretArn"],
-        "LEDGER_DB_CA_PEM": refs["LEDGER_DB_CA_PEM"],
         "LEDGER_MIGRATION_DSN": refs["DATABASE_URL"],
         "LEDGER_RUNTIME_DSN": args.runtime_dsn_secret,
     }

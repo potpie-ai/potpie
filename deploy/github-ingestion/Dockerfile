@@ -10,9 +10,9 @@ RUN uv sync --locked --no-dev --extra lambda --no-editable
 FROM python:3.13-slim
 COPY --from=build /opt/ledger /opt/ledger
 WORKDIR /app
-COPY --chmod=0444 deploy/github-ingestion/rds-us-east-1-bundle.crt /opt/ledger/rds-us-east-1-bundle.pem
+COPY --chmod=0444 deploy/github-ingestion/rds-global-bundle.crt /opt/ledger/rds-global-bundle.pem
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PGSSLMODE=verify-full
-ENV PGSSLROOTCERT=/opt/ledger/rds-us-east-1-bundle.pem
+ENV PGSSLROOTCERT=/opt/ledger/rds-global-bundle.pem
 USER 10001:10001
 EXPOSE 8443
 ENTRYPOINT ["/opt/ledger/bin/python", "-m", "event_ledger"]

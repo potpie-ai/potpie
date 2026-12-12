@@ -295,37 +295,28 @@ def test_managed_queue_and_bucket_require_explicit_overflow_opt_in(monkeypatch):
     assert transport.overflow_bucket() == "existing-stack-bucket"
 
 
-@pytest.mark.parametrize("shape", ["raw", "two-json", "shared-json"])
-def test_standalone_writer_accepts_ecs_database_secret_formats(
-    monkeypatch, tmp_path, shape
-):
+@pytest.mark.parametrize("shape", ["raw", "json"])
+def test_standalone_writer_accepts_ecs_database_secret_formats(monkeypatch, shape):
     import json
-    from pathlib import Path
     from event_ledger import writer
 
-    dsn, pem = "dbname=ledger sslmode=verify-full", "fixture certificate"
-    values = {"db": dsn, "ca": pem}
-    if shape != "raw":
-        values = {
-            "db": json.dumps({"dsn": dsn, "ca": pem}),
-            "ca": json.dumps({"ca": pem}),
-        }
+    dsn = "dbname=ledger sslmode=verify-full"
+    value = dsn if shape == "raw" else json.dumps({"dsn": dsn, "ca": "unused"})
 
     class Client:
         def get_secret_value(self, *, SecretId):
-            return {"SecretString": values[SecretId]}
+            assert SecretId == "db"
+            return {"SecretString": value}
 
     monkeypatch.setattr(writer, "aws_client", lambda _: Client())
-    monkeypatch.setattr(writer.tempfile, "gettempdir", lambda: str(tmp_path))
     for name in ("DATABASE_URL", "DATABASE_SECRET_ARN"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("LEDGER_DB_SECRET_ARN", "db")
-    monkeypatch.setenv("LEDGER_CA_SECRET_ARN", "db" if shape == "shared-json" else "ca")
-    monkeypatch.setenv("PGSSLROOTCERT", "")
+    monkeypatch.setenv("PGSSLROOTCERT", "/opt/ledger/rds-global-bundle.pem")
     writer.runtime_dsn.cache_clear()
     try:
         assert writer.runtime_dsn() == dsn
-        assert Path(writer.os.environ["PGSSLROOTCERT"]).read_text() == pem
+        assert writer.os.environ["PGSSLROOTCERT"] == "/opt/ledger/rds-global-bundle.pem"
     finally:
         writer.runtime_dsn.cache_clear()
 

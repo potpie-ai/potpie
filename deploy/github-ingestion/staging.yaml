@@ -18,7 +18,6 @@ Parameters:
   MigrationExecutionRole: {Type: String}
   RuntimeDsnSecret: {Type: String}
   MigrationDsnSecret: {Type: String}
-  RdsCaSecret: {Type: String}
   PayloadKeyringSecret: {Type: String, Description: Secrets Manager ARN for the ledger payload encryption keyring}
   ReaderAuth: {Type: String, Default: grants, AllowedValues: [pilot, grants]}
   WebhookSecret: {Type: String}
@@ -106,7 +105,6 @@ Resources:
           Secrets:
             - {Name: DATABASE_URL, ValueFrom: !Ref MigrationDsnSecret}
             - {Name: LEDGER_PAYLOAD_KEYRING, ValueFrom: !Ref PayloadKeyringSecret}
-            - {Name: LEDGER_DB_CA_PEM, ValueFrom: !Ref RdsCaSecret}
           LogConfiguration:
             LogDriver: awslogs
             Options: {awslogs-group: !If [HasMigrationLogs, !Ref MigrationLogGroup, !Ref LogGroup], awslogs-region: !Ref 'AWS::Region', awslogs-stream-prefix: migration}
@@ -137,7 +135,6 @@ Resources:
           Secrets:
             - {Name: DATABASE_URL, ValueFrom: !Ref RuntimeDsnSecret}
             - {Name: LEDGER_PAYLOAD_KEYRING, ValueFrom: !Ref PayloadKeyringSecret}
-            - {Name: LEDGER_DB_CA_PEM, ValueFrom: !Ref RdsCaSecret}
             - {Name: GITHUB_WEBHOOK_SECRET, ValueFrom: !Ref WebhookSecret}
             - !If [PilotReader, {Name: LEDGER_READ_TOKEN, ValueFrom: !Ref ReadTokenSecret}, !Ref 'AWS::NoValue']
             - {Name: LEDGER_TLS_CERT_PEM, ValueFrom: !Ref TargetCertificateSecret}
@@ -171,7 +168,6 @@ Resources:
             - {Name: GITHUB_APP_ID, Value: !Ref GitHubAppId}
           Secrets:
             - {Name: DATABASE_URL, ValueFrom: !Ref RuntimeDsnSecret}
-            - {Name: LEDGER_DB_CA_PEM, ValueFrom: !Ref RdsCaSecret}
             - {Name: GITHUB_APP_PRIVATE_KEY, ValueFrom: !Ref GitHubAppKeySecret}
           LogConfiguration:
             LogDriver: awslogs
@@ -310,7 +306,6 @@ Resources:
                 Action: 'secretsmanager:GetSecretValue'
                 Resource:
                   - !Select [0, !Split [':dsn::', !Ref RuntimeDsnSecret]]
-                  - !Select [0, !Split [':ca::', !Ref RdsCaSecret]]
                   - !Ref PayloadKeyringSecret
   WriterLogGroup:
     Type: AWS::Logs::LogGroup
@@ -336,7 +331,6 @@ Resources:
       Environment:
         Variables:
           LEDGER_DB_SECRET_ARN: !Select [0, !Split [':dsn::', !Ref RuntimeDsnSecret]]
-          LEDGER_CA_SECRET_ARN: !Select [0, !Split [':ca::', !Ref RdsCaSecret]]
           LEDGER_PAYLOAD_KEYRING_ARN: !Ref PayloadKeyringSecret
           PGSSLMODE: verify-full
           LEDGER_OVERFLOW_BUCKET: !If [UseOverflow, !Ref OverflowBodies, !Ref 'AWS::NoValue']

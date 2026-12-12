@@ -5,8 +5,6 @@ from functools import lru_cache
 import json
 import logging
 import os
-from pathlib import Path
-import tempfile
 from threading import Lock
 
 from event_ledger.envelope import GitHubAccessCommand
@@ -24,28 +22,11 @@ def runtime_dsn():
         from event_ledger.managed import database_dsn
 
         return database_dsn(secret)
-    client = aws_client("secretsmanager")
-    dsn_arn, ca_arn = (
-        os.environ["LEDGER_DB_SECRET_ARN"],
-        os.environ["LEDGER_CA_SECRET_ARN"],
-    )
-    secret = client.get_secret_value(SecretId=dsn_arn)["SecretString"]
-    ca_secret = (
-        secret
-        if ca_arn == dsn_arn
-        else client.get_secret_value(SecretId=ca_arn)["SecretString"]
-    )
-
-    def field(raw, name):
-        return json.loads(raw)[name] if raw.lstrip().startswith("{") else raw
-
-    # Reuse the existing ECS database secret and RDS CA. Each execution environment has private /tmp.
-    with tempfile.NamedTemporaryFile(mode="w", dir="/tmp", delete=False) as ca:
-        ca.write(field(ca_secret, "ca"))
-    target = Path(tempfile.gettempdir()) / "event-ledger-rds-ca.pem"
-    Path(ca.name).replace(target)
-    os.environ["PGSSLROOTCERT"] = str(target)
-    return field(secret, "dsn")
+    # Reuse the existing ECS database secret. The image's PGSSLROOTCERT holds the RDS CA.
+    secret = aws_client("secretsmanager").get_secret_value(
+        SecretId=os.environ["LEDGER_DB_SECRET_ARN"]
+    )["SecretString"]
+    return json.loads(secret)["dsn"] if secret.lstrip().startswith("{") else secret
 
 
 _pool_lock = Lock()
