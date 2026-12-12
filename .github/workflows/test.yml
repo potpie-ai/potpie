@@ -5,6 +5,8 @@ on:
     branches: [main, master]
   push:
     branches: [main, master]
+  schedule:
+    - cron: "30 21 * * *"
 
 permissions:
   contents: read
@@ -592,3 +594,25 @@ jobs:
       - name: Fail when a needed job failed or was cancelled
         if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: exit 1
+
+  report-nightly-failure:
+    needs: ci-ok
+    if: always() && github.event_name == 'schedule' && needs.ci-ok.result == 'failure'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Open or update the nightly failure issue
+        run: |
+          set -euo pipefail
+          title="Nightly CI failed"
+          issue=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body "Failed again: $RUN_URL"
+          else
+            gh issue create --title "$title" --assignee Dsantra92 --body "The nightly full run on main failed: $RUN_URL"
+          fi
