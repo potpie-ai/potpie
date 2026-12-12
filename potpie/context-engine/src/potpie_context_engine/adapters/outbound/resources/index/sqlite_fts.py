@@ -271,6 +271,10 @@ class ArmMatch:
 # --- query preparation ------------------------------------------------------
 
 
+#: Most terms one query searches for. See :func:`query_terms`.
+_MAX_QUERY_TERMS = 64
+
+
 def query_terms(query: str) -> tuple[str, ...]:
     """The query's content terms: what the lexical arm searches *for*.
 
@@ -278,9 +282,29 @@ def query_terms(query: str) -> tuple[str, ...]:
     disagree about what counts as a term — a coverage denominator that included
     words the expression never searched would score every hit short.
     """
-    tokens = [token for token in _TOKEN_RE.findall(query or "") if token]
+    tokens = _distinct(token for token in _TOKEN_RE.findall(query or "") if token)
     content = [token for token in tokens if token.lower() not in _STOPWORDS]
-    return tuple(content or tokens)
+    # Bound the terms here, not in the MATCH expression alone: a pasted
+    # paragraph is a legal query and a thousand-term OR is a pathological one,
+    # and a term the expression drops must not stay in the coverage denominator.
+    return tuple((content or tokens)[:_MAX_QUERY_TERMS])
+
+
+def _distinct(tokens: Iterable[str]) -> list[str]:
+    """First occurrence of each token, compared case-insensitively.
+
+    FTS5's ``unicode61`` folds case, so ``Redis redis`` is one term to the
+    index. Counting it twice would weight it double in :func:`term_coverage`
+    and spend two of the expression's slots on one word.
+    """
+    seen: set[str] = set()
+    out: list[str] = []
+    for token in tokens:
+        folded = token.lower()
+        if folded not in seen:
+            seen.add(folded)
+            out.append(token)
+    return out
 
 
 #: Shortest term allowed to match on a prefix rather than whole-token. Below
@@ -356,14 +380,12 @@ def fts_match_expression(query: str) -> str | None:
     into a wildcard scan: three characters or fewer stay exact, because ``"of"*``
     matches most of the corpus and buys nothing.
     """
-    tokens = list(query_terms(query))
+    tokens = query_terms(query)
     if not tokens:
         return None
-    # Bound the expression: a pasted paragraph is a legal query and a
-    # thousand-term OR is a pathological one.
     return " OR ".join(
         f'"{token}"*' if len(token) >= _PREFIX_MIN_CHARS else f'"{token}"'
-        for token in tokens[:64]
+        for token in tokens
     )
 
 
