@@ -19,6 +19,33 @@ env:
   UV_HTTP_TIMEOUT: "300"
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      python: ${{ steps.select.outputs.python }}
+      engine: ${{ steps.select.outputs.engine }}
+      parsing: ${{ steps.select.outputs.parsing }}
+      targets: ${{ steps.select.outputs.targets }}
+      smoke: ${{ steps.select.outputs.smoke }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the jobs the changed files can affect
+        id: select
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            git diff --name-only "$BASE_SHA...$HEAD_SHA" | tee /dev/stderr \
+              | python3 scripts/ci_changes.py >> "$GITHUB_OUTPUT"
+          else
+            python3 scripts/ci_changes.py --full < /dev/null >> "$GITHUB_OUTPUT"
+          fi
+          cat "$GITHUB_OUTPUT"
+
   pre-commit:
     runs-on: ubuntu-latest
 
@@ -67,6 +94,8 @@ jobs:
 
   build-distributions:
     name: Build product and workspace distributions
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -95,25 +124,23 @@ jobs:
           if-no-files-found: error
 
   build-parsing:
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
     uses: ./.github/workflows/build_potpie_parsing.yml
     with:
+      targets: ${{ needs.changes.outputs.targets }}
       # No PR job installs the Intel macOS wheel; main and releases still build it.
       skip-intel-macos: ${{ github.event_name == 'pull_request' }}
 
   artifact-smoke:
     name: Artifact smoke (${{ matrix.target }}, Python ${{ matrix.python }}, ${{ matrix.profile }})
-    needs: [build-distributions, build-parsing]
+    needs: [changes, build-distributions, build-parsing]
+    if: needs.changes.outputs.python == 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {runner: ubuntu-latest, target: linux-x86_64, python: "3.12", profile: base}
-          - {runner: ubuntu-latest, target: linux-x86_64, python: "3.13", profile: base}
-          - {runner: ubuntu-latest, target: linux-x86_64, python: "3.14", profile: base}
-          - {runner: windows-latest, target: windows-amd64, python: "3.13", profile: base}
-          - {runner: macos-latest, target: macos-arm64, python: "3.13", profile: base}
-          - {runner: ubuntu-latest, target: linux-x86_64, python: "3.13", profile: engine}
+        include: ${{ fromJSON(needs.changes.outputs.smoke) }}
     defaults:
       run:
         shell: bash
@@ -162,7 +189,8 @@ jobs:
 
   test-root:
     name: Root suite (installed artifacts, Python 3.13)
-    needs: [build-distributions, build-parsing]
+    needs: [changes, build-distributions, build-parsing]
+    if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     services:
       ledger-sqs:
@@ -247,7 +275,8 @@ jobs:
 
   test-context-engine:
     name: Engine suite (installed artifact, Python 3.13)
-    needs: [build-distributions, build-parsing]
+    needs: [changes, build-distributions, build-parsing]
+    if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-latest
     env:
       POTPIE_RELIABILITY_PROFILES: in_memory,embedded,falkordb_lite,falkordb,neo4j
@@ -355,7 +384,8 @@ jobs:
 
   test-parsing:
     name: Parsing Python and Rust suite (Python 3.13)
-    needs: [build-distributions, build-parsing]
+    needs: [changes, build-distributions, build-parsing]
+    if: needs.changes.outputs.parsing == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -388,7 +418,8 @@ jobs:
 
   test-windows:
     name: Windows product contracts (installed artifacts, Python 3.13)
-    needs: [build-distributions, build-parsing]
+    needs: [changes, build-distributions, build-parsing]
+    if: needs.changes.outputs.python == 'true'
     runs-on: windows-latest
     defaults:
       run:
@@ -427,7 +458,8 @@ jobs:
 
   test-native-arm-linux:
     name: Linux ARM64 acceptance (Python ${{ matrix.python }})
-    needs: [build-distributions, build-parsing]
+    needs: [changes, build-distributions, build-parsing]
+    if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-24.04-arm
     container:
       image: python:${{ matrix.python }}-bookworm
@@ -499,7 +531,8 @@ jobs:
 
   test-native-arm-windows:
     name: Windows ARM64 acceptance (Python ${{ matrix.python }})
-    needs: [build-distributions, build-parsing]
+    needs: [changes, build-distributions, build-parsing]
+    if: needs.changes.outputs.engine == 'true'
     runs-on: windows-11-arm
     timeout-minutes: 30
     strategy:
