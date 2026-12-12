@@ -1319,6 +1319,44 @@ def test_new_use_case_readers_decisions_reader_returns_scope_and_affected_claims
     assert {"DECIDED", "AFFECTS"} <= predicates
 
 
+def test_decisions_reader_ranks_claims_backed_by_more_sources_and_confidence() -> None:
+    store = InMemoryClaimQueryStore()
+    single = _row(
+        predicate="DECIDED",
+        subject_key="decision:a-single-source",
+        object_key="service:ledger",
+        claim_key="claim:single-source",
+    )
+    store.add(single)
+    store.add(
+        replace(
+            single,
+            subject_key="decision:b-three-sources",
+            claim_key="claim:three",
+            source_refs=("pr:1", "pr:2", "adr:7"),
+        )
+    )
+    store.add(
+        replace(
+            single,
+            subject_key="decision:c-doubtful",
+            claim_key="claim:doubtful",
+            confidence=0.2,
+        )
+    )
+    reader = DecisionsReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(
+        ReadRequest(pot_id="pot-1", scope={"service": "ledger"}, max_items=10)
+    )
+
+    assert [r.candidate.payload["subject_key"] for r in response.items] == [
+        "decision:b-three-sources",
+        "decision:a-single-source",
+        "decision:c-doubtful",
+    ]
+
+
 def test_new_use_case_readers_owners_reader_returns_owner_and_team_context() -> None:
     store = InMemoryClaimQueryStore()
     store.add(

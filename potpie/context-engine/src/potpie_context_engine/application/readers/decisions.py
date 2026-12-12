@@ -69,6 +69,8 @@ class DecisionsReader:
                     ),
                     strength=row.evidence_strength,
                     valid_at=row.valid_at,
+                    invalid_at=row.invalid_at,
+                    confidence=row.confidence,
                     corroboration_count=claim_corroboration(row),
                     scope_overlap=overlap if anchor_keys else None,
                     semantic_similarity=claim_semantic_similarity(row),

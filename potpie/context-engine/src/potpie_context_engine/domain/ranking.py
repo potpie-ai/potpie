@@ -1,8 +1,8 @@
 """Uniform ranker (rebuild plan P7).
 
-Every retrieval scores candidate claims/entities by
-``strength × recency × scope_overlap × corroboration × semantic_similarity``,
-with a coverage-quality downweight that flows from F5. The same ranker
+Every retrieval scores candidate claims/entities as a weighted mean of
+strength (scaled by confidence and age), scope overlap, corroboration and
+semantic similarity, with a coverage-quality downweight that flows from F5. The same ranker
 serves every reader — readers extract the per-factor inputs (since the
 factors are use-case specific), the ranker applies a uniform formula
 over them.
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import math
 from typing import Any, Iterable, Mapping, Sequence
 
 
@@ -33,11 +34,16 @@ from typing import Any, Iterable, Mapping, Sequence
 # claim. Under a weighted sum a weak factor only re-ranks; it can never collapse
 # a candidate. Hard filters (pot / predicate / validity window / scope
 # membership) belong in the query, not here — see the readers.
+#
+# Recency has no weight of its own: it scales ``strength`` (see
+# ``_RECENCY_STRENGTH_FLOOR``), so age reorders claims of one evidence tier and
+# never lifts a weaker tier over a stronger one. A caller who asks for fresh
+# results (``freshness_preference="fresh"``) gets it back as a factor; see
+# ``_FRESH_RECENCY_WEIGHT``.
 _DEFAULT_WEIGHTS: Mapping[str, float] = {
     "semantic_similarity": 1.3,
     "strength": 1.2,
     "scope_overlap": 1.1,
-    "recency": 1.0,
     "corroboration": 0.8,
     "coverage_quality": 0.5,
 }
@@ -60,9 +66,14 @@ _QUERY_WEIGHTS: Mapping[str, float] = {
     "scope_overlap": 1.1,
     "strength": 0.6,
     "coverage_quality": 0.5,
-    "recency": 0.3,
     "corroboration": 0.3,
 }
+
+
+# Recency's own weight when the caller asks for fresh results, per profile.
+# Only then may a newer claim outrank a stronger one.
+_FRESH_RECENCY_WEIGHT = 1.0
+_FRESH_QUERY_RECENCY_WEIGHT = 0.3
 
 
 _STRENGTH_TO_SCORE: dict[str, float] = {
@@ -75,6 +86,19 @@ _STRENGTH_TO_SCORE: dict[str, float] = {
 
 
 _DEFAULT_RECENCY_HALF_LIFE = timedelta(days=30)
+
+# The share of a claim's strength that age can take away. Below 1 - 0.8, the
+# largest ratio between adjacent strength tiers (attested / deterministic), so
+# the oldest claim of a tier still outscores the newest of the tier beneath.
+_RECENCY_STRENGTH_FLOOR = 0.85
+
+# A claim that has been invalidated (shown because the caller asked for
+# history) keeps this share of its score, so it sorts below current claims.
+_INVALIDATED_SCORE_FACTOR = 0.5
+
+# ``valid_at`` this far past ``now`` is treated as clock skew, not a future
+# claim. Anything later is undated for recency purposes.
+_FUTURE_SKEW = timedelta(minutes=5)
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,9 +125,12 @@ class Candidate:
     """One claim/entity the ranker scores.
 
     Each per-factor input is optional. When absent, the ranker uses a
-    neutral midpoint (0.5) so a missing signal neither helps nor hurts.
-    Readers are expected to populate the factors they can compute
-    deterministically and leave the rest unset.
+    neutral midpoint (0.5) so a missing signal neither helps nor hurts, with
+    one exception: a missing ``semantic_similarity`` in a pool where other
+    candidates were measured takes the weakest measured value (at most 0.5),
+    since an unmeasured row has shown no relevance at all. Readers are expected to
+    populate the factors they can compute deterministically and leave the
+    rest unset.
     """
 
     candidate_key: str
@@ -115,6 +142,8 @@ class Candidate:
     semantic_similarity: float | None = None  # [0, 1]
     coverage_status: str | None = None  # 'complete' | 'partial' | 'sparse' | 'empty'
     extra: Mapping[str, Any] = field(default_factory=dict)
+    confidence: float | None = None  # [0, 1]; the writer's own discount
+    invalid_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,21 +181,45 @@ class RankingService:
         ``breakdown`` so readers can surface "why this ranked high" if
         the agent asks.
         """
-        now = context.now or datetime.now(tz=timezone.utc)
+        now = _aware(context.now or datetime.now(tz=timezone.utc))
         weights = self.weights_for(context)
+        pool = list(candidates)
+        measured = [
+            float(c.semantic_similarity)
+            for c in pool
+            if c.semantic_similarity is not None
+            and math.isfinite(c.semantic_similarity)
+        ]
+        # Rows a reader fetched as neighbours of a match carry no similarity.
+        # They get the weakest measured score, so they never outrank a weak
+        # match, capped at the 0.5 midpoint so a pool of strong matches does
+        # not lend them a strong score either.
+        unscored_similarity = min(min(measured), 0.5) if measured else 0.5
         ranked: list[RankedItem] = []
-        for cand in candidates:
-            breakdown = self._score_one(cand, now=now, context=context)
+        for cand in pool:
+            breakdown = self._score_one(
+                cand,
+                now=now,
+                context=context,
+                unscored_similarity=unscored_similarity,
+            )
             score = self._combine(breakdown, weights=weights)
+            if cand.invalid_at is not None and _aware(cand.invalid_at) <= now:
+                score *= _INVALIDATED_SCORE_FACTOR
+                breakdown["invalidated"] = 1.0
             ranked.append(RankedItem(candidate=cand, score=score, breakdown=breakdown))
-        ranked.sort(key=lambda r: r.score, reverse=True)
+        # Ties break on the key, not on the backend's scan order.
+        ranked.sort(key=lambda r: (-r.score, r.candidate.candidate_key))
         return ranked
 
     def weights_for(self, context: TaskContext) -> Mapping[str, float]:
         """The weight profile this task calls for."""
-        if context.query and context.query.strip():
-            return self.query_weights
-        return self.weights
+        querying = bool(context.query and context.query.strip())
+        weights = self.query_weights if querying else self.weights
+        if context.freshness_preference == "fresh" and "recency" not in weights:
+            recency = _FRESH_QUERY_RECENCY_WEIGHT if querying else _FRESH_RECENCY_WEIGHT
+            weights = {**weights, "recency": recency}
+        return weights
 
     # ------------------------------------------------------------------
     # Internals
@@ -178,18 +231,27 @@ class RankingService:
         *,
         now: datetime,
         context: TaskContext,
+        unscored_similarity: float,
     ) -> dict[str, float]:
+        recency = _recency_score(
+            cand.valid_at,
+            now=now,
+            half_life=self.recency_half_life,
+            preference=context.freshness_preference,
+        )
+        strength = (
+            _strength_score(cand.strength, self.strength_scores)
+            * _clamp(cand.confidence, default=1.0)
+            * (_RECENCY_STRENGTH_FLOOR + (1 - _RECENCY_STRENGTH_FLOOR) * recency)
+        )
         return {
-            "strength": _strength_score(cand.strength, self.strength_scores),
-            "recency": _recency_score(
-                cand.valid_at,
-                now=now,
-                half_life=self.recency_half_life,
-                preference=context.freshness_preference,
-            ),
+            "strength": strength,
+            "recency": recency,
             "scope_overlap": _clamp(cand.scope_overlap, default=0.5),
             "corroboration": _corroboration_score(cand.corroboration_count),
-            "semantic_similarity": _clamp(cand.semantic_similarity, default=0.5),
+            "semantic_similarity": _clamp(
+                cand.semantic_similarity, default=unscored_similarity
+            ),
             "coverage_quality": _coverage_quality_score(cand.coverage_status),
         }
 
@@ -223,7 +285,15 @@ class RankingService:
 def _clamp(value: float | None, *, default: float) -> float:
     if value is None:
         return default
-    return max(0.0, min(1.0, float(value)))
+    value = float(value)
+    if not math.isfinite(value):
+        return default
+    return max(0.0, min(1.0, value))
+
+
+def _aware(value: datetime) -> datetime:
+    """Treat a naive timestamp as UTC so it compares with aware ones."""
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
 
 
 def _strength_score(strength: str | None, mapping: Mapping[str, float]) -> float:
@@ -242,8 +312,10 @@ def _recency_score(
     """Exponential decay; freshness preference shifts the half-life."""
     if valid_at is None:
         return 0.5
-    if valid_at.tzinfo is None:
-        valid_at = valid_at.replace(tzinfo=timezone.utc)
+    valid_at = _aware(valid_at)
+    if valid_at - now > _FUTURE_SKEW:
+        # Not yet in effect: no evidence of freshness either way.
+        return 0.5
     age = max(now - valid_at, timedelta(0))
 
     effective_half_life = half_life

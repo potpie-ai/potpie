@@ -136,10 +136,13 @@ def _claim_row_dedupe_key(row: ClaimRow) -> tuple[Any, ...]:
 
 
 def claim_corroboration(row: ClaimRow) -> int:
+    """How many distinct sources back this claim (at least one)."""
+    refs = {ref.strip() for ref in row.source_refs if ref and ref.strip()}
+    if row.source_ref and row.source_ref.strip():
+        refs.add(row.source_ref.strip())
     count = row.properties.get("corroboration_count")
-    if isinstance(count, int) and count > 0:
-        return count
-    return 1
+    stored = count if isinstance(count, int) and not isinstance(count, bool) else 0
+    return max(len(refs), stored, 1)
 
 
 def claim_semantic_similarity(row: ClaimRow) -> float | None:

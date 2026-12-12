@@ -126,6 +126,8 @@ class InfraTopologyReader:
                     payload=_payload_from_row(row, entity_details=endpoint_details),
                     strength=row.evidence_strength,
                     valid_at=row.valid_at,
+                    invalid_at=row.invalid_at,
+                    confidence=row.confidence,
                     scope_overlap=overlap,
                     corroboration_count=claim_corroboration(row),
                     semantic_similarity=claim_semantic_similarity(row),

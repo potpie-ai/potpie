@@ -309,3 +309,135 @@ def test_truncate_truncate_zero_returns_empty() -> None:
     service = RankingService()
     ranked = service.rank([_make_candidate(key="a")], _ctx())
     assert truncate(ranked, max_items=0) == []
+
+
+def test_stronger_evidence_beats_newer_weaker_evidence_at_any_age() -> None:
+    """A 90-day-old authoritative fact outranks a day-old agent claim or finding."""
+    for query in (None, "liability cap"):
+        ranked = RankingService().rank(
+            [
+                _make_candidate(
+                    key="agent_claim",
+                    strength="stated",
+                    valid_at=_NOW - timedelta(days=1),
+                ),
+                _make_candidate(
+                    key="finding",
+                    strength="inferred",
+                    valid_at=_NOW - timedelta(days=1),
+                ),
+                _make_candidate(
+                    key="fact",
+                    strength="deterministic",
+                    valid_at=_NOW - timedelta(days=90),
+                ),
+            ],
+            _ctx(query=query),
+        )
+        assert [r.candidate.candidate_key for r in ranked] == [
+            "fact",
+            "agent_claim",
+            "finding",
+        ]
+
+
+def test_fresh_preference_lets_a_newer_claim_outrank_a_stronger_one() -> None:
+    candidates = [
+        _make_candidate(
+            key="old_attested", strength="attested", valid_at=_NOW - timedelta(days=90)
+        ),
+        _make_candidate(
+            key="new_stated", strength="stated", valid_at=_NOW - timedelta(hours=1)
+        ),
+    ]
+    service = RankingService()
+    assert service.rank(candidates, _ctx())[0].candidate.candidate_key == "old_attested"
+    fresh = service.rank(candidates, _ctx(freshness_preference="fresh"))
+    assert fresh[0].candidate.candidate_key == "new_stated"
+
+
+def test_unscored_rows_do_not_outrank_measured_matches() -> None:
+    """A neighbour fetched without a query score is no better than the weakest match."""
+    ranked = RankingService().rank(
+        [
+            _make_candidate(key="neighbour"),
+            _make_candidate(key="weak_match", semantic_similarity=0.35),
+            _make_candidate(key="best_match", semantic_similarity=0.6),
+        ],
+        _ctx(query="retry budget"),
+    )
+    scores = {r.candidate.candidate_key: r.score for r in ranked}
+    assert ranked[0].candidate.candidate_key == "best_match"
+    assert scores["neighbour"] <= scores["weak_match"]
+
+
+def test_unscored_neighbour_does_not_borrow_a_strong_match_score() -> None:
+    """A neighbour that wins on every other factor still sorts below a 0.9 hit."""
+    ranked = RankingService().rank(
+        [
+            _make_candidate(
+                key="neighbour", strength="deterministic", scope_overlap=1.0
+            ),
+            _make_candidate(
+                key="strong_match", strength="stated", semantic_similarity=0.9
+            ),
+        ],
+        _ctx(query="retry budget"),
+    )
+    assert ranked[0].candidate.candidate_key == "strong_match"
+
+
+def test_low_confidence_claim_ranks_below_an_unqualified_one() -> None:
+    ranked = RankingService().rank(
+        [
+            Candidate(candidate_key="a_doubtful", payload={}, confidence=0.3),
+            Candidate(candidate_key="b_plain", payload={}),
+        ],
+        _ctx(),
+    )
+    assert ranked[0].candidate.candidate_key == "b_plain"
+
+
+def test_invalidated_claim_ranks_below_a_current_weaker_one() -> None:
+    ranked = RankingService().rank(
+        [
+            Candidate(
+                candidate_key="a_superseded",
+                payload={},
+                strength="deterministic",
+                invalid_at=_NOW - timedelta(days=1),
+            ),
+            Candidate(candidate_key="b_current", payload={}, strength="stated"),
+            Candidate(
+                candidate_key="c_expires_later",
+                payload={},
+                strength="stated",
+                invalid_at=_NOW + timedelta(days=1),
+            ),
+        ],
+        _ctx(),
+    )
+    assert ranked[-1].candidate.candidate_key == "a_superseded"
+
+
+def test_equal_scores_order_by_key_not_input_order() -> None:
+    cands = [_make_candidate(key=key) for key in ("b", "c", "a")]
+    service = RankingService()
+    forward = [r.candidate.candidate_key for r in service.rank(cands, _ctx())]
+    backward = [r.candidate.candidate_key for r in service.rank(cands[::-1], _ctx())]
+    assert forward == backward == ["a", "b", "c"]
+
+
+def test_future_valid_at_is_not_scored_as_perfectly_fresh() -> None:
+    ranked = RankingService().rank(
+        [_make_candidate(key="future", valid_at=_NOW + timedelta(days=365))], _ctx()
+    )
+    assert ranked[0].breakdown["recency"] == 0.5
+
+
+def test_naive_now_is_treated_as_utc() -> None:
+    ranked = RankingService().rank(
+        [_make_candidate(key="a", valid_at=_NOW - timedelta(days=30))],
+        TaskContext(pot_id="pot-1", now=_NOW.replace(tzinfo=None)),
+    )
+    assert abs(ranked[0].breakdown["recency"] - 0.5) < 1e-9
