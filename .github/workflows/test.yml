@@ -41,7 +41,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            git diff --name-only "$BASE_SHA...$HEAD_SHA" | tee /dev/stderr \
+            git diff --name-only --no-renames "$BASE_SHA...$HEAD_SHA" | tee /dev/stderr \
               | python3 scripts/ci_changes.py >> "$GITHUB_OUTPUT"
           else
             python3 scripts/ci_changes.py --full < /dev/null >> "$GITHUB_OUTPUT"
