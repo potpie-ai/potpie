@@ -603,8 +603,12 @@ def _ensure_lite_durability(db: Any, path: str) -> None:
             if not rewriting and _aof_is_ready(path):
                 return
             # A failed rewrite is retried with a growing backoff, which can
-            # outlast any reasonable wait, so the first failure ends it.
-            if info.get("aof_last_bgrewrite_status") == "err":
+            # outlast any reasonable wait, so the first failure ends it. The
+            # status stays "err" while a retry runs, so a retry already under
+            # way is still waited for.
+            if info.get("aof_last_bgrewrite_status") == "err" and not info.get(
+                "aof_rewrite_in_progress"
+            ):
                 reason = "failed"
                 break
             now = time.monotonic()
@@ -781,13 +785,15 @@ class FalkorDBGraphWriter(GraphWriterPort):
         return self._graph
 
     async def _with_driver(self, fn: Callable[[Any], Coroutine[Any, Any, _T]]) -> _T:
-        driver = _FalkorAsyncDriver(self._get_graph())
+        # Off the loop: the first open waits for the server's durability
+        # migration, which can take as long as the graph is large.
+        driver = _FalkorAsyncDriver(await asyncio.to_thread(self._get_graph))
         return await fn(driver)
 
     async def ensure_indexes(self) -> bool:
         if not self.enabled:
             return False
-        graph = self._get_graph()
+        graph = await asyncio.to_thread(self._get_graph)
         embedding_dim = int(getattr(self._embedder, "dimensions", 1536))
         await asyncio.to_thread(self._ensure_indexes_sync, graph, embedding_dim)
         return True
