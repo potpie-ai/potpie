@@ -60,6 +60,24 @@ class PotTeardownFailed(ContextEngineDisabled):
         self.recommended_next_action = recommended_next_action
 
 
+class GraphWriteContention(ContextEngineDisabled):
+    """A guarded graph read kept losing to concurrent writers and gave up.
+
+    Nothing was written. The store is healthy but busy, so the caller can
+    safely retry; a mutation that committed meanwhile is recognized by its
+    receipt and is not applied twice.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        recommended_next_action: str | None = "retry the operation",
+    ):
+        super().__init__(message)
+        self.recommended_next_action = recommended_next_action
+
+
 class AlreadyIngested(ContextEngineError):
     """Source was already recorded in the ingestion ledger."""
 

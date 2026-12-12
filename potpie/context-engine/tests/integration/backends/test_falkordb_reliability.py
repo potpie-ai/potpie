@@ -738,3 +738,123 @@ def test_upsert_refuses_an_existing_key_whose_node_lost_its_entity_label(graph):
     assert "leaves out entities without" in finding.recommended_next_action
     exported = store.snapshot.export_data(pot_id="p")
     assert "service:db" not in {entity["key"] for entity in exported["entities"]}
+
+
+class _CountingEmbedder:
+    name = "counting-embedder"
+    dimensions = 3
+
+    def __init__(self):
+        self.calls = 0
+
+    def embed(self, text):
+        self.calls += 1
+        return (1.0, float(len(text) % 7), float(sum(map(ord, text)) % 13))
+
+    def embed_many(self, texts):
+        return [self.embed(text) for text in texts]
+
+
+def _lose_watch_races(graph, monkeypatch, losses):
+    """Make another writer change the pot inside the first ``losses`` brackets."""
+    from potpie_context_engine.adapters.outbound.graph import falkordb_connection
+
+    monkeypatch.setattr(falkordb_connection, "WATCH_BACKOFF_CAP_SECONDS", 0)
+    original, brackets = falkordb_atomic._compile, []
+
+    def contended(*args, **kwargs):
+        brackets.append(1)
+        if len(brackets) <= losses:
+            graph.query("CREATE (:Noise)")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(falkordb_atomic, "_compile", contended)
+    return brackets
+
+
+def test_write_retries_lost_races_without_reembedding(graph, monkeypatch):
+    brackets = _lose_watch_races(graph, monkeypatch, losses=3)
+    embedder, plan = _CountingEmbedder(), batch()
+    store = FalkorDBGraphBackend(
+        Settings(), graph_provider=lambda _pot: graph, embedder=embedder
+    )
+    result = store.mutation.compare_and_apply(
+        plan, expected_pot_id="p", expected_version=0, provenance_context=context(plan)
+    )
+    assert result.ok and len(brackets) == 4
+    # One claim, one retrieval card: embedded once, not once per attempt.
+    assert embedder.calls == 1
+    assert store.mutation.current_version("p") == 1
+    (claim,) = graph.ro_query(
+        "MATCH ()-[r:RELATES_TO {group_id:'p'}]->() RETURN r.embedding_model"
+    ).result_set
+    assert claim == ["counting-embedder"]
+    # Replaying the committed write returns its receipt without embedding.
+    replay = store.mutation.compare_and_apply(
+        plan, expected_pot_id="p", expected_version=0, provenance_context=context(plan)
+    )
+    assert replay == result and embedder.calls == 1
+
+
+def test_contended_bootstrap_stops_at_one_retry_budget(graph, monkeypatch):
+    from potpie_context_engine.adapters.outbound.graph import falkordb_connection
+    from potpie_context_engine.adapters.outbound.graph.falkordb_connection import (
+        WATCH_ATTEMPTS,
+    )
+    from potpie_context_engine.core.errors import GraphWriteContention
+
+    monkeypatch.setattr(falkordb_connection, "WATCH_BACKOFF_CAP_SECONDS", 0)
+    original, watched_reads = falkordb_atomic.read_revision, []
+
+    def contended(native, pot_id, pipe=None, **kwargs):
+        if pipe is not None:
+            watched_reads.append(1)
+            graph.query("CREATE (:Noise)")
+        return original(native, pot_id, pipe, **kwargs)
+
+    monkeypatch.setattr(falkordb_atomic, "read_revision", contended)
+    plan = batch()
+    with pytest.raises(GraphWriteContention):
+        backend(graph).mutation.compare_and_apply(
+            plan,
+            expected_pot_id="p",
+            expected_version=0,
+            provenance_context=context(plan),
+        )
+    # One mutation bracket plus one bootstrap budget, not one budget per bracket.
+    assert len(watched_reads) == WATCH_ATTEMPTS + 1
+
+
+def test_write_that_never_wins_its_race_fails_typed_and_writes_nothing(
+    graph, monkeypatch
+):
+    from potpie_context_engine.adapters.outbound.graph.falkordb_connection import (
+        WATCH_ATTEMPTS,
+    )
+    from potpie_context_engine.core.errors import GraphWriteContention
+
+    store, plan = backend(graph), batch()
+    seeded = MutationBatch(entity_upserts=[EntityUpsert("service:x", ("Entity",))])
+    store.mutation.compare_and_apply(
+        seeded,
+        expected_pot_id="p",
+        expected_version=0,
+        provenance_context=context(seeded, "seed"),
+    )
+    brackets = _lose_watch_races(graph, monkeypatch, losses=10**6)
+    with pytest.raises(GraphWriteContention) as raised:
+        store.mutation.compare_and_apply(
+            plan,
+            expected_pot_id="p",
+            expected_version=1,
+            provenance_context=context(plan, version=1),
+        )
+    assert raised.value.recommended_next_action
+    assert len(brackets) == WATCH_ATTEMPTS
+    assert store.mutation.current_version("p") == 1
+    assert (
+        store.mutation.lookup_execution(
+            plan, expected_pot_id="p", mutation_id="m1"
+        ).state
+        == "absent"
+    )
