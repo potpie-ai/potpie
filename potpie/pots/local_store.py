@@ -173,6 +173,25 @@ class LocalPotStore:
     def list_sources(self, *, pot_id: str) -> list[dict[str, Any]]:
         return self._load().get("sources", {}).get(pot_id, [])
 
+    # --- per-pot settings ---------------------------------------------------
+    def pot_settings(self, *, pot_id: str) -> dict[str, str]:
+        row = self._load().get("pots", {}).get(pot_id) or {}
+        return dict(row.get("settings") or {})
+
+    def set_pot_setting(self, *, pot_id: str, key: str, value: str) -> None:
+        with local_json_transaction(self._path, default_factory=_empty_state) as state:
+            row = state.get("pots", {}).get(pot_id)
+            if row is None:
+                raise KeyError(pot_id)
+            row.setdefault("settings", {})[key] = value
+
+    def unset_pot_setting(self, *, pot_id: str, key: str) -> bool:
+        if key not in self.pot_settings(pot_id=pot_id):
+            return False
+        with local_json_transaction(self._path, default_factory=_empty_state) as state:
+            settings = (state.get("pots", {}).get(pot_id) or {}).get("settings") or {}
+            return settings.pop(key, None) is not None
+
     def list_repo_sources(self) -> list[dict[str, Any]]:
         """Repo sources of every live pot, joined to their pot, from one load.
 
