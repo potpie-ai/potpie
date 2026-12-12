@@ -224,14 +224,16 @@ class Neo4jClaimQueryStore:
         }
 
     def entity_properties_many(
-        self, *, pot_id: str, entity_keys: Iterable[str]
+        self, *, pot_id: str, entity_keys: Iterable[str], include_retired: bool = False
     ) -> dict[str, dict[str, Any]]:
         keys = list(entity_keys)
         if not keys:
             return {}
-        query = "MATCH (e:Entity {group_id: $gid}) WHERE e.entity_key IN $keys AND coalesce(e.retired,false)=false RETURN e.entity_key AS key, properties(e) AS props"
+        query = "MATCH (e:Entity {group_id: $gid}) WHERE e.entity_key IN $keys AND ($include_retired OR coalesce(e.retired,false)=false) RETURN e.entity_key AS key, properties(e) AS props"
         records = self._query(
-            "entity_properties_many", query, {"gid": pot_id, "keys": keys}
+            "entity_properties_many",
+            query,
+            {"gid": pot_id, "keys": keys, "include_retired": include_retired},
         )
         return {rec["key"]: _public_entity_properties(rec["props"]) for rec in records}
 

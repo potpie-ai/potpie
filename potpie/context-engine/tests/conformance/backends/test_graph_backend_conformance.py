@@ -31,6 +31,7 @@ from potpie_context_engine.core.graph_mutations import EdgeUpsert, EntityUpsert
 from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter
 from potpie_context_engine.core.ports.graph.backend import GraphBackend
 from potpie_context_engine.core.reconciliation import MutationBatch
+from potpie_context_engine.core.runtime import build_graph_runtime_with_sources
 from potpie_context_engine.core.workbench_service import (
     GraphWorkbenchService,
 )
@@ -480,3 +481,52 @@ def test_partial_backend_profiles_fail_closed_for_unbuilt_projections(
     else:
         with pytest.raises(CapabilityNotImplemented):
             backend.inspection.neighborhood(pot_id=POT, entity_key="pref:logging")
+
+
+@pytest.mark.parametrize("profile", RUNNABLE_PROFILES)
+def test_a_write_keeps_a_retired_entitys_sources(profile, tmp_path, monkeypatch):
+    backend = _build(profile, tmp_path / "backend", monkeypatch)
+    host = {"source_id": 1}
+    runtime = build_graph_runtime_with_sources(
+        backend,
+        LocalSqliteGraphPlanStore(home=tmp_path / "workbench"),
+        LocalJsonGraphInboxStore(home=tmp_path / "workbench"),
+        source_id=lambda pot_id: host["source_id"],
+    )
+
+    proposal = runtime.propose(_semantic_payload(), pot_id=POT)
+    assert runtime.commit(proposal.plan_id, pot_id=POT).ok
+
+    def set_retired(retired: bool) -> None:
+        batch = MutationBatch(
+            event_ref=EventRef(
+                event_id=f"retire-{retired}", source_system="agent", pot_id=POT
+            ),
+            entity_upserts=[
+                EntityUpsert("service:api", ("Service",), {"retired": retired})
+            ],
+        )
+        assert backend.mutation.apply(batch, expected_pot_id=POT).ok
+
+    set_retired(True)
+    host["source_id"] = 2
+    proposal = runtime.propose(
+        {
+            "operations": [
+                {
+                    "op": "upsert_entity",
+                    "subgraph": "infra_topology",
+                    "subject": {"key": "service:api", "type": "Service"},
+                }
+            ]
+        },
+        pot_id=POT,
+    )
+    assert proposal.ok, proposal.detail
+    assert runtime.commit(proposal.plan_id, pot_id=POT).ok
+
+    set_retired(False)
+    stored = backend.claim_query.entity_properties_many(
+        pot_id=POT, entity_keys=["service:api"]
+    )
+    assert stored["service:api"]["prov_sources"] == [1, 2]
