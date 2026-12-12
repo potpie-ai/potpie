@@ -58,6 +58,9 @@ from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter, Claim
 from potpie_context_engine.core.ports.graph.analytics import RepairReport
 from potpie_context_engine.core.ports.graph.backend import BackendCapabilities
 from potpie_context_engine.core.ports.graph.inspection import (
+    MAX_INSPECTION_DEPTH,
+    MAX_INSPECTION_EDGES,
+    MAX_INSPECTION_NODES,
     GraphEdge,
     GraphNode,
     GraphSlice,
@@ -74,6 +77,9 @@ from potpie_context_engine.core.reconciliation import (
 )
 from potpie_context_engine.core.reconciliation_config import ReconciliationConfig
 
+from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
+    claim_is_applicable,
+)
 from potpie_context_engine.adapters.outbound.graph._mutation_execution import (
     MutationExecutionRegistry,
 )
@@ -492,74 +498,100 @@ class _Inspection:
             "retired", False
         ):
             return GraphSlice(pot_id=pot_id)
-        seen_nodes: dict[str, GraphNode] = {}
         identity = (pot_id, entity_key)
-        if (
+        root_exists = (
             identity in self.store.entity_label_index
             or identity in self.store.entity_property_index
             or any(
                 row.pot_id == pot_id and entity_key in (row.subject_key, row.object_key)
                 for row in self.store.rows
             )
-        ):
-            seen_nodes[entity_key] = self._node(pot_id, entity_key)
-        edges: list[GraphEdge] = []
-        seen_edges: set[tuple[str, ...]] = set()
-        frontier = {entity_key}
-        max_edges = max(0, int(limit)) if limit is not None else None
+        )
+        requested_depth = int(depth)
+        depth = max(1, min(requested_depth, MAX_INSPECTION_DEPTH))
+        max_edges = (
+            min(max(0, int(limit)), MAX_INSPECTION_EDGES)
+            if limit is not None
+            else MAX_INSPECTION_EDGES
+        )
         predicate_set = {p.upper() for p in predicates if p}
         walk_out = direction in ("out", "both")
         walk_in = direction in ("in", "both")
+        # Only current claims are structure: invalidated, expired and
+        # not-yet-valid claims are history or plans. Read in a stable order so
+        # a capped walk keeps the same edges every time, as on FalkorDB.
+        rows = sorted(
+            (
+                row
+                for row in self.store.rows
+                if row.pot_id == pot_id
+                and not row.retired
+                and row.invalid_at is None
+                and claim_is_applicable(row)
+                and (not predicate_set or row.predicate.upper() in predicate_set)
+            ),
+            key=lambda row: (
+                row.subject_key,
+                row.object_key,
+                row.predicate,
+                row.claim_key or "",
+            ),
+        )
+        visited: set[str] = {entity_key}
+        frontier: set[str] = {entity_key}
+        edges: dict[tuple[str, ...], GraphEdge] = {}
         truncated = False
-        visited_frontier: set[str] = set()
-        for _ in range(max(1, depth)):
-            next_frontier: set[str] = set()
-            current = frontier - visited_frontier
-            if not current:
-                break
-            visited_frontier.update(current)
-            for row in self.store.rows:
-                if row.retired or row.pot_id != pot_id:
-                    continue
-                if row.invalid_at is not None:
-                    # Invalidated claims are history, not current structure; the
-                    # FalkorDB inspection path excludes them too.
-                    continue
-                if predicate_set and row.predicate.upper() not in predicate_set:
-                    continue
-                follows_out = walk_out and row.subject_key in current
-                follows_in = walk_in and row.object_key in current
-                if not (follows_out or follows_in):
-                    continue
-                edge_key = (
-                    row.subject_key,
-                    row.predicate,
-                    row.object_key,
-                    row.record_id or str(row.claim_key or ""),
-                )
-                if edge_key not in seen_edges:
-                    seen_edges.add(edge_key)
-                    edges.append(_edge(row))
-                    if max_edges is not None and len(edges) >= max_edges:
-                        truncated = True
-                for key in (row.subject_key, row.object_key):
-                    if key not in seen_nodes:
-                        seen_nodes[key] = self._node(pot_id, key)
-                if follows_out:
-                    next_frontier.add(row.object_key)
-                if follows_in:
-                    next_frontier.add(row.subject_key)
-                if truncated:
-                    break
-            if truncated:
-                break
-            frontier = next_frontier - visited_frontier
+
+        def edge_key(row: ClaimRow) -> tuple[str, ...]:
+            return (
+                row.subject_key,
+                row.predicate,
+                row.object_key,
+                row.record_id or str(row.claim_key or ""),
+            )
+
+        def hop(frontier: set[str]) -> Iterable[ClaimRow]:
+            return (
+                row
+                for row in rows
+                if (walk_out and row.subject_key in frontier)
+                or (walk_in and row.object_key in frontier)
+            )
+
+        for _ in range(depth):
             if not frontier:
                 break
+            new: set[str] = set()
+            for row in hop(frontier):
+                key = edge_key(row)
+                if key in edges:
+                    continue
+                # Keep an edge only with both its ends, so none dangles.
+                unseen = {row.subject_key, row.object_key} - visited
+                if (
+                    len(edges) >= max_edges
+                    or len(visited) + len(unseen) > MAX_INSPECTION_NODES
+                ):
+                    truncated = True
+                    break
+                edges[key] = _edge(row)
+                visited |= unseen
+                new |= unseen
+            frontier = new
+            if truncated:
+                break
+        if not truncated and requested_depth > depth and frontier:
+            # The depth cap stopped the walk; it left something out only if
+            # one more hop would add an edge.
+            truncated = any(edge_key(row) not in edges for row in hop(frontier))
         return GraphSlice(
             pot_id=pot_id,
-            nodes=tuple(seen_nodes.values()),
-            edges=tuple(edges),
+            nodes=tuple(
+                self._node(pot_id, key)
+                for key in sorted(visited)
+                if key != entity_key or root_exists
+            ),
+            edges=tuple(edges.values()),
             truncated=truncated,
         )
 

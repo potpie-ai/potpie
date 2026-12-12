@@ -645,3 +645,156 @@ def test_environment_claims_survive_normalization_storage_and_reassertion(
         "claim:prod",
         "claim:staging",
     }
+
+
+def test_vector_search_finds_a_pot_ranked_below_other_pots(shared_graph) -> None:
+    """The index ranks every pot together; another pot's closer claims must
+    not hide this pot's matches or cut its page short."""
+    settings = _Settings()
+    writer = FalkorDBGraphWriter(settings, graph=shared_graph, embedder=_FakeEmbedder())
+    assert asyncio.run(writer.ensure_indexes()) is True
+    for gid, count, vector in [
+        ("noise", 60, [1.0, 0.0, 0.0]),
+        ("mine", 12, [0.8, 0.6, 0.0]),
+    ]:
+        for i in range(count):
+            shared_graph.query(
+                "CREATE (a:Entity {group_id: $gid, entity_key: $key})"
+                "-[r:RELATES_TO {group_id: $gid, name: 'DEPENDS_ON',"
+                " subject_key: $key, object_key: 'service:auth', claim_key: $key,"
+                " fact: 'login auth'}]->"
+                "(b:Entity {group_id: $gid, entity_key: 'service:auth'}) "
+                "SET r.fact_embedding = vecf32($vector)",
+                params={"gid": gid, "key": f"service:{gid}{i}", "vector": vector},
+            )
+    reader = FalkorDBClaimQueryStore(
+        settings, graph=shared_graph, embedder=_FakeEmbedder()
+    )
+
+    def no_fallback(*_args):
+        raise AssertionError("vector query unexpectedly fell back to lexical")
+
+    reader._find_claims_lexical = no_fallback
+
+    page = reader.find_claims(
+        ClaimQueryFilter(pot_id="mine", fact_query="login auth", limit=2)
+    )
+    everything = reader.find_claims(
+        ClaimQueryFilter(pot_id="mine", fact_query="login auth")
+    )
+
+    assert len(page) == 2
+    assert len(everything) == 12
+    assert {row.pot_id for row in page + everything} == {"mine"}
+    assert page[0].properties["semantic_similarity"] == pytest.approx(0.8, abs=1e-6)
+
+
+def test_neighborhood_keeps_only_current_claims_and_whole_edges(shared_graph) -> None:
+    from potpie_context_engine.adapters.outbound.graph.falkordb_inspection import (
+        FalkorDBInspection,
+    )
+
+    for src, tgt, extra in [
+        ("hub", "n1", {}),
+        ("hub", "n2", {}),
+        ("hub", "later", {"valid_at": "2999-01-01T00:00:00+00:00"}),
+        ("hub", "ended", {"valid_until": "2000-01-01T00:00:00+00:00"}),
+        ("n1", "c1", {}),
+        ("c1", "c2", {}),
+        ("c2", "c3", {}),
+        ("c3", "c4", {}),
+    ]:
+        shared_graph.query(
+            "MERGE (a:Entity {group_id: 'p', entity_key: $src}) "
+            "MERGE (b:Entity {group_id: 'p', entity_key: $tgt}) "
+            "CREATE (a)-[r:RELATES_TO {group_id: 'p', name: 'LINKS',"
+            " subject_key: $src, object_key: $tgt, claim_key: $src + '>' + $tgt}]->(b) "
+            "SET r += $extra",
+            params={"src": src, "tgt": tgt, "extra": extra},
+        )
+    inspection = FalkorDBInspection(settings=_Settings(), graph=shared_graph)
+
+    def walk(**kwargs):
+        sl = inspection.neighborhood(pot_id="p", entity_key="hub", **kwargs)
+        edges = {(e.from_key, e.to_key) for e in sl.edges}
+        nodes = {n.key for n in sl.nodes}
+        assert {key for edge in edges for key in edge} <= nodes
+        return edges, nodes, sl.truncated
+
+    # Claims not yet valid, or no longer valid, are not current structure.
+    assert walk(depth=1) == ({("hub", "n1"), ("hub", "n2")}, {"hub", "n1", "n2"}, False)
+    # A capped walk keeps each kept edge's far end.
+    assert walk(depth=1, limit=1) == ({("hub", "n1")}, {"hub", "n1"}, True)
+    # Four hops is the cap; the chain goes one further.
+    assert walk(depth=4)[2] is False
+    edges, nodes, truncated = walk(depth=9)
+    assert truncated is True
+    assert "c4" not in nodes and ("c2", "c3") in edges
+    # A chain that ends at the depth cap is complete.
+    chain = inspection.neighborhood(
+        pot_id="p", entity_key="n1", depth=9, direction="out"
+    )
+    assert len(chain.edges) == 4 and chain.truncated is False
+
+
+def test_slice_limit_counts_only_current_edges(shared_graph) -> None:
+    from potpie_context_engine.adapters.outbound.graph.falkordb_inspection import (
+        FalkorDBInspection,
+    )
+
+    for tgt, extra in [
+        ("b", {"valid_until": "2000-01-01T00:00:00+00:00"}),
+        ("c", {"valid_at": "2999-01-01T00:00:00+00:00"}),
+        ("d", {}),
+    ]:
+        shared_graph.query(
+            "MERGE (a:Entity {group_id: 'q', entity_key: 'a'}) "
+            "MERGE (b:Entity {group_id: 'q', entity_key: $tgt}) "
+            "CREATE (a)-[r:RELATES_TO {group_id: 'q', name: 'LINKS',"
+            " subject_key: 'a', object_key: $tgt, claim_key: $tgt}]->(b) "
+            "SET r += $extra",
+            params={"tgt": tgt, "extra": extra},
+        )
+    inspection = FalkorDBInspection(settings=_Settings(), graph=shared_graph)
+
+    sl = inspection.slice(pot_id="q", filter_=ClaimQueryFilter(pot_id="q", limit=1))
+
+    assert [(e.from_key, e.to_key) for e in sl.edges] == [("a", "d")]
+    assert sl.truncated is False
+
+
+def test_filtered_slice_keeps_only_edges_with_both_ends_shown(shared_graph) -> None:
+    from potpie_context_engine.adapters.outbound.graph.falkordb_inspection import (
+        FalkorDBInspection,
+    )
+
+    settings = _Settings()
+    for src, tgt in [("a", "gone"), ("a", "b")]:
+        shared_graph.query(
+            "MERGE (a:Entity {group_id: 'r', entity_key: $src}) "
+            "MERGE (b:Entity {group_id: 'r', entity_key: $tgt}) "
+            "CREATE (a)-[:RELATES_TO {group_id: 'r', name: 'LINKS', environment: 'prod',"
+            " subject_key: $src, object_key: $tgt, claim_key: $tgt}]->(b)",
+            params={"src": src, "tgt": tgt},
+        )
+    shared_graph.query(
+        "MATCH (e:Entity {group_id: 'r', entity_key: 'gone'}) SET e.retired = true"
+    )
+    inspection = FalkorDBInspection(
+        settings=settings,
+        graph=shared_graph,
+        claim_query=FalkorDBClaimQueryStore(settings, graph=shared_graph),
+    )
+
+    def shown(**kwargs):
+        sl = inspection.slice(
+            pot_id="r",
+            filter_=ClaimQueryFilter(pot_id="r", environment_in=("prod",), **kwargs),
+        )
+        edges = {(e.from_key, e.to_key) for e in sl.edges}
+        assert {k for edge in edges for k in edge} <= {n.key for n in sl.nodes}
+        return edges
+
+    # A retired end hides its claim, unless the caller asks for retired ones.
+    assert shown() == {("a", "b")}
+    assert shown(include_retired=True) == {("a", "b"), ("a", "gone")}

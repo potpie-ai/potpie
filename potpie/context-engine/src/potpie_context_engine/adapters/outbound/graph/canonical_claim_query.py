@@ -112,7 +112,10 @@ def claim_matches_post_filter(
         (filter_.environment_in, row.environment),
         (filter_.truth_in, row.truth),
     ):
-        if values and (actual or "").lower() not in {value.lower() for value in values}:
+        # Stored values may carry stray whitespace; readers strip it too.
+        if values and (actual or "").strip().lower() not in {
+            value.strip().lower() for value in values
+        }:
             return False
     if filter_.exact_text_in or filter_.exact_text_pattern:
         haystack = " ".join(

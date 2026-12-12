@@ -33,18 +33,17 @@ class _FakeGraph:
         self, cypher: str, params: dict[str, Any] | None = None
     ) -> _FakeResult:
         self.queries.append(cypher)
+        if (params or {}).get("skip"):  # every canned edge fits the first page
+            return _FakeResult(["source", "target", "predicate"], [])
         if "$frontier" in cypher:  # neighborhood incident edges
             return _FakeResult(
                 ["source", "target", "predicate"],
                 [["person:y", "repo:x", "PERFORMED"]],
             )
-        if "$keys" in cypher:  # hydrate nodes
+        if "$keys" in cypher:  # hydrate whichever nodes are asked for
             return _FakeResult(
                 ["key", "labels", "props"],
-                [
-                    ["repo:x", ["Entity", "Repository"], {"name": "x"}],
-                    ["person:y", ["Entity", "Person"], {"name": "y"}],
-                ],
+                [[key, ["Entity"], {"name": key}] for key in params["keys"]],
             )
         if "a.entity_key AS source" in cypher:  # slice edges
             return _FakeResult(
@@ -93,9 +92,12 @@ class _CapGraph:
         self, cypher: str, params: dict[str, Any] | None = None
     ) -> _FakeResult:
         params = params or {}
+        if params.get("skip"):  # every canned edge fits the first page
+            return _FakeResult(["source", "target", "predicate"], [])
         if "a.entity_key AS source" in cypher:
             edge_count = params["limit"] - (0 if self.extra_edge else 1)
-            rows = [["person:y", "repo:x", "PERFORMED"]] * edge_count
+            # Both ends are among the nodes this fake returns.
+            rows = [["repo:x", "repo:x", "PERFORMED"]] * edge_count
             return _FakeResult(["source", "target", "predicate"], rows)
         node_count = params["limit"] - (0 if self.extra_node else 1)
         rows = [["repo:x", ["Entity", "Repository"], {"name": "x"}]] * node_count
@@ -133,7 +135,9 @@ def test_neighborhood_clamps_depth() -> None:
     # since the fake always returns the same edge → BFS converges immediately).
     insp.neighborhood(pot_id=POT, entity_key="repo:x", depth=99)
     incident_rounds = sum(1 for q in g.queries if "$frontier" in q)
-    assert 1 <= incident_rounds <= 4
+    # At most four hops and one probe past the cap, two directions each, and
+    # each read ends with an empty page.
+    assert 1 <= incident_rounds <= (4 + 1) * 2 * 2
 
 
 def test_slice_uses_claim_query_for_scoped_filters() -> None:
@@ -153,26 +157,37 @@ def test_slice_uses_claim_query_for_scoped_filters() -> None:
     assert claim_query.filters[0].limit == 2
     assert len(sl.edges) == 1
     assert sl.edges[0].predicate == "DEPLOYED_TO"
-    assert {node.key for node in sl.nodes} == {"repo:x", "person:y"}
+    assert {node.key for node in sl.nodes} == {"service:web", "environment:prod"}
+    # A filtered edge keeps the claim's own fields, not only its extras.
+    assert sl.edges[0].properties["claim_key"] == "c1"
+    assert sl.edges[0].properties["subgraph"] == "deployments"
     assert sl.truncated is False
 
 
-def test_slice_keeps_unscoped_limit_on_full_graph_path() -> None:
-    claim_query = _ScopedClaimQuery()
+def test_slice_honours_a_limit_without_other_filters() -> None:
     insp = FalkorDBInspection(
         settings=object(),
-        graph=_FakeGraph(),
-        claim_query=claim_query,
+        graph=_CapGraph(extra_edge=True),
+        claim_query=_ScopedClaimQuery(),
     )
 
-    sl = insp.slice(
-        pot_id=POT,
-        filter_=ClaimQueryFilter(pot_id=POT, limit=1),
-    )
+    sl = insp.slice(pot_id=POT, filter_=ClaimQueryFilter(pot_id=POT, limit=1))
 
-    assert claim_query.filters == []
-    assert {node.key for node in sl.nodes} == {"repo:x", "person:y"}
     assert len(sl.edges) == 1
+    assert sl.truncated is True
+
+
+def test_slice_uses_claim_query_for_any_other_filter() -> None:
+    claim_query = _ScopedClaimQuery()
+    insp = FalkorDBInspection(
+        settings=object(), graph=_FakeGraph(), claim_query=claim_query
+    )
+
+    insp.slice(
+        pot_id=POT, filter_=ClaimQueryFilter(pot_id=POT, environment_in=("prod",))
+    )
+
+    assert [f.environment_in for f in claim_query.filters] == [("prod",)]
 
 
 def test_slice_does_not_mark_exact_cap_as_truncated() -> None:
@@ -220,3 +235,240 @@ def test_in_memory_neighborhood_preserves_parallel_claims() -> None:
         "claim:prod",
         "claim:staging",
     }
+
+
+def test_in_memory_neighborhood_matches_falkordb_rules() -> None:
+    from potpie_context_engine.adapters.outbound.graph.backends.in_memory_backend import (
+        _Inspection,
+        InMemoryClaimQueryStore,
+    )
+
+    store = InMemoryClaimQueryStore()
+    store.rows.extend(
+        ClaimRow(
+            pot_id=POT,
+            predicate="LINKS",
+            subject_key=src,
+            object_key=tgt,
+            claim_key=f"{src}>{tgt}",
+            **extra,
+        )
+        for src, tgt, extra in [
+            ("hub", "n2", {}),
+            ("hub", "n1", {}),
+            ("hub", "later", {"valid_at": datetime(2999, 1, 1, tzinfo=timezone.utc)}),
+            (
+                "hub",
+                "ended",
+                {"valid_until": datetime(2000, 1, 1, tzinfo=timezone.utc)},
+            ),
+            ("n1", "c1", {}),
+            ("c1", "c2", {}),
+            ("c2", "c3", {}),
+            ("c3", "c4", {}),
+        ]
+    )
+    inspection = _Inspection(store)
+
+    def walk(**kwargs):
+        sl = inspection.neighborhood(pot_id=POT, entity_key="hub", **kwargs)
+        edges = {(e.from_key, e.to_key) for e in sl.edges}
+        nodes = {n.key for n in sl.nodes}
+        assert {key for edge in edges for key in edge} <= nodes
+        return edges, nodes, sl.truncated
+
+    assert walk(depth=1) == ({("hub", "n1"), ("hub", "n2")}, {"hub", "n1", "n2"}, False)
+    assert walk(depth=1, limit=1) == ({("hub", "n1")}, {"hub", "n1"}, True)
+    assert walk(depth=1, limit=0) == (set(), {"hub"}, True)
+    assert walk(depth=4)[2] is False
+    edges, nodes, truncated = walk(depth=9)
+    assert truncated is True
+    assert "c4" not in nodes and ("c2", "c3") in edges
+    # A chain that ends at the depth cap is complete.
+    chain = inspection.neighborhood(
+        pot_id=POT, entity_key="n1", depth=9, direction="out"
+    )
+    assert len(chain.edges) == 4 and chain.truncated is False
+
+
+def test_filtered_slice_keeps_within_the_node_cap() -> None:
+    class _DisjointClaims:
+        def find_claims(self, filter_: ClaimQueryFilter) -> list[ClaimRow]:
+            return [
+                ClaimRow(
+                    pot_id=POT,
+                    predicate="LINKS",
+                    subject_key=f"s{i}",
+                    object_key=f"o{i}",
+                    claim_key=f"c{i}",
+                )
+                for i in range(1001)
+            ]
+
+    insp = FalkorDBInspection(
+        settings=object(), graph=_FakeGraph(), claim_query=_DisjointClaims()
+    )
+
+    sl = insp.slice(
+        pot_id=POT, filter_=ClaimQueryFilter(pot_id=POT, environment_in=("prod",))
+    )
+
+    assert len(sl.edges) == 1000
+    assert len(sl.nodes) == 2000
+    assert sl.truncated is True
+
+
+def test_filtered_slice_limit_counts_only_claims_with_shown_ends() -> None:
+    class _HiddenFirst:
+        def find_claims(self, filter_: ClaimQueryFilter) -> list[ClaimRow]:
+            rows = [
+                ClaimRow(
+                    pot_id=POT,
+                    predicate="LINKS",
+                    subject_key="a",
+                    object_key=tgt,
+                    claim_key=tgt,
+                )
+                for tgt in ("hidden", "b")
+            ]
+            return rows[: filter_.limit]
+
+    class _HidesOne(_FakeGraph):
+        def ro_query(self, cypher, params=None):
+            if params and "keys" in params:
+                params = {
+                    **params,
+                    "keys": [k for k in params["keys"] if k != "hidden"],
+                }
+            return super().ro_query(cypher, params)
+
+    insp = FalkorDBInspection(
+        settings=object(), graph=_HidesOne(), claim_query=_HiddenFirst()
+    )
+
+    sl = insp.slice(
+        pot_id=POT,
+        filter_=ClaimQueryFilter(pot_id=POT, environment_in=("prod",), limit=1),
+    )
+
+    assert [(e.from_key, e.to_key) for e in sl.edges] == [("a", "b")]
+    assert sl.truncated is False
+
+
+def test_neighborhood_drops_edges_whose_ends_vanished_before_loading() -> None:
+    class _ResetBeforeHydrate(_FakeGraph):
+        def ro_query(self, cypher, params=None):
+            if params and "keys" in params:  # the pot was reset meanwhile
+                return _FakeResult(["key", "labels", "props"], [])
+            return super().ro_query(cypher, params)
+
+    insp = FalkorDBInspection(settings=object(), graph=_ResetBeforeHydrate())
+
+    sl = insp.neighborhood(pot_id=POT, entity_key="repo:x", depth=1)
+
+    assert sl.nodes == () and sl.edges == ()
+
+
+def test_small_limits_still_read_edges_in_large_pages() -> None:
+    expired = {"valid_until": "2000-01-01T00:00:00+00:00"}
+
+    class _ManyExpired(_FakeGraph):
+        def ro_query(self, cypher, params=None):
+            if "a.entity_key AS source" in cypher:
+                self.queries.append(cypher)
+                rows = [["a", f"b{i}", "LINKS", expired] for i in range(2000)]
+                page = rows[params["skip"] : params["skip"] + params["limit"]]
+                return _FakeResult(["source", "target", "predicate", "props"], page)
+            return super().ro_query(cypher, params)
+
+    graph = _ManyExpired()
+    insp = FalkorDBInspection(settings=object(), graph=graph)
+
+    sl = insp.slice(pot_id=POT, filter_=ClaimQueryFilter(pot_id=POT, limit=0))
+
+    assert sl.edges == ()
+    # 2000 rejected rows take five pages, not one query each.
+    assert sum("$skip" in q for q in graph.queries) == 5
+
+
+def test_filtered_slice_refills_with_at_most_one_more_read() -> None:
+    class _MostlyHidden:
+        def __init__(self) -> None:
+            self.limits: list[int | None] = []
+
+        def find_claims(self, filter_: ClaimQueryFilter) -> list[ClaimRow]:
+            self.limits.append(filter_.limit)
+            rows = [
+                ClaimRow(
+                    pot_id=POT,
+                    predicate="LINKS",
+                    subject_key="a",
+                    object_key=f"hidden{i}" if i < 5000 else "b",
+                    claim_key=str(i),
+                )
+                for i in range(5001)
+            ]
+            return rows[: filter_.limit]
+
+    class _HidesMost(_FakeGraph):
+        def ro_query(self, cypher, params=None):
+            if params and "keys" in params:
+                params = {
+                    **params,
+                    "keys": [k for k in params["keys"] if not k.startswith("hidden")],
+                }
+            return super().ro_query(cypher, params)
+
+    claims = _MostlyHidden()
+    insp = FalkorDBInspection(settings=object(), graph=_HidesMost(), claim_query=claims)
+
+    sl = insp.slice(
+        pot_id=POT,
+        filter_=ClaimQueryFilter(pot_id=POT, environment_in=("prod",), limit=1),
+    )
+
+    assert [(e.from_key, e.to_key) for e in sl.edges] == [("a", "b")]
+    assert claims.limits == [2, None]
+
+
+def test_paging_survives_a_server_that_cuts_pages_short() -> None:
+    expired = {"valid_until": "2000-01-01T00:00:00+00:00"}
+
+    class _CapsAtTwo(_FakeGraph):
+        def ro_query(self, cypher, params=None):
+            if "$frontier" in cypher:
+                rows = [
+                    ["hub", "old1", "LINKS", {"claim_key": "1", **expired}],
+                    ["hub", "old2", "LINKS", {"claim_key": "2", **expired}],
+                    ["hub", "new", "LINKS", {"claim_key": "3"}],
+                ]
+                # RESULTSET_SIZE=2: never more than two rows, whatever LIMIT asks.
+                page = rows[params["skip"] : params["skip"] + params["limit"]][:2]
+                return _FakeResult(["source", "target", "predicate", "props"], page)
+            return super().ro_query(cypher, params)
+
+    insp = FalkorDBInspection(settings=object(), graph=_CapsAtTwo())
+
+    sl = insp.neighborhood(pot_id=POT, entity_key="hub", depth=1, limit=1)
+
+    assert [(e.from_key, e.to_key) for e in sl.edges] == [("hub", "new")]
+
+
+def test_full_slice_limit_skips_edges_past_the_node_cap() -> None:
+    class _ManyNodes(_FakeGraph):
+        def ro_query(self, cypher, params=None):
+            if "a.entity_key AS source" in cypher:
+                rows = [["k0000", "k2000", "LINKS"], ["k0001", "k0002", "LINKS"]]
+                page = rows[params["skip"] : params["skip"] + params["limit"]]
+                return _FakeResult(["source", "target", "predicate"], page)
+            if "$keys" not in cypher:  # node page, cut at the node cap
+                rows = [[f"k{i:04}", ["Entity"], {}] for i in range(2001)]
+                return _FakeResult(["key", "labels", "props"], rows[: params["limit"]])
+            return super().ro_query(cypher, params)
+
+    insp = FalkorDBInspection(settings=object(), graph=_ManyNodes())
+
+    sl = insp.slice(pot_id=POT, filter_=ClaimQueryFilter(pot_id=POT, limit=1))
+
+    assert [(e.from_key, e.to_key) for e in sl.edges] == [("k0001", "k0002")]
+    assert sl.truncated is True
