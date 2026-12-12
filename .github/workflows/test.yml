@@ -581,3 +581,14 @@ jobs:
         with:
           name: windows-arm64-results-${{ matrix.python }}
           path: reports/*.xml
+
+  ci-ok:
+    if: always()
+    needs: [changes, pre-commit, build-distributions, build-parsing, artifact-smoke,
+      test-root, test-context-engine, test-parsing, test-windows,
+      test-native-arm-linux, test-native-arm-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail when a needed job failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1

@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+import re
 
 import pytest
 
@@ -93,3 +94,15 @@ def test_changed_paths_select_only_the_jobs_they_can_affect(paths, expected):
 
 def test_full_runs_ignore_the_changed_paths():
     assert _run("docs/index.md", full=True) == EVERYTHING
+
+
+def test_ci_ok_needs_every_job_in_test_workflow():
+    workflow = (SCRIPTS.parent / ".github/workflows/test.yml").read_text(
+        encoding="utf-8"
+    )
+    jobs = set(re.findall(r"^  ([\w-]+):\n", workflow.split("\njobs:\n", 1)[1], re.M))
+    ci_ok = re.search(
+        r"^  ci-ok:\n(?:    .*\n)*?    needs: \[([^\]]*)\]", workflow, re.M
+    )
+    needs = {name.strip() for name in ci_ok.group(1).split(",")}
+    assert needs == jobs - {"ci-ok", "report-nightly-failure"}
