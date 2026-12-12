@@ -294,12 +294,12 @@ async def test_falkordb_backend_apply_uses_writer() -> None:
 
 @pytest.fixture
 def composition_graph_provider(monkeypatch):
-    from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
+    from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
         FalkorDBGraphProvider,
     )
 
     graph = _RepairGraph()
-    monkeypatch.setattr(FalkorDBGraphProvider, "__call__", lambda self: graph)
+    monkeypatch.setattr(FalkorDBGraphProvider, "__call__", lambda self, pot_id: graph)
 
 
 def test_ingestion_server_accepts_falkordb_backend(composition_graph_provider) -> None:
@@ -330,7 +330,7 @@ def test_falkordb_repair_backfills_entity_summaries(monkeypatch) -> None:
     batches = _record_repair_batches(monkeypatch)
     backend = FalkorDBGraphBackend(
         _Settings(),
-        graph_provider=lambda: graph,
+        graph_provider=lambda _pot: graph,
     )
 
     report = backend.analytics.repair("p1", targets=["entity_summaries"])
@@ -350,7 +350,7 @@ def test_falkordb_entity_label_repair_scans_every_page(monkeypatch) -> None:
     batches = _record_repair_batches(monkeypatch)
     backend = FalkorDBGraphBackend(
         _Settings(),
-        graph_provider=lambda: graph,
+        graph_provider=lambda _pot: graph,
     )
 
     report = backend.analytics.repair("p1", targets=["entity_labels"])

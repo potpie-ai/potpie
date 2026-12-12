@@ -39,12 +39,13 @@ from ._mutation_execution import (
 )
 from .falkordb_connection import transaction_client
 from .falkordb_journal_publication import publish_query as _publish_query
+from .falkordb_receipts import unpack_text
 
 _STATE = "PotpieRevision"
 _RECEIPT = "PotpieMutationReceipt"
 
 
-def _read(graph, pipe, query, params):
+def _read(graph, pipe, query, params, *, none_without_graph=False):
     from .falkordb_atomic import _rows
 
     # A graph key that does not exist yet answers every read with "empty key",
@@ -63,7 +64,7 @@ def _read(graph, pipe, query, params):
         )
     except ResponseError as exc:
         if "empty key" in str(exc).lower():
-            return []
+            return None if none_without_graph else []
         raise
 
 
@@ -77,26 +78,175 @@ def _state(graph, pot_id, pipe=None):
     return decode_journal(json.loads(rows[0][0])) if rows and rows[0][0] else None
 
 
-def _records(graph, pot_id, pipe=None, keys=None):
-    """Read touched closure, including singleton siblings and invalidation targets."""
-    params = {"pot": pot_id, "keys": list(keys) if keys is not None else None}
-    edge_rows = _read(
-        graph,
-        pipe,
-        "MATCH (a:Entity {group_id:$pot})-[r:RELATES_TO {group_id:$pot}]->(b:Entity {group_id:$pot}) "
-        "WHERE $keys IS NULL OR a.entity_key IN $keys OR b.entity_key IN $keys OR r.claim_key IN $keys OR coalesce(r.record_id,r.uuid) IN $keys "
-        "RETURN a.entity_key,b.entity_key,properties(r)",
-        params,
+_ENTITY_RECORDS = (
+    "MATCH (e:Entity {group_id:$pot}) WHERE e.entity_key IN $keys "
+    "RETURN e.entity_key,labels(e),properties(e)"
+)
+# By physical identity, which the range indexes serve. The endpoints carry no
+# label here: FalkorDB then plans one index scan per labeled node.
+# One branch per alias, because FalkorDB 6 scans when a filter ORs them.
+_CLAIM_RECORDS = " UNION ALL ".join(
+    "MATCH (a)-[r:RELATES_TO {group_id:$pot}]->(b) "
+    f"WHERE r.{name} IN $ids "
+    "RETURN id(r) AS locator,a.entity_key AS source,b.entity_key AS target,"
+    "properties(r) AS props,a.group_id=$pot AND b.group_id=$pot AND "
+    "'Entity' IN labels(a) AND 'Entity' IN labels(b) AS in_pot"
+    for name in ("record_id", "uuid")
+)
+# The whole pot, one window of node ids at a time, so no read outgrows
+# FalkorDB's RESULTSET_SIZE however large the pot is.
+_ENTITY_WINDOW = (
+    "MATCH (e:Entity {group_id:$pot}) WHERE id(e)>=$first AND id(e)<$end "
+    "RETURN e.entity_key,labels(e),properties(e)"
+)
+_CLAIM_WINDOW = (
+    "MATCH (a:Entity {group_id:$pot})-[r:RELATES_TO {group_id:$pot}]->(b:Entity {group_id:$pot}) "
+    "WHERE id(a)>=$first AND id(a)<$end "
+    "RETURN a.entity_key,b.entity_key,properties(r)"
+)
+_WINDOW = 2000
+_DEFAULT_RESULTSET_SIZE = 10_000
+
+
+def _resultset_size(graph):
+    """How many rows FalkorDB returns before truncating; None for no limit."""
+    try:
+        value = transaction_client(graph).execute_command(
+            "GRAPH.CONFIG", "GET", "RESULTSET_SIZE"
+        )[1]
+    except Exception:  # noqa: BLE001 - an unreadable setting is the default
+        return _DEFAULT_RESULTSET_SIZE
+    return int(value) if int(value) > 0 else None
+
+
+def result_limit(graph):
+    """FalkorDB's RESULTSET_SIZE, None for no limit; raises when unreadable.
+
+    A caller that must see every row cannot tell a whole read from a
+    truncated one without it.
+    """
+    from potpie_context_engine.core.mutation_execution import (
+        MutationPersistenceError,
     )
-    if keys is not None:
-        params["keys"] = sorted(set(keys) | {k for row in edge_rows for k in row[:2]})
-    node_rows = _read(
-        graph,
-        pipe,
-        "MATCH (e:Entity {group_id:$pot}) WHERE $keys IS NULL OR e.entity_key IN $keys "
-        "RETURN e.entity_key,labels(e),properties(e)",
-        params,
+
+    try:
+        value = int(
+            transaction_client(graph).execute_command(
+                "GRAPH.CONFIG", "GET", "RESULTSET_SIZE"
+            )[1]
+        )
+    except Exception as exc:  # noqa: BLE001 - any failure is unknown
+        raise MutationPersistenceError(
+            f"FalkorDB's RESULTSET_SIZE could not be read ({exc}), so a whole "
+            "read cannot be told from a truncated one"
+        ) from exc
+    return value if value > 0 else None
+
+
+def read_whole(graph, pipe, query, params):
+    """Rows of a ``query`` whose every UNION ALL branch returns one row.
+
+    Each branch collects its rows into one list (``RETURN collect([...])``),
+    and an aggregate answers with one row even when nothing matched, so a
+    whole reply has one row per branch. ``RESULTSET_SIZE`` cuts rows, never a
+    list inside one, so a reply with fewer rows was cut short; a write planned
+    on it could miss a claim it must see, and is refused. The check reads the
+    reply itself, so a limit changed while the write runs cannot fool it.
+    """
+    from potpie_context_engine.core.mutation_execution import (
+        MutationPersistenceError,
     )
+
+    rows = _read(graph, pipe, query, params, none_without_graph=True)
+    if rows is None:  # the pot has no graph yet
+        return []
+    if len(rows) != query.count(" UNION ALL ") + 1:
+        raise MutationPersistenceError(
+            "FalkorDB's RESULTSET_SIZE cut a write's read short; raise "
+            "RESULTSET_SIZE, then retry"
+        )
+    return [tuple(item) for row in rows for item in row[0]]
+
+
+def _windows(graph, pipe, query, pot_id, *, last, limit):
+    """Rows of ``query`` over node ids 0..``last``, in windows FalkorDB returns whole."""
+    first, size = 0, _WINDOW
+    while first <= last:
+        rows = _read(
+            graph, pipe, query, {"pot": pot_id, "first": first, "end": first + size}
+        )
+        if limit is not None and len(rows) >= limit:
+            if size == 1:
+                raise JournalError(
+                    "one entity has more claims than FalkorDB's RESULTSET_SIZE returns"
+                )
+            size = max(1, size // 2)
+            continue
+        yield from rows
+        first += size
+
+
+def _records(graph, pot_id, pipe=None):
+    """Every entity and claim record of the pot, for restores."""
+    last = _read(graph, pipe, "MATCH (e:Entity) RETURN max(id(e))", {})
+    last = last[0][0] if last and last[0][0] is not None else -1
+    limit = _resultset_size(graph)
+    return _decode_records(
+        pot_id,
+        list(_windows(graph, pipe, _ENTITY_WINDOW, pot_id, last=last, limit=limit)),
+        list(_windows(graph, pipe, _CLAIM_WINDOW, pot_id, last=last, limit=limit)),
+    )
+
+
+def _touched_keys(plan, claim_writes):
+    """Entity keys and claim identities whose records a batch can change."""
+    keys = {item.entity_key for item in plan.entity_upserts}
+    for write in claim_writes:
+        keys.update((write["source"], write["target"]))
+    return sorted(keys), sorted({write["record_id"] for write in claim_writes})
+
+
+def touched_record_requests(pot_id, plan, claim_writes):
+    """The reads :func:`touched_records` starts with."""
+    keys, ids = _touched_keys(plan, claim_writes)
+    return [
+        (_ENTITY_RECORDS, {"pot": pot_id, "keys": keys}) if keys else None,
+        (_CLAIM_RECORDS, {"pot": pot_id, "ids": ids}) if ids else None,
+    ]
+
+
+def touched_records(graph, pot_id, pipe, plan, claim_writes):
+    """Before-images of the records a batch writes, and their endpoints.
+
+    A batch changes only the entities it upserts and the claims its final
+    writes name, so those are all the journal captures. Other claims of the
+    same entities are untouched and are not read.
+    """
+    keys, ids = _touched_keys(plan, claim_writes)
+    entity_request, claim_request = touched_record_requests(pot_id, plan, claim_writes)
+    node_rows = _read(graph, pipe, *entity_request) if entity_request else []
+    found = {}
+    if claim_request:
+        wanted = set(ids)
+        for locator, source, target, props, in_pot in _read(
+            graph, pipe, *claim_request
+        ):
+            identity = props.get("record_id")
+            if identity is None:
+                identity = props.get("uuid")
+            if in_pot and identity in wanted:
+                found[locator] = (source, target, props)
+    edge_rows = list(found.values())
+    missing = sorted({key for row in edge_rows for key in row[:2]} - set(keys))
+    if missing:
+        # A stored claim whose endpoints differ from the write's.
+        node_rows = node_rows + _read(
+            graph, pipe, _ENTITY_RECORDS, {"pot": pot_id, "keys": missing}
+        )
+    return _decode_records(pot_id, node_rows, edge_rows)
+
+
+def _decode_records(pot_id, node_rows, edge_rows):
     records, entity_ids = {}, {}
     for key, labels, props in node_rows:
         record_id = props.get("record_id")
@@ -155,10 +305,11 @@ def _replace_props(record, props, **fields):
 
 def _effect_plan(before, plan, params, definition):
     """Evaluate the existing compiler's normalized parameters exactly once."""
-    after = deepcopy(before)
+    # Records are replaced, never edited, so unchanged ones are shared.
+    after = dict(before)
     entities = {r.logical_key: r for r in after.values() if r.kind == "entity"}
     counts = MutationSummary()
-    for i, item in enumerate(plan.entity_upserts):
+    for item, row in zip(plan.entity_upserts, params["entity_rows"], strict=True):
         old = entities.get(item.entity_key)
         if item.preserve_labels and old is None:
             raise JournalError("entity projection target is missing or ambiguous")
@@ -170,8 +321,8 @@ def _effect_plan(before, plan, params, definition):
                 "created_at": int(datetime.now(timezone.utc).timestamp() * 1000),
             }
         )
-        record_id = old.record_id if old else params[f"ep{i}"]["record_id"]
-        raw = deepcopy(params[f"ep{i}"])
+        record_id = old.record_id if old else row["props"]["record_id"]
+        raw = dict(row["props"])
         active = old.fields.get("active", True) if old else True
         if "retired" in raw:
             retired = raw["retired"]
@@ -186,14 +337,10 @@ def _effect_plan(before, plan, params, definition):
                 props.pop(key, None)
             else:
                 props[key] = value
-        for prop, param in (
-            ("name", f"ean{i}"),
-            ("summary", f"eas{i}"),
-            ("description", f"ead{i}"),
-        ):
+        for prop in ("name", "summary", "description"):
             if item.preserve_labels:
                 continue
-            value = params[param]
+            value = row[prop]
             if value:
                 props[prop] = value
             elif not props.get(prop):
@@ -225,7 +372,7 @@ def _effect_plan(before, plan, params, definition):
     # The watched native resolution is also the journal's exact after-state.
     # No semantic selectors or lifecycle choices are repeated during capture.
     for write in params["claim_writes"]:
-        props = deepcopy(write["props"])
+        props = dict(write["props"])
         record_id = write["record_id"]
         source, target = write["source"], write["target"]
         a, b = entities[source], entities[target]
@@ -256,12 +403,13 @@ def _effect_plan(before, plan, params, definition):
 
 
 class FalkorJournal:
-    def __init__(self, graph, definition, *, profile="falkordb", resource_exists=None):
-        self.graph, self.definition, self.profile = graph, definition, profile
+    def __init__(self, graphs, definition, *, profile="falkordb", resource_exists=None):
+        """``graphs`` returns the graph that holds a pot."""
+        self._graphs, self.definition, self.profile = graphs, definition, profile
         self.resource_exists = resource_exists
 
     def journal_state(self, pot_id):
-        return _state(self.graph, pot_id)
+        return _state(self._graphs(pot_id), pot_id)
 
     def journal_capability(self, pot_id):
         state = self.journal_state(pot_id)
@@ -273,20 +421,27 @@ class FalkorJournal:
             None if supported else "FalkorDBLite awaits its independent live gate",
         )
 
-    def _execute(self, pipe, query, params):
+    def _execute(self, pipe, query, params, *, revision_checked=False):
         from .falkordb_atomic import _rows
         from .falkordb_revision import read_revision
 
-        # A write reads only its own receipt; rare administrative publications
-        # (activation, rollback toggles) still check every receipt in the pot.
-        revision = read_revision(
-            self.graph,
-            params["pot"],
-            pipe,
-            mutation_id=params.get("mid"),
-            complete="mid" not in params,
+        graph = self._graphs(params["pot"])
+        # A batch has read and checked its revision earlier in the same
+        # bracket. Other publications read it here: a restore only its own
+        # receipt; rare administrative ones (activation, rollback toggles)
+        # every receipt in the pot.
+        revision = (
+            None
+            if revision_checked
+            else read_revision(
+                graph,
+                params["pot"],
+                pipe,
+                mutation_id=params.get("mid"),
+                complete="mid" not in params,
+            )
         )
-        if "mid" in params and "expected" not in params:
+        if revision is not None and "mid" in params and "expected" not in params:
             from potpie_context_engine.core.mutation_execution import ExecutionMetadata
             from potpie_context_engine.core.reconciliation import (
                 MutationResult,
@@ -315,12 +470,12 @@ class FalkorJournal:
         pipe.multi()
         pipe.execute_command(
             "GRAPH.QUERY",
-            self.graph.name,
-            self.graph._build_params_header(params) + query,
+            graph.name,
+            graph._build_params_header(params) + query,
             "--compact",
         )
         try:
-            rows = _rows(self.graph, pipe.execute()[0])
+            rows = _rows(graph, pipe.execute()[0])
         except WatchError as exc:
             raise JournalError(
                 "native journal publication guard changed", code="preview_stale"
@@ -335,10 +490,11 @@ class FalkorJournal:
             )
         from .falkordb_atomic import _ensure_state
 
-        _ensure_state(self.graph, pot_id)
-        with transaction_client(self.graph).pipeline() as pipe:
-            pipe.watch(self.graph.name)
-            existing = _state(self.graph, pot_id, pipe)
+        graph = self._graphs(pot_id)
+        _ensure_state(graph, pot_id)
+        with transaction_client(graph).pipeline() as pipe:
+            pipe.watch(graph.name)
+            existing = _state(graph, pot_id, pipe)
             if existing:
                 return existing
             state = JournalState(
@@ -355,7 +511,7 @@ class FalkorJournal:
                 validate_current_record,
             )
 
-            records, _ = raw_inventory(self.graph, pot_id, pipe)
+            records, _ = raw_inventory(graph, pot_id, pipe)
             try:
                 validate_alias_ownership(records)
                 keys = [record.key for record in records if record.kind == "entity"]
@@ -377,9 +533,10 @@ class FalkorJournal:
             return state
 
     def set_rollback_enabled(self, *, pot_id, enabled):
-        with transaction_client(self.graph).pipeline() as pipe:
-            pipe.watch(self.graph.name)
-            state = _state(self.graph, pot_id, pipe)
+        graph = self._graphs(pot_id)
+        with transaction_client(graph).pipeline() as pipe:
+            pipe.watch(graph.name)
+            state = _state(graph, pot_id, pipe)
             if state is None:
                 raise JournalError("journal is not active")
             updated = replace(state, rollback_enabled=enabled)
@@ -397,20 +554,22 @@ class FalkorJournal:
 
     def get_receipt(self, *, pot_id, commit_id):
         rows = _read(
-            self.graph,
+            self._graphs(pot_id),
             None,
             f"MATCH (r:{_RECEIPT} {{pot_id:$pot,mutation_id:$mid}}) RETURN r.journal",
             {"pot": pot_id, "mid": commit_id},
         )
         if len(rows) > 1:
             raise JournalError("ambiguous native receipt")
-        return decode_journal(json.loads(rows[0][0])) if rows and rows[0][0] else None
+        if not rows or not rows[0][0]:
+            return None
+        return decode_journal(json.loads(unpack_text(rows[0][0])))
 
     def read_receipts(self, *, pot_id, generation, after_sequence, limit=100):
         if not 1 <= limit <= 200:
             raise JournalError("receipt page size must be between 1 and 200")
         rows = _read(
-            self.graph,
+            self._graphs(pot_id),
             None,
             f"MATCH (r:{_RECEIPT} {{pot_id:$pot,journal_generation:$generation}}) "
             "WHERE r.sequence>$after RETURN r.journal ORDER BY r.sequence LIMIT $limit",
@@ -421,7 +580,7 @@ class FalkorJournal:
                 "limit": limit,
             },
         )
-        return tuple(decode_journal(json.loads(row[0])) for row in rows)
+        return tuple(decode_journal(json.loads(unpack_text(row[0]))) for row in rows)
 
     def _target_receipts(self, state, target_id, mode):
         target = self.get_receipt(pot_id=state.pot_id, commit_id=target_id)
@@ -464,6 +623,7 @@ class FalkorJournal:
         plan,
         *,
         pipe,
+        reads,
         state,
         params,
         fingerprint,
@@ -471,13 +631,21 @@ class FalkorJournal:
         provenance_context,
         receipt_batch,
     ):
+        """Publish a batch on ``pipe``, whose WATCH also covers ``reads``."""
+        from potpie_context_engine.core.journal_capture import (
+            capture_encoded_receipt,
+        )
+
         self._require_write_guard(state)
-        keys = {item.entity_key for item in plan.entity_upserts}
-        for write in params["claim_writes"]:
-            keys.update((write["record_id"], write["source"], write["target"]))
-        before = _records(self.graph, state.pot_id, pipe, keys=keys)
+        before = touched_records(
+            self._graphs(state.pot_id),
+            state.pot_id,
+            reads,
+            plan,
+            params["claim_writes"],
+        )
         after, summary = _effect_plan(before, plan, params, self.definition)
-        receipt = self._receipt(
+        receipt, encoded = capture_encoded_receipt(
             state,
             before,
             after,
@@ -508,9 +676,10 @@ class FalkorJournal:
             receipt=receipt,
             result=summary,
             execution=result,
+            journal=encoded,
         )
         try:
-            self._execute(pipe, query, values)
+            self._execute(pipe, query, values, revision_checked=True)
         except JournalError as exc:
             # The batch executor re-reads its durable receipt after contention.
             # Public restore/resource operations retain their stale-preview error.
@@ -520,14 +689,15 @@ class FalkorJournal:
         return result
 
     def plan_restore(self, *, pot_id, target_commit_id, expected_head, mode="revert"):
-        with transaction_client(self.graph).pipeline() as pipe:
-            pipe.watch(self.graph.name)
-            state = _state(self.graph, pot_id, pipe)
+        graph = self._graphs(pot_id)
+        with transaction_client(graph).pipeline() as pipe:
+            pipe.watch(graph.name)
+            state = _state(graph, pot_id, pipe)
             if state is None:
                 raise JournalError("journal is not active")
             return self._plan(
                 state,
-                _records(self.graph, pot_id, pipe),
+                _records(graph, pot_id, pipe),
                 target_commit_id,
                 expected_head,
                 mode,
@@ -565,8 +735,9 @@ class FalkorJournal:
                 "resource_generation": plan.resource_generation,
             }
         )
-        with transaction_client(self.graph).pipeline() as pipe:
-            pipe.watch(self.graph.name)
+        graph = self._graphs(plan.pot_id)
+        with transaction_client(graph).pipeline() as pipe:
+            pipe.watch(graph.name)
             prior = self.get_receipt(pot_id=plan.pot_id, commit_id=mutation_id)
             if prior:
                 if prior.fingerprint != fingerprint:
@@ -575,17 +746,17 @@ class FalkorJournal:
                     )
                 return prior
             legacy = _read(
-                self.graph,
+                graph,
                 pipe,
                 f"MATCH (r:{_RECEIPT} {{pot_id:$pot,mutation_id:$mid}}) RETURN r.fingerprint",
                 {"pot": plan.pot_id, "mid": mutation_id},
             )
             if legacy:
                 raise JournalError("legacy mutation ID was reused for a restore")
-            state = _state(self.graph, plan.pot_id, pipe)
+            state = _state(graph, plan.pot_id, pipe)
             if state is None:
                 raise JournalError("journal is not active")
-            before = _records(self.graph, plan.pot_id, pipe)
+            before = _records(graph, plan.pot_id, pipe)
             if (
                 self._plan(
                     state, before, plan.target_commit_id, plan.expected_head, plan.mode
@@ -593,7 +764,7 @@ class FalkorJournal:
                 != plan
             ):
                 raise JournalError("restore plan or resource generation changed")
-            after = deepcopy(before)
+            after = dict(before)
             for patch in plan.records:
                 from potpie_context_engine.core.journal_fields import clear_derived
 
@@ -627,9 +798,10 @@ class FalkorJournal:
             return receipt
 
     def begin_resource(self, *, pot_id, operation_id, owner):
-        with transaction_client(self.graph).pipeline() as pipe:
-            pipe.watch(self.graph.name)
-            state = _state(self.graph, pot_id, pipe)
+        graph = self._graphs(pot_id)
+        with transaction_client(graph).pipeline() as pipe:
+            pipe.watch(graph.name)
+            state = _state(graph, pot_id, pipe)
             if state is None or state.resource_guard:
                 raise JournalError(
                     "journal is absent or resource operation is already incomplete"
@@ -637,7 +809,7 @@ class FalkorJournal:
             if not operation_id or not owner:
                 raise JournalError("resource operation identity is required")
             if _read(
-                self.graph,
+                graph,
                 pipe,
                 f"MATCH (r:{_RECEIPT} {{pot_id:$pot,mutation_id:$mid}}) RETURN r.fingerprint",
                 {"pot": pot_id, "mid": f"resource-complete:{operation_id}"},
@@ -656,8 +828,9 @@ class FalkorJournal:
             return next_state
 
     def complete_resource(self, *, pot_id, operation_id, owner):
-        with transaction_client(self.graph).pipeline() as pipe:
-            pipe.watch(self.graph.name)
+        graph = self._graphs(pot_id)
+        with transaction_client(graph).pipeline() as pipe:
+            pipe.watch(graph.name)
             existing = self.get_receipt(
                 pot_id=pot_id, commit_id=f"resource-complete:{operation_id}"
             )
@@ -665,7 +838,7 @@ class FalkorJournal:
                 if existing.fingerprint != journal_hash((operation_id, owner)):
                     raise JournalError("resource completion identity was reused")
                 return existing
-            state = _state(self.graph, pot_id, pipe)
+            state = _state(graph, pot_id, pipe)
             if (
                 state is None
                 or state.resource_guard is None
@@ -707,9 +880,10 @@ class FalkorJournal:
             raise JournalError(
                 "recovery requires a stopped/fenced original worker and a new owner"
             )
-        with transaction_client(self.graph).pipeline() as pipe:
-            pipe.watch(self.graph.name)
-            state = _state(self.graph, pot_id, pipe)
+        graph = self._graphs(pot_id)
+        with transaction_client(graph).pipeline() as pipe:
+            pipe.watch(graph.name)
+            state = _state(graph, pot_id, pipe)
             if (
                 state is None
                 or state.resource_guard is None

@@ -62,6 +62,17 @@ class UnimplementedMutation:
         del plan, expected_pot_id, provenance_context, reconciliation_config
         return _raise(self.profile, "mutation", "apply")
 
+    async def apply_async(
+        self,
+        plan: MutationBatch,
+        *,
+        expected_pot_id: str,
+        provenance_context: ProvenanceContext | None = None,
+        reconciliation_config: ReconciliationConfig | None = None,
+    ) -> MutationResult:
+        del plan, expected_pot_id, provenance_context, reconciliation_config
+        return _raise(self.profile, "mutation", "apply_async")
+
     def invalidate(
         self, *, pot_id: str, claim_keys: Sequence[str], reason: str | None = None
     ) -> int:

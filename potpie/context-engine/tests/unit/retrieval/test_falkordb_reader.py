@@ -11,8 +11,13 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 import pytest
+from redis.exceptions import ResponseError
+
 from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter
 
+from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
+    FalkorDBGraphProvider,
+)
 from potpie_context_engine.adapters.outbound.graph.falkordb_reader import (
     FalkorDBClaimQueryStore,
 )
@@ -33,10 +38,8 @@ class _FakeGraph:
         self._result_set = result_set
         self.captured: list[tuple[str, dict]] = []
 
-    def query(self, cypher, params=None):
+    def ro_query(self, cypher, params=None):
         self.captured.append((cypher, params or {}))
-        if "count(r) AS n" in cypher:  # the index holds only these rows
-            return _FakeResult([[1, "n"]], [[len(self._result_set)]])
         return _FakeResult(self._header, self._result_set)
 
 
@@ -89,11 +92,16 @@ def test_find_claims_builds_params_and_parses_rows() -> None:
     assert len(rows) == 1
     assert rows[0].predicate == "DEPENDS_ON"
     assert rows[0].subject_key == "service:web"
-    _, params = graph.captured[0]
+    cypher, params = graph.captured[0]
     assert params["gid"] == "p1"
     assert params["preds"] == ["DEPENDS_ON"]
-    assert params["include_invalid"] is True  # validity is checked after hydration
-    assert params["as_of"] == "2026-03-01T00:00:00+00:00"
+    # Only the filters the read sets are written, so FalkorDB can lead with an
+    # index; validity is checked after hydration, on a page a little wider
+    # than the limit.
+    assert set(params) == {"gid", "preds", "limit"}
+    assert params["limit"] > 10
+    assert "IS NULL" not in cypher
+    assert "LIMIT $limit" in cypher
 
 
 def test_public_readers_hide_snapshot_encoding_metadata() -> None:
@@ -225,10 +233,10 @@ def test_fact_query_uses_native_relationship_vector_index_when_embedder_present(
     )  # type: ignore[arg-type]
 
     rows = store.find_claims(
-        ClaimQueryFilter(pot_id="p1", fact_query="connection pool exhausted", limit=3)
+        ClaimQueryFilter(pot_id="p1", fact_query="connection pool exhausted", limit=1)
     )
 
-    cypher, params = graph.captured[0]
+    cypher, params = graph.vector_query()
     assert "db.idx.vector.queryRelationships" in cypher
     assert "vecf32($embedding)" in cypher
     # Endpoint-free: no per-hit re-MATCH join, no labels() access, and the
@@ -239,7 +247,10 @@ def test_fact_query_uses_native_relationship_vector_index_when_embedder_present(
     assert "ORDER BY score ASC" in cypher
     assert params["embedding"] == [0.1, 0.2, 0.3]
     assert params["k"] == 50
-    assert "LIMIT" not in cypher
+    # The page is cut inside the query, a little wider than the read's limit
+    # for the checks that run on hydrated rows.
+    assert cypher.endswith("LIMIT $limit")
+    assert 1 < params["limit"] < params["k"]
     assert rows[0].subject_key == "a"
     assert rows[0].properties["semantic_similarity"] == pytest.approx(0.88)
 
@@ -341,24 +352,156 @@ def test_exact_identity_filters_hydrated_rows_before_limit(field, vector) -> Non
     )
     assert len(rows) == 1
     assert rows[0].subject_key == props[1]["subject_key"]
-    assert graph.captured[0][1]["exact_text"] is None
+    # FalkorDBLite corrupts memory matching text inside ANY, so the needles
+    # never reach a query.
+    assert all(params.get("exact_text") is None for _, params in graph.captured)
 
 
 class _DispatchGraph:
-    """Fake graph that answers vector and entity-label queries differently."""
+    """Fake graph with a vector index, whose answers depend on the query."""
+
+    name = "g"
 
     def __init__(self, vector_rows, label_rows):
         self._vector_rows = vector_rows
         self._label_rows = label_rows
         self.captured: list[tuple[str, dict]] = []
 
-    def query(self, cypher, params=None):
+    def ro_query(self, cypher, params=None):
         self.captured.append((cypher, params or {}))
+        if "db.indexes()" in cypher:
+            return _FakeResult(
+                [],
+                [
+                    ["RELATES_TO", ["fact_embedding"], "RELATIONSHIP"],
+                ],
+            )
         if "db.idx.vector.queryRelationships" in cypher:
             return _FakeResult([[1, "props"], [1, "score"]], self._vector_rows)
-        if "count(r) AS n" in cypher:  # the index holds only these rows
-            return _FakeResult([[1, "n"]], [[len(self._vector_rows)]])
+        if "vec.cosineDistance" in cypher:
+            return _FakeResult([[1, "props"], [1, "score"]], [])
         return _FakeResult([[1, "key"], [1, "labels"]], self._label_rows)
+
+    def vector_query(self):
+        return next(call for call in self.captured if "queryRelationships" in call[0])
+
+
+class _LimitedVectorGraph(_DispatchGraph):
+    """A graph with a vector index whose vector query honours ``$limit``."""
+
+    def ro_query(self, cypher, params=None):
+        result = super().ro_query(cypher, params)
+        if "queryRelationships" in cypher and "limit" in (params or {}):
+            result.result_set = result.result_set[: params["limit"]]
+        return result
+
+
+class _CountingGraph(_DispatchGraph):
+    """One pot's graph: it also says how many claims carry each predicate."""
+
+    def __init__(self, *, total, matching):
+        super().__init__([], [])
+        self._total = total
+        self._matching = matching
+
+    def ro_query(self, cypher, params=None):
+        if "count(r) AS n" in cypher:
+            self.captured.append((cypher, params or {}))
+            return _FakeResult(
+                [[1, "name"], [1, "n"]],
+                [["X", self._matching], ["Y", self._total - self._matching]],
+            )
+        return super().ro_query(cypher, params)
+
+
+class _PotProvider(FalkorDBGraphProvider):
+    """The engine's provider, which opens one graph per pot, over a fake graph."""
+
+    def __init__(self, graph):
+        self._graph = graph
+
+    def __call__(self, pot_id):
+        return self._graph
+
+
+class _LimitedGraph:
+    """Fake graph without a vector index that honours ``$limit``."""
+
+    name = "g"
+
+    def __init__(self, rows):
+        self._rows = rows
+        self.captured: list[tuple[str, dict]] = []
+
+    def ro_query(self, cypher, params=None):
+        params = params or {}
+        self.captured.append((cypher, params))
+        if "db.indexes()" in cypher:
+            return _FakeResult([], [])
+        rows = self._rows[: params.get("limit", len(self._rows))]
+        if "vec.cosineDistance" in cypher:
+            return _FakeResult(
+                [[1, "props"], [1, "score"]],
+                [[row, i / 100] for i, row in enumerate(rows)],
+            )
+        return _FakeResult([[1, "props"]], [[row] for row in rows])
+
+
+@pytest.mark.parametrize("ranked", (False, True))
+def test_limit_is_filled_when_rows_fail_checks_made_after_hydration(ranked) -> None:
+    # The query cannot test validity, so its first page can be all expired
+    # claims. The read must widen the page, not return a short one.
+    def claim(index, **extra):
+        return {
+            "group_id": "p1",
+            "name": "USES",
+            "subject_key": f"s{index}",
+            "object_key": "o",
+            **extra,
+        }
+
+    expired = [claim(i, invalid_at="2026-01-01T00:00:00+00:00") for i in range(40)]
+    current = [claim(100 + i) for i in range(5)]
+    graph = _LimitedGraph(expired + current)
+    store = FalkorDBClaimQueryStore(
+        settings=object(), graph=graph, embedder=_FakeEmbedder() if ranked else None
+    )  # type: ignore[arg-type]
+
+    rows = store.find_claims(
+        ClaimQueryFilter(
+            pot_id="p1",
+            fact_query="match" if ranked else None,
+            as_of=datetime(2026, 3, 1, tzinfo=timezone.utc),
+            limit=3,
+        )
+    )
+
+    assert [row.subject_key for row in rows] == ["s100", "s101", "s102"]
+    limits = [p["limit"] for c, p in graph.captured if "RELATES_TO" in c]
+    assert limits[0] < 40 < limits[-1]
+    if ranked:
+        # No vector index: ranked exactly, nearest first, inside the query.
+        cypher = graph.captured[-1][0]
+        assert "ORDER BY score ASC LIMIT $limit" in cypher
+        assert rows[0].properties["semantic_similarity"] == pytest.approx(0.6)
+
+
+def test_a_pot_with_its_own_graph_is_read_without_a_pot_filter() -> None:
+    from potpie_context_engine.adapters.outbound.graph.falkordb_claim_cypher import (
+        build_claims_query,
+    )
+
+    filter_ = ClaimQueryFilter(
+        pot_id="p1", predicate_in=("USES",), subject_key_in=("service:web",)
+    )
+    shared = build_claims_query(filter_, per_pot=False)
+    own = build_claims_query(filter_, per_pot=True)
+
+    assert shared.params["gid"] == "p1"
+    assert "a.group_id = $gid" in shared.cypher
+    assert "b.group_id = $gid" in shared.cypher
+    assert "gid" not in own.params
+    assert "group_id" not in own.cypher
 
 
 def test_fact_query_applies_label_filters_in_python() -> None:
@@ -404,11 +547,149 @@ def test_fact_query_applies_label_filters_in_python() -> None:
     )
 
     assert [r.subject_key for r in rows] == ["service:web"]
-    vector_cypher, vector_params = graph.captured[0]
+    vector_cypher, vector_params = graph.vector_query()
     assert "labels(" not in vector_cypher
-    # With a label filter pending in Python, the query keeps the whole
-    # candidate set instead of pre-trimming to the requested limit.
-    assert "LIMIT" not in vector_cypher
+    # With a label filter pending in Python, the page is wider than the limit;
+    # it widens again when the label check leaves it short.
+    assert vector_params["limit"] > 5
+
+
+def test_vector_page_widens_when_label_checks_leave_it_short() -> None:
+    def claim(subject):
+        return {
+            "group_id": "p1",
+            "name": "X",
+            "subject_key": subject,
+            "object_key": "o",
+            "fact": "match",
+        }
+
+    # The nearest 30 claims hang off retired entities, which the label lookup
+    # does not return; the three wanted rows come after them.
+    vector_rows = [[claim(f"retired{i}"), i / 100] for i in range(30)]
+    vector_rows += [[claim(f"live{i}"), (30 + i) / 100] for i in range(3)]
+    graph = _LimitedVectorGraph(
+        vector_rows, [[f"live{i}", ["Entity"]] for i in range(3)] + [["o", ["Entity"]]]
+    )
+    store = FalkorDBClaimQueryStore(
+        settings=object(), graph=graph, embedder=_FakeEmbedder()
+    )  # type: ignore[arg-type]
+
+    rows = store.find_claims(ClaimQueryFilter(pot_id="p1", fact_query="match", limit=3))
+
+    assert [row.subject_key for row in rows] == ["live0", "live1", "live2"]
+    pages = [p.get("limit") for c, p in graph.captured if "queryRelationships" in c]
+    # First a page of the limit plus its margin, then every neighbour.
+    assert pages == [19, None]
+    assert not any("vec.cosineDistance" in c for c, _ in graph.captured)
+
+
+@pytest.mark.parametrize(
+    "anchor",
+    (
+        {"claim_key_in": ("c1",)},
+        {"subject_key_in": ("a",)},
+        {"object_key_in": ("b",)},
+        {"record_id_in": ("r1",)},
+        {"mutation_id_in": ("m1",)},
+    ),
+)
+def test_ranked_read_naming_its_claims_ranks_them_exactly(anchor) -> None:
+    # The index would return its nearest k of the whole graph and then drop
+    # nearly all of them; the named claims are few and found by index.
+    graph = _DispatchGraph([], [])
+    store = FalkorDBClaimQueryStore(
+        settings=object(), graph=graph, embedder=_FakeEmbedder()
+    )  # type: ignore[arg-type]
+
+    store.find_claims(ClaimQueryFilter(pot_id="p1", fact_query="match", **anchor))
+
+    assert not any("queryRelationships" in c for c, _ in graph.captured)
+    assert any("vec.cosineDistance" in c for c, _ in graph.captured)
+
+
+class _BuildingIndexGraph(_DispatchGraph):
+    """Lists its vector index, as FalkorDB does while it is still building it."""
+
+    def __init__(self, rows):
+        super().__init__([], [])
+        self._rows = rows
+
+    def ro_query(self, cypher, params=None):
+        if "queryRelationships" in cypher:
+            self.captured.append((cypher, params or {}))
+            raise ResponseError(
+                "Invalid arguments for procedure 'db.idx.vector.queryRelationships'"
+            )
+        if "vec.cosineDistance" in cypher:
+            self.captured.append((cypher, params or {}))
+            return _FakeResult(
+                [[1, "props"], [1, "score"]],
+                [[row, i / 100] for i, row in enumerate(self._rows)],
+            )
+        return super().ro_query(cypher, params)
+
+
+def test_a_vector_index_still_being_built_is_ranked_around() -> None:
+    graph = _BuildingIndexGraph(
+        [
+            {"group_id": "p1", "name": "X", "subject_key": key, "object_key": "o"}
+            for key in ("nearest", "next")
+        ]
+    )
+    store = FalkorDBClaimQueryStore(
+        settings=object(), graph=graph, embedder=_FakeEmbedder()
+    )  # type: ignore[arg-type]
+    filter_ = ClaimQueryFilter(pot_id="p1", fact_query="match", limit=2)
+
+    rows = store.find_claims(filter_)
+    again = store.find_claims(filter_)
+
+    # Still a semantic answer, ranked exactly, and not a lexical one.
+    assert [row.subject_key for row in rows] == ["nearest", "next"]
+    assert rows[0].properties["semantic_similarity"] == 1.0
+    assert again == rows
+    # The index is not asked again straight away.
+    assert sum("queryRelationships" in c for c, _ in graph.captured) == 1
+    assert sum("vec.cosineDistance" in c for c, _ in graph.captured) == 2
+
+
+@pytest.mark.parametrize(
+    "matching, uses_index, k",
+    (
+        # 50 of 100,000 claims: ranking 50 exactly beats asking for the
+        # 40,000 neighbours that would hold ten of them.
+        (50, False, None),
+        # Half the pot: twice the page of 26 (the limit and its margin),
+        # doubled again for the half.
+        (50_000, True, 104),
+    ),
+)
+def test_a_pots_own_graph_ranks_by_the_cheaper_of_index_and_exact(
+    matching, uses_index, k
+) -> None:
+    graph = _CountingGraph(total=100_000, matching=matching)
+    store = FalkorDBClaimQueryStore(
+        settings=object(),  # type: ignore[arg-type]
+        graph_provider=_PotProvider(graph),
+        embedder=_FakeEmbedder(),
+    )
+    filter_ = ClaimQueryFilter(
+        pot_id="p1", fact_query="match", predicate_in=("X",), limit=10
+    )
+
+    store.find_claims(filter_)
+    store.find_claims(filter_)
+
+    index_calls = [p for c, p in graph.captured if "queryRelationships" in c]
+    assert bool(index_calls) is uses_index
+    if uses_index:
+        assert {p["k"] for p in index_calls} == {k}
+    # The graph is the pot: no query filters by pot.
+    ranked = [c for c, _ in graph.captured if "RELATES_TO" in c]
+    assert ranked and not any("group_id" in c for c in ranked)
+    # The counts that steer the choice are read once, not once per read.
+    assert sum("count(r) AS n" in c for c, _ in graph.captured) == 1
 
 
 def test_fact_query_vector_result_clamped_to_limit() -> None:
@@ -548,69 +829,3 @@ def test_environment_filter_ignores_stray_whitespace() -> None:
     rows = store.find_claims(ClaimQueryFilter(pot_id="p1", environment_in=("prod",)))
 
     assert [row.object_key for row in rows] == ["b"]
-
-
-def test_vector_rows_survive_a_failed_index_count() -> None:
-    class _NoCountGraph(_DispatchGraph):
-        def query(self, cypher, params=None):
-            if "count(r) AS n" in cypher:
-                raise ConnectionError("count failed")
-            return super().query(cypher, params)
-
-    graph = _NoCountGraph(
-        [
-            [
-                {
-                    "group_id": "p1",
-                    "name": "X",
-                    "subject_key": "a",
-                    "object_key": "b",
-                    "fact": "match",
-                },
-                0.1,
-            ]
-        ],
-        [["a", ["Entity"]], ["b", ["Entity"]]],
-    )
-    store = FalkorDBClaimQueryStore(
-        settings=object(), graph=graph, embedder=_FakeEmbedder()
-    )  # type: ignore[arg-type]
-
-    rows = store.find_claims(ClaimQueryFilter(pot_id="p1", fact_query="match", limit=3))
-
-    assert [row.object_key for row in rows] == ["b"]
-    assert rows[0].properties["semantic_similarity"] == pytest.approx(0.9)
-
-
-def test_vector_rows_survive_a_failed_wider_query() -> None:
-    class _FailsWhenWidened(_DispatchGraph):
-        def query(self, cypher, params=None):
-            if "count(r) AS n" in cypher:
-                return _FakeResult([[1, "n"]], [[500]])
-            if "queryRelationships" in cypher and params["k"] > 50:
-                raise ConnectionError("wider query failed")
-            return super().query(cypher, params)
-
-    graph = _FailsWhenWidened(
-        [
-            [
-                {
-                    "group_id": "p1",
-                    "name": "X",
-                    "subject_key": "a",
-                    "object_key": "b",
-                    "fact": "match",
-                },
-                0.1,
-            ]
-        ],
-        [["a", ["Entity"]], ["b", ["Entity"]]],
-    )
-    store = FalkorDBClaimQueryStore(
-        settings=object(), graph=graph, embedder=_FakeEmbedder()
-    )  # type: ignore[arg-type]
-
-    rows = store.find_claims(ClaimQueryFilter(pot_id="p1", fact_query="match", limit=3))
-
-    assert [row.object_key for row in rows] == ["b"]
-    assert rows[0].properties["semantic_similarity"] == pytest.approx(0.9)

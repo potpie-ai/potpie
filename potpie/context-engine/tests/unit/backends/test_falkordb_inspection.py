@@ -29,7 +29,9 @@ class _FakeGraph:
     def __init__(self) -> None:
         self.queries: list[str] = []
 
-    def query(self, cypher: str, params: dict[str, Any] | None = None) -> _FakeResult:
+    def ro_query(
+        self, cypher: str, params: dict[str, Any] | None = None
+    ) -> _FakeResult:
         self.queries.append(cypher)
         if "$frontier" in cypher:  # neighborhood incident edges
             return _FakeResult(
@@ -84,7 +86,9 @@ class _CapGraph:
         self.extra_node = extra_node
         self.extra_edge = extra_edge
 
-    def query(self, cypher: str, params: dict[str, Any] | None = None) -> _FakeResult:
+    def ro_query(
+        self, cypher: str, params: dict[str, Any] | None = None
+    ) -> _FakeResult:
         params = params or {}
         if "a.entity_key AS source" in cypher:
             edge_count = params["limit"] - (0 if self.extra_edge else 1)
@@ -320,13 +324,13 @@ def test_filtered_slice_limit_counts_only_claims_with_shown_ends() -> None:
             return rows[: filter_.limit]
 
     class _HidesOne(_FakeGraph):
-        def query(self, cypher, params=None):
+        def ro_query(self, cypher, params=None):
             if params and "keys" in params:
                 params = {
                     **params,
                     "keys": [k for k in params["keys"] if k != "hidden"],
                 }
-            return super().query(cypher, params)
+            return super().ro_query(cypher, params)
 
     insp = FalkorDBInspection(
         settings=object(), graph=_HidesOne(), claim_query=_HiddenFirst()
@@ -343,10 +347,10 @@ def test_filtered_slice_limit_counts_only_claims_with_shown_ends() -> None:
 
 def test_neighborhood_drops_edges_whose_ends_vanished_before_loading() -> None:
     class _ResetBeforeHydrate(_FakeGraph):
-        def query(self, cypher, params=None):
+        def ro_query(self, cypher, params=None):
             if params and "keys" in params:  # the pot was reset meanwhile
                 return _FakeResult(["key", "labels", "props"], [])
-            return super().query(cypher, params)
+            return super().ro_query(cypher, params)
 
     insp = FalkorDBInspection(settings=object(), graph=_ResetBeforeHydrate())
 
@@ -359,13 +363,13 @@ def test_small_limits_still_read_edges_in_large_pages() -> None:
     expired = {"valid_until": "2000-01-01T00:00:00+00:00"}
 
     class _ManyExpired(_FakeGraph):
-        def query(self, cypher, params=None):
+        def ro_query(self, cypher, params=None):
             if "a.entity_key AS source" in cypher:
                 self.queries.append(cypher)
                 rows = [["a", f"b{i}", "LINKS", expired] for i in range(2000)]
                 page = rows[params["skip"] : params["skip"] + params["limit"]]
                 return _FakeResult(["source", "target", "predicate", "props"], page)
-            return super().query(cypher, params)
+            return super().ro_query(cypher, params)
 
     graph = _ManyExpired()
     insp = FalkorDBInspection(settings=object(), graph=graph)
@@ -397,13 +401,13 @@ def test_filtered_slice_refills_with_at_most_one_more_read() -> None:
             return rows[: filter_.limit]
 
     class _HidesMost(_FakeGraph):
-        def query(self, cypher, params=None):
+        def ro_query(self, cypher, params=None):
             if params and "keys" in params:
                 params = {
                     **params,
                     "keys": [k for k in params["keys"] if not k.startswith("hidden")],
                 }
-            return super().query(cypher, params)
+            return super().ro_query(cypher, params)
 
     claims = _MostlyHidden()
     insp = FalkorDBInspection(settings=object(), graph=_HidesMost(), claim_query=claims)

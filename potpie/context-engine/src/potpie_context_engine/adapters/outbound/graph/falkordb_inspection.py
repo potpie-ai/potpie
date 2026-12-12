@@ -8,9 +8,13 @@ normalization so it runs unchanged on both Lite (``redislite``) and server
 FalkorDB.
 
 Traversal is done as a bounded breadth-first expansion in Python rather than a
-variable-length Cypher pattern: FalkorDB requires literal hop bounds and the
-local pot graphs are small, so a handful of 1-hop edge queries is both portable
-and easy to cap.
+variable-length Cypher pattern: FalkorDB requires literal hop bounds, and its
+``shortestPath`` cannot filter the path it searches. Each hop asks only for the
+claims of the frontier's entities, through the ``Entity.entity_key`` index, so
+a hop costs what the frontier touches and not the size of the pot.
+
+A graph that holds one pot needs no pot filter. An inspection handed one graph
+for several pots also scopes every query by ``group_id``.
 """
 
 from __future__ import annotations
@@ -42,59 +46,134 @@ from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import 
     visible_cypher,
     visible_only,
 )
+from potpie_context_engine.adapters.outbound.graph.falkordb_claim_cypher import (
+    one_pot_per_graph,
+)
+from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
+    FalkorDBGraphProvider,
+    read_query,
+)
 from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
     _records_from_result,
-    build_falkordb_graph,
 )
 from potpie_context_engine.domain.ports.embedder import EmbedderPort
 from potpie_context_engine.domain.ports.settings import ContextEngineSettingsPort
-
-_NODES_CYPHER = """
-MATCH (e:Entity {group_id: $gid})
-WHERE coalesce(e.retired,false)=false
-RETURN e.entity_key AS key, labels(e) AS labels, properties(e) AS props
-ORDER BY CASE WHEN e.entity_key STARTS WITH 'docsection:' THEN 1 ELSE 0 END, e.entity_key
-LIMIT $limit
-"""
-
-_EDGES_CYPHER = """
-MATCH (a:Entity {group_id: $gid})-[r:RELATES_TO]->(b:Entity {group_id: $gid})
-WHERE coalesce(r.retired,false)=false AND coalesce(a.retired,false)=false AND coalesce(b.retired,false)=false
-  AND ($include_invalid OR r.invalid_at IS NULL)
-  AND ($preds IS NULL OR r.name IN $preds)
-RETURN a.entity_key AS source, b.entity_key AS target, r.name AS predicate, properties(r) AS props
-ORDER BY CASE
-    WHEN a.entity_key STARTS WITH 'docsection:' OR b.entity_key STARTS WITH 'docsection:' THEN 1
-    ELSE 0
-END, a.entity_key, b.entity_key, r.name, r.claim_key, coalesce(r.record_id, r.uuid)
-SKIP $skip
-LIMIT $limit
-"""
-
-# Edges the BFS follows from its current frontier, in a stable order so a
-# capped walk keeps the same edges every time.
-_INCIDENT_CYPHER = """
-MATCH (a:Entity {group_id: $gid})-[r:RELATES_TO]->(b:Entity {group_id: $gid})
-WHERE coalesce(r.retired,false)=false AND coalesce(a.retired,false)=false AND coalesce(b.retired,false)=false
-  AND (($out AND a.entity_key IN $frontier) OR ($in AND b.entity_key IN $frontier))
-  AND r.invalid_at IS NULL
-  AND ($preds IS NULL OR toUpper(r.name) IN $preds)
-RETURN a.entity_key AS source, b.entity_key AS target, r.name AS predicate, properties(r) AS props
-ORDER BY a.entity_key, b.entity_key, r.name, r.claim_key, coalesce(r.record_id, r.uuid)
-SKIP $skip
-LIMIT $limit
-"""
 
 # Fewest rows one paged edge read asks for, and most claims whose ends one
 # node load covers.
 _MIN_PAGE = 500
 _HYDRATE_BATCH = 500
 
-_HYDRATE_CYPHER = """
-MATCH (e:Entity {group_id: $gid})
-WHERE e.entity_key IN $keys AND ($include_retired OR coalesce(e.retired,false)=false)
-RETURN e.entity_key AS key, labels(e) AS labels, properties(e) AS props
-"""
+# Steps a path search may read per hop before it reports itself incomplete.
+_MAX_PATH_STEPS = 50_000
+
+_LIVE = (
+    "coalesce(r.retired,false)=false AND coalesce(a.retired,false)=false "
+    "AND coalesce(b.retired,false)=false"
+)
+_EDGE_PROPS = "r{.*, fact_embedding: NULL} AS props"
+
+
+def _visible(elements: tuple[str, ...]) -> str:
+    # Source visibility goes in the WHERE before the page is cut: added after
+    # the LIMIT, as ``visible_only`` would, it is not valid Cypher, and a page
+    # cut first would come back short.
+    return "".join(f" AND {visible_cypher(e)}" for e in elements)
+
+
+def _nodes_cypher(per_pot: bool, *, visible: tuple[str, ...] = ()) -> str:
+    scope = "" if per_pot else " {group_id: $gid}"
+    # Order and cut on the key alone, then read the properties of the page.
+    return (
+        f"MATCH (e:Entity{scope}) WHERE coalesce(e.retired,false)=false"
+        f"{_visible(visible)} "
+        "WITH e ORDER BY CASE WHEN e.entity_key STARTS WITH 'docsection:' "
+        "THEN 1 ELSE 0 END, e.entity_key LIMIT $limit "
+        "RETURN e.entity_key AS key, labels(e) AS labels, properties(e) AS props"
+    )
+
+
+def _edges_cypher(
+    per_pot: bool,
+    *,
+    predicates: bool,
+    include_invalid: bool,
+    visible: tuple[str, ...] = (),
+) -> str:
+    if per_pot:
+        match = "MATCH (a:Entity)-[r:RELATES_TO]->(b:Entity) WITH a, r, b"
+        scope = ""
+    else:
+        # Anonymous endpoints keep FalkorDB on one edge-index scan.
+        match = (
+            "MATCH ()-[r:RELATES_TO]->() WHERE r.group_id = $gid "
+            "WITH r, startNode(r) AS a, endNode(r) AS b"
+        )
+        scope = (
+            " AND 'Entity' IN labels(a) AND 'Entity' IN labels(b)"
+            " AND a.group_id = $gid AND b.group_id = $gid"
+        )
+    return (
+        f"{match} WHERE {_LIVE}{scope}"
+        + ("" if include_invalid else " AND r.invalid_at IS NULL")
+        + (" AND r.name IN $preds" if predicates else "")
+        + _visible(visible)
+        # The page is ordered and cut before any property map is built.
+        + "\nWITH a, r, b ORDER BY CASE WHEN a.entity_key STARTS WITH 'docsection:'"
+        " OR b.entity_key STARTS WITH 'docsection:' THEN 1 ELSE 0 END,"
+        " a.entity_key, b.entity_key, r.name, r.claim_key,"
+        " coalesce(r.record_id, r.uuid) SKIP $skip LIMIT $limit"
+        "\nRETURN a.entity_key AS source, b.entity_key AS target,"
+        f" r.name AS predicate, {_EDGE_PROPS}"
+    )
+
+
+def _incident_cypher(
+    per_pot: bool,
+    axis: str,
+    *,
+    predicates: bool = False,
+    paged: bool = False,
+    visible: tuple[str, ...] = (),
+) -> str:
+    """Live, current claims leaving (``out``) or entering (``in``) ``$frontier``.
+
+    A paged read returns each claim's properties a page at a time (``$skip``,
+    ``$limit``) in a stable order, with source visibility in its ``WHERE``.
+    Otherwise it returns only endpoints and predicate, up to ``$limit``.
+    """
+    anchor, other = ("a", "b") if axis == "out" else ("b", "a")
+    scope = "" if per_pot else f"{anchor}.group_id = $gid AND "
+    match = (
+        "MATCH (a:Entity)-[r:RELATES_TO]->(b:Entity) "
+        f"WHERE {scope}{anchor}.entity_key IN $frontier WITH a, r, b "
+        f"WHERE {_LIVE} AND r.invalid_at IS NULL"
+        + ("" if per_pot else f" AND {other}.group_id = $gid")
+        + (" AND toUpper(r.name) IN $preds" if predicates else "")
+    )
+    if not paged:
+        return (
+            match + "\nRETURN a.entity_key AS source, b.entity_key AS target,"
+            " r.name AS predicate LIMIT $limit"
+        )
+    return (
+        match
+        + _visible(visible)
+        + "\nWITH a, r, b ORDER BY a.entity_key, b.entity_key, r.name, r.claim_key,"
+        " coalesce(r.record_id, r.uuid) SKIP $skip LIMIT $limit"
+        "\nRETURN a.entity_key AS source, b.entity_key AS target,"
+        f" r.name AS predicate, {_EDGE_PROPS}"
+    )
+
+
+def _hydrate_cypher(per_pot: bool) -> str:
+    scope = "" if per_pot else " {group_id: $gid}"
+    return (
+        f"MATCH (e:Entity{scope}) "
+        "WHERE e.entity_key IN $keys"
+        " AND ($include_retired OR coalesce(e.retired,false)=false)\n"
+        "RETURN e.entity_key AS key, labels(e) AS labels, properties(e) AS props"
+    )
 
 
 def _edge_key(rec: Mapping[str, Any], props: Mapping[str, Any]) -> tuple[str, ...]:
@@ -142,28 +221,27 @@ class FalkorDBInspection:
         settings: ContextEngineSettingsPort,
         *,
         graph: Any | None = None,
-        graph_provider: Callable[[], Any] | None = None,
+        graph_provider: Callable[[str], Any] | None = None,
         embedder: EmbedderPort | None = None,
         claim_query: ClaimQueryPort | None = None,
     ) -> None:
         self._settings = settings
-        self._graph = graph  # injectable for unit tests
-        self._graph_provider = graph_provider  # shared handle from the container
+        self._graph = graph  # one graph for every pot, injectable for unit tests
+        self._graph_provider = graph_provider  # pot graphs shared by the container
         # Accepted for construction parity with the other FalkorDB capability
         # adapters (the backend hands the same embedder to all of them).
         # Structural inspection reads embeddings already written by the writer,
         # so it never embeds at read time — kept for that uniform wiring.
         self._embedder = embedder
         self._claim_query = claim_query
+        self._per_pot = one_pot_per_graph(graph, graph_provider)
 
-    def _get_graph(self) -> Any:
-        if self._graph is None:
-            self._graph = (
-                self._graph_provider()
-                if self._graph_provider is not None
-                else build_falkordb_graph(self._settings)
-            )
-        return self._graph
+    def _get_graph(self, pot_id: str) -> Any:
+        if self._graph is not None:
+            return self._graph
+        if self._graph_provider is None:
+            self._graph_provider = FalkorDBGraphProvider(self._settings)
+        return self._graph_provider(pot_id)
 
     def _query(
         self,
@@ -176,7 +254,9 @@ class FalkorDBInspection:
         if allowed is not None:
             params.update(allowed_params(allowed))
             cypher = visible_only(cypher, *elements)
-        return _records_from_result(self._get_graph().query(cypher, params=params))
+        # Every read binds its pot as ``gid``, which names the graph to query.
+        graph = self._get_graph(params["gid"])
+        return _records_from_result(read_query(graph, cypher, params))
 
     def _hydrate_nodes(
         self,
@@ -189,7 +269,7 @@ class FalkorDBInspection:
         if not keys:
             return ()
         recs = self._query(
-            _HYDRATE_CYPHER,
+            _hydrate_cypher(self._per_pot),
             {"gid": pot_id, "keys": keys, "include_retired": include_retired},
             allowed,
             "e",
@@ -219,25 +299,31 @@ class FalkorDBInspection:
         max_edges = (
             min(max(0, int(limit)), _MAX_EDGES) if limit is not None else _MAX_EDGES
         )
-        preds = sorted({p.upper() for p in predicates if p}) or None
+        preds = sorted({p.upper() for p in predicates if p})
+        axes = tuple(axis for axis in ("out", "in") if direction in (axis, "both"))
+        visible = ("r", "a", "b") if allowed is not None else ()
         visited: set[str] = {entity_key}
         frontier: set[str] = {entity_key}
         edges: dict[tuple[str, ...], GraphEdge] = {}
         truncated = False
 
         def hop(frontier: set[str]) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
-            return self._current_edges(
-                _INCIDENT_CYPHER,
-                {
-                    "gid": pot_id,
-                    "frontier": sorted(frontier),
-                    "out": direction in ("out", "both"),
-                    "in": direction in ("in", "both"),
-                    "preds": preds,
-                },
-                allowed,
-                page=max_edges + 1,
-            )
+            for axis in axes:
+                params: dict[str, Any] = {"gid": pot_id, "frontier": sorted(frontier)}
+                if preds:
+                    params["preds"] = preds
+                yield from self._current_edges(
+                    _incident_cypher(
+                        self._per_pot,
+                        axis,
+                        predicates=bool(preds),
+                        paged=True,
+                        visible=visible,
+                    ),
+                    params,
+                    allowed,
+                    page=max_edges + 1,
+                )
 
         for _ in range(depth):
             if not frontier:
@@ -297,16 +383,15 @@ class FalkorDBInspection:
         """Edge records with their cleaned properties, read page by page.
 
         Validity compares parsed instants after the query, so a page can hold
-        fewer current edges than it read; the next page fills the gap.
+        fewer current edges than it read; the next page fills the gap. The
+        query carries its own visibility check, before its page is cut.
         """
         # Rows rejected after the query still cost a round trip each page,
         # so a small limit never means tiny pages.
         page = max(page, _MIN_PAGE)
         skip = 0
         while True:
-            recs = self._query(
-                cypher, {**params, "skip": skip, "limit": page}, allowed, "r", "a", "b"
-            )
+            recs = self._query(cypher, {**params, "skip": skip, "limit": page}, allowed)
             for rec in recs:
                 props = _clean_props(rec.get("props"))
                 if include_invalid or claim_is_applicable(
@@ -329,23 +414,30 @@ class FalkorDBInspection:
                 pot_id=pot_id, filter_=replace(filter_, allowed=allowed)
             )
         preds = list(filter_.predicate_in) or None
+        visible = allowed is not None
         max_edges = (
             min(filter_.limit, _MAX_EDGES)
             if filter_.limit is not None and filter_.limit >= 0
             else _MAX_EDGES
         )
         node_recs = self._query(
-            _NODES_CYPHER, {"gid": pot_id, "limit": _MAX_NODES + 1}, allowed, "e"
+            _nodes_cypher(self._per_pot, visible=("e",) if visible else ()),
+            {"gid": pot_id, "limit": _MAX_NODES + 1},
+            allowed,
         )
+        edge_params: dict[str, Any] = {"gid": pot_id}
+        if preds:
+            edge_params["preds"] = preds
         edge_recs = list(
             islice(
                 self._current_edges(
-                    _EDGES_CYPHER,
-                    {
-                        "gid": pot_id,
-                        "preds": preds,
-                        "include_invalid": bool(filter_.include_invalidated),
-                    },
+                    _edges_cypher(
+                        self._per_pot,
+                        predicates=bool(preds),
+                        include_invalid=bool(filter_.include_invalidated),
+                        visible=("r", "a", "b") if visible else (),
+                    ),
+                    edge_params,
                     allowed,
                     page=max_edges + 1,
                     include_invalid=bool(filter_.include_invalidated),
@@ -480,7 +572,7 @@ class FalkorDBInspection:
         if not keys:
             return {}
         recs = self._query(
-            _HYDRATE_CYPHER,
+            _hydrate_cypher(self._per_pot),
             {"gid": pot_id, "keys": keys, "include_retired": False},
             allowed,
             "e",
@@ -499,37 +591,117 @@ class FalkorDBInspection:
         allowed: AllowedSources | None = None,
     ) -> GraphSlice:
         max_depth = max(1, min(int(max_depth), _MAX_DEPTH))
-        # A path with a hidden step is no path the caller may see.
-        visible = (
-            f"AND all(n IN nodes(p) WHERE {visible_cypher('n')}) "
-            f"AND all(r IN relationships(p) WHERE {visible_cypher('r')}) "
-            if allowed is not None
-            else ""
+        empty = GraphSlice(pot_id=pot_id, nodes=(), edges=())
+        if from_key == to_key:
+            return empty
+        # Breadth-first from both ends over live, current, visible claims; the
+        # smaller frontier grows first. ``parents`` maps each reached entity to
+        # the claim that reached it, oriented as stored.
+        parents: dict[str, dict[str, tuple[str, str, str] | None]] = {
+            "from": {from_key: None},
+            "to": {to_key: None},
+        }
+        depths: dict[str, dict[str, int]] = {"from": {from_key: 0}, "to": {to_key: 0}}
+        frontiers: dict[str, set[str]] = {"from": {from_key}, "to": {to_key}}
+        truncated = False
+        meeting: str | None = None
+        # A hop reads at most this many claims. It stays under the server's
+        # RESULTSET_SIZE, so a hop the server would cut short is reported as
+        # truncated instead of as no path.
+        from potpie_context_engine.core.mutation_execution import (
+            MutationPersistenceError,
         )
-        cypher = (
-            "MATCH (a:Entity {group_id: $gid}), (b:Entity {group_id: $gid}), "
-            f"p = shortestPath((a)-[:RELATES_TO*1..{max_depth}]-(b)) "
-            "WHERE a.entity_key = $from AND b.entity_key = $to AND coalesce(a.retired,false)=false AND coalesce(b.retired,false)=false "
-            "AND all(n IN nodes(p) WHERE coalesce(n.retired,false)=false) "
-            "AND all(r IN relationships(p) WHERE coalesce(r.retired,false)=false AND r.invalid_at IS NULL) "
-            f"{visible}"
-            "RETURN [n IN nodes(p) | n.entity_key] AS keys, "
-            "[r IN relationships(p) | [startNode(r).entity_key, r.name, endNode(r).entity_key]] AS rels "
-            "LIMIT 1"
+
+        from .falkordb_journal import result_limit
+
+        try:
+            server_limit = result_limit(self._get_graph(pot_id))
+            limit_known = True
+        except MutationPersistenceError:
+            # Without the limit a short hop cannot be told from a whole one,
+            # so "no path" is reported as possibly incomplete.
+            server_limit, limit_known = None, False
+        # At a limit of 1 no hop is read whole: any row marks it truncated.
+        max_steps = (
+            _MAX_PATH_STEPS
+            if server_limit is None
+            else min(_MAX_PATH_STEPS, server_limit - 1)
         )
-        params = {"gid": pot_id, "from": from_key, "to": to_key}
-        if allowed is not None:
-            params.update(allowed_params(allowed))
-        recs = self._query(cypher, params)
-        if not recs:
-            return GraphSlice(pot_id=pot_id, nodes=(), edges=())
-        rec = recs[0]
+        for _ in range(max_depth):
+            side = min(
+                (name for name in ("from", "to") if frontiers[name]),
+                key=lambda name: len(frontiers[name]),
+                default=None,
+            )
+            if side is None:
+                break
+            other = "to" if side == "from" else "from"
+            reached: set[str] = set()
+            for axis in ("out", "in"):
+                recs = self._query(
+                    _incident_cypher(self._per_pot, axis),
+                    {
+                        "gid": pot_id,
+                        "frontier": list(frontiers[side]),
+                        "limit": max_steps + 1,
+                    },
+                    allowed,
+                    "r",
+                    "a",
+                    "b",
+                )
+                truncated = truncated or len(recs) > max_steps
+                for rec in recs:
+                    src, tgt, pred = rec["source"], rec["target"], rec["predicate"]
+                    near, far = (src, tgt) if axis == "out" else (tgt, src)
+                    if far in parents[side]:
+                        continue
+                    parents[side][far] = (src, pred, tgt)
+                    depths[side][far] = depths[side][near] + 1
+                    reached.add(far)
+            met = reached & parents[other].keys()
+            if met:
+                # Every entity of this hop is equally far from its own end, so
+                # the shortest path meets where the other end is nearest.
+                meeting = min(met, key=lambda key: (depths[other][key], key))
+                break
+            frontiers[side] = reached
+        if meeting is None or (
+            depths["from"][meeting] + depths["to"][meeting] > max_depth
+        ):
+            return GraphSlice(
+                pot_id=pot_id,
+                nodes=(),
+                edges=(),
+                truncated=truncated or not limit_known,
+            )
+
+        def steps(side: str) -> list[tuple[str, str, str]]:
+            out: list[tuple[str, str, str]] = []
+            key = meeting
+            while (step := parents[side][key]) is not None:
+                out.append(step)
+                key = step[2] if step[0] == key else step[0]
+            return out
+
+        path = [*reversed(steps("from")), *steps("to")]
+        keys = [from_key]
+        for src, _, tgt in path:
+            keys.append(tgt if src == keys[-1] else src)
         edges = tuple(
-            GraphEdge(predicate=r[1], from_key=r[0], to_key=r[2])
-            for r in (rec.get("rels") or [])
+            GraphEdge(predicate=pred, from_key=src, to_key=tgt)
+            for src, pred, tgt in path
         )
-        nodes = self._hydrate_nodes(pot_id, list(rec.get("keys") or []))
-        return GraphSlice(pot_id=pot_id, nodes=nodes, edges=edges)
+        # The graph returns the entities in its own order; a path has one.
+        found = {node.key: node for node in self._hydrate_nodes(pot_id, keys, allowed)}
+        nodes = tuple(found[key] for key in keys if key in found)
+        # Without the limit a hop the server cut short can hide a shorter path.
+        return GraphSlice(
+            pot_id=pot_id,
+            nodes=nodes,
+            edges=edges,
+            truncated=truncated or not limit_known,
+        )
 
 
 __all__ = ["FalkorDBInspection"]

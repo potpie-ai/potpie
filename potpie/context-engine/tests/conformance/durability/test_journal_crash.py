@@ -34,7 +34,7 @@ def _backend(profile, location):
 
     port, name = location
     graph = FalkorDB(host="127.0.0.1", port=port).select_graph(name)
-    return FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    return FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
 
 
 def _write(backend, mutation_id, summary):
@@ -172,4 +172,4 @@ def test_killed_writer_and_native_restart_preserve_atomic_receipt(
         assert _write(restarted, "crash", "changed").ok
     assert restarted.journal.journal_state("p").sequence == 2
     if profile == "falkordb":
-        restarted.journal.graph.delete()
+        restarted.graph_provider("p").delete()
