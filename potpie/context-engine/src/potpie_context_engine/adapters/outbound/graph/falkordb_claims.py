@@ -7,74 +7,63 @@ write set while WATCH protects its complete read bracket.
 
 from __future__ import annotations
 
-from copy import deepcopy
-
 from potpie_context_engine.core.claim_codec import claim_properties
 from potpie_context_engine.core.claim_lifecycle import ClaimLifecycleConflict
 
-from .cypher import _coerce_props_for_neo4j, _embedding_props
-
-
-class _CachedEmbedder:
-    """Embed each retrieval card once per mutation, however often WATCH retries."""
-
-    def __init__(self, embedder):
-        self._embedder = embedder
-        self._outcomes: dict[str, object] = {}
-
-    def __getattr__(self, name):
-        return getattr(self._embedder, name)
-
-    def embed(self, text):
-        if text not in self._outcomes:
-            try:
-                self._outcomes[text] = self._embedder.embed(text)
-            except Exception as exc:  # noqa: BLE001 - replayed to the caller
-                self._outcomes[text] = exc
-        outcome = self._outcomes[text]
-        if isinstance(outcome, Exception):
-            raise outcome
-        return outcome
-
-
-def embed_before_watch(embedder, plan):
-    """Return an embedder already holding this plan's claim embeddings.
-
-    Embedding is slow and may call a remote model, so it runs before the WATCH
-    bracket; the bracket and its retries then reuse these vectors. A card the
-    planner changes inside the bracket is embedded there, once.
-    """
-    if embedder is None:
-        return None
-    cached = _CachedEmbedder(embedder)
-    for edge in plan.edge_upserts:
-        if edge.resolution is not None and edge.resolution.metadata_review:
-            continue  # metadata reviews keep the stored embedding
-        _embedding_props(
-            embedder=cached,
-            predicate=edge.edge_type,
-            from_key=edge.from_entity_key,
-            to_key=edge.to_entity_key,
-            edge_props={
-                "fact": f"{edge.from_entity_key} {edge.edge_type} {edge.to_entity_key}",
-                **edge.properties,
-            },
-        )
-    return cached
+from .cypher import (
+    _coerce_props_for_neo4j,
+    _embedding_props,
+    claim_embedding_card,
+    embed_claim_cards,
+)
+from .falkordb_connection import prefetch
 
 
 def encode_native_claims(
-    graph, pipe, plan, params, provenance, embedder, original, rows
+    graph,
+    pipe,
+    plan,
+    params,
+    provenance,
+    embedder,
+    original,
+    rows,
+    *,
+    embeddings=None,
+    more_reads=None,
 ):
-    """Validate native endpoints/identities and encode the planner's final rows."""
+    """Validate native endpoints/identities and encode the planner's final rows.
+
+    ``embeddings`` caches claim vectors by card across a write's attempts.
+    ``more_reads`` maps the final writes to reads the caller makes next, which
+    travel with this step's last read.
+    """
     _validate_endpoints(graph, pipe, plan, params["pot"])
-    writes, counts = _encode_writes(plan, params, provenance, embedder, original, rows)
-    _validate_write_identities(
-        graph, pipe, params["pot"], writes, original, plan.entity_upserts
+    writes, counts = _encode_writes(
+        plan, params, provenance, embedder, original, rows, embeddings
     )
-    native_writes = deepcopy(writes)
-    for item in native_writes:
-        item["embedding"] = item["props"].pop("fact_embedding", None)
+    _validate_write_identities(
+        graph,
+        pipe,
+        params["pot"],
+        writes,
+        original,
+        plan.entity_upserts,
+        more_reads(writes) if more_reads else (),
+    )
+    # The vector is written by its own SET, as FalkorDB's vector type.
+    native_writes = [
+        {
+            **item,
+            "props": {
+                key: value
+                for key, value in item["props"].items()
+                if key != "fact_embedding"
+            },
+            "embedding": item["props"].get("fact_embedding"),
+        }
+        for item in writes
+    ]
     params.update(
         claim_updates=[item for item in native_writes if item["record_id"] in original],
         claim_creates=[
@@ -88,26 +77,36 @@ def encode_native_claims(
     )
 
 
-def _validate_endpoints(graph, pipe, plan, pot_id):
-    from .falkordb_journal import _read
-
-    claim_keys = {
+def _endpoint_keys(plan):
+    return {
         key
         for edge in plan.edge_upserts
         for key in (edge.from_entity_key, edge.to_entity_key)
     }
-    keys = claim_keys | {
+
+
+def endpoint_request(plan, pot_id):
+    """The read :func:`_validate_endpoints` makes, or None when it makes none."""
+    keys = _endpoint_keys(plan) | {
         item.entity_key for item in plan.entity_upserts if item.preserve_labels
     }
     if not keys:
-        return
-    records = _read(
-        graph,
-        pipe,
+        return None
+    return (
         "MATCH (e:Entity {group_id:$pot}) WHERE e.entity_key IN $keys "
         "RETURN e.entity_key,coalesce(e.retired,false)=false",
         {"pot": pot_id, "keys": sorted(keys)},
     )
+
+
+def _validate_endpoints(graph, pipe, plan, pot_id):
+    from .falkordb_journal import _read
+
+    claim_keys = _endpoint_keys(plan)
+    request = endpoint_request(plan, pot_id)
+    if request is None:
+        return
+    records = _read(graph, pipe, *request)
     if len(records) != len({key for key, _ in records}):
         raise ClaimLifecycleConflict("ambiguous native claim endpoint")
     activity = dict(records)
@@ -127,7 +126,7 @@ def _validate_endpoints(graph, pipe, plan, pot_id):
         raise ClaimLifecycleConflict("claim endpoint is missing or retired")
 
 
-def _encode_writes(plan, params, provenance, embedder, original, rows):
+def _encode_writes(plan, params, provenance, embedder, original, rows, embeddings):
     annotations, assertions = {}, {}
     counts = {"edges": len(plan.edge_upserts), "deletes": 0, "invalidations": 0}
     for operations, count_key in (
@@ -155,10 +154,26 @@ def _encode_writes(plan, params, provenance, embedder, original, rows):
                 expired_at=params["now"], last_mutation_id=params["mid"]
             )
     by_id = {row.record_id: row for row in rows}
+    # One model call embeds every asserted claim; a retry of the write finds
+    # the vectors of unchanged claims in ``embeddings``.
+    vectors = embed_claim_cards(
+        embedder,
+        (
+            claim_embedding_card(
+                predicate=edge.edge_type,
+                from_key=edge.from_entity_key,
+                to_key=edge.to_entity_key,
+                edge_props=claim_properties(by_id[identity]),
+            )
+            for identity, edge in assertions.items()
+            if embedder is not None and not edge.resolution.metadata_review
+        ),
+        {} if embeddings is None else embeddings,
+    )
     writes = []
     for identity in sorted(annotations.keys() | assertions.keys()):
         row = by_id[identity]
-        props = deepcopy(
+        props = dict(
             original.get(identity, {"uuid": identity, "created_at": params["now"]})
         )
         edge = assertions.get(identity)
@@ -177,6 +192,7 @@ def _encode_writes(plan, params, provenance, embedder, original, rows):
                     from_key=edge.from_entity_key,
                     to_key=edge.to_entity_key,
                     edge_props=claim_properties(row),
+                    vectors=vectors,
                 )
             )
         props.update(claim_properties(row))
@@ -196,24 +212,48 @@ def _encode_writes(plan, params, provenance, embedder, original, rows):
     return writes, counts
 
 
-def _validate_write_identities(graph, pipe, pot_id, writes, existing, entity_upserts):
+# One branch per attribute: FalkorDB 6 scans the whole pot when a filter ORs
+# two attributes. A record found by two branches is returned twice.
+_CLAIM_ALIASES = " UNION ALL ".join(
+    "MATCH ()-[r:RELATES_TO {group_id:$pot}]->() "
+    f"WHERE r.{name} IN $identities "
+    # Collected, so read_whole can tell a whole reply.
+    "RETURN collect([id(r),r.record_id,r.uuid]) AS rows"
+    for name in ("record_id", "uuid")
+)
+_ENTITY_ALIASES = " UNION ALL ".join(
+    f"MATCH (e:Entity {{group_id:$pot}}) WHERE e.{name} IN ${values} "
+    "RETURN collect([id(e),e.entity_key,properties(e)]) AS rows"
+    for name, values in (
+        ("record_id", "identities"),
+        ("uuid", "identities"),
+        ("entity_key", "keys"),
+    )
+)
+
+
+def _validate_write_identities(
+    graph, pipe, pot_id, writes, existing, entity_upserts, more_reads=()
+):
     """Validate claim cardinality and separation from final staged entities."""
     if not writes:
+        prefetch(pipe, more_reads)
         return
-    from .falkordb_journal import _read
+    from .falkordb_journal import read_whole
 
     identities = [item["record_id"] for item in writes]
     params = {"pot": pot_id, "identities": identities}
+    entity_params = {
+        **params,
+        "keys": list({item.entity_key for item in entity_upserts}),
+    }
+    prefetch(
+        pipe,
+        [(_CLAIM_ALIASES, params), (_ENTITY_ALIASES, entity_params), *more_reads],
+    )
     # A record can own an identity through its uuid alias while keeping a
     # different record_id, so both aliases are matched and compared.
-    rows = _read(
-        graph,
-        pipe,
-        "MATCH ()-[r:RELATES_TO {group_id:$pot}]->() "
-        "WHERE r.record_id IN $identities OR r.uuid IN $identities "
-        "RETURN id(r),r.record_id,r.uuid",
-        params,
-    )
+    rows = read_whole(graph, pipe, _CLAIM_ALIASES, params)
     owners: dict[str, set[int]] = {}
     for locator, *aliases in rows:
         for alias in aliases:
@@ -225,15 +265,10 @@ def _validate_write_identities(graph, pipe, pot_id, writes, existing, entity_ups
         raise ClaimLifecycleConflict(
             "missing or ambiguous native claim record identity"
         )
-    entity_rows = _read(
-        graph,
-        pipe,
-        "MATCH (e:Entity {group_id:$pot}) "
-        "WHERE e.record_id IN $identities OR e.uuid IN $identities OR e.entity_key IN $keys "
-        "RETURN e.entity_key,properties(e)",
-        {**params, "keys": list({item.entity_key for item in entity_upserts})},
+    entity_rows = read_whole(graph, pipe, _ENTITY_ALIASES, entity_params)
+    staged = list(
+        {locator: (key, dict(props)) for locator, key, props in entity_rows}.values()
     )
-    staged = [(key, dict(props)) for key, props in entity_rows]
     for item in entity_upserts:
         matched = [props for key, props in staged if key == item.entity_key]
         if matched:
@@ -256,7 +291,9 @@ def publication_clauses():
     clauses = [
         "CALL { WITH v UNWIND $claim_updates AS item WITH item, item.record_id AS rid "
         "MATCH ()-[r:RELATES_TO {group_id:$pot}]->() "
-        "WHERE coalesce(r.record_id,r.uuid)=rid SET r+=item.props "
+        # By range index. Every claim updated here has a record_id: a batch
+        # that touches one without is refused before it is published.
+        "WHERE r.record_id=rid SET r+=item.props "
         "FOREACH (_ IN CASE WHEN item.embedding IS NULL THEN [] ELSE [1] END | SET r.fact_embedding=vecf32(item.embedding)) "
         "RETURN count(r) AS updated_claims }",
         "CALL { WITH v UNWIND $claim_creates AS item "

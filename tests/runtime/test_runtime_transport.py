@@ -2,6 +2,7 @@ from __future__ import annotations
 
 # ruff: noqa: S101 - pytest unit tests use assertions intentionally.
 
+import httpx
 import pytest
 
 from potpie.runtime import (
@@ -14,7 +15,11 @@ from potpie.runtime import (
     TransportFailure,
     generate_bearer_token,
 )
-from potpie_context_engine.requests import RecordRequest
+from potpie_context_engine.requests import (
+    ImportSnapshotRequest,
+    RecordRequest,
+    SearchRequest,
+)
 
 
 class _MalformedResponse:
@@ -73,3 +78,49 @@ async def test_schema_invalid_response_is_a_dispatched_transport_failure() -> No
 
     assert raised.value.code == "response_envelope_malformed"
     assert raised.value.dispatched is True
+
+
+class _TimeoutRecordingClient:
+    def __init__(self) -> None:
+        self.timeouts: list[httpx.Timeout] = []
+
+    async def post(self, *_args: object, **kwargs: object) -> _MalformedResponse:
+        self.timeouts.append(kwargs["timeout"])  # type: ignore[arg-type]
+        return _MalformedResponse()
+
+
+@pytest.mark.anyio
+async def test_writes_wait_for_the_daemon_and_reads_stay_bounded() -> None:
+    transport = HttpDaemonTransport(
+        endpoint=RuntimeEndpoint(kind="tcp", address="127.0.0.1", port=8765),
+        bearer_token="x" * 32,
+        timeout_s=30.0,
+    )
+    client = _TimeoutRecordingClient()
+    transport._client = client  # type: ignore[assignment]
+
+    for operation, payload in (
+        (EngineOperation.SEARCH, SearchRequest(query="retries")),
+        (EngineOperation.RECORD, RecordRequest()),
+        (
+            EngineOperation.IMPORT_SNAPSHOT,
+            ImportSnapshotRequest(source="snapshot.json"),
+        ),
+    ):
+        with pytest.raises(TransportFailure):
+            await transport.send(
+                EngineOperationRequest(
+                    protocol_version=PROTOCOL_VERSION,
+                    request_id=f"{operation.value}-1",
+                    operation=operation,
+                    selector=ContextSelector(kind="explicit", value="context-a"),
+                    payload=payload,
+                    compatibility_ticket="ticket",
+                )
+            )
+
+    search, record, snapshot_import = client.timeouts
+    assert search.read == 30.0
+    # A write keeps running after the client gives up, so the client waits.
+    assert record.read is None and snapshot_import.read is None
+    assert record.connect == 30.0 and record.write == 30.0

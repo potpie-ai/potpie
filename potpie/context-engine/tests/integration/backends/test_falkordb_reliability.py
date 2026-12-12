@@ -126,7 +126,7 @@ def context(plan, mid="m1", *, version=0, request="request-one", query=None):
 
 
 def backend(graph):
-    return FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    return FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
 
 
 def snapshot(graph):
@@ -756,16 +756,16 @@ class _CountingEmbedder:
 
 
 def _lose_watch_races(graph, monkeypatch, losses):
-    """Make another pot's write land inside the first ``losses`` brackets."""
+    """Make another writer change the pot inside the first ``losses`` brackets."""
     from potpie_context_engine.adapters.outbound.graph import falkordb_connection
 
-    monkeypatch.setattr(falkordb_connection, "_BACKOFF_CAP_SECONDS", 0)
+    monkeypatch.setattr(falkordb_connection, "WATCH_BACKOFF_CAP_SECONDS", 0)
     original, brackets = falkordb_atomic._compile, []
 
     def contended(*args, **kwargs):
         brackets.append(1)
         if len(brackets) <= losses:
-            graph.query("CREATE (:Noise {group_id:'other-pot'})")
+            graph.query("CREATE (:Noise)")
         return original(*args, **kwargs)
 
     monkeypatch.setattr(falkordb_atomic, "_compile", contended)
@@ -776,13 +776,13 @@ def test_write_retries_lost_races_without_reembedding(graph, monkeypatch):
     brackets = _lose_watch_races(graph, monkeypatch, losses=3)
     embedder, plan = _CountingEmbedder(), batch()
     store = FalkorDBGraphBackend(
-        Settings(), graph_provider=lambda: graph, embedder=embedder
+        Settings(), graph_provider=lambda _pot: graph, embedder=embedder
     )
     result = store.mutation.compare_and_apply(
         plan, expected_pot_id="p", expected_version=0, provenance_context=context(plan)
     )
     assert result.ok and len(brackets) == 4
-    # One claim, one retrieval card: embedded before the first bracket only.
+    # One claim, one retrieval card: embedded once, not once per attempt.
     assert embedder.calls == 1
     assert store.mutation.current_version("p") == 1
     (claim,) = graph.ro_query(
@@ -803,13 +803,13 @@ def test_contended_bootstrap_stops_at_one_retry_budget(graph, monkeypatch):
     )
     from potpie_context_engine.core.errors import GraphWriteContention
 
-    monkeypatch.setattr(falkordb_connection, "_BACKOFF_CAP_SECONDS", 0)
+    monkeypatch.setattr(falkordb_connection, "WATCH_BACKOFF_CAP_SECONDS", 0)
     original, watched_reads = falkordb_atomic.read_revision, []
 
     def contended(native, pot_id, pipe=None, **kwargs):
         if pipe is not None:
             watched_reads.append(1)
-            graph.query("CREATE (:Noise {group_id:'other-pot'})")
+            graph.query("CREATE (:Noise)")
         return original(native, pot_id, pipe, **kwargs)
 
     monkeypatch.setattr(falkordb_atomic, "read_revision", contended)

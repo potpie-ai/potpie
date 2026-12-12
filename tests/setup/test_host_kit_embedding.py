@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,11 @@ from potpie.runtime.hosting_testing import (
     encode_request,
 )
 from potpie_context_engine.api import CapabilityNotImplemented
+from potpie_context_engine.core.errors import (
+    GraphMutationVersionConflict,
+    MutationBatchValidationError,
+    StoredRecordIntegrityError,
+)
 from potpie_context_engine.core.ports.agent_context import StatusRequest
 from potpie_context_engine.requests import (
     CommitRequest,
@@ -207,6 +213,58 @@ def test_the_host_agent_door_needs_no_pot_or_skill_service(tmp_path: Path) -> No
 # --- a host's contract tests speak the wire with the testing surface ---------------
 
 
+class _BrokenAuthenticator:
+    async def authenticate(self, headers: Any) -> Any:
+        raise RuntimeError("identity provider went away")
+
+
+@pytest.mark.anyio
+async def test_an_authenticator_failure_log_names_the_request(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.ERROR, logger="potpie.runtime.endpoint")
+    host = ReferenceHost.build(tmp_path)
+    host.endpoint._authenticator = _BrokenAuthenticator()
+
+    answer = await host.post(
+        {"protocol_version": PROTOCOL_VERSION, "request_id": "auth-req-1"}
+    )
+
+    assert answer.status == 401
+    (logged,) = [r.getMessage() for r in caplog.records]
+    assert "auth-req-1" in logged
+    assert "identity provider went away" in logged
+
+
+@pytest.mark.anyio
+async def test_a_request_id_cannot_forge_a_log_line(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.ERROR, logger="potpie.runtime.endpoint")
+    host = ReferenceHost.build(tmp_path)
+    host.endpoint._authenticator = _BrokenAuthenticator()
+
+    await host.post(
+        {
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": "evil\nERROR forged entry\r\u2028",
+        }
+    )
+    await host.post(
+        {
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": "Authorization\t: Bearer private-value",
+        }
+    )
+
+    forged, credential = [r.getMessage().split("\n", 1)[0] for r in caplog.records]
+    assert forged == (
+        "the daemon authenticator failed (request evil\\nERROR forged entry\\r\\u2028)"
+    )
+    assert credential.startswith("the daemon authenticator failed (request ")
+    assert "Authorization=***" in credential and "private-value" not in credential
+
+
 @pytest.mark.anyio
 async def test_a_contract_test_confirms_a_destructive_operation(
     tmp_path: Path,
@@ -304,7 +362,10 @@ class _Exploding:
 
 
 @pytest.mark.anyio
-async def test_an_unexpected_engine_failure_names_no_transport() -> None:
+async def test_an_unexpected_engine_failure_names_no_transport(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.ERROR, logger="potpie.runtime.local_engine")
     exploding = _Exploding()
     operations = ServiceEngineOperations(
         EngineServices(
@@ -333,3 +394,66 @@ async def test_an_unexpected_engine_failure_names_no_transport() -> None:
         assert outcome.error.code == ENGINE_OPERATION_FAILED
         assert outcome.error.message == "the engine operation failed"
         assert outcome.error.details == details
+    # The caller is told to inspect the logs, so the cause must be in them.
+    read_log, status_log = [r.getMessage() for r in caplog.records]
+    assert "RuntimeError: backend went away" in read_log
+    assert "RuntimeError: store went away" in status_log
+
+
+class _Raising:
+    def __init__(self, exc: Exception) -> None:
+        self._exc = exc
+
+    def read(self, request: Any) -> Any:
+        raise self._exc
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("exc", "code", "category", "details"),
+    [
+        # Stored data is broken: input cannot fix it, so not a validation error.
+        (
+            StoredRecordIntegrityError("stored claim has missing or foreign endpoints"),
+            "graph_integrity_error",
+            "dependency",
+            {},
+        ),
+        (
+            MutationBatchValidationError(
+                "ontology rejected the batch",
+                structured_issues=({"entity": "svc:a", "issue": "missing owner"},),
+            ),
+            "validation_error",
+            "domain",
+            {"issues": [{"entity": "svc:a", "issue": "missing owner"}]},
+        ),
+        (
+            GraphMutationVersionConflict(expected=3, current=4),
+            "graph_version_conflict",
+            "domain",
+            {"expected": 3, "current": 4},
+        ),
+    ],
+)
+async def test_engine_errors_keep_their_meaning(
+    exc: Exception, code: str, category: str, details: dict[str, Any]
+) -> None:
+    operations = ServiceEngineOperations(
+        EngineServices(
+            pots=None,
+            agent_context=None,
+            graph=_Raising(exc),
+            graph_workbench=None,
+            backend=None,
+            nudge=None,
+        )
+    )
+
+    outcome = await operations.read(
+        ContextIdentity("pot_shop"), ReadRequest(subgraph="core", view="v")
+    )
+
+    assert isinstance(outcome, Failure)
+    assert (outcome.error.code, outcome.error.category) == (code, category)
+    assert outcome.error.details == details

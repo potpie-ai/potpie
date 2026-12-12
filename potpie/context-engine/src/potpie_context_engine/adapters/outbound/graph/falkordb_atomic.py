@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
+import threading
+import weakref
 from copy import deepcopy
 from datetime import datetime, timezone
 
@@ -24,7 +27,7 @@ from potpie_context_engine.core.reconciliation import MutationResult, MutationSu
 from potpie_context_engine.core.reconciliation_validation import (
     validate_mutation_batch,
 )
-from redis.exceptions import WatchError
+from redis.exceptions import ResponseError, WatchError
 
 from potpie_context_engine.adapters.outbound.graph._mutation_execution import (
     _mutation_result_to_dict,
@@ -42,12 +45,44 @@ from potpie_context_engine.adapters.outbound.graph.cypher import (
     compact_entity_summary,
 )
 
-from .falkordb_connection import transaction_client, watch_attempts
+from .falkordb_connection import (
+    WATCH_ATTEMPTS,
+    WatchedReads,
+    transaction_client,
+    watch_attempts,
+    watch_backoff,
+    watch_contention,
+)
 from .falkordb_receipts import RECEIPT_COLUMNS, decode_receipt
-from .falkordb_revision import read_revision
+from .falkordb_revision import read_revision, revision_request
 
 _STATE = "PotpieRevision"
 _RECEIPT = "PotpieMutationReceipt"
+_PARAMETER = re.compile(r"\$(\w+)")
+
+
+class _PotLock:
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
+# Writers to one pot in this process take turns: racing would only make all
+# but one of them lose its WATCH and start over. Other processes still race.
+_POT_LOCKS: weakref.WeakValueDictionary[tuple[str, str], _PotLock] = (
+    weakref.WeakValueDictionary()
+)
+_POT_LOCKS_GUARD = threading.Lock()
+
+
+def _pot_lock(graph, pot_id: str) -> _PotLock:
+    with _POT_LOCKS_GUARD:
+        key = (graph.name, pot_id)
+        held = _POT_LOCKS.get(key)
+        if held is None:
+            held = _POT_LOCKS[key] = _PotLock()
+        return held
 
 
 def _rows(graph, response):
@@ -93,7 +128,7 @@ def reset_pot(graph, pot_id: str, *, mutation_id: str | None = None) -> dict:
         graph,
         MutationBatch(reset_pot=True),
         expected_pot_id=pot_id,
-        expected_version=current_version(graph, pot_id),
+        expected_version=None,
         provenance_context=ProvenanceContext(
             mutation_id=mutation_id or uuid.uuid4().hex
         ),
@@ -125,6 +160,71 @@ def lookup_execution(graph, plan, *, expected_pot_id, mutation_id):
     )
 
 
+def _entity_groups(plan, *, pot_id, provenance, definition):
+    """One parameter row per entity upsert, and the rows each statement writes.
+
+    Upserts that set the same labels share one ``UNWIND`` statement. A batch
+    that names a key twice keeps its statements in the batch's own order, so
+    the later upsert still wins.
+    """
+    prov = provenance.to_properties()
+    rows, groups = [], []
+    keys = [item.entity_key for item in plan.entity_upserts]
+    ordered = len(keys) != len(set(keys))
+    by_shape: dict = {}
+    for item in plan.entity_upserts:
+        if item.preserve_labels:
+            shape = None
+            row = {
+                "key": item.entity_key,
+                "props": _coerce_props_for_neo4j({**item.properties, **prov}),
+            }
+        else:
+            labels = coherent_entity_labels(
+                item.entity_key,
+                item.labels,
+                entity_types=definition.entity_types,
+            )
+            label_text = ":".join(sorted(set(labels)))
+            stale = sorted(set(definition.entity_types) - set(labels))
+            shape = (label_text, f"REMOVE e:{':'.join(stale)} " if stale else "")
+            raw = dict(item.properties)
+            authored_name = _clean_entity_text(raw.pop("name", None))
+            raw.update(prov)
+            raw["group_id"] = pot_id
+            raw["provenance_source_event"] = provenance.source_event_id
+            summary = compact_entity_summary(
+                raw.pop("summary", None),
+                raw.get("description"),
+                raw.get("title"),
+                authored_name,
+            )
+            description = _clean_entity_text(raw.pop("description", None)) or summary
+            row = {
+                "key": item.entity_key,
+                "props": _coerce_props_for_neo4j(raw),
+                "name": authored_name,
+                "summary": summary,
+                "description": description,
+            }
+        rows.append(row)
+        if ordered and groups and groups[-1][0] == shape:
+            groups[-1][1].append(row)
+        elif ordered or shape not in by_shape:
+            groups.append((shape, [row]))
+            by_shape[shape] = groups[-1][1]
+        else:
+            by_shape[shape].append(row)
+    return rows, groups
+
+
+def _authored(prop: str) -> str:
+    return (
+        f"e.{prop}=CASE WHEN row.{prop}<>'' THEN row.{prop} "
+        f"WHEN coalesce(e.{prop},'')='' THEN key ELSE e.{prop} END"
+    )
+
+
 def _compile(
     plan,
     *,
@@ -150,70 +250,42 @@ def _compile(
         f"OPTIONAL MATCH (prior:{_RECEIPT} {{pot_id:$pot,mutation_id:$mid}}) "
         "WITH v,prior WHERE v.version=$expected AND prior IS NULL"
     ]
-    counts = {"entities": 0, "edges": 0, "deletes": 0, "invalidations": 0}
-    prov = provenance.to_properties()
-    for i, item in enumerate(plan.entity_upserts):
-        key, props = f"ek{i}", f"ep{i}"
-        if item.preserve_labels:
-            params[key] = item.entity_key
-            params[props] = _coerce_props_for_neo4j({**item.properties, **prov})
+    # Journal capture reads the rows by upsert position; the query reads them
+    # grouped into one statement per label set.
+    params["entity_rows"], groups = _entity_groups(
+        plan, pot_id=pot_id, provenance=provenance, definition=definition
+    )
+    for i, (shape, rows) in enumerate(groups):
+        params[f"eg{i}"] = rows
+        if shape is None:
             clauses.append(
-                f"CALL {{ WITH v MATCH (e:Entity {{group_id:$pot,entity_key:${key}}}) "
-                f"SET e+=${props} RETURN count(e) AS ec{i} }}"
+                f"CALL {{ WITH v UNWIND $eg{i} AS row WITH row, row.key AS key "
+                "MATCH (e:Entity {group_id:$pot,entity_key:key}) "
+                f"SET e+=row.props RETURN count(e) AS ec{i} }}"
             )
-            counts["entities"] += 1
             continue
-        labels = coherent_entity_labels(
-            item.entity_key,
-            item.labels,
-            entity_types=definition.entity_types,
-        )
-        label_text = ":".join(sorted(set(labels)))
-        stale = sorted(set(definition.entity_types) - set(labels))
-        remove_text = f"REMOVE e:{':'.join(stale)} " if stale else ""
-        raw = dict(item.properties)
-        authored_name = _clean_entity_text(raw.pop("name", None))
-        raw.update(prov)
-        raw["group_id"] = pot_id
-        raw["provenance_source_event"] = provenance.source_event_id
-        summary = compact_entity_summary(
-            raw.pop("summary", None),
-            raw.get("description"),
-            raw.get("title"),
-            authored_name,
-        )
-        description = _clean_entity_text(raw.pop("description", None)) or summary
-        params[key], params[props] = item.entity_key, _coerce_props_for_neo4j(raw)
-        params[f"ean{i}"] = authored_name
-        params[f"eas{i}"] = summary
-        params[f"ead{i}"] = description
+        label_text, remove_text = shape
         clauses.append(
-            f"CALL {{ WITH v MERGE (e:Entity {{group_id:$pot,entity_key:${key}}}) "
-            f"ON CREATE SET e.created_at=timestamp() SET e+=${props} "
-            f"SET e.name=CASE WHEN $ean{i}<>'' THEN $ean{i} WHEN coalesce(e.name,'')='' THEN ${key} ELSE e.name END, "
-            f"e.summary=CASE WHEN $eas{i}<>'' THEN $eas{i} WHEN coalesce(e.summary,'')='' THEN ${key} ELSE e.summary END, "
-            f"e.description=CASE WHEN $ead{i}<>'' THEN $ead{i} WHEN coalesce(e.description,'')='' THEN ${key} ELSE e.description END "
+            f"CALL {{ WITH v UNWIND $eg{i} AS row WITH row, row.key AS key "
+            "MERGE (e:Entity {group_id:$pot,entity_key:key}) "
+            "ON CREATE SET e.created_at=timestamp() SET e+=row.props "
+            f"SET {_authored('name')}, {_authored('summary')}, "
+            f"{_authored('description')} "
             f"{remove_text}"
             f"SET e:{label_text} RETURN count(e) AS ec{i} }}"
         )
-        counts["entities"] += 1
     from .falkordb_claims import publication_clauses
 
     clauses.extend(publication_clauses())
-    counts.update(
-        edges=len(plan.edge_upserts),
-        deletes=len(plan.edge_deletes),
-        invalidations=len(plan.invalidations),
-    )
     result = complete_execution(
         MutationResult(
             True,
             mutation_id,
             MutationSummary(
-                counts["entities"],
-                counts["edges"],
-                counts["deletes"],
-                counts["invalidations"],
+                len(plan.entity_upserts),
+                len(plan.edge_upserts),
+                len(plan.edge_deletes),
+                len(plan.invalidations),
             ),
             downgrades=list(plan.ontology_downgrades),
         ),
@@ -225,7 +297,7 @@ def _compile(
     )
     params["payload"] = json.dumps(_mutation_result_to_dict(result), sort_keys=True)
     params["advance"] = int(batch_has_work(receipt_batch))
-    entity_expr = "+".join(f"ec{i}" for i in range(len(plan.entity_upserts))) or "0"
+    entity_expr = "+".join(f"ec{i}" for i in range(len(groups))) or "0"
     edge_expr = "$claim_edges"
     delete_expr = "$claim_deletes"
     invalid_expr = "$claim_invalidations"
@@ -246,6 +318,11 @@ def _compile(
     )
 
 
+def _queue_is_full(exc: ResponseError) -> bool:
+    """FalkorDB refused a query, without running it, because its queue is full."""
+    return "max pending queries" in str(exc).lower()
+
+
 def apply_atomic(
     graph,
     plan,
@@ -257,41 +334,67 @@ def apply_atomic(
     reconciliation_config=None,
     embedder=None,
 ):
+    """Apply ``plan`` to the pot at ``expected_version``, or at whichever
+    revision the pot is at when ``expected_version`` is None."""
     validate_prepared_execution(
         plan,
         pot_id=expected_pot_id,
         mutation_id=provenance_context.mutation_id,
         provenance=provenance_context,
     )
-    if embedder is not None:
-        # Receipts are immutable once committed, so a replay can return the
-        # stored result before paying for embeddings it will never write.
-        mutation_id = provenance_context.mutation_id
-        applied = read_revision(
-            graph, expected_pot_id, mutation_id=mutation_id
-        ).execution(mutation_id, mutation_batch_fingerprint(plan))
-        if applied is not None:
-            validate_execution_replay(applied, provenance=provenance_context)
-            return applied
-    from .falkordb_claims import embed_before_watch
+    # Claim vectors by card, so an attempt that lost its WATCH is not embedded
+    # again.
+    embeddings: dict = {}
+    held = _pot_lock(graph, expected_pot_id)
+    with held.lock:
+        queue_full: ResponseError | None = None
+        for attempt in range(WATCH_ATTEMPTS):
+            queue_full = None
+            try:
+                return _apply_watched(
+                    graph,
+                    plan,
+                    expected_pot_id=expected_pot_id,
+                    expected_version=expected_version,
+                    provenance_context=provenance_context,
+                    definition=definition,
+                    reconciliation_config=reconciliation_config,
+                    embedder=embedder,
+                    embeddings=embeddings,
+                )
+            except WatchError:
+                # Re-read authoritative receipt before deciding whether this
+                # writer lost a revision race or is replaying the concurrent
+                # winner.
+                pass
+            except ResponseError as exc:
+                if not _queue_is_full(exc):
+                    raise
+                queue_full = exc
+            # Writers in other processes back off for a random, growing time
+            # so they stop colliding with each other.
+            watch_backoff(attempt)
+    if queue_full is not None:
+        # The server was too busy every time; no other writer won.
+        raise queue_full
+    # A moved revision fails inside the bracket, so every attempt lost a race.
+    raise watch_contention("graph mutation")
 
-    embedder = embed_before_watch(embedder, plan)
-    for _ in watch_attempts("graph mutation"):
-        try:
-            return _apply_watched(
-                graph,
-                plan,
-                expected_pot_id=expected_pot_id,
-                expected_version=expected_version,
-                provenance_context=provenance_context,
-                definition=definition,
-                reconciliation_config=reconciliation_config,
-                embedder=embedder,
-            )
-        except WatchError:
-            # Re-read authoritative receipt before deciding whether this writer
-            # lost a revision race or is replaying the concurrent winner.
-            continue
+
+def _plan_reads(plan, pot_id):
+    """The reads an ordinary batch makes before it has read anything."""
+    if plan.reset_pot or plan.snapshot_import is not None:
+        return []
+    from .falkordb_claim_candidates import candidate_requests
+    from .falkordb_claims import endpoint_request
+    from .falkordb_inventory import touched_entities_request, unlabeled_key_requests
+
+    return [
+        touched_entities_request(plan, pot_id=pot_id),
+        *unlabeled_key_requests(plan),
+        *candidate_requests(plan, pot_id),
+        endpoint_request(plan, pot_id),
+    ]
 
 
 def _apply_watched(
@@ -304,6 +407,7 @@ def _apply_watched(
     definition,
     reconciliation_config,
     embedder,
+    embeddings,
 ):
     fingerprint = mutation_batch_fingerprint(plan)
     receipt_batch = plan
@@ -312,9 +416,17 @@ def _apply_watched(
 
     mutation_id = provenance_context.mutation_id
     pipe = transaction_client(graph).pipeline()
+    reads = WatchedReads(graph)
     try:
         pipe.watch(graph.name)
-        revision = read_revision(graph, expected_pot_id, pipe, mutation_id=mutation_id)
+        # The batch's first reads travel with the revision read.
+        reads.prefetch(
+            [
+                revision_request(expected_pot_id, mutation_id=mutation_id),
+                *_plan_reads(plan, expected_pot_id),
+            ]
+        )
+        revision = read_revision(graph, expected_pot_id, reads, mutation_id=mutation_id)
         current = revision.version if revision.version is not None else 0
         result = revision.execution(mutation_id, fingerprint)
         if result is not None:
@@ -326,7 +438,9 @@ def _apply_watched(
             raise GraphMutationVersionConflict(
                 expected=prepared.expected_version, current=current
             )
-        if int(current) != expected_version:
+        if expected_version is None:
+            expected_version = int(current)
+        elif int(current) != expected_version:
             raise GraphMutationVersionConflict(
                 expected=expected_version, current=int(current)
             )
@@ -345,9 +459,13 @@ def _apply_watched(
             # Bootstrap itself changed the watched key. Start a fresh bracket
             # before resolving candidates or publishing the first receipt.
             raise WatchError("native revision bootstrapped")
-        from .falkordb_journal import FalkorJournal, _state
+        from potpie_context_engine.core.graph_journal import decode_journal
 
-        state = _state(graph, expected_pot_id, pipe)
+        from .falkordb_journal import FalkorJournal, touched_record_requests
+
+        state = (
+            decode_journal(json.loads(revision.journal)) if revision.journal else None
+        )
         if plan.reset_pot or plan.snapshot_import is not None:
             from potpie_context_engine.core.graph_journal import JournalError
             from .falkordb_admin import compile_administration
@@ -358,7 +476,7 @@ def _apply_watched(
                 )
             query, params, result = compile_administration(
                 graph,
-                pipe,
+                reads,
                 plan,
                 pot_id=expected_pot_id,
                 expected=expected_version,
@@ -367,8 +485,10 @@ def _apply_watched(
         else:
             from .falkordb_inventory import prepare_entities, validate_final_aliases
 
+            # Validation can rewrite keys; this sends only reads that changed.
+            reads.prefetch(_plan_reads(plan, expected_pot_id))
             inventory = prepare_entities(
-                graph, pipe, plan, pot_id=expected_pot_id, mutation_id=mutation_id
+                graph, reads, plan, pot_id=expected_pot_id, mutation_id=mutation_id
             )
             provenance = _build_provenance(
                 plan,
@@ -381,7 +501,7 @@ def _apply_watched(
 
             original_claims, final_rows = prepare_native_claims(
                 graph,
-                pipe,
+                reads,
                 plan,
                 pot_id=expected_pot_id,
                 mutation_id=mutation_id,
@@ -404,13 +524,22 @@ def _apply_watched(
 
             encode_native_claims(
                 graph,
-                pipe,
+                reads,
                 plan,
                 params,
                 provenance,
                 embedder,
                 original_claims,
                 final_rows,
+                embeddings=embeddings,
+                # Journal capture reads these records next.
+                more_reads=(
+                    lambda writes: touched_record_requests(
+                        expected_pot_id, plan, writes
+                    )
+                )
+                if state is not None
+                else None,
             )
             from .falkordb_inventory import touched_claims
 
@@ -430,9 +559,10 @@ def _apply_watched(
                 provenance_context.event_occurred_at is None
             )
             if state is not None:
-                return FalkorJournal(graph, definition).apply(
+                return FalkorJournal(lambda _pot: graph, definition).apply(
                     plan,
                     pipe=pipe,
+                    reads=reads,
                     state=state,
                     params=params,
                     fingerprint=fingerprint,
@@ -440,6 +570,9 @@ def _apply_watched(
                     provenance_context=provenance_context,
                     receipt_batch=receipt_batch,
                 )
+            # Journal capture read more of ``params`` than the query binds.
+            used = set(_PARAMETER.findall(query))
+            params = {name: value for name, value in params.items() if name in used}
         pipe.multi()
         pipe.execute_command(
             "GRAPH.QUERY",
