@@ -102,7 +102,7 @@ class FalkorDBRepair(ClaimQueryAnalytics):
         raise AssertionError("unreachable repair preparation state")
 
     def _entity_rows(self, pot_id):
-        graph, after = self._graph_provider(), ""
+        graph, after = self._graph_provider(pot_id), ""
         while True:
             try:
                 rows = graph.ro_query(

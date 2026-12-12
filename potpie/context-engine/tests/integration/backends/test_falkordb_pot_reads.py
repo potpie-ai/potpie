@@ -1,0 +1,295 @@
+"""Reads of a pot that has its own FalkorDB graph, on Lite and on a server.
+
+A pot's own graph is read without a pot filter: the graph is the scope. These
+tests run the queries that differ from the one-graph-for-every-pot form on a
+real FalkorDB, through the backend as ``build_backend`` wires it.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from potpie_context_engine.adapters.outbound.graph.backends import build_backend
+from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
+    ensure_pot_indexes,
+    existing_indexes,
+)
+from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
+    shutdown_embedded_servers,
+)
+from potpie_context_engine.core.context_events import EventRef
+from potpie_context_engine.core.graph_mutations import EdgeUpsert, EntityUpsert
+from potpie_context_engine.core.ports.claim_query import (
+    AllowedSources,
+    ClaimQueryFilter,
+)
+from potpie_context_engine.core.reconciliation import MutationBatch
+from tests.graph_reliability import backend_factory
+
+pytestmark = pytest.mark.integration
+
+_VECTOR_INDEX = ("RELATIONSHIP", "RELATES_TO", "fact_embedding")
+
+
+class _Embedder:
+    """Three dimensions: one per word the facts below are told apart by."""
+
+    name, dimensions = "three", 3
+    _axes = ("cache", "queue", "database")
+
+    def embed(self, text):
+        vector = [1.0 if word in text else 0.0 for word in self._axes]
+        return tuple(vector) if any(vector) else (0.1, 0.1, 0.1)
+
+    def embed_many(self, texts):
+        return [self.embed(text) for text in texts]
+
+
+@pytest.fixture(params=("falkordb_lite", "falkordb"))
+def backend(request, tmp_path, monkeypatch):
+    backend_factory(request.param, tmp_path, monkeypatch)  # settings; may skip
+    built = build_backend(request.param, embedder=_Embedder())
+    try:
+        yield built
+    finally:
+        provider = built.graph_provider
+        for pot_id in provider.pot_ids():
+            provider(pot_id).delete()
+        if request.param == "falkordb_lite":
+            shutdown_embedded_servers()
+
+
+def _chain(pot_id: str, *keys: str, fact: str | None = None) -> MutationBatch:
+    """``keys[0] -> keys[1] -> ...`` as ``DEPENDS_ON`` claims of ``pot_id``."""
+    return MutationBatch(
+        event_ref=EventRef(
+            event_id=f"e-{pot_id}", source_system="agent", pot_id=pot_id
+        ),
+        summary="chain",
+        entity_upserts=[
+            EntityUpsert(entity_key=key, labels=("Service",)) for key in keys
+        ],
+        edge_upserts=[
+            EdgeUpsert(
+                edge_type="DEPENDS_ON",
+                from_entity_key=src,
+                to_entity_key=tgt,
+                properties={"fact": fact or f"{src} depends on {tgt}"},
+            )
+            for src, tgt in zip(keys, keys[1:])
+        ],
+    )
+
+
+def _pairs(rows) -> set[tuple[str, str]]:
+    return {(row.subject_key, row.object_key) for row in rows}
+
+
+def test_a_read_finds_only_its_own_pots_claims(backend) -> None:
+    backend.mutation.apply(
+        _chain("pot-a", "service:a1", "service:a2"), expected_pot_id="pot-a"
+    )
+    backend.mutation.apply(
+        _chain("pot-b", "service:b1", "service:b2", "service:b3"),
+        expected_pot_id="pot-b",
+    )
+    find = backend.claim_query.find_claims
+
+    in_a = find(ClaimQueryFilter(pot_id="pot-a"))
+    assert _pairs(in_a) == {("service:a1", "service:a2")}
+    # Rows still say which pot they belong to; only the queries stop filtering.
+    assert {row.pot_id for row in in_a} == {"pot-a"}
+    # Each kind of read the reader plans differently: by predicate, by subject,
+    # by object, and with a limit in the query.
+    by_predicate = ClaimQueryFilter(
+        pot_id="pot-b", predicate_in=("DEPENDS_ON",), limit=5
+    )
+    assert _pairs(find(by_predicate)) == {
+        ("service:b1", "service:b2"),
+        ("service:b2", "service:b3"),
+    }
+    by_subject = ClaimQueryFilter(pot_id="pot-b", subject_key_in=("service:b2",))
+    assert _pairs(find(by_subject)) == {("service:b2", "service:b3")}
+    by_object = ClaimQueryFilter(pot_id="pot-b", object_key_in=("service:b2",))
+    assert _pairs(find(by_object)) == {("service:b1", "service:b2")}
+    assert len(find(ClaimQueryFilter(pot_id="pot-b", limit=1))) == 1
+    assert backend.claim_query.entity_labels(
+        pot_id="pot-b", entity_keys=["service:b1", "service:a1"]
+    ).keys() == {"service:b1"}
+    assert backend.analytics.counts("pot-a")["claims"] == 1
+    assert backend.analytics.counts("pot-b")["claims"] == 2
+
+    # A key that exists only in the other pot finds nothing here.
+    assert find(ClaimQueryFilter(pot_id="pot-a", subject_key_in=("service:b1",))) == []
+    assert not backend.inspection.neighborhood(
+        pot_id="pot-a", entity_key="service:b1"
+    ).edges
+    assert not backend.inspection.path(
+        pot_id="pot-a", from_key="service:b1", to_key="service:b3"
+    ).edges
+
+
+def test_no_read_of_a_pot_nobody_wrote_creates_its_graph(backend) -> None:
+    backend.mutation.apply(
+        _chain("pot-a", "service:a1", "service:a2"), expected_pot_id="pot-a"
+    )
+    find = backend.claim_query.find_claims
+    new = "pot-new"
+
+    assert (
+        find(ClaimQueryFilter(pot_id=new, predicate_in=("DEPENDS_ON",), limit=5)) == []
+    )
+    assert find(ClaimQueryFilter(pot_id=new, subject_key_in=("service:a1",))) == []
+    # A ranked read first asks the graph for its vector index and its counts.
+    assert find(ClaimQueryFilter(pot_id=new, fact_query="cache", limit=5)) == []
+    assert (
+        backend.claim_query.entity_labels(pot_id=new, entity_keys=["service:a1"]) == {}
+    )
+    assert backend.analytics.freshness(new)["oldest"] is None
+    assert not backend.inspection.slice(
+        pot_id=new, filter_=ClaimQueryFilter(pot_id=new)
+    ).edges
+    assert not backend.inspection.path(
+        pot_id=new, from_key="service:a1", to_key="service:a2"
+    ).edges
+
+    assert backend.graph_provider.pot_ids() == ["pot-a"]
+
+
+@pytest.mark.parametrize("indexed", (False, True))
+def test_a_ranked_read_orders_a_pots_claims_with_or_without_a_vector_index(
+    backend, indexed
+) -> None:
+    pot = "pot-a"
+    for target in ("cache", "queue", "database"):
+        backend.mutation.apply(
+            _chain(
+                pot, "service:web", f"service:{target}", fact=f"web needs the {target}"
+            ),
+            expected_pot_id=pot,
+        )
+    graph = backend.graph_provider(pot)
+    if indexed:
+        # The search a pot gets once it is large enough for a vector index.
+        ensure_pot_indexes(graph, vector_dimensions=3, vector_min_facts=0)
+    # A pot this small has no vector index of its own accord.
+    assert (_VECTOR_INDEX in existing_indexes(graph)) is indexed
+
+    find = backend.claim_query.find_claims
+    ranked = find(ClaimQueryFilter(pot_id=pot, fact_query="the queue", limit=2))
+    assert ranked[0].object_key == "service:queue"
+    assert len(ranked) == 2
+    # Naming the subject ranks its claims exactly; a subject with none has none.
+    scoped = find(
+        ClaimQueryFilter(
+            pot_id=pot,
+            fact_query="the database",
+            subject_key_in=("service:web",),
+            limit=1,
+        )
+    )
+    assert [row.object_key for row in scoped] == ["service:database"]
+    assert (
+        find(
+            ClaimQueryFilter(
+                pot_id=pot,
+                fact_query="the database",
+                subject_key_in=("service:queue",),
+                limit=1,
+            )
+        )
+        == []
+    )
+
+
+def test_path_is_the_shortest_chain_of_live_claims(backend) -> None:
+    pot = "pot-a"
+    backend.mutation.apply(
+        _chain(pot, "service:a", "service:b", "service:c", "service:d"),
+        expected_pot_id=pot,
+    )
+    # A shortcut from a to c, stored against the direction of travel.
+    backend.mutation.apply(_chain(pot, "service:c", "service:a"), expected_pot_id=pot)
+
+    path = backend.inspection.path(pot_id=pot, from_key="service:a", to_key="service:d")
+
+    assert [(e.from_key, e.to_key) for e in path.edges] == [
+        ("service:c", "service:a"),
+        ("service:c", "service:d"),
+    ]
+    assert [node.key for node in path.nodes] == [
+        "service:a",
+        "service:c",
+        "service:d",
+    ]
+    # Too far for the depth allowed, and nothing at all to an unknown entity.
+    assert not backend.inspection.path(
+        pot_id=pot, from_key="service:a", to_key="service:d", max_depth=1
+    ).edges
+    assert not backend.inspection.path(
+        pot_id=pot, from_key="service:a", to_key="service:nowhere"
+    ).edges
+
+
+def test_neighborhood_honours_direction_predicates_and_limit(backend) -> None:
+    pot = "pot-a"
+    backend.mutation.apply(
+        _chain(pot, "service:up", "service:hub", "service:down"), expected_pot_id=pot
+    )
+    for index in range(4):
+        backend.mutation.apply(
+            _chain(pot, "service:hub", f"service:leaf{index}"), expected_pot_id=pot
+        )
+    around = backend.inspection.neighborhood
+
+    out = around(pot_id=pot, entity_key="service:hub", direction="out")
+    assert {(e.from_key, e.to_key) for e in out.edges} == {
+        ("service:hub", "service:down"),
+        *(("service:hub", f"service:leaf{i}") for i in range(4)),
+    }
+    into = around(pot_id=pot, entity_key="service:hub", direction="in")
+    assert {(e.from_key, e.to_key) for e in into.edges} == {
+        ("service:up", "service:hub")
+    }
+    assert not around(
+        pot_id=pot, entity_key="service:hub", predicates=("OWNED_BY",)
+    ).edges
+    limited = around(pot_id=pot, entity_key="service:hub", limit=2)
+    assert len(limited.edges) == 2
+    assert limited.truncated is True
+    # The whole pot as a slice: every claim, each endpoint once.
+    whole = backend.inspection.slice(pot_id=pot, filter_=ClaimQueryFilter(pot_id=pot))
+    assert len(whole.edges) == 6
+    assert len({node.key for node in whole.nodes}) == 7
+
+
+def test_a_slice_leaves_out_what_the_reader_may_not_see(backend) -> None:
+    pot = "pot-visible"
+    backend.mutation.apply(
+        _chain(pot, "service:a", "service:b", "service:c", "service:d"),
+        expected_pot_id=pot,
+    )
+    # The claim a -> b and the entity d are known only from a repository the
+    # reader is denied; c -> d goes with its hidden endpoint.
+    backend.graph_provider(pot).query(
+        "MATCH (:Entity {entity_key:'service:a'})-[r:RELATES_TO]->() "
+        "MATCH (d:Entity {entity_key:'service:d'}) "
+        "SET r.prov_repositories = ['org/repo/private'], "
+        "d.prov_repositories = ['org/repo/private']"
+    )
+    allowed = AllowedSources(
+        any_source=True, hidden_repositories=frozenset({"org/repo/private"})
+    )
+
+    seen = backend.inspection.slice(
+        pot_id=pot, filter_=ClaimQueryFilter(pot_id=pot), allowed=allowed
+    )
+
+    assert {node.key for node in seen.nodes} == {"service:a", "service:b", "service:c"}
+    assert {(edge.from_key, edge.to_key) for edge in seen.edges} == {
+        ("service:b", "service:c")
+    }
+    everything = backend.inspection.slice(
+        pot_id=pot, filter_=ClaimQueryFilter(pot_id=pot)
+    )
+    assert len(everything.nodes) == 4 and len(everything.edges) == 3
