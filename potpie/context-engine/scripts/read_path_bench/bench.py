@@ -324,9 +324,13 @@ def measure(
 
     if first <= budget_s * 3:
         tracemalloc.start()
-        run()
-        stats["peak_alloc_mb"] = round(tracemalloc.get_traced_memory()[1] / 2**20, 2)
-        tracemalloc.stop()
+        try:
+            run()
+            stats["peak_alloc_mb"] = round(
+                tracemalloc.get_traced_memory()[1] / 2**20, 2
+            )
+        finally:
+            tracemalloc.stop()
     return stats
 
 

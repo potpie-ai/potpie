@@ -19,10 +19,16 @@ Every script takes `--url` when your server listens elsewhere.
 ## Load a dataset
 
 Run every command from `potpie/context-engine`.
+The scripts need the FalkorDB client from the `local` extra, and NumPy, which no extra installs:
 
 ```sh
-uv run python scripts/read_path_bench/seed.py --size 100k --graph pp
+uv run --extra local --with numpy python scripts/read_path_bench/seed.py --size 100k --graph pp
 ```
+
+The commands below shorten this prefix to `uv run`; keep `--extra local --with numpy` when you run them.
+
+`seed.py` refuses to load into a graph that already holds any pot of the dataset, because a second load would duplicate every entity and multiply the claims.
+To load again, pick another `--graph`, or delete the old graphs first, for example with `redis-cli --scan --pattern 'pp:*' | xargs redis-cli del` for the per-pot layout.
 
 `--size` is `tiny`, `100k`, or `1m`.
 `dataset.py` defines the pots of each size.
@@ -46,13 +52,14 @@ uv run python scripts/read_path_bench/bench.py --size 100k --graph pp \
 
 `bench.py` runs each operation on the first pot of each size.
 For each operation it reports the median and 95th percentile latency, the round trips, the rows and bytes FalkorDB returned, the embedder calls, and the peak Python allocation.
+The bytes come from the server's total output counter, so they include replies to any other client of the server during the run. Run the benchmark on a server nothing else uses.
 The report ends with FalkorDB's memory and the peak resident memory of the benchmark process.
 
 | Flag | Effect |
 |---|---|
 | `--all-pots` | Opens every pot for writing first, so each graph has the engine's indexes before memory is read. Without it only the measured pots are opened. |
 | `--provision` | Runs `backend.provision()` first, as `potpie setup` does. An older revision creates the shared graph's vector index here. |
-| `--pots 200000,30000` | Limits the run to pots of these sizes. |
+| `--pots 30000,3000` | Limits the run to pots of these sizes, which must exist in the `--size` dataset. |
 | `--only <text>` | Runs the operations whose name contains the text. |
 | `--skip '<name>@<facts>'` | Leaves out one operation on pots of at least that many facts. Use the flag for reads that exhaust memory on an unpatched checkout. |
 | `--budget`, `--max-runs` | Seconds and repetitions spent on each operation. |
@@ -90,6 +97,10 @@ The script then times the read while a second process loads a new pot.
 ```sh
 uv run python scripts/read_path_bench/contention.py --graph pp
 ```
+
+Each run writes a new pot named `pot-writer-<random hex>`, so existing pots are never touched and several runs can share a server.
+The run deletes only that pot when it ends, also when the writer process fails or the run is interrupted.
+A run killed with `SIGKILL` cannot clean up; delete its `pot-writer-*` pot by hand.
 
 FalkorDB holds one lock per graph.
 With a graph per pot, a write to one pot leaves the readers of other pots alone.

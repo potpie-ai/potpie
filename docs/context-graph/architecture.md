@@ -386,10 +386,15 @@ DETACH DELETE n`. There is no cross-pot federation (an explicit anti-goal).
 FalkorDB also keeps **each pot in its own graph key**, `<graph name>:<pot id>`
 (`falkordb_pots.py`), so a write watches, scans and indexes only its own pot.
 A pot written by an engine that kept every pot in the one `<graph name>` graph
-is copied to its own graph the first time it is opened, and by `provision()`
-(`falkordb_adoption.py`); the shared graph is left in place.
+is copied to its own graph the first time it is opened, by a read or a write,
+and by `provision()` (`falkordb_adoption.py`); the shared graph is left in
+place. **Stop every older-engine writer before upgrading.** A write an older
+engine makes to the shared graph after a pot was copied stays behind there,
+and the pot's own graph never sees it. A copy that the shared graph keeps
+changing under fails after five attempts with `GraphSubstrateUnavailable`.
 
-A read opens only its pot's graph and creates nothing when the pot has none.
+A read opens only its pot's graph. Apart from that first copy, it creates
+nothing when the pot has no graph.
 Its Cypher names the filters the read sets, carries the result limit, and has
 no `group_id` filter, because the graph is the pot (`falkordb_claim_cypher.py`).
 A ranked read uses the pot's vector index when the pot has one and the read is

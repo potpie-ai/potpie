@@ -58,7 +58,25 @@ def _create_index(graph, statement: str) -> None:
             raise
 
 
+def pot_exists(db, base: str, layout: str, pot_id: str) -> bool:
+    """Whether the pot already holds data in this layout."""
+    name = graph_name(base, layout, pot_id)
+    if layout == "per-pot":
+        return bool(db.connection.exists(name))
+    if not db.connection.exists(name):
+        return False
+    rows = (
+        db.select_graph(name)
+        .ro_query(
+            "MATCH (v:PotpieRevision {pot_id: $pot}) RETURN count(v)", {"pot": pot_id}
+        )
+        .result_set
+    )
+    return bool(rows and rows[0][0])
+
+
 def seed_pot(db, base: str, layout: str, pot: dataset.Pot) -> int:
+    """Load one pot, which must not exist yet: loading twice duplicates it."""
     graph = db.select_graph(graph_name(base, layout, pot.pot_id))
     # The loader finds each claim's endpoints by key. A pot's own graph has
     # no use for an index on the pot id.
@@ -108,6 +126,17 @@ def main() -> int:
 
     db = FalkorDB.from_url(args.url, socket_timeout=dataset.SOCKET_TIMEOUT_S)
     pots = dataset.pots(args.size)
+    # A second load would duplicate every entity and multiply the claims, while
+    # the report would still count one load.
+    present = [
+        p.pot_id for p in pots if pot_exists(db, args.graph, args.layout, p.pot_id)
+    ]
+    if present:
+        raise SystemExit(
+            f"{len(present)} pots of this dataset already exist under {args.graph!r}, "
+            f"such as {present[0]!r}. Use another --graph, or delete the old one "
+            "first (see README.md)."
+        )
     started = time.monotonic()
     done = 0
     # A shared graph serialises its writers, so more workers only add queueing.

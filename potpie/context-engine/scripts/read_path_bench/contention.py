@@ -6,8 +6,11 @@ ingestion stalls all pots' reads. With a graph per pot the lock is per pot.
 
 The script times a read against ``--pot`` from ``--readers`` threads, first
 alone, then while a writer loads a fresh pot of ``--write-facts`` claims in
-batches from a second process, and reports both latency distributions. The written pot is deleted
-afterwards.
+batches from a second process, and reports both latency distributions.
+
+Each run writes a pot of its own, ``pot-writer-<random hex>``, so it never
+touches existing data and concurrent runs do not collide. The run deletes only
+that pot afterwards, also when the writer fails or the run is interrupted.
 
 Usage (from ``potpie/context-engine``)::
 
@@ -26,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -34,7 +38,9 @@ import bench  # noqa: E402
 import dataset  # noqa: E402
 import seed  # noqa: E402
 
-WRITER_POT = "pot-writer-0000"
+
+def new_writer_pot() -> str:
+    return f"pot-writer-{uuid.uuid4().hex[:12]}"
 
 
 def _percentile(values: list[float], share: float) -> float:
@@ -91,8 +97,8 @@ def read_phase(op, pot_id: str, readers: int, until) -> dict[str, object]:
     return _summary([value for mine in latencies for value in mine], failures, seconds)
 
 
-def drop_writer_pot(db, base: str, layout: str) -> None:
-    graph = db.select_graph(seed.graph_name(base, layout, WRITER_POT))
+def drop_writer_pot(db, base: str, layout: str, pot_id: str) -> None:
+    graph = db.select_graph(seed.graph_name(base, layout, pot_id))
     if layout == "per-pot":
         try:
             graph.delete()
@@ -103,7 +109,7 @@ def drop_writer_pot(db, base: str, layout: str) -> None:
         "MATCH (n:Entity {group_id: $gid}) DETACH DELETE n",
         "MATCH (v:PotpieRevision {pot_id: $gid}) DELETE v",
     ):
-        graph.query(cypher, params={"gid": WRITER_POT}, timeout=0)
+        graph.query(cypher, params={"gid": pot_id}, timeout=0)
 
 
 def main() -> int:
@@ -118,6 +124,7 @@ def main() -> int:
     parser.add_argument("--idle-seconds", type=float, default=5.0)
     parser.add_argument("--out", default=None)
     parser.add_argument("--write-only", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--writer-pot", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     from falkordb import FalkorDB
@@ -127,7 +134,7 @@ def main() -> int:
             FalkorDB.from_url(args.url, socket_timeout=dataset.SOCKET_TIMEOUT_S),
             args.graph,
             args.layout,
-            dataset.Pot(WRITER_POT, args.write_facts),
+            dataset.Pot(args.writer_pot, args.write_facts),
         )
         return 0
 
@@ -135,7 +142,10 @@ def main() -> int:
     backend, service, workbench, _ = bench.build(args.url, args.graph)
     op = bench.operations(backend, service, workbench)[args.op]
     db = FalkorDB.from_url(args.url, socket_timeout=dataset.SOCKET_TIMEOUT_S)
-    drop_writer_pot(db, args.graph, args.layout)
+    writer_pot = new_writer_pot()
+    if seed.pot_exists(db, args.graph, args.layout, writer_pot):
+        # Never write to, or delete, a pot this run did not create.
+        raise SystemExit(f"writer pot {writer_pot} already exists; run again")
     op(args.pot)
 
     deadline = time.perf_counter() + args.idle_seconds
@@ -152,16 +162,23 @@ def main() -> int:
             __file__,
             "--write-only",
             *("--url", args.url, "--graph", args.graph, "--layout", args.layout),
-            *("--write-facts", str(args.write_facts)),
+            *("--write-facts", str(args.write_facts), "--writer-pot", writer_pot),
         ]
     )
-    contended = read_phase(
-        op, args.pot, args.readers, lambda: writer.poll() is not None
-    )
-    write_seconds = time.perf_counter() - started
+    try:
+        contended = read_phase(
+            op, args.pot, args.readers, lambda: writer.poll() is not None
+        )
+        write_seconds = time.perf_counter() - started
+    finally:
+        # Stop a writer the run left running before deleting what it wrote,
+        # so the delete sees every batch, partial loads included.
+        if writer.poll() is None:
+            writer.terminate()
+        writer.wait()
+        drop_writer_pot(db, args.graph, args.layout, writer_pot)
     if writer.returncode:
         raise SystemExit(f"writer failed with {writer.returncode}")
-    drop_writer_pot(db, args.graph, args.layout)
 
     report = {
         "layout": args.layout,

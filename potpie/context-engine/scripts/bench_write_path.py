@@ -95,8 +95,19 @@ class _Workload:
 
     def __init__(self, args, seed):
         self.args, self.rng = args, random.Random(seed)
-        self.known = {pot: args.preload for pot in range(args.pots)}
+        # Keys an update may pick: the preloaded ones, then those this
+        # process's writes created, added only once the write landed.
+        self.written = {pot: [] for pot in range(args.pots)}
+        self._written = {pot: set() for pot in range(args.pots)}
         self.tag = f"{seed:x}"
+
+    def remember(self, pot, batch):
+        """Make a landed batch's new entities eligible for updates."""
+        for upsert in batch.entity_upserts:
+            key = upsert.entity_key
+            if not key.startswith("service:pre-") and key not in self._written[pot]:
+                self._written[pot].add(key)
+                self.written[pot].append(key)
 
     def batch(self, pot, entities=None, claims=None):
         from potpie_context_engine.core.graph_mutations import EdgeUpsert, EntityUpsert
@@ -105,10 +116,16 @@ class _Workload:
         entities = self.args.entities if entities is None else entities
         claims = self.args.claims if claims is None else claims
         keys = []
+        written = self.written[pot]
+        known = self.args.preload + len(written)
         for _ in range(entities):
-            known = self.known[pot]
             if known and self.rng.random() < self.args.update_ratio:
-                keys.append(f"service:pre-{self.rng.randrange(known)}")
+                pick = self.rng.randrange(known)
+                keys.append(
+                    f"service:pre-{pick}"
+                    if pick < self.args.preload
+                    else written[pick - self.args.preload]
+                )
             else:
                 keys.append(f"service:{self.tag}-{uuid.uuid4().hex[:12]}")
         keys = list(dict.fromkeys(keys))
@@ -204,7 +221,9 @@ def _worker(args, namespace, worker, writers, writes, queue):
             except Exception as exc:  # noqa: BLE001 - every failure is a result
                 errors[f"{type(exc).__name__}: {str(exc)[:80]}"] += 1
             else:
-                latencies.append(time.perf_counter() - started)
+                # Wall-clock completion time orders samples across processes.
+                latencies.append((time.time(), time.perf_counter() - started))
+                workload.remember(index, batch)
 
     async def main():
         asyncio.get_running_loop().set_default_executor(
@@ -249,6 +268,40 @@ def _drop(url, namespace):
         client.delete(key)
 
 
+def _collect(workers, queue, args, namespace):
+    """Each worker's result, or exit when a worker died without one."""
+    from queue import Empty
+
+    parts = []
+    while len(parts) < len(workers):
+        try:
+            parts.append(queue.get(timeout=1))
+            continue
+        except Empty:
+            pass
+        # A worker that exits flushes its result first, so once every worker
+        # has exited, an empty queue means a result will never arrive.
+        failed = [p.exitcode for p in workers if p.exitcode not in (None, 0)]
+        if not failed and all(p.exitcode is not None for p in workers):
+            # A worker may have exited after the wait above gave up.
+            try:
+                while len(parts) < len(workers):
+                    parts.append(queue.get(timeout=1))
+            except Empty:
+                pass
+            if len(parts) == len(workers):
+                break
+        if failed or all(p.exitcode is not None for p in workers):
+            for process in workers:
+                if process.is_alive():
+                    process.terminate()
+                process.join()
+            if not args.keep:
+                _drop(args.url, namespace)
+            raise SystemExit(f"a benchmark worker exited without a result: {failed}")
+    return parts
+
+
 def _percentile(values, fraction):
     return values[min(len(values) - 1, int(len(values) * fraction))] * 1000
 
@@ -263,23 +316,28 @@ def run(args):
     queue = multiprocessing.get_context("spawn").Queue()
     share = [args.writes // args.processes] * args.processes
     share[0] += args.writes - sum(share)
-    writers = max(1, args.writers // args.processes)
+    # Spread the writers so the processes run exactly --writers between them.
+    writers = [
+        args.writers // args.processes + (i < args.writers % args.processes)
+        for i in range(args.processes)
+    ]
     workers = [
         multiprocessing.get_context("spawn").Process(
-            target=_worker, args=(args, namespace, i, writers, share[i], queue)
+            target=_worker, args=(args, namespace, i, writers[i], share[i], queue)
         )
         for i in range(args.processes)
     ]
     started = time.perf_counter()
     for process in workers:
         process.start()
-    parts = [queue.get() for _ in workers]
+    parts = _collect(workers, queue, args, namespace)
     elapsed = time.perf_counter() - started
     for process in workers:
         process.join()
     after = _server(args.url)
-    latencies = sorted(value for part in parts for value in part["latencies"])
-    in_order = [value for part in parts for value in part["latencies"]]
+    timed = sorted(sample for part in parts for sample in part["latencies"])
+    latencies = sorted(latency for _, latency in timed)
+    in_order = [latency for _, latency in timed]
     errors = Counter()
     for part in parts:
         errors.update(part["errors"])
@@ -342,6 +400,8 @@ def run(args):
 
 def main(argv=None):
     args = _parse(argv)
+    if not 1 <= args.processes <= args.writers:
+        raise SystemExit("--processes must be between 1 and --writers")
     if args.engine_src:
         args.engine_src = str(Path(args.engine_src).resolve())
     else:
