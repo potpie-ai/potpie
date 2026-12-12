@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -228,17 +229,129 @@ def test_export_refuses_existing_destination_before_the_engine_call(
     assert snapshot.export_calls == []
 
 
-def test_overwrite_replaces_existing_folder(tmp_path: Path) -> None:
+def test_overwrite_replaces_an_earlier_snapshot_folder(tmp_path: Path) -> None:
+    destination = tmp_path / "backup"
+    stale = _payload()
+    stale["claims"] = []
+    _detail(_invoke(_Snapshot(stale), ["export", str(destination)]))
     snapshot = _Snapshot(_payload())
+
+    _detail(_invoke(snapshot, ["export", str(destination), "--overwrite"]))
+
+    assert json.loads((destination / "claims.json").read_text()) == _payload()["claims"]
+    assert not list(tmp_path.glob(".backup*"))
+
+
+def test_overwrite_fills_an_empty_folder(tmp_path: Path) -> None:
     destination = tmp_path / "backup"
     destination.mkdir()
-    (destination / "stale.txt").write_text("stale", encoding="utf-8")
+
+    _detail(_invoke(_Snapshot(_payload()), ["export", str(destination), "--overwrite"]))
+
+    assert (destination / "manifest.json").is_file()
+
+
+def _snapshot_folder_plus(tmp_path: Path, extra: str) -> Path:
+    destination = tmp_path / "backup"
+    _detail(_invoke(_Snapshot(_payload()), ["export", str(destination)]))
+    (destination / extra).write_text("keep", encoding="utf-8")
+    return destination
+
+
+@pytest.mark.parametrize(
+    "layout",
+    ["unrelated-files", "non-snapshot-manifest", "snapshot-plus-foreign-file"],
+)
+def test_overwrite_refuses_a_folder_that_is_not_a_snapshot(
+    tmp_path: Path, layout: str
+) -> None:
+    if layout == "snapshot-plus-foreign-file":
+        destination = _snapshot_folder_plus(tmp_path, "notes.txt")
+        keep = destination / "notes.txt"
+    else:
+        destination = tmp_path / "backups"
+        destination.mkdir()
+        keep = destination / (
+            "manifest.json" if layout == "non-snapshot-manifest" else "db.dump"
+        )
+        keep.write_text('{"format_version": "1"}', encoding="utf-8")
+    before = keep.read_text(encoding="utf-8")
+    snapshot = _Snapshot(_payload())
 
     result = _invoke(snapshot, ["export", str(destination), "--overwrite"])
 
-    _detail(result)
-    assert not (destination / "stale.txt").exists()
-    assert (destination / "manifest.json").is_file()
+    assert result.exit_code == _common.EXIT_VALIDATION, result.output
+    assert json.loads(result.output)["error"]["code"] == "validation_error"
+    assert keep.read_text(encoding="utf-8") == before
+    assert snapshot.export_calls == []
+
+
+@pytest.mark.parametrize("target", ["cwd", "parent", "home"])
+def test_overwrite_refuses_cwd_its_ancestors_and_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    # Each target is an otherwise valid empty folder, so only the location
+    # rule can refuse it.
+    home = tmp_path / "home"
+    work = home / "repo"
+    work.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(work)
+    raw = {"cwd": ".", "parent": "..", "home": "~"}[target]
+    if target == "home":
+        monkeypatch.chdir(tmp_path)
+        work.rmdir()
+    snapshot = _Snapshot(_payload())
+
+    result = _invoke(snapshot, ["export", raw, "--overwrite"])
+
+    assert result.exit_code == _common.EXIT_VALIDATION, result.output
+    assert "refusing to replace" in json.loads(result.output)["error"]["message"]
+    assert home.is_dir()
+    assert snapshot.export_calls == []
+
+
+def test_overwrite_checks_snapshot_contents_and_manifest_fields(tmp_path: Path) -> None:
+    payload = {
+        **_payload(),
+        "resources": {"format_version": "1", "files": {"guide/intro/0000.txt": "x"}},
+    }
+    folder = tmp_path / "backup"
+    write_snapshot(str(folder), payload)
+    write_snapshot(str(folder), payload, overwrite=True)
+
+    stray = folder / "resources" / "guide" / "notes.txt"
+    stray.write_text("keep", encoding="utf-8")
+    with pytest.raises(ValueError, match="resources/guide/notes.txt"):
+        write_snapshot(str(folder), payload, overwrite=True)
+    assert stray.read_text(encoding="utf-8") == "keep"
+    stray.unlink()
+
+    (folder / "README.md").unlink()
+    hidden = folder / "README.md" / "private.txt"
+    hidden.parent.mkdir()
+    hidden.write_text("keep", encoding="utf-8")
+    with pytest.raises(ValueError, match="README.md"):
+        write_snapshot(str(folder), payload, overwrite=True)
+    assert hidden.read_text(encoding="utf-8") == "keep"
+    shutil.rmtree(hidden.parent)
+
+    clean = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    for field, value in [
+        ("entities", []),
+        ("entities", "resources"),
+        ("claims", "resources"),
+    ]:
+        manifest = {**clean, field: value}
+        (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        with pytest.raises(ValueError, match="not a valid Potpie snapshot manifest"):
+            write_snapshot(str(folder), payload, overwrite=True)
+        assert (folder / "resources" / "guide" / "intro" / "0000.txt").is_file()
+
+
+def test_write_snapshot_refuses_the_filesystem_root() -> None:
+    with pytest.raises(ValueError, match="refusing to replace"):
+        write_snapshot("/", _payload(), overwrite=True)
 
 
 @pytest.mark.parametrize(
@@ -661,7 +774,7 @@ def test_cli_restores_same_snapshot_after_reset_with_fresh_identity(
         runner.invoke(graph.graph_app, ["import", str(folder), "--yes", *flags])
     )
     assert imported["claims"] == exported["claims"] > 0
-    reset = runner.invoke(pots.pot_app, ["reset", "--confirm"])
+    reset = runner.invoke(pots.pot_app, ["reset", "target", "--confirm"])
     assert reset.exit_code == 0, reset.output
     empty = _detail(
         runner.invoke(graph.graph_app, ["export", str(tmp_path / "empty"), *flags])

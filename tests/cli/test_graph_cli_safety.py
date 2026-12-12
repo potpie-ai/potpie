@@ -197,6 +197,38 @@ def test_graph_destructive_commands_require_yes_in_json_mode(
         assert backend.analytics.calls == []
 
 
+@pytest.mark.parametrize("blank", ["", "   "])
+@pytest.mark.parametrize(
+    ("args", "backend_factory"),
+    [
+        (["repair", "--entity-summaries", "--yes"], _Backend),
+        (["import", "snapshot.json", "--yes"], _SnapshotBackend),
+    ],
+)
+def test_graph_destructive_commands_refuse_a_blank_pot(
+    args: list[str],
+    backend_factory: type[_Backend],
+    blank: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``--pot "$POT"`` with ``$POT`` unset must not reach the active pot."""
+    monkeypatch.chdir(tmp_path)
+    _write_snapshot_file(tmp_path / "snapshot.json")
+    _common.set_json(True)
+    backend = backend_factory()
+    _common.set_runtime(_Host(_Graph(), backend=backend))
+
+    result = CliRunner().invoke(graph.graph_app, [*args, "--pot", blank])
+
+    assert result.exit_code == _common.EXIT_VALIDATION, result.output
+    assert json.loads(result.output)["error"]["code"] == "validation_error"
+    if isinstance(backend, _SnapshotBackend):
+        assert backend.snapshot.import_calls == []
+    else:
+        assert backend.analytics.calls == []
+
+
 def test_graph_import_yes_dispatches_without_prompt(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

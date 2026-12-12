@@ -259,7 +259,7 @@ potpie pot info
 potpie pot create <name> [--repo .] [--use] [--no-default]
 potpie pot use    <ref> [--also-default-for-current-repo]
 potpie pot rename <ref> <new-name>
-potpie pot reset  [<ref>] [--confirm]
+potpie pot reset  <ref> [--confirm]
 potpie pot archive <ref> [--confirm]
 potpie pot grant  <ref> <actor-id> [--role reader|writer|admin]   # managed host only
 potpie pot revoke <ref> <actor-id>                               # managed host only
@@ -896,7 +896,10 @@ potpie graph repair [--semantic-index] [--entity-summaries] [--entity-labels] [-
   writes and reads the files; the engine exchanges the snapshot as data through
   version 2 of `export_snapshot`/`import_snapshot` and never opens a caller's
   path. Requests for older operation versions are refused. Export stages next to
-  the destination and refuses an existing one without `--overwrite`.
+  the destination and refuses an existing one without `--overwrite`. Even with
+  `--overwrite` it replaces a folder only when the folder is empty or holds
+  just a version-2 snapshot, and never the current directory, a folder that
+  contains it, the home directory, or the filesystem root.
   - Import validates the whole snapshot first and needs `--yes` outside a
     terminal. It merges into the target pot, skips identical records and fails
     on conflicting content instead of overwriting, so use a new pot for a clean
