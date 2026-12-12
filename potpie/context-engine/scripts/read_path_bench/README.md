@@ -25,8 +25,6 @@ The scripts need the FalkorDB client from the `local` extra, and NumPy, which no
 uv run --extra local --with numpy python scripts/read_path_bench/seed.py --size 100k --graph pp
 ```
 
-The commands below shorten this prefix to `uv run`; keep `--extra local --with numpy` when you run them.
-
 `seed.py` refuses to load into a graph that already holds any pot of the dataset, because a second load would duplicate every entity and multiply the claims.
 To load again, pick another `--graph`, or delete the old graphs first, for example with `redis-cli --scan --pattern 'pp:*' | xargs redis-cli del` for the per-pot layout.
 
@@ -46,7 +44,7 @@ Load one layout at a time on a machine with less than 16 GB.
 ## Time the reads
 
 ```sh
-uv run python scripts/read_path_bench/bench.py --size 100k --graph pp \
+uv run --extra local --with numpy python scripts/read_path_bench/bench.py --size 100k --graph pp \
 	--all-pots --label patched --out patched-100k.json
 ```
 
@@ -70,10 +68,10 @@ A revision from before the graph per pot reads every pot from one graph.
 Seed that layout, then point `PYTHONPATH` at the revision's `src` directory:
 
 ```sh
-uv run python scripts/read_path_bench/seed.py --size 100k --layout shared --graph bench
+uv run --extra local --with numpy python scripts/read_path_bench/seed.py --size 100k --layout shared --graph bench
 git worktree add ../../../potpie-old <revision>
 PYTHONPATH=../../../potpie-old/potpie/context-engine/src \
-	uv run python scripts/read_path_bench/bench.py --size 100k --layout shared \
+	uv run --extra local --with numpy python scripts/read_path_bench/bench.py --size 100k --layout shared \
 	--graph bench --provision --label old --out old-100k.json
 ```
 
@@ -85,7 +83,7 @@ The current engine would otherwise copy each pot out of the shared graph on firs
 `profile_plans.py` runs `GRAPH.PROFILE` on the queries behind the reads and prints each plan with its row counts:
 
 ```sh
-uv run python scripts/read_path_bench/profile_plans.py --graph pp --pot 30000 --only "claims by"
+uv run --extra local --with numpy python scripts/read_path_bench/profile_plans.py --graph pp --pot 30000 --only "claims by"
 ```
 
 ## Measure what a write costs readers of another pot
@@ -95,7 +93,7 @@ The script first times the read alone.
 The script then times the read while a second process loads a new pot.
 
 ```sh
-uv run python scripts/read_path_bench/contention.py --graph pp
+uv run --extra local --with numpy python scripts/read_path_bench/contention.py --graph pp
 ```
 
 Each run writes a new pot named `pot-writer-<random hex>`, so existing pots are never touched and several runs can share a server.
