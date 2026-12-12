@@ -499,30 +499,42 @@ def describe_calls(monkeypatch) -> list[tuple[str | None, str]]:
     return calls
 
 
+@pytest.mark.parametrize(
+    "selection",
+    [("--pot", "managed:api"), ("--host", "managed", "--pot", "api")],
+)
 def test_graph_describe_reaches_the_host_its_pot_names(
-    registry, describe_calls
+    registry, describe_calls, monkeypatch, selection
 ) -> None:
-    result = _run(
-        "--json",
-        "graph",
-        "describe",
-        "debugging",
-        "--view",
-        "prior_occurrences",
-        "--examples",
-        "--pot",
-        "managed:api",
-    )
+    def no_local_runtime() -> Any:
+        raise AssertionError("a managed pot needs no local runtime")
+
+    from potpie.cli.commands import graph
+
+    for module in (_common, graph):
+        monkeypatch.setattr(module, "get_root_runtime", no_local_runtime)
+    host_flag = list(selection[:2]) if selection[0] == "--host" else []
+    pot_flag = list(selection[-2:])
+    argv = [*host_flag, "--json", "graph", "describe", "debugging"]
+
+    result = _run(*argv, "--view", "prior_occurrences", "--examples", *pot_flag)
 
     assert result.exit_code == 0, result.output
     assert describe_calls == [("managed:pot_m2", "managed")]
     payload = json.loads(result.output)
-    # Follow-ups carry the resolved id and keep the host, so they reach the
-    # pot that was described rather than a same-named local one.
+    # Follow-ups carry the resolved id and name the host, so a later run
+    # without `--host` reaches the pot that was described.
     assert "--pot managed:pot_m2" in payload["recommended_next_action"]
     examples = payload["result"]["view"]["examples"]
     assert examples
     assert all(row["command"].endswith("--pot managed:pot_m2") for row in examples)
+
+    host_registry.reset_for_tests()
+    without_view = _run(*argv, *pot_flag)
+
+    assert without_view.exit_code == 0, without_view.output
+    recommended = json.loads(without_view.output)["recommended_next_action"]
+    assert "--pot managed:pot_m2" in recommended
 
 
 def test_graph_describe_refuses_an_unknown_pot(registry, describe_calls) -> None:
