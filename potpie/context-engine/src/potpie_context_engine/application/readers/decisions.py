@@ -18,8 +18,10 @@ from potpie_context_engine.application.readers._common import (
     claim_corroboration,
     claim_payload,
     claim_semantic_similarity,
-    coverage_status_from_count,
+    best_similarity,
+    coverage_status_for,
     dedupe_claim_rows,
+    keep_relevant_rows,
     rank_candidates,
     row_in_anchor_set,
     scoped_entity_keys,
@@ -49,6 +51,8 @@ class DecisionsReader:
             include_anchor_entity_key=True,
         )
         rows = self._rows(req, anchor_keys=anchor_keys)
+        best = best_similarity(rows)
+        rows = keep_relevant_rows(rows, req)
         details_by_key = entity_details(
             self.claim_query,
             pot_id=req.pot_id,
@@ -79,10 +83,13 @@ class DecisionsReader:
         return ReadResponse(
             family=self.family,
             items=tuple(ranked),
-            coverage_status=coverage_status_from_count(
-                found=len(ranked), requested=req.max_items
+            coverage_status=coverage_status_for(
+                items=ranked,
+                req=req,
+                match_mode=getattr(self.claim_query, "match_mode", None),
             ),
             meta={
+                "best_similarity": best,
                 "ranking_omitted": max(0, len(candidates) - len(ranked)),
                 "candidate_pool_unit": "claims",
                 "anchor_keys": list(anchor_keys),

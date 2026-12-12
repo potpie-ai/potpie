@@ -375,6 +375,125 @@ def relative_relevance_floor(
     return max(best * fraction, minimum)
 
 
+def keep_relevant_rows(rows: list[ClaimRow], req: ReadRequest) -> list[ClaimRow]:
+    """Drop rows a query read only fetched because they were nearest.
+
+    A vector query returns its k nearest rows however far away they are.
+    With a query, a scored row stays only at or above the caller's
+    ``query_threshold`` or, without one, :func:`relative_relevance_floor`. An
+    unscored row (a neighbour fetched to explain a match, such as a bug's fix)
+    stays only while it connects, directly or through other kept rows, to a
+    scored row that stayed. Order is preserved.
+    """
+    if not (req.query and req.query.strip()):
+        return rows
+    floor = (
+        req.query_threshold
+        if req.query_threshold is not None
+        else relative_relevance_floor(rows)
+    )
+    if not any(claim_semantic_similarity(row) is not None for row in rows):
+        return rows
+    keep = [
+        (similarity := claim_semantic_similarity(row)) is not None
+        and similarity >= floor
+        for row in rows
+    ]
+    reached = {
+        key
+        for row, kept in zip(rows, keep)
+        if kept
+        for key in (row.subject_key, row.object_key)
+    }
+    changed = True
+    while changed:
+        changed = False
+        for index, row in enumerate(rows):
+            if keep[index] or claim_semantic_similarity(row) is not None:
+                continue
+            if row.subject_key in reached or row.object_key in reached:
+                keep[index] = True
+                reached.update((row.subject_key, row.object_key))
+                changed = True
+    return [row for row, kept in zip(rows, keep) if kept]
+
+
+def best_similarity(rows: Iterable[ClaimRow]) -> float | None:
+    """The highest query similarity in a pool, or ``None`` when none was scored."""
+    scores = [
+        similarity
+        for row in rows
+        if (similarity := claim_semantic_similarity(row)) is not None
+    ]
+    return max(scores) if scores else None
+
+
+def coverage_status_for(
+    *,
+    items: Iterable[RankedItem],
+    req: ReadRequest,
+    match_mode: str | None = None,
+) -> str:
+    """Coverage label for a reader's final items.
+
+    Without a query this is :func:`coverage_status_from_count`. With one,
+    rows have already been cut to the relevant ones, so page fill says
+    nothing: one exact match is the answer, and twelve rows near nothing are
+    not. It is ``complete`` when a kept row matched the query by similarity
+    (at the caller's ``query_threshold``, if set), ``sparse`` when rows came
+    back but none was measured as a match.
+
+    When the store scored by word overlap (``match_mode == "lexical"``), a
+    match must also share a content word with the query: sharing only "the"
+    earns a score but answers nothing.
+    """
+    found = list(items)
+    if not (req.query and req.query.strip()):
+        return coverage_status_from_count(found=len(found), requested=req.max_items)
+    if not found:
+        return "empty"
+    floor = (
+        req.query_threshold
+        if req.query_threshold is not None
+        else RELEVANCE_FLOOR_MINIMUM
+    )
+    query_words = _content_words(req.query) if match_mode == "lexical" else set()
+    matched = any(
+        item.candidate.semantic_similarity is not None
+        and item.candidate.semantic_similarity >= floor
+        and (
+            not query_words
+            or query_words & _content_words(str(item.candidate.payload.get("fact")))
+        )
+        for item in found
+    )
+    return "complete" if matched else "sparse"
+
+
+# Closed-class words that carry no topic, the same set the resource index
+# leaves out of its search terms.
+_FILLER_WORDS = frozenset(
+    """
+    a an the this that these those
+    i we you he she it they them us me my our your its their
+    is am are was were be been being do does did doing done
+    have has had having will would shall should can could may might must
+    of in on at to from by for with without into onto over under about as
+    and or but if then than so because while during before after
+    what when where which who whom whose why how
+    there here any some each every
+    """.split()
+)
+
+
+def _content_words(text: str) -> set[str]:
+    return {
+        word
+        for word in re.findall(r"\w+", text.casefold())
+        if word not in _FILLER_WORDS
+    }
+
+
 def row_matches_query(
     row: ClaimRow,
     query: str | None,
@@ -537,9 +656,12 @@ __all__ = [
     "claim_payload",
     "claim_semantic_similarity",
     "code_scope_conflicts",
+    "best_similarity",
+    "coverage_status_for",
     "coverage_status_from_count",
     "dedupe_claim_rows",
     "graph_read_scope",
+    "keep_relevant_rows",
     "make_task_context",
     "rank_candidates",
     "relative_relevance_floor",

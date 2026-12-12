@@ -33,7 +33,8 @@ from potpie_context_engine.application.readers._common import (
     claim_environment,
     claim_payload,
     claim_semantic_similarity,
-    coverage_status_from_count,
+    best_similarity,
+    coverage_status_for,
     dedupe_claim_rows,
     rank_candidates,
     service_anchor_keys,
@@ -91,6 +92,9 @@ class InfraTopologyReader:
             environment_filter=environment_filter,
             include_unqualified_environment=include_unqualified_environment,
         )
+        # A topology read walks the graph: a query reorders what the walk
+        # found but never prunes it, so no relevance cut applies here.
+        best = best_similarity(rows)
         endpoint_details = entity_details(
             self.claim_query,
             pot_id=req.pot_id,
@@ -136,10 +140,13 @@ class InfraTopologyReader:
         return ReadResponse(
             family=self.family,
             items=tuple(ranked),
-            coverage_status=coverage_status_from_count(
-                found=len(ranked), requested=req.max_items
+            coverage_status=coverage_status_for(
+                items=ranked,
+                req=req,
+                match_mode=getattr(self.claim_query, "match_mode", None),
             ),
             meta={
+                "best_similarity": best,
                 "ranking_omitted": max(0, len(candidates) - len(ranked)),
                 "candidate_pool_unit": "claims",
                 "anchor_keys": list(anchor_keys),

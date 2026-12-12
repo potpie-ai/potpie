@@ -517,3 +517,13 @@ def test_passage_limit_reports_known_omissions_in_passage_units():
     assert len(result.items) == 1 and len(index.calls) == 1
     assert result.meta["candidate_pool_unit"] == "passages"
     assert result.meta["ranking_omitted"] == 2
+
+
+def test_index_counts_only_the_content_terms_it_searched(tmp_path):
+    index = SqliteFtsResourceIndex(home=tmp_path)
+    manifest, chunks = build_conformance_document(pot_id="p", doc="d")
+    index.index_document(pot_id=manifest.pot_id, manifest=manifest, chunks=chunks)
+    padded = index.search(pot_id="p", query="the ERR_QUOTA_EXCEEDED")
+    two = index.search(pot_id="p", query="ERR_QUOTA_EXCEEDED quota")
+    # A stopword must not turn a one-word query into a two-word one.
+    assert (padded.query_terms, two.query_terms) == (1, 2)

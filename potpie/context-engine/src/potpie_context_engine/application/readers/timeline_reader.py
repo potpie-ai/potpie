@@ -431,20 +431,7 @@ def _payload_from_row(row: ClaimRow) -> dict[str, Any]:
 
 
 def _with_freshness(req: ReadRequest, preference: str) -> ReadRequest:
-    return ReadRequest(
-        pot_id=req.pot_id,
-        scope=req.scope,
-        query=req.query,
-        intent=req.intent,
-        as_of=req.as_of,
-        since=req.since,
-        until=req.until,
-        max_items=req.max_items,
-        freshness_preference=preference,
-        include_invalidated=req.include_invalidated,
-        source_refs=req.source_refs,
-        query_threshold=req.query_threshold,
-    )
+    return dataclasses.replace(req, freshness_preference=preference)
 
 
 def _filter_window(
@@ -456,15 +443,15 @@ def _filter_window(
     out: list[ClaimRow] = []
     for row in rows:
         event_time = _event_datetime(row)
-        if window_after is not None and (
-            event_time is None or event_time < window_after
+        # An undated event cannot be placed inside any window, whichever end
+        # of it the caller set.
+        if (window_after is not None or window_before is not None) and (
+            event_time is None
         ):
             continue
-        if (
-            window_before is not None
-            and event_time is not None
-            and event_time > window_before
-        ):
+        if window_after is not None and event_time < window_after:
+            continue
+        if window_before is not None and event_time > window_before:
             continue
         if event_time is not None and event_time != row.valid_at:
             row = dataclasses.replace(row, valid_at=event_time)

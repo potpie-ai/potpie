@@ -1000,13 +1000,14 @@ class SqliteFtsResourceIndex:
             # same corpus return the same order.
             key=lambda item: (-item[1][0], item[0]),
         )[:limit]
+        terms = query_terms(query)
         hits = self._hydrate(
             conn,
             ordered=ordered,
             lexical=lexical,
             semantic=semantic,
             caps=caps,
-            terms=query_terms(query),
+            terms=terms,
         )
         return IndexSearchResult(
             profile=self.profile,
@@ -1014,6 +1015,7 @@ class SqliteFtsResourceIndex:
             hits=hits,
             lexical_candidates=len(lexical),
             semantic_candidates=len(semantic),
+            query_terms=len({term.lower() for term in terms}),
             similarity_calibrated=self.similarity_calibrated(),
         )
 

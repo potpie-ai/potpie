@@ -128,7 +128,12 @@ class ResourcesReader:
             hits = _hits_clearing_relevance_floor(result.hits)
         ranked = rank_candidates(
             service=self.ranker,
-            candidates=[_candidate(hit, result, pot_id=req.pot_id) for hit in hits],
+            candidates=[
+                _candidate(
+                    hit, result, pot_id=req.pot_id, query_terms=result.query_terms
+                )
+                for hit in hits
+            ],
             req=replace(req, max_items=0) if req.intent == "definition" else req,
         )
         if req.intent == "definition":
@@ -268,12 +273,18 @@ def _hits_clearing_relevance_floor(hits: Sequence[ChunkHit]) -> list[ChunkHit]:
     ]
 
 
-def _candidate(hit: ChunkHit, result: IndexSearchResult, *, pot_id: str) -> Candidate:
+def _candidate(
+    hit: ChunkHit,
+    result: IndexSearchResult,
+    *,
+    pot_id: str,
+    query_terms: int | None,
+) -> Candidate:
     return Candidate(
         # The chunk id is already globally unique and is what ``resource get``
         # takes, so it doubles as the candidate key with nothing invented.
         candidate_key=hit.resource_id,
-        payload=_payload(hit, result, pot_id=pot_id),
+        payload=_payload(hit, result, pot_id=pot_id, query_terms=query_terms),
         # Verbatim source text, quoted rather than paraphrased: the strongest
         # evidence class the ranker knows. Cross-family crowding is handled
         # once, by the envelope builder's rank demotion, rather than by
@@ -350,7 +361,11 @@ def _relevance(hit: ChunkHit, *, calibrated: bool = False) -> float | None:
 
 
 def _payload(
-    hit: ChunkHit, result: IndexSearchResult, *, pot_id: str
+    hit: ChunkHit,
+    result: IndexSearchResult,
+    *,
+    pot_id: str,
+    query_terms: int | None,
 ) -> dict[str, Any]:
     return {
         "kind": "resource_chunk",
@@ -380,6 +395,9 @@ def _payload(
             # "ranked first" and "contains one of your five words" are very
             # different answers and only the pair distinguishes them.
             "term_coverage": hit.term_coverage,
+            # How many distinct words the coverage is a fraction of: full
+            # coverage of a one-word query is far weaker evidence than of five.
+            "query_terms": query_terms,
         },
         # The next command, spelled out. ``snippet`` is a window; this is how
         # the agent gets the passage. It carries the pot the hit came from:
