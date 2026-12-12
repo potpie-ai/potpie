@@ -30,7 +30,6 @@ for the full command surface see [`cli-flow.md`](./cli-flow.md).
 | The three catalogs (entities / predicates / record types) + derived views | `domain/ontology.py` |
 | Contract constants (versions, truth classes, ops, source authorities, evidence rules) | `domain/graph_contract.py` |
 | Identity minting, prefix rules, the environment qualifier | `domain/identity.py` (+ `graph_contract.py`) |
-| Singleton predicate registry | `domain/singleton_predicates.py` |
 | Executable workbench contract (subgraphs / views, describe, rank) | `domain/graph_workbench_ontology.py` |
 | Named view specs | `domain/graph_views.py` |
 | Workbench command envelope + command sets | `domain/graph_workbench.py` |
@@ -43,7 +42,7 @@ flowchart TB
   ont_r["RECORD_TYPES"]
   ont_c["graph_contract.py<br/>versions / truth / ops / authorities"]
 
-  ont_views["Derived views<br/>identity registry · singleton registry={OWNED_BY, SECTION_OF}<br/>classifier tables · fact-family policy"]
+  ont_views["Derived views<br/>identity registry · singleton set={OWNED_BY, SECTION_OF}<br/>classifier tables · fact-family policy"]
   ont_wb["Workbench contract<br/>8 subgraphs · 10 views"]
   ont_out["graph catalog / describe / status"]
   ont_guard{{"import-time coherence guards<br/>(coherence.py)"}}
@@ -165,10 +164,10 @@ a second hand-maintained list:
 - `CANONICAL_LABELS`, `SCOPE_LABELS`, `ACTIVITY_LABELS`, `SINGLETON_EDGE_TYPES`.
 - **Identity registry** (`domain/identity.py _sync_identity_registry()`) — a lazy
   view over `ENTITY_TYPES`, not a standalone "Identity Resolver" module.
-- **Singleton registry** (`domain/singleton_predicates.py`) — synced to
-  `replace_singletons(SINGLETON_EDGE_TYPES)`; the live set is **exactly
-  `{OWNED_BY, SECTION_OF}`** — one live owner per service, one parent document
-  per section. The registry initializes from the ontology flags.
+- **Singleton predicates** — `SINGLETON_EDGE_TYPES` is **exactly
+  `{OWNED_BY, SECTION_OF}`**: one live owner per service, one parent document
+  per section. Writers read the same set from their graph definition
+  (`GraphDefinition.singleton_predicates`), derived from the ontology flags.
 - **Classifier tables** — `ENTITY_TEXT_CLASSIFIERS`,
   `ENTITY_PROPERTY_SIGNATURES`, `EDGE_ENDPOINT_INFERRED_LABELS`, consumed by
   `domain/ontology_classifier.py` (deterministic, idempotent label inference;
@@ -265,15 +264,6 @@ evidence-gating rule.
 A missing agent-authored `description` is a **warning, never a reject** (recall
 depends on the description being written as a retrieval card — see §5 and
 [`querying.md`](./querying.md)).
-
-> **Caveat — two evidence-strength vocabularies exist in code.**
-> `ontology.EVIDENCE_STRENGTHS = (deterministic, attested, inferred,
-> hypothesized)` with `DEFAULT_EVIDENCE_STRENGTH="inferred"`, whereas the ranker
-> (`domain/ranking.py _STRENGTH_TO_SCORE`) uses `(deterministic, attested,
-> stated, inferred, speculative)`. The truth-class map above targets the
-> **ranker** vocabulary; `ontology.EVIDENCE_STRENGTHS` is the older set (has
-> `hypothesized`, lacks `stated`/`speculative`) and is not what the ranker
-> consumes.
 
 ## 5. Truth class feeds the ranker
 
