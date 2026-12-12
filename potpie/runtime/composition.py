@@ -60,6 +60,8 @@ from potpie_context_engine.adapters.outbound.session.injection_ledger import (
 from potpie.skills.harnesses import HARNESS_LAYOUTS
 from potpie.skills.targets import AgentTarget
 from potpie.agent_context import AgentContextService
+from potpie.config.settings import SettingsResolver
+from potpie_context_engine.adapters.outbound.code import build_code_index
 from potpie.config.local_paths import default_home
 from potpie.runtime.commit_access import (
     authorize_local_commit,
@@ -220,6 +222,8 @@ def build_local_runtime(
         config = LocalConfigService()
         if definition is None:
             definition = _configured_definition(config)
+        pots = LocalPotManagementService(store=pot_store, backend=selected_backend)
+        settings = SettingsResolver(config=config, pots=pots)
         graph_runtime = build_graph_runtime(
             selected_backend,
             LocalSqliteGraphPlanStore(),
@@ -228,6 +232,7 @@ def build_local_runtime(
             reconciliation_config=reconciliation,
             resource_index=resource_index,
             resource_store=resource_store,
+            code_index=build_code_index(settings.resolve("search.code.profile").value),
             # Commit history: a rebuildable listing index and server-held
             # rollback previews beside the graph, both under this home. Who may
             # read or roll back is decided per typed operation (commit_access).
@@ -251,7 +256,6 @@ def build_local_runtime(
             drain=resource_drain,
         )
 
-        pots = LocalPotManagementService(store=pot_store, backend=selected_backend)
         skills = DefaultSkillManager(
             targets={agent: AgentTarget(agent=agent) for agent in HARNESS_LAYOUTS}
         )
@@ -261,6 +265,7 @@ def build_local_runtime(
             skills=skills,
             profile=profile,
             workbench=graph_workbench,
+            settings=settings,
         )
         nudge = NudgeService(graph=graph, ledger=LocalInjectionLedger())
 

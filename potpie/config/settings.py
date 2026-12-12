@@ -170,6 +170,48 @@ for _setting in (
         default="qdrant_hybrid",
         env="CONTEXT_ENGINE_RESOURCE_INDEX",
     ),
+    Setting(
+        "search.code",
+        "Search the pot's local checkouts alongside project memory: on, off, "
+        "or auto (on when the query looks like an identifier or path, or the "
+        "intent is code work).",
+        default="off",
+        choices=("on", "off", "auto"),
+        aliases=_SWITCH,
+        scopes=GLOBAL_AND_POT,
+        env="POTPIE_SEARCH_CODE",
+    ),
+    Setting(
+        "search.code.profile",
+        "Code index backend: workspace_scan or none.",
+        default="workspace_scan",
+        choices=("workspace_scan", "none"),
+        restart_required=True,
+    ),
+    Setting(
+        "search.code.max_share",
+        "Largest share of a search result budget code may take when other "
+        "sources also answered.",
+        default="0.33",
+        validate=float_between(0, 1),
+        scopes=GLOBAL_AND_POT,
+    ),
+    Setting(
+        "search.code.resolve_max_share",
+        "The same cap for resolve, which gathers task context rather than "
+        "looking something up.",
+        default="0.25",
+        validate=float_between(0, 1),
+        scopes=GLOBAL_AND_POT,
+    ),
+    Setting(
+        "search.fusion",
+        "How sources merge: score (sort by ranker score) or weighted_rrf "
+        "(reciprocal rank across sources).",
+        default="score",
+        choices=("score", "weighted_rrf"),
+        scopes=GLOBAL_AND_POT,
+    ),
     switch_setting(
         "graph.protocols",
         "Opt-in protocol ontology.",

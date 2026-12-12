@@ -1705,6 +1705,10 @@ STRUCTURAL_INCLUDES: frozenset[str] = frozenset(
         # derived. ``docs`` stays the record-backed family for what an agent
         # wrote *about* a document.
         "resources",
+        # Source code from the pot's local checkouts, served by a code index
+        # rather than the claim store. Off in default reads: the host adds it
+        # when the request, the pot or the global ``search.code`` setting asks.
+        "code",
     }
 )
 
