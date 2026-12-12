@@ -289,7 +289,7 @@ def publish(
 ) -> int:
     """Upload one batch; ``lock`` guards ``conn`` but not the remote call.
 
-    An attempt whose failure could not be recorded is added to
+    An attempt whose outcome could not be recorded is added to
     ``unacknowledged`` for :func:`reconcile_attempts` to retry."""
     guard = lock if lock is not None else nullcontext()
     scope = " AND p.pot_id=?" if pot_id else ""
@@ -379,7 +379,14 @@ def publish(
             if unacknowledged is not None:
                 unacknowledged.add(attempt)
         raise
-    acknowledge(landed=True)
+    try:
+        acknowledge(landed=True)
+    except BaseException:
+        # Settled later like a failed upload: deletes are re-armed and the
+        # surviving points stay unsynced, so they are simply sent again.
+        if unacknowledged is not None:
+            unacknowledged.add(attempt)
+        raise
     return len(rows)
 
 
@@ -389,11 +396,11 @@ def reconcile_attempts(
     *,
     lock: AbstractContextManager[Any] | None = None,
 ) -> int:
-    """Finish recording failed uploads whose acknowledgement itself failed.
+    """Finish recording uploads whose acknowledgement failed.
 
     Their requests already returned, so each is settled like a failed
-    acknowledgement: deletes are re-armed for points removed meanwhile, and
-    nothing is marked synced. Attempts that still cannot be recorded stay in
+    upload: deletes are re-armed for points removed meanwhile, and nothing is
+    marked synced, so a successful upload is sent again. Attempts that still cannot be recorded stay in
     ``attempts``; a reopen also recovers them from the durable record."""
     guard = lock if lock is not None else nullcontext()
     for attempt in sorted(attempts):

@@ -1208,7 +1208,8 @@ def test_open_keeps_records_of_uploads_that_may_not_be_sent_yet(tmp_path):
     assert [row[0] for row in rows] == ["paused"]
 
 
-def test_failed_upload_record_is_retried_by_the_next_drain(tmp_path):
+@pytest.mark.parametrize("upload_fails", [True, False])
+def test_unrecorded_upload_outcome_is_retried_by_the_next_drain(tmp_path, upload_fails):
     index = make_index(tmp_path)
     import_doc(index)
     remote = index.transport
@@ -1221,14 +1222,19 @@ def test_failed_upload_record_is_retried_by_the_next_drain(tmp_path):
         remote.upsert = upsert
         index.drop_document(pot_id="p", slug="guide")
         assert index.drain().remaining == 0
-        remote.lose_upsert_ack = True
-        # Another writer holds SQLite, so the failure cannot be recorded.
+        remote.lose_upsert_ack = upload_fails
+        # Another writer holds SQLite, so the outcome cannot be recorded.
         blocker.execute("BEGIN IMMEDIATE")
         upsert(collection, points)
 
     remote.upsert = delete_land_fail_while_busy
     try:
-        assert index.drain().detail
+        if upload_fails:
+            assert index.drain().detail
+        else:
+            # The pass reports the busy database after a landed upload.
+            with pytest.raises(sqlite3.OperationalError):
+                index.drain()
     finally:
         blocker.rollback()
         blocker.close()
