@@ -1171,7 +1171,7 @@ def test_upload_interrupted_after_landing_is_reconciled_on_restart(tmp_path, ove
         index.drop_document(pot_id="p", slug="guide")
         assert index.drain().remaining == 0
         if overlap == "open":
-            # Another instance opens and drains while this upload is in flight.
+            # Another instance opens and drains before this upload is sent.
             assert make_index(tmp_path, remote).drain().remaining == 0
         upsert(collection, points)
         # The process stops before it can record the result.
@@ -1188,20 +1188,21 @@ def test_upload_interrupted_after_landing_is_reconciled_on_restart(tmp_path, ove
     assert not remote.collections[restarted.collection]
 
 
-def test_upload_records_expire_once_they_can_no_longer_land(tmp_path, monkeypatch):
+def test_open_keeps_records_of_uploads_that_may_not_be_sent_yet(tmp_path):
+    # A worker can pause between recording an attempt and sending it, so
+    # opening the index must never clear a record that was not acknowledged.
     index = make_index(tmp_path)
     import_doc(index)
     index.drain()
     conn = index._connect()
     conn.execute(
-        "INSERT INTO qdrant_upload_attempts(attempt,point_id,started) VALUES(?,?,?)",
-        ("old", "gone", 0.0),
+        "INSERT INTO qdrant_upload_attempts(attempt,point_id) VALUES(?,?)",
+        ("paused", "unsent"),
     )
     conn.commit()
     index.close()
     make_index(tmp_path, index.transport)._connect()
-    assert (
-        not sqlite3.connect(index.path)
-        .execute("SELECT * FROM qdrant_upload_attempts")
-        .fetchall()
+    rows = sqlite3.connect(index.path).execute(
+        "SELECT attempt FROM qdrant_upload_attempts"
     )
+    assert [row[0] for row in rows] == ["paused"]
