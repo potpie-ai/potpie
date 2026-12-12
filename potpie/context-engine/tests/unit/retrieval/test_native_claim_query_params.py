@@ -111,3 +111,30 @@ def test_native_readers_preserve_scopes_and_backend_filtering(
             "include_retired": include_retired,
         }
     ]
+
+
+def test_neo4j_reader_creates_claim_indexes_once_when_it_connects(monkeypatch):
+    import neo4j
+
+    statements = []
+
+    class _IndexDriver(_Driver):
+        def run(self, cypher, **params):
+            statements.append(cypher)
+            if "INDEX" in cypher:
+                raise RuntimeError("read-only user")  # must not fail the read
+            return []
+
+    monkeypatch.setattr(neo4j.GraphDatabase, "driver", lambda *_a, **_k: _IndexDriver())
+    settings = SimpleNamespace(
+        neo4j_uri=lambda: "bolt://x", neo4j_user=lambda: "u", neo4j_password=lambda: "p"
+    )
+    store = Neo4jClaimQueryStore(settings=settings)
+    for _ in range(2):
+        assert store.find_claims(ClaimQueryFilter(pot_id="p1")) == []
+
+    indexes = [s for s in statements if "INDEX" in s]
+    # Attempted once, and only range indexes: the vector index needs setup.
+    assert len(indexes) == 1
+    assert "entity_group_key" in indexes[0]
+    assert not any("VECTOR" in s for s in statements)

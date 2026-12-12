@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
+import logging
 from typing import Any
 
 from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter, ClaimRow
@@ -26,7 +27,8 @@ from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import 
     ENTITY_LABELS_CYPHER as _ENTITY_LABELS_CYPHER,
 )
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
-    FIND_CLAIMS_CYPHER as _FIND_CLAIMS_CYPHER,
+    find_claims_cypher,
+    newest_first,
 )
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
     embedding_score as _embedding_score,
@@ -46,8 +48,13 @@ from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import 
     vector_filter_is_selective,
 )
 
+from potpie_context_engine.adapters.outbound.graph.cypher import (
+    CLAIM_RANGE_INDEX_STATEMENTS,
+)
 from potpie_context_engine.domain.ports.embedder import EmbedderPort
 from potpie_context_engine.domain.ports.settings import ContextEngineSettingsPort
+
+logger = logging.getLogger(__name__)
 
 _VECTOR_INDEX_NAME = "claim_fact_embeddings"
 
@@ -82,6 +89,19 @@ LIMIT 1
 """
 
 
+def _ensure_range_indexes(driver: Any) -> None:
+    """Create the claim range indexes, best-effort, when a connection opens.
+
+    A failure (a read-only user, say) leaves reads scanning, not failing.
+    """
+    try:
+        with driver.session() as session:
+            for stmt in CLAIM_RANGE_INDEX_STATEMENTS:
+                session.run(stmt).consume()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("neo4j claim indexes not ensured: %s", exc)
+
+
 class Neo4jClaimQueryStore:
     """:class:`ClaimQueryPort` over canonical ``:RELATES_TO`` edges."""
 
@@ -111,6 +131,7 @@ class Neo4jClaimQueryStore:
             if not uri or user is None or password is None:
                 raise RuntimeError("neo4j_unavailable")
             self._driver = GraphDatabase.driver(uri, auth=(user, password))
+            _ensure_range_indexes(self._driver)
         return self._driver
 
     def close(self) -> None:
@@ -152,7 +173,7 @@ class Neo4jClaimQueryStore:
         *,
         query_time: datetime,
     ) -> list[ClaimRow]:
-        records = self._query("claim_match", _FIND_CLAIMS_CYPHER, params)
+        records = self._query("claim_match", find_claims_cypher(params), params)
         rows = [
             row
             for rec in records
@@ -165,8 +186,8 @@ class Neo4jClaimQueryStore:
             rows_after_filter=len(rows),
         )
         if filter_.fact_query:
-            rows = stamp_similarity(rows, filter_.fact_query)
-        return rows
+            return stamp_similarity(rows, filter_.fact_query)
+        return newest_first(rows)
 
     def _find_claims_vector(
         self,
@@ -260,7 +281,6 @@ def _public_entity_properties(props: Any) -> dict[str, Any]:
 __all__ = [
     "_ENTITY_LABELS_CYPHER",
     "_ENTITY_PROPERTIES_CYPHER",
-    "_FIND_CLAIMS_CYPHER",
     "_VECTOR_CLAIMS_CYPHER",
     "Neo4jClaimQueryStore",
     "_embedding_score",

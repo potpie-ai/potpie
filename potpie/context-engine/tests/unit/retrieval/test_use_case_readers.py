@@ -32,7 +32,7 @@ from potpie_context_engine.application.readers._common import (
     dedupe_claim_rows,
     row_matches_query,
 )
-from potpie_context_engine.core.ports.claim_query import ClaimRow
+from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter, ClaimRow
 from potpie_context_engine.domain.ranking import RankingService
 
 
@@ -2024,3 +2024,55 @@ def test_infra_topology_depth_disclosure_reader_bound_is_the_view_contracts_boun
         2,
         response.meta["effective_depth"],
     )
+
+
+def test_find_claims_limit_keeps_the_newest_claims_not_storage_order() -> None:
+    store = InMemoryClaimQueryStore()
+    for day, key in ((1, "old"), (30, "newest"), (10, "middle")):
+        store.add(
+            _row(
+                predicate="DECIDED",
+                subject_key=f"decision:{key}",
+                object_key="service:ledger",
+                valid_at=_NOW - timedelta(days=100 - day),
+                claim_key=f"claim:{key}",
+            )
+        )
+    rows = store.find_claims(ClaimQueryFilter(pot_id="pot-1", limit=2))
+    assert [row.claim_key for row in rows] == ["claim:newest", "claim:middle"]
+
+
+def test_newest_first_tells_apart_claims_a_microsecond_apart() -> None:
+    from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
+        newest_first,
+    )
+
+    # Far from 1970, so float timestamps of these two instants are equal.
+    base = datetime(3000, 1, 1, tzinfo=timezone.utc)
+    older = _row(
+        predicate="DECIDED",
+        subject_key="decision:b",
+        object_key="service:x",
+        valid_at=base,
+        claim_key="claim:a-older",
+    )
+    newer = replace(
+        older, valid_at=base + timedelta(microseconds=1), claim_key="claim:b-newer"
+    )
+    assert newest_first([older, newer])[0].claim_key == "claim:b-newer"
+
+
+def test_query_ties_between_keyless_claims_break_on_their_triple() -> None:
+    store = InMemoryClaimQueryStore()
+    for subject in ("decision:z", "decision:a"):
+        row = _row(
+            predicate="DECIDED",
+            subject_key=subject,
+            object_key="service:ledger",
+            fact="use postgres for ledger storage",
+        )
+        store.add(replace(row, claim_key=None))
+    rows = store.find_claims(
+        ClaimQueryFilter(pot_id="pot-1", fact_query="postgres ledger", limit=1)
+    )
+    assert [row.subject_key for row in rows] == ["decision:a"]

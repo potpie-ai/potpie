@@ -554,6 +554,29 @@ async def apply_invalidations_async(
 # ----------------------------------------------------------------------
 
 
+#: Range indexes the claim readers rely on. Idempotent, so the reader also
+#: runs them when it first connects: an upgraded install gets new ones without
+#: rerunning setup. The vector index stays with setup, which knows the width.
+CLAIM_RANGE_INDEX_STATEMENTS: tuple[str, ...] = (
+    "CREATE INDEX entity_group_key IF NOT EXISTS "
+    "FOR (n:Entity) ON (n.group_id, n.entity_key)",
+    "CREATE INDEX claim_group_name IF NOT EXISTS "
+    "FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.name)",
+    "CREATE INDEX claim_temporal IF NOT EXISTS "
+    "FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.invalid_at)",
+    # Event-time index for timeline window/recency scans.
+    "CREATE INDEX claim_valid_at IF NOT EXISTS "
+    "FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.name, r.valid_at)",
+    # Readers look claims up by their endpoints and by claim key.
+    "CREATE INDEX claim_subject IF NOT EXISTS "
+    "FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.subject_key)",
+    "CREATE INDEX claim_object IF NOT EXISTS "
+    "FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.object_key)",
+    "CREATE INDEX claim_key IF NOT EXISTS "
+    "FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.claim_key)",
+)
+
+
 async def ensure_canonical_indexes(driver: Any, *, embedding_dim: int = 1536) -> None:
     """Create the indexes the Position B traversal patterns rely on.
 
@@ -569,24 +592,8 @@ async def ensure_canonical_indexes(driver: Any, *, embedding_dim: int = 1536) ->
     callers may pass an alternative via ``embedding_dim``.
     """
     async with driver.session() as session:
-        await session.run(
-            "CREATE INDEX entity_group_key IF NOT EXISTS "
-            "FOR (n:Entity) ON (n.group_id, n.entity_key)"
-        )
-        await session.run(
-            "CREATE INDEX claim_group_name IF NOT EXISTS "
-            "FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.name)"
-        )
-        await session.run(
-            "CREATE INDEX claim_temporal IF NOT EXISTS "
-            "FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.invalid_at)"
-        )
-        # Event-time index for timeline window/recency scans
-        # (``r.valid_at >= $va_after`` is the hot path for activity readers).
-        await session.run(
-            "CREATE INDEX claim_valid_at IF NOT EXISTS "
-            "FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.name, r.valid_at)"
-        )
+        for stmt in CLAIM_RANGE_INDEX_STATEMENTS:
+            await session.run(stmt)
         # Vector index for semantic search over claim facts (UC4).
         # Wrapped because some Neo4j editions / community versions don't
         # support relationship vector indexes; the rest of the system
