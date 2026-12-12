@@ -24,6 +24,9 @@ import math
 from typing import Any
 
 
+from .errors import StoredRecordIntegrityError
+
+
 def _json_value(value: Any) -> Any:
     if value is None or type(value) in (str, bool, int):
         return value
@@ -115,7 +118,9 @@ def validate_entity_identity(
 ) -> None:
     """Ordinary updates cannot assign or rewrite an existing physical identity."""
     if not isinstance(existing.get("record_id"), str) or not existing["record_id"]:
-        raise ValueError("invalid stored entity: existing entity has no record_id")
+        raise StoredRecordIntegrityError(
+            "invalid stored entity: existing entity has no record_id"
+        )
     for name in ("record_id", "uuid"):
         if name in incoming and incoming[name] != existing.get(name):
             raise ValueError(f"immutable entity identity: {name}")
@@ -185,15 +190,17 @@ def validate_current_record(record: StoredRecord) -> None:
     from .claim_codec import stored_temporal_diagnostics
 
     if record.issues:
-        raise ValueError("; ".join(record.issues))
+        raise StoredRecordIntegrityError("; ".join(record.issues))
     if not record.value("record_id"):
-        raise ValueError("stored record has no record_id")
+        raise StoredRecordIntegrityError("stored record has no record_id")
     diagnostics = stored_temporal_diagnostics(
         record.properties, canonical_fields=record.fields or None
     )
     if diagnostics:
-        raise ValueError(f"invalid stored timestamps: {diagnostics}")
+        raise StoredRecordIntegrityError(f"invalid stored timestamps: {diagnostics}")
     if record.kind == "claim" and (
         record.subject_pot_id != record.pot_id or record.object_pot_id != record.pot_id
     ):
-        raise ValueError("stored claim has missing or foreign endpoints")
+        raise StoredRecordIntegrityError(
+            "stored claim has missing or foreign endpoints"
+        )
