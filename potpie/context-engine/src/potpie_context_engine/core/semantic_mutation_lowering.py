@@ -27,6 +27,7 @@ from potpie_context_engine.core.graph_contract import (
     GRAPH_CONTRACT_VERSION,
     SemanticMutationOp,
     edge_identity_key,
+    entity_key_prefix,
     evidence_strength_for_truth,
     make_claim_key,
     normalize_entity_key,
@@ -755,8 +756,9 @@ def _ensure_entity(
 
 
 def _label_for(ref: GraphEntityRef, default_label: str) -> str:
-    prefix = normalize_entity_key(ref.key).partition(":")[0]
-    prefix_label = _CURRENT_DEFINITION.get().entity_by_key_prefix.get(prefix)
+    # The validator infers endpoint types with the same prefix normalization.
+    prefix = entity_key_prefix(ref.key)
+    prefix_label = _CURRENT_DEFINITION.get().entity_by_key_prefix.get(prefix or "")
     if prefix_label:
         return prefix_label
     if ref.type and ref.type in _entity_types():

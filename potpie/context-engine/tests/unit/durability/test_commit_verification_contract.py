@@ -425,3 +425,73 @@ def test_reconciliation_race_preserves_requested_verification_intent(
     assert result.verification_state == "deferred"
     assert result.verification.outcome == "inconclusive"
     assert backend.mutation.current_version(POT) == 1
+
+
+def test_plan_whose_lowering_drops_an_edge_is_refused():
+    from dataclasses import replace as clone
+
+    from potpie_context_engine.core.graph_mutations import EntityUpsert
+    from potpie_context_engine.core.semantic_mutation_lowering import (
+        lower_semantic_request,
+    )
+    from potpie_context_engine.core.workbench_service import GraphWorkbenchService
+
+    _, backend, store = _service()
+
+    def lowerer(request, plan):
+        # Lowering adds a Service -DEPENDS_ON-> Repository edge, which soft
+        # ontology repair drops instead of writing.
+        lower_semantic_request(request, plan)
+        plan.batch.entity_upserts.append(
+            EntityUpsert("repo:ledger", ("Entity", "Repository"), {"name": "ledger"})
+        )
+        plan.batch.edge_upserts.append(
+            clone(plan.batch.edge_upserts[0], to_entity_key="repo:ledger")
+        )
+
+    workbench = GraphWorkbenchService(
+        backend=backend, plan_store=store, lowerer=lowerer
+    )
+    proposal = workbench.propose(_link_payload(), pot_id=POT)
+    assert not proposal.ok and proposal.status == "invalid"
+    assert "service:payments-api->repo:ledger" in proposal.detail
+    assert not workbench.commit(proposal.plan_id, pot_id=POT).ok
+    assert backend.mutation.current_version(POT) == 0
+
+
+def test_verification_fails_when_the_frozen_write_dropped_an_edge():
+    from copy import deepcopy
+
+    from potpie_context_engine.core.mutation_execution import batch_fingerprint
+
+    workbench, backend, store = _service()
+    proposal = _proposal(workbench)
+    # A plan prepared before drops were refused: its frozen batch already lost
+    # one requested edge, so everything it still holds lands and reads back.
+    record = store.get(pot_id=POT, plan_id=proposal.plan_id)
+    batch = deepcopy(record.lowered_batch)
+    batch.ontology_downgrades.append(
+        {
+            "entity_uuid": "service:payments-api->repo:ledger",
+            "kind": "edge_endpoint_mismatch",
+            "from": "DEPENDS_ON",
+            "to": "dropped",
+        }
+    )
+    store.save(
+        replace(
+            record,
+            lowered_batch=batch,
+            prepared=replace(
+                record.prepared, batch_fingerprint=batch_fingerprint(batch)
+            ),
+        )
+    )
+    committed = workbench.commit(proposal.plan_id, pot_id=POT, verify=True)
+    assert committed.status == "committed"
+    assert not committed.verification.ok
+    assert committed.verification.outcome == "mismatched"
+    assert {
+        "edge": "service:payments-api->repo:ledger",
+        "fields": {"edge": {"expected": "DEPENDS_ON", "actual": "dropped_by_ontology"}},
+    } in committed.verification.content_readback["mismatches"]
