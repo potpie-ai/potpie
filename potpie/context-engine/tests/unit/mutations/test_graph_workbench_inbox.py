@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import multiprocessing
 from pathlib import Path
+import random
 import threading
 
 import pytest
@@ -356,3 +357,60 @@ def test_concurrent_claims_produce_exactly_one_winner(tmp_path) -> None:
     )
     assert stored is not None
     assert stored.claimed_by == winners[0].item.claimed_by
+
+
+@pytest.mark.parametrize("seed", range(25))
+def test_inbox_items_survive_the_store_so_compare_and_set_matches(
+    tmp_path, seed
+) -> None:
+    # A claim swaps an item only when the stored item equals the one the
+    # worker read. A field that comes back different after the round trip
+    # would make every claim on that item lose.
+    rng = random.Random(seed)
+
+    def instant() -> datetime:
+        zone = timezone(timedelta(minutes=rng.choice([0, 330, -480])))
+        return datetime(2026, 1, 1, tzinfo=zone) + timedelta(
+            microseconds=rng.randrange(10**13)
+        )
+
+    def optional(*values: str) -> str | None:
+        return rng.choice([None, *values])
+
+    store = LocalJsonGraphInboxStore(home=tmp_path)
+    item = GraphInboxItem(
+        item_id=f"graph-inbox:{seed}",
+        pot_id=POT,
+        status="pending",
+        summary=rng.choice(["Round trip", "café ☕"]),
+        details=optional("why it matters"),
+        evidence=tuple(rng.sample(["github:pr:1", "note", "café"], rng.randrange(3))),
+        source_refs=tuple(rng.sample(["github:pr:1", "jira:A-1"], rng.randrange(3))),
+        suspected_subgraphs=tuple(rng.sample(["debugging", "decisions"], 1)),
+        created_by={
+            "surface": rng.choice(["cli", "mcp"]),
+            "actor": optional("alice"),
+            "n": rng.choice([1, 1.5, True, None]),
+            "tags": rng.choice([[], ["x", "y"]]),
+        },
+        created_at=instant(),
+    )
+    store.save(item)
+    held = store.get(pot_id=POT, item_id=item.item_id)
+    assert held == item
+    for status in ("claimed", "claimed", "applied"):
+        replacement = replace(
+            held,
+            status=status,
+            claimed_by=rng.choice(["w1", "w2"]),
+            claimed_at=instant(),
+            claim_expires_at=instant(),
+            closed_by=optional("w1"),
+            closed_at=rng.choice([None, instant()]),
+            linked_plan_id=optional("mutation-plan:1"),
+            linked_mutation_id=optional("m1"),
+            rejection_reason=optional("duplicate"),
+        )
+        assert store.compare_and_set(expected=held, replacement=replacement)
+        held = replacement
+    assert store.get(pot_id=POT, item_id=item.item_id) == held

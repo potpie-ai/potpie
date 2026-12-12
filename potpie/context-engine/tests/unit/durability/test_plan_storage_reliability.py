@@ -6,11 +6,13 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import random
 import sqlite3
 import stat
 import subprocess
 import sys
 import time
+import uuid
 
 import pytest
 
@@ -20,6 +22,10 @@ from potpie_context_engine.adapters.outbound.graph.backends.in_memory_backend im
 )
 from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
     LocalSqliteGraphPlanStore,
+)
+from potpie_context_engine.core.graph_plans import (
+    GraphMutationApproval,
+    GraphMutationPlanRecord,
 )
 from potpie_context_engine.core.mutation_execution import MutationPersistenceError
 from potpie_context_engine.core.mutation_plan_store import InMemoryGraphPlanStore
@@ -444,3 +450,81 @@ def test_emptied_native_store_is_refused(tmp_path):
             pot_id="p", idempotency_key="reserved"
         )
     assert database.read_bytes() == b""
+
+
+def _random_json(rng, depth=0):
+    kinds = ("text", "int", "float", "atom", "list", "object")
+    kind = rng.choice(kinds if depth < 2 else kinds[:4])
+    if kind == "text":
+        return rng.choice(["", "x", "café ☕", " padded "])
+    if kind == "int":
+        return rng.randrange(-3, 4)
+    if kind == "float":
+        return rng.choice([0.5, 1.0, -2.25, 1e20])
+    if kind == "atom":
+        return rng.choice([True, False, None])
+    if kind == "list":
+        return [_random_json(rng, depth + 1) for _ in range(rng.randrange(3))]
+    return {f"k{i}": _random_json(rng, depth + 1) for i in range(rng.randrange(3))}
+
+
+def _random_instant(rng):
+    zone = timezone(timedelta(minutes=rng.choice([0, 330, -480])))
+    start = datetime(2026, 1, 1, tzinfo=zone)
+    return start + timedelta(microseconds=rng.randrange(10**13))
+
+
+@pytest.mark.parametrize("seed", range(25))
+def test_plan_records_survive_the_store_so_compare_and_set_matches(tmp_path, seed):
+    # Every workflow transition swaps a plan only when the stored record equals
+    # the one the workflow holds. A field that comes back different after the
+    # round trip would make each later transition lose.
+    rng = random.Random(seed)
+    store = LocalSqliteGraphPlanStore(tmp_path)
+    workbench = GraphWorkbenchService(backend=InMemoryGraphBackend(), plan_store=store)
+    proposal = workbench.propose(
+        {
+            "operations": [
+                {
+                    "op": "link_entities",
+                    "subgraph": "infra_topology",
+                    "subject": {
+                        "key": "service:a",
+                        "type": "Service",
+                        "properties": {"weight": 1.5, "tags": ["x", "y"]},
+                    },
+                    "predicate": "DEPENDS_ON",
+                    "object": {"key": "service:b", "type": "Service"},
+                    "truth": "source_observation",
+                    "evidence": [{"source_ref": "test:round-trip"}],
+                    "valid_from": _random_instant(rng),
+                }
+            ],
+        },
+        pot_id="p",
+    )
+    held = store.get(pot_id="p", plan_id=proposal.plan_id)
+    for status in ("committing", "error", "committing", "committed"):
+        replacement = replace(
+            held,
+            status=status,
+            approval=GraphMutationApproval(
+                approved_by=rng.choice(["alice", "local:owner"]),
+                approved_at=_random_instant(rng),
+                reason=rng.choice([None, "looks right"]),
+            ),
+            commit_attempt_id=rng.choice([None, uuid.uuid4().hex]),
+            commit_attempt_started_at=rng.choice([None, _random_instant(rng)]),
+            committed_at=rng.choice([None, _random_instant(rng)]),
+            verification_quality_before=rng.choice(
+                [None, {"status": "ok", "extra": _random_json(rng)}]
+            ),
+            current_subgraph_versions={"_global": rng.randrange(5)},
+            final_subgraph_versions=rng.choice([{}, {"_global": rng.randrange(5)}]),
+            warnings=tuple(rng.choice(["w", "x"]) for _ in range(rng.randrange(3))),
+            detail=rng.choice([None, "backend_exception: café"]),
+        )
+        assert GraphMutationPlanRecord.from_dict(replacement.to_dict()) == replacement
+        assert store.compare_and_set(expected=held, replacement=replacement)
+        held = replacement
+    assert store.get(pot_id="p", plan_id=proposal.plan_id) == held
