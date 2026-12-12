@@ -30,6 +30,7 @@ from potpie_context_engine.application.readers._common import (
     dedupe_claim_rows,
     graph_read_scope,
     rank_candidates,
+    relative_relevance_floor,
     row_matches_query,
 )
 from potpie_context_engine.core.ports.claim_query import (
@@ -81,13 +82,23 @@ class CodingPreferencesReader:
             if _row_applies(row, hard_scope=hard_scope, scope_keys=scope_keys)
         ]
         rows = self._query_within_scope(req, scoped_rows)
+        # Through resolve the query is the task sentence, which neither clears
+        # the absolute 0.70 default nor contains every token of a rule. Floor
+        # on the pool's own best match, as docs and timeline do, unless the
+        # caller named a threshold.
+        explicit_threshold = req.query_threshold is not None
+        threshold = (
+            req.query_threshold
+            if explicit_threshold
+            else relative_relevance_floor(rows)
+        )
         candidates: list[Candidate] = []
         for row in rows:
             if not row_matches_query(
                 row,
                 req.query,
-                threshold=req.query_threshold,
-                semantic_only=req.query_threshold is not None,
+                threshold=threshold,
+                semantic_only=explicit_threshold,
             ):
                 continue
             rule_scope = _rule_scope(row)

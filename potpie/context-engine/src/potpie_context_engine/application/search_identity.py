@@ -13,10 +13,16 @@ from typing import Any, Iterable, Mapping
 
 
 _PR = re.compile(r"(?i)\b(?:pr|pull\s+request)\s*#?\s*(\d+)\b")
-_ISSUE = re.compile(r"(?i)\b(?:issue|bug)\s*#?\s*(\d+)\b")
+# "bug" alone is prose ("bug 500" is usually an HTTP status); only "bug #N"
+# names an issue.
+_ISSUE = re.compile(r"(?i)\b(?:issue\s*#?|bug\s*#)\s*(\d+)\b")
 _PR_URL = re.compile(r"(?i)(?:/pull/|:pr[/:\-])(\d+)(?:\b|$)")
 _ISSUE_URL = re.compile(r"(?i)(?:/issues/|:issue[/:\-])(\d+)(?:\b|$)")
-_TICKET = re.compile(r"(?i)\b([A-Z][A-Z0-9]{1,15}-\d+)\b")
+# Case-sensitive with a 2+ letter prefix, so "utf-8", "python-3", and "x86-64"
+# are not tickets. Uppercase prose such as "UTF-8" or "SHA-256" still has the
+# shape, so a ticket only becomes an exact lookup when it is the whole query.
+_TICKET = re.compile(r"\b([A-Z]{2}[A-Z0-9]{0,14}-\d+)\b")
+_WHOLE_TICKET = re.compile(r"#?([A-Z]{2}[A-Z0-9]{0,14}-\d+)[?.!]*")
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +33,11 @@ class ExactIdentity:
 
 
 def exact_identity(query: str | None) -> ExactIdentity | None:
+    """The identifier a query asks for exactly, which readers may hard-filter on.
+
+    Explicit PR/issue references count anywhere in the query. A ticket key
+    counts only as the entire query; see :func:`mentioned_identities`.
+    """
     text = (query or "").strip()
     match = _PR.search(text)
     if match:
@@ -44,11 +55,24 @@ def exact_identity(query: str | None) -> ExactIdentity | None:
     if match:
         number = match.group(1)
         return ExactIdentity("issue", number, f"issue #{number}")
-    match = _TICKET.search(text)
+    match = _WHOLE_TICKET.fullmatch(text)
     if match:
-        key = match.group(1).upper()
+        key = match.group(1)
         return ExactIdentity("ticket", key, key)
     return None
+
+
+def mentioned_identities(query: str | None) -> tuple[ExactIdentity, ...]:
+    """The exact identity, or else every ticket key mentioned inside prose.
+
+    A mention is only a ranking hint: "UTF-8 decoding error for ENG-123" must
+    still find decoding errors, and must not let UTF-8 hide ENG-123.
+    """
+    identity = exact_identity(query)
+    if identity is not None:
+        return (identity,)
+    keys = dict.fromkeys(_TICKET.findall(query or ""))
+    return tuple(ExactIdentity("ticket", key, key) for key in keys)
 
 
 def record_identity_matches(
@@ -72,6 +96,23 @@ def record_identity_matches(
     return False
 
 
+def payload_identity_matches(
+    identity: ExactIdentity, payload: Mapping[str, Any], candidate_key: Any
+) -> bool:
+    """Whether a reader item's payload is the record ``identity`` names."""
+    return record_identity_matches(
+        identity,
+        canonical_key=(
+            payload.get("subject_key") or payload.get("entity_key") or candidate_key
+        ),
+        explicit_identity=(
+            payload.get("source_ref"),
+            payload.get("source_refs"),
+            payload.get("properties"),
+        ),
+    )
+
+
 def _identities_of_kind(kind: str, values: Any) -> set[str]:
     text = " ".join(_strings((values,)))
     if kind == "pull_request":
@@ -81,7 +122,7 @@ def _identities_of_kind(kind: str, values: Any) -> set[str]:
         )
     elif kind == "issue":
         patterns = (
-            r"(?i)\b(?:issue|bug)\s*#?\s*(\d+)\b",
+            r"(?i)\b(?:issue\s*#?|bug\s*#)\s*(\d+)\b",
             r"(?i)(?:/issues/|:issue[/:\-])(\d+)(?:\b|$)",
         )
     else:
@@ -169,6 +210,8 @@ __all__ = [
     "exact_identity",
     "exact_text_needles",
     "exact_text_pattern",
+    "mentioned_identities",
+    "payload_identity_matches",
     "record_identity_matches",
     "repositories_in",
 ]

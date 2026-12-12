@@ -7,6 +7,7 @@ import pytest
 from potpie_context_engine.adapters.outbound.graph.in_memory_reader import (
     InMemoryClaimQueryStore,
 )
+from potpie_context_engine.application.search_identity import exact_identity
 from potpie_context_engine.application.services.read_orchestrator import (
     ReadOrchestrator,
 )
@@ -285,3 +286,111 @@ def test_canonical_pr_identity_beats_revert_title_but_permalink_handles_opaque_k
         )
     )
     assert [entity.key for entity in result.entities] == ["activity:opaque:abc123"]
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "utf-8 decoding error in parser",
+        "UTF-8 decoding error in parser",
+        "migrate hashes to SHA-256",
+        "upgrade to python-3",
+        "x86-64 build fails",
+        "why does bug 500 happen",
+    ],
+)
+def test_words_shaped_like_identifiers_are_not_exact_lookups(query: str) -> None:
+    assert exact_identity(query) is None
+
+
+@pytest.mark.parametrize(
+    ("query", "kind", "value"),
+    [
+        ("ENG-123", "ticket", "ENG-123"),
+        ("#ENG-123?", "ticket", "ENG-123"),
+        ("bug #500", "issue", "500"),
+        ("what changed in PR #42", "pull_request", "42"),
+    ],
+)
+def test_explicit_identifiers_remain_exact(query: str, kind: str, value: str) -> None:
+    identity = exact_identity(query)
+    assert identity is not None
+    assert (identity.kind, identity.value) == (kind, value)
+
+
+def _prose_store() -> InMemoryClaimQueryStore:
+    store = InMemoryClaimQueryStore()
+    for key, fact in (
+        ("activity:github:pr:7", "fix utf-8 decoding error in parser"),
+        ("activity:linear:eng-123", "ENG-123 rollout of the parser"),
+    ):
+        store.add(
+            ClaimRow(
+                pot_id="p1",
+                predicate="TOUCHED",
+                subject_key=key,
+                object_key="repo:github.com/potpie-ai/potpie",
+                fact=fact,
+                evidence_strength="deterministic",
+            )
+        )
+    return store
+
+
+def test_identifier_shaped_word_in_prose_does_not_empty_search() -> None:
+    env = ReadOrchestrator(claim_query=_prose_store()).resolve(
+        pot_id="p1",
+        query="UTF-8 decoding error in parser",
+        include=["timeline"],
+        metadata={"search": True},
+    )
+
+    assert "activity:github:pr:7" in [item.candidate_key for item in env.items]
+    assert env.metadata["match_status"] == "possible_matches"
+    assert "exact_identifier" not in env.metadata
+
+
+def test_ticket_in_prose_ranks_its_record_first_without_dropping_others() -> None:
+    env = ReadOrchestrator(claim_query=_prose_store()).resolve(
+        pot_id="p1",
+        query="parser ENG-123 decoding error",
+        include=["timeline"],
+    )
+
+    keys = [item.candidate_key for item in env.items]
+    assert keys[0] == "activity:linear:eng-123"
+    assert "activity:github:pr:7" in keys
+    assert env.metadata["match_status"] == "possible_matches"
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["parser ENG-123 decoding error", "UTF-8 decoding error for ENG-123"],
+)
+def test_ticket_in_prose_survives_a_one_item_limit(query: str) -> None:
+    # The PR outranks the ticket on evidence strength, so the ticket only
+    # survives if it is promoted before the reader cuts to max_items.
+    store = InMemoryClaimQueryStore()
+    for key, strength in (
+        ("activity:github:pr:7", "deterministic"),
+        ("activity:linear:eng-123", "stated"),
+    ):
+        store.add(
+            ClaimRow(
+                pot_id="p1",
+                predicate="TOUCHED",
+                subject_key=key,
+                object_key="repo:github.com/potpie-ai/potpie",
+                fact=query,
+                evidence_strength=strength,
+            )
+        )
+
+    env = ReadOrchestrator(claim_query=store).resolve(
+        pot_id="p1",
+        query=query,
+        include=["timeline"],
+        max_items=1,
+    )
+
+    assert [item.candidate_key for item in env.items] == ["activity:linear:eng-123"]

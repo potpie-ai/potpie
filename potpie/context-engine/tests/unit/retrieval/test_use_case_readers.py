@@ -193,31 +193,32 @@ def test_coding_preferences_reader_query_filters_out_non_matching_preferences() 
     assert response.coverage_status == "empty"
 
 
-def test_coding_preferences_reader_query_threshold_can_be_relaxed() -> None:
+def test_coding_preferences_reader_task_sentence_finds_partial_match() -> None:
+    """A task sentence scores far below 0.70 and never contains every token.
+
+    The default floor is relative to the pool's best match, like docs and
+    timeline; an explicit ``query_threshold`` stays an absolute cut.
+    """
     store = _coding_preferences_reader_setup_store()
     reader = CodingPreferencesReader(claim_query=store, ranker=RankingService())
 
-    strict = reader.read(
-        ReadRequest(
-            pot_id="pot-1",
-            scope={"language": "python"},
-            query="httpx absent",
-            max_items=5,
+    def read(threshold: float | None):
+        return reader.read(
+            ReadRequest(
+                pot_id="pot-1",
+                scope={"language": "python"},
+                query="add retries to the httpx client in the billing job",
+                query_threshold=threshold,
+                max_items=5,
+            )
         )
-    )
-    relaxed = reader.read(
-        ReadRequest(
-            pot_id="pot-1",
-            scope={"language": "python"},
-            query="httpx absent",
-            query_threshold=0.30,
-            max_items=5,
-        )
-    )
 
-    assert strict.items == ()
-    assert relaxed.items
-    assert relaxed.items[0].candidate.payload["subject_key"] == "policy:use-httpx"
+    default = read(None)
+    assert [item.candidate.payload["subject_key"] for item in default.items] == [
+        "policy:use-httpx"
+    ]
+    assert default.items[0].candidate.semantic_similarity < 0.70
+    assert read(0.99).items == ()
 
 
 def test_coding_preferences_reader_empty_pool_reports_empty_coverage() -> None:
