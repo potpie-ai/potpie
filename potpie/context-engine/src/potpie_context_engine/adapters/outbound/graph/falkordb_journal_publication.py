@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 from dataclasses import replace
 import json
 import re
@@ -10,6 +9,7 @@ import re
 from potpie_context_engine.core.graph_journal import JournalError, journal_json
 
 from ._mutation_execution import _mutation_result_to_dict
+from .falkordb_receipts import pack_text
 
 _STATE = "PotpieRevision"
 _RECEIPT = "PotpieMutationReceipt"
@@ -24,7 +24,12 @@ def publish_query(
     receipt,
     result=None,
     execution=None,
+    journal=None,
 ):
+    """One command that writes the changed records, the next HEAD and receipt.
+
+    ``journal`` is the receipt's journal JSON when the caller already has it.
+    """
     params = {
         "pot": state.pot_id,
         "state": journal_json(state),
@@ -32,52 +37,66 @@ def publish_query(
         "old_head": receipt.parent_commit_id if receipt else state.head,
     }
     clauses = [f"MATCH (v:{_STATE} {{pot_id:$pot}}) WHERE v.journal=$state"]
-    changed = [after[key] for key in after if before.get(key) != after[key]]
-    for i, record in enumerate(sorted(changed, key=lambda r: r.kind != "entity")):
-        props = deepcopy(dict(record.fields["properties"]))
+    # Records that change the same way share one UNWIND statement: entities by
+    # the labels they gain and lose, claims by whether they carry a vector.
+    # Each row's identities are bound by a WITH before they are matched on:
+    # FalkorDB 6 rejects some commands that match on ``row.rid`` directly.
+    entities: dict[tuple, list] = {}
+    claims: dict[bool, list] = {}
+    for key, record in after.items():
+        old = before.get(key)
+        if old is record or old == record:
+            continue
+        props = dict(record.fields["properties"])
         props["retired"] = not record.fields.get("active", True)
         props["record_id"] = record.record_id
-        params[f"rid{i}"] = record.record_id
-        params[f"props{i}"] = props
         if record.kind == "entity":
             labels = record.fields["labels"]
-            old_labels = (
-                before[record.record_id].fields["labels"]
-                if record.record_id in before
-                else ()
-            )
+            old_labels = old.fields["labels"] if old is not None else ()
             if any(not _LABEL.fullmatch(label) for label in (*labels, *old_labels)):
                 raise JournalError("invalid native label")
-            remove = sorted(set(old_labels) - set(labels))
-            add = sorted(set(labels) - set(old_labels))
-            clauses.append(
-                f"CALL {{ WITH v MERGE (e:Entity {{group_id:$pot,record_id:$rid{i}}}) "
-                f"SET e=$props{i} "
-                + (f"REMOVE e:{':'.join(remove)} " if remove else "")
-                + (f"SET e:{':'.join(add)} " if add else "")
-                + f"RETURN count(e) AS count{i} }}"
+            shape = (
+                tuple(sorted(set(old_labels) - set(labels))),
+                tuple(sorted(set(labels) - set(old_labels))),
+            )
+            entities.setdefault(shape, []).append(
+                {"rid": record.record_id, "props": props}
             )
         else:
             vector = props.pop("fact_embedding", None)
+            row = {
+                "rid": record.record_id,
+                "src": record.fields["subject_record_id"],
+                "dst": record.fields["object_record_id"],
+                "props": props,
+            }
             if vector is not None:
-                params[f"vector{i}"] = vector
-            params.update(
-                {
-                    f"src{i}": record.fields["subject_record_id"],
-                    f"dst{i}": record.fields["object_record_id"],
-                }
-            )
-            clauses.append(
-                f"CALL {{ WITH v MATCH (a:Entity {{group_id:$pot,record_id:$src{i}}}), "
-                f"(b:Entity {{group_id:$pot,record_id:$dst{i}}}) "
-                f"MERGE (a)-[r:RELATES_TO {{group_id:$pot,record_id:$rid{i}}}]->(b) SET r=$props{i} "
-                + (
-                    f"SET r.fact_embedding=vecf32($vector{i}) "
-                    if vector is not None
-                    else ""
-                )
-                + f"RETURN count(r) AS count{i} }}"
-            )
+                row["vector"] = vector
+            claims.setdefault(vector is not None, []).append(row)
+    count = 0
+    for (remove, add), rows in entities.items():
+        params[f"records{count}"] = rows
+        clauses.append(
+            f"CALL {{ WITH v UNWIND $records{count} AS row WITH row, row.rid AS rid "
+            "MERGE (e:Entity {group_id:$pot,record_id:rid}) SET e=row.props "
+            + (f"REMOVE e:{':'.join(remove)} " if remove else "")
+            + (f"SET e:{':'.join(add)} " if add else "")
+            + f"RETURN count(e) AS count{count} }}"
+        )
+        count += 1
+    for has_vector, rows in claims.items():
+        params[f"records{count}"] = rows
+        clauses.append(
+            f"CALL {{ WITH v UNWIND $records{count} AS row "
+            "WITH row, row.src AS src, row.dst AS dst, row.rid AS rid "
+            "MATCH (a:Entity {group_id:$pot,record_id:src}), "
+            "(b:Entity {group_id:$pot,record_id:dst}) "
+            "MERGE (a)-[r:RELATES_TO {group_id:$pot,record_id:rid}]->(b) "
+            "SET r=row.props "
+            + ("SET r.fact_embedding=vecf32(row.vector) " if has_vector else "")
+            + f"RETURN count(r) AS count{count} }}"
+        )
+        count += 1
     next_state = state
     if receipt:
         clauses[0] += (
@@ -88,7 +107,7 @@ def publish_query(
         params.update(
             mid=receipt.commit_id,
             fingerprint=receipt.fingerprint,
-            journal=journal_json(receipt),
+            journal=pack_text(journal or journal_json(receipt)),
             payload=json.dumps(
                 {
                     "mutation_summary": {

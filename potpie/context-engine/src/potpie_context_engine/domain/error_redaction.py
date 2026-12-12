@@ -18,14 +18,17 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # GitHub tokens (classic / fine-grained / oauth / server / refresh)
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"), "***"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), "***"),
-    # Bearer / token / apikey style "key = value" pairs. The value run is
-    # masked to the end of its segment so multi-token values like
+    # Bearer / token / apikey style "key = value" pairs, with the key and
+    # value optionally quoted as in a repr'd or JSON header mapping. The value
+    # run is masked to the end of its segment so multi-token values like
     # ``Authorization: Bearer <tok>`` are fully removed.
     (
         re.compile(
             r"(?i)\b(authorization|bearer|token|api[_-]?key|secret|"
-            r"password|access[_-]?token)\b\s*[:=]\s*"
-            r"[^\r\n,;\"'\s][^\r\n,;\"']*"
+            r"password|access[_-]?token)\b[\"']?\s*[:=]\s*"
+            # A quoted value runs to its closing quote, past any delimiter.
+            r"(?:\"(?:[^\"\\\r\n]|\\.)*\"?|'(?:[^'\\\r\n]|\\.)*'?"
+            r"|[^\r\n,;\"'\s][^\r\n,;\"']*)"
         ),
         r"\1=***",
     ),

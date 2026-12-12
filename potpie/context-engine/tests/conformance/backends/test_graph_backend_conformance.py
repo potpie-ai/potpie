@@ -13,6 +13,7 @@ hook points at; new backends drop into ``FULL_PROFILES`` / ``PARTIAL_PROFILES``.
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -237,11 +238,52 @@ def test_capabilities_match_behavior(profile, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("profile", FULL_PROFILES)
+def test_semantic_search_keeps_every_filter(profile, tmp_path, monkeypatch):
+    backend = _build(profile, tmp_path, monkeypatch)
+    backend.mutation.apply(_plan(), expected_pot_id=POT)
+    assert backend.semantic.search(pot_id=POT, query="logging", k=5)
+    for filter_ in (
+        ClaimQueryFilter(pot_id=POT, exact_text_in=("no-such-text",)),
+        ClaimQueryFilter(pot_id=POT, claim_key_in=("no-such-claim",)),
+        ClaimQueryFilter(pot_id=POT, environment_in=("production",)),
+    ):
+        assert (
+            backend.semantic.search(pot_id=POT, query="logging", k=5, filter_=filter_)
+            == []
+        )
+
+
+@pytest.mark.parametrize("profile", RUNNABLE_PROFILES)
 def test_reset_clears_pot(profile, tmp_path, monkeypatch):
     backend = _build(profile, tmp_path, monkeypatch)
     backend.mutation.apply(_plan(), expected_pot_id=POT)
-    backend.mutation.reset_pot(POT)
+    # hard_reset_pot purges the pot's resources only when ``ok`` is true.
+    assert backend.mutation.reset_pot(POT)["ok"] is True
     assert backend.claim_query.find_claims(ClaimQueryFilter(pot_id=POT)) == []
+
+
+@pytest.mark.parametrize("profile", RUNNABLE_PROFILES)
+def test_source_ref_filter_ignores_case(profile, tmp_path, monkeypatch):
+    backend = _build(profile, tmp_path / "backend", monkeypatch)
+    workbench = GraphWorkbenchService(
+        backend=backend,
+        plan_store=LocalSqliteGraphPlanStore(home=tmp_path / "workbench"),
+        inbox_store=LocalJsonGraphInboxStore(home=tmp_path / "workbench"),
+    )
+    proposal = workbench.propose(_semantic_payload(), pot_id=POT)
+    assert workbench.commit(proposal.plan_id, pot_id=POT).ok is True
+
+    def matches(*refs: str) -> int:
+        return len(
+            backend.claim_query.find_claims(
+                ClaimQueryFilter(pot_id=POT, source_ref_in=refs)
+            )
+        )
+
+    assert matches("repo:manifest") == 1
+    assert matches("REPO:Manifest ") == 1
+    assert matches("repo:manifes") == 0
+    assert matches("repo:other") == 0
 
 
 def test_embedded_persists_across_instances(tmp_path):
@@ -274,6 +316,7 @@ def test_embedded_unbuilt_profile_fails_closed():
     CapabilityNotImplemented — proven via the neo4j projections, which are
     derivable stubs (no live driver needed to construct the stub)."""
     from potpie_context_engine.adapters.outbound.graph.backends._unimplemented import (
+        UnimplementedMutation,
         UnimplementedSemantic,
     )
 
@@ -282,6 +325,12 @@ def test_embedded_unbuilt_profile_fails_closed():
         stub.search(pot_id=POT, query="x")
     assert exc.value.capability == "graph.neo4j.semantic.search"
     assert exc.value.recommended_next_action
+
+    with pytest.raises(CapabilityNotImplemented) as exc:
+        asyncio.run(
+            UnimplementedMutation("neo4j").apply_async(_plan(), expected_pot_id=POT)
+        )
+    assert exc.value.capability == "graph.neo4j.mutation.apply_async"
 
 
 @pytest.mark.parametrize("profile", RUNNABLE_PROFILES)

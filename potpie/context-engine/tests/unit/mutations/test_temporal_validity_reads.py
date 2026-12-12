@@ -181,7 +181,7 @@ class _FalkorGraph:
     def __init__(self) -> None:
         self.captured: list[tuple[str, dict[str, object]]] = []
 
-    def query(self, query: str, params: dict[str, object]):
+    def ro_query(self, query: str, params: dict[str, object]):
         self.captured.append((query, params))
         return _FalkorResult()
 
@@ -202,7 +202,12 @@ def test_database_adapters_do_not_compare_iso_strings(adapter: str) -> None:
         )
         query, params = graph.captured[0]
 
-    assert params["query_time"] == point.isoformat()
+    if adapter == "neo4j":
+        assert params["query_time"] == point.isoformat()
+    else:
+        # FalkorDB compares instants on hydrated rows; no time reaches a query.
+        assert not {"query_time", "as_of", "va_after", "va_before"} & params.keys()
+        assert "valid_at" not in query and "invalid_at" not in query
     assert "$query_time" not in query
     assert "$va_after" not in query
     assert "$va_before" not in query

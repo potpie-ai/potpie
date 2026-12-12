@@ -27,6 +27,7 @@ import json
 import logging
 import re
 from datetime import date, datetime, time, timezone
+from collections.abc import Iterable
 from typing import Any
 
 from potpie_context_engine.core.definition import (
@@ -167,18 +168,38 @@ def _render_fact(
     return f"{from_key} {predicate} {to_key}"
 
 
-def _embedding_props(
-    *,
-    embedder: Any | None,
-    predicate: str,
-    from_key: str,
-    to_key: str,
-    edge_props: dict[str, Any],
+def embed_claim_cards(
+    embedder: Any | None, cards: Iterable[str | None], cache: dict[str, Any]
 ) -> dict[str, Any]:
-    """Build embedding properties for a claim edge, if an embedder is wired."""
-    if embedder is None:
-        return {}
-    card = build_retrieval_card(
+    """Embed the cards ``cache`` lacks in one model call, and return ``cache``.
+
+    Best-effort like every claim embedding: a card whose embedding fails stays
+    out of the cache and its claim is written without a vector.
+    """
+    missing = [card for card in dict.fromkeys(cards) if card and card not in cache]
+    if embedder is None or not missing:
+        return cache
+    try:
+        vectors = list(embedder.embed_many(missing))
+        if len(vectors) != len(missing):
+            raise ValueError(f"{len(vectors)} vectors for {len(missing)} cards")
+        # Cached only once the whole batch is known to line up.
+        cache.update(zip(missing, vectors))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("batched claim embedding failed, embedding singly: %s", exc)
+        for card in missing:
+            try:
+                cache[card] = embedder.embed(card)
+            except Exception as single:  # noqa: BLE001
+                logger.warning("claim embedding skipped: %s", single)
+    return cache
+
+
+def claim_embedding_card(
+    *, predicate: str, from_key: str, to_key: str, edge_props: dict[str, Any]
+) -> str | None:
+    """The text a claim is embedded from."""
+    return build_retrieval_card(
         description=edge_props.get("description")
         if isinstance(edge_props.get("description"), str)
         else None,
@@ -192,15 +213,42 @@ def _embedding_props(
         if isinstance(edge_props.get("code_scope"), dict)
         else None,
     )
+
+
+def _embedding_props(
+    *,
+    embedder: Any | None,
+    predicate: str,
+    from_key: str,
+    to_key: str,
+    edge_props: dict[str, Any],
+    vectors: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build embedding properties for a claim edge, if an embedder is wired.
+
+    ``vectors`` holds embeddings already computed by :func:`embed_claim_cards`;
+    a card missing from it gets no embedding.
+    """
+    if embedder is None:
+        return {}
+    card = claim_embedding_card(
+        predicate=predicate, from_key=from_key, to_key=to_key, edge_props=edge_props
+    )
     if not card:
         return {}
-    # Embeddings are best-effort enrichment: a model/runtime error must not abort
-    # the structural edge write. Degrade to no embedding props and persist anyway.
-    try:
-        embedding = embedder.embed(card)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("claim embedding skipped: %s", exc)
-        return {}
+    if vectors is not None:
+        embedding = vectors.get(card)
+        if embedding is None:
+            return {}
+    else:
+        # Embeddings are best-effort enrichment: a model/runtime error must not
+        # abort the structural edge write. Degrade to no embedding props and
+        # persist anyway.
+        try:
+            embedding = embedder.embed(card)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("claim embedding skipped: %s", exc)
+            return {}
     return {
         "fact_embedding": [float(x) for x in embedding],
         "embedding_model": getattr(embedder, "name", "unknown"),
