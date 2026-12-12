@@ -1206,3 +1206,33 @@ def test_open_keeps_records_of_uploads_that_may_not_be_sent_yet(tmp_path):
         "SELECT attempt FROM qdrant_upload_attempts"
     )
     assert [row[0] for row in rows] == ["paused"]
+
+
+def test_failed_upload_record_is_retried_by_the_next_drain(tmp_path):
+    index = make_index(tmp_path)
+    import_doc(index)
+    remote = index.transport
+    upsert = remote.upsert
+    conn = index._connect()
+    conn.execute("PRAGMA busy_timeout=0")
+    blocker = sqlite3.connect(index.path, timeout=0)
+
+    def delete_land_fail_while_busy(collection, points):
+        remote.upsert = upsert
+        index.drop_document(pot_id="p", slug="guide")
+        assert index.drain().remaining == 0
+        remote.lose_upsert_ack = True
+        # Another writer holds SQLite, so the failure cannot be recorded.
+        blocker.execute("BEGIN IMMEDIATE")
+        upsert(collection, points)
+
+    remote.upsert = delete_land_fail_while_busy
+    try:
+        assert index.drain().detail
+    finally:
+        blocker.rollback()
+        blocker.close()
+    assert len(remote.collections[index.collection]) == 5
+    assert index.pending_count() > 0
+    assert index.drain().remaining == 0
+    assert not remote.collections[index.collection]

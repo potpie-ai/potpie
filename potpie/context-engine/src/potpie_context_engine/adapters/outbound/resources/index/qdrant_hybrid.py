@@ -74,6 +74,8 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
     _health_checked: float = field(default=float("-inf"), init=False, repr=False)
     _owns_transport: bool = field(default=False, init=False, repr=False)
     _stale_point_ids: set[str] = field(default_factory=set, init=False, repr=False)
+    _unacknowledged: set[str] = field(default_factory=set, init=False, repr=False)
+    """Upload attempts whose failure could not be recorded; the drain retries."""
 
     def _reconcile_embedder(self, conn: sqlite3.Connection) -> None:
         self._namespace = sync.initialize(conn)
@@ -440,6 +442,7 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             error = None
             if conn is not None and budget > 0:
                 try:
+                    self._reconcile_unacknowledged(conn)
                     processed += sync.delete_pending(
                         conn,
                         self._client(),
@@ -465,6 +468,7 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             try:
                 # Each category has a finite budget, so deletion/migration cannot
                 # starve embedding or make a pass run indefinitely.
+                self._reconcile_unacknowledged(conn)
                 processed += sync.delete_pending(
                     conn,
                     self._client(),
@@ -519,6 +523,7 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                         pot_id=pot_id,
                         size=size,
                         lock=self._lock,
+                        unacknowledged=self._unacknowledged,
                     )
                     if not count:
                         break
@@ -537,6 +542,14 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             detail=error,
             processed=processed,
         )
+
+    def _reconcile_unacknowledged(self, conn: sqlite3.Connection) -> None:
+        if not self._unacknowledged:
+            return
+        try:
+            sync.reconcile_attempts(conn, self._unacknowledged, lock=self._lock)
+        except sqlite3.Error as exc:
+            raise QdrantError(f"upload record still unavailable: {exc}") from exc
 
     def _compact(self, processed: int, remaining: int, error: str | None) -> None:
         """Compact the vector store once a pass's writes have settled.
@@ -573,11 +586,14 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
         if conn is None:
             return 0
         with self._lock:
+            # An unrecorded upload outcome is outstanding work until the
+            # drain records it.
+            unrecorded = len(self._unacknowledged)
             if self.embedder is None:
-                return sync.pending_delete_count(
+                return unrecorded + sync.pending_delete_count(
                     conn, destination=self.destination, pot_id=pot_id
                 )
-            return sync.pending_count(
+            return unrecorded + sync.pending_count(
                 conn,
                 collection=self.collection,
                 destination=self.destination,

@@ -285,8 +285,12 @@ def publish(
     pot_id: str | None,
     size: int,
     lock: AbstractContextManager[Any] | None = None,
+    unacknowledged: set[str] | None = None,
 ) -> int:
-    """Upload one batch; ``lock`` guards ``conn`` but not the remote call."""
+    """Upload one batch; ``lock`` guards ``conn`` but not the remote call.
+
+    An attempt whose failure could not be recorded is added to
+    ``unacknowledged`` for :func:`reconcile_attempts` to retry."""
     guard = lock if lock is not None else nullcontext()
     scope = " AND p.pot_id=?" if pot_id else ""
     params: list[Any] = [collection]
@@ -372,10 +376,45 @@ def publish(
         try:
             acknowledge(landed=False)
         except Exception:  # noqa: BLE001 - report the upload failure
-            pass
+            if unacknowledged is not None:
+                unacknowledged.add(attempt)
         raise
     acknowledge(landed=True)
     return len(rows)
+
+
+def reconcile_attempts(
+    conn: sqlite3.Connection,
+    attempts: set[str],
+    *,
+    lock: AbstractContextManager[Any] | None = None,
+) -> int:
+    """Finish recording failed uploads whose acknowledgement itself failed.
+
+    Their requests already returned, so each is settled like a failed
+    acknowledgement: deletes are re-armed for points removed meanwhile, and
+    nothing is marked synced. Attempts that still cannot be recorded stay in
+    ``attempts``; a reopen also recovers them from the durable record."""
+    guard = lock if lock is not None else nullcontext()
+    for attempt in sorted(attempts):
+        with guard, write_transaction(conn):
+            rearm_deletes(
+                conn,
+                [
+                    str(row[0])
+                    for row in conn.execute(
+                        "SELECT point_id FROM qdrant_upload_attempts u "
+                        "WHERE attempt=? AND NOT EXISTS(SELECT 1 FROM qdrant_points p "
+                        "WHERE p.point_id=u.point_id)",
+                        (attempt,),
+                    )
+                ],
+            )
+            conn.execute(
+                "DELETE FROM qdrant_upload_attempts WHERE attempt=?", (attempt,)
+            )
+        attempts.discard(attempt)
+    return len(attempts)
 
 
 def delete_pending(
