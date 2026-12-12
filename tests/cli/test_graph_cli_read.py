@@ -219,6 +219,8 @@ def test_graph_read_timeline_defaults_to_deduped_event_json() -> None:
     assert "unsupported" not in body
     assert body["read_shape"] == "events"
     assert body["event_count"] == 1
+    # The engine returned two events; the one cut by --limit is reported.
+    assert body["omitted_event_count"] == 1
     assert body["events"][0]["source_refs"] == ["github:pr:2"]
     assert body["freshness"]["local_worktree_included"] is False
     assert "items" not in body
@@ -344,6 +346,16 @@ def test_graph_read_table_format_renders_pipe_table() -> None:
     ]
     assert data_lines
     assert not any(line.lstrip().startswith("•") for line in data_lines)
+
+
+@pytest.mark.parametrize("format_", ["events", "table"])
+def test_graph_read_timeline_text_reports_events_cut_by_limit(format_: str) -> None:
+    cut = _invoke_timeline_read_text("--format", format_, "--limit", "1")
+    whole = _invoke_timeline_read_text("--format", format_, "--limit", "2")
+
+    assert "events=1 " in cut
+    assert "omitted_events=1" in cut
+    assert "omitted_events" not in whole
 
 
 def test_graph_read_events_format_uses_bullets_not_table() -> None:

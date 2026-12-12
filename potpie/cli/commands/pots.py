@@ -285,6 +285,49 @@ def register_repo_source(
     ``location`` on the source row, and sets the repo-local default unless
     ``make_default`` is false.
     """
+    resolved_location, repo_key = check_repo_source(
+        host, location=location, make_default=make_default
+    )
+    existing = _matching_repo_source(
+        host,
+        pot_id=pot_id,
+        resolved_location=resolved_location,
+        repo_key=repo_key,
+    )
+    if existing is not None:
+        src = existing
+    else:
+        src = pot_directory(runtime=host).add_source(
+            pot_id=pot_id,
+            kind="repo",
+            location=resolved_location,
+            name=name,
+        )
+    repo_default_set = False
+    if make_default:
+        pot_directory(runtime=host).set_repo_default(repo=repo_key, pot_id=pot_id)
+        repo_default_set = True
+    return {
+        "source_id": src.source_id,
+        "kind": src.kind,
+        "name": src.name,
+        "location": resolved_location,
+        "pot_id": pot_id,
+        "repo_default_set": repo_default_set,
+        "repo_key": repo_key,
+        "registration_only": True,
+    }
+
+
+def check_repo_source(
+    host: Any, *, location: str, make_default: bool
+) -> tuple[str, str | None]:
+    """Refuse a repo source this host cannot register, before anything changes.
+
+    Needs no pot, so ``pot create --repo`` runs it first: a refused source
+    then leaves no new pot behind, active or not. Returns the resolved
+    location and its repo key.
+    """
     resolved_location = resolve_repo_location(location)
     repo_key = repo_identity_key(resolved_location)
     if current_origin() == "managed" and not is_remote_repo_key(repo_key):
@@ -301,51 +344,20 @@ def register_repo_source(
                 "remote, e.g. 'potpie source add repo github.com/<owner>/<repo>'"
             ),
         )
-    repo_default_set = False
-    repo_default_setter = None
     if make_default:
-        pot_service = pot_directory(runtime=host)
-        if not pot_service.supports_repo_defaults:
+        if not pot_directory(runtime=host).supports_repo_defaults:
             fail(
                 code="repo_default_unavailable",
                 message="This host does not support repo default bindings.",
                 next_action="upgrade the local context-engine host",
             )
-        repo_default_setter = pot_service.set_repo_default
-    existing = _matching_repo_source(
-        host,
-        pot_id=pot_id,
-        resolved_location=resolved_location,
-        repo_key=repo_key,
-    )
-    if existing is not None:
-        src = existing
-    else:
-        src = pot_directory(runtime=host).add_source(
-            pot_id=pot_id,
-            kind="repo",
-            location=resolved_location,
-            name=name,
-        )
-    if make_default:
         if not repo_key:
             fail(
                 code="repo_unresolved",
                 message="Could not resolve the repository identity.",
                 next_action="pass a repo location such as '<owner>/<repo>'",
             )
-        repo_default_setter(repo=repo_key, pot_id=pot_id)
-        repo_default_set = True
-    return {
-        "source_id": src.source_id,
-        "kind": src.kind,
-        "name": src.name,
-        "location": resolved_location,
-        "pot_id": pot_id,
-        "repo_default_set": repo_default_set,
-        "repo_key": repo_key,
-        "registration_only": True,
-    }
+    return resolved_location, repo_key
 
 
 @pot_app.command("create")
@@ -365,6 +377,8 @@ def pot_create(
 ) -> None:
     with contract():
         host = get_root_runtime()
+        if repo is not None:
+            check_repo_source(host, location=repo, make_default=not no_default)
         pot = pot_directory(runtime=host).create_pot(name=name, use=use)
         # ``create`` reuses a live pot of the same name so ``setup`` can re-run.
         # Saying "created" for a pot that already holds a project's memory reads
