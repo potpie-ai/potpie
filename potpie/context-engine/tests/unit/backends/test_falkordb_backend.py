@@ -19,7 +19,6 @@ from potpie_context_engine.adapters.outbound.graph.entity_label_repair import (
     repaired_entity_labels,
 )
 from potpie_context_engine.bootstrap.ingestion_server import build_ingestion_server
-from potpie_context_engine.core.context_events import EventRef
 from potpie_context_engine.core.definition import (
     DEFAULT_GRAPH_DEFINITION,
     GraphExtension,
@@ -27,13 +26,12 @@ from potpie_context_engine.core.definition import (
 from potpie_context_engine.core.graph_mutations import (
     EdgeUpsert,
     EntityUpsert,
-    ProvenanceRef,
 )
 from potpie_context_engine.core.identity import IdentityClass
 from potpie_context_engine.core.ontology import EntityTypeSpec
 from potpie_context_engine.core.ports.graph.backend import GraphBackend
 from potpie_context_engine.core.reconciliation import MutationBatch
-from potpie_context_engine.core.errors import ReconciliationApplyError
+from potpie_context_engine.core.errors import CapabilityNotImplemented
 
 pytestmark = pytest.mark.unit
 
@@ -62,37 +60,6 @@ class _Settings:
         return ".potpie/test/falkordb.db"
 
 
-class _Writer:
-    enabled = True
-
-    def __init__(self) -> None:
-        self.entities = []
-        self.edges = []
-
-    async def ensure_indexes(self) -> bool:
-        return True
-
-    async def claim_rows(self, pot_id, **scope):
-        return []
-
-    async def upsert_entities(self, pot_id, items, provenance: ProvenanceRef) -> int:
-        self.entities.extend(items)
-        return len(items)
-
-    async def upsert_edges(self, pot_id, items, provenance: ProvenanceRef) -> int:
-        self.edges.extend(items)
-        return len(items)
-
-    async def delete_edges(self, pot_id, items, provenance: ProvenanceRef) -> int:
-        return len(items)
-
-    async def invalidate(self, pot_id, items, provenance: ProvenanceRef) -> int:
-        return len(items)
-
-    async def reset_pot(self, pot_id: str) -> dict:
-        return {"ok": True, "group_id_nodes_before": 0, "group_id_nodes_remaining": 0}
-
-
 class _FakeResult:
     def __init__(self, names, rows):
         self.header = [[1, name] for name in names]
@@ -100,9 +67,12 @@ class _FakeResult:
 
 
 @pytest.mark.asyncio
-async def test_injected_writer_requires_claim_reads_before_any_write():
+async def test_injected_writer_without_atomic_path_is_refused_before_any_write():
+    # A writer with no graph handle cannot write in one guarded step, so the
+    # backend refuses it instead of issuing unversioned, receiptless writes.
     writer = SimpleNamespace(
         enabled=True,
+        claim_rows=AsyncMock(return_value=[]),
         upsert_entities=AsyncMock(),
         upsert_edges=AsyncMock(),
         delete_edges=AsyncMock(),
@@ -116,7 +86,7 @@ async def test_injected_writer_requires_claim_reads_before_any_write():
         ],
         edge_upserts=[EdgeUpsert("DEPENDS_ON", "service:a", "service:b")],
     )
-    with pytest.raises(ReconciliationApplyError, match="scoped claim_rows"):
+    with pytest.raises(CapabilityNotImplemented, match="mutation.atomic"):
         await backend.mutation.apply_async(plan, expected_pot_id="p")
     writer.upsert_entities.assert_not_awaited()
     writer.upsert_edges.assert_not_awaited()
@@ -265,31 +235,6 @@ def test_build_backend_registers_falkordb_lite_without_connecting(profile) -> No
         "analytics",
         "snapshot",
     )
-
-
-async def test_falkordb_backend_apply_uses_writer() -> None:
-    writer = _Writer()
-    backend = FalkorDBGraphBackend(_Settings(), writer=writer)
-    plan = MutationBatch(
-        event_ref=EventRef(event_id="e1", source_system="agent", pot_id="p1"),
-        entity_upserts=[
-            EntityUpsert(entity_key="service:web", labels=("Entity", "Service"))
-        ],
-        edge_upserts=[
-            EdgeUpsert(
-                edge_type="DEPENDS_ON",
-                from_entity_key="service:web",
-                to_entity_key="service:auth",
-                properties={"fact": "web depends on auth"},
-            )
-        ],
-    )
-
-    result = await backend.mutation.apply_async(plan, expected_pot_id="p1")
-
-    assert result.ok
-    assert len(writer.entities) == 1
-    assert len(writer.edges) == 1
 
 
 @pytest.fixture

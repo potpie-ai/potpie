@@ -36,13 +36,8 @@ from potpie_context_engine.core.reconciliation import MutationBatch, MutationRes
 from potpie_context_engine.core.reconciliation_config import ReconciliationConfig
 
 from potpie_context_engine.adapters.outbound.graph._mutation_execution import (
-    MutationExecutionRegistry,
     mutation_batch_fingerprint,
-    validate_execution_replay,
     validate_prepared_execution,
-)
-from potpie_context_engine.adapters.outbound.graph.apply_plan import (
-    apply_mutation_batch,
 )
 from potpie_context_engine.adapters.outbound.graph.backends.claim_query_semantic import (
     ClaimQuerySemanticSearch,
@@ -140,9 +135,6 @@ class _FalkorDBMutation:
     writer: GraphWriterPort
     profile: str = _PROFILE
     definition: GraphDefinition = DEFAULT_GRAPH_DEFINITION
-    execution_registry: MutationExecutionRegistry = field(
-        default_factory=MutationExecutionRegistry
-    )
 
     @property
     def atomic_mutations_supported(self) -> bool:
@@ -185,27 +177,14 @@ class _FalkorDBMutation:
         provenance_context: ProvenanceContext | None = None,
         reconciliation_config: ReconciliationConfig | None = None,
     ) -> MutationResult:
+        # Without a graph handle a write would bypass the guarded single-query
+        # path: no revision check, no version bump, and no durable receipt.
+        self._require_native()
         context = self._context(provenance_context)
         mutation_id = context.mutation_id
         validate_prepared_execution(
             plan, pot_id=expected_pot_id, mutation_id=mutation_id, provenance=context
         )
-        if not hasattr(self.writer, "_get_graph"):
-            result = await self.execution_registry.execute_async(
-                plan,
-                expected_pot_id=expected_pot_id,
-                mutation_id=mutation_id,
-                operation=lambda: apply_mutation_batch(
-                    self.writer,
-                    plan,
-                    expected_pot_id=expected_pot_id,
-                    provenance_context=context,
-                    definition=self.definition,
-                    reconciliation_config=reconciliation_config,
-                ),
-            )
-            validate_execution_replay(result, provenance=context)
-            return result
         return await asyncio.to_thread(
             self._compare_and_apply_sync,
             plan,
@@ -289,11 +268,6 @@ class _FalkorDBMutation:
         mutation_id: str,
     ) -> MutationExecutionLookup:
         if not self.atomic_mutations_supported:
-            lookup = self.execution_registry.lookup(
-                plan, expected_pot_id=expected_pot_id, mutation_id=mutation_id
-            )
-            if lookup.state != MutationExecutionState.absent.value:
-                return lookup
             return MutationExecutionLookup(
                 MutationExecutionState.unsupported.value,
                 mutation_id,
@@ -463,10 +437,6 @@ class FalkorDBGraphBackend:
     profile_name: str = _PROFILE
     force_mode: str | None = None
     definition: GraphDefinition = DEFAULT_GRAPH_DEFINITION
-    execution_registry: MutationExecutionRegistry = field(
-        default_factory=MutationExecutionRegistry,
-        repr=False,
-    )
     resource_exists: Any = None
     # Kept on the backend because ``analytics`` builds a new adapter per access.
     summary_cache: PotSummaryCache = field(default_factory=PotSummaryCache, repr=False)
@@ -499,7 +469,6 @@ class FalkorDBGraphBackend:
             writer,
             profile=self.profile_name,
             definition=self.definition,
-            execution_registry=self.execution_registry,
         )
         self._semantic = ClaimQuerySemanticSearch(self._claim_query)
 

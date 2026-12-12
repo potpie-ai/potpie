@@ -650,7 +650,7 @@ def test_retry_after_confirmed_absence_rechecks_graph_versions() -> None:
     assert flaky.mutation_ids.count(failed.mutation_id) == 1
 
 
-def test_backend_exception_after_side_effect_retries_idempotently() -> None:
+def test_backend_exception_after_side_effect_records_commit_once() -> None:
     mutation_count = 0
 
     def count_mutation() -> None:
@@ -664,22 +664,23 @@ def test_backend_exception_after_side_effect_retries_idempotently() -> None:
     backend._mutation = flaky
     proposal = workbench.propose(_link_payload(), pot_id=POT)
 
-    failed = workbench.commit(proposal.plan_id, pot_id=POT)
-    rows_after_failure = backend.claim_query.find_claims(ClaimQueryFilter(pot_id=POT))
+    # The write landed before the error, so the commit reports it as landed.
+    first = workbench.commit(proposal.plan_id, pot_id=POT)
+    rows_after_first = backend.claim_query.find_claims(ClaimQueryFilter(pot_id=POT))
     retried = workbench.commit(proposal.plan_id, pot_id=POT)
     rows_after_retry = backend.claim_query.find_claims(ClaimQueryFilter(pot_id=POT))
 
-    assert failed.ok is False
-    assert failed.status == GraphMutationPlanStatus.error.value
-    assert failed.mutation_id
-    assert len(rows_after_failure) == 1
-    assert rows_after_failure[0].mutation_id == failed.mutation_id
+    assert first.ok is True
+    assert first.status == GraphMutationPlanStatus.committed.value
+    assert first.mutation_id
+    assert len(rows_after_first) == 1
+    assert rows_after_first[0].mutation_id == first.mutation_id
     assert retried.ok is True
-    assert retried.mutation_id == failed.mutation_id
-    assert flaky.mutation_ids == [failed.mutation_id]
+    assert retried.mutation_id == first.mutation_id
+    assert flaky.mutation_ids == [first.mutation_id]
     assert mutation_count == 1
     assert len(rows_after_retry) == 1
-    assert rows_after_retry[0].mutation_id == failed.mutation_id
+    assert rows_after_retry[0].mutation_id == first.mutation_id
     stored = store.get(pot_id=POT, plan_id=proposal.plan_id)
     assert stored is not None
     assert stored.status == GraphMutationPlanStatus.committed.value
