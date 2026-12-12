@@ -559,14 +559,17 @@ def test_a_path_search_cut_short_by_the_server_says_so(tmp_path):
             del client.execute_command
 
 
-def test_a_ranked_read_keeps_a_text_match_stored_without_a_vector(database, base):
+@pytest.mark.parametrize("limit", [5, None])
+def test_a_ranked_read_keeps_a_text_match_stored_without_a_vector(
+    database, base, limit
+):
     embedded = pots_backend(database, base, embedder=Embedder())
     write(embedded, "pot", dependency("service:db"), "m1")
     # Written with no embedder, as claims were before they were embedded.
     write(pots_backend(database, base), "pot", dependency("service:cache"), "m2")
 
     found = embedded.claim_query.find_claims(
-        ClaimQueryFilter(pot_id="pot", fact_query="web service:cache", limit=5)
+        ClaimQueryFilter(pot_id="pot", fact_query="web service:cache", limit=limit)
     )
 
     # The vector ranking finds only service:db, at similarity 0 (the lexical

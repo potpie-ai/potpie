@@ -24,6 +24,7 @@ from dataclasses import replace
 from itertools import islice
 from typing import Any
 
+from potpie_context_engine.core.claim_codec import claim_properties
 from potpie_context_engine.core.ports.claim_query import (
     AllowedSources,
     ClaimQueryFilter,
@@ -398,9 +399,11 @@ class FalkorDBInspection:
                     row_from_record({"props": props})
                 ):
                     yield rec, props
-            if len(recs) < page:
+            # The server may cut a page below ``page`` (RESULTSET_SIZE), so
+            # only an empty page means the rows ran out.
+            if not recs:
                 return
-            skip += page
+            skip += len(recs)
 
     def slice(
         self,
@@ -425,22 +428,29 @@ class FalkorDBInspection:
             {"gid": pot_id, "limit": _MAX_NODES + 1},
             allowed,
         )
+        # An edge counts toward the limit only with both its ends among the
+        # nodes returned, so none dangles past the node cap.
+        kept_nodes = {rec["key"] for rec in node_recs[:_MAX_NODES]}
         edge_params: dict[str, Any] = {"gid": pot_id}
         if preds:
             edge_params["preds"] = preds
         edge_recs = list(
             islice(
-                self._current_edges(
-                    _edges_cypher(
-                        self._per_pot,
-                        predicates=bool(preds),
+                (
+                    (rec, props)
+                    for rec, props in self._current_edges(
+                        _edges_cypher(
+                            self._per_pot,
+                            predicates=bool(preds),
+                            include_invalid=bool(filter_.include_invalidated),
+                            visible=("r", "a", "b") if visible else (),
+                        ),
+                        edge_params,
+                        allowed,
+                        page=max_edges + 1,
                         include_invalid=bool(filter_.include_invalidated),
-                        visible=("r", "a", "b") if visible else (),
-                    ),
-                    edge_params,
-                    allowed,
-                    page=max_edges + 1,
-                    include_invalid=bool(filter_.include_invalidated),
+                    )
+                    if rec["source"] in kept_nodes and rec["target"] in kept_nodes
                 ),
                 max_edges + 1,
             )
@@ -508,7 +518,12 @@ class FalkorDBInspection:
                     predicate=row.predicate,
                     from_key=row.subject_key,
                     to_key=row.object_key,
-                    properties=dict(row.properties),
+                    # The row keeps canonical fields out of ``properties``.
+                    properties={
+                        key: value
+                        for key, value in _clean_props(claim_properties(row)).items()
+                        if value is not None
+                    },
                 )
                 for row in rows
             ),

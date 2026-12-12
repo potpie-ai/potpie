@@ -33,6 +33,8 @@ class _FakeGraph:
         self, cypher: str, params: dict[str, Any] | None = None
     ) -> _FakeResult:
         self.queries.append(cypher)
+        if (params or {}).get("skip"):  # every canned edge fits the first page
+            return _FakeResult(["source", "target", "predicate"], [])
         if "$frontier" in cypher:  # neighborhood incident edges
             return _FakeResult(
                 ["source", "target", "predicate"],
@@ -90,9 +92,12 @@ class _CapGraph:
         self, cypher: str, params: dict[str, Any] | None = None
     ) -> _FakeResult:
         params = params or {}
+        if params.get("skip"):  # every canned edge fits the first page
+            return _FakeResult(["source", "target", "predicate"], [])
         if "a.entity_key AS source" in cypher:
             edge_count = params["limit"] - (0 if self.extra_edge else 1)
-            rows = [["person:y", "repo:x", "PERFORMED"]] * edge_count
+            # Both ends are among the nodes this fake returns.
+            rows = [["repo:x", "repo:x", "PERFORMED"]] * edge_count
             return _FakeResult(["source", "target", "predicate"], rows)
         node_count = params["limit"] - (0 if self.extra_node else 1)
         rows = [["repo:x", ["Entity", "Repository"], {"name": "x"}]] * node_count
@@ -130,7 +135,9 @@ def test_neighborhood_clamps_depth() -> None:
     # since the fake always returns the same edge → BFS converges immediately).
     insp.neighborhood(pot_id=POT, entity_key="repo:x", depth=99)
     incident_rounds = sum(1 for q in g.queries if "$frontier" in q)
-    assert 1 <= incident_rounds <= 4
+    # At most four hops and one probe past the cap, two directions each, and
+    # each read ends with an empty page.
+    assert 1 <= incident_rounds <= (4 + 1) * 2 * 2
 
 
 def test_slice_uses_claim_query_for_scoped_filters() -> None:
@@ -151,6 +158,9 @@ def test_slice_uses_claim_query_for_scoped_filters() -> None:
     assert len(sl.edges) == 1
     assert sl.edges[0].predicate == "DEPLOYED_TO"
     assert {node.key for node in sl.nodes} == {"service:web", "environment:prod"}
+    # A filtered edge keeps the claim's own fields, not only its extras.
+    assert sl.edges[0].properties["claim_key"] == "c1"
+    assert sl.edges[0].properties["subgraph"] == "deployments"
     assert sl.truncated is False
 
 
@@ -419,3 +429,46 @@ def test_filtered_slice_refills_with_at_most_one_more_read() -> None:
 
     assert [(e.from_key, e.to_key) for e in sl.edges] == [("a", "b")]
     assert claims.limits == [2, None]
+
+
+def test_paging_survives_a_server_that_cuts_pages_short() -> None:
+    expired = {"valid_until": "2000-01-01T00:00:00+00:00"}
+
+    class _CapsAtTwo(_FakeGraph):
+        def ro_query(self, cypher, params=None):
+            if "$frontier" in cypher:
+                rows = [
+                    ["hub", "old1", "LINKS", {"claim_key": "1", **expired}],
+                    ["hub", "old2", "LINKS", {"claim_key": "2", **expired}],
+                    ["hub", "new", "LINKS", {"claim_key": "3"}],
+                ]
+                # RESULTSET_SIZE=2: never more than two rows, whatever LIMIT asks.
+                page = rows[params["skip"] : params["skip"] + params["limit"]][:2]
+                return _FakeResult(["source", "target", "predicate", "props"], page)
+            return super().ro_query(cypher, params)
+
+    insp = FalkorDBInspection(settings=object(), graph=_CapsAtTwo())
+
+    sl = insp.neighborhood(pot_id=POT, entity_key="hub", depth=1, limit=1)
+
+    assert [(e.from_key, e.to_key) for e in sl.edges] == [("hub", "new")]
+
+
+def test_full_slice_limit_skips_edges_past_the_node_cap() -> None:
+    class _ManyNodes(_FakeGraph):
+        def ro_query(self, cypher, params=None):
+            if "a.entity_key AS source" in cypher:
+                rows = [["k0000", "k2000", "LINKS"], ["k0001", "k0002", "LINKS"]]
+                page = rows[params["skip"] : params["skip"] + params["limit"]]
+                return _FakeResult(["source", "target", "predicate"], page)
+            if "$keys" not in cypher:  # node page, cut at the node cap
+                rows = [[f"k{i:04}", ["Entity"], {}] for i in range(2001)]
+                return _FakeResult(["key", "labels", "props"], rows[: params["limit"]])
+            return super().ro_query(cypher, params)
+
+    insp = FalkorDBInspection(settings=object(), graph=_ManyNodes())
+
+    sl = insp.slice(pot_id=POT, filter_=ClaimQueryFilter(pot_id=POT, limit=1))
+
+    assert [(e.from_key, e.to_key) for e in sl.edges] == [("k0001", "k0002")]
+    assert sl.truncated is True

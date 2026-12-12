@@ -301,14 +301,17 @@ class FalkorDBClaimQueryStore:
                 if filter_.limit is not None and filter_.limit > 0
                 else None
             )
-            # Without a limit the ranking already holds every match.
-            if rows and (wanted is None or len(rows) >= wanted):
+            if rows and wanted is not None and len(rows) >= wanted:
                 return rows
             if rows:
-                assert wanted is not None
+                # Claims stored without a vector are never ranked; without a
+                # limit every text match among them joins the answer.
                 try:
                     extra = self._text_matches(
-                        filter_, query_time, wanted - len(rows), rows
+                        filter_,
+                        query_time,
+                        None if wanted is None else wanted - len(rows),
+                        rows,
                     )
                 except Exception:  # noqa: BLE001 - the vector hits still stand
                     annotate(fallback_reason="text_match_error")
@@ -345,10 +348,12 @@ class FalkorDBClaimQueryStore:
         self,
         filter_: ClaimQueryFilter,
         query_time: datetime,
-        slots: int,
+        slots: int | None,
         ranked: list[ClaimRow],
     ) -> list[ClaimRow]:
         """Claims whose text matches, for a ranked page that came back short.
+
+        ``slots`` None asks for every match.
 
         Claims stored without a vector, such as those written before claims
         were embedded, are never ranked. One whose text matches the query
@@ -363,12 +368,11 @@ class FalkorDBClaimQueryStore:
             for _, row in self._fetch(filter_, query_time=query_time, limit=None)
             if (row.record_id or row.claim_key) not in seen
         )
+        positive = (pair for pair in scored if pair[0] > 0)
         matches = stamp_scored_rows(
-            heapq.nlargest(
-                slots,
-                (pair for pair in scored if pair[0] > 0),
-                key=lambda pair: pair[0],
-            )
+            sorted(positive, key=lambda pair: pair[0], reverse=True)
+            if slots is None
+            else heapq.nlargest(slots, positive, key=lambda pair: pair[0])
         )
         annotate(text_matches=len(matches))
         return matches
