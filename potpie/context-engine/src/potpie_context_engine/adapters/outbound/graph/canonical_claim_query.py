@@ -40,7 +40,10 @@ def claim_query_params(
         "subgraphs": list(filter_.subgraph_in) or None,
         "excluded_subgraphs": list(filter_.subgraph_not_in) or None,
         "mutation_ids": list(filter_.mutation_id_in) or None,
-        "source_refs": list(filter_.source_ref_in) or None,
+        "source_refs": [
+            ref.strip().lower() for ref in filter_.source_ref_in if ref.strip()
+        ]
+        or None,
         "sources": list(filter_.source_system_in) or None,
         "exact_text": [value.lower() for value in filter_.exact_text_in] or None,
         "exact_pattern": filter_.exact_text_pattern,
@@ -198,8 +201,9 @@ _EDGE_CLAUSES: tuple[tuple[str, str], ...] = (
     ("mutation_ids", "r.mutation_id IN $mutation_ids"),
     (
         "source_refs",
-        "(r.source_ref IN $source_refs OR any(ref IN [] + coalesce(r.source_refs, [])"
-        " WHERE ref IN $source_refs))",
+        "(toLower(trim(r.source_ref)) IN $source_refs"
+        " OR any(ref IN [] + coalesce(r.source_refs, [])"
+        " WHERE toLower(trim(ref)) IN $source_refs))",
     ),
     ("sources", "r.source_system IN $sources"),
 )
@@ -262,6 +266,26 @@ def newest_first(rows: Iterable[ClaimRow]) -> list[ClaimRow]:
 
 def _tie_key(row: ClaimRow) -> str:
     return row.claim_key or f"{row.predicate}:{row.subject_key}:{row.object_key}"
+
+
+FIND_CLAIMS_CYPHER = """
+MATCH (a:Entity {group_id: $gid})-[r:RELATES_TO]->(b:Entity {group_id: $gid})
+WHERE ($include_retired OR (coalesce(r.retired,false)=false AND coalesce(a.retired,false)=false AND coalesce(b.retired,false)=false))
+  AND ($preds IS NULL OR r.name IN $preds)
+  AND ($subjects IS NULL OR r.subject_key IN $subjects)
+  AND ($objects IS NULL OR r.object_key IN $objects)
+  AND ($claim_keys IS NULL OR r.claim_key IN $claim_keys)
+  AND ($record_ids IS NULL OR coalesce(r.record_id, r.uuid) IN $record_ids)
+  AND ($subgraphs IS NULL OR r.subgraph IN $subgraphs)
+  AND ($excluded_subgraphs IS NULL OR NOT (r.subgraph IN $excluded_subgraphs))
+  AND ($mutation_ids IS NULL OR r.mutation_id IN $mutation_ids)
+  AND ($source_refs IS NULL OR toLower(trim(r.source_ref)) IN $source_refs OR any(ref IN [] + coalesce(r.source_refs, []) WHERE toLower(trim(ref)) IN $source_refs))
+  AND ($sources IS NULL OR r.source_system IN $sources)
+  AND ($endpoint_label IS NULL OR $endpoint_label IN labels(a) OR $endpoint_label IN labels(b))
+  AND ($subject_label IS NULL OR $subject_label IN labels(a))
+  AND ($object_label IS NULL OR $object_label IN labels(b))
+RETURN r{.*, fact_embedding: NULL} AS props
+"""
 
 
 # ANN returns top-k by distance, then WHERE filters predicates/subgraphs. A

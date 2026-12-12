@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import logging
+import re
+import traceback
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Protocol, TypeAlias, cast
 from uuid import uuid4
@@ -68,6 +72,7 @@ from potpie_context_engine import (
     Outcome,
     Success,
 )
+from potpie_context_engine.domain.error_redaction import redact_secrets
 from potpie_context_engine.requests import (
     ApplyPreviewRequest,
     CatalogRequest,
@@ -120,6 +125,61 @@ from potpie_context_engine.requests import (
     SubmitEventRequest,
     VerifyCommitRequest,
 )
+
+
+_CONTROL_CHARS = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+class RedactedTracebacks(logging.Filter):
+    """Mask credentials in a record's message and traceback.
+
+    Driver and HTTP client exceptions can carry tokens and credentialed URLs.
+    The traceback moves into the message, redacted with its stack frames
+    intact, so plain and JSON log output both show it without the secrets.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            # Arguments such as a request id come from callers; escaping their
+            # control characters keeps one record on one log line. Redact
+            # first: an escaped tab would hide `Authorization\t: Bearer ...`.
+            record.args = tuple(
+                _CONTROL_CHARS.sub(lambda m: repr(m.group())[1:-1], redact_secrets(arg))
+                if isinstance(arg, str)
+                else arg
+                for arg in record.args
+            )
+        text = record.getMessage()
+        if record.exc_info:
+            text += "\n" + "".join(traceback.format_exception(*record.exc_info))
+        record.msg, record.args = redact_secrets(text.rstrip()), ()
+        record.exc_info, record.exc_text = None, None
+        return True
+
+
+logger = logging.getLogger(__name__)
+logger.addFilter(RedactedTracebacks())
+
+_SERVING: ContextVar[tuple[str, str] | None] = ContextVar(
+    "potpie_serving_request", default=None
+)
+
+
+@contextlib.contextmanager
+def serving(operation: str, request_id: str) -> Iterator[None]:
+    """Name the request being served, so failures logged below can cite it."""
+
+    token = _SERVING.set((operation, request_id))
+    try:
+        yield
+    finally:
+        _SERVING.reset(token)
+
+
+def serving_request() -> tuple[str, str] | None:
+    """The operation and request id being served, when a dispatcher set them."""
+
+    return _SERVING.get()
 
 
 ClientOutcome: TypeAlias = Success[object] | Failure[RuntimeBoundaryError]
@@ -522,11 +582,12 @@ class TypedOperationHandler:
                     )
                 )
             try:
-                return await self._context_free_handler.handle(
-                    request.operation, request.payload
-                )
+                with serving(request.operation.value, request.request_id):
+                    return await self._context_free_handler.handle(
+                        request.operation, request.payload
+                    )
             except Exception:
-                return _handler_failed(request.request_id)
+                return _handler_failed(request)
         try:
             acquisition = await self._resource_manager.acquire(
                 AcquisitionRequest(
@@ -539,7 +600,7 @@ class TypedOperationHandler:
                 )
             )
         except Exception:
-            return _acquisition_failed(request.request_id)
+            return _acquisition_failed(request)
         if isinstance(acquisition, Failure):
             return acquisition
         lease = acquisition.value
@@ -552,12 +613,15 @@ class TypedOperationHandler:
                 ):
                     # Commit access and the acting principal derive from the
                     # scope this request was authorized under.
-                    with authorization_scope(lease.scope):
+                    with (
+                        authorization_scope(lease.scope),
+                        serving(request.operation.value, request.request_id),
+                    ):
                         return await _invoke_engine(
                             lease.engine, request.operation, request.payload
                         )
             except Exception:
-                return _handler_failed(request.request_id)
+                return _handler_failed(request)
         finally:
             await lease.release()
 
@@ -606,7 +670,7 @@ class TypedOperationHandler:
                     return authenticated
                 actor = authenticated.value
         except Exception:
-            return _acquisition_failed(request.request_id)
+            return _acquisition_failed(request)
 
         try:
             with contextlib.ExitStack() as stack:
@@ -625,7 +689,7 @@ class TypedOperationHandler:
                         context=context,
                     )
         except Exception:
-            return _handler_failed(request.request_id)
+            return _handler_failed(request)
         if isinstance(result, (Success, Failure)):
             return result
         return Success(result)
@@ -635,23 +699,39 @@ class TypedOperationHandler:
 TypedEngineOperationHandler = TypedOperationHandler
 
 
-def _handler_failed(request_id: str) -> Failure[DaemonInternalError]:
+def _handler_failed(
+    request: EngineOperationRequest | HostOperationRequest,
+) -> Failure[DaemonInternalError]:
+    """Called from an ``except`` block: logs the active exception."""
+
+    logger.exception(
+        "operation %s failed (request %s)", request.operation, request.request_id
+    )
     return Failure(
         DaemonInternalError(
             code="operation_handler_failed",
             message="the typed operation handler failed",
-            details={"request_id": request_id},
+            details={"request_id": request.request_id},
             recommended_next_action="retry or inspect runtime logs",
         )
     )
 
 
-def _acquisition_failed(request_id: str) -> Failure[DaemonInternalError]:
+def _acquisition_failed(
+    request: EngineOperationRequest | HostOperationRequest,
+) -> Failure[DaemonInternalError]:
+    """Called from an ``except`` block: logs the active exception."""
+
+    logger.exception(
+        "operation %s could not acquire its context (request %s)",
+        request.operation,
+        request.request_id,
+    )
     return Failure(
         DaemonInternalError(
             code="operation_acquisition_failed",
             message="the typed operation could not acquire its context",
-            details={"request_id": request_id},
+            details={"request_id": request.request_id},
             recommended_next_action="retry or inspect runtime logs",
         )
     )
@@ -1167,6 +1247,7 @@ async def _send_protocol_request(
             )
         )
     except Exception:
+        logger.exception("daemon transport failed for request %s", request.request_id)
         outcome_unknown = _outcome_may_be_unknown(safety, dispatched=True)
         return Failure(
             ProtocolTransportError(

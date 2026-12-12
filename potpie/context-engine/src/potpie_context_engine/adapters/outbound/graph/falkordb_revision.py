@@ -15,11 +15,12 @@ from .falkordb_receipts import RECEIPT_COLUMNS, decode_receipt
 
 _REVISION = (
     "OPTIONAL MATCH (v:PotpieRevision {pot_id:$pot}) "
-    "WITH count(v) AS revision_count,collect(v.version) AS versions "
+    "WITH count(v) AS revision_count,collect(v.version) AS versions,"
+    "collect(v.journal) AS journals "
 )
 _RECEIPTS = (
     "RETURN revision_count,versions,collect(CASE WHEN r IS NULL THEN null "
-    f"ELSE [r.mutation_id,{RECEIPT_COLUMNS}] END)"
+    f"ELSE [r.mutation_id,{RECEIPT_COLUMNS}] END),journals"
 )
 #: Every receipt in the pot, for whole-pot integrity checks.
 _SNAPSHOT = (
@@ -31,7 +32,7 @@ _ONE_RECEIPT = (
     + "OPTIONAL MATCH (r:PotpieMutationReceipt {pot_id:$pot,mutation_id:$mid}) "
     + _RECEIPTS
 )
-_NO_RECEIPTS = _REVISION + "RETURN revision_count,versions,[]"
+_NO_RECEIPTS = _REVISION + "RETURN revision_count,versions,[],journals"
 # Whether the pot has any receipt, read from one index entry. A pot with
 # receipts and no revision node would otherwise restart its versions at 0.
 _ANY_RECEIPT = (
@@ -47,6 +48,8 @@ _ANY_RECEIPT = (
 class NativeRevision:
     version: int | None
     receipts: dict[str, tuple[str, MutationResult]]
+    #: The pot's stored journal state, read with the revision; None when off.
+    journal: str | None = None
 
     def execution(self, mutation_id: str, fingerprint: str) -> MutationResult | None:
         receipt = self.receipts.get(mutation_id)
@@ -58,6 +61,17 @@ class NativeRevision:
                 "mutation ID was already used with a different batch"
             )
         return result
+
+
+def revision_request(
+    pot_id: str, *, mutation_id: str | None = None, complete: bool = False
+):
+    """The query and parameters :func:`read_revision` reads with."""
+    if complete:
+        return _SNAPSHOT, {"pot": pot_id}
+    if mutation_id is not None:
+        return _ONE_RECEIPT, {"pot": pot_id, "mid": mutation_id}
+    return _NO_RECEIPTS, {"pot": pot_id}
 
 
 def read_revision(
@@ -74,13 +88,7 @@ def read_revision(
     mutation, so the floor check covers that receipt only. ``complete`` reads
     and checks every receipt in the pot, for doctor, repair and snapshots.
     """
-    params = {"pot": pot_id}
-    if complete:
-        query = _SNAPSHOT
-    elif mutation_id is not None:
-        query, params["mid"] = _ONE_RECEIPT, mutation_id
-    else:
-        query = _NO_RECEIPTS
+    query, params = revision_request(pot_id, mutation_id=mutation_id, complete=complete)
     try:
         if pipe is None:
             rows = graph.ro_query(query, params=params).result_set
@@ -102,7 +110,7 @@ def read_revision(
         raise MutationPersistenceError(
             "native pot revision is missing below its durable execution receipts"
         )
-    count, versions, stored = rows[0]
+    count, versions, stored, journals = rows[0]
     if count > 1:
         raise MutationPersistenceError("duplicate native pot revision")
     if len(versions) != count or any(
@@ -143,7 +151,7 @@ def read_revision(
         raise MutationPersistenceError(
             f"native pot revision is missing or regressed below durable execution floor {floor}"
         )
-    return NativeRevision(version, receipts)
+    return NativeRevision(version, receipts, journals[0] if journals else None)
 
 
 def _run(graph, pipe, query, params):

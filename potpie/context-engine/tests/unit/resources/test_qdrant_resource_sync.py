@@ -1042,3 +1042,203 @@ def test_failed_projection_initialization_is_retried_on_next_open(
     assert index._open_error is None
     assert index.drain().remaining == 0
     assert index.search(pot_id="p", query="quota").semantic_candidates == 3
+
+
+def test_remote_writes_hold_neither_the_index_lock_nor_a_sqlite_writer(tmp_path):
+    index = make_index(tmp_path)
+    import_doc(index)
+    upsert, delete = index.transport.upsert, index.transport.delete
+    observed = []
+
+    def unblocked():
+        acquired = []
+
+        def try_lock():
+            acquired.append(index._lock.acquire(timeout=0))
+            if acquired[0]:
+                index._lock.release()
+
+        thread = threading.Thread(target=try_lock)
+        thread.start()
+        thread.join()
+        other = sqlite3.connect(index.path, timeout=0)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            other.rollback()
+            observed.append(acquired[0])
+        except sqlite3.OperationalError:
+            observed.append(False)
+        finally:
+            other.close()
+
+    def checked_upsert(collection, points):
+        unblocked()
+        upsert(collection, points)
+
+    def checked_delete(collection, point_ids):
+        unblocked()
+        delete(collection, point_ids)
+
+    index.transport.upsert = checked_upsert
+    index.transport.delete = checked_delete
+    assert index.drain().remaining == 0
+    index.drop_document(pot_id="p", slug="guide")
+    assert index.drain().remaining == 0
+    assert observed == [True, True]
+
+
+def test_delete_during_upload_is_requested_again(tmp_path):
+    index = make_index(tmp_path)
+    import_doc(index)
+    remote = index.transport
+    upsert = remote.upsert
+
+    def delete_first(collection, points):
+        # The document is deleted and its tombstones acknowledged before the
+        # upload lands, so the upload resurrects points SQLite has retired.
+        remote.upsert = upsert
+        index.drop_document(pot_id="p", slug="guide")
+        assert index.drain().remaining == 0
+        upsert(collection, points)
+
+    remote.upsert = delete_first
+    index.drain()
+    assert len(remote.collections[index.collection]) == 5
+    assert index.pending_count() == 5
+    assert index.drain().remaining == 0
+    assert not remote.collections[index.collection]
+
+
+def test_search_does_not_probe_a_healthy_store(tmp_path):
+    index = make_index(tmp_path)
+    import_doc(index)
+    index.drain()
+    remote = index.transport
+    probes = []
+    ensure = remote.ensure_collection
+    remote.ensure_collection = lambda *a, **k: probes.append(1) or ensure(*a, **k)
+    index._health_checked = float("-inf")  # The last probe was long ago.
+    for _ in range(3):
+        assert index.search(pot_id="p", query="quota").semantic_candidates == 3
+    assert probes == []
+    index.drain()
+    assert probes == [1]
+
+
+def test_failed_upload_still_requests_delete_of_points_removed_meanwhile(tmp_path):
+    index = make_index(tmp_path)
+    import_doc(index)
+    remote = index.transport
+    upsert = remote.upsert
+
+    def delete_then_apply_and_time_out(collection, points):
+        remote.upsert = upsert
+        index.drop_document(pot_id="p", slug="guide")
+        assert index.drain().remaining == 0
+        remote.lose_upsert_ack = True
+        upsert(collection, points)
+
+    remote.upsert = delete_then_apply_and_time_out
+    assert index.drain().detail
+    assert len(remote.collections[index.collection]) == 5
+    assert index.pending_count() == 5
+    assert index.drain().remaining == 0
+    assert not remote.collections[index.collection]
+
+
+def test_invalid_service_url_keeps_lexical_search(tmp_path):
+    index = QdrantHybridResourceIndex(
+        home=tmp_path, qdrant_url="ftp://localhost:6333", embedder=Embedder()
+    )
+    import_doc(index)
+    assert not index.capabilities().semantic
+    assert index.search(pot_id="p", query="ERR_QUOTA_EXCEEDED").hits
+    assert index.status().ready
+
+
+@pytest.mark.parametrize("overlap", [None, "open", "upload"])
+def test_upload_interrupted_after_landing_is_reconciled_on_restart(tmp_path, overlap):
+    index = make_index(tmp_path)
+    import_doc(index)
+    remote = index.transport
+    upsert = remote.upsert
+
+    def delete_land_then_stop(collection, points):
+        remote.upsert = upsert
+        if overlap == "upload":
+            # Another worker uploads and acknowledges the same points first.
+            assert make_index(tmp_path, remote).drain().remaining == 0
+        index.drop_document(pot_id="p", slug="guide")
+        assert index.drain().remaining == 0
+        if overlap == "open":
+            # Another instance opens and drains before this upload is sent.
+            assert make_index(tmp_path, remote).drain().remaining == 0
+        upsert(collection, points)
+        # The process stops before it can record the result.
+        index._conn.close()
+
+    remote.upsert = delete_land_then_stop
+    with pytest.raises(sqlite3.ProgrammingError):
+        index.drain()
+    assert len(remote.collections[index.collection]) == 5
+
+    restarted = make_index(tmp_path, remote)
+    assert restarted.pending_count() == 5
+    assert restarted.drain().remaining == 0
+    assert not remote.collections[restarted.collection]
+
+
+def test_open_keeps_records_of_uploads_that_may_not_be_sent_yet(tmp_path):
+    # A worker can pause between recording an attempt and sending it, so
+    # opening the index must never clear a record that was not acknowledged.
+    index = make_index(tmp_path)
+    import_doc(index)
+    index.drain()
+    conn = index._connect()
+    conn.execute(
+        "INSERT INTO qdrant_upload_attempts(attempt,point_id) VALUES(?,?)",
+        ("paused", "unsent"),
+    )
+    conn.commit()
+    index.close()
+    make_index(tmp_path, index.transport)._connect()
+    rows = sqlite3.connect(index.path).execute(
+        "SELECT attempt FROM qdrant_upload_attempts"
+    )
+    assert [row[0] for row in rows] == ["paused"]
+
+
+@pytest.mark.parametrize("upload_fails", [True, False])
+def test_unrecorded_upload_outcome_is_retried_by_the_next_drain(tmp_path, upload_fails):
+    index = make_index(tmp_path)
+    import_doc(index)
+    remote = index.transport
+    upsert = remote.upsert
+    conn = index._connect()
+    conn.execute("PRAGMA busy_timeout=0")
+    blocker = sqlite3.connect(index.path, timeout=0)
+
+    def delete_land_fail_while_busy(collection, points):
+        remote.upsert = upsert
+        index.drop_document(pot_id="p", slug="guide")
+        assert index.drain().remaining == 0
+        remote.lose_upsert_ack = upload_fails
+        # Another writer holds SQLite, so the outcome cannot be recorded.
+        blocker.execute("BEGIN IMMEDIATE")
+        upsert(collection, points)
+
+    remote.upsert = delete_land_fail_while_busy
+    try:
+        if upload_fails:
+            assert index.drain().detail
+        else:
+            # The pass reports the busy database after a landed upload.
+            with pytest.raises(sqlite3.OperationalError):
+                index.drain()
+    finally:
+        blocker.rollback()
+        blocker.close()
+    assert len(remote.collections[index.collection]) == 5
+    assert index.pending_count() > 0
+    assert index.drain().remaining == 0
+    assert not remote.collections[index.collection]

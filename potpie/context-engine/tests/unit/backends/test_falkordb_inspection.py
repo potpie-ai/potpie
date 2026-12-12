@@ -29,7 +29,9 @@ class _FakeGraph:
     def __init__(self) -> None:
         self.queries: list[str] = []
 
-    def query(self, cypher: str, params: dict[str, Any] | None = None) -> _FakeResult:
+    def ro_query(
+        self, cypher: str, params: dict[str, Any] | None = None
+    ) -> _FakeResult:
         self.queries.append(cypher)
         if "$frontier" in cypher:  # neighborhood incident edges
             return _FakeResult(
@@ -87,7 +89,9 @@ class _CapGraph:
         self.extra_node = extra_node
         self.extra_edge = extra_edge
 
-    def query(self, cypher: str, params: dict[str, Any] | None = None) -> _FakeResult:
+    def ro_query(
+        self, cypher: str, params: dict[str, Any] | None = None
+    ) -> _FakeResult:
         params = params or {}
         if "a.entity_key AS source" in cypher:
             edge_count = params["limit"] - (0 if self.extra_edge else 1)

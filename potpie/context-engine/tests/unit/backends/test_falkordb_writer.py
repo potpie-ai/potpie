@@ -31,6 +31,9 @@ from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
     build_falkordb_graph,
     shutdown_embedded_servers,
 )
+from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
+    POT_RANGE_INDEXES,
+)
 from potpie_context_engine.core.errors import GraphSubstrateUnavailable
 from potpie_context_engine.core.claim_lifecycle import ClaimLifecycleConflict
 from potpie_context_engine.core.api import (
@@ -59,8 +62,12 @@ class _FakeResult:
 class _FakeGraph:
     """Captures queries; answers count() and absorbs DETACH DELETE."""
 
-    def __init__(self, count: int = 0, *, raise_on_index: bool = False):
+    def __init__(
+        self, count: int = 0, *, raise_on_index: bool = False, claims: int = 0
+    ):
         self.queries: list[tuple[str, dict]] = []
+        self.reads: list[str] = []
+        self.claims = claims
         self._count = count
         self._deleted = False
         self._raise_on_index = raise_on_index
@@ -85,6 +92,9 @@ class _FakeGraph:
         return _FakeResult()
 
     def ro_query(self, cypher: str, params=None):
+        self.reads.append(cypher)
+        if "RETURN count(r)" in cypher:
+            return _FakeResult(result_set=[[self.claims]])
         # Journal-state probes: this fake pot never has journal capture on.
         return _FakeResult()
 
@@ -208,7 +218,9 @@ async def test_ensure_indexes_best_effort_swallows_errors() -> None:
     w = FalkorDBGraphWriter(_FakeSettings(), graph=graph)
     # Even though every CREATE INDEX raises, ensure_indexes must not propagate.
     assert await w.ensure_indexes() is True
-    assert sum("CREATE INDEX" in q for q, _ in graph.queries) == 12
+    # A refused statement for a label is retried one attribute at a time.
+    singles = [q for q, _ in graph.queries if "CREATE INDEX" in q and ", " not in q]
+    assert len(singles) == len(POT_RANGE_INDEXES)
 
 
 async def test_ensure_indexes_uses_unnamed_form() -> None:
@@ -223,7 +235,12 @@ async def test_ensure_indexes_uses_unnamed_form() -> None:
 
 
 async def test_ensure_indexes_creates_falkordb_vector_index_with_embedder_dim() -> None:
-    graph = _FakeGraph()
+    small = _FakeGraph(claims=19_999)
+    w = FalkorDBGraphWriter(_FakeSettings(), graph=small, embedder=_FakeEmbedder())
+    await w.ensure_indexes()
+    assert not [q for q, _ in small.queries if "CREATE VECTOR INDEX" in q]
+
+    graph = _FakeGraph(claims=20_000)
     w = FalkorDBGraphWriter(_FakeSettings(), graph=graph, embedder=_FakeEmbedder())
     await w.ensure_indexes()
     vector_qs = [q for q, _ in graph.queries if "CREATE VECTOR INDEX" in q]
@@ -486,7 +503,7 @@ def test_enabled_false_server_mode_no_url_even_with_provider() -> None:
     # never disagrees with what build_falkordb_graph can actually honor.
     w = FalkorDBGraphWriter(
         _FakeSettings(url=None, mode="server"),
-        graph_provider=lambda: _FakeGraph(),
+        graph_provider=lambda _pot: _FakeGraph(),
     )
     assert w.enabled is False
 
@@ -769,28 +786,156 @@ def test_shutdown_survives_a_server_that_is_already_gone(tmp_path) -> None:
     assert _OPEN_SERVERS == {}
 
 
-def test_backend_graph_provider_creates_range_indexes_on_open(monkeypatch) -> None:
-    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+class _FakeDatabase:
+    """Hands out one fake graph per name; no shared graph exists."""
 
-    graph = _FakeGraph(raise_on_index=True)
-    monkeypatch.setattr(falkordb_writer, "build_falkordb_graph", lambda _s: graph)
-    provider = falkordb_writer.FalkorDBGraphProvider(
-        _FakeSettings(), ensure_indexes=True
+    def __init__(self) -> None:
+        self.graphs: dict[str, _FakeGraph] = {}
+
+    def select_graph(self, name: str) -> _FakeGraph:
+        graph = self.graphs.setdefault(name, _FakeGraph(raise_on_index=True))
+        graph.client = SimpleNamespace(connection=SimpleNamespace(exists=lambda _: 0))
+        return graph
+
+
+def test_graph_provider_opens_one_indexed_graph_per_pot(monkeypatch) -> None:
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+    from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
+        FalkorDBGraphProvider,
     )
 
-    assert provider() is graph
-    assert provider() is graph
-    index_qs = [q for q, _ in graph.queries if "CREATE" in q and "INDEX" in q]
-    # Once per process, receipts included, and never the vector index.
-    assert len(index_qs) == 12
+    database = _FakeDatabase()
+    monkeypatch.setattr(falkordb_writer, "build_falkordb_database", lambda _s: database)
+    provider = FalkorDBGraphProvider(_FakeSettings(), ensure_indexes=True)
+
+    first = provider.for_write("pot-a")
+    assert provider.for_write("pot-a") is first
+    assert provider("pot-a") is first
+    assert provider.for_write("pot-b") is not first
+    assert set(database.graphs) == {"g", "g:pot-a", "g:pot-b"}
+    index_qs = [q for q, _ in first.queries if "CREATE" in q and "INDEX" in q]
+    # Once per process, receipts included, and no vector index without embeddings.
+    assert index_qs and len(index_qs) == len(set(index_qs))
     assert any("PotpieMutationReceipt" in q for q in index_qs)
+    assert not any("group_id" in q or "pot_id" in q for q in index_qs)
     assert not any("VECTOR" in q for q in index_qs)
+
+    # A pot short of 20,000 claims has no vector index, and its size is not
+    # asked again by the very next write.
+    first.claims = 19_999
+    provider.for_write("pot-a", vector_dimensions=8)
+    provider.for_write("pot-a", vector_dimensions=8)
+    assert not [q for q, _ in first.queries if "VECTOR" in q]
+    assert len([q for q in first.reads if "count(r)" in q]) == 1
+
+    large = provider("pot-c")
+    large.claims = 20_000
+    provider.for_write("pot-c", vector_dimensions=8)
+    provider.for_write("pot-c", vector_dimensions=8)
+    vector_qs = [q for q, _ in large.queries if "VECTOR" in q]
+    assert len(vector_qs) == 1 and "dimension:8" in vector_qs[0]
+
+
+def test_graph_provider_rejects_a_pot_id_that_cannot_name_a_graph(monkeypatch) -> None:
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+    from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
+        FalkorDBGraphProvider,
+    )
+
+    monkeypatch.setattr(
+        falkordb_writer, "build_falkordb_database", lambda _s: _FakeDatabase()
+    )
+    with pytest.raises(ValueError, match="invalid pot_id"):
+        FalkorDBGraphProvider(_FakeSettings())("")
+
+
+class _LiteDatabase(_FakeDatabase):
+    """A lite connection whose embedded server can be killed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.alive = True
+
+    def select_graph(self, name: str) -> _FakeGraph:
+        graph = super().select_graph(name)
+        graph.client = SimpleNamespace(ping=self._ping, exists=lambda _: 0)
+        return graph
+
+    def _ping(self) -> bool:
+        from redis.exceptions import ConnectionError as RedisConnectionError
+
+        if not self.alive:
+            raise RedisConnectionError("Error 2 connecting to unix socket")
+        return True
+
+
+def test_concurrent_first_calls_build_one_connection(monkeypatch) -> None:
+    import threading
+    import time
+
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+    from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
+        FalkorDBGraphProvider,
+    )
+
+    built: list[_LiteDatabase] = []
+
+    def _build(_settings):
+        time.sleep(0.05)  # spawning the embedded server takes a while
+        built.append(_LiteDatabase())
+        return built[-1]
+
+    monkeypatch.setattr(falkordb_writer, "build_falkordb_database", _build)
+    provider = FalkorDBGraphProvider(_FakeSettings(mode="lite"))
+    start = threading.Barrier(8)
+    handles: list[object] = []
+
+    def _first_call(pot_id: str) -> None:
+        start.wait()
+        handles.append(provider(pot_id))
+
+    threads = [
+        threading.Thread(target=_first_call, args=(f"pot-{i % 2}",)) for i in range(8)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(built) == 1
+    assert len({id(handle) for handle in handles}) == 2
+
+
+def test_a_dead_embedded_server_is_replaced_on_the_next_call(monkeypatch) -> None:
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+    from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
+        FalkorDBGraphProvider,
+    )
+
+    built: list[_LiteDatabase] = []
+    monkeypatch.setattr(
+        falkordb_writer,
+        "build_falkordb_database",
+        lambda _s: built.append(_LiteDatabase()) or built[-1],
+    )
+    provider = FalkorDBGraphProvider(_FakeSettings(mode="lite"))
+    first = provider("pot-a")
+    assert provider("pot-a") is first
+
+    built[0].alive = False
+
+    # Every pot's handle is replaced, not only the one asked for first.
+    second = provider("pot-a")
+    assert second is not first
+    assert second is built[1].graphs["g:pot-a"]
+    assert provider("pot-a") is second
+    assert len(built) == 2
 
 
 def test_index_failures_other_than_already_indexed_log_a_warning(caplog) -> None:
     import logging
 
-    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+    from potpie_context_engine.adapters.outbound.graph import falkordb_pots
 
     class _Graph:
         def __init__(self, message: str) -> None:
@@ -799,9 +944,9 @@ def test_index_failures_other_than_already_indexed_log_a_warning(caplog) -> None
         def query(self, _stmt: str) -> None:
             raise RuntimeError(self.message)
 
-    with caplog.at_level(logging.DEBUG, logger=falkordb_writer.logger.name):
-        falkordb_writer._create_index(_Graph("Attribute 'k' is already indexed"), "A")
-        falkordb_writer._create_index(_Graph("out of memory"), "B")
+    with caplog.at_level(logging.DEBUG, logger=falkordb_pots.logger.name):
+        falkordb_pots.create_index(_Graph("Attribute 'k' is already indexed"), "A")
+        falkordb_pots.create_index(_Graph("out of memory"), "B")
 
     levels = {
         record.message.split(" (")[1][0]: record.levelno for record in caplog.records
