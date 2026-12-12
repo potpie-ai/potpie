@@ -139,13 +139,22 @@ potpie doctor
 potpie whoami
 potpie use     <ref> [--local | --managed]
 potpie config  get <key>
-potpie config  set <key> <value>
-potpie config  unset <key>
+potpie config  set <key> <value> [--pot <ref>]
+potpie config  unset <key> [--pot <ref>]
+potpie config  list [--pot <ref>]
+potpie config  explain <key> [--pot <ref>]
 potpie login   [--api-key/-k <key>] [--url/-u <url>]
 potpie logout
 potpie ui      [--open/--no-open] [--pot <ref>]   # <ref> may be managed:<id>
 ```
 
+- **`config`** reads and writes settings. A setting resolves through layers,
+  first match wins: a value passed with the request, the pot's own value
+  (`--pot`, only for settings that allow it), the setting's environment
+  variable, the global `<home>/config.json`, then its built-in default.
+  `config explain <key>` shows the effective value, the layer that supplied
+  it, and every layer's value. A stored value the setting does not allow is
+  an error naming its layer, never a silent fallback to the default.
 - **`resolve` / `search` / `record`** → the corresponding typed `EngineClient`
   operations.
   Read `--limit` caps the final ranked envelope across all searched families;

@@ -21,6 +21,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from potpie.config.local_paths import default_home
 from potpie.config.local_state import local_json_transaction
+from potpie.config.settings import SETTINGS
 from potpie_context_engine.adapters.outbound.intelligence.local_embedder import (
     embedding_cache_override,
 )
@@ -30,23 +31,9 @@ from potpie_context_engine.domain.embedding_modes import (
     normalize_embedding_mode,
 )
 
-KNOWN_CONFIG_KEYS: tuple[str, ...] = (
-    "profile",
-    "backend",
-    "home",
-    "embedder",
-    "embedding_model",
-    "embedding_cache",
-    "ledger.binding",
-    "ledger.org",
-    "ledger.url",
-    # Retrieval index over stored document chunks; read by
-    # ``default_resource_index_profile`` after ``CONTEXT_ENGINE_RESOURCE_INDEX``.
-    "resource_index",
-    # Opt-in protocol ontology (``on``/``off``, default off); read once when the
-    # local runtime is composed, see ``LocalConfigService.graph_protocols_enabled``.
-    "graph.protocols",
-)
+# Every key ``config set`` accepts, with its allowed values, default and
+# scopes, is a :class:`~potpie.config.settings.Setting`; this is their names.
+KNOWN_CONFIG_KEYS: tuple[str, ...] = SETTINGS.keys()
 
 #: The config key that switches on the protocol ontology extension.
 GRAPH_PROTOCOLS_KEY = "graph.protocols"

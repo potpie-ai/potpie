@@ -1,0 +1,269 @@
+"""Typed settings and their layered resolution.
+
+Every key ``potpie config set`` accepts is a :class:`Setting` in
+:data:`SETTINGS`: its allowed values, its default, the environment variable that
+overrides it, and whether it can also be set for a single pot. A value is
+resolved through these layers, first match wins:
+
+    request  a value the caller passed for this one call
+    pot      the pot's own setting (``potpie config set KEY VALUE --pot P``)
+    env      the setting's environment variable
+    global   ``<home>/config.json`` (``potpie config set KEY VALUE``)
+    default  the setting's built-in default
+
+Layers a setting does not support are skipped: a global-only key never reads
+a pot value. A stored value that is not allowed is an error naming the layer
+that holds it, never a silent fall-through: a typo that quietly selected the
+default would only be found by wondering why a setting had no effect.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol
+
+Layer = Literal["request", "pot", "env", "global", "default"]
+LAYERS: tuple[Layer, ...] = ("request", "pot", "env", "global", "default")
+
+GLOBAL = frozenset({"global"})
+GLOBAL_AND_POT = frozenset({"global", "pot"})
+
+_SWITCH = {
+    "on": "on",
+    "true": "on",
+    "yes": "on",
+    "1": "on",
+    "off": "off",
+    "false": "off",
+    "no": "off",
+    "0": "off",
+}
+
+
+class SettingError(ValueError):
+    """A value a setting does not allow, or a layer it does not support."""
+
+    def __init__(self, message: str, *, next_action: str | None = None) -> None:
+        super().__init__(message)
+        # The CLI boundary renders ValueError as validation_error and reads the
+        # repair off the instance.
+        self.recommended_next_action = next_action
+
+
+@dataclass(frozen=True, slots=True)
+class Setting:
+    """One configurable key and the rules for its values."""
+
+    key: str
+    description: str
+    default: str | None = None
+    choices: tuple[str, ...] = ()
+    """Allowed values after normalization; empty allows any text."""
+    aliases: Mapping[str, str] = field(default_factory=dict)
+    """Accepted spellings mapped to a choice, such as ``true`` to ``on``."""
+    validate: Callable[[str], str] | None = None
+    """Normalizes a value or raises ``ValueError``; for values ``choices`` cannot list."""
+    scopes: frozenset[str] = GLOBAL
+    env: str | None = None
+    restart_required: bool = False
+
+    def normalize(self, value: object) -> str:
+        if isinstance(value, bool):
+            value = "on" if value else "off"
+        text = str(value).strip()
+        if self.choices or self.aliases:
+            token = text.lower()
+            token = self.aliases.get(token, token)
+            if token not in self.choices:
+                raise SettingError(
+                    f"{self.key} must be one of: {', '.join(self.choices)} (got {text!r})",
+                    next_action=f"potpie config set {self.key} {self.choices[0]}",
+                )
+            text = token
+        if self.validate is not None:
+            try:
+                text = self.validate(text)
+            except SettingError:
+                raise
+            except ValueError as exc:
+                raise SettingError(f"{self.key}: {exc}") from exc
+        return text
+
+
+class SettingsRegistry:
+    """The catalog of settings, in registration order."""
+
+    def __init__(self) -> None:
+        self._settings: dict[str, Setting] = {}
+
+    def register(self, setting: Setting) -> Setting:
+        if setting.key in self._settings:
+            raise ValueError(f"setting {setting.key!r} is already registered")
+        if setting.default is not None and (setting.choices or setting.validate):
+            setting.normalize(setting.default)
+        self._settings[setting.key] = setting
+        return setting
+
+    def get(self, key: str) -> Setting | None:
+        return self._settings.get(key)
+
+    def require(self, key: str) -> Setting:
+        setting = self._settings.get(key)
+        if setting is None:
+            raise SettingError(
+                f"unknown setting {key!r}",
+                next_action=f"use one of: {', '.join(self._settings)}",
+            )
+        return setting
+
+    def keys(self) -> tuple[str, ...]:
+        return tuple(self._settings)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._settings
+
+    def __iter__(self) -> Iterator[Setting]:
+        return iter(self._settings.values())
+
+
+def float_between(low: float, high: float) -> Callable[[str], str]:
+    def check(value: str) -> str:
+        try:
+            number = float(value)
+        except ValueError:
+            raise ValueError(f"expected a number from {low:g} to {high:g}") from None
+        if not low <= number <= high:
+            raise ValueError(f"expected a number from {low:g} to {high:g}")
+        return f"{number:g}"
+
+    return check
+
+
+def switch_setting(key: str, description: str, **kwargs: Any) -> Setting:
+    return Setting(
+        key=key,
+        description=description,
+        choices=("on", "off"),
+        aliases=_SWITCH,
+        **kwargs,
+    )
+
+
+SETTINGS = SettingsRegistry()
+for _setting in (
+    Setting("profile", "Runtime profile written by setup."),
+    Setting("backend", "Graph backend profile."),
+    Setting("home", "Potpie home directory."),
+    Setting("embedder", "Embedding provider for semantic matching."),
+    Setting("embedding_model", "Embedding model name."),
+    Setting("embedding_cache", "Where embedding model weights are cached."),
+    Setting("ledger.binding", "Event ledger binding."),
+    Setting("ledger.org", "Event ledger organization."),
+    Setting("ledger.url", "Event ledger URL."),
+    Setting(
+        "resource_index",
+        "Retrieval index over stored document chunks.",
+        # The index registry validates profile names; ``config set`` checks
+        # them against it. Mirrors its ``DEFAULT_PROFILE``.
+        default="qdrant_hybrid",
+        env="CONTEXT_ENGINE_RESOURCE_INDEX",
+    ),
+    switch_setting(
+        "graph.protocols",
+        "Opt-in protocol ontology.",
+        default="off",
+        restart_required=True,
+    ),
+):
+    SETTINGS.register(_setting)
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedSetting:
+    """A setting's effective value and the layer that supplied it."""
+
+    key: str
+    value: str | None
+    source: Layer
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"key": self.key, "value": self.value, "source": self.source}
+
+
+class _GlobalValues(Protocol):
+    def get(self, key: str) -> str | None: ...
+
+
+class _PotValues(Protocol):
+    def pot_settings(self, *, pot_id: str) -> Mapping[str, str]: ...
+
+
+@dataclass(slots=True)
+class SettingsResolver:
+    """Resolves settings through request, pot, env, global and default."""
+
+    config: _GlobalValues
+    pots: _PotValues | None = None
+    registry: SettingsRegistry = field(default_factory=lambda: SETTINGS)
+    environ: Mapping[str, str] = field(default_factory=lambda: os.environ)
+
+    def layers(
+        self, key: str, *, pot_id: str | None = None, request: object = None
+    ) -> dict[Layer, str | None]:
+        """Every layer's raw value for ``key``; ``None`` where a layer is unset."""
+        setting = self.registry.require(key)
+        values: dict[Layer, str | None] = dict.fromkeys(LAYERS)
+        if request is not None:
+            values["request"] = str(request)
+        if "pot" in setting.scopes and pot_id and self.pots is not None:
+            values["pot"] = self.pots.pot_settings(pot_id=pot_id).get(key)
+        if setting.env:
+            values["env"] = self.environ.get(setting.env)
+        if "global" in setting.scopes:
+            values["global"] = self.config.get(key)
+        values["default"] = setting.default
+        return values
+
+    def resolve(
+        self, key: str, *, pot_id: str | None = None, request: object = None
+    ) -> ResolvedSetting:
+        setting = self.registry.require(key)
+        for layer, raw in self.layers(key, pot_id=pot_id, request=request).items():
+            if raw is None or not str(raw).strip():
+                continue
+            try:
+                value = setting.normalize(raw)
+            except SettingError as exc:
+                raise SettingError(
+                    f"{exc} [from the {layer} setting]",
+                    next_action=_repair(setting, layer),
+                ) from exc
+            return ResolvedSetting(key=key, value=value, source=layer)
+        return ResolvedSetting(key=key, value=None, source="default")
+
+
+def _repair(setting: Setting, layer: Layer) -> str | None:
+    if layer == "pot":
+        return f"potpie config unset {setting.key} --pot <pot>"
+    if layer == "env":
+        return f"unset {setting.env} or set it to an allowed value"
+    if layer == "global":
+        return f"potpie config unset {setting.key}"
+    return None
+
+
+__all__ = [
+    "GLOBAL",
+    "GLOBAL_AND_POT",
+    "LAYERS",
+    "ResolvedSetting",
+    "SETTINGS",
+    "Setting",
+    "SettingError",
+    "SettingsRegistry",
+    "SettingsResolver",
+    "float_between",
+    "switch_setting",
+]

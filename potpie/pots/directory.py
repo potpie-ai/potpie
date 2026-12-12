@@ -226,6 +226,15 @@ class LocalPotDirectory:
     def list_repo_defaults(self) -> dict[str, str]:
         return dict(self._pots.list_repo_defaults())
 
+    def pot_settings(self, *, pot_id: str) -> dict[str, str]:
+        return dict(self._pots.pot_settings(pot_id=pot_id))
+
+    def set_pot_setting(self, *, pot_id: str, key: str, value: str) -> None:
+        self._pots.set_pot_setting(pot_id=pot_id, key=key, value=value)
+
+    def unset_pot_setting(self, *, pot_id: str, key: str) -> bool:
+        return bool(self._pots.unset_pot_setting(pot_id=pot_id, key=key))
+
     def __getattr__(self, name: str) -> Any:
         # Anything else the local service offers (``init``, test doubles'
         # extras) stays reachable; only names this class does not define land
