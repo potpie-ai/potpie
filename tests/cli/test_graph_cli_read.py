@@ -408,6 +408,22 @@ def test_timeline_recent_table_format() -> None:
     assert "--- | ---" in output
 
 
+@pytest.mark.parametrize("as_json", [True, False])
+def test_timeline_recent_refused_read_exits_non_zero(as_json) -> None:
+    # `graph read` already failed on a refused read; `timeline recent` printed
+    # it as an empty timeline and exited 0.
+    _common.set_json(as_json)
+    _common.set_runtime(_Host(_Graph(read_result=_unsupported_query_read_result())))
+
+    result = CliRunner().invoke(graph.timeline_app, ["--query", "x", "--limit", "2"])
+
+    assert result.exit_code == _common.EXIT_VALIDATION, result.output
+    if as_json:
+        emitted = json.loads(result.output)
+        assert emitted["code"]
+        assert emitted["detail"]["ok"] is False
+
+
 def test_graph_read_unsupported_filter_result_is_error_envelope() -> None:
     # A view that cannot apply a filter refuses the read; an exit-0 empty page
     # would read as a genuine empty answer.

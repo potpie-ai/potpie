@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 from potpie_context_engine.core.graph_history import (
@@ -330,6 +331,188 @@ def test_graph_bulk_apply_chunks_and_commits(tmp_path) -> None:
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
     assert manifest["status"] == "committed"
     assert manifest["chunks_committed"] == 2
+    # Chunks commit like `graph commit`: the receipt first, verification after.
+    assert workbench.deferred_verification == [True, True]
+    assert len(workbench.verify_calls) == 2
+
+
+class _DaemonDropsOnSecondProposal(BulkRecorder):
+    def propose(self, payload, **kwargs):
+        if len(self.propose_calls) == 1:
+            self.propose_calls.append((payload, None, None))
+            raise ConnectionError("daemon went away")
+        return super().propose(payload, **kwargs)
+
+
+def test_graph_bulk_apply_records_a_daemon_error_in_the_manifest(tmp_path) -> None:
+    # A daemon error mid-run used to escape the loop and leave the manifest at
+    # `ok: true, status: running`, with no record of which chunk failed.
+    _common.set_json(True)
+    workbench = _DaemonDropsOnSecondProposal(
+        proposal=_proposal(), commit_result=_commit_result()
+    )
+    _common.set_runtime(_Host(_Graph(), graph_workbench=workbench))
+    payload_file = tmp_path / "bulk.json"
+    manifest_file = tmp_path / "manifest.json"
+    payload_file.write_text(json.dumps(_bulk_mutation_payload(3)), encoding="utf-8")
+
+    result = CliRunner().invoke(
+        graph.graph_app,
+        [
+            "bulk",
+            "apply",
+            "--file",
+            str(payload_file),
+            "--chunk-size",
+            "1",
+            "--manifest",
+            str(manifest_file),
+        ],
+    )
+
+    assert result.exit_code == 1, result.output
+    _assert_graph_envelope(json.loads(result.output), "graph.bulk.apply", ok=False)
+    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    assert manifest["ok"] is False
+    assert manifest["status"] == "partial"
+    assert manifest["chunks_committed"] == 1
+    assert [chunk["status"] for chunk in manifest["chunks"]] == [
+        "committed",
+        "proposal_failed",
+    ]
+    assert manifest["issues"][0]["chunk"] == 2
+    assert len(workbench.propose_calls) == 2
+
+
+def _run_bulk(tmp_path, *flags):
+    payload_file = tmp_path / "bulk.json"
+    manifest_file = tmp_path / "manifest.json"
+    payload_file.write_text(json.dumps(_bulk_mutation_payload(2)), encoding="utf-8")
+    result = CliRunner().invoke(
+        graph.graph_app,
+        [
+            "bulk",
+            "apply",
+            "--file",
+            str(payload_file),
+            "--chunk-size",
+            "1",
+            "--manifest",
+            str(manifest_file),
+            *flags,
+        ],
+    )
+    return result, json.loads(manifest_file.read_text(encoding="utf-8"))
+
+
+def test_graph_bulk_apply_keeps_an_unknown_commit_outcome_visible(
+    tmp_path, monkeypatch
+) -> None:
+    # A lost commit response may still have applied the chunk; recording it as
+    # a plain failure invites a resume that applies it twice.
+    from potpie.cli import commit_recovery
+
+    def lost_response(*_args, history_command, **_kwargs):
+        raise _common.EngineClientError(
+            SimpleNamespace(
+                code="transport_failed",
+                message="response lost",
+                category="protocol_transport",
+                details={"outcome_unknown": True},
+                recommended_next_action=history_command,
+            )
+        )
+
+    monkeypatch.setattr(commit_recovery, "commit_with_recovery", lost_response)
+    _common.set_json(True)
+    workbench = BulkRecorder(proposal=_proposal(), commit_result=_commit_result())
+    _common.set_runtime(_Host(_Graph(), graph_workbench=workbench))
+
+    result, manifest = _run_bulk(tmp_path)
+
+    assert result.exit_code == 1, result.output
+    chunk = manifest["chunks"][0]
+    assert chunk["status"] == "commit_outcome_unknown"
+    assert chunk["outcome_unknown"] is True
+    assert "graph history --plan" in chunk["history_command"]
+    assert manifest["issues"][0]["code"] == "commit_outcome_unknown"
+    emitted = json.loads(result.output)
+    assert "may already be applied" in emitted["recommended_next_action"]
+
+
+def test_graph_bulk_apply_records_a_failed_verify_status_in_the_manifest(
+    tmp_path,
+) -> None:
+    _common.set_json(True)
+    graph_service = _Graph()
+
+    def unavailable(pot_id):
+        raise ConnectionError("daemon went away")
+
+    graph_service.data_plane_status = unavailable
+    workbench = BulkRecorder(proposal=_proposal(), commit_result=_commit_result())
+    _common.set_runtime(_Host(graph_service, graph_workbench=workbench))
+
+    result, manifest = _run_bulk(tmp_path, "--verify")
+
+    assert result.exit_code == 1, result.output
+    assert manifest["ok"] is False
+    assert manifest["status"] == "partial"
+    assert manifest["chunks_committed"] == 2
+    assert manifest["verification"]["status"] == "unavailable"
+    assert manifest["issues"][-1]["code"] == "verification_unavailable"
+    next_action = json.loads(result.output)["recommended_next_action"]
+    assert "do not rerun" in next_action
+    assert "graph status --pot p" in next_action
+
+
+def test_graph_bulk_dry_run_with_failed_verify_does_not_claim_commits(
+    tmp_path,
+) -> None:
+    _common.set_json(True)
+    graph_service = _Graph()
+
+    def unavailable(pot_id):
+        raise ConnectionError("daemon went away")
+
+    graph_service.data_plane_status = unavailable
+    workbench = BulkRecorder(proposal=_proposal(), commit_result=_commit_result())
+    _common.set_runtime(_Host(graph_service, graph_workbench=workbench))
+
+    result, manifest = _run_bulk(tmp_path, "--dry-run", "--verify")
+
+    assert result.exit_code == 1, result.output
+    assert manifest["chunks_committed"] == 0
+    assert workbench.commit_calls == []
+    next_action = json.loads(result.output)["recommended_next_action"]
+    assert "committed" not in next_action.replace("nothing was committed", "")
+    assert "without --dry-run" in next_action
+
+
+def test_graph_bulk_apply_manifest_is_not_terminal_while_verifying(tmp_path) -> None:
+    # An interrupted status read must not leave a committed-and-done manifest.
+    _common.set_json(True)
+    graph_service = _Graph()
+    seen = {}
+    manifest_file = tmp_path / "manifest.json"
+    real_status = graph_service.data_plane_status
+
+    def observe(pot_id):
+        seen.update(json.loads(manifest_file.read_text(encoding="utf-8")))
+        return real_status(pot_id)
+
+    graph_service.data_plane_status = observe
+    workbench = BulkRecorder(proposal=_proposal(), commit_result=_commit_result())
+    _common.set_runtime(_Host(graph_service, graph_workbench=workbench))
+
+    result, manifest = _run_bulk(tmp_path, "--verify")
+
+    assert result.exit_code == 0, result.output
+    assert seen["status"] == "running"
+    assert seen["chunks_committed"] == 2
+    assert seen["verification"] == {"status": "pending"}
+    assert manifest["status"] == "committed"
+    assert manifest["verification"]["counts"]
 
 
 def test_graph_bulk_apply_dry_run_does_not_commit(tmp_path) -> None:
