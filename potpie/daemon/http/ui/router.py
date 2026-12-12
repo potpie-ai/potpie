@@ -3,8 +3,10 @@
 Every route resolves a *host* (``?host=local|managed``, default the CLI's
 active origin) and then a pot within it (explicit ``?pot=`` or that host's
 active pot), and reads through that host's :class:`ExplorerSource`. Nothing
-here mutates the graph -- the UI is a browse/select surface, in keeping with
-the "harness is the intelligence" model. Commit history and rollback previews
+here mutates the graph or the CLI's active pot and host -- the UI is a
+browse/select surface, in keeping with the "harness is the intelligence" model.
+Picking a pot in the page changes only what that page shows; ``potpie pot use``
+moves the CLI. Commit history and rollback previews
 (``commits.py``) are typed operations; applying a preview is left to the CLI.
 
 The daemon serves this API for both hosts rather than each host serving its
@@ -314,34 +316,6 @@ def build_ui_api_router(
         """
         code, expires_in = ui_auth(request).mint_code()
         return {"code": code, "expires_in": expires_in}
-
-    @router.post("/api/pots/use")
-    async def use_pot(
-        ref: str = Body(..., embed=True),
-        origin: str | None = Body(None, embed=True, alias="host"),
-    ) -> dict[str, Any]:
-        async def go():
-            from potpie.config import host_registry
-
-            # A qualified ``managed:api`` carries its own host.
-            qualified, bare = host_registry.split_ref(ref)
-            scoped, resolved = source_for(qualified or origin)
-            pot = await asyncio.to_thread(
-                scoped.pots.use_pot, ref=bare if qualified else ref
-            )
-            # Persisted only after the host accepted it, so a failed switch
-            # never strands the CLI on a host nobody chose. The same pointer
-            # `potpie pot use` writes: picking a pot here moves the terminal.
-            if host_registry.persisted_origin() != resolved:
-                host_registry.set_persisted_origin(resolved)
-            return {
-                "id": pot.pot_id,
-                "name": pot.name,
-                "origin": resolved,
-                "active": True,
-            }
-
-        return await guarded(go)
 
     @router.get("/api/catalog")
     async def catalog(

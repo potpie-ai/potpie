@@ -43,12 +43,8 @@ def test_runtime_endpoint_falls_back_to_authenticated_loopback_tcp(
 
     monkeypatch.setattr("potpie.daemon.discovery._uds_path", fail_uds_selection)
 
-    endpoint = select_runtime_endpoint(tmp_path, instance_id="instance-1")
-
-    assert endpoint.kind == "tcp"
-    assert endpoint.address == "127.0.0.1"
-    assert isinstance(endpoint.port, int)
-    assert endpoint.port > 0
+    # No port is probed here: the daemon binds one itself and publishes it.
+    assert select_runtime_endpoint(tmp_path, instance_id="instance-1") is None
 
 
 def test_discovery_references_separate_owner_only_credential(tmp_path: Path) -> None:

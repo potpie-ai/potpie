@@ -276,3 +276,28 @@ def test_ui_session_beacon_succeeds_when_analytics_is_noop() -> None:
     response = client.post("/ui/api/telemetry/session")
     assert response.status_code == 200
     assert response.json() == {"ok": True}
+
+
+async def test_local_explorer_expands_a_node_past_the_agent_default_limit() -> None:
+    """A neighborhood cut at 50 edges drops neighbors the kept edges point at."""
+    from potpie.daemon.http.ui.source import LocalExplorerSource
+    from potpie_context_engine import Success
+
+    sent: list[Any] = []
+
+    class _Client:
+        async def neighborhood(self, request: Any) -> Any:
+            sent.append(request)
+            return Success(GraphSlice(pot_id="p", nodes=(), edges=(), truncated=False))
+
+    source = LocalExplorerSource(
+        pots=object(),
+        graph=object(),
+        backend=object(),
+        engine_client=lambda _: _Client(),
+    )
+    await source.neighborhood("p", key="repo:x", depth=1)
+
+    assert sent[0].entity_key == "repo:x"
+    # Above FalkorDB's 4000-edge cap; the in-memory backends have none.
+    assert sent[0].limit > 4000

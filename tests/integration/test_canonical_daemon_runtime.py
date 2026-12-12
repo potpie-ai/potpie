@@ -82,7 +82,7 @@ async def _running_runtime(kind: str, tmp_path: Path, handler: _Handler):
         endpoint=endpoint,
         bearer_token=token,
         operation_handler=handler,
-        ownership_lock_path=tmp_path / "runtime.lock",
+        ownership=RuntimeOwnershipLock(tmp_path / "runtime.lock"),
         instance_id="instance-1",
         backend_profile="embedded",
         ui_url="http://127.0.0.1:8765",
@@ -540,7 +540,7 @@ async def test_shutdown_cleanup_failure_releases_runtime_ownership(
         endpoint=endpoint,
         bearer_token=token,
         operation_handler=handler,
-        ownership_lock_path=lock_path,
+        ownership=RuntimeOwnershipLock(lock_path),
         instance_id="instance-1",
         shutdown_resources=failed_cleanup,
         before_ownership_release=cleanup_runtime_records,
@@ -566,3 +566,91 @@ async def test_shutdown_cleanup_failure_releases_runtime_ownership(
     assert isinstance(ownership.acquire(), Success)
     ownership.release()
     await transport.close()
+
+
+@pytest.mark.anyio
+async def test_a_boot_that_loses_ownership_leaves_the_winners_socket(
+    short_socket_dir: Path,
+) -> None:
+    """Two boots race for one home: the loser must not take the socket down."""
+    async with _running_runtime("uds", short_socket_dir, _Handler()) as (
+        _runtime,
+        _serve_task,
+        endpoint,
+        token,
+    ):
+        loser = CanonicalDaemonRuntime(
+            endpoint=endpoint,
+            bearer_token=generate_bearer_token(),
+            operation_handler=_Handler(),
+            ownership=RuntimeOwnershipLock(short_socket_dir / "runtime.lock"),
+            instance_id="instance-2",
+            coordinator=OperationCoordinator(),
+        )
+        with pytest.raises(RuntimeError, match="daemon_ownership_conflict"):
+            await loser.start()
+        await loser.stop()
+
+        assert Path(endpoint.address).is_socket()
+        transport = HttpDaemonTransport(endpoint=endpoint, bearer_token=token)
+        control = DaemonControlClient(
+            transport=transport, expected_instance_id="instance-1"
+        )
+        assert isinstance(await control.handshake(), Success)
+        await transport.close()
+
+
+@pytest.mark.anyio
+async def test_a_socket_left_by_a_killed_daemon_does_not_block_the_next_boot(
+    short_socket_dir: Path,
+) -> None:
+    import socket as socket_module
+
+    stale = socket_module.socket(socket_module.AF_UNIX, socket_module.SOCK_STREAM)
+    stale.bind(str(short_socket_dir / "runtime.sock"))
+    stale.close()  # the path stays behind, as after a SIGKILL
+
+    async with _running_runtime("uds", short_socket_dir, _Handler()) as (
+        runtime,
+        _serve_task,
+        _endpoint,
+        _token,
+    ):
+        assert runtime.lifecycle_state == "ready"
+
+
+@pytest.mark.anyio
+async def test_a_failed_start_holds_ownership_until_its_resources_close(
+    tmp_path: Path,
+) -> None:
+    """A replacement boot must not open the graph the failed one is closing."""
+    lock_path = tmp_path / "runtime.lock"
+    contended_during_cleanup: list[object] = []
+
+    def fail_to_publish(_ownership: RuntimeOwnershipLock) -> None:
+        raise OSError("disk full")
+
+    async def close_resources():
+        contender = RuntimeOwnershipLock(lock_path)
+        contended_during_cleanup.append(contender.acquire())
+        contender.release()
+        return Success(None)
+
+    runtime = CanonicalDaemonRuntime(
+        endpoint=_endpoint("tcp", tmp_path),
+        bearer_token=generate_bearer_token(),
+        operation_handler=_Handler(),
+        ownership=RuntimeOwnershipLock(lock_path),
+        instance_id="instance-1",
+        shutdown_resources=close_resources,
+        after_ownership_acquired=fail_to_publish,
+        coordinator=OperationCoordinator(),
+    )
+    with pytest.raises(OSError, match="disk full"):
+        await runtime.start()
+    await runtime.stop()
+
+    assert isinstance(contended_during_cleanup[0], Failure)
+    after = RuntimeOwnershipLock(lock_path)
+    assert isinstance(after.acquire(), Success)
+    after.release()
