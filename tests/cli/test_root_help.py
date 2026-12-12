@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import re
+import subprocess
+import sys
 
 import pytest
+import typer
 from typer.testing import CliRunner
 
 from potpie.cli import main as host_cli
@@ -72,3 +76,55 @@ def test_coming_soon_panel_follows_commands() -> None:
     coming_soon_idx = help_text.index("╭─ Coming soon")
 
     assert commands_idx < coming_soon_idx
+
+
+def _root_command_names(app: typer.Typer) -> set[str]:
+    commands = {
+        str(command.name or command.callback.__name__.replace("_", "-"))
+        for command in app.registered_commands
+        if command.callback is not None
+    }
+    return commands | {str(group.name) for group in app.registered_groups}
+
+
+@pytest.mark.parametrize(
+    "names", [names for names, _attach in host_cli._COMMAND_SOURCES]
+)
+def test_a_command_source_attaches_exactly_the_commands_it_declares(
+    names: tuple[str, ...],
+) -> None:
+    # ``run_cli`` picks the source to load from these names, so a command a
+    # source adds without declaring would exist in ``--help`` and nowhere else.
+    for name in names:
+        assert _root_command_names(host_cli.build_app((name,))) == set(names)
+
+
+def test_full_app_is_every_declared_command() -> None:
+    declared = {name for names, _attach in host_cli._COMMAND_SOURCES for name in names}
+
+    assert _root_command_names(host_cli.app) == declared
+
+
+def test_one_command_loads_only_its_own_command_module() -> None:
+    script = (
+        "import json, sys\n"
+        "from potpie.cli import main\n"
+        "main.run_cli(['code', '--help'])\n"
+        "print('\\n' + json.dumps(sorted(sys.modules)))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    loaded = set(json.loads(result.stdout.splitlines()[-1]))
+
+    command_modules = {
+        name.removeprefix("potpie.cli.commands.")
+        for name in loaded
+        if name.startswith("potpie.cli.commands.")
+    }
+    assert command_modules == {"_common", "code"}
+    # The engine facade and the operation catalog cost more to import than
+    # most commands take to run; a command that calls neither loads neither.
+    assert "potpie_context_engine.context_engine" not in loaded
+    assert "potpie.runtime.operations" not in loaded

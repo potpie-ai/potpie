@@ -1237,6 +1237,35 @@ def test_workspace_discovery_reports_missing_roots(tmp_path):
         find_symbols(missing, "run", 10)
 
 
+def test_find_symbols_keeps_workspace_order_and_limit_across_many_files(tmp_path):
+    from potpie_parsing.workspace import find_symbols
+
+    # More files than are parsed at once, two matches in each, and a limit
+    # that ends inside a file: the answer is the first matches in path order,
+    # whichever files finished parsing first.
+    for index in range(150):
+        (tmp_path / f"m{index:03}.py").write_text(
+            f"def first_probe_{index}(): pass\n\n"
+            f"def other_{index}(): pass\n\n"
+            f"def second_probe_{index}(): pass\n",
+            encoding="utf-8",
+        )
+    in_order = [
+        (f"m{index:03}.py", f"{position}_probe_{index}")
+        for index in range(150)
+        for position in ("first", "second")
+    ]
+
+    def found(limit: int) -> list[tuple[str, str]]:
+        return [
+            (item.path, item.name) for item in find_symbols(tmp_path, "PROBE", limit)
+        ]
+
+    assert found(201) == in_order[:201]
+    assert found(1) == in_order[:1]
+    assert found(1000) == in_order
+
+
 def test_connector_payload_sections_preserve_budget_and_headings():
     from potpie_parsing import payload_sections
 

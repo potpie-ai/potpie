@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import secrets
+import ssl
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -160,11 +161,19 @@ class HttpDaemonTransport:
         async with self._client_lock:
             if self._client is not None:
                 return self._client
+            # The daemon speaks plain HTTP on a Unix socket or loopback, so
+            # TLS is never negotiated. httpx otherwise builds its default
+            # context here, and loading the CA bundle is most of the cost of
+            # the first request. This context trusts no CA: if a request were
+            # ever sent over TLS it would be refused, not sent unverified.
+            no_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             if self.endpoint.kind == "uds":
-                transport = httpx.AsyncHTTPTransport(uds=self.endpoint.address)
+                transport = httpx.AsyncHTTPTransport(
+                    uds=self.endpoint.address, verify=no_tls
+                )
                 base_url = "http://localhost"
             else:
-                transport = httpx.AsyncHTTPTransport()
+                transport = httpx.AsyncHTTPTransport(verify=no_tls)
                 base_url = f"http://{self.endpoint.display}"
             self._client = httpx.AsyncClient(
                 transport=transport,

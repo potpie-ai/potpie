@@ -497,19 +497,16 @@ def get_engine_client(explicit_pot: str | None = None, *, runtime: Any | None = 
     if current_origin() == MANAGED_ORIGIN:
         return _managed_connection().engine(_managed_selector(explicit_pot))
 
-    from potpie.runtime import (
-        DaemonEngineClient,
-        HttpDaemonTransport,
-        LocalEngineClient,
-        ProtocolTransportError,
-    )
-    from potpie.runtime.local_engine import build_local_resource_manager
-
     selector = _context_selector(explicit_pot)
     mode = os.getenv("CONTEXT_ENGINE_HOST_MODE", "daemon").strip().lower()
     if mode != "in_process":
         from potpie.config.local_paths import (
             default_home,
+        )
+        from potpie.runtime import (
+            DaemonEngineClient,
+            HttpDaemonTransport,
+            ProtocolTransportError,
         )
         from potpie.daemon.discovery import (
             DaemonDiscoveryError,
@@ -554,6 +551,11 @@ def get_engine_client(explicit_pot: str | None = None, *, runtime: Any | None = 
             _state["engine_daemon_client"] = client
             _state["engine_daemon_key"] = key
         return client
+
+    # Only a process that serves the engine itself needs the local engine; a
+    # daemon client never loads it.
+    from potpie.runtime import LocalEngineClient
+    from potpie.runtime.local_engine import build_local_resource_manager
 
     runtime = runtime if runtime is not None else get_runtime()
     from potpie.runtime.composition import LocalRuntimeComposition

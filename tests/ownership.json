@@ -1375,7 +1375,10 @@
         "test_root_help_includes_first_run_block",
         "test_auth_is_current_and_cloud_is_outside_default_commands_panel",
         "test_cloud_lives_in_coming_soon_panel",
-        "test_coming_soon_panel_follows_commands"
+        "test_coming_soon_panel_follows_commands",
+        "test_a_command_source_attaches_exactly_the_commands_it_declares",
+        "test_full_app_is_every_declared_command",
+        "test_one_command_loads_only_its_own_command_module"
       ]
     },
     {
@@ -1591,6 +1594,7 @@
         "test_windows_job_that_forbids_breakaway_falls_back_to_staying_in_it",
         "test_windows_spawn_failures_other_than_breakaway_are_not_retried",
         "test_a_real_child_starts_detached_on_this_platform",
+        "test_a_daemon_child_outlives_the_handle_and_loop_that_started_it",
         "test_negative_creation_flags_are_rejected",
         "test_lifecycle_launch_spec_carries_windows_flags_only_on_windows"
       ]
@@ -2698,6 +2702,7 @@
       "execution": "functional",
       "tests": [
         "test_local_runtime_composition_separates_root_and_engine_services",
+        "test_engine_services_are_composed_on_first_use_and_only_once",
         "test_pot_resource_service_exposes_only_finite_control_plane_operations",
         "test_root_runtime_excludes_context_engine_surfaces",
         "test_create_pot_preserves_legacy_optional_repo_call_shape",

@@ -5,8 +5,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gc
 import os
+import signal
+import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -32,8 +37,8 @@ class _Recorder:
         self.calls: list[dict[str, Any]] = []
         self._failures = list(failures or [])
 
-    async def __call__(self, *command: str, **kwargs: Any) -> object:
-        self.calls.append({"command": command, **kwargs})
+    def __call__(self, command: list[str], **kwargs: Any) -> object:
+        self.calls.append({"command": tuple(command), **kwargs})
         if self._failures:
             raise self._failures.pop(0)
         return object()
@@ -64,14 +69,14 @@ async def test_posix_child_starts_a_new_session_without_creation_flags(
 ) -> None:
     recorder = _Recorder()
     monkeypatch.setattr(controller, "_windows", lambda: False)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", recorder)
+    monkeypatch.setattr(subprocess, "Popen", recorder)
 
     await spawn_daemon_process(_launch(), environment={"A": "1"}, stdout=None)
 
     (call,) = recorder.calls
     assert call["start_new_session"] is True
     assert "creationflags" not in call
-    assert call["stdin"] == asyncio.subprocess.DEVNULL
+    assert call["stdin"] == subprocess.DEVNULL
     assert call["env"] == {"A": "1"}
 
 
@@ -80,7 +85,7 @@ async def test_windows_child_uses_creation_flags_instead_of_a_session(
 ) -> None:
     recorder = _Recorder()
     monkeypatch.setattr(controller, "_windows", lambda: True)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", recorder)
+    monkeypatch.setattr(subprocess, "Popen", recorder)
 
     await spawn_daemon_process(_launch(), environment={}, stdout=None)
 
@@ -94,7 +99,7 @@ async def test_windows_job_that_forbids_breakaway_falls_back_to_staying_in_it(
 ) -> None:
     recorder = _Recorder(failures=[_access_denied()])
     monkeypatch.setattr(controller, "_windows", lambda: True)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", recorder)
+    monkeypatch.setattr(subprocess, "Popen", recorder)
 
     await spawn_daemon_process(_launch(), environment={}, stdout=None)
 
@@ -118,7 +123,7 @@ async def test_windows_spawn_failures_other_than_breakaway_are_not_retried(
 ) -> None:
     recorder = _Recorder(failures=[error])
     monkeypatch.setattr(controller, "_windows", lambda: True)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", recorder)
+    monkeypatch.setattr(subprocess, "Popen", recorder)
 
     with pytest.raises(OSError):
         await spawn_daemon_process(_launch(flags), environment={}, stdout=None)
@@ -138,6 +143,33 @@ async def test_a_real_child_starts_detached_on_this_platform() -> None:
     )
 
     assert await asyncio.wait_for(process.wait(), timeout=30) == 7
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="observes the child with waitpid")
+def test_a_daemon_child_outlives_the_handle_and_loop_that_started_it() -> None:
+    # A CLI invocation starts the daemon and exits. Whatever it drops on the
+    # way out (the handle, its event loop) must not take the daemon with it.
+    launch = DaemonLaunchSpec(
+        command=(sys.executable, "-c", "import time; time.sleep(120)")
+    )
+
+    async def start() -> int:
+        process = await spawn_daemon_process(
+            launch, environment=dict(os.environ), stdout=subprocess.DEVNULL
+        )
+        return process.pid
+
+    pid = asyncio.run(start())
+    try:
+        gc.collect()
+        # A signal sent by a finalizer needs a moment to end the child.
+        time.sleep(0.2)
+        assert os.waitpid(pid, os.WNOHANG) == (0, 0)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+        with contextlib.suppress(ChildProcessError):
+            os.waitpid(pid, 0)
 
 
 def test_negative_creation_flags_are_rejected() -> None:
