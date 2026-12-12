@@ -2060,3 +2060,19 @@ def test_newest_first_tells_apart_claims_a_microsecond_apart() -> None:
         older, valid_at=base + timedelta(microseconds=1), claim_key="claim:b-newer"
     )
     assert newest_first([older, newer])[0].claim_key == "claim:b-newer"
+
+
+def test_query_ties_between_keyless_claims_break_on_their_triple() -> None:
+    store = InMemoryClaimQueryStore()
+    for subject in ("decision:z", "decision:a"):
+        row = _row(
+            predicate="DECIDED",
+            subject_key=subject,
+            object_key="service:ledger",
+            fact="use postgres for ledger storage",
+        )
+        store.add(replace(row, claim_key=None))
+    rows = store.find_claims(
+        ClaimQueryFilter(pot_id="pot-1", fact_query="postgres ledger", limit=1)
+    )
+    assert [row.subject_key for row in rows] == ["decision:a"]

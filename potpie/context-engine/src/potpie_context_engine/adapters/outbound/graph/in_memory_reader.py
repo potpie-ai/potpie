@@ -29,6 +29,7 @@ from potpie_context_engine.core.search_profile import annotate, profile_claim_lo
 
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
     claim_matches_post_filter,
+    claim_tie_key,
     embedding_score,
     newest_first,
 )
@@ -204,7 +205,7 @@ class InMemoryClaimQueryStore:
                 scored = [(row, embedding_score(row.fact, query)) for row in candidates]
         else:
             scored = [(row, embedding_score(row.fact, query)) for row in candidates]
-        scored.sort(key=lambda pair: (-pair[1], pair[0].claim_key or ""))
+        scored.sort(key=lambda pair: (-pair[1], claim_tie_key(pair[0])))
         return [_stamp_similarity(row, score) for row, score in scored]
 
     def _row_vector(self, row: ClaimRow) -> tuple[float, ...]:

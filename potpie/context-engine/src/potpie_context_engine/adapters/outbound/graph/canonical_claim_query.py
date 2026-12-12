@@ -160,7 +160,7 @@ def stamp_similarity(rows: Iterable[ClaimRow], query: str) -> list[ClaimRow]:
     # Ties break on the claim key, not on the backend's scan order.
     scored = sorted(
         ((embedding_score(row.fact, query), row) for row in rows),
-        key=lambda pair: (-pair[0], _tie_key(pair[1])),
+        key=lambda pair: (-pair[0], claim_tie_key(pair[1])),
     )
     return stamp_scored_rows(scored)
 
@@ -260,11 +260,12 @@ def newest_first(rows: Iterable[ClaimRow]) -> list[ClaimRow]:
 
     return sorted(
         rows,
-        key=lambda row: (row.valid_at is None, instant(row), _tie_key(row)),
+        key=lambda row: (row.valid_at is None, instant(row), claim_tie_key(row)),
     )
 
 
-def _tie_key(row: ClaimRow) -> str:
+def claim_tie_key(row: ClaimRow) -> str:
+    """A stable order for claims that tie, keyless ones by their triple."""
     return row.claim_key or f"{row.predicate}:{row.subject_key}:{row.object_key}"
 
 
@@ -426,6 +427,7 @@ __all__ = [
     "find_claims_cypher",
     "iso",
     "newest_first",
+    "claim_tie_key",
     "parse_dt",
     "row_from_record",
     "stamp_scored_rows",
