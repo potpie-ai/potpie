@@ -14,8 +14,8 @@ until they are built out.
     snapshot     -> Neo4jSnapshot                    (transactional portable export/import)
 
 Neo4j imports are lazy so the skeleton (and the in_memory profile) load without
-the ``graph`` extra installed; a missing driver surfaces only when this profile
-is actually selected.
+the ``neo4j`` extra installed; a missing driver surfaces only when this profile
+is actually selected, and ``readiness`` reports it.
 """
 
 from __future__ import annotations
@@ -77,6 +77,32 @@ def _run_sync(coro: Any) -> Any:
         "Neo4jGraphBackend sync mutation cannot run inside an event loop; "
         "use the corresponding async method."
     )
+
+
+def _neo4j_writer_type() -> type:
+    from potpie_context_engine.adapters.outbound.graph.neo4j_writer import (
+        Neo4jGraphWriter,
+    )
+
+    return Neo4jGraphWriter
+
+
+def _driver_missing() -> bool:
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec("neo4j") is None
+    except (ImportError, ValueError):  # pragma: no cover - malformed installation
+        return True
+
+
+def _ping(writer: Any) -> str | None:
+    """Return why the server did not answer, or ``None`` when it did."""
+    try:
+        _run_sync(writer.verify_connectivity())
+    except Exception as exc:  # noqa: BLE001 - any failure means not ready
+        return f"{type(exc).__name__}: {exc}"
+    return None
 
 
 @dataclass(slots=True)
@@ -346,13 +372,36 @@ class _Neo4jMutation:
     ) -> dict[str, Any]:
         return _run_sync(self.reset_pot_async(pot_id, mutation_id=mutation_id))
 
-    def readiness(self, pot_id: str) -> BackendReadiness:
-        ready = bool(getattr(self._get_writer(), "enabled", False))
+    def readiness(self, pot_id: str, *, ping: bool = False) -> BackendReadiness:
+        """Report whether this backend can serve requests.
+
+        By default this only checks configuration and that the ``neo4j``
+        driver is installed, so it stays cheap enough for status calls.
+        ``ping=True`` also opens a connection and verifies it, for diagnostics
+        that need to know the server answers with these credentials.
+        """
+        writer = self._get_writer()
+        ready = bool(getattr(writer, "enabled", False))
+        detail = "neo4j claim_query + mutation + semantic + analytics + snapshot wired; inspection pending"
+        native = isinstance(writer, _neo4j_writer_type())
+        if ready and native and _driver_missing():
+            ready = False
+            detail = (
+                "neo4j is selected but its driver ('neo4j') is not installed — "
+                "install it with `pip install 'potpie-context-engine[neo4j]'`"
+            )
+        elif ready and native and ping:
+            failure = _ping(writer)
+            if failure is not None:
+                ready = False
+                detail = f"neo4j did not answer: {failure}"
+            else:
+                detail = f"{detail}; server answered"
         atomic = ready and self.atomic_mutations_supported
         return BackendReadiness(
             profile=_PROFILE,
             ready=ready,
-            detail="neo4j claim_query + mutation + semantic + analytics + snapshot wired; inspection pending",
+            detail=detail,
             capability_ready={
                 "mutation": ready,
                 "claim_query": ready,

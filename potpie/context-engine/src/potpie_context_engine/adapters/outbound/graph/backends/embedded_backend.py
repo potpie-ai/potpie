@@ -212,8 +212,8 @@ class _EmbeddedMutation:
 
         return await asyncio.to_thread(self.reset_pot, pot_id, mutation_id=mutation_id)
 
-    def readiness(self, pot_id: str):
-        return self.backend._inner.mutation.readiness(pot_id)
+    def readiness(self, pot_id: str, *, ping: bool = False):
+        return self.backend._inner.mutation.readiness(pot_id, ping=ping)
 
 
 @dataclass(slots=True)

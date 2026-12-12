@@ -66,6 +66,57 @@ def test_disabled_native_writer_does_not_report_ready():
     assert not result.capability_ready["atomic_mutation"]
 
 
+_CONFIGURED = SimpleNamespace(
+    is_enabled=lambda: True,
+    neo4j_uri=lambda: "bolt://neo4j.invalid:7687",
+    neo4j_user=lambda: "neo4j",
+    neo4j_password=lambda: "secret",
+)
+
+
+def test_configured_writer_without_the_driver_is_not_ready(monkeypatch):
+    import importlib.util
+
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *a: None if name == "neo4j" else real_find_spec(name, *a),
+    )
+    result = Neo4jGraphBackend(_CONFIGURED).mutation.readiness("test")
+    assert not result.ready
+    assert not result.capability_ready["claim_query"]
+    assert "potpie-context-engine[neo4j]" in (result.detail or "")
+
+
+def test_ping_is_opt_in_and_reports_an_unreachable_server(monkeypatch):
+    import importlib.util
+
+    from potpie_context_engine.adapters.outbound.graph.neo4j_writer import (
+        Neo4jGraphWriter,
+    )
+
+    pings = []
+
+    async def refuse(self) -> None:
+        pings.append(self)
+        raise ConnectionRefusedError("connection refused")
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: object())
+    monkeypatch.setattr(Neo4jGraphWriter, "verify_connectivity", refuse)
+    backend = Neo4jGraphBackend(_CONFIGURED)
+
+    assert backend.mutation.readiness("test").ready
+    assert pings == []
+
+    result = backend.mutation.readiness("test", ping=True)
+    assert len(pings) == 1
+    assert not result.ready
+    assert not result.capability_ready["mutation"]
+    assert "connection refused" in (result.detail or "")
+    assert "secret" not in (result.detail or "")
+
+
 @pytest.mark.asyncio
 async def test_legacy_writer_never_reports_missing_execution_as_absent():
     backend = Neo4jGraphBackend(SimpleNamespace(), writer=LegacyWriter())

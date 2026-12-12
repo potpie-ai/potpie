@@ -413,7 +413,7 @@ class _FalkorDBMutation:
     ) -> dict[str, Any]:
         return await asyncio.to_thread(self.reset_pot, pot_id, mutation_id=mutation_id)
 
-    def readiness(self, pot_id: str) -> BackendReadiness:
+    def readiness(self, pot_id: str, *, ping: bool = False) -> BackendReadiness:
         driver = _missing_driver_module(self.settings)
         ready = bool(getattr(self.writer, "enabled", False)) and driver is None
         if driver is not None:

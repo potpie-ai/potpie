@@ -439,7 +439,7 @@ class _Mutation:
     ) -> dict[str, Any]:
         return self.reset_pot(pot_id, mutation_id=mutation_id)
 
-    def readiness(self, pot_id: str) -> BackendReadiness:
+    def readiness(self, pot_id: str, *, ping: bool = False) -> BackendReadiness:
         return BackendReadiness(
             profile=self.profile,
             ready=True,
@@ -656,7 +656,6 @@ class _Analytics:
         rows = self._rows(pot_id)
         return {
             "status": "ok" if rows else "empty",
-            "open_conflicts": 0,
             "claim_count": len(rows),
         }
 

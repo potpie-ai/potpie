@@ -854,7 +854,9 @@ class DefaultGraphService:
         readiness = self.backend.mutation.readiness(pot_id)
         counts = _safe(lambda: dict(self.backend.analytics.counts(pot_id)), {})
         freshness = _safe(lambda: dict(self.backend.analytics.freshness(pot_id)), {})
-        quality = _safe(lambda: dict(self.backend.analytics.quality(pot_id)), {})
+        # Derived from counts rather than ``analytics.quality``, which would
+        # rescan the pot's claims on backends without aggregate queries.
+        quality = _quality_from_counts(counts)
         return DataPlaneStatus(
             pot_id=pot_id,
             backend_profile=self.backend.profile,
@@ -891,7 +893,6 @@ def _quality_from_counts(counts: Mapping[str, Any]) -> dict[str, Any]:
     claim_count = int(counts.get("claims", 0))
     return {
         "status": "ok" if claim_count else "empty",
-        "open_conflicts": 0,
         "claim_count": claim_count,
     }
 

@@ -32,7 +32,7 @@ composition roots at the top.
 flowchart TB
   cg_inbound["inbound adapters<br/>typed clients · http ingestion · daemon protocol · webhooks"]
   cg_app["application<br/>services · readers · use_cases"]
-  cg_domain["domain<br/>ontology · contract · ports · DTOs · ranking · coherence · identity"]
+  cg_domain["core + domain<br/>ontology · contract · ports · workbench · DTOs · ranking · coherence · identity"]
   cg_outbound["outbound adapters<br/>graph backends + engine room · connectors · ledger clients · postgres event store · local embedder"]
   cg_boot["composition roots<br/>potpie/runtime/composition.py · ingestion_server.py"]
   cg_host["runtime boundary<br/>ContextEngine · Resource Manager · EngineClient · daemon"]
@@ -47,8 +47,9 @@ flowchart TB
 
 | Layer | Path | Responsibility |
 |---|---|---|
-| **domain/** | `domain/` | Pure model and contracts: the three ontology catalogs, contract constants, ports (Protocols), DTOs, ranking, coherence invariants, identity. No I/O. Import-time coherence guards fail startup fast if vocabularies drift. |
-| **application/** | `application/` | Services and use cases that orchestrate domain over ports: `services/` (graph_service, graph_workbench, agent_context, read_orchestrator, envelope_builder, nudge_service, skill_manager, semantic_mutation_validator/lowering, reconciliation_validation, ingestion_submission_service), `readers/` (the 10 readers), `use_cases/` (the ingestion pipeline). |
+| **core/** | `core/` | The graph contract: the three ontology catalogs, contract constants, identity, coherence invariants, the graph ports (`GraphBackend`, `ClaimQueryPort`, plan and inbox stores, `GraphService`), the workbench (`workbench_service`, envelope, plans, inbox), semantic mutations with their validator and lowering, and the record-to-graph transforms. It holds no adapters: the workbench reaches storage only through its ports. A few helpers still touch the local machine, such as the resource-store helpers that read and stage imported files, the event playbooks that load bundled Markdown, and the reconciliation flags that read environment variables. Import-time coherence guards fail startup fast if vocabularies drift. |
+| **domain/** | `domain/` | Engine models and ports outside the graph contract: ranking, context status, ingestion models, and the settings, provisioning, ledger, and event-store ports. |
+| **application/** | `application/` | Services and use cases that orchestrate core and domain over ports: `services/` (graph_service, read_orchestrator, envelope_builder, nudge_service, ingestion_submission_service, resource and journal services), `readers/` (one per reader-backed include), `use_cases/` (the ingestion pipeline). |
 | **adapters/** | `adapters/inbound`, `adapters/outbound` | Concrete I/O. Inbound: HTTP ingestion server and webhooks. Outbound: graph backends + the shared engine room, connectors, ledger clients, the Postgres event store, `intelligence/local_embedder`, the session injection ledger. Root CLI, daemon, and capability adapters live under `potpie/`. |
 | **bootstrap/** | `bootstrap/` | Context Engine standalone HTTP composition. The local product composition lives under `potpie/runtime/`. |
 | **runtime + daemon** | `potpie/runtime/`; `potpie/daemon/` | Context-bound clients, authorization/resource management, typed daemon protocol, and root capability lifecycle. |
@@ -96,7 +97,7 @@ flowchart TB
    root**. **Default backend here: `neo4j`** (via `settings.graph_db_backend()`).
    It is a distinct Context Engine delivery root.
 
-Both roots run the same domain/application code over a swappable `GraphBackend`;
+Both roots run the same core/domain/application code over a swappable `GraphBackend`;
 they differ only in wiring and default storage.
 
 A third deployment serves the same typed operations remotely: a **managed
@@ -222,7 +223,7 @@ reads return ranked evidence (`AgentEnvelope`) and the agent reasons over it.
 
 ## The `GraphBackend` port
 
-`domain/ports/graph/backend.py` defines `GraphBackend` as a `@runtime_checkable`
+`core/ports/graph/backend.py` defines `GraphBackend` as a `@runtime_checkable`
 Protocol that **bundles six capability ports** in two tiers, plus three bundle
 members.
 
@@ -251,7 +252,7 @@ flowchart TB
 - **Canonical:** `mutation` (`apply`/`apply_async`, `invalidate`, `reset_pot`,
   `readiness`) and `claim_query` (`find_claims`, `entity_labels`,
   `entity_properties`). Note `ClaimQueryPort` lives at
-  `domain/ports/claim_query.py`, **not** under `graph/`.
+  `core/ports/claim_query.py`, **not** under `graph/`.
 - **Projections (rebuildable):** `semantic` (vector NN over claim embeddings,
   stamps `semantic_similarity`), `inspection` (`neighborhood`/`path`/`labels`/
   `slice` → backs `graph neighborhood`/`inspect` + the explorer UI), `analytics`
@@ -262,7 +263,7 @@ flowchart TB
   BackendProvisionResult` (`domain/ports/provisioning.py`; the setup seam where a
   backend stands up its own store idempotently).
 
-Two workbench stores also live under `domain/ports/graph/` but are **not** part
+Two workbench stores also live under `core/ports/graph/` but are **not** part
 of the six-cap bundle: `inbox_store.py` and `plan_store.py`.
 
 The registry (`adapters/outbound/graph/backends/__init__.py`) is
@@ -337,7 +338,7 @@ ports.
 |---|---|
 | `cypher.py` | The **Position-B canonical write engine shared by BOTH the Neo4j and FalkorDB writers.** Claims are stored as `(:Entity {group_id, entity_key})-[:RELATES_TO {group_id, name, subject_key, object_key, source_ref, valid_at, invalid_at, created_at, …}]->(:Entity)`. The MERGE key **includes `source_ref`** so corroborating writes from different sources don't collide; bitemporal stamps (`valid_at`/`invalid_at` = event time, `created_at` = system time); `_supersede_singleton_predecessors` stamps `invalid_at` on prior disagreeing live singleton claims. A Phase-0 spike proved this Cypher runs unchanged on FalkorDB. |
 | `canonical_claim_query.py` | Shared `FIND_CLAIMS_CYPHER`, `ENTITY_LABELS_CYPHER`, `row_from_record`, the lexical `embedding_score` token-overlap scorer, `stamp_similarity`/`stamp_scored_rows`, `CONTRACT_EDGE_KEYS`. Both readers reuse these; the FalkorDB reader only swaps row normalization. |
-| `claim_query_analytics.py` / `claim_query_semantic.py` | Give any claim-backed profile a real analytics projection and a `fact_query`-routed semantic search computed on read. |
+| `backends/claim_query_analytics.py` / `backends/claim_query_semantic.py` | Give any claim-backed profile a real analytics projection and a `fact_query`-routed semantic search computed on read. |
 | `apply_plan.py` | `apply_mutation_batch` — the **single async write door** (high-level below; full flow in [writing.md](./writing.md)). |
 | `writer_port.py` | `GraphWriterPort` — the narrow async mutation surface (`ensure_indexes`, 4 verbs, `reset_pot`), implemented by `Neo4jGraphWriter` and `FalkorDBGraphWriter`. Storage-internal; services depend on `GraphBackend`/`GraphMutationPort`, not this. |
 | `in_memory_reader.py` | `InMemoryClaimQueryStore` — full filter semantics; `match_mode` = `vector` (embedder cosine over `fact_embedding`) or `lexical` (token overlap). |
@@ -349,7 +350,7 @@ writer share a single embedded instance.
 ## The write door (high level)
 
 The canonical write door is two-phase: **`graph propose` → `graph commit
---verify`** (Spine A, `application/services/graph_workbench.py`). `propose`
+--verify`** (Spine A, `core/workbench_service.py`). `propose`
 validates, lowers accepted ops, and persists a plan record with no graph write;
 `commit` re-checks the conflict guard, enforces approval for medium/high risk,
 calls the single backend write door, and `--verify` reads the committed claims
@@ -586,13 +587,13 @@ removed — those are **methods on `DefaultGraphService`** plus the declarative
 | Public/local runtime boundary | `context_engine.py`; `potpie/runtime/{clients,resource_manager,local_engine}.py` |
 | Daemon | lifecycle under `potpie/daemon/`; controller, protocol, server, transport, and coordination under `potpie/runtime/` |
 | Service interfaces (ports) | `core/ports/graph_service.py`; `potpie/pots/contracts.py`; `potpie/skills/contracts.py` |
-| Graph capability ports | `domain/ports/graph/{backend,mutation,semantic,inspection,analytics,snapshot}.py` + `domain/ports/claim_query.py` |
-| Read trunk | `application/services/read_orchestrator.py`, `envelope_builder.py`, `application/readers/`, `domain/agent_envelope.py`, `domain/ranking.py`, `domain/agent_context_port.py` |
+| Graph capability ports | `core/ports/graph/{backend,mutation,semantic,inspection,analytics,snapshot}.py` + `core/ports/claim_query.py` |
+| Read trunk | `application/services/read_orchestrator.py`, `envelope_builder.py`, `application/readers/`, `core/agent_envelope.py`, `domain/ranking.py`, `core/agent_context_port.py` |
 | Graph Service (catalog/read/search-entities/mutate/status) | `application/services/graph_service.py` (methods, not separate modules) |
-| Named views | `domain/graph_views.py` (`GRAPH_VIEWS`) |
-| Write stack | `application/services/{semantic_mutation_validator,semantic_mutation_lowering,graph_workbench,record_to_semantic,reconciliation_validation}.py`; `domain/{semantic_mutations,graph_plans,graph_inbox}.py` |
+| Named views | `core/graph_views.py` (`GRAPH_VIEWS`) |
+| Write stack | `core/{workbench_service,semantic_mutation_validator,semantic_mutation_lowering,record_to_semantic,reconciliation_validation}.py`; `core/{semantic_mutations,graph_plans,graph_inbox}.py` |
 | GraphBackend adapters | `adapters/outbound/graph/backends/{in_memory,embedded,neo4j,falkordb,stub}_backend.py` + `__init__.py` (`build_backend`) |
-| Shared engine room | `adapters/outbound/graph/{cypher,canonical_claim_query,claim_query_analytics,claim_query_semantic,apply_plan,writer_port,in_memory_reader,context_graph_service}.py` + `plan_stores/`, `inbox_stores/` |
+| Shared engine room | `adapters/outbound/graph/{cypher,canonical_claim_query,apply_plan,writer_port,in_memory_reader}.py` + `backends/{claim_query_analytics,claim_query_semantic}.py`, `plan_stores/`, `inbox_stores/` |
 | Internal event store | `adapters/outbound/postgres/{reconciliation_ledger,ingestion_event_store,batch_repository,ledger}.py` |
 | External Event Ledger seam (stubs) | `domain/ports/ledger/{client,cursor}.py`; `adapters/outbound/ledger/{managed_client,self_hosted_client,cursor_store}.py` |
 | CLI (typed-client and root-service routed) | `potpie/cli/main.py` + `potpie/cli/commands/` |
@@ -606,13 +607,13 @@ removed — those are **methods on `DefaultGraphService`** plus the declarative
 | `GraphService` | `core/ports/graph_service.py` | Graph reads, identity resolution, semantic mutation validate/apply, status, and projections. |
 | `PotManagementService` | `potpie/pots/contracts.py` | Pots, active-pot selection, sources, and readiness rollup. |
 | `SkillManager` + `AgentTargetPort` | `potpie/skills/contracts.py` | Catalog + per-harness install drift; advisory `SkillNudge`. |
-| `GraphBackend` | `domain/ports/graph/backend.py` | Six-capability storage bundle + `profile` + `capabilities()` + `provision()`. |
-| `GraphMutationPort` / `ClaimQueryPort` | `domain/ports/graph/mutation.py`, `domain/ports/claim_query.py` | Canonical source of truth (write / read). |
-| `SemanticSearchPort` / `GraphInspectionPort` / `GraphAnalyticsPort` / `GraphSnapshotPort` | `domain/ports/graph/{semantic,inspection,analytics,snapshot}.py` | Rebuildable projections. |
+| `GraphBackend` | `core/ports/graph/backend.py` | Six-capability storage bundle + `profile` + `capabilities()` + `provision()`. |
+| `GraphMutationPort` / `ClaimQueryPort` | `core/ports/graph/mutation.py`, `core/ports/claim_query.py` | Canonical source of truth (write / read). |
+| `SemanticSearchPort` / `GraphInspectionPort` / `GraphAnalyticsPort` / `GraphSnapshotPort` | `core/ports/graph/{semantic,inspection,analytics,snapshot}.py` | Rebuildable projections. |
 | `EventLedgerClientPort` / `LedgerCursorStorePort` | `domain/ports/ledger/{client,cursor}.py` | External Event Ledger pull + per-(pot,source) cursor (clients are stubs today). |
 | `ContextEngine` / `EngineClient` / `Daemon` | `context_engine.py`; `potpie/runtime/clients.py`; `potpie/daemon/lifecycle.py` | Immutable context-bound engine, equivalent local/daemon clients, and product-owned lifecycle. |
 
-An unbuilt capability raises `domain.errors.CapabilityNotImplemented` with a
+An unbuilt capability raises `core.errors.CapabilityNotImplemented` with a
 dotted `graph.<profile>.<cap>.<method>` slot, which inbound adapters render as
 the structured not-implemented contract — never a bare `NotImplementedError`.
 
@@ -624,10 +625,10 @@ Graph Service owns graph operations, and `GraphBackend` owns physical storage.
 
 | Change | Put it here | Rule |
 |---|---|---|
-| Read view | `domain/graph_views.py` (`GRAPH_VIEWS`) + a reader in `application/readers/` | Route through `ReadOrchestrator` and `ClaimQueryPort`; never query stores directly. `READER_BACKED_INCLUDES` must mirror the reader registry (coherence-enforced). |
+| Read view | `core/graph_views.py` (`GRAPH_VIEWS`) + a reader in `application/readers/` | Route through `ReadOrchestrator` and `ClaimQueryPort`; never query stores directly. `READER_BACKED_INCLUDES` must mirror the reader registry (coherence-enforced). |
 | Semantic mutation op | semantic DSL + validator + lowering | Add deterministic validation and lowering before exposing it to agents. |
-| Entity / predicate | `domain/ontology.py` | One row in `ENTITY_TYPES` / `EDGE_TYPES`; add identity, endpoint rules, freshness, source-of-truth. Coherence guards fail import if it drifts. See [ontology.md](./ontology.md). |
-| Graph backend | `domain/ports/graph/` + a backend adapter | Implement the canonical ports, preserve `group_id` pot isolation, pass conformance; declare real caps in `capabilities()`. |
+| Entity / predicate | `core/ontology.py` | One row in `ENTITY_TYPES` / `EDGE_TYPES`; add identity, endpoint rules, freshness, source-of-truth. Coherence guards fail import if it drifts. See [ontology.md](./ontology.md). |
+| Graph backend | `core/ports/graph/` + a backend adapter | Implement the canonical ports, preserve `group_id` pot isolation, pass conformance; declare real caps in `capabilities()`. |
 | Skill | `potpie/skills/` catalog + `AgentTargetPort` adapter | Keep skill content harness-neutral; it is not graph data. See [skills.md](./skills.md). |
 | Pot behavior | `potpie/pots/` | Preserve the first-setup active `default` pot. |
 | Setup / lifecycle step | the component's `provision`/bespoke method + `potpie/setup/orchestrator.py` sequence | Return a `StepResult` (graph backends return `BackendProvisionResult`, which the orchestrator wraps); raise `CapabilityNotImplemented` until built. |

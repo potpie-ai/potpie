@@ -83,7 +83,7 @@ class UnimplementedMutation:
     ) -> dict[str, Any]:
         return _raise(self.profile, "mutation", "reset_pot")
 
-    def readiness(self, pot_id: str) -> BackendReadiness:
+    def readiness(self, pot_id: str, *, ping: bool = False) -> BackendReadiness:
         return BackendReadiness(
             profile=self.profile,
             ready=False,

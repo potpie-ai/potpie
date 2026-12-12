@@ -1087,6 +1087,7 @@
       "tests": [
         "test_graph_status_json_uses_workbench_envelope",
         "test_graph_status_not_ready_recommends_backend_doctor",
+        "test_backend_doctor_pings_only_when_asked",
         "test_graph_status_warns_when_active_repo_pot_is_empty"
       ]
     },

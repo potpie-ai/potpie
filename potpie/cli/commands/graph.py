@@ -2643,11 +2643,19 @@ def backend_use(profile: str) -> None:
 
 
 @backend_app.command("doctor")
-def backend_doctor() -> None:
+def backend_doctor(
+    ping: bool = typer.Option(
+        False,
+        "--ping",
+        help="Also connect to the graph server and check it answers (Neo4j).",
+    ),
+) -> None:
     with contract():
         host = get_root_runtime()
         pot = get_pot_service(host).active_pot()
-        readiness = host.backend.mutation.readiness(pot.pot_id if pot else "")
+        readiness = host.backend.mutation.readiness(
+            pot.pot_id if pot else "", ping=ping
+        )
         emit(
             {
                 "profile": readiness.profile,

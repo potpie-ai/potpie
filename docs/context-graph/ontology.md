@@ -27,14 +27,14 @@ for the full command surface see [`cli-flow.md`](./cli-flow.md).
 
 | Concern | Module |
 |---|---|
-| The three catalogs (entities / predicates / record types) + derived views | `domain/ontology.py` |
-| Contract constants (versions, truth classes, ops, source authorities, evidence rules) | `domain/graph_contract.py` |
-| Identity minting, prefix rules, the environment qualifier | `domain/identity.py` (+ `graph_contract.py`) |
-| Singleton predicate registry | `domain/singleton_predicates.py` |
-| Executable workbench contract (subgraphs / views, describe, rank) | `domain/graph_workbench_ontology.py` |
-| Named view specs | `domain/graph_views.py` |
-| Workbench command envelope + command sets | `domain/graph_workbench.py` |
-| Import-time ontology coherence guards | `domain/coherence.py` |
+| The three catalogs (entities / predicates / record types) + derived views | `core/ontology.py` |
+| Contract constants (versions, truth classes, ops, source authorities, evidence rules) | `core/graph_contract.py` |
+| Identity minting, prefix rules, the environment qualifier | `core/identity.py` (+ `graph_contract.py`) |
+| Singleton predicate registry | `core/singleton_predicates.py` |
+| Executable workbench contract (subgraphs / views, describe, rank) | `core/graph_workbench_ontology.py` |
+| Named view specs | `core/graph_views.py` |
+| Workbench command envelope + command sets | `core/graph_workbench.py` |
+| Import-time ontology coherence guards | `core/coherence.py` |
 
 ```mermaid
 flowchart TB
@@ -60,7 +60,7 @@ flowchart TB
   ont_guard -. validates .-> ont_wb
 ```
 
-Module rule (from `domain/ontology.py`): **add an entity = one row in
+Module rule (from `core/ontology.py`): **add an entity = one row in
 `ENTITY_TYPES`; add a predicate = one row in `EDGE_TYPES`; add a record type =
 one row in `RECORD_TYPES`.** The registries and the workbench contract recompute
 from those rows at import.
@@ -143,17 +143,21 @@ reader_include`.
 | `preference`, `policy` | `Preference` / `Policy` | `POLICY_APPLIES_TO` | `coding_preferences` |
 | `bug_pattern` | `BugPattern` | `REPRODUCES` | `prior_bugs` |
 | `fix` | `Fix` | `RESOLVED` | `prior_bugs` |
-| `verification` | (fix) | `VERIFIED` | `prior_bugs` |
+| `verification` | `Activity` (verifies an existing `Fix`) | `VERIFIED` | `prior_bugs` |
 | `decision` | `Decision` | `DECIDED` (+ `AFFECTS`) | `decisions` |
-| *(any other)* | `Document` / `Observation` | — | — (free-form, no schema/reader) |
+| `doc_reference` | `Document` | `DOCUMENTS` | `docs` |
+| `investigation`, `workflow`, `feature_note`, `service_note`, `runbook_note`, `integration_note`, `incident_summary` | `Document` | — | — (free-form, no schema/reader) |
+| `diagnostic_signal` | `Observation` | — | — (free-form, no schema/reader) |
 
 `Document` is also the anchor for ingested reference material, which
 `potpie resource import` mints directly rather than through a free-form
 record — see the resource store in [`architecture.md`](./architecture.md).
 
-`STRUCTURAL_INCLUDES = {features, infra_topology, timeline, owners, raw_graph}`
-are reader-backed includes that have **no** record-type anchor — they are
-populated by structural mutations, not by `record`. The structured-to-semantic
+`STRUCTURAL_INCLUDES = {features, infra_topology, timeline, owners, raw_graph,
+resources}` are reader-backed includes that have **no** record-type anchor —
+they are populated by structural mutations or imports, not by `record`.
+`resources` serves imported document chunks from the resource index; `docs`
+stays the record-backed family for what an agent wrote *about* a document. The structured-to-semantic
 mapping (which exact op each record type lowers to) is owned by
 [`writing.md`](./writing.md).
 
@@ -163,15 +167,15 @@ At import, `ontology.py` recomputes a set of read-only registries so nothing has
 a second hand-maintained list:
 
 - `CANONICAL_LABELS`, `SCOPE_LABELS`, `ACTIVITY_LABELS`, `SINGLETON_EDGE_TYPES`.
-- **Identity registry** (`domain/identity.py _sync_identity_registry()`) — a lazy
+- **Identity registry** (`core/ontology.py _sync_identity_registry()`) — a lazy
   view over `ENTITY_TYPES`, not a standalone "Identity Resolver" module.
-- **Singleton registry** (`domain/singleton_predicates.py`) — synced to
+- **Singleton registry** (`core/singleton_predicates.py`) — synced to
   `replace_singletons(SINGLETON_EDGE_TYPES)`; the live set is **exactly
   `{OWNED_BY, SECTION_OF}`** — one live owner per service, one parent document
   per section. The registry initializes from the ontology flags.
 - **Classifier tables** — `ENTITY_TEXT_CLASSIFIERS`,
   `ENTITY_PROPERTY_SIGNATURES`, `EDGE_ENDPOINT_INFERRED_LABELS`, consumed by
-  `domain/ontology_classifier.py` (deterministic, idempotent label inference;
+  `core/ontology_classifier.py` (deterministic, idempotent label inference;
   returns nothing when ambiguous).
 - **Fact-family policy** — `FACT_FAMILY_FRESHNESS_TTL_HOURS`,
   `SOURCE_OF_TRUTH_POLICIES`.
@@ -179,7 +183,7 @@ a second hand-maintained list:
   `EXCLUSIVE_PREDICATE_FAMILY_EDGE_NAMES` (used for conflict detection and
   supersession).
 
-## 3. Contract constants (`domain/graph_contract.py`)
+## 3. Contract constants (`core/graph_contract.py`)
 
 This module is the single contract home.
 
@@ -228,7 +232,7 @@ and `retract_claim` are **not** "always review-required"; they auto-apply with
 `--allow-review-required --approved-by`, else return `review_required` by risk.
 
 There is no `reconcile_snapshot` op — it survives only as a stale comment in
-`domain/reconciliation.py`. Any op outside the ten above is fictional.
+`core/reconciliation.py`. Any op outside the ten above is fictional.
 
 ### 3.4 Source authorities — 6
 
@@ -332,7 +336,7 @@ enforces `environment_filter` (default `qualified_only`; opt out with
 
 ## 7. The executable workbench contract
 
-`domain/graph_workbench_ontology.py _build_contract()` composes a
+`core/graph_workbench_ontology.py _build_contract()` composes a
 `WorkbenchOntologyContract` at import (then `assert_ontology_contract_coherent`).
 It is what `graph catalog`/`describe` return.
 
@@ -357,7 +361,7 @@ There is **no** `project_map`, `operations`, `quality`, or `bugs` subgraph
 
 ### 7.2 Views — 10
 
-`GRAPH_VIEWS` (`domain/graph_views.py`) defines ten `<subgraph>.<view>`
+`GRAPH_VIEWS` (`core/graph_views.py`) defines ten `<subgraph>.<view>`
 contracts:
 
 | View | Result shape |
@@ -439,7 +443,7 @@ or inbox items (full quality flow in [`writing.md`](./writing.md)).
 
 ## 9. Workbench envelope & command sets
 
-`domain/graph_workbench.py GraphCommandEnvelope` is the uniform shell every
+`core/graph_workbench.py GraphCommandEnvelope` is the uniform shell every
 `potpie graph …` command returns:
 
 ```json
@@ -468,8 +472,8 @@ Command sets:
 
 | Set | Commands |
 |---|---|
-| `GRAPH_WORKBENCH_COMMANDS` | `status`, `catalog`, `describe`, `search-entities`, `read`, `neighborhood`, `propose`, `commit`, `bulk`, `history`, `inbox`, `quality` |
-| `GRAPH_WORKBENCH_ADMIN_COMMANDS` | `repair`, `export`, `import` |
+| `GRAPH_WORKBENCH_COMMANDS` (18) | `status`, `catalog`, `describe`, `search-entities`, `read`, `neighborhood`, `propose`, `commit`, `bulk`, `history`, `journal-status`, `commits`, `commit-show`, `revert`, `rollback`, `apply-preview`, `inbox`, `quality` |
+| `GRAPH_WORKBENCH_ADMIN_COMMANDS` (5) | `disable-rollback`, `rebuild-commits`, `repair`, `export`, `import` |
 | Additional helpers | `mutation-template`, `nudge` |
 
 The **canonical write door is `graph propose` → `graph commit --verify`.**
@@ -477,7 +481,7 @@ There is no `graph admin` command and no `graph reset` (reset is `pot reset`).
 
 ## 10. Coherence guards
 
-The contract layer fails loud rather than drifting silently. `domain/coherence.py
+The contract layer fails loud rather than drifting silently. `core/coherence.py
 _run_import_time_checks()` runs at module load and asserts: identity labels ⊆
 `ENTITY_TYPES`; `RECORD_TYPES` anchor labels ⊆ `ENTITY_TYPES` and emit predicates
 ⊆ `EDGE_TYPES`; every reader-include is advertised; `STRUCTURAL_INCLUDES` is
