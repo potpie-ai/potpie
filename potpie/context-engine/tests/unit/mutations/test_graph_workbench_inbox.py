@@ -20,6 +20,7 @@ from potpie_context_engine.core.workbench_service import (
     GraphWorkbenchService,
 )
 from potpie_context_engine.core.graph_inbox import GraphInboxItem
+from potpie_context_engine.core.mutation_execution import MutationPersistenceError
 from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter
 
 pytestmark = pytest.mark.unit
@@ -219,6 +220,54 @@ def test_local_json_inbox_store_round_trips_items(tmp_path) -> None:
     assert reloaded == item
     raw = json.loads((tmp_path / "graph_inbox.json").read_text(encoding="utf-8"))
     assert item.item_id in raw["items"][POT]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b'{"items": {"p": {"graph-inbox:kept": {}}',
+        b'{"items": {}, "items": {}}',
+        b'{"items": []}',
+        b"[]",
+    ],
+    ids=["truncated", "duplicate-key", "items-not-object", "non-object-root"],
+)
+def test_local_json_inbox_store_refuses_unreadable_state_without_overwriting(
+    tmp_path, content: bytes
+) -> None:
+    path = tmp_path / "graph_inbox.json"
+    path.write_bytes(content)
+    store = LocalJsonGraphInboxStore(home=tmp_path)
+
+    with pytest.raises(MutationPersistenceError):
+        store.save(
+            GraphInboxItem(
+                item_id="graph-inbox:new", pot_id=POT, status="pending", summary="x"
+            )
+        )
+    with pytest.raises(MutationPersistenceError):
+        store.list(pot_id=POT)
+
+    assert path.read_bytes() == content
+
+
+def test_local_json_inbox_store_names_the_file_when_old_state_cannot_be_saved(
+    tmp_path,
+) -> None:
+    # Earlier versions wrote NaN, which the durable writer now refuses.
+    path = tmp_path / "graph_inbox.json"
+    content = b'{"items": {"other": {"graph-inbox:old": {"score": NaN}}}}'
+    path.write_bytes(content)
+    store = LocalJsonGraphInboxStore(home=tmp_path)
+
+    with pytest.raises(MutationPersistenceError, match="graph_inbox.json"):
+        store.save(
+            GraphInboxItem(
+                item_id="graph-inbox:new", pot_id=POT, status="pending", summary="x"
+            )
+        )
+
+    assert path.read_bytes() == content
 
 
 def test_local_json_inbox_store_preserves_cross_process_writes(tmp_path) -> None:

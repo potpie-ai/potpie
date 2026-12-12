@@ -37,8 +37,13 @@ from potpie.runtime import (
     LocalEngineClient,
     OperationCoordinator,
 )
-from potpie.runtime.local_engine import build_local_resource_manager
-from potpie_context_engine import DependencyError, Failure, Success
+from potpie.runtime.local_engine import (
+    LocalCliAuthorizer,
+    build_local_resource_manager,
+)
+from potpie.runtime.operations import EngineOperation
+from potpie.runtime.resource_manager import AuthenticatedActor
+from potpie_context_engine import ContextIdentity, DependencyError, Failure, Success
 from potpie_context_engine.core.errors import PotArchived
 from potpie_context_engine.requests import ResetContextRequest, SearchRequest
 from potpie_context_engine.results import ResetContextResult
@@ -484,6 +489,46 @@ async def test_an_archived_pot_name_is_refused_at_selection(service) -> None:
     assert isinstance(reset, Failure)
     assert reset.error.code == "pot_archived"
     services.backend.mutation.reset_pot.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_an_unreadable_catalog_refuses_instead_of_admitting_writes(
+    tmp_path,
+) -> None:
+    """Unknown archive state is not "not archived": the catalog read must refuse."""
+    pots_json = tmp_path / "pots.json"
+    pots_json.write_text("{not json", encoding="utf-8")
+    services = SimpleNamespace(
+        pots=LocalPotManagementService(
+            store=LocalPotStore(home=tmp_path), backend=SimpleNamespace()
+        )
+    )
+
+    outcome = await LocalCliAuthorizer(services).authorize(
+        AuthenticatedActor(actor_id="local-cli"),
+        EngineOperation.RECORD,
+        ContextIdentity(value="pot_dead"),
+    )
+
+    assert isinstance(outcome, Failure)
+    assert outcome.error.code == "pot_catalog_unreadable"
+    assert str(pots_json) in outcome.error.message
+
+
+def test_the_cli_names_an_unreadable_catalog_instead_of_an_internal_error(
+    service,
+) -> None:
+    pots_json = service.store.home / "pots.json"
+    pots_json.parent.mkdir(parents=True)
+    pots_json.write_text("{not json", encoding="utf-8")
+
+    result = _run(service, "create", "fresh")
+
+    assert result.exit_code == 1, result.output
+    payload = _payload(result)
+    assert payload["code"] == "local_state_unreadable"
+    assert str(pots_json) in payload["message"]
+    assert pots_json.read_text(encoding="utf-8") == "{not json"
 
 
 def test_an_engine_refusal_of_an_archived_pot_exits_like_every_other(

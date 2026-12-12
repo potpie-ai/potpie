@@ -7,6 +7,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+from potpie.config.local_state import LocalStateUnreadableError
 from potpie.pots.local_store import LocalPotStore
 
 
@@ -57,6 +60,45 @@ def test_config_updates_are_serialized_across_processes(tmp_path: Path) -> None:
     state = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
     assert state == {f"key-{index}": f"value-{index}" for index in range(6)}
     assert list(tmp_path.glob(".config.json.*.tmp")) == []
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b'{"pots": {"pot_1": {"name": "kept"}', b'["not", "an", "object"]', b"\xff\xfe"],
+    ids=["truncated", "non-object-root", "undecodable"],
+)
+def test_an_unreadable_pot_catalog_is_refused_and_left_unchanged(
+    tmp_path: Path, content: bytes
+) -> None:
+    pots_json = tmp_path / "pots.json"
+    pots_json.write_bytes(content)
+    store = LocalPotStore(home=tmp_path)
+
+    with pytest.raises(LocalStateUnreadableError) as excinfo:
+        store.create(name="new")
+    with pytest.raises(LocalStateUnreadableError):
+        store.list_pots()
+
+    assert excinfo.value.path == pots_json
+    assert pots_json.read_bytes() == content
+
+
+def test_a_pot_catalog_that_cannot_be_opened_is_refused(tmp_path: Path) -> None:
+    # A directory in its place stands in for any OS read error.
+    (tmp_path / "pots.json").mkdir()
+
+    with pytest.raises(LocalStateUnreadableError):
+        LocalPotStore(home=tmp_path).create(name="new")
+
+    assert (tmp_path / "pots.json").is_dir()
+
+
+def test_a_missing_pot_catalog_starts_empty(tmp_path: Path) -> None:
+    store = LocalPotStore(home=tmp_path)
+
+    assert store.list_pots() == []
+    store.create(name="first")
+    assert [pot["name"] for pot in store.list_pots()] == ["first"]
 
 
 def test_pot_updates_are_serialized_across_processes(tmp_path: Path) -> None:
