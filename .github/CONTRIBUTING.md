@@ -150,8 +150,7 @@ The hooks run Ruff linting and formatting, validate the lockfile and configurati
 files, and check workflows. Rust changes also trigger `cargo fmt`. If a hook edits
 a file, review the edit and rerun the checks.
 
-Update the lockfile when changing dependency manifests. For changes to specified
-behavior, follow the [specification change process](../spec/process.md).
+Update the lockfile when changing dependency manifests.
 
 ## Testing
 
