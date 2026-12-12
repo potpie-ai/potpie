@@ -1156,7 +1156,8 @@ def test_invalid_service_url_keeps_lexical_search(tmp_path):
     assert index.status().ready
 
 
-def test_upload_interrupted_after_landing_is_reconciled_on_restart(tmp_path):
+@pytest.mark.parametrize("overlap", [None, "open", "upload"])
+def test_upload_interrupted_after_landing_is_reconciled_on_restart(tmp_path, overlap):
     index = make_index(tmp_path)
     import_doc(index)
     remote = index.transport
@@ -1164,8 +1165,14 @@ def test_upload_interrupted_after_landing_is_reconciled_on_restart(tmp_path):
 
     def delete_land_then_stop(collection, points):
         remote.upsert = upsert
+        if overlap == "upload":
+            # Another worker uploads and acknowledges the same points first.
+            assert make_index(tmp_path, remote).drain().remaining == 0
         index.drop_document(pot_id="p", slug="guide")
         assert index.drain().remaining == 0
+        if overlap == "open":
+            # Another instance opens and drains while this upload is in flight.
+            assert make_index(tmp_path, remote).drain().remaining == 0
         upsert(collection, points)
         # The process stops before it can record the result.
         index._conn.close()
@@ -1179,3 +1186,22 @@ def test_upload_interrupted_after_landing_is_reconciled_on_restart(tmp_path):
     assert restarted.pending_count() == 5
     assert restarted.drain().remaining == 0
     assert not remote.collections[restarted.collection]
+
+
+def test_upload_records_expire_once_they_can_no_longer_land(tmp_path, monkeypatch):
+    index = make_index(tmp_path)
+    import_doc(index)
+    index.drain()
+    conn = index._connect()
+    conn.execute(
+        "INSERT INTO qdrant_upload_attempts(attempt,point_id,started) VALUES(?,?,?)",
+        ("old", "gone", 0.0),
+    )
+    conn.commit()
+    index.close()
+    make_index(tmp_path, index.transport)._connect()
+    assert (
+        not sqlite3.connect(index.path)
+        .execute("SELECT * FROM qdrant_upload_attempts")
+        .fetchall()
+    )

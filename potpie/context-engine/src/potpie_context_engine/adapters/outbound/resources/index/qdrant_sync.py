@@ -12,9 +12,11 @@ another, and the acknowledgement rechecks what changed in between:
   rowid it read, so it cannot complete a tombstone re-armed while it ran.
 - Recreating a collection advances its epoch; an upsert claimed under an older
   epoch is not acknowledged and is published again.
-- Each upload is recorded in ``qdrant_uploads`` before it is sent and cleared
-  when acknowledged. A process that stops in between leaves the record, and
-  the next open requests another delete for any of its points removed since.
+- Each upload attempt is recorded in ``qdrant_upload_attempts`` before it is
+  sent, and only that attempt's acknowledgement clears it. A process that
+  stops in between leaves the record; every open requests another delete for
+  its points removed since, and drops the record once the attempt is older
+  than ``UPLOAD_RECOVERY_SECONDS`` and can no longer land.
 
 Retired identities remain recorded after deletion acknowledgement: a timed-out
 remote request can finish late, so query validation must continue to recognize
@@ -26,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import math
 import sqlite3
+import time
 import uuid
 from array import array
 from collections import defaultdict
@@ -33,6 +36,10 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import Any, Iterable, Iterator, Sequence
 
 from .qdrant_store import QdrantError
+
+UPLOAD_RECOVERY_SECONDS = 300.0
+"""How long an unacknowledged upload is assumed able to land, far beyond the
+request timeout. Until then its recovery record survives every open."""
 
 EMBEDDED = "embedded"
 """The destination of embedded Qdrant Edge; a service is named by its URL."""
@@ -55,7 +62,9 @@ _SCHEMA = (
     # acknowledged by the store that holds its vector.
     """CREATE TABLE IF NOT EXISTS qdrant_collections(
         collection TEXT PRIMARY KEY, destination TEXT NOT NULL)""",
-    """CREATE TABLE IF NOT EXISTS qdrant_uploads(point_id TEXT PRIMARY KEY)""",
+    """CREATE TABLE IF NOT EXISTS qdrant_upload_attempts(
+        attempt TEXT NOT NULL, point_id TEXT NOT NULL, started REAL NOT NULL,
+        PRIMARY KEY(attempt, point_id))""",
     """CREATE TRIGGER IF NOT EXISTS qdrant_window_insert AFTER INSERT ON windows
         BEGIN INSERT INTO qdrant_windows(window_id,token)
         VALUES(NEW.id,lower(hex(randomblob(16)))); END""",
@@ -145,19 +154,23 @@ def initialize(conn: sqlite3.Connection) -> str:
             "SELECT id,lower(hex(randomblob(16))) FROM windows"
         )
         # An upload that never acknowledged may have landed after its points'
-        # deletes completed. Uploads still in flight in another process
-        # acknowledge for themselves; another delete is harmless either way.
-        interrupted = [
-            str(row[0])
-            for row in conn.execute(
-                "SELECT point_id FROM qdrant_uploads u WHERE NOT EXISTS("
-                "SELECT 1 FROM qdrant_points p WHERE p.point_id=u.point_id)"
-            )
-        ]
-        rearm_deletes(conn, interrupted)
-        conn.executemany(
-            "DELETE FROM qdrant_uploads WHERE point_id=?",
-            [(point_id,) for point_id in interrupted],
+        # deletes completed. It may also still be in flight in another
+        # process, so the record stays until it is too old to land; another
+        # delete is harmless either way.
+        rearm_deletes(
+            conn,
+            [
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT DISTINCT point_id FROM qdrant_upload_attempts u "
+                    "WHERE NOT EXISTS(SELECT 1 FROM qdrant_points p "
+                    "WHERE p.point_id=u.point_id)"
+                )
+            ],
+        )
+        conn.execute(
+            "DELETE FROM qdrant_upload_attempts WHERE started<?",
+            (time.time() - UPLOAD_RECOVERY_SECONDS,),
         )
         conn.execute(
             "INSERT OR IGNORE INTO meta(key,value) VALUES('qdrant_namespace',?)",
@@ -329,9 +342,11 @@ def publish(
             [(collection, row["window_id"]) for row in skipped],
         )
         epoch = _collection_epoch(conn, collection)
+        attempt, started = uuid.uuid4().hex, time.time()
         conn.executemany(
-            "INSERT OR IGNORE INTO qdrant_uploads(point_id) VALUES(?)",
-            [(point["id"],) for point in points],
+            "INSERT INTO qdrant_upload_attempts(attempt,point_id,started) "
+            "VALUES(?,?,?)",
+            [(attempt, point["id"], started) for point in points],
         )
     if not points:
         return len(rows)
@@ -350,8 +365,7 @@ def publish(
             }
             rearm_deletes(conn, [p for p in point_ids if p not in present])
             conn.execute(
-                f"DELETE FROM qdrant_uploads WHERE point_id IN ({placeholders})",
-                point_ids,
+                "DELETE FROM qdrant_upload_attempts WHERE attempt=?", (attempt,)
             )
             if landed and _collection_epoch(conn, collection) == epoch:
                 conn.executemany(
