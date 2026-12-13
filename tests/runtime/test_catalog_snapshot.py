@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import json
 import sys
-import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -120,11 +119,23 @@ def test_a_snapshot_is_written_only_when_a_fast_command_asked_for_it(
 def test_a_snapshot_is_not_written_for_modules_that_changed_while_loaded(
     tmp_path: Path,
 ) -> None:
-    # Every module file changed after the epoch: a process that started
-    # loading then cannot say the files on disk are the ones it loaded.
-    assert not catalog_snapshot.store(tmp_path, unchanged_since_ns=0)
-    catalog_snapshot.request_store(unchanged_since_ns=0)
-    assert not catalog_snapshot.store_if_requested(tmp_path)
-    assert catalog_snapshot.load_verified(tmp_path) is None
+    probe = tmp_path / "probe"
+    assert catalog_snapshot.store(probe)
+    document = json.loads(
+        catalog_snapshot.snapshot_path(probe).read_text(encoding="utf-8")
+    )
+    last_change = max(
+        max(modified_ns, changed_ns)
+        for _source, _size, modified_ns, changed_ns in document["sources"]
+    )
+    home = tmp_path / "home"
 
-    assert catalog_snapshot.store(tmp_path, unchanged_since_ns=time.time_ns())
+    # A process that began loading when a module file last changed cannot say
+    # the file on disk is the one it loaded.
+    assert not catalog_snapshot.store(home, unchanged_since_ns=last_change)
+    catalog_snapshot.request_store(unchanged_since_ns=last_change)
+    assert not catalog_snapshot.store_if_requested(home)
+    assert catalog_snapshot.load_verified(home) is None
+
+    an_hour_ns = 3_600_000_000_000
+    assert catalog_snapshot.store(home, unchanged_since_ns=last_change + an_hour_ns)

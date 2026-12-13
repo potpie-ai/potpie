@@ -112,7 +112,15 @@ def scripted_daemon(
 
         def do_POST(self) -> None:  # noqa: N802 - http.server's name
             length = int(self.headers.get("Content-Length", "0"))
-            request = json.loads(self.rfile.read(length))
+            sent = self.rfile.read(length)
+            # A daemon answers only its operations path, and only its bearer.
+            if self.path != "/v1/operations":
+                self.send_error(404)
+                return
+            if self.headers.get("Authorization") != f"Bearer {BEARER_TOKEN}":
+                self.send_error(401)
+                return
+            request = json.loads(sent)
             daemon.received.append((request, self.headers.get("User-Agent", "")))
             outcome = daemon.outcome(request)
             if outcome is DROP:
