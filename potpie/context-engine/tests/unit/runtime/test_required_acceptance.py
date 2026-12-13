@@ -111,3 +111,23 @@ def test_only_listed_general_skips_pass_the_gate(tmp_path, tier, file, case, exi
     )
     assert result.returncode == exit_code, result.stdout + result.stderr
     assert ("Required acceptance scenarios skipped" in result.stdout) == bool(exit_code)
+
+
+@pytest.mark.parametrize(
+    ("file", "exit_code"),
+    [("test_ladybug_roundtrip.py", 0), ("test_falkordb_roundtrip.py", 1)],
+)
+def test_only_the_ladybug_module_may_skip_whole_in_general(tmp_path, file, exit_code):
+    result = _run(
+        tmp_path,
+        {
+            f"integration/{file}": (
+                "import pytest\n"
+                "pytest.importorskip('module_that_is_not_installed')\n"
+                "def test_roundtrip(): pass\n"
+            ),
+            "test_general.py": "def test_general(): pass\n",
+        },
+        "general",
+    )
+    assert result.returncode == exit_code, result.stdout + result.stderr
