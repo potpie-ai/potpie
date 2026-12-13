@@ -38,7 +38,7 @@ def graph(tmp_path: Path):
 
 
 def test_native_snapshot_round_trip_is_idempotent_and_advances_revision(graph) -> None:
-    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
     backend.mutation.apply(
         MutationBatch(
             entity_upserts=[
@@ -77,7 +77,7 @@ def test_native_snapshot_round_trip_is_idempotent_and_advances_revision(graph) -
 
 
 def test_empty_export_and_invalid_label_do_not_create_revision_state(graph) -> None:
-    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
     assert backend.snapshot.export_data(pot_id="fresh") == {
         "format_version": "2",
         "pot_id": "fresh",
@@ -105,7 +105,7 @@ def test_empty_export_and_invalid_label_do_not_create_revision_state(graph) -> N
 def test_reserved_snapshot_property_is_rejected_before_native_mutation(
     graph, reserved: str
 ) -> None:
-    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
     with pytest.raises(ValueError, match="reserved key"):
         backend.snapshot.import_data(
             pot_id="target",
@@ -126,7 +126,7 @@ def test_reserved_snapshot_property_is_rejected_before_native_mutation(
 
 
 def test_conflict_rejects_before_revision_or_data_changes(graph) -> None:
-    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
     base = {
         "format_version": "2",
         "pot_id": "source",
@@ -215,7 +215,7 @@ def test_nested_and_json_looking_properties_survive_falkor_embedded_falkor(
             }
         ],
     }
-    native = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    native = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
     native.snapshot.import_data(pot_id="first", payload=original)
     native.mutation.apply(
         MutationBatch(

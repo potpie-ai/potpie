@@ -6,16 +6,32 @@ row decoding and hydrated predicates with the other native readers. Temporal
 comparisons use parsed instants before ranking and limiting, so legacy ISO
 offsets never rely on Cypher string ordering.
 
-``fact_query`` uses FalkorDB's native relationship vector index when an embedder
-is wired. If the vector index/procedure is unavailable, the adapter falls back
-to the labeled lexical scorer so local/dev profiles still return useful rows.
+Structural filters and the row limit run inside FalkorDB, through the query
+``falkordb_claim_cypher`` builds for each read. Validity and exact text are
+checked on the hydrated rows, so a read fetches a little more than its limit
+and widens the fetch when those checks drop too many rows.
+
+``fact_query`` ranks by embedding when an embedder is wired. The vector index
+cuts its nearest ``k`` of the whole graph before a read's filters run, so the
+adapter asks it only when that is the cheaper way to a full page: a read that
+names entities, claims or records, or whose predicates match a small share of
+its pot's own graph, ranks its matching claims exactly inside FalkorDB instead,
+as does a graph without the index and a read whose neighbours did not fill the
+page.
+Without an embedder, or when no claim carries a vector, it falls back to the
+labeled lexical scorer so local/dev profiles still return useful rows.
 """
 
 from __future__ import annotations
 
+import heapq
+import threading
+import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
 from typing import Any
+
 
 from potpie_context_engine.core.ports.claim_query import (
     ClaimQueryFilter,
@@ -33,7 +49,7 @@ from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import 
     FIND_CLAIMS_CYPHER,
     allowed_params,
     claim_matches_post_filter,
-    claim_query_params,
+    embedding_score,
     row_from_record,
     stamp_scored_rows,
     stamp_similarity,
@@ -41,41 +57,25 @@ from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import 
     vector_filter_is_selective,
     visible_only,
 )
+from potpie_context_engine.adapters.outbound.graph.falkordb_claim_cypher import (
+    PREDICATE_COUNTS_CYPHER,
+    build_claims_query,
+    build_vector_query,
+    one_pot_per_graph,
+    scoped_entity_cypher,
+)
+from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
+    NO_GRAPH,
+    FalkorDBGraphProvider,
+    existing_indexes,
+    read_query,
+)
 from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
     _records_from_result,
-    build_falkordb_graph,
 )
 
 from potpie_context_engine.domain.ports.embedder import EmbedderPort
 from potpie_context_engine.domain.ports.settings import ContextEngineSettingsPort
-
-# Endpoint-free on purpose, twice over: re-matching each KNN hit through a
-# ``(a)-[rel]->(b) WHERE id(rel) = id(r)`` pattern costs one full edge scan per
-# hit (O(k * E)), and falkordb_lite additionally drops endpoint-resolving plans
-# for yielded relationships after an RDB reload. Every filter below reads edge
-# properties only; label filters use one batched entity lookup after hydration.
-_VECTOR_CLAIMS_CYPHER = """
-CALL db.idx.vector.queryRelationships(
-    'RELATES_TO',
-    'fact_embedding',
-    $k,
-    vecf32($embedding)
-) YIELD relationship AS r, score
-WHERE r.group_id = $gid
-  AND ($include_retired OR coalesce(r.retired,false)=false)
-  AND ($preds IS NULL OR r.name IN $preds)
-  AND ($subjects IS NULL OR r.subject_key IN $subjects)
-  AND ($objects IS NULL OR r.object_key IN $objects)
-  AND ($claim_keys IS NULL OR r.claim_key IN $claim_keys)
-  AND ($record_ids IS NULL OR coalesce(r.record_id,r.uuid) IN $record_ids)
-  AND ($subgraphs IS NULL OR r.subgraph IN $subgraphs)
-  AND ($excluded_subgraphs IS NULL OR NOT (r.subgraph IN $excluded_subgraphs))
-  AND ($mutation_ids IS NULL OR r.mutation_id IN $mutation_ids)
-  AND ($source_refs IS NULL OR r.source_ref IN $source_refs OR any(ref IN [] + coalesce(r.source_refs, []) WHERE ref IN $source_refs))
-  AND ($sources IS NULL OR r.source_system IN $sources)
-RETURN r{.*, fact_embedding: NULL} AS props, score
-ORDER BY score ASC
-"""
 
 _ENTITY_PROPERTIES_CYPHER = """
 MATCH (e:Entity {group_id: $gid})
@@ -90,17 +90,51 @@ _ENTITY_LABELS_CYPHER = (
 )
 _ENTITY_PROPERTIES_MANY_CYPHER = "MATCH (e:Entity {group_id: $gid}) WHERE e.entity_key IN $keys AND coalesce(e.retired,false)=false RETURN e.entity_key AS key, properties(e) AS props"
 
-# GRAPH.PROFILE executes even writes. Only these exact reader templates can
-# be replayed; neither the caller nor an exported trace supplies Cypher.
+# GRAPH.PROFILE executes even writes. Only reads this adapter wrote can be
+# replayed: these templates, and the queries ``build_claims_query`` assembles
+# from its own fragments. Neither the caller nor an exported trace supplies
+# Cypher.
 _PROFILE_READS = frozenset(
-    (
+    scoped_entity_cypher(cypher, per_pot=per_pot)
+    for per_pot in (False, True)
+    for cypher in (
         FIND_CLAIMS_CYPHER,
-        _VECTOR_CLAIMS_CYPHER,
         _ENTITY_LABELS_CYPHER,
         _ENTITY_PROPERTIES_CYPHER,
         _ENTITY_PROPERTIES_MANY_CYPHER,
     )
 )
+
+#: Rows fetched beyond a read's limit, so the validity and text checks that
+#: run on hydrated rows rarely force a second, wider fetch.
+_FETCH_MARGIN_MIN = 16
+_FETCH_GROWTH = 4
+
+#: The claim vector index, as ``falkordb_pots.existing_indexes`` reports it.
+#: Only pots large enough to need one have it; see ``falkordb_pots``.
+_VECTOR_INDEX = ("RELATIONSHIP", "RELATES_TO", "fact_embedding")
+
+#: How long a graph's answer to "do you have a vector index?" is reused.
+_VECTOR_INDEX_TTL_S = 300.0
+
+#: How long a vector index that refused a query is left alone. FalkorDB lists
+#: an index while it is still being built and refuses queries on it until it
+#: is done, which takes seconds to minutes on a pot that just grew large
+#: enough to get one.
+_VECTOR_INDEX_RETRY_S = 5.0
+
+#: How long a pot's claims-per-predicate counts steer the choice between the
+#: vector index and exact ranking. A stale count costs time, never rows.
+_CLAIM_COUNT_TTL_S = 300.0
+_CLAIM_COUNT_CACHE = 4096
+
+#: Neighbours asked of the index per row of the page, once scaled by the share
+#: of the pot the read's predicates match: twice what an even spread would need.
+_INDEX_COVERAGE = 2
+
+#: Query texts whose embedding is kept. One resolve asks several readers the
+#: same question, and each would otherwise embed it again.
+_QUERY_EMBEDDING_CACHE = 256
 _READ_OPERATORS = frozenset(
     (
         "Results",
@@ -192,34 +226,47 @@ class FalkorDBClaimQueryStore:
         settings: ContextEngineSettingsPort,
         *,
         graph: Any | None = None,
-        graph_provider: Callable[[], Any] | None = None,
+        graph_provider: Callable[[str], Any] | None = None,
         embedder: EmbedderPort | None = None,
     ) -> None:
         self._settings = settings
-        self._graph = graph  # injectable for unit tests
-        self._graph_provider = graph_provider  # shared handle from the container
+        self._graph = graph  # one graph for every pot, injectable for unit tests
+        self._graph_provider = graph_provider  # pot graphs shared by the container
         self._embedder = embedder
+        self._per_pot = one_pot_per_graph(graph, graph_provider)
+        self._lock = threading.Lock()
+        self._embeddings: OrderedDict[str, list[float]] = OrderedDict()
+        self._vector_indexed: OrderedDict[str, tuple[bool, float]] = OrderedDict()
+        self._claim_counts: OrderedDict[str, tuple[dict[str, int], float]] = (
+            OrderedDict()
+        )
 
     @property
     def match_mode(self) -> str:
         return "vector" if self._embedder is not None else "lexical"
 
-    def _get_graph(self) -> Any:
-        if self._graph is None:
-            self._graph = (
-                self._graph_provider()
-                if self._graph_provider is not None
-                else build_falkordb_graph(self._settings)
-            )
-        return self._graph
+    def _get_graph(self, pot_id: str) -> Any:
+        if self._graph is not None:
+            return self._graph
+        if self._graph_provider is None:
+            self._graph_provider = FalkorDBGraphProvider(self._settings)
+        return self._graph_provider(pot_id)
 
     def close(self) -> None:
         self._graph = None
 
-    def _query(self, operation: str, cypher: str, params: dict[str, Any]) -> Any:
-        graph = self._get_graph()
+    def _query(
+        self,
+        operation: str,
+        cypher: str,
+        params: dict[str, Any],
+        *,
+        pot_id: str,
+        replayable: bool = False,
+    ) -> Any:
+        graph = self._get_graph(pot_id)
         with statement("falkordb", operation, cypher, bindings=params) as span:
-            result = graph.query(cypher, params=params)
+            result = read_query(graph, cypher, params)
             if span:
                 span.set_attribute(
                     "rows_returned", len(getattr(result, "result_set", None) or ())
@@ -233,7 +280,9 @@ class FalkorDBClaimQueryStore:
                     db_ms = None
                 if isinstance(db_ms, (int, float)) and db_ms > 0:
                     span.set_attribute("db_ms", db_ms)
-                if cypher in _PROFILE_READS:
+                # GRAPH.PROFILE creates the key it is given, so a pot with no
+                # graph has no plan to replay.
+                if result is not NO_GRAPH and (replayable or cypher in _PROFILE_READS):
                     defer_plan(
                         "replayed_actual",
                         lambda: _profile_operators(graph, cypher, params),
@@ -245,22 +294,40 @@ class FalkorDBClaimQueryStore:
         if filter_.limit == 0:
             return []
         query_time = filter_.as_of or datetime.now(timezone.utc)
-        params = claim_query_params(filter_, query_time=query_time)
-        # FalkorDBLite 4.18.3 corrupts memory when concatenating claim identity
-        # fields inside ANY. Check text after hydration instead.
-        params["exact_text"] = None
-        # Stored ISO offsets do not sort by instant. Apply temporal filters
-        # after hydration, before ranking and limiting.
-        params.update(include_invalid=True, va_after=None, va_before=None)
         if filter_.fact_query and self._embedder is not None:
-            rows = self._find_claims_vector(filter_, params, query_time=query_time)
-            if rows:
+            rows = self._find_claims_vector(filter_, query_time=query_time)
+            wanted = (
+                filter_.limit if filter_.limit is not None and filter_.limit > 0 else 10
+            )
+            if len(rows) >= wanted:
                 return rows
+            if rows:
+                try:
+                    extra = self._text_matches(
+                        filter_, query_time, wanted - len(rows), rows
+                    )
+                except Exception:  # noqa: BLE001 - the vector hits still stand
+                    annotate(fallback_reason="text_match_error")
+                    extra = []
+                # One page ordered by similarity, as the filter promises.
+                return sorted(
+                    rows + extra,
+                    key=lambda row: row.properties["semantic_similarity"],
+                    reverse=True,
+                )
 
+        limit = (
+            filter_.limit if filter_.limit is not None and filter_.limit > 0 else None
+        )
+        # Lexical ranking scores every matching claim, so it cannot be cut
+        # short inside the query.
         rows = [
             row
-            for row in self._find_claims_lexical(params, filter_.allowed)
-            if claim_matches_post_filter(row, filter_, query_time=query_time)
+            for _, row in self._fetch(
+                filter_,
+                query_time=query_time,
+                limit=None if filter_.fact_query else limit,
+            )
         ]
         annotate(
             match_mode="lexical" if filter_.fact_query else "filter",
@@ -268,32 +335,266 @@ class FalkorDBClaimQueryStore:
         )
         if filter_.fact_query:
             rows = stamp_similarity(rows, filter_.fact_query)
+        return rows if limit is None else rows[:limit]
 
-        if filter_.limit is not None and filter_.limit >= 0:
-            rows = rows[: filter_.limit]
-        return rows
-
-    def _find_claims_lexical(
-        self, params: Mapping[str, object], allowed: AllowedSources | None = None
+    def _text_matches(
+        self,
+        filter_: ClaimQueryFilter,
+        query_time: datetime,
+        slots: int,
+        ranked: list[ClaimRow],
     ) -> list[ClaimRow]:
-        params = dict(params)
-        cypher = _filtering(FIND_CLAIMS_CYPHER, params, allowed, "r")
-        result = self._query("claim_match", cypher, params)
-        return [row_from_record(rec) for rec in _records_from_result(result)]
+        """Claims whose text matches, for a ranked page that came back short.
+
+        Claims stored without a vector, such as those written before claims
+        were embedded, are never ranked. One whose text matches the query
+        still belongs on a page the vector ranking left room on.
+        """
+        assert filter_.fact_query is not None
+        seen = {row.record_id or row.claim_key for row in ranked}
+        # Scores every candidate, as the lexical read does, but stamps only
+        # the few that fill the page.
+        scored = (
+            (embedding_score(row.fact, filter_.fact_query), row)
+            for _, row in self._fetch(filter_, query_time=query_time, limit=None)
+            if (row.record_id or row.claim_key) not in seen
+        )
+        matches = stamp_scored_rows(
+            heapq.nlargest(
+                slots,
+                (pair for pair in scored if pair[0] > 0),
+                key=lambda pair: pair[0],
+            )
+        )
+        annotate(text_matches=len(matches))
+        return matches
+
+    def _fetch(
+        self,
+        filter_: ClaimQueryFilter,
+        *,
+        query_time: datetime,
+        limit: int | None,
+        embedding: list[float] | None = None,
+    ) -> list[tuple[float | None, ClaimRow]]:
+        """Up to ``limit`` claims that pass every filter, with their distance.
+
+        Stored ISO offsets do not sort by instant and exact text spans several
+        fields, so those checks run on hydrated rows. The query therefore
+        fetches a margin beyond ``limit`` and, when the checks leave the page
+        short while more rows exist, fetches again with a limit sized by the
+        share of rows that passed.
+        """
+        fetch = None
+        if limit is not None:
+            fetch = limit
+            if _checks_hydrated_rows(filter_):
+                fetch += max(limit // 4, _FETCH_MARGIN_MIN)
+        while True:
+            query = build_claims_query(
+                filter_, per_pot=self._per_pot, limit=fetch, embedding=embedding
+            )
+            records = _records_from_result(
+                self._query(
+                    "claim_match" if embedding is None else "claim_rank",
+                    query.cypher,
+                    query.params,
+                    pot_id=filter_.pot_id,
+                    replayable=True,
+                )
+            )
+            rows = []
+            for rec in records:
+                row = row_from_record(rec)
+                if claim_matches_post_filter(row, filter_, query_time=query_time):
+                    rows.append((rec.get("score"), row))
+            if fetch is None or len(records) < fetch or len(rows) >= (limit or 0):
+                return rows if limit is None else rows[:limit]
+            # Widen by the share of this page that passed the checks, with a
+            # quarter to spare; at most fourfold, when nearly nothing passed.
+            wanted = -(-5 * (limit or 0) * len(records) // (4 * max(len(rows), 1)))
+            fetch = max(fetch + _FETCH_MARGIN_MIN, min(fetch * _FETCH_GROWTH, wanted))
+
+    def _embed_query(self, text: str) -> list[float]:
+        assert self._embedder is not None
+        with self._lock:
+            cached = self._embeddings.get(text)
+            if cached is not None:
+                self._embeddings.move_to_end(text)
+                return cached
+        vector = [float(x) for x in self._embedder.embed(text)]
+        with self._lock:
+            self._embeddings[text] = vector
+            while len(self._embeddings) > _QUERY_EMBEDDING_CACHE:
+                self._embeddings.popitem(last=False)
+        return vector
+
+    def _has_vector_index(self, pot_id: str) -> bool:
+        graph = self._get_graph(pot_id)
+        name = str(getattr(graph, "name", ""))
+        now = time.monotonic()
+        with self._lock:
+            known = self._vector_indexed.get(name)
+        if known is not None and known[1] > now:
+            return known[0]
+        try:
+            indexed = _VECTOR_INDEX in (existing_indexes(graph) or ())
+        except Exception:  # noqa: BLE001 - exact ranking needs no index
+            indexed = False
+        self._remember_vector_index(name, indexed, now + _VECTOR_INDEX_TTL_S)
+        return indexed
+
+    def _remember_vector_index(self, name: str, indexed: bool, until: float) -> None:
+        with self._lock:
+            self._vector_indexed[name] = (indexed, until)
+            self._vector_indexed.move_to_end(name)
+            while len(self._vector_indexed) > _CLAIM_COUNT_CACHE:
+                self._vector_indexed.popitem(last=False)
+
+    def _skip_vector_index(self, pot_id: str) -> None:
+        name = str(getattr(self._get_graph(pot_id), "name", ""))
+        self._remember_vector_index(
+            name, False, time.monotonic() + _VECTOR_INDEX_RETRY_S
+        )
+
+    def _predicate_counts(self, pot_id: str) -> Mapping[str, int] | None:
+        """Claims per predicate in ``pot_id``'s own graph; None when unknown."""
+        now = time.monotonic()
+        with self._lock:
+            known = self._claim_counts.get(pot_id)
+        if known is not None and known[1] > now:
+            return known[0]
+        try:
+            records = _records_from_result(
+                self._query("claim_counts", PREDICATE_COUNTS_CYPHER, {}, pot_id=pot_id)
+            )
+            counts = {str(rec["name"]): int(rec["n"]) for rec in records}
+        except Exception:  # noqa: BLE001 - the counts only steer; the read goes on
+            return None
+        with self._lock:
+            self._claim_counts[pot_id] = (counts, now + _CLAIM_COUNT_TTL_S)
+            self._claim_counts.move_to_end(pot_id)
+            while len(self._claim_counts) > _CLAIM_COUNT_CACHE:
+                self._claim_counts.popitem(last=False)
+        return counts
+
+    def _index_k(self, filter_: ClaimQueryFilter, limit: int) -> int | None:
+        """How many neighbours to ask the vector index for; None to rank exactly.
+
+        The index returns its nearest ``k`` of the whole graph, and the read's
+        filters run afterwards. Exact ranking costs one distance per matching
+        claim; the index costs about as much per neighbour. A read that names
+        entities, claims or records matches few claims and ranks them exactly.
+        In a pot's own graph the share of claims carrying the read's
+        predicates sets ``k``, and a read that matches fewer claims than that
+        ranks them exactly too, which also guarantees a full page.
+        """
+        if (
+            filter_.subject_key_in
+            or filter_.object_key_in
+            or filter_.claim_key_in
+            or filter_.record_id_in
+            or filter_.mutation_id_in
+        ):
+            return None
+        if not self._has_vector_index(filter_.pot_id):
+            return None
+        k = vector_candidate_k(limit, selective=vector_filter_is_selective(filter_))
+        matching = None
+        if self._per_pot and filter_.predicate_in:
+            counts = self._predicate_counts(filter_.pot_id)
+            if counts is not None:
+                matching = sum(
+                    counts.get(name, 0) for name in set(filter_.predicate_in)
+                )
+                if matching == 0:
+                    return None
+                page = limit + max(limit // 4, _FETCH_MARGIN_MIN)
+                k = -(-_INDEX_COVERAGE * page * sum(counts.values()) // matching)
+        if filter_.allowed is not None:
+            k = _filtered_candidate_k(k)
+        if matching is not None and matching <= k:
+            return None
+        return k
 
     def _find_claims_vector(
         self,
         filter_: ClaimQueryFilter,
-        params: Mapping[str, object],
         *,
         query_time: datetime,
     ) -> list[ClaimRow]:
         assert filter_.fact_query is not None
-        assert self._embedder is not None
         limit = filter_.limit if filter_.limit is not None and filter_.limit > 0 else 10
-        k = vector_candidate_k(limit, selective=vector_filter_is_selective(filter_))
-        if filter_.allowed is not None:
-            k = _filtered_candidate_k(k)
+        reason = "embedding_error"
+        try:
+            embedding = self._embed_query(filter_.fact_query)
+            reason = "vector_query_error"
+            scored: list[tuple[float, ClaimRow]] = []
+            k = self._index_k(filter_, limit)
+            if k is not None:
+                from redis.exceptions import ResponseError
+
+                try:
+                    scored = self._nearest_by_index(
+                        filter_, embedding, limit=limit, k=k, query_time=query_time
+                    )
+                except ResponseError:
+                    # The index is listed but not usable yet. Exact ranking
+                    # needs no index, so the read stays a semantic one.
+                    annotate(vector_index="unavailable")
+                    self._skip_vector_index(filter_.pot_id)
+            if len(scored) < limit:
+                # The index cuts its top k before the read's filters run, and
+                # in a shared graph before the pot filter too, so a short page
+                # says nothing about the pot. Rank its matching claims exactly.
+                annotate(ranking="exact")
+                try:
+                    exact = [
+                        (_distance_to_similarity(float(distance)), row)
+                        for distance, row in self._fetch(
+                            filter_,
+                            query_time=query_time,
+                            limit=limit,
+                            embedding=embedding,
+                        )
+                        if distance is not None
+                    ]
+                except Exception:
+                    # The index's hits are still a semantic answer.
+                    if not scored:
+                        raise
+                    annotate(fallback_reason="exact_ranking_error")
+                    exact = []
+                # Exact ranking sees every claim the index saw. Should it ever
+                # return fewer, the index's neighbours are the better answer.
+                if len(exact) >= len(scored):
+                    scored = exact
+        except Exception:
+            annotate(fallback_reason=reason)
+            return []
+        if scored:
+            annotate(match_mode="vector", rows_after_filter=len(scored))
+        else:
+            annotate(fallback_reason="no_vector_hits")
+        return stamp_scored_rows(scored[:limit])
+
+    def _nearest_by_index(
+        self,
+        filter_: ClaimQueryFilter,
+        embedding: list[float],
+        *,
+        limit: int,
+        k: int,
+        query_time: datetime,
+    ) -> list[tuple[float, ClaimRow]]:
+        """Up to ``limit`` of the index's nearest ``k`` that pass every filter.
+
+        FalkorDBLite 4.18.3 corrupts memory when concatenating claim identity
+        fields inside ANY, and stored ISO offsets do not sort by instant, so
+        text and validity are checked after hydration, and labels with one
+        batched entity lookup. The page fetched is therefore a little wider
+        than ``limit``, and widens when those checks leave it short.
+        """
         annotate(candidate_k=k)
         label_filtered = bool(
             filter_.subject_label
@@ -301,40 +602,36 @@ class FalkorDBClaimQueryStore:
             or filter_.endpoint_label
             or not filter_.include_retired
         )
-        reason = "embedding_error"
-        try:
-            vector_params = {
-                **dict(params),
-                "embedding": [
-                    float(x) for x in self._embedder.embed(filter_.fact_query)
-                ],
-                "k": k,
-            }
-            reason = "vector_query_error"
-            cypher = _filtering(
-                _VECTOR_CLAIMS_CYPHER, vector_params, filter_.allowed, "r"
+        fetch = limit + max(limit // 4, _FETCH_MARGIN_MIN)
+        while True:
+            query = build_vector_query(
+                filter_,
+                per_pot=self._per_pot,
+                k=k,
+                embedding=embedding,
+                limit=fetch if fetch < k else None,
             )
-            result = self._query("claim_vector", cypher, vector_params)
-        except Exception:
-            annotate(fallback_reason=reason)
-            return []
-        scored = []
-        records = _records_from_result(result)
-        for rec in records:
-            row = row_from_record(rec)
-            if claim_matches_post_filter(row, filter_, query_time=query_time):
-                scored.append(
-                    (_distance_to_similarity(float(rec.get("score", 1.0))), row)
+            records = _records_from_result(
+                self._query(
+                    "claim_vector",
+                    query.cypher,
+                    query.params,
+                    pot_id=filter_.pot_id,
+                    replayable=True,
                 )
-        if label_filtered:
-            scored = self._filter_by_entity_labels(filter_, scored)
-        if scored:
-            annotate(match_mode="vector", rows_after_filter=len(scored))
-        else:
-            annotate(
-                fallback_reason="vector_hits_filtered" if records else "no_vector_hits"
             )
-        return stamp_scored_rows(scored[:limit])
+            scored = []
+            for rec in records:
+                row = row_from_record(rec)
+                if claim_matches_post_filter(row, filter_, query_time=query_time):
+                    scored.append(
+                        (_distance_to_similarity(float(rec.get("score", 1.0))), row)
+                    )
+            if label_filtered:
+                scored = self._filter_by_entity_labels(filter_, scored)
+            if len(scored) >= limit or fetch >= k or len(records) < fetch:
+                return scored
+            fetch *= _FETCH_GROWTH
 
     def _filter_by_entity_labels(
         self,
@@ -394,12 +691,15 @@ class FalkorDBClaimQueryStore:
         if not keys:
             return {}
         params = {"gid": pot_id, "keys": keys, "include_retired": include_retired}
-        cypher = _filtering(_ENTITY_LABELS_CYPHER, params, allowed, "e")
-        result = self._query("entity_labels", cypher, params)
+        cypher = _filtering(self._scoped(_ENTITY_LABELS_CYPHER), params, allowed, "e")
+        result = self._query("entity_labels", cypher, params, pot_id=pot_id)
         return {
             rec["key"]: tuple(lbl for lbl in (rec["labels"] or []))
             for rec in _records_from_result(result)
         }
+
+    def _scoped(self, cypher: str) -> str:
+        return scoped_entity_cypher(cypher, per_pot=self._per_pot)
 
     def entity_properties_many(
         self,
@@ -412,9 +712,11 @@ class FalkorDBClaimQueryStore:
         if not keys:
             return {}
         params = {"gid": pot_id, "keys": keys}
-        cypher = _filtering(_ENTITY_PROPERTIES_MANY_CYPHER, params, allowed, "e")
+        cypher = _filtering(
+            self._scoped(_ENTITY_PROPERTIES_MANY_CYPHER), params, allowed, "e"
+        )
         records = _records_from_result(
-            self._query("entity_properties_many", cypher, params)
+            self._query("entity_properties_many", cypher, params, pot_id=pot_id)
         )
         return {rec["key"]: _public_entity_properties(rec["props"]) for rec in records}
 
@@ -422,13 +724,28 @@ class FalkorDBClaimQueryStore:
         self, *, pot_id: str, entity_key: str, allowed: AllowedSources | None = None
     ) -> dict[str, Any]:
         params = {"gid": pot_id, "key": entity_key}
-        cypher = _filtering(_ENTITY_PROPERTIES_CYPHER, params, allowed, "e")
-        result = self._query("entity_properties", cypher, params)
+        cypher = _filtering(
+            self._scoped(_ENTITY_PROPERTIES_CYPHER), params, allowed, "e"
+        )
+        result = self._query("entity_properties", cypher, params, pot_id=pot_id)
         records = _records_from_result(result)
         if not records:
             return {}
         props = records[0].get("props")
         return _public_entity_properties(props)
+
+
+def _checks_hydrated_rows(filter_: ClaimQueryFilter) -> bool:
+    """Whether ``claim_matches_post_filter`` can drop a row the query returned."""
+    return bool(
+        not filter_.include_invalidated
+        or filter_.valid_at_after is not None
+        or filter_.valid_at_before is not None
+        or filter_.environment_in
+        or filter_.truth_in
+        or filter_.exact_text_in
+        or filter_.exact_text_pattern
+    )
 
 
 def _public_entity_properties(props: Any) -> dict[str, Any]:
@@ -441,4 +758,4 @@ def _public_entity_properties(props: Any) -> dict[str, Any]:
     }
 
 
-__all__ = ["_VECTOR_CLAIMS_CYPHER", "FalkorDBClaimQueryStore"]
+__all__ = ["FalkorDBClaimQueryStore"]

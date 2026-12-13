@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import zlib
 from io import StringIO
 
 from potpie_context_engine.core.mutation_execution import MutationPersistenceError
@@ -16,6 +18,26 @@ RECEIPT_COLUMNS = (
     "r.fingerprint,r.payload,r.entities,r.edges,r.deletes,r.invalidations,"
     "r.affected_claim_record_ids"
 )
+
+
+# A receipt's journal entry is JSON that repeats its type tags for every value,
+# and receipts are most of what a journaled pot stores. Entries are stored
+# deflated; one stored before this, or too short to gain, is plain JSON, which
+# never starts with this prefix.
+_PACKED = "z1:"
+_PACK_FROM = 512
+
+
+def pack_text(text: str) -> str:
+    if len(text) < _PACK_FROM:
+        return text
+    return _PACKED + base64.b85encode(zlib.compress(text.encode(), 1)).decode()
+
+
+def unpack_text(stored: str) -> str:
+    if stored.startswith(_PACKED):
+        return zlib.decompress(base64.b85decode(stored[len(_PACKED) :])).decode()
+    return stored
 
 
 def decode_receipt(row, *, pot_id, mutation_id, fingerprint):

@@ -383,11 +383,29 @@ Every fact is scoped by **`pot_id`, which IS the Cypher `group_id`** on every
 `:Entity` node and `:RELATES_TO` edge. `reset_pot` is `MATCH (n {group_id:$gid})
 DETACH DELETE n`. There is no cross-pot federation (an explicit anti-goal).
 
+FalkorDB also keeps **each pot in its own graph key**, `<graph name>:<pot id>`
+(`falkordb_pots.py`), so a write watches, scans and indexes only its own pot.
+A pot written by an engine that kept every pot in the one `<graph name>` graph
+is copied to its own graph the first time it is opened, by a read or a write,
+and by `provision()` (`falkordb_adoption.py`); the shared graph is left in
+place. **Stop every older-engine writer before upgrading.** A write an older
+engine makes to the shared graph after a pot was copied stays behind there,
+and the pot's own graph never sees it. A copy that the shared graph keeps
+changing under fails after five attempts with `GraphSubstrateUnavailable`.
+
+A read opens only its pot's graph. Apart from that first copy, it creates
+nothing when the pot has no graph.
+Its Cypher names the filters the read sets, carries the result limit, and has
+no `group_id` filter, because the graph is the pot (`falkordb_claim_cypher.py`).
+A ranked read uses the pot's vector index when the pot has one and the read is
+broad; otherwise it computes exact distances over the claims the read's filters
+match. `scripts/read_path_bench/` in the engine package measures the reads.
+
 | Profile | Where it persists | Pot isolation |
 |---|---|---|
 | `in_memory` | Process-local, ephemeral | by `group_id` |
 | `embedded` | One multi-pot `<home>/graph.json`, atomic rewrite per mutation | by `group_id` |
-| `falkordb_lite` | `redislite` file at `falkordb_lite_path()` (default `.potpie/context_graph/falkordb.db`), single keyspace `context_graph` | by `group_id` |
+| `falkordb_lite` | `redislite` file at `falkordb_lite_path()` (default `.potpie/context_graph/falkordb.db`), one graph key `context_graph:<pot id>` per pot | one graph per pot, plus `group_id` |
 | `ladybug` | native database at `ladybug_path()` (default `<home>/context_graph/ladybug.db`) | composite pot/entity and pot/claim storage identities |
 | `neo4j` | External server, one DB | by `group_id` |
 

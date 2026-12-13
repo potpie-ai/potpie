@@ -89,10 +89,14 @@ directory for development. You do not need a `.env` file or a Potpie account for
 the local CLI. Operations that call external providers need that provider's
 credentials.
 
-The default local graph backend uses FalkorDBLite without a Docker server.
-FalkorDBLite has no Windows build, and its Linux wheels require glibc 2.39 or
-newer. On those unsupported systems, set `CONTEXT_ENGINE_BACKEND=embedded` to use
-the file-backed local backend, or configure a FalkorDB server.
+Potpie defaults to Ladybug on Windows and on macOS with `x86_64` Python
+(including under Rosetta). It defaults to FalkorDBLite on Linux and on macOS
+with `arm64` Python. Neither backend needs Docker. On Linux, the
+[prebuilt FalkorDBLite wheels](../docs/getting-started/installation.md#linux-arm64)
+require glibc 2.34 or newer.
+
+If you need a different backend, set `CONTEXT_ENGINE_BACKEND=embedded` for
+file-backed storage or configure a FalkorDB server.
 
 ### Install the development CLI globally
 

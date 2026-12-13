@@ -1,11 +1,27 @@
 """Durable SQLite bookkeeping for the Qdrant vector projection.
 
 SQLite remains authoritative. Point identities survive retries; deleting a window
-atomically records its remote tombstone. Network writes run under the same SQLite
-writer transaction as their acknowledgements, preventing an older writer from
-resurrecting a point after another process has removed it. Retired identities
-remain recorded after deletion acknowledgement: a timed-out remote request can
-finish late, so query validation must continue to recognize and reject it.
+atomically records its remote tombstone. Network requests run outside SQLite
+transactions and the caller's lock, so searches and other writers never wait on
+Qdrant. Each request is claimed in one short transaction and acknowledged in
+another, and the acknowledgement rechecks what changed in between:
+
+- An upsert whose point was deleted meantime may have landed after that
+  point's delete, so its tombstone is re-armed.
+- Re-arming moves the tombstone to a new rowid. A delete acknowledges only the
+  rowid it read, so it cannot complete a tombstone re-armed while it ran.
+- Recreating a collection advances its epoch; an upsert claimed under an older
+  epoch is not acknowledged and is published again.
+- Each upload attempt is recorded in ``qdrant_upload_attempts`` before it is
+  sent, and only that attempt's acknowledgement clears it. No time bound is
+  safe, since a worker can pause before sending. A process that stops in
+  between leaves the record, and every open requests another delete for its
+  points removed since: at most one extra delete per open for each crashed
+  attempt.
+
+Retired identities remain recorded after deletion acknowledgement: a timed-out
+remote request can finish late, so query validation must continue to recognize
+and reject it.
 """
 
 from __future__ import annotations
@@ -16,8 +32,8 @@ import sqlite3
 import uuid
 from array import array
 from collections import defaultdict
-from contextlib import contextmanager
-from typing import Any, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from typing import Any, Iterable, Iterator, Sequence
 
 from .qdrant_store import QdrantError
 
@@ -42,6 +58,9 @@ _SCHEMA = (
     # acknowledged by the store that holds its vector.
     """CREATE TABLE IF NOT EXISTS qdrant_collections(
         collection TEXT PRIMARY KEY, destination TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS qdrant_upload_attempts(
+        attempt TEXT NOT NULL, point_id TEXT NOT NULL,
+        PRIMARY KEY(attempt, point_id))""",
     """CREATE TRIGGER IF NOT EXISTS qdrant_window_insert AFTER INSERT ON windows
         BEGIN INSERT INTO qdrant_windows(window_id,token)
         VALUES(NEW.id,lower(hex(randomblob(16)))); END""",
@@ -73,6 +92,46 @@ def write_transaction(conn: sqlite3.Connection) -> Iterator[None]:
         raise
 
 
+def rearm_deletes(conn: sqlite3.Connection, point_ids: Iterable[str]) -> None:
+    """Request another delete for points that may have reappeared remotely.
+
+    The new rowid stops a delete already in flight from acknowledging the
+    re-armed tombstone; see the module docstring."""
+    conn.executemany(
+        "UPDATE qdrant_deletes SET completed=0,"
+        "rowid=(SELECT MAX(rowid)+1 FROM qdrant_deletes) WHERE point_id=?",
+        [(point_id,) for point_id in point_ids],
+    )
+
+
+def mark_collection_created(conn: sqlite3.Connection, collection: str) -> None:
+    """Before a collection is created remotely, republish what it held.
+
+    Committed before the remote call: a lost response or crash must leave a
+    durable republish obligation. The epoch stops a publication claimed before
+    this point from acknowledging points the new collection never received."""
+    conn.execute(
+        "UPDATE qdrant_points SET synced=0 WHERE collection=? AND synced=1",
+        (collection,),
+    )
+    conn.execute(
+        "INSERT INTO meta(key,value) VALUES(?,'1') "
+        "ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1",
+        (_epoch_key(collection),),
+    )
+
+
+def _epoch_key(collection: str) -> str:
+    return f"qdrant_epoch:{collection}"
+
+
+def _collection_epoch(conn: sqlite3.Connection, collection: str) -> str | None:
+    row = conn.execute(
+        "SELECT value FROM meta WHERE key=?", (_epoch_key(collection),)
+    ).fetchone()
+    return None if row is None else str(row[0])
+
+
 def initialize(conn: sqlite3.Connection) -> str:
     """Install triggers before model reconciliation can invalidate old vectors."""
     with write_transaction(conn):
@@ -89,6 +148,21 @@ def initialize(conn: sqlite3.Connection) -> str:
         conn.execute(
             "INSERT OR IGNORE INTO qdrant_windows(window_id,token) "
             "SELECT id,lower(hex(randomblob(16))) FROM windows"
+        )
+        # An upload that never acknowledged may have landed after its points'
+        # deletes completed. It may also not have been sent yet by another
+        # process, so the record stays until that attempt acknowledges;
+        # another delete is harmless either way.
+        rearm_deletes(
+            conn,
+            [
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT DISTINCT point_id FROM qdrant_upload_attempts u "
+                    "WHERE NOT EXISTS(SELECT 1 FROM qdrant_points p "
+                    "WHERE p.point_id=u.point_id)"
+                )
+            ],
         )
         conn.execute(
             "INSERT OR IGNORE INTO meta(key,value) VALUES('qdrant_namespace',?)",
@@ -210,13 +284,20 @@ def publish(
     dimensions: int,
     pot_id: str | None,
     size: int,
+    lock: AbstractContextManager[Any] | None = None,
+    unacknowledged: set[str] | None = None,
 ) -> int:
+    """Upload one batch; ``lock`` guards ``conn`` but not the remote call.
+
+    An attempt whose outcome could not be recorded is added to
+    ``unacknowledged`` for :func:`reconcile_attempts` to retry."""
+    guard = lock if lock is not None else nullcontext()
     scope = " AND p.pot_id=?" if pot_id else ""
     params: list[Any] = [collection]
     if pot_id:
         params.append(pot_id)
     params.append(size)
-    with write_transaction(conn):
+    with guard, write_transaction(conn):
         if not model_matches(conn, model, dimensions):
             raise QdrantError("resource embedder changed; reopen the index")
         rows = conn.execute(
@@ -248,12 +329,6 @@ def publish(
                     },
                 }
             )
-        if points:
-            transport.upsert(collection, points)
-        conn.executemany(
-            "UPDATE qdrant_points SET synced=1 WHERE point_id=?",
-            [(point["id"],) for point in points],
-        )
         conn.executemany(
             "UPDATE qdrant_points SET synced=2 WHERE point_id=?",
             [(row["point_id"],) for row in skipped],
@@ -262,7 +337,91 @@ def publish(
             "UPDATE qdrant_windows SET skipped_collection=? WHERE window_id=?",
             [(collection, row["window_id"]) for row in skipped],
         )
+        epoch = _collection_epoch(conn, collection)
+        attempt = uuid.uuid4().hex
+        conn.executemany(
+            "INSERT INTO qdrant_upload_attempts(attempt,point_id) VALUES(?,?)",
+            [(attempt, point["id"]) for point in points],
+        )
+    if not points:
+        return len(rows)
+    point_ids = [point["id"] for point in points]
+
+    def acknowledge(*, landed: bool) -> None:
+        with guard, write_transaction(conn):
+            placeholders = ",".join("?" * len(point_ids))
+            present = {
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT point_id FROM qdrant_points "
+                    f"WHERE point_id IN ({placeholders})",
+                    point_ids,
+                )
+            }
+            rearm_deletes(conn, [p for p in point_ids if p not in present])
+            conn.execute(
+                "DELETE FROM qdrant_upload_attempts WHERE attempt=?", (attempt,)
+            )
+            if landed and _collection_epoch(conn, collection) == epoch:
+                conn.executemany(
+                    "UPDATE qdrant_points SET synced=1 WHERE point_id=? AND synced=0",
+                    [(point_id,) for point_id in present],
+                )
+
+    try:
+        transport.upsert(collection, points)
+    except BaseException:
+        # A failed request may still have applied remotely, so points deleted
+        # meanwhile still need another delete. Nothing is marked synced.
+        try:
+            acknowledge(landed=False)
+        except Exception:  # noqa: BLE001 - report the upload failure
+            if unacknowledged is not None:
+                unacknowledged.add(attempt)
+        raise
+    try:
+        acknowledge(landed=True)
+    except BaseException:
+        # Settled later like a failed upload: deletes are re-armed and the
+        # surviving points stay unsynced, so they are simply sent again.
+        if unacknowledged is not None:
+            unacknowledged.add(attempt)
+        raise
     return len(rows)
+
+
+def reconcile_attempts(
+    conn: sqlite3.Connection,
+    attempts: set[str],
+    *,
+    lock: AbstractContextManager[Any] | None = None,
+) -> int:
+    """Finish recording uploads whose acknowledgement failed.
+
+    Their requests already returned, so each is settled like a failed
+    upload: deletes are re-armed for points removed meanwhile, and nothing is
+    marked synced, so a successful upload is sent again. Attempts that still cannot be recorded stay in
+    ``attempts``; a reopen also recovers them from the durable record."""
+    guard = lock if lock is not None else nullcontext()
+    for attempt in sorted(attempts):
+        with guard, write_transaction(conn):
+            rearm_deletes(
+                conn,
+                [
+                    str(row[0])
+                    for row in conn.execute(
+                        "SELECT point_id FROM qdrant_upload_attempts u "
+                        "WHERE attempt=? AND NOT EXISTS(SELECT 1 FROM qdrant_points p "
+                        "WHERE p.point_id=u.point_id)",
+                        (attempt,),
+                    )
+                ],
+            )
+            conn.execute(
+                "DELETE FROM qdrant_upload_attempts WHERE attempt=?", (attempt,)
+            )
+        attempts.discard(attempt)
+    return len(attempts)
 
 
 def delete_pending(
@@ -272,34 +431,39 @@ def delete_pending(
     destination: str,
     pot_id: str | None,
     size: int,
+    lock: AbstractContextManager[Any] | None = None,
 ) -> int:
     """Delete tombstones held by ``destination``; others wait for their store.
 
     ``transport`` must be ``destination``'s store: a store without the
     collection reports success, so sending another store's tombstone here
-    would acknowledge a deletion that never happened.
+    would acknowledge a deletion that never happened. ``lock`` guards ``conn``
+    but not the remote calls.
     """
+    guard = lock if lock is not None else nullcontext()
     owned, params = _owned_by(destination)
     scope = " AND pot_id=?" if pot_id else ""
     if pot_id:
         params.append(pot_id)
     params.append(size)
-    with write_transaction(conn):
+    with guard:
         rows = conn.execute(
-            "SELECT * FROM qdrant_deletes WHERE completed=0 AND "
+            "SELECT rowid,point_id,collection FROM qdrant_deletes WHERE completed=0 AND "
             + owned
             + scope
             + " ORDER BY rowid LIMIT ?",
             params,
         ).fetchall()
-        collections: dict[str, list[str]] = defaultdict(list)
-        for row in rows:
-            collections[row["collection"]].append(row["point_id"])
-        for collection, point_ids in collections.items():
-            transport.delete(collection, point_ids)
+    collections: dict[str, list[tuple[int, str]]] = defaultdict(list)
+    for row in rows:
+        collections[row["collection"]].append((int(row[0]), row["point_id"]))
+    for collection, tombstones in collections.items():
+        transport.delete(collection, [point_id for _, point_id in tombstones])
+        with guard, write_transaction(conn):
             conn.executemany(
-                "UPDATE qdrant_deletes SET completed=1 WHERE point_id=?",
-                [(point_id,) for point_id in point_ids],
+                "UPDATE qdrant_deletes SET completed=1 "
+                "WHERE point_id=? AND rowid=? AND completed=0",
+                [(point_id, rowid) for rowid, point_id in tombstones],
             )
     return len(rows)
 
