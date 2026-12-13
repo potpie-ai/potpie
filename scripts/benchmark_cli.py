@@ -136,6 +136,8 @@ def main() -> None:
         help="Measure the potpie source tree at this path instead of the installed one.",
     )
     arguments = parser.parse_args()
+    if arguments.runs < 1:
+        parser.error("--runs must be at least 1")
     baseline = (
         json.loads(arguments.baseline.read_text())["commands"]
         if arguments.baseline
@@ -151,6 +153,10 @@ def main() -> None:
             **os.environ,
             "CONTEXT_ENGINE_HOME": str(root / "home"),
             "HOME": str(root / "user"),
+            # Both override HOME, so a caller's values would send skill
+            # installs and telemetry preferences outside the scratch directory.
+            "POTPIE_HARNESS_HOME": str(root / "harness"),
+            "XDG_CONFIG_HOME": str(root / "xdg"),
             "NO_COLOR": "1",
         }
         env.pop("CONTEXT_ENGINE_HOST_MODE", None)
