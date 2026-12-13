@@ -249,6 +249,51 @@ potpie --json graph quality conflicting-claims --limit 20
 potpie --json graph quality orphan-entities --limit 20
 ```
 
+`orphan-entities` scans the whole pot, including entities no claim cites.
+Check its `complete` field: when it is false, the scan stopped at its cap and
+the orphan list is partial.
+
+Then check whether the batch connected to anything. Select the cohort by the
+`mutation_id` that `commit --verify` returned, or list the entity keys you
+wrote in a file, one per line:
+
+```bash
+potpie --json graph stats connectivity --mutation-id <mutation_id>
+potpie --json graph stats connectivity --ids-file written-keys.txt --by source-kind
+potpie --json graph stats shape --source-system <source-system>
+```
+
+- `connectivity` reports components, peer coverage (`covered`/`total`), and a
+  gap reason for each uncovered entity. `no_live_edges` or
+  `excluded_predicates_only` means revisit extraction; `outside_cohort_only`
+  means the entity links only beyond the batch, so widen the cohort before
+  calling it isolated. `attachment.attached` near zero means the batch is an
+  island. `missing_entity_keys` lists requested keys that never landed.
+- SECTION_OF and MENTIONS do not count as links unless `--predicate` names
+  them, so document structure cannot make coverage read 100%.
+- Uncovered IDs are paged; rerun with the `--uncovered-offset` that
+  `recommended_next_action` names. `--scc` adds strongly connected components
+  when edge direction matters.
+- `shape` counts entities and claims per label, predicate, subgraph, and
+  source, and lists the ontology types and sources that are still empty.
+- Both report the head `revision` with `scanned`, `total`, and `complete`;
+  compare saved reports instead of asking for an older `--revision`, which is
+  refused.
+
+To inspect what the batch touched, read several entities in one call, or ask
+how two entities connect:
+
+```bash
+potpie --json graph neighborhood --entity <key-a> --entity <key-b> --limit 20 --total-limit 100
+potpie --json graph path --from <key-a> --to <key-b> --max-depth 4
+```
+
+A repeated `--entity` answers each key in the given order; `--limit` caps each
+hit and `--total-limit` caps the batch, so a hub cannot crowd out later keys.
+`graph path` returns the shortest undirected path with cited steps, or
+`no_path` within `--max-depth` (1 to 4); `--predicate` limits which links it
+may use.
+
 Verify the selected representation as well as persistence: read each affected
 family and confirm the intended typed relationships and evidence. A valid plan
 or passing quality report cannot establish that factual prose belongs under
