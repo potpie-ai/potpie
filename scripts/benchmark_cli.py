@@ -12,9 +12,9 @@ and the resident memory of the idle daemon.
 What the numbers describe: repeat runs of an unchanged install (the first
 ``resolve``, ``search`` or ``record`` after an install or an edit loads the
 operation catalog and is not what the median shows), a pot with next to
-nothing in it, embeddings off, ``NO_COLOR`` set, and stdout and stderr
-discarded, so no terminal styling. Peak memory is the median of each process's
-peak; the daemon's memory is one sample taken at the end.
+nothing in it, embeddings off, telemetry off, ``NO_COLOR`` set, and stdout and
+stderr discarded, so no terminal styling. Peak memory is the median of each
+process's peak; the daemon's memory is one sample taken at the end.
 
 The working directory is a git repository with an ``origin`` remote, because
 that is where the CLI is run and the remote is how a command finds its pot.
@@ -157,6 +157,9 @@ def main() -> None:
             # installs and telemetry preferences outside the scratch directory.
             "POTPIE_HARNESS_HOME": str(root / "harness"),
             "XDG_CONFIG_HOME": str(root / "xdg"),
+            # The scratch config has no opt-out, so say it here: measured
+            # commands are not usage, whatever the caller's preference is.
+            "POTPIE_TELEMETRY_DISABLED": "1",
             "NO_COLOR": "1",
         }
         env.pop("CONTEXT_ENGINE_HOST_MODE", None)
