@@ -37,5 +37,8 @@ Explicit selections are unchanged.
 
 A deployment that relied on the Neo4j default reads and writes a different
 store after upgrading. Its Neo4j data is not deleted, but no Potpie component
-reads it. No tool migrates a Neo4j graph; operators rebuild the graph by
-re-ingesting each pot's sources.
+reads it. No tool migrates a Neo4j graph. To rebuild a pot, operators first
+reset it through `POST /api/v1/context/reset` without `skip_ledger`, which also
+clears its ingestion and reconciliation ledgers, and then re-ingest its
+sources. Without the reset, the ledgers recognize the old events and nothing
+reaches the new graph.
