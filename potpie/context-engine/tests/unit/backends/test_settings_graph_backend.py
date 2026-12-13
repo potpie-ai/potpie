@@ -1,6 +1,7 @@
 """Unit tests for the GRAPH_DB_BACKEND + FalkorDB settings accessors.
 
-Covers default (falkordb), backend selection, and the
+Covers the platform default (FalkorDB, or Ladybug where FalkorDB has no graph
+module), backend selection, and the
 ``CONTEXT_ENGINE_*`` → bare-env fallback precedence.
 """
 
@@ -35,8 +36,30 @@ def _clear(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(var, raising=False)
 
 
-def test_backend_defaults_to_falkordb(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("platform_name", "machine", "expected"),
+    [
+        ("linux", "x86_64", "falkordb"),
+        ("darwin", "arm64", "falkordb"),
+        ("darwin", "x86_64", "ladybug"),
+        ("win32", "AMD64", "ladybug"),
+    ],
+)
+def test_backend_default_has_a_graph_module_on_the_platform(
+    monkeypatch: pytest.MonkeyPatch, platform_name: str, machine: str, expected: str
+) -> None:
     _clear(monkeypatch)
+    monkeypatch.setattr("sys.platform", platform_name)
+    monkeypatch.setattr("platform.machine", lambda: machine)
+    assert EnvContextEngineSettings().graph_db_backend() == expected
+
+
+def test_explicit_backend_overrides_the_platform_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear(monkeypatch)
+    monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setenv("GRAPH_DB_BACKEND", "falkordb")
     assert EnvContextEngineSettings().graph_db_backend() == "falkordb"
 
 
