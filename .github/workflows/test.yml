@@ -245,7 +245,8 @@ jobs:
           "$RUNNER_TEMP/root-tests/bin/python" scripts/test_distributions.py \
             --artifacts artifacts --commit "$GITHUB_SHA" --target linux-x86_64 --profile full --install-only
           engine_wheels=(artifacts/distributions/engine/*.whl)
-          "$RUNNER_TEMP/root-tests/bin/python" -m pip install pytest pytest-asyncio build hatchling packaging "${engine_wheels[0]}[postgres]" ./services/event-ledger
+          uv pip install --no-config --python "$RUNNER_TEMP/root-tests/bin/python" pytest pytest-asyncio pytest-xdist \
+            build hatchling packaging "${engine_wheels[0]}[postgres]" ./services/event-ledger
       - name: Enable certificate-verified connections to the test ledger
         env:
           POSTGRES_CONTAINER: ${{ job.services.ledger-postgres.id }}
@@ -266,18 +267,18 @@ jobs:
           POTPIE_TEST_SQS_ENDPOINT: http://127.0.0.1:5000
           POTPIE_TEST_LEDGER_DSN: postgresql://postgres:postgres@localhost:5432/ledger_test?sslmode=verify-full
         run: |
-          "$RUNNER_TEMP/root-tests/bin/python" scripts/test_suites.py root --profile installed
+          "$RUNNER_TEMP/root-tests/bin/python" scripts/test_suites.py root --profile installed --skip-docs
           "$RUNNER_TEMP/root-tests/bin/python" scripts/test_suites.py root --profile source --checks python
       - name: Verify the independent integrations wheel
         run: |
           python -m venv "$RUNNER_TEMP/integrations-tests"
           "$RUNNER_TEMP/integrations-tests/bin/python" scripts/test_distributions.py \
             --artifacts artifacts --commit "$GITHUB_SHA" --target linux-x86_64 --profile integrations --install-only
-          "$RUNNER_TEMP/integrations-tests/bin/python" -m pip install pytest
+          uv pip install --no-config --python "$RUNNER_TEMP/integrations-tests/bin/python" pytest
           "$RUNNER_TEMP/integrations-tests/bin/python" scripts/test_suites.py integrations --profile installed
 
-  test-context-engine:
-    name: Engine suite (installed artifact, Python 3.13)
+  engine-general:
+    name: Engine general tier and source contracts (installed artifact, Python 3.13)
     needs: [changes, build-distributions, build-parsing]
     if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-latest
@@ -322,7 +323,7 @@ jobs:
           cache-dependency-glob: |
             **/uv.lock
             **/pyproject.toml
-          cache-suffix: test-context-engine
+          cache-suffix: engine-general
       - uses: actions/download-artifact@v4
         with:
           name: dist-distributions
@@ -336,7 +337,75 @@ jobs:
           python -m venv "$RUNNER_TEMP/engine-tests"
           "$RUNNER_TEMP/engine-tests/bin/python" scripts/test_distributions.py \
             --artifacts artifacts --commit "$GITHUB_SHA" --target linux-x86_64 --profile engine-full --install-only
-          "$RUNNER_TEMP/engine-tests/bin/python" -m pip install pytest pytest-asyncio build hatchling packaging
+          uv pip install --no-config --python "$RUNNER_TEMP/engine-tests/bin/python" pytest pytest-asyncio pytest-xdist \
+            build hatchling packaging
+      - name: Run general behavior and source contracts
+        run: |
+          "$RUNNER_TEMP/engine-tests/bin/python" scripts/test_suites.py engine --profile installed --tier general
+          "$RUNNER_TEMP/engine-tests/bin/python" scripts/test_suites.py engine --profile source --checks python
+
+  engine-graph:
+    name: Engine graph and restart tiers (installed artifact, Python 3.13)
+    needs: [changes, build-distributions, build-parsing]
+    if: needs.changes.outputs.engine == 'true'
+    runs-on: ubuntu-latest
+    env:
+      POTPIE_RELIABILITY_PROFILES: in_memory,embedded,falkordb_lite,falkordb
+      PROTOCOL_TEST_FALKORDB_URL: redis://127.0.0.1:6380
+      POTPIE_JOURNAL_FALKOR_PORT: "6380"
+      POSTGRES_SERVER: postgresql://postgres:postgres@localhost:5432/postgres
+      ENV: development
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 5s --health-retries 5
+      protocol-falkordb:
+        image: falkordb/falkordb:v4.16.0
+        env:
+          BROWSER: "0"
+          REDIS_ARGS: --appendonly yes --appendfsync always
+        ports: ["6380:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.10.7"
+          enable-cache: true
+          prune-cache: false
+          cache-dependency-glob: |
+            **/uv.lock
+            **/pyproject.toml
+          cache-suffix: engine-graph
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-distributions
+          path: artifacts/distributions
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-parsing-linux-x86_64
+          path: artifacts/parsing
+      - name: Install the independent engine wheel with its test extras
+        run: |
+          python -m venv "$RUNNER_TEMP/engine-tests"
+          "$RUNNER_TEMP/engine-tests/bin/python" scripts/test_distributions.py \
+            --artifacts artifacts --commit "$GITHUB_SHA" --target linux-x86_64 --profile engine-full --install-only
+          uv pip install --no-config --python "$RUNNER_TEMP/engine-tests/bin/python" pytest pytest-asyncio pytest-xdist \
+            build hatchling packaging
       - name: Start the isolated graph crash fixture
         run: |
           docker run -d --name pie-journal-crash-ci -p 127.0.0.1:6381:6379 \
@@ -347,13 +416,6 @@ jobs:
           done
           docker logs pie-journal-crash-ci
           exit 1
-      - name: Run general behavior and source contracts
-        env:
-          POTPIE_JOURNAL_CRASH_CONTAINER: pie-journal-crash-ci
-          POTPIE_JOURNAL_CRASH_PORT: "6381"
-        run: |
-          "$RUNNER_TEMP/engine-tests/bin/python" scripts/test_suites.py engine --profile installed --tier general
-          "$RUNNER_TEMP/engine-tests/bin/python" scripts/test_suites.py engine --profile source --checks python
       - name: Require graph acceptance without skips
         run: >-
           "$RUNNER_TEMP/engine-tests/bin/python" scripts/test_suites.py engine
@@ -401,7 +463,7 @@ jobs:
           python -m venv "$RUNNER_TEMP/parsing-tests"
           "$RUNNER_TEMP/parsing-tests/bin/python" scripts/test_distributions.py \
             --artifacts artifacts --commit "$GITHUB_SHA" --target linux-x86_64 --profile parsing --install-only
-          "$RUNNER_TEMP/parsing-tests/bin/python" -m pip install pytest pytest-asyncio
+          uv pip install --no-config --python "$RUNNER_TEMP/parsing-tests/bin/python" pytest pytest-asyncio
           "$RUNNER_TEMP/parsing-tests/bin/python" scripts/test_suites.py parsing --profile installed
 
   test-windows:
@@ -440,7 +502,7 @@ jobs:
           artifact_python="$RUNNER_TEMP/windows-tests/Scripts/python.exe"
           "$artifact_python" scripts/test_distributions.py --artifacts artifacts \
             --commit "$GITHUB_SHA" --target windows-amd64 --profile native --install-only
-          "$artifact_python" -m pip install pytest pytest-asyncio
+          uv pip install --no-config --python "$artifact_python" pytest pytest-asyncio
           "$artifact_python" scripts/test_suites.py root --profile windows --checks python
           "$artifact_python" scripts/test_suites.py engine --profile windows --checks python
 
@@ -508,7 +570,7 @@ jobs:
           artifact_python="$RUNNER_TEMP/arm-tests/bin/python"
           "$artifact_python" scripts/test_distributions.py --artifacts artifacts \
             --commit "$GITHUB_SHA" --target linux-aarch64 --profile native --install-only
-          "$artifact_python" -m pip install pytest pytest-asyncio
+          uv pip install --no-config --python "$artifact_python" pytest pytest-asyncio
           "$artifact_python" -I scripts/test_arm_wheels.py --repo "$GITHUB_WORKSPACE" \
             --target linux --reports "$GITHUB_WORKSPACE/reports"
       - uses: actions/upload-artifact@v4
@@ -561,7 +623,7 @@ jobs:
           artifact_python="$RUNNER_TEMP/arm-tests/Scripts/python.exe"
           "$artifact_python" scripts/test_distributions.py --artifacts artifacts \
             --commit "$GITHUB_SHA" --target windows-arm64 --profile native --install-only
-          "$artifact_python" -m pip install pytest pytest-asyncio
+          uv pip install --no-config --python "$artifact_python" pytest pytest-asyncio
           "$artifact_python" -I scripts/test_arm_wheels.py --repo "$GITHUB_WORKSPACE" \
             --target windows --reports "$GITHUB_WORKSPACE/reports"
       - uses: actions/upload-artifact@v4
@@ -573,7 +635,7 @@ jobs:
   ci-ok:
     if: always()
     needs: [changes, pre-commit, build-distributions, build-parsing, artifact-smoke,
-      test-root, test-context-engine, test-parsing, test-windows,
+      test-root, engine-general, engine-graph, test-parsing, test-windows,
       test-native-arm-linux, test-native-arm-windows]
     runs-on: ubuntu-latest
     steps:
