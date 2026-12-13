@@ -132,6 +132,7 @@ read order.
 | ADR-0010 | [Correct Resource Manager authentication outcomes](decisions/ADR-0010-resource-manager-authentication-outcomes.md) | accepted |
 | ADR-0011 | [Capability-oriented Potpie layout](decisions/ADR-0011-capability-oriented-potpie-layout.md) | accepted |
 | ADR-0012 | [Restrict forceful daemon termination](decisions/ADR-0012-restrict-forceful-daemon-termination.md) | accepted |
+| ADR-0013 | [Remove the Neo4j graph backend](decisions/ADR-0013-remove-neo4j-graph-backend.md) | accepted |
 
 ## Open Questions
 
