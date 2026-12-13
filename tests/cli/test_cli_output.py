@@ -13,12 +13,19 @@ from potpie.cli.ui.output import (
 
 
 def test_configure_cli_logging_no_crash() -> None:
-    configure_cli_logging(verbose=False)
-    assert logging.getLogger("httpx").level == logging.WARNING
-    assert logging.getLogger("httpcore").level == logging.WARNING
-    configure_cli_logging(verbose=True)
-    assert logging.getLogger("httpx").level == logging.DEBUG
-    assert logging.getLogger("httpcore").level == logging.DEBUG
+    levels = {
+        name: logging.getLogger(name).level for name in logging.root.manager.loggerDict
+    }
+    try:
+        configure_cli_logging(verbose=False)
+        assert logging.getLogger("httpx").level == logging.WARNING
+        assert logging.getLogger("httpcore").level == logging.WARNING
+        configure_cli_logging(verbose=True)
+        assert logging.getLogger("httpx").level == logging.DEBUG
+        assert logging.getLogger("httpcore").level == logging.DEBUG
+    finally:
+        for name in logging.root.manager.loggerDict:
+            logging.getLogger(name).setLevel(levels.get(name, logging.NOTSET))
 
 
 def test_print_doctor_json_mode(capsys) -> None:
