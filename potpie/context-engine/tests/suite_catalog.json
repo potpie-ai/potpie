@@ -347,7 +347,7 @@
     {
       "domain": "backends",
       "tier": "integration",
-      "test_definitions": 9,
+      "test_definitions": 10,
       "path": "integration/backends/test_falkordb_pot_reads.py"
     },
     {
@@ -1205,7 +1205,7 @@
     {
       "domain": "retrieval",
       "tier": "unit",
-      "test_definitions": 22,
+      "test_definitions": 24,
       "path": "unit/retrieval/test_falkordb_reader.py"
     },
     {

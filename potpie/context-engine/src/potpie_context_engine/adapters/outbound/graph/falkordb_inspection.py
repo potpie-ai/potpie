@@ -39,6 +39,9 @@ from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import 
     visible_cypher,
     visible_only,
 )
+from potpie_context_engine.adapters.outbound.graph.claim_text_tokens import (
+    TEXT_TOKENS,
+)
 from potpie_context_engine.adapters.outbound.graph.falkordb_claim_cypher import (
     one_pot_per_graph,
 )
@@ -68,7 +71,7 @@ _LIVE = (
     "coalesce(r.retired,false)=false AND coalesce(a.retired,false)=false "
     "AND coalesce(b.retired,false)=false"
 )
-_EDGE_PROPS = "r{.*, fact_embedding: NULL} AS props"
+_EDGE_PROPS = f"r{{.*, fact_embedding: NULL, {TEXT_TOKENS}: NULL}} AS props"
 
 
 def _visible(elements: tuple[str, ...]) -> str:
@@ -212,7 +215,7 @@ def _clean_props(props: Any) -> dict[str, Any]:
     return {
         k: v
         for k, v in props.items()
-        if k not in ("group_id",) and not _is_embedding(str(k), v)
+        if k not in ("group_id", TEXT_TOKENS) and not _is_embedding(str(k), v)
     }
 
 

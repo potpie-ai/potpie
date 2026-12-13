@@ -13,15 +13,30 @@ import pytest
 
 from potpie_context_engine.adapters.outbound.graph import falkordb_inspection
 from potpie_context_engine.adapters.outbound.graph.backends import build_backend
+from potpie_context_engine.adapters.outbound.graph.claim_text_tokens import (
+    TEXT_TOKENS,
+    claim_text_tokens,
+)
 from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
     ensure_pot_indexes,
     existing_indexes,
+)
+from potpie_context_engine.adapters.outbound.graph.falkordb_reader import (
+    FalkorDBClaimQueryStore,
+)
+from potpie_context_engine.adapters.outbound.graph.falkordb_text_tokens import (
+    enable_text_tokens,
 )
 from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
     shutdown_embedded_servers,
 )
 from potpie_context_engine.core.context_events import EventRef
-from potpie_context_engine.core.graph_mutations import EdgeUpsert, EntityUpsert
+from potpie_context_engine.core.graph_mutations import (
+    EdgeUpsert,
+    EntityUpsert,
+    InvalidationOp,
+    ProvenanceContext,
+)
 from potpie_context_engine.core.ports.claim_query import (
     AllowedSources,
     ClaimQueryFilter,
@@ -418,6 +433,154 @@ def test_exact_text_finds_every_claim_whose_hydrated_text_holds_it(
         assert {row.subject_key for row in find(filter_)} == wanted, scope
         if wanted:
             assert len(find(replace(filter_, limit=1))) == 1
+
+
+_PR_42 = ("pr #42", "pr 42", "pr:42", "pr-42", "pr/42", "/pull/42")
+_PR_73 = ("pr #73", "pr 73", "pr:73", "pr-73", "pr/73", "/pull/73")
+
+
+def _merge_claim(pot: str, note: str, mutation_id: str):
+    """``(batch, provenance)`` asserting the one claim of ``service:merge``."""
+    batch = _claims(pot, ("service:merge", "service:target"))
+    edge = batch.edge_upserts[0]
+    batch = replace(
+        batch,
+        edge_upserts=[replace(edge, properties={**edge.properties, "note": note})],
+    )
+    return batch, ProvenanceContext(mutation_id=mutation_id)
+
+
+def _stored_tokens_are_current(graph) -> bool:
+    rows = graph.ro_query(
+        "MATCH ()-[r:RELATES_TO]->() RETURN r{.*, fact_embedding: NULL}"
+    ).result_set
+    return bool(rows) and all(
+        props.get(TEXT_TOKENS) == claim_text_tokens(props) for (props,) in rows
+    )
+
+
+@pytest.mark.parametrize("journal", (False, True))
+def test_a_token_index_answers_exact_text_as_reading_every_claim_does(
+    backend, journal, monkeypatch
+) -> None:
+    pot = "pot-tokens"
+    if journal and backend.journal.profile != "falkordb":
+        pytest.skip("the journal is not offered on this profile")
+    _text_pot(backend, pot)  # written before the index: backfilled
+    if journal:
+        backend.journal.activate(pot_id=pot, rollback_enabled=True)
+    graph = backend.graph_provider(pot)
+    # Left under the tokens' name before the index existed: not trusted.
+    graph.query(
+        "MATCH (:Entity {entity_key:'service:t09'})-[r:RELATES_TO]->() "
+        f"SET r.{TEXT_TOKENS} = ['pr 73']"
+    )
+    enable_text_tokens(graph, pot, page=4)
+    queries: list[str] = []
+    lookup = f" IN r.{TEXT_TOKENS}"
+    run = FalkorDBClaimQueryStore._query
+
+    def spy(self, operation, cypher, params, **kwargs):
+        queries.append(cypher)
+        return run(self, operation, cypher, params, **kwargs)
+
+    monkeypatch.setattr(FalkorDBClaimQueryStore, "_query", spy)
+
+    def subjects(needles, **scope) -> list[str]:
+        """Subjects found through the index, checked against the text scan."""
+        filter_ = ClaimQueryFilter(pot_id=pot, exact_text_in=needles, **scope)
+        queries.clear()
+        indexed = sorted(
+            row.subject_key for row in backend.claim_query.find_claims(filter_)
+        )
+        assert all(lookup in cypher for cypher in queries), queries
+        with monkeypatch.context() as scan:
+            scan.setattr(
+                FalkorDBClaimQueryStore, "_has_text_index", lambda self, pot_id: False
+            )
+            queries.clear()
+            scanned = sorted(
+                row.subject_key for row in backend.claim_query.find_claims(filter_)
+            )
+            assert not any(lookup in cypher for cypher in queries)
+        assert indexed == scanned
+        return indexed
+
+    def everywhere(needles) -> list[str]:
+        found = subjects(needles)
+        for scope in (
+            {"predicate_in": ("DEPENDS_ON",)},
+            {"object_key_in": ("service:target",)},
+            {"subject_key_in": (*sorted(_TEXTS), "service:merge")},
+            {"claim_key_in": ("claim:service:merge>service:target",)},
+        ):
+            assert set(subjects(needles, **scope)) <= set(found), scope
+        assert subjects(needles, predicate_in=("DEPENDS_ON",)) == found
+        return found
+
+    backfilled = [f"service:{t}" for t in ("t01", "t02", "t03", "t04", "t05")]
+    backfilled += ["service:t07", "service:t09"]
+    assert everywhere(_PR_42) == backfilled
+    assert everywhere(_PR_73) == []
+    assert everywhere(("issue 42", "/issues/42")) == []
+    assert _stored_tokens_are_current(graph)
+
+    # A claim created, then changed, after the index was enabled.
+    batch, provenance = _merge_claim(pot, "merged in PR #42", "one")
+    backend.mutation.apply(batch, expected_pot_id=pot, provenance_context=provenance)
+    assert everywhere(_PR_42) == sorted([*backfilled, "service:merge"])
+    batch, provenance = _merge_claim(pot, "merged in PR #73", "two")
+    backend.mutation.apply(batch, expected_pot_id=pot, provenance_context=provenance)
+    assert everywhere(_PR_42) == backfilled
+    assert everywhere(_PR_73) == ["service:merge"]
+    assert _stored_tokens_are_current(graph)
+
+    if journal:
+        plan = backend.journal.plan_restore(
+            pot_id=pot, target_commit_id="two", expected_head="two", mode="revert"
+        )
+        backend.journal.apply_restore(plan, mutation_id="three", actor="actor")
+        assert everywhere(_PR_42) == sorted([*backfilled, "service:merge"])
+        assert everywhere(_PR_73) == []
+        assert _stored_tokens_are_current(graph)
+
+    backend.mutation.apply(
+        MutationBatch(
+            invalidations=[
+                InvalidationOp(
+                    target_entity_key=None,
+                    target_edge=("DEPENDS_ON", "service:t01", "service:target"),
+                    reason="closes PR #73",
+                )
+            ]
+        ),
+        expected_pot_id=pot,
+    )
+    assert "service:t01" not in everywhere(_PR_42)
+    assert _stored_tokens_are_current(graph)
+
+    # A build that stopped half way is not read from, and finishes when run
+    # again. The reader remembers a ready index, so it is made to ask again.
+    graph.query(
+        f"MATCH (v:PotpieRevision) SET v.{TEXT_TOKENS} = 'building' WITH v "
+        "MATCH (:Entity {entity_key:'service:t02'})-[r:RELATES_TO]->() "
+        f"SET r.{TEXT_TOKENS} = NULL"
+    )
+    backend.claim_query._text_indexed.clear()
+    queries.clear()
+    found = backend.claim_query.find_claims(
+        ClaimQueryFilter(pot_id=pot, exact_text_in=_PR_42)
+    )
+    assert "service:t02" in {row.subject_key for row in found}
+    assert not any(lookup in cypher for cypher in queries)
+    enable_text_tokens(graph, pot, page=4)
+    backend.claim_query._text_indexed.clear()
+    assert "service:t02" in everywhere(_PR_42)
+    assert _stored_tokens_are_current(graph)
+
+    # A reset would leave the index describing claims that are gone.
+    with pytest.raises(Exception, match="exact-text token index"):
+        backend.mutation.apply(MutationBatch(reset_pot=True), expected_pot_id=pot)
 
 
 def test_a_whole_pot_slice_is_the_same_page_from_its_first_subjects(

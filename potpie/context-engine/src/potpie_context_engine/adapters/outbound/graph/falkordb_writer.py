@@ -177,13 +177,26 @@ class _FalkorAsyncSession:
                 params["journal_pot"] = pot_id
                 guarded = (
                     "OPTIONAL MATCH (journal_revision:PotpieRevision {pot_id:$journal_pot}) "
-                    "WITH journal_revision WHERE journal_revision IS NULL OR journal_revision.journal IS NULL "
-                    + cypher
+                    # This writer stores no exact-text tokens, which a pot's
+                    # token index must have for every claim.
+                    "WITH journal_revision WHERE journal_revision IS NULL OR "
+                    "(journal_revision.journal IS NULL "
+                    "AND journal_revision.exact_text_tokens IS NULL) " + cypher
                 )
             result = self._graph.query(guarded, params=params or None)
             records = _records_from_result(result)
-            if pot_id and not records and _state(self._graph, pot_id) is not None:
-                raise JournalError("journal activation fenced the legacy direct writer")
+            if pot_id and not records:
+                from .falkordb_text_tokens import text_tokens_state
+
+                if _state(self._graph, pot_id) is not None:
+                    raise JournalError(
+                        "journal activation fenced the legacy direct writer"
+                    )
+                if text_tokens_state(self._graph, pot_id) is not None:
+                    raise JournalError(
+                        "legacy direct writer is unsupported on a pot with an "
+                        "exact-text token index"
+                    )
             return records
 
         records = await asyncio.to_thread(_run)
