@@ -100,8 +100,10 @@ flowchart TB
    It is a distinct Context Engine delivery root.
 
    Upgrade note: this server used to default to Neo4j, and Neo4j support is
-   removed. `GRAPH_DB_BACKEND=neo4j` is rejected at startup. No tool migrates a
-   Neo4j graph to FalkorDB; rebuild the graph by re-ingesting the pot's sources.
+   removed. `GRAPH_DB_BACKEND=neo4j` fails when the server builds its graph
+   backend, which the standalone HTTP app does on its first graph request. No
+   tool migrates a Neo4j graph to FalkorDB; rebuild the graph by re-ingesting
+   the pot's sources.
 
 Both roots run the same domain/application code over a swappable `GraphBackend`;
 they differ only in wiring and default storage.

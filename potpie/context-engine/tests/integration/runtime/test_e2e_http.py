@@ -148,6 +148,7 @@ def test_http_status_reports_an_unready_graph_backend(
 
     monkeypatch.setenv("CONTEXT_ENGINE_FALKORDB_MODE", "server")
     monkeypatch.setenv("CONTEXT_ENGINE_ALLOW_NO_AUTH", "1")
+    monkeypatch.delenv("CONTEXT_ENGINE_API_KEY", raising=False)
     unready = build_ingestion_server(
         settings=settings, pots=ExplicitPotResolution({pot_id: repo_name})
     )

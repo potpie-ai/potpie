@@ -72,16 +72,14 @@ def report_status(
                 "message": "Context graph is disabled for this server.",
             }
         )
-    graph_ready = container.graph is not None and (
-        container.backend is None or container.backend.mutation.readiness(pot_id).ready
-    )
+    unavailable = "Context resolution service is not configured."
+    graph_ready = container.graph is not None
+    if graph_ready and container.backend is not None:
+        readiness = container.backend.mutation.readiness(pot_id)
+        graph_ready = readiness.ready
+        unavailable = readiness.detail or unavailable
     if not graph_ready:
-        gaps.append(
-            {
-                "code": "resolver_unavailable",
-                "message": "Context resolution service is not configured.",
-            }
-        )
+        gaps.append({"code": "resolver_unavailable", "message": unavailable})
     if not resolved.repos:
         gaps.append(
             {
@@ -153,7 +151,7 @@ def report_status(
             ResolverCapability(
                 policy=c.policy,
                 available=False,
-                reason="Context resolution service is not configured.",
+                reason=unavailable,
             )
             for c in DEFAULT_RESOLVER_CAPABILITIES
         ]
