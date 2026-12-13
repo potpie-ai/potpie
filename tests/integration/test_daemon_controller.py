@@ -370,3 +370,47 @@ async def test_readiness_failure_terminates_owned_child_and_returns_typed_error(
     assert outcome.error.code == "daemon_readiness_failed"
     assert controller.pid is None
     assert observer.closed == 1
+
+
+class _HungObserver(_FallbackObserver):
+    def __init__(self) -> None:
+        super().__init__(ready=False)
+        self.waiting = asyncio.Event()
+        self.pid: int | None = None
+
+    async def wait_ready(self, process, *, timeout_s: float):
+        del timeout_s
+        self.pid = process.pid
+        self.waiting.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+
+@pytest.mark.anyio
+async def test_cancelled_start_terminates_the_unrecorded_child() -> None:
+    # Ctrl+C during readiness cancels start(). The child sits in its own
+    # session and has no PID record yet, so start() must stop it itself.
+    from potpie.daemon.process_liveness import pid_alive
+
+    observer = _HungObserver()
+    controller = DaemonController(
+        boot_factory=lambda: DaemonBootSpec(
+            launch=DaemonLaunchSpec(
+                command=(sys.executable, "-c", "import time; time.sleep(60)"),
+            ),
+            observer=observer,
+        ),
+        readiness_timeout_s=60,
+        stop_timeout_s=5,
+    )
+
+    start = asyncio.ensure_future(controller.start())
+    await asyncio.wait_for(observer.waiting.wait(), timeout=30)
+    start.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start
+
+    assert observer.pid is not None
+    assert not pid_alive(observer.pid)
+    assert controller.pid is None
+    assert observer.closed == 1

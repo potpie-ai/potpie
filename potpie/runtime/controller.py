@@ -327,7 +327,16 @@ class DaemonController:
                     process,
                     timeout_s=self._readiness_timeout_s,
                 )
-            except Exception as exc:
+            except BaseException as exc:
+                if not isinstance(exc, Exception):
+                    # Cancellation or Ctrl+C. The child runs in its own session
+                    # and is not yet recorded, so nothing else would stop it.
+                    try:
+                        await self._bounded_terminate(process)
+                    finally:
+                        await self._close_observer(boot.observer)
+                        await self._close_log_target()
+                    raise
                 ready = Failure(
                     ResourceLifecycleError(
                         code="daemon_observer_failed",
