@@ -451,8 +451,12 @@ limits        import 64 MiB of UTF-8 per call; get at most 128 ids per call
   retries failures with a five-second backoff and resumes pending publication
   from cached embeddings, without re-embedding them. A changed revision
   re-embeds only the windows whose text changed; an explicit rebuild re-embeds
-  everything. Both arms scope to the pot inside the index: the pot id is an FTS
-  column matched with the query and a Qdrant tenant payload index. Searches read
+  everything. Both arms scope to the pot inside the index. The first 256 pots
+  each get an FTS table of their own, so BM25 ranks a chunk against its own
+  pot's documents and a search costs what that pot costs; later pots share one
+  table, where the pot id is a column matched with the query. An index written
+  by an earlier version is split this way the first time it is opened. Vectors
+  are scoped by a Qdrant tenant payload index. Searches read
   SQLite on pooled read-only connections and do not wait for imports or the
   vector drain. See the
   [Qdrant setup](../getting-started/installation.md#resource-semantic-search).

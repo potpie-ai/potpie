@@ -14,6 +14,13 @@ uses names both the old and the new code export.
 embedding backlog, then measures search by pot size, under concurrent callers,
 and while a second import and its drain are running.
 
+Every question is cut from one section of one document, so each search also
+reports where that section ranked. A change that makes search faster by
+ranking worse shows up there. Concurrent callers take questions from one
+shared queue, so the mix of pots they finish is the mix they were given, and
+each result is counted by how it was answered: a search that fell back to one
+arm or came back empty is not counted as a hybrid answer.
+
 The drain is time-boxed by ``--drain-seconds``. What it leaves is filled by
 ``fill_directly``, which writes the rows the drain would have written without
 its bookkeeping queries, so the search phases always run on a complete index
@@ -23,6 +30,7 @@ even when a drain is too slow to finish. The report says how much was filled.
 from __future__ import annotations
 
 import argparse
+import collections
 import hashlib
 import json
 import os
@@ -33,6 +41,7 @@ import sys
 import tempfile
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
@@ -65,6 +74,15 @@ _SYLLABLES = [
 
 
 # --- corpus -----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Question:
+    """A query, and the section of the document its words were cut from."""
+
+    query: str
+    doc: str = ""
+    section: str = ""
 
 
 class Corpus:
@@ -195,18 +213,35 @@ class Corpus:
         )
         return {"pot_id": doc["pot"], "manifest": manifest, "chunks": tuple(chunks)}
 
-    def queries(self, pot: int, count: int, *, upto: int) -> list[str]:
-        """Questions answered by documents of ``pot`` among the first ``upto``."""
+    def questions(
+        self, pot: int, count: int, *, upto: int, kind: str = "common"
+    ) -> list[Question]:
+        """Questions answered by documents of ``pot`` among the first ``upto``.
+
+        ``common`` takes four words in a row of twelve, most of them frequent,
+        so a question matches nearly every chunk of its pot. ``rare`` takes the
+        section's two least frequent words, and ``nomatch`` asks for words no
+        document contains.
+        """
         members = np.flatnonzero(self.pot_of[:upto] == pot)
         rng = np.random.default_rng([self.seed, 99, pot])
+        rank = {word: i for i, word in enumerate(self.vocab.tolist())}
         out = []
-        for _ in range(count):
+        for number in range(count):
             doc = self.document(int(rng.choice(members)))
-            body = doc["sections"][int(rng.integers(self.sections))]["chunks"][0]
-            tokens = body.split()
+            section = doc["sections"][int(rng.integers(self.sections))]
+            tokens = section["chunks"][0].split()
             start = int(rng.integers(0, max(1, len(tokens) - 12)))
             picked = sorted(rng.choice(12, size=4, replace=False))
-            out.append("how does " + " ".join(tokens[start + i] for i in picked))
+            if kind == "rare":
+                # The last token may be cut mid-word, so it is not a vocab word.
+                words = sorted(set(tokens[:-1]), key=lambda w: -rank.get(w, -1))[:2]
+            elif kind == "nomatch":
+                words = [f"qxq{number}zz", f"xqx{number}qq"]
+            else:
+                words = [tokens[start + i] for i in picked]
+            source = ("", "") if kind == "nomatch" else (doc["slug"], section["slug"])
+            out.append(Question("how does " + " ".join(words), *source))
         return out
 
 
@@ -434,54 +469,90 @@ def fill_directly(index: Any, embedder: Any) -> dict[str, Any]:
     return {"windows": filled, "seconds": round(time.perf_counter() - started, 1)}
 
 
-def timed_searches(index: Any, pot: str, queries: Sequence[str], limit: int) -> dict:
-    samples, hits, modes = [], 0, set()
-    for query in queries:
+def source_rank(result: Any, question: Question) -> int | None:
+    """Where the section a question was cut from ranks; ``None`` when absent."""
+    for hit in result.hits:
+        if (hit.doc, hit.section) == (question.doc, question.section):
+            return int(hit.rank)
+    return None
+
+
+def timed_searches(
+    index: Any, pot: str, questions: Sequence[Question], limit: int
+) -> dict:
+    samples, hits, ranks = [], 0, []
+    modes: collections.Counter[str] = collections.Counter()
+    for question in questions:
         started = time.perf_counter()
-        result = index.search(pot_id=pot, query=query, limit=limit)
+        result = index.search(pot_id=pot, query=question.query, limit=limit)
         samples.append(time.perf_counter() - started)
         hits += len(result.hits)
-        modes.add(result.match_mode)
-    return {**percentiles(samples), "hits": hits, "modes": sorted(modes)}
+        modes[result.match_mode if result.hits else "empty"] += 1
+        if question.doc:
+            ranks.append(source_rank(result, question))
+    out = {**percentiles(samples), "hits": hits, "modes": dict(modes)}
+    if ranks:
+        found = [rank for rank in ranks if rank is not None]
+        out["source_top1"] = round(sum(r == 1 for r in found) / len(ranks), 3)
+        out["source_top10"] = round(sum(r <= 10 for r in found) / len(ranks), 3)
+        out["source_found"] = round(len(found) / len(ranks), 3)
+        out["source_mrr"] = round(sum(1 / r for r in found) / len(ranks), 3)
+    return out
 
 
 def concurrent_searches(
-    index: Any, workload: Sequence[tuple[str, str]], *, threads: int, seconds: float
+    index: Any,
+    workload: Sequence[tuple[str, str, str]],
+    *,
+    threads: int,
+    seconds: float,
 ) -> dict[str, Any]:
+    """Search ``(pot class, pot, query)`` items from one shared queue.
+
+    A shared queue, not a slice per thread: a thread whose slice happened to
+    hold cheap questions would finish more of them, and the rate would then
+    describe the cheap questions.
+    """
     stop = time.perf_counter() + seconds
-    samples: list[float] = []
+    samples: dict[str, list[float]] = collections.defaultdict(list)
+    modes: collections.Counter[str] = collections.Counter()
     failures: list[str] = []
     lock = threading.Lock()
+    cursor = iter(range(10**12))
 
-    def worker(offset: int) -> None:
-        mine, position = [], offset
+    def worker() -> None:
         while time.perf_counter() < stop:
-            pot, query = workload[position % len(workload)]
-            position += threads
+            with lock:
+                position = next(cursor)
+            name, pot, query = workload[position % len(workload)]
             started = time.perf_counter()
             try:
-                index.search(pot_id=pot, query=query, limit=24)
+                result = index.search(pot_id=pot, query=query, limit=24)
             except Exception as exc:  # noqa: BLE001 - a failed search is a result
                 with lock:
                     failures.append(type(exc).__name__)
                 continue
-            mine.append(time.perf_counter() - started)
-        with lock:
-            samples.extend(mine)
+            elapsed = time.perf_counter() - started
+            with lock:
+                samples[name].append(elapsed)
+                modes[result.match_mode if result.hits else "empty"] += 1
 
     started = time.perf_counter()
-    pool = [threading.Thread(target=worker, args=(i,)) for i in range(threads)]
+    pool = [threading.Thread(target=worker) for _ in range(threads)]
     for thread in pool:
         thread.start()
     for thread in pool:
         thread.join()
     elapsed = time.perf_counter() - started
+    everything = [sample for group in samples.values() for sample in group]
     return {
         "threads": threads,
-        "qps": round(len(samples) / elapsed, 1),
+        "qps": round(len(everything) / elapsed, 1),
         "failed": len(failures),
         "failure_kinds": sorted(set(failures)),
-        **percentiles(samples),
+        "modes": dict(modes),
+        **percentiles(everything),
+        "by_pot": {name: percentiles(group) for name, group in samples.items()},
     }
 
 
@@ -572,7 +643,7 @@ def scale(args: argparse.Namespace) -> dict[str, Any]:
             for name, pot in classes.items()
         }
         queries = {
-            name: corpus.queries(pot, args.queries, upto=args.docs)
+            name: corpus.questions(pot, args.queries, upto=args.docs)
             for name, pot in classes.items()
         }
         index.search(pot_id=corpus.pot_id(classes["small"]), query="warm up", limit=24)
@@ -584,10 +655,21 @@ def scale(args: argparse.Namespace) -> dict[str, Any]:
                     index, corpus.pot_id(pot), queries[name], limit
                 )
                 note(f"search {key}: {out['search'][key]}")
+        for kind in ("rare", "nomatch"):
+            out[f"search_{kind}"] = {
+                name: timed_searches(
+                    index,
+                    corpus.pot_id(pot),
+                    corpus.questions(pot, args.queries, upto=args.docs, kind=kind),
+                    24,
+                )
+                for name, pot in classes.items()
+            }
+            note(f"search {kind}: {out[f'search_{kind}']}")
         workload = [
-            (corpus.pot_id(pot), query)
+            (name, corpus.pot_id(pot), question.query)
             for name, pot in classes.items()
-            for query in queries[name]
+            for question in queries[name]
         ]
         np.random.default_rng(args.seed).shuffle(workload)
         out["concurrency"] = [
@@ -624,6 +706,7 @@ def scale(args: argparse.Namespace) -> dict[str, Any]:
         writer.join()
         mixed["windows_embedded_meanwhile"] = embedder.texts - embedded_before
         drain.stop(timeout=30)
+        mixed["windows_pending_after"] = index.pending_count()
         out["mixed"] = mixed
         note(f"mixed: {mixed}")
         out["rss_end_mb"] = round(rss_mb(), 1)

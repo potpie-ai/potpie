@@ -40,12 +40,16 @@ except ImportError:  # pragma: no cover - POSIX
 
 _CONFIG_FILE = "edge_config.json"
 
-#: Payload fields every query filters on. Without a keyword index Edge reads
+#: Payload fields queries filter on. Without a keyword index Edge reads
 #: each point's payload from disk to test the filter, so a search of a
 #: ten-document pot costs a scan of every pot's vectors: 85 ms against 0.3 ms
 #: on 80,000 points. ``pot_id`` is the tenant key, which also stores a pot's
 #: vectors together.
-_FILTER_FIELDS = ("pot_id", "doc", "namespace")
+_FILTER_FIELDS = ("pot_id", "doc")
+
+#: Indexed by earlier versions, which filtered on it. Nothing does now, and
+#: the index held 93 MB of heap and 93 MB of mapped file per 800,000 points.
+_UNFILTERED_FIELDS = ("namespace",)
 
 
 def _edge() -> Any:
@@ -256,7 +260,7 @@ class QdrantEmbedded:
             request = edge.QueryRequest(
                 limit=limit,
                 offset=offset,
-                query=edge.Query.Nearest([float(v) for v in vector]),
+                query=edge.Query.Nearest(list(map(float, vector))),
                 filter=edge.Filter(
                     must=[
                         edge.FieldCondition(key, match=edge.MatchValue(value))
@@ -270,13 +274,15 @@ class QdrantEmbedded:
                 params=edge.SearchParams(exact=True),
             )
             points = _call(shard.query, request)
-        hits: list[VectorHit] = []
-        for point in points:
-            score = float(point.score)
-            if not math.isfinite(score):
-                raise QdrantError("Qdrant returned an invalid scored point")
-            hits.append({"id": str(point.id), "score": score, "payload": {}})
-        return hits
+        scores = [float(point.score) for point in points]
+        # One infinity or NaN makes the sum non-finite, and cosine scores
+        # cannot overflow it, so this tests every score in one C loop.
+        if not math.isfinite(sum(scores)):
+            raise QdrantError("Qdrant returned an invalid scored point")
+        return [
+            {"id": str(point.id), "score": score, "payload": {}}
+            for point, score in zip(points, scores)
+        ]
 
     def optimize(self) -> None:
         """Vacuum deletions and merge segments in every open shard.
@@ -314,13 +320,20 @@ class QdrantEmbedded:
 
 
 def _index_filter_fields(shard: Any) -> Any:
-    """Add the keyword indexes a shard lacks; shards made before them gain them."""
+    """Give a shard the keyword indexes queries use, and only those.
+
+    A shard made before an index was added gains it, and one made while
+    ``namespace`` was a filter loses that index.
+    """
     edge = _edge()
     indexed = _call(shard.info).payload_schema
     for name in _FILTER_FIELDS:
         if name not in indexed:
             params = edge.KeywordIndexParams(is_tenant=name == "pot_id")
             _call(shard.update, edge.UpdateOperation.create_field_index(name, params))
+    for name in _UNFILTERED_FIELDS:
+        if name in indexed:
+            _call(shard.update, edge.UpdateOperation.delete_field_index(name))
     return shard
 
 

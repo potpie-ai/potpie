@@ -32,13 +32,14 @@ the weakest embedding one.
 
 from __future__ import annotations
 
+import functools
+import json
 import logging
 import os
 import re
 import sqlite3
 import threading
 import time
-from bisect import bisect_left
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -132,9 +133,10 @@ def _plan_operator(detail: str) -> str:
 # column values — which ``_delete_document_rows`` does, because it has read them
 # already.
 #
-# ``pot_id`` is indexed so a search can AND the pot into the MATCH expression.
-# Without it FTS5 walks every pot's matches and the pot filter runs once per
-# match against ``chunks``, so a ten-document pot pays for the whole corpus.
+# This is the shared table, for the pots without a postings table of their own
+# (see ``MAX_POT_POSTINGS_TABLES``). ``pot_id`` is indexed so a search can AND
+# the pot into the MATCH expression. Without it FTS5 walks every pot's matches
+# and the pot filter runs once per match against ``chunks``.
 _FTS_TABLE = """
     CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
         text,
@@ -146,6 +148,65 @@ _FTS_TABLE = """
         tokenize="unicode61 tokenchars '_'"
     )
     """
+
+#: How many pots get a postings table of their own; the rest share
+#: ``chunks_fts``.
+#:
+#: In a shared table a search pays for every pot. FTS5 merges the postings of
+#: each prefix term across the whole table, and ``bm25()`` walks each term's
+#: full posting list to count the rows containing it, before either is
+#: narrowed to the pot. At 200,000 chunks that is 32 ms for a pot of 192 chunks,
+#: against 0.5 ms in a table holding only that pot. A pot's own table also
+#: ranks with the pot's own statistics: how rare a term is among the documents
+#: being searched, not among every tenant's.
+#:
+#: The number is capped because SQLite reads every table's definition when a
+#: connection opens or sees a schema change, and that cost grows with the
+#: square of the number of FTS5 tables: 4 ms at 256, 37 ms at 1,000, 1.3 s at
+#: 4,000. An empty table is 17 KB.
+MAX_POT_POSTINGS_TABLES = 256
+
+#: The value of ``meta.postings`` once postings are split by pot.
+_POSTINGS_LAYOUT = "per-pot-1"
+
+_POT_FTS_TABLE = """
+    CREATE VIRTUAL TABLE {table} USING fts5(
+        text,
+        label,
+        section_title,
+        content='chunks',
+        content_rowid='id',
+        tokenize="unicode61 tokenchars '_'"
+    )
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class _Postings:
+    """The FTS5 table holding a pot's postings."""
+
+    table: str
+    dedicated: bool
+    """Whether the table holds this pot alone, so its rows need no pot filter."""
+
+    @property
+    def columns(self) -> str:
+        shared = "" if self.dedicated else ", pot_id"
+        return f"rowid, text, label, section_title{shared}"
+
+    @property
+    def weights(self) -> tuple[float, ...]:
+        if self.dedicated:
+            return BM25_COLUMN_WEIGHTS
+        return (*BM25_COLUMN_WEIGHTS, _POT_COLUMN_WEIGHT)
+
+
+_SHARED_POSTINGS = _Postings("chunks_fts", dedicated=False)
+
+
+def _pot_postings(key: int) -> _Postings:
+    return _Postings(f"chunks_fts_p{int(key)}", dedicated=True)
+
 
 #: Windows of a chunk (embedded in slices) versus a section's agent-authored
 #: summary (embedded whole). Sections give paraphrase recall at ~25x fewer
@@ -209,6 +270,13 @@ _SCHEMA = (
     "CREATE UNIQUE INDEX IF NOT EXISTS chunks_resource ON chunks(pot_id, resource_id)",
     "CREATE INDEX IF NOT EXISTS chunks_doc ON chunks(pot_id, doc)",
     _FTS_TABLE,
+    # The pots with a postings table of their own, ``chunks_fts_p<key>``.
+    """
+    CREATE TABLE IF NOT EXISTS fts_pots(
+        key    INTEGER PRIMARY KEY,
+        pot_id TEXT    NOT NULL UNIQUE
+    )
+    """,
     """
     CREATE TABLE IF NOT EXISTS windows(
         id         INTEGER PRIMARY KEY,
@@ -239,6 +307,10 @@ _SCHEMA = (
 )
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+_TOKEN_BYTES_RE = re.compile(rb"[A-Za-z0-9_]+")
+_TOKEN_BYTES = frozenset(
+    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+)
 
 #: Idle read connections kept for reuse. More concurrent searches than this
 #: still run; their connections are closed instead of pooled.
@@ -342,27 +414,34 @@ def term_coverage(text: str, terms: Sequence[str]) -> float | None:
     """
     if not terms:
         return None
-    present = {token.lower() for token in _TOKEN_RE.findall(text or "")}
-    ordered: list[str] = []
-    covered = 0
-    for term in terms:
-        term = term.lower()
-        if term in present:
-            covered += 1
-            continue
-        if len(term) < _PREFIX_MIN_CHARS:
-            continue
-        # A chunk token that is a prefix of the term: one set probe per length.
-        if any(term[:size] in present for size in range(_PREFIX_MIN_CHARS, len(term))):
-            covered += 1
-            continue
-        # The term as a prefix of a chunk token: its first sorted successor.
-        if not ordered:
-            ordered = sorted(present)
-        position = bisect_left(ordered, term)
-        if position < len(ordered) and ordered[position].startswith(term):
-            covered += 1
-    return covered / len(terms)
+    # Tokens are ASCII, and lowercasing bytes changes only ASCII letters, so
+    # the tokens of this UTF-8 are the lowercased tokens of the text.
+    data = (text or "").encode("utf-8", "surrogatepass").lower()
+    return sum(_covers(data, term.lower()) for term in terms) / len(terms)
+
+
+def _covers(data: bytes, term: str) -> bool:
+    """Whether a token of ``data`` matches ``term``; see :func:`term_coverage`.
+
+    Looks only at the tokens that start like the term. Tokenizing the whole
+    chunk for every hit was a fifth of a search of a small pot.
+    """
+    prefixes = len(term) >= _PREFIX_MIN_CHARS
+    wanted = term.encode("utf-8", "surrogatepass")
+    start = term[:_PREFIX_MIN_CHARS].encode("utf-8", "surrogatepass")
+    position = data.find(start) if start else -1
+    while position >= 0:
+        if not (position and data[position - 1] in _TOKEN_BYTES):
+            token = _TOKEN_BYTES_RE.match(data, position)
+            found = token.group() if token else b""
+            if found == wanted:
+                return True
+            if prefixes and found.startswith(wanted):
+                return True
+            if len(found) >= _PREFIX_MIN_CHARS and wanted.startswith(found):
+                return True
+        position = data.find(start, position + 1)
+    return False
 
 
 def fts_match_expression(query: str) -> str | None:
@@ -549,7 +628,7 @@ class SqliteFtsResourceIndex:
                 for statement in _SCHEMA:
                     conn.execute(statement)
                 conn.commit()
-                _add_pot_to_postings(conn)
+                _partition_postings(conn)
             except sqlite3.OperationalError:
                 conn.close()
                 raise
@@ -779,6 +858,9 @@ class SqliteFtsResourceIndex:
                     if current is not None and not force
                     else {}
                 )
+                # Chosen before the old rows go: a pot keeps the table its
+                # rows are already in.
+                postings = _postings_for_write(conn, pot_id)
                 removed = self._delete_document_rows(conn, pot_id=pot_id, doc=doc)
                 first_window = 1 + int(
                     conn.execute("SELECT COALESCE(MAX(id),0) FROM windows").fetchone()[
@@ -806,16 +888,18 @@ class SqliteFtsResourceIndex:
                         ),
                     )
                     chunk_id = int(cursor.lastrowid or 0)
+                    posting = (
+                        chunk_id,
+                        chunk.text,
+                        labels.get((chunk.section, chunk.seq), ""),
+                        titles.get(chunk.section, ""),
+                    )
+                    if not postings.dedicated:
+                        posting += (pot_id,)
                     conn.execute(
-                        "INSERT INTO chunks_fts(rowid, text, label, section_title, "
-                        "pot_id) VALUES(?,?,?,?,?)",
-                        (
-                            chunk_id,
-                            chunk.text,
-                            labels.get((chunk.section, chunk.seq), ""),
-                            titles.get(chunk.section, ""),
-                            pot_id,
-                        ),
+                        f"INSERT INTO {postings.table}({postings.columns}) "
+                        f"VALUES({','.join('?' * len(posting))})",
+                        posting,
                     )
                     first_chunk_of_section.setdefault(chunk.section, chunk_id)
                     windows_written += self._write_chunk_windows(
@@ -1006,11 +1090,13 @@ class SqliteFtsResourceIndex:
             (pot_id, doc),
         ).fetchall()
         if rows:
+            postings = _postings_of(conn, pot_id)
+            scope = () if postings.dedicated else (pot_id,)
             conn.executemany(
-                "INSERT INTO chunks_fts(chunks_fts, rowid, text, label, "
-                "section_title, pot_id) VALUES('delete', ?, ?, ?, ?, ?)",
+                f"INSERT INTO {postings.table}({postings.table}, {postings.columns}) "
+                f"VALUES('delete'{', ?' * (4 + len(scope))})",
                 [
-                    (r["id"], r["text"], r["label"], r["section_title"], pot_id)
+                    (r["id"], r["text"], r["label"], r["section_title"], *scope)
                     for r in rows
                 ],
             )
@@ -1061,6 +1147,13 @@ class SqliteFtsResourceIndex:
                 removed = 0
                 for doc in dict.fromkeys([*docs, *orphans]):
                     removed += self._delete_document_rows(conn, pot_id=pot_id, doc=doc)
+                # An emptied pot gives its table back, so pots that come and
+                # go do not use up the tables. A pot that still has rows never
+                # changes tables.
+                postings = _postings_of(conn, pot_id)
+                if postings.dedicated:
+                    conn.execute(f"DROP TABLE {postings.table}")
+                    conn.execute("DELETE FROM fts_pots WHERE pot_id=?", (pot_id,))
                 conn.commit()
             except BaseException:
                 conn.rollback()
@@ -1077,11 +1170,35 @@ class SqliteFtsResourceIndex:
         params: Sequence[Any],
         *,
         template: str | None = None,
-    ) -> list[sqlite3.Row]:
+        columns: Sequence[str] = (),
+    ) -> list[Any]:
+        """Run a search statement; each row reads by column name.
+
+        A statement that returns many rows names its ``columns`` and gets them
+        back as dicts, fetched as one row. ``sqlite3`` releases the GIL for
+        every row it steps to, and takes it back from whichever thread got it
+        meanwhile, so eight callers fetching a few hundred rows each finished
+        fewer searches a second than one caller did: 92 against 175 on 10,000
+        documents. Packed, the same eight finish 285.
+        """
+        packed = bool(columns) and _packs_rows()
+        if packed:
+            names = ",".join(f"c{number}" for number in range(len(columns)))
+            # Materialized, so an FTS5 function such as snippet() runs on its
+            # own table's rows and not inside the aggregate, where it fails.
+            # The rows come back in no promised order.
+            sql = (
+                f"WITH packed({names}) AS MATERIALIZED ({sql}) "
+                f"SELECT json_group_array(json_array({names})) FROM packed"
+            )
         with statement(
             "sqlite", operation, template or sql, bind_count=len(params)
         ) as span:
-            rows = conn.execute(sql, params).fetchall()
+            rows: list[Any] = conn.execute(sql, params).fetchall()
+            if packed:
+                rows = json.loads(rows[0][0])
+            if columns:
+                rows = [dict(zip(columns, row, strict=True)) for row in rows]
             if span:
                 span.set_attribute("rows_returned", len(rows))
                 defer_plan("estimated", lambda: self._explain(conn, sql, params))
@@ -1134,8 +1251,9 @@ class SqliteFtsResourceIndex:
         doc: str | None,
     ) -> IndexSearchResult:
         pool = max(limit * ARM_CANDIDATE_MULTIPLIER, ARM_CANDIDATE_MINIMUM)
+        postings = self._postings(conn, pot_id)
         lexical = self._lexical_arm(
-            conn, pot_id=pot_id, query=query, limit=pool, doc=doc
+            conn, pot_id=pot_id, query=query, limit=pool, doc=doc, postings=postings
         )
         semantic = (
             self._semantic_arm(conn, pot_id=pot_id, query=query, limit=pool, doc=doc)
@@ -1165,6 +1283,7 @@ class SqliteFtsResourceIndex:
                 pot_id,
                 query,
                 [row_id for row_id, _ in ordered if row_id in lexical],
+                postings,
             ),
         }
         semantic = {
@@ -1226,6 +1345,13 @@ class SqliteFtsResourceIndex:
             return MATCH_MODE_LEXICAL
         return caps.match_mode()
 
+    def _postings(self, conn: sqlite3.Connection, pot_id: str) -> _Postings:
+        """Which table holds the pot's postings, as this snapshot sees it."""
+        rows = self._search_rows(
+            conn, "postings", "SELECT key FROM fts_pots WHERE pot_id = ?", (pot_id,)
+        )
+        return _pot_postings(rows[0]["key"]) if rows else _SHARED_POSTINGS
+
     def _lexical_arm(
         self,
         conn: sqlite3.Connection,
@@ -1234,35 +1360,51 @@ class SqliteFtsResourceIndex:
         query: str,
         limit: int,
         doc: str | None,
+        postings: _Postings | None = None,
     ) -> dict[int, ArmMatch]:
         """BM25 over chunk text, in rank order. Insertion order *is* the rank.
 
         Snippets are left empty here; :meth:`_lexical_snippets` fills them for
         the hits that survive fusion.
         """
-        expression = _pot_match_expression(pot_id, query)
+        postings = postings or self._postings(conn, pot_id)
+        expression = _match_expression(postings, pot_id, query)
         if expression is None:
             return {}
-        sql = (
-            "SELECT c.id AS id, bm25(chunks_fts, ?, ?, ?, ?) AS relevance "
-            "FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid "
-            "WHERE chunks_fts MATCH ? AND c.pot_id = ?"
+        table = postings.table
+        score = f"bm25({table}, {', '.join('?' * len(postings.weights))})"
+        # Every row is tested against ``chunks.pot_id`` before the LIMIT. In
+        # the shared table the pot phrase also matches a longer pot id that
+        # starts with the same tokens, and those rows must not use up the limit.
+        checked = (
+            f"SELECT c.id AS id, {score} AS relevance "
+            f"FROM {table} JOIN chunks c ON c.id = {table}.rowid "
+            f"WHERE {table} MATCH ? AND c.pot_id = ?"
         )
         # Parameters bind in the order they appear in the statement text, so the
         # column weights lead and the ordering runs off the alias.
-        params: list[Any] = [
-            *BM25_COLUMN_WEIGHTS,
-            _POT_COLUMN_WEIGHT,
-            expression,
-            pot_id,
-        ]
+        params: list[Any] = [*postings.weights, expression, pot_id]
         if doc:
-            sql += " AND c.doc = ?"
+            checked += " AND c.doc = ?"
             params.append(doc)
-        sql += " ORDER BY relevance LIMIT ?"
+        # The chunk id breaks ties, so equal scores rank the same on every run.
+        checked = _RANKED.format(rows=checked + " ORDER BY relevance, c.id LIMIT ?")
         params.append(limit)
         try:
-            rows = self._search_rows(conn, "bm25", sql, params)
+            if postings.dedicated and not doc:
+                ranked = self._ranked_then_checked(
+                    conn, postings, score, expression, pot_id, limit
+                )
+                if ranked is not None:
+                    return ranked
+            rows = self._search_rows(
+                conn,
+                "bm25",
+                checked,
+                params,
+                template=_template(checked, postings),
+                columns=("id", "position"),
+            )
         except sqlite3.OperationalError as exc:
             # A malformed MATCH is a defect in :func:`fts_match_expression`,
             # not the caller's problem, and a search that raises would fail
@@ -1270,21 +1412,68 @@ class SqliteFtsResourceIndex:
             annotate(fallback_reason="fts_error")
             logger.warning("resource index lexical arm failed: %s", exc)
             return {}
-        return {int(row["id"]): ArmMatch(snippet="") for row in rows}
+        return _in_rank_order(rows)
+
+    def _ranked_then_checked(
+        self,
+        conn: sqlite3.Connection,
+        postings: _Postings,
+        score: str,
+        expression: str,
+        pot_id: str,
+        limit: int,
+    ) -> dict[int, ArmMatch] | None:
+        """Rank a pot's own table, then test only the ranked rows' pot.
+
+        A table of one pot holds no other pot's rows, so the pot test almost
+        never rejects, and running it per matching row cost 17 of 44 ms in a
+        pot of 34,000 chunks. It still runs on what is returned: it is the
+        isolation check, and a posting left behind by a failed delete could
+        name a chunk id another pot has since reused. ``None`` when a ranked
+        row fails it, so the caller ranks again with the test on every row.
+        """
+        table = postings.table
+        sql = (
+            "SELECT r.id AS id, r.position AS position, c.pot_id AS pot_id FROM ("
+            + _RANKED.format(
+                rows=f"SELECT rowid AS id, {score} AS relevance FROM {table} "
+                f"WHERE {table} MATCH ? ORDER BY relevance, rowid LIMIT ?"
+            )
+            + ") r LEFT JOIN chunks c ON c.id = r.id"
+        )
+        rows = self._search_rows(
+            conn,
+            "bm25",
+            sql,
+            [*postings.weights, expression, limit],
+            template=_template(sql, postings),
+            columns=("id", "position", "pot_id"),
+        )
+        if any(row["pot_id"] != pot_id for row in rows):
+            annotate(fallback_reason="stale_postings")
+            return None
+        return _in_rank_order(rows)
 
     def _lexical_snippets(
-        self, conn: sqlite3.Connection, pot_id: str, query: str, ids: Sequence[int]
+        self,
+        conn: sqlite3.Connection,
+        pot_id: str,
+        query: str,
+        ids: Sequence[int],
+        postings: _Postings | None = None,
     ) -> dict[int, ArmMatch]:
         """The passage around the query's terms, for each of ``ids``."""
-        expression = _pot_match_expression(pot_id, query)
+        postings = postings or self._postings(conn, pot_id)
+        expression = _match_expression(postings, pot_id, query)
         if expression is None or not ids:
             return {}
+        table = postings.table
         # The unary plus matters: a bare ``rowid IN`` makes FTS5 restart the
         # whole MATCH once per id, 18 ms for 14 hits against 1.7 ms for one
         # pass over the pot's matches.
         template = (
-            "SELECT rowid AS id, snippet(chunks_fts, 0, '', '', '…', 16) AS snip "
-            "FROM chunks_fts WHERE chunks_fts MATCH ? AND +rowid IN ({ids})"
+            f"SELECT rowid AS id, snippet({table}, 0, '', '', '…', 16) AS snip "
+            f"FROM {table} WHERE {table} MATCH ? AND +rowid IN ({{ids}})"
         )
         try:
             rows = self._search_rows(
@@ -1292,7 +1481,8 @@ class SqliteFtsResourceIndex:
                 "snippets",
                 template.format(ids=",".join("?" * len(ids))),
                 [expression, *ids],
-                template=template,
+                template=_template(template, postings),
+                columns=("id", "snip"),
             )
         except sqlite3.OperationalError as exc:
             logger.warning("resource index snippets failed: %s", exc)
@@ -1336,10 +1526,20 @@ class SqliteFtsResourceIndex:
             return ()
         ids = [row_id for row_id, _ in ordered]
         placeholders = ",".join("?" * len(ids))
-        template = (
-            "SELECT id, doc, section, seq, resource_id, section_title, label, "
-            "text, chars, revision, source_ref FROM chunks WHERE id IN ({ids})"
+        columns = (
+            "id",
+            "doc",
+            "section",
+            "seq",
+            "resource_id",
+            "section_title",
+            "label",
+            "text",
+            "chars",
+            "revision",
+            "source_ref",
         )
+        template = f"SELECT {', '.join(columns)} FROM chunks WHERE id IN ({{ids}})"
         rows = {
             int(row["id"]): row
             for row in self._search_rows(
@@ -1348,6 +1548,7 @@ class SqliteFtsResourceIndex:
                 template.format(ids=placeholders),
                 ids,
                 template=template,
+                columns=columns,
             )
         }
         hits: list[ChunkHit] = []
@@ -1473,11 +1674,17 @@ class SqliteFtsResourceIndex:
         The repair for the one way external content can drift: a ``'delete'``
         whose column values did not match the originals leaves postings behind.
         Cheap, and the reason ``resource index rebuild`` can promise identical
-        results rather than merely fresh ones."""
+        results rather than merely fresh ones. Every pot stays in the table it
+        is in."""
         conn = self._connect()
         with self._lock:
-            conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
-            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                _fill_postings(conn)
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
 
     def documents(self, *, pot_id: str) -> tuple[str, ...]:
         """Which documents this index holds for a pot, for ``rebuild``."""
@@ -1496,25 +1703,150 @@ class SqliteFtsResourceIndex:
 # --- helpers ----------------------------------------------------------------
 
 
-def _add_pot_to_postings(conn: sqlite3.Connection) -> None:
-    """Rebuild postings written before ``pot_id`` was an FTS column.
+@functools.cache
+def _packs_rows() -> bool:
+    """Whether this SQLite can return a statement's rows as one JSON row.
 
-    The index is derived, so there is nothing to migrate: the table is dropped
-    and ``'rebuild'`` re-reads every chunk from ``chunks``.
+    It needs the JSON functions, built in since 3.38, and ``MATERIALIZED``,
+    from 3.35. Without them rows are fetched one at a time.
     """
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(chunks_fts)")}
-    if "pot_id" in columns:
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute(
+            "WITH packed(c0) AS MATERIALIZED (SELECT 1) "
+            "SELECT json_group_array(json_array(c0)) FROM packed"
+        ).fetchall()
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+    return True
+
+
+def _postings_of(conn: sqlite3.Connection, pot_id: str) -> _Postings:
+    row = conn.execute("SELECT key FROM fts_pots WHERE pot_id=?", (pot_id,)).fetchone()
+    return _SHARED_POSTINGS if row is None else _pot_postings(row[0])
+
+
+def _postings_for_write(conn: sqlite3.Connection, pot_id: str) -> _Postings:
+    """The table a pot's new postings go to, giving a new pot its own.
+
+    Call inside the write transaction. A pot that already has rows in the
+    shared table stays there: moving it would mean two tables to delete from.
+    """
+    postings = _postings_of(conn, pot_id)
+    if postings.dedicated:
+        return postings
+    if conn.execute(
+        "SELECT EXISTS(SELECT 1 FROM chunks WHERE pot_id=?)", (pot_id,)
+    ).fetchone()[0]:
+        return postings
+    return _dedicate_postings(conn, pot_id) or postings
+
+
+def _dedicate_postings(conn: sqlite3.Connection, pot_id: str) -> _Postings | None:
+    """Give a pot an empty postings table of its own, unless none are left."""
+    taken = conn.execute("SELECT COUNT(*) FROM fts_pots").fetchone()[0]
+    if taken >= MAX_POT_POSTINGS_TABLES:
+        return None
+    key = conn.execute("INSERT INTO fts_pots(pot_id) VALUES(?)", (pot_id,)).lastrowid
+    postings = _pot_postings(int(key or 0))
+    conn.execute(_POT_FTS_TABLE.format(table=postings.table))
+    return postings
+
+
+def _fill_postings(conn: sqlite3.Connection) -> None:
+    """Rewrite every postings table from ``chunks``, each with its own pots.
+
+    Not FTS5's ``'rebuild'``: that reads the whole content table, so it would
+    put every pot's chunks into every table.
+    """
+    select = "SELECT id, text, label, section_title{pot} FROM chunks WHERE pot_id "
+    tables = [
+        (_pot_postings(key), "=?", (pot_id,))
+        for key, pot_id in conn.execute("SELECT key, pot_id FROM fts_pots").fetchall()
+    ]
+    tables.append((_SHARED_POSTINGS, "NOT IN (SELECT pot_id FROM fts_pots)", ()))
+    for postings, pots, params in tables:
+        table = postings.table
+        conn.execute(f"INSERT INTO {table}({table}) VALUES('delete-all')")
+        conn.execute(
+            # In id order: FTS5 flushes its pending postings to disk whenever
+            # a row arrives with a lower rowid than the one before it.
+            f"INSERT INTO {table}({postings.columns}) "
+            + select.format(pot="" if postings.dedicated else ", pot_id")
+            + pots
+            + " ORDER BY id",
+            params,
+        )
+
+
+def _partition_postings(conn: sqlite3.Connection) -> None:
+    """Split postings written by an earlier version into one table per pot.
+
+    The index is derived, so there is nothing to migrate: the shared table is
+    dropped and every table is filled again from ``chunks``. The largest pots
+    get the tables, because each one that leaves the shared table also makes
+    every search of the pots left in it cheaper.
+    """
+    layout = "SELECT value FROM meta WHERE key='postings'"
+    if (conn.execute(layout).fetchone() or (None,))[0] == _POSTINGS_LAYOUT:
         return
-    logger.info("resource index: rebuilding postings with the pot column")
     conn.execute("BEGIN IMMEDIATE")
     try:
-        conn.execute("DROP TABLE chunks_fts")
-        conn.execute(_FTS_TABLE)
-        conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
+        # Another process may have done this while we waited for the lock.
+        if (conn.execute(layout).fetchone() or (None,))[0] != _POSTINGS_LAYOUT:
+            pots = conn.execute(
+                "SELECT pot_id FROM chunks GROUP BY pot_id "
+                "ORDER BY COUNT(*) DESC, pot_id LIMIT ?",
+                (MAX_POT_POSTINGS_TABLES,),
+            ).fetchall()
+            if pots:
+                logger.info("resource index: rebuilding postings, one table per pot")
+            # Also for an index with no chunks yet: its shared table may lack
+            # the pot column.
+            conn.execute("DROP TABLE chunks_fts")
+            conn.execute(_FTS_TABLE)
+            for (pot_id,) in pots:
+                _dedicate_postings(conn, pot_id)
+            _fill_postings(conn)
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES('postings', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (_POSTINGS_LAYOUT,),
+            )
         conn.commit()
     except BaseException:
         conn.rollback()
         raise
+
+
+#: Numbers the rows of ``{rows}``, which must be sorted by ``relevance, id``
+#: and select both. A search reads its rows packed into one, and SQLite
+#: promises no order for those, so each ranked row carries its position.
+_RANKED = (
+    "SELECT id, row_number() OVER (ORDER BY relevance, id) AS position FROM ({rows})"
+)
+
+
+def _in_rank_order(rows: list[Any]) -> dict[int, ArmMatch]:
+    """The lexical arm's result for ranked rows: insertion order is the rank."""
+    rows.sort(key=lambda row: row["position"])
+    return {int(row["id"]): ArmMatch(snippet="") for row in rows}
+
+
+def _match_expression(postings: _Postings, pot_id: str, query: str) -> str | None:
+    """The MATCH expression for a pot's postings table."""
+    if postings.dedicated:
+        return fts_match_expression(query)
+    return _pot_match_expression(pot_id, query)
+
+
+def _template(sql: str, postings: _Postings) -> str:
+    """``sql`` as a search profile shows it: no pot's table name."""
+    if postings.dedicated:
+        return sql.replace(postings.table, "chunks_fts_p{pot}")
+    return sql
 
 
 def replica_identity() -> str:

@@ -274,24 +274,25 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             annotate(fallback_reason="embedding_error")
             self._failed(QdrantError("resource query embedding failed"))
             return {}
-        match = {"namespace": self._namespace, "pot_id": pot_id}
+        # The collection is named after this index's namespace and holds no
+        # other's points, so the namespace is not a filter. As one, the store
+        # tested it on every point of the pot: 15 of the 40 ms a pot of
+        # 138,000 points took.
+        match = {"pot_id": pot_id}
         if doc:
             match["doc"] = doc
-        # Every point we ever sent remains represented by current state or a
-        # retained tombstone, including acknowledged deletes. This gives pagination a
-        # finite upper bound without letting stale top hits hide live matches.
-        max_points = self._search_rows(
-            conn,
-            "point_count",
-            "SELECT (SELECT COUNT(*) FROM qdrant_points WHERE collection=? AND pot_id=?)"
-            "+(SELECT COUNT(*) FROM qdrant_deletes WHERE collection=? AND pot_id=?)",
-            (self.collection, pot_id, self.collection, pot_id),
-        )[0][0]
         best: dict[int, ArmMatch] = {}
         page_size = max(64, limit * 4)
         offset = 0
+        bound: int | None = None
         try:
-            while offset < max_points and len(best) < limit:
+            while len(best) < limit:
+                # Only a page after the first needs to know where paging ends,
+                # and counting a pot of 138,000 points took 9.5 ms a search.
+                if offset and bound is None:
+                    bound = self._point_bound(conn, pot_id)
+                if bound is not None and offset >= bound:
+                    break
                 with statement(
                     "qdrant",
                     "vector_page",
@@ -307,29 +308,37 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                         span.set_attribute("rows_returned", len(hits))
                 if not hits:
                     break
-                live = self._resolve_points(
-                    conn, pot_id, [str(hit["id"]) for hit in hits]
-                )
-                for hit in hits:
-                    row = live.get(str(hit["id"]))
-                    if row is None:
-                        # A timed-out upsert may complete after a deletion ACK.
-                        # Retained identities keep paging complete and let a
-                        # later sighting durably request another delete.
-                        self._stale_point_ids.add(str(hit["id"]))
-                        continue
-                    if doc and row["doc"] != doc:
-                        continue
-                    chunk_id = int(row["chunk_id"])
-                    if chunk_id in best:
-                        continue
-                    best[chunk_id] = ArmMatch(
-                        snippet="",
-                        similarity=max(0.0, min(1.0, float(hit["score"]))),
-                        window=int(row["window_id"]),
-                    )
+                # Resolved a slice at a time: the page is four times the
+                # limit because several windows of a chunk can rank together,
+                # and when they do not, its first slices already hold enough.
+                for start in range(0, len(hits), limit):
                     if len(best) >= limit:
                         break
+                    nearest = hits[start : start + limit]
+                    live = self._resolve_points(
+                        conn, pot_id, [str(hit["id"]) for hit in nearest]
+                    )
+                    for hit in nearest:
+                        row = live.get(str(hit["id"]))
+                        if row is None:
+                            # A timed-out upsert may complete after a deletion
+                            # ACK. Retained identities keep paging complete and
+                            # let a later sighting durably request another
+                            # delete.
+                            self._stale_point_ids.add(str(hit["id"]))
+                            continue
+                        if doc and row["doc"] != doc:
+                            continue
+                        chunk_id = int(row["chunk_id"])
+                        if chunk_id in best:
+                            continue
+                        best[chunk_id] = ArmMatch(
+                            snippet="",
+                            similarity=max(0.0, min(1.0, float(hit["score"]))),
+                            window=int(row["window_id"]),
+                        )
+                        if len(best) >= limit:
+                            break
                 offset += len(hits)
                 if len(hits) < page_size:
                     break
@@ -339,9 +348,25 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             return {}
         return best
 
+    def _point_bound(self, conn: sqlite3.Connection, pot_id: str) -> int:
+        """How many points the store can hold for a pot, live or stale.
+
+        Every point we ever sent remains represented by current state or a
+        retained tombstone, including acknowledged deletes. This gives
+        pagination a finite upper bound without letting stale top hits hide
+        live matches.
+        """
+        return self._search_rows(
+            conn,
+            "point_count",
+            "SELECT (SELECT COUNT(*) FROM qdrant_points WHERE collection=? AND pot_id=?)"
+            "+(SELECT COUNT(*) FROM qdrant_deletes WHERE collection=? AND pot_id=?)",
+            (self.collection, pot_id, self.collection, pot_id),
+        )[0][0]
+
     def _resolve_points(
         self, conn: sqlite3.Connection, pot_id: str, point_ids: Sequence[str]
-    ) -> dict[str, sqlite3.Row]:
+    ) -> dict[str, Mapping[str, Any]]:
         """The live window behind each point id; a stale id has no entry.
 
         One statement per page of hits instead of one per hit.
@@ -356,7 +381,7 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             "AND p.embedding=w.embedding AND w.pot_id=? "
             "AND w.embedder=? AND w.dimensions=?"
         )
-        live: dict[str, sqlite3.Row] = {}
+        live: dict[str, Mapping[str, Any]] = {}
         for start in range(0, len(point_ids), _RESOLVE_BATCH):
             batch = point_ids[start : start + _RESOLVE_BATCH]
             rows = self._search_rows(
@@ -365,6 +390,7 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                 template.format(ids=",".join("?" * len(batch))),
                 (*batch, self.collection, pot_id, *self._embedder_identity()),
                 template=template,
+                columns=("point_id", "window_id", "chunk_id", "doc"),
             )
             live.update((str(row["point_id"]), row) for row in rows)
         return live
@@ -394,6 +420,7 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             template.format(ids=",".join("?" * len(windows))),
             list(windows),
             template=template,
+            columns=("id", "kind", "start", "length", "text", "body"),
         )
         quoted: dict[int, ArmMatch] = {}
         for row in rows:

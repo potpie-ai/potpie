@@ -12,7 +12,10 @@ from unittest.mock import Mock
 
 import pytest
 
-from potpie_context_engine.adapters.outbound.resources.index import qdrant_sync
+from potpie_context_engine.adapters.outbound.resources.index import (
+    qdrant_sync,
+    sqlite_fts,
+)
 from potpie_context_engine.adapters.outbound.resources.index.qdrant_embedded import (
     QdrantEmbedded,
 )
@@ -443,11 +446,8 @@ def test_filters_and_namespaces_isolate_pots_documents_and_databases(tmp_path):
     result = index.search(pot_id="p", doc="first", query="quota")
     assert result.semantic_candidates == 3
     assert {h.doc for h in result.hits} == {"first"}
-    assert remote.queries[-1][0] == {
-        "namespace": index._namespace,
-        "pot_id": "p",
-        "doc": "first",
-    }
+    # A database's collection is its own, so the namespace is not a filter.
+    assert remote.queries[-1][0] == {"pot_id": "p", "doc": "first"}
     other = make_index(tmp_path / "two", remote)
     import_doc(other)
     other.drain()
@@ -1140,16 +1140,29 @@ def test_search_does_not_wait_for_a_writer_in_the_same_process(tmp_path):
         writer.join(timeout=5)
 
 
-def test_an_index_written_before_pot_scoped_postings_is_upgraded_on_open(tmp_path):
+def pot_postings(conn, pot):
+    """The name of the postings table a pot has to itself."""
+    (key,) = conn.execute("SELECT key FROM fts_pots WHERE pot_id=?", (pot,)).fetchone()
+    return f"chunks_fts_p{key}"
+
+
+@pytest.mark.parametrize("pot_column", [False, True])
+def test_an_index_with_one_postings_table_is_split_by_pot_on_open(tmp_path, pot_column):
     index = make_index(tmp_path)
     import_doc(index, pot="p", doc="guide")
     import_doc(index, pot="other", doc="theirs")
     conn = index._connect()
-    # The postings table as earlier versions created it: no pot column.
+    # The postings as earlier versions wrote them: every pot in one table,
+    # with or without a pot column.
+    for pot in ("p", "other"):
+        conn.execute(f"DROP TABLE {pot_postings(conn, pot)}")
+    conn.execute("DELETE FROM fts_pots")
+    conn.execute("DELETE FROM meta WHERE key='postings'")
     conn.execute("DROP TABLE chunks_fts")
     conn.execute(
         "CREATE VIRTUAL TABLE chunks_fts USING fts5(text, label, section_title, "
-        "content='chunks', content_rowid='id', tokenize=\"unicode61 tokenchars '_'\")"
+        + ("pot_id, " if pot_column else "")
+        + "content='chunks', content_rowid='id', tokenize=\"unicode61 tokenchars '_'\")"
     )
     conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
     conn.commit()
@@ -1159,6 +1172,145 @@ def test_an_index_written_before_pot_scoped_postings_is_upgraded_on_open(tmp_pat
     result = upgraded.search(pot_id="p", query="ERR_QUOTA_EXCEEDED")
     assert [hit.doc for hit in result.hits] == ["guide"]
     assert "ERR_QUOTA_EXCEEDED" in result.hits[0].snippet
+    # Each pot's table holds that pot's three chunks and no other's.
+    conn = upgraded._connect()
+    for pot in ("p", "other"):
+        table = pot_postings(conn, pot)
+        assert conn.execute(f"SELECT COUNT(*) FROM {table}_docsize").fetchone()[0] == 3
     # Replacing a document retires its upgraded postings cleanly.
     import_doc(upgraded, pot="p", doc="guide", text="nothing about limits here")
     assert not upgraded.search(pot_id="p", query="ERR_QUOTA_EXCEEDED").hits
+
+
+def test_pots_sharing_a_postings_table_are_isolated_and_stay_in_it(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(sqlite_fts, "MAX_POT_POSTINGS_TABLES", 1)
+    index = make_index(tmp_path)
+    import_doc(index, pot="first", doc="takes-the-table")
+    # "team blue" starts with the tokens of "team", so the pot phrase of a
+    # search in "team" matches its rows too, and they score higher.
+    import_doc(index, pot="team", doc="ours", text="the zebra alarm rings at noon")
+    for number in range(20):
+        import_doc(index, pot="team blue", doc=f"theirs-{number}", text="zebra")
+
+    found = index.search(pot_id="team", query="zebra", limit=1)
+    assert [hit.doc for hit in found.hits] == ["ours"]
+    assert found.lexical_candidates == 3
+
+    # A freed table goes to a pot with no rows yet. "team" has rows in the
+    # shared table, so its next document joins them there.
+    def lexical_docs(pot):
+        hits = index.search(pot_id=pot, query="zebra").hits
+        return {hit.doc for hit in hits if hit.lexical_rank}
+
+    index.purge_pot("first")
+    import_doc(index, pot="team", doc="more", text="a second zebra note")
+    import_doc(index, pot="late", doc="arrives", text="zebra for the late pot")
+    assert lexical_docs("team") == {"ours", "more"}
+    assert lexical_docs("late") == {"arrives"}
+    assert pot_postings(index._connect(), "late")
+    assert not lexical_docs("first")
+    import_doc(index, pot="team", doc="ours", text="nothing relevant")
+    assert lexical_docs("team") == {"more"}
+
+
+def test_rebuilding_postings_refills_each_pot_from_its_own_chunks(tmp_path):
+    index = make_index(tmp_path)
+    import_doc(index, pot="p", doc="guide")
+    import_doc(index, pot="other", doc="theirs")
+    conn = index._connect()
+    table = pot_postings(conn, "p")
+    conn.execute(f"INSERT INTO {table}({table}) VALUES('delete-all')")
+    conn.commit()
+    assert not index.search(pot_id="p", query="ERR_QUOTA_EXCEEDED").lexical_candidates
+
+    index.rebuild_postings()
+
+    found = index.search(pot_id="p", query="ERR_QUOTA_EXCEEDED")
+    assert found.lexical_candidates == 1 and found.hits[0].doc == "guide"
+    # FTS5's own 'rebuild' would have indexed both pots' six chunks here.
+    assert conn.execute(f"SELECT COUNT(*) FROM {table}_docsize").fetchone()[0] == 3
+
+
+def test_a_stale_posting_cannot_return_another_pots_chunk(tmp_path):
+    index = make_index(tmp_path)
+    import_doc(index, pot="p", doc="guide")
+    import_doc(index, pot="other", doc="theirs", text="ERR_QUOTA_EXCEEDED secret")
+    conn = index._connect()
+    (foreign,) = conn.execute("SELECT id FROM chunks WHERE pot_id='other'").fetchone()
+    # A posting a failed delete left in p's table, whose chunk id now belongs
+    # to another pot.
+    conn.execute(
+        f"INSERT INTO {pot_postings(conn, 'p')}(rowid, text, label, section_title) "
+        "VALUES(?, 'ERR_QUOTA_EXCEEDED ERR_QUOTA_EXCEEDED', '', '')",
+        (foreign,),
+    )
+    conn.commit()
+    found = index.search(pot_id="p", query="ERR_QUOTA_EXCEEDED")
+    assert found.lexical_candidates == 1
+    assert {hit.doc for hit in found.hits} == {"guide"}
+
+
+def test_rows_fetched_packed_or_one_at_a_time_give_the_same_hits(tmp_path, monkeypatch):
+    index = make_index(tmp_path)
+    # Text a JSON round trip could change: quotes, escapes, control characters,
+    # characters outside the BMP, and an integer beyond a double's precision.
+    awkward = (
+        'quota "quoted" back\\slash \x01\x00 tab\t é 日本 \U0001f600 9007199254740993'
+    )
+    for number in range(6):
+        import_doc(index, doc=f"doc-{number}", text=f"{awkward} {'quota ' * number}")
+    index.drain()
+    assert sqlite_fts._packs_rows()
+    packed = index.search(pot_id="p", query="quota slash")
+    monkeypatch.setattr(sqlite_fts, "_packs_rows", lambda: False)
+    plain = index.search(pot_id="p", query="quota slash")
+    assert packed == plain
+    assert packed.hits and packed.match_mode == "hybrid"
+    assert len({hit.doc for hit in packed.hits}) == 6
+
+
+@pytest.mark.parametrize("tables", [0, 256])
+def test_lexical_rank_does_not_depend_on_the_order_packed_rows_come_back(
+    tmp_path, monkeypatch, tables
+):
+    monkeypatch.setattr(sqlite_fts, "MAX_POT_POSTINGS_TABLES", tables)
+    index = make_index(tmp_path)
+    for number in range(6):
+        import_doc(index, doc=f"doc-{number}", text="zebra " * (number + 1) + "filler")
+
+    def ranked():
+        hits = index.search(pot_id="p", query="zebra").hits
+        return [(hit.resource_id, hit.lexical_rank) for hit in hits]
+
+    expected = ranked()
+    assert len(expected) > 6
+    # SQLite promises no order for the rows an aggregate reads, and 3.40
+    # reverses them under PRAGMA reverse_unordered_selects. Reverse them here.
+    decode = sqlite_fts.json.loads
+    monkeypatch.setattr(
+        sqlite_fts.json, "loads", lambda text: list(reversed(decode(text)))
+    )
+    assert ranked() == expected
+
+
+def test_an_empty_index_with_one_postings_table_gains_the_pot_column(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(sqlite_fts, "MAX_POT_POSTINGS_TABLES", 0)
+    index = make_index(tmp_path)
+    conn = index._connect()
+    conn.execute("DELETE FROM meta WHERE key='postings'")
+    conn.execute("DROP TABLE chunks_fts")
+    conn.execute(
+        "CREATE VIRTUAL TABLE chunks_fts USING fts5(text, label, section_title, "
+        "content='chunks', content_rowid='id', tokenize=\"unicode61 tokenchars '_'\")"
+    )
+    conn.commit()
+    remote = index.transport
+    index.close()
+    upgraded = make_index(tmp_path, remote)
+    import_doc(upgraded, pot="p", doc="guide")
+    found = upgraded.search(pot_id="p", query="ERR_QUOTA_EXCEEDED")
+    assert found.lexical_candidates == 1 and found.hits[0].doc == "guide"
