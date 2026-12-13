@@ -117,8 +117,7 @@ def write_manifest(directory: Path, commit: str, source: str | None = None) -> P
     if source is not None:
         manifest["source"] = {"path": source, "tree": source_tree(commit, source)}
     output.write_text(
-        json.dumps(manifest, indent=2)
-        + "\n",
+        json.dumps(manifest, indent=2) + "\n",
         encoding="utf-8",
     )
     return output
