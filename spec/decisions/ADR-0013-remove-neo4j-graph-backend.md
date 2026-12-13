@@ -65,10 +65,17 @@ because the ledgers recognize the old events. To rebuild, operators:
    allows it only with `CONTEXT_ENGINE_ALLOW_NO_AUTH=1`. Set that only for the
    maintenance window, keep `CONTEXT_ENGINE_API_KEY` set, and bind the server
    to loopback so no other client can reach it.
-5. Check that the response reports `ledger_rows_deleted` and
-   `reconciliation_rows_deleted`. Without them the server had no database and
-   the ledgers still hold the old events.
+5. Check the reset's response, and keep ingestion stopped until it passes:
+   - HTTP 200 with `ledger_rows_deleted` and `reconciliation_rows_deleted`
+     passes.
+   - HTTP 200 without those counts means the server had no database, and the
+     ledgers still hold the old events. Fix the database URL and repeat step 4.
+   - HTTP 502 with `journal_capture_active` deleted nothing. Repeat step 4 once
+     the pot's graph journal capture has ended.
+   - Any other HTTP 502 means the graph reset failed after the ledgers were
+     already cleared. Repeat step 4 until it returns 200; the ledger deletes
+     then find nothing left to remove.
 6. Restart ingestion and re-ingest each pot's sources. A backfill lists only
-   items updated in the last 365 days, at most 300 per list. To rebuild older history, raise
-   `CONTEXT_ENGINE_BACKFILL_WINDOW_DAYS` (`0` means all history) and
-   `CONTEXT_ENGINE_BACKFILL_MAX_ITEMS` for the re-ingest.
+   items updated in the last 365 days, at most 300 per list. To rebuild older
+   history, raise `CONTEXT_ENGINE_BACKFILL_WINDOW_DAYS` (`0` means all
+   history) and `CONTEXT_ENGINE_BACKFILL_MAX_ITEMS` for the re-ingest.
