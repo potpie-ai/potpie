@@ -131,3 +131,17 @@ def test_only_the_ladybug_module_may_skip_whole_in_general(tmp_path, file, exit_
         "general",
     )
     assert result.returncode == exit_code, result.stdout + result.stderr
+
+
+def test_a_single_ladybug_roundtrip_skip_still_fails_general(tmp_path):
+    result = _run(
+        tmp_path,
+        {
+            "integration/test_ladybug_roundtrip.py": (
+                "import pytest\ndef test_roundtrip():\n    pytest.skip('unavailable')\n"
+            ),
+            "test_general.py": "def test_general(): pass\n",
+        },
+        "general",
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
