@@ -136,9 +136,13 @@ raise SystemExit(pytest.main(sys.argv[1:]))
         command.extend(["-m", "not source_contract"])
     elif package == ROOT:
         command.append(str(ROOT / "scripts/tests"))
-    if profile == "local" and package in (ROOT, PACKAGES["engine"]):
-        # Their dev groups carry pytest-xdist; CI profiles stay serial.
-        command.extend(["-n", "auto"])
+    if (
+        profile in {"local", "installed", "source"}
+        and package in (ROOT, PACKAGES["engine"])
+        and tier != "restart"
+    ):
+        # Restart cases restart shared servers, so that tier stays serial.
+        command.extend(["-n", "auto", "--dist", "loadfile"])
     if package.name == "context-engine" and (tier or strict):
         command.extend(["-p", "tests.required_acceptance"])
         if tier:
@@ -160,6 +164,11 @@ def main() -> None:
     parser.add_argument("--checks", choices=("all", "python"), default="all")
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--skip-docs",
+        action="store_true",
+        help="leave tests/docs to the docs-check workflow",
+    )
     args = parser.parse_args()
     interpreter = shutil.which(args.python)
     if interpreter is None:
@@ -255,25 +264,23 @@ def main() -> None:
         and args.checks == "all"
         and args.profile in {"local", "installed"}
     ):
-        calls.extend(
-            [
+        if not args.skip_docs:
+            calls.extend(
                 [
-                    "npm",
-                    "--prefix",
-                    str(ROOT / "tests/docs"),
-                    "ci",
-                    "--ignore-scripts",
-                    "--no-audit",
-                    "--no-fund",
-                ],
-                ["npm", "--prefix", str(ROOT / "tests/docs"), "test"],
-                [
-                    "npm",
-                    "--prefix",
-                    str(ROOT / "potpie/daemon/http/ui/frontend"),
-                    "test",
-                ],
-            ]
+                    [
+                        "npm",
+                        "--prefix",
+                        str(ROOT / "tests/docs"),
+                        "ci",
+                        "--ignore-scripts",
+                        "--no-audit",
+                        "--no-fund",
+                    ],
+                    ["npm", "--prefix", str(ROOT / "tests/docs"), "test"],
+                ]
+            )
+        calls.append(
+            ["npm", "--prefix", str(ROOT / "potpie/daemon/http/ui/frontend"), "test"]
         )
     if args.dry_run:
         print(json.dumps(calls, indent=2))
