@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -49,7 +51,9 @@ FULL = "potpie.cli.app"
 _HEAVY = ("typer", "httpx", "potpie.runtime.operations", "potpie.cli.app")
 _MARKER = "\nLOADED="
 _SCRIPT = """
+import signal
 import sys
+signal.signal(signal.SIGINT, signal.default_int_handler)
 sys.argv[0] = "potpie"
 from {module} import main
 try:
@@ -86,9 +90,11 @@ def home(tmp_path: Path) -> Path:
     return home
 
 
-def _potpie(module: str, argv: list[str], home: Path, **env: str) -> Run:
+def _start(
+    module: str, argv: list[str], home: Path, **env: str
+) -> subprocess.Popen[str]:
     root = home.parent
-    result = subprocess.run(  # noqa: S603 - this interpreter and fixed arguments
+    return subprocess.Popen(  # noqa: S603 - this interpreter and fixed arguments
         [
             sys.executable,
             "-c",
@@ -103,22 +109,54 @@ def _potpie(module: str, argv: list[str], home: Path, **env: str) -> Run:
             "CONTEXT_ENGINE_HOME": str(home),
             "CONTEXT_ENGINE_HOST_MODE": "daemon",
             "POTPIE_TELEMETRY_DISABLED": "1",
+            # The developer's own output switches must not reach the child.
+            "POTPIE_PLAIN": "",
+            "POTPIE_FORCE_UI": "",
             "NO_COLOR": "1",
             "COLUMNS": "100",
             **env,
         },
-        text=True,
-        capture_output=True,
-        timeout=120,
-        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        # The CLI writes UTF-8 whatever the locale of this process is.
+        encoding="utf-8",
     )
-    stderr, _, loaded = result.stderr.rpartition(_MARKER)
+
+
+def _wait(process: subprocess.Popen[str]) -> Run:
+    try:
+        stdout, raw_stderr = process.communicate(timeout=120)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
+        raise
+    stderr, _, loaded = raw_stderr.rpartition(_MARKER)
     return Run(
-        stdout=result.stdout,
+        stdout=stdout,
         stderr=stderr,
-        code=result.returncode,
+        code=process.returncode,
         loaded=tuple(name for name in loaded.split(",") if name),
     )
+
+
+def _potpie(module: str, argv: list[str], home: Path, **env: str) -> Run:
+    return _wait(_start(module, argv, home, **env))
+
+
+def _wait_until_the_install_is_settled() -> None:
+    """A snapshot is not written for a module file that changed moments ago."""
+    import potpie
+    import potpie_context_engine
+
+    newest = max(
+        max(details.st_mtime_ns, details.st_ctime_ns)
+        for package in (potpie, potpie_context_engine)
+        for root in package.__path__
+        for source in Path(root).rglob("*.py")
+        for details in (source.stat(),)
+    )
+    settled_in = (newest + 3_000_000_000 - time.time_ns()) / 1e9
+    time.sleep(min(max(settled_in, 0.0), 3.0))
 
 
 def _wire(value: object) -> object:
@@ -313,6 +351,7 @@ def test_the_first_command_records_the_catalog_and_the_next_one_is_fast(
 ) -> None:
     home = tmp_path / "state"
     argv = ["--json", "search", "retry policy"]
+    _wait_until_the_install_is_settled()
     with scripted_daemon(home, lambda _request: success(_envelope(1))):
         first = _potpie(FAST, argv, home)
         second = _potpie(FAST, argv, home)
@@ -464,6 +503,42 @@ def test_consent_given_while_the_daemon_answers_applies_to_the_next_command(
             recorded[module] = _take_spool(home)
 
     assert recorded == {FAST: [], FULL: []}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize(
+    "argv",
+    [["--json", "search", "retry policy"], ["--json", *RECORD]],
+    ids=["search", "record"],
+)
+def test_a_command_interrupted_while_the_daemon_answers_ends_as_the_full_cli_ends_it(
+    argv: list[str], home: Path
+) -> None:
+    asked = threading.Event()
+    release = threading.Event()
+
+    def hold(_request: dict[str, Any]) -> object:
+        asked.set()
+        release.wait(60)
+        return DROP
+
+    ended = {}
+    with scripted_daemon(home, hold) as daemon:
+        for module in (FAST, FULL):
+            asked.clear()
+            process = _start(module, argv, home, **_TELEMETRY)
+            assert asked.wait(60)
+            process.send_signal(signal.SIGINT)
+            run = _wait(process)
+            ended[module] = (run.shown, _recorded(_take_spool(home)))
+        release.set()
+        sent = len(daemon.operations(argv[1]))
+
+    assert sent == 2
+    shown, recorded = ended[FAST]
+    assert shown == ("", "", 130)
+    assert recorded
+    assert ended[FAST] == ended[FULL]
 
 
 def _operations(daemon: ScriptedDaemon) -> tuple[dict[str, Any], dict[str, Any]]:

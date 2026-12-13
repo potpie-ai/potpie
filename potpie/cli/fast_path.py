@@ -57,6 +57,10 @@ _ORIGIN_PREFIXES = ("local:", "managed:")
 _HOST_REGISTRY_FILE = "cli_hosts.json"
 _DEFAULT_MODE = "fast"
 _DEFAULT_LIMIT = 12
+#: The exit code the command framework gives a command stopped with Ctrl+C.
+_EXIT_INTERRUPTED = 130
+#: Telemetry consent has not been read yet.
+_UNSETTLED: Any = object()
 #: Wall-clock time at which this process began loading the install. A
 #: snapshot is stored only when every module file it lists was last changed
 #: well before this (see ``catalog_snapshot.store``).
@@ -227,6 +231,7 @@ def try_run(argv: Sequence[str]) -> int | None:
     if invocation is None:
         return None
     client = None
+    telemetry: tuple[Any, Any] | None = _UNSETTLED
     try:
         try:
             prepared = _prepare(invocation)
@@ -248,7 +253,7 @@ def try_run(argv: Sequence[str]) -> int | None:
             return None
         exchange = client.dispatch(operation)
     except KeyboardInterrupt:
-        return 1
+        return _interrupted(invocation, started_at, telemetry)
     finally:
         if client is not None:
             client.close()
@@ -260,7 +265,7 @@ def try_run(argv: Sequence[str]) -> int | None:
     try:
         finished = _finish(invocation, exchange, started_at, telemetry)
     except KeyboardInterrupt:
-        return 1
+        return _EXIT_INTERRUPTED
     except Exception:  # noqa: BLE001 - the recorded exchange is finished below.
         finished = None
     if finished is not None:
@@ -441,21 +446,13 @@ def _record_telemetry(
     if telemetry is None:
         return
 
-    from potpie.cli.telemetry import sentry_runtime
-    from potpie.cli.telemetry.context import bind_command_telemetry_context
     from potpie.cli.telemetry.contract_metrics import record_cli_contract_metrics
-    from potpie.cli.telemetry.product_analytics import configure_product_analytics
     from potpie.cli.telemetry.query_events import (
         capture_context_result,
         capture_record_succeeded,
     )
 
-    bind_command_telemetry_context(
-        command=command, subcommand=None, json_output=json_output
-    )
-    crash_reports, analytics = telemetry
-    sentry_runtime.configure_cli_sentry(crash_reports)
-    configure_product_analytics(analytics)
+    _bind_telemetry(command, telemetry, json_output=json_output)
     if command == "record":
         capture_record_succeeded(item_count=result.mutations_applied)
     else:
@@ -475,6 +472,63 @@ def _record_telemetry(
             confidence=result.overall_confidence,
         )
     record_cli_contract_metrics(started_at=started_at, result="ok", error_code="none")
+
+
+def _bind_telemetry(
+    command: str, telemetry: tuple[Any, Any], *, json_output: bool
+) -> None:
+    """What the root callback does for telemetry before a command body runs."""
+    from potpie.cli.telemetry import sentry_runtime
+    from potpie.cli.telemetry.context import bind_command_telemetry_context
+    from potpie.cli.telemetry.product_analytics import configure_product_analytics
+
+    bind_command_telemetry_context(
+        command=command, subcommand=None, json_output=json_output
+    )
+    crash_reports, analytics = telemetry
+    sentry_runtime.configure_cli_sentry(crash_reports)
+    configure_product_analytics(analytics)
+
+
+def _interrupted(
+    invocation: Invocation, started_at: float, telemetry: tuple[Any, Any] | None
+) -> int:
+    """Ctrl+C before an answer arrived: record it and exit as the full CLI does.
+
+    Nothing is printed and nothing is sent again. If the operation had left,
+    the daemon may still act on it.
+    """
+    try:
+        if telemetry is _UNSETTLED:
+            telemetry = _consented_telemetry()
+        if telemetry is not None:
+            from potpie.cli.telemetry.contract_metrics import (
+                record_cli_contract_metrics,
+            )
+
+            command = invocation.command
+            _bind_telemetry(command, telemetry, json_output=invocation.json_output)
+            if command != "record":
+                from potpie.cli.telemetry.onboarding_events import (
+                    capture_activation_command_outcome,
+                )
+
+                capture_activation_command_outcome(
+                    command=command,  # type: ignore[arg-type]
+                    outcome="cancelled",
+                    result_kind="context_result",
+                    duration_ms=int(
+                        max((time.perf_counter() - started_at) * 1000.0, 0.0)
+                    ),
+                    failure_category="cancellation",
+                )
+            # The command boundary counts an interrupted command this way.
+            record_cli_contract_metrics(
+                started_at=started_at, result="ok", error_code="none"
+            )
+    except BaseException:  # noqa: BLE001, S110 - telemetry, or a second Ctrl+C.
+        pass
+    return _EXIT_INTERRUPTED
 
 
 def _resume(
@@ -498,7 +552,7 @@ def _resume(
             telemetry=telemetry,
         )
     except KeyboardInterrupt:
-        return 1
+        return _EXIT_INTERRUPTED
     except Exception:  # noqa: BLE001 - the request was sent; say so and stop.
         sys.stderr.write(
             f"potpie {invocation.command}: the request was sent, but its result "
