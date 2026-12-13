@@ -43,11 +43,19 @@ because the ledgers recognize the old events. To rebuild, operators:
 1. Unset `GRAPH_DB_BACKEND=neo4j`, or set a supported profile.
 2. Keep the same `DATABASE_URL` (or `POSTGRES_URL`), so the reset reaches the
    existing ledgers.
-3. Reset each pot through `POST /api/v1/context/reset` without `skip_ledger`.
+3. Let each pot's queued events finish. The reset deletes queued events,
+   including raw episode bodies that re-ingesting cannot restore, even when
+   the graph reset then fails. Keep any raw episodes you still need, and
+   submit them again after step 6.
+4. Reset each pot through `POST /api/v1/context/reset` without `skip_ledger`.
    The reset policy needs an actor-scoped pot resolver; a standalone server
-   allows it only with `CONTEXT_ENGINE_ALLOW_NO_AUTH=1`, so set that only for
-   the maintenance window and only on a private network.
-4. Check that the response reports `ledger_rows_deleted` and
+   allows it only with `CONTEXT_ENGINE_ALLOW_NO_AUTH=1`. Set that only for the
+   maintenance window, keep `CONTEXT_ENGINE_API_KEY` set, and bind the server
+   to loopback so no other client can reach it.
+5. Check that the response reports `ledger_rows_deleted` and
    `reconciliation_rows_deleted`. Without them the server had no database and
    the ledgers still hold the old events.
-5. Re-ingest each pot's sources.
+6. Re-ingest each pot's sources. A backfill lists only items updated in the
+   last 365 days, at most 300 per list. To rebuild older history, raise
+   `CONTEXT_ENGINE_BACKFILL_WINDOW_DAYS` (`0` means all history) and
+   `CONTEXT_ENGINE_BACKFILL_MAX_ITEMS` for the re-ingest.
