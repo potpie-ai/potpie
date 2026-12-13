@@ -32,6 +32,7 @@ SNAPSHOT = CatalogSnapshot(
     modes=frozenset(RESOLVE_MODES),
     includes=frozenset(CONTEXT_INCLUDE_VALUES),
     record_types=frozenset(PUBLIC_RECORD_TYPES),
+    read_operations=frozenset({"resolve", "search"}),
 )
 
 #: Ordinary invocations. The fast path exists for these, so it must take them.

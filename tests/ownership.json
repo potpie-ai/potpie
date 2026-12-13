@@ -2584,7 +2584,8 @@
         "test_a_lost_reply_is_replayed_as_lost_not_sent_again",
         "test_an_answer_the_typed_client_would_reject_is_not_a_success",
         "test_an_unreadable_answer_is_recorded_as_sent_and_unreadable",
-        "test_an_operation_no_connection_could_carry_is_recorded_as_not_sent"
+        "test_an_operation_no_connection_could_carry_is_recorded_as_not_sent",
+        "test_only_a_read_stops_waiting_for_a_slow_answer"
       ]
     },
     {

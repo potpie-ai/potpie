@@ -52,6 +52,7 @@ class CatalogSnapshot:
         "includes",
         "intents",
         "modes",
+        "read_operations",
         "record_types",
     )
 
@@ -64,6 +65,7 @@ class CatalogSnapshot:
         modes: frozenset[str],
         includes: frozenset[str],
         record_types: frozenset[str],
+        read_operations: frozenset[str],
     ) -> None:
         self.fingerprint = fingerprint
         self.capabilities = capabilities
@@ -71,6 +73,9 @@ class CatalogSnapshot:
         self.modes = modes
         self.includes = includes
         self.record_types = record_types
+        #: Operations whose answer a client may stop waiting for and ask
+        #: again. Every other operation is a write.
+        self.read_operations = read_operations
 
 
 def snapshot_path(home: Path) -> Path:
@@ -115,6 +120,7 @@ def load_verified(home: Path) -> CatalogSnapshot | None:
             modes=_texts(document["modes"]),
             includes=_texts(document["includes"]),
             record_types=_texts(document["record_types"]),
+            read_operations=_texts(document["read_operations"]),
         )
     except (OSError, ValueError, TypeError, KeyError):
         return None
@@ -138,6 +144,8 @@ def store(home: Path, *, unchanged_since_ns: int | None = None) -> bool:
     """
     try:
         from potpie.runtime.operations import (
+            ENGINE_OPERATION_CATALOG,
+            SafetyClass,
             operation_capabilities,
             operation_catalog_fingerprint,
         )
@@ -157,6 +165,11 @@ def store(home: Path, *, unchanged_since_ns: int | None = None) -> bool:
             "modes": sorted(RESOLVE_MODES),
             "includes": sorted(CONTEXT_INCLUDE_VALUES),
             "record_types": sorted(PUBLIC_RECORD_TYPES),
+            "read_operations": sorted(
+                spec.operation.value
+                for spec in ENGINE_OPERATION_CATALOG.values()
+                if spec.safety is SafetyClass.SHARED_CONTEXT_READ
+            ),
             # Last: the imports above are themselves sources.
             "sources": _loaded_sources(),
         }

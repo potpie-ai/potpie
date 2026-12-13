@@ -33,6 +33,8 @@ def test_a_stored_snapshot_gives_back_the_live_catalog(tmp_path: Path) -> None:
     assert snapshot.fingerprint == operation_catalog_fingerprint()
     assert snapshot.capabilities == frozenset(operation_capabilities())
     assert snapshot.intents == frozenset(CONTEXT_INTENTS)
+    assert {"resolve", "search"} <= snapshot.read_operations
+    assert "record" not in snapshot.read_operations
 
 
 def _another_size(document: dict[str, Any]) -> None:

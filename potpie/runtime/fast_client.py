@@ -98,7 +98,13 @@ class PreparedOperation:
 
 
 class FastDaemonClient:
-    """Handshake once, send one context operation, keep what was exchanged."""
+    """Handshake once, send one context operation, keep what was exchanged.
+
+    ``timeout_s`` bounds every step except the wait for a write's answer, as
+    in :class:`~potpie.runtime.transport.HttpDaemonTransport`: a write keeps
+    running in the daemon after a client stops waiting, so giving up would
+    only turn a long write into an unknown outcome.
+    """
 
     def __init__(
         self,
@@ -225,8 +231,12 @@ class FastDaemonClient:
             exchange.failure_code = "daemon_unavailable"
             exchange.sent = False
             return exchange
+        operation = exchange.operation_request["operation"]
         try:
-            raw = self._post_body(prepared.body)
+            raw = self._post_body(
+                prepared.body,
+                wait_for_answer=operation not in self._snapshot.read_operations,
+            )
         except (OSError, http.client.HTTPException):
             exchange.failure_code = "daemon_connection_lost"
             return exchange
@@ -242,7 +252,7 @@ class FastDaemonClient:
     def _post(self, document: dict[str, Any]) -> bytes:
         return self._post_body(_encode(document))
 
-    def _post_body(self, body: bytes) -> bytes:
+    def _post_body(self, body: bytes, *, wait_for_answer: bool = False) -> bytes:
         self._connection.request(
             "POST",
             OPERATIONS_PATH,
@@ -252,6 +262,10 @@ class FastDaemonClient:
                 "Content-Type": "application/json",
             },
         )
+        if wait_for_answer and self._connection.sock is not None:
+            # The request is out. Connecting and sending were bounded; the
+            # answer is waited for.
+            self._connection.sock.settimeout(None)
         return self._connection.getresponse().read()
 
 

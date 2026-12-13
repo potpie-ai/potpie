@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -225,3 +226,48 @@ async def test_an_operation_no_connection_could_carry_is_recorded_as_not_sent(
     assert isinstance(outcome, Failure)
     assert outcome.error.code == "daemon_unavailable"
     assert outcome.error.details == {"dispatched": False, "outcome_unknown": False}
+
+
+@pytest.mark.parametrize(
+    ("operation", "payload", "answered"),
+    [
+        ("record", {"record_type": "fix", "summary": "retries need jitter"}, True),
+        ("search", PAYLOAD, False),
+    ],
+    ids=["a write is waited for", "a read is given up on"],
+)
+def test_only_a_read_stops_waiting_for_a_slow_answer(
+    operation: str,
+    payload: dict[str, Any],
+    answered: bool,
+    daemon: ScriptedDaemon,
+    tmp_path: Path,
+) -> None:
+    def slow(request: dict[str, Any]) -> object:
+        time.sleep(0.6)
+        return _answer(request)
+
+    daemon.answer = slow
+    assert catalog_snapshot.store(tmp_path)
+    snapshot = catalog_snapshot.load_verified(tmp_path)
+    assert snapshot is not None
+    connection = load_daemon_connection(tmp_path)
+    client = FastDaemonClient(
+        endpoint=connection.discovery.endpoint,
+        bearer_token=connection.bearer_token,
+        expected_instance_id=connection.discovery.instance_id,
+        snapshot=snapshot,
+        timeout_s=0.2,
+    )
+    assert client.handshake()
+    prepared = client.prepare(operation, selector=("active", None), payload=payload)
+    exchange = client.dispatch(prepared)
+    client.close()
+
+    assert exchange.sent
+    assert len(daemon.operations(operation)) == 1
+    if answered:
+        assert success_value(exchange) is not None
+    else:
+        # The same failure the typed transport reports for a read timeout.
+        assert exchange.failure_code == "daemon_connection_lost"
