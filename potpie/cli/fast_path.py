@@ -367,6 +367,48 @@ def _finish(
     telemetry: tuple[Any, Any] | None,
 ) -> int | None:
     """Print a plain success and return 0, or ``None`` when it is not one."""
+    try:
+        rendered = _render(invocation, exchange, started_at)
+    except KeyboardInterrupt:
+        # Nothing is printed yet, so this is still a command that was stopped
+        # while it waited for its answer.
+        return _interrupted(invocation, started_at, telemetry)
+    if rendered is None:
+        return None
+    result, text, activation_ms = rendered
+    command = invocation.command
+
+    # Nothing below may send the caller back to the full CLI: the answer is
+    # about to be on stdout.
+    try:
+        if invocation.json_output:
+            sys.stdout.write(text + "\n")
+            sys.stdout.flush()
+        else:
+            from rich.console import Console
+
+            # What ``print_human_block`` does when styling is off.
+            Console().print(text, markup=False)
+    except OSError:
+        return 1
+    try:
+        _record_telemetry(
+            command,
+            result,
+            telemetry,
+            json_output=invocation.json_output,
+            started_at=started_at,
+            activation_ms=activation_ms,
+        )
+    except Exception:  # noqa: BLE001, S110 - telemetry never fails a command.
+        pass
+    return 0
+
+
+def _render(
+    invocation: Invocation, exchange: RecordedExchange, started_at: float
+) -> tuple[Any, str, int] | None:
+    """``(result, text to print, duration)`` of a plain success, else ``None``."""
     from potpie.runtime.fast_client import success_value
 
     value = success_value(exchange)
@@ -405,32 +447,7 @@ def _finish(
         text = json.dumps(payload, default=str)
     else:
         text = human(result)
-
-    # Nothing below may send the caller back to the full CLI: the answer is
-    # about to be on stdout.
-    try:
-        if invocation.json_output:
-            sys.stdout.write(text + "\n")
-            sys.stdout.flush()
-        else:
-            from rich.console import Console
-
-            # What ``print_human_block`` does when styling is off.
-            Console().print(text, markup=False)
-    except OSError:
-        return 1
-    try:
-        _record_telemetry(
-            command,
-            result,
-            telemetry,
-            json_output=invocation.json_output,
-            started_at=started_at,
-            activation_ms=activation_ms,
-        )
-    except Exception:  # noqa: BLE001, S110 - telemetry never fails a command.
-        pass
-    return 0
+    return result, text, activation_ms
 
 
 def _record_telemetry(

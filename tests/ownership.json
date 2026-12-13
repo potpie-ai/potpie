@@ -1333,7 +1333,8 @@
         "test_both_paths_record_the_same_telemetry",
         "test_a_failure_finished_by_the_full_cli_is_timed_from_the_start",
         "test_consent_given_while_the_daemon_answers_applies_to_the_next_command",
-        "test_a_command_interrupted_while_the_daemon_answers_ends_as_the_full_cli_ends_it"
+        "test_a_command_interrupted_while_the_daemon_answers_ends_as_the_full_cli_ends_it",
+        "test_a_command_interrupted_before_it_prints_is_recorded_as_cancelled"
       ]
     },
     {

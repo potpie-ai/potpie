@@ -55,6 +55,7 @@ import signal
 import sys
 signal.signal(signal.SIGINT, signal.default_int_handler)
 sys.argv[0] = "potpie"
+{prelude}
 from {module} import main
 try:
     main()
@@ -91,14 +92,17 @@ def home(tmp_path: Path) -> Path:
 
 
 def _start(
-    module: str, argv: list[str], home: Path, **env: str
+    module: str, argv: list[str], home: Path, prelude: str = "", **env: str
 ) -> subprocess.Popen[str]:
+    """Start ``potpie``; ``prelude`` is Python the child runs before the CLI."""
     root = home.parent
     return subprocess.Popen(  # noqa: S603 - this interpreter and fixed arguments
         [
             sys.executable,
             "-c",
-            _SCRIPT.format(module=module, heavy=_HEAVY, marker=_MARKER),
+            _SCRIPT.format(
+                module=module, heavy=_HEAVY, marker=_MARKER, prelude=prelude
+            ),
             *argv,
         ],
         cwd=root,
@@ -538,6 +542,39 @@ def test_a_command_interrupted_while_the_daemon_answers_ends_as_the_full_cli_end
     shown, recorded = ended[FAST]
     assert shown == ("", "", 130)
     assert recorded
+    assert ended[FAST] == ended[FULL]
+
+
+#: Ctrl+C arriving while the answer is being prepared for printing.
+_INTERRUPT_BEFORE_OUTPUT = """
+import potpie_context_engine.core.agent_envelope as agent_envelope
+def interrupted(*arguments, **options):
+    raise KeyboardInterrupt
+agent_envelope.bound_agent_envelope = interrupted
+"""
+
+
+def test_a_command_interrupted_before_it_prints_is_recorded_as_cancelled(
+    home: Path,
+) -> None:
+    argv = ["--json", "search", "retry policy"]
+    ended = {}
+    with scripted_daemon(home, lambda _request: success(_envelope(2))) as daemon:
+        for module in (FAST, FULL):
+            run = _wait(
+                _start(
+                    module, argv, home, prelude=_INTERRUPT_BEFORE_OUTPUT, **_TELEMETRY
+                )
+            )
+            ended[module] = (run.shown, _recorded(_take_spool(home)))
+        sent = len(daemon.operations("search"))
+
+    assert sent == 2
+    shown, recorded = ended[FAST]
+    assert shown == ("", "", 130)
+    assert ("analytics", "cli_onboarding_activation_command_outcome") in [
+        record[:2] for record in recorded
+    ]
     assert ended[FAST] == ended[FULL]
 
 
