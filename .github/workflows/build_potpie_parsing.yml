@@ -78,7 +78,6 @@ jobs:
           manylinux: '2_28'
           maturin-version: "1.16.0"
           rust-toolchain: "1.100.1"
-          sccache: true
           args: >-
             --release --locked --manifest-path potpie/parsing/Cargo.toml
             --interpreter python3.13 --out dist/parsing

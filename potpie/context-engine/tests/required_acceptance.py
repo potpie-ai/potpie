@@ -41,6 +41,7 @@ _GENERAL_EXPECTED_SKIPS = frozenset(
     {
         # Ladybug acceptance runs in the Windows job.
         ("test_graph_backend_conformance.py", None, "ladybug"),
+        ("test_ladybug_roundtrip.py", None, ""),
         # The live Qdrant service runs in Linux ARM acceptance.
         ("test_qdrant_resource_index.py", None, "service"),
         # An in-memory backend has no storage to survive a restart.

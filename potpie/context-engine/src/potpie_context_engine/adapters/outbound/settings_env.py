@@ -3,12 +3,15 @@
 import os
 from pathlib import Path
 
+from potpie_context_engine.core.lifecycle import default_setup_backend
 from potpie_context_engine.domain.ports.settings import ContextEngineSettingsPort
 
 
 def context_engine_graph_db_backend() -> str:
-    v = (os.getenv("GRAPH_DB_BACKEND") or "falkordb").strip().lower()
-    return v or "falkordb"
+    v = (os.getenv("GRAPH_DB_BACKEND") or "").strip().lower()
+    if v:
+        return v
+    return "ladybug" if default_setup_backend() == "ladybug" else "falkordb"
 
 
 def context_engine_falkordb_url() -> str | None:
