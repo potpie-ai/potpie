@@ -45,26 +45,19 @@ ENGINE_TARGETS = ("linux-x86_64", "linux-aarch64", "windows-amd64", "windows-arm
 ROOT_TARGETS = ("linux-x86_64", "windows-amd64")
 
 LINUX_BASE = {"runner": "ubuntu-latest", "target": "linux-x86_64", "profile": "base"}
-WINDOWS_BASE = {
-    "runner": "windows-latest",
-    "target": "windows-amd64",
+ENGINE_SMOKE = {**LINUX_BASE, "python": "3.13", "profile": "engine"}
+ROOT_SMOKE = ({**LINUX_BASE, "python": "3.13"},)
+MACOS_SMOKE = {
+    "runner": "macos-latest",
+    "target": "macos-arm64",
     "python": "3.13",
     "profile": "base",
 }
-ENGINE_SMOKE = {**LINUX_BASE, "python": "3.13", "profile": "engine"}
-ROOT_SMOKE = ({**LINUX_BASE, "python": "3.13"}, WINDOWS_BASE)
-ALL_SMOKE = (
+PULL_REQUEST_SMOKE = (*ROOT_SMOKE, MACOS_SMOKE, ENGINE_SMOKE)
+FULL_SMOKE = (
     {**LINUX_BASE, "python": "3.12"},
-    {**LINUX_BASE, "python": "3.13"},
+    *PULL_REQUEST_SMOKE,
     {**LINUX_BASE, "python": "3.14"},
-    WINDOWS_BASE,
-    {
-        "runner": "macos-latest",
-        "target": "macos-arm64",
-        "python": "3.13",
-        "profile": "base",
-    },
-    ENGINE_SMOKE,
 )
 
 
@@ -79,8 +72,10 @@ def level(path: str) -> int:
 
 def outputs(paths: list[str], *, full: bool) -> dict[str, str]:
     scope = EVERYTHING if full else max(map(level, paths), default=DOCS)
-    if scope >= DEPS:
-        targets, smoke = ALL_TARGETS, ALL_SMOKE
+    if full:
+        targets, smoke = ALL_TARGETS, FULL_SMOKE
+    elif scope >= DEPS:
+        targets, smoke = ALL_TARGETS, PULL_REQUEST_SMOKE
     elif scope == ENGINE:
         targets, smoke = ENGINE_TARGETS, (*ROOT_SMOKE, ENGINE_SMOKE)
     elif scope == ROOT:

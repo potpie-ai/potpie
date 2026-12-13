@@ -467,7 +467,7 @@ jobs:
           "$RUNNER_TEMP/parsing-tests/bin/python" scripts/test_suites.py parsing --profile installed
 
   test-windows:
-    name: Windows product contracts (installed artifacts, Python 3.13)
+    name: Windows smoke and product contracts (installed artifacts, Python 3.13)
     needs: [changes, build-distributions, build-parsing]
     if: needs.changes.outputs.python == 'true'
     runs-on: windows-latest
@@ -496,6 +496,11 @@ jobs:
         with:
           name: dist-parsing-windows-amd64
           path: artifacts/parsing
+      - name: Install the exact local artifacts and exercise the product
+        run: |
+          python -m venv "$RUNNER_TEMP/artifact-smoke"
+          "$RUNNER_TEMP/artifact-smoke/Scripts/python.exe" scripts/test_distributions.py \
+            --artifacts artifacts --commit "$GITHUB_SHA" --target windows-amd64 --profile base
       - name: Install and exercise Windows runtime, persistence and Ladybug
         run: |
           python -m venv "$RUNNER_TEMP/windows-tests"
