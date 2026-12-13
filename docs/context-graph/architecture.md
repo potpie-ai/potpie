@@ -111,10 +111,20 @@ flowchart TB
    3. Stop new ingestion for each pot, let its queued events and in-flight
       batches finish, and keep ingestion stopped until step 5 passes. A batch
       still running after the reset writes to the reset graph with no ledger
-      event. The reset deletes queued events,
-      including raw episode bodies that re-ingesting cannot restore, even when
-      the graph reset then fails. Keep any raw episodes you still need, and
-      submit them again after step 6.
+      event. Then export the pot's raw episodes. The reset deletes every event
+      row for the pot, finished or queued, even when the graph reset then fails,
+      and re-ingesting sources cannot restore a raw episode body:
+
+      ```sql
+      SELECT payload, idempotency_key FROM context_events
+      WHERE pot_id = '<pot-id>' AND ingestion_kind = 'raw_episode'
+      ORDER BY received_at;
+      ```
+
+      Each `payload` holds the `name`, `episode_body`, `source_description`, and
+      `reference_time` that `POST /api/v1/context/ingest` takes. Submit the ones
+      you still need again, with the same `pot_id` and `idempotency_key`, after
+      step 6.
    4. Reset each pot through `POST /api/v1/context/reset` without `skip_ledger`.
       The reset policy needs an actor-scoped pot resolver; a standalone server
       allows it only with `CONTEXT_ENGINE_ALLOW_NO_AUTH=1`. Set that only for the
