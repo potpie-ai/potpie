@@ -61,6 +61,8 @@ _NEEDLE = re.compile(r"[a-z0-9#/-][a-z0-9 #:/-]*")
 _NUMBER_TEXT = re.compile(r"[0-9.e+-]+")
 _HEX = re.compile(r"[0-9a-f]+")
 _WORD_VALUES = ("true", "false", "none", "nan", "inf")
+#: The letters of ``\t``, ``\n`` and ``\r``, as Python prints those characters.
+_CONTROL_ESCAPES = "tnr"
 _MAX_NEEDLES = 16
 
 
@@ -86,13 +88,22 @@ def text_prefilter(needles: tuple[str, ...]) -> tuple[str, ...] | None:
     * Python prints a character it cannot show as an escape such as ``\xa0``,
       so a needle that starts with hexadecimal digits also matches where such
       a character comes before the rest of it. The rest is let through.
+    * Python prints a tab, a line feed and a carriage return inside a property
+      as ``\t``, ``\n`` and ``\r``. FalkorDB 4.16 writes the character itself
+      into the JSON, so the rest of a needle that starts with one of those
+      letters is let through.
     * U+212A, the Kelvin sign, lowercases to ``k``, and U+0130 to an ``i``
       with a combining dot. A FalkorDB that lowercases ASCII only leaves both
       in the text.
 
+    FalkorDB 4.16 writes a string's backslashes into the JSON as they are and
+    later releases double them. The texts for ``\/`` and ``\u`` hold one
+    backslash, which both forms contain.
+
     A needle is refused when it could match the text Python prints for a
-    number or a boolean, which JSON may spell differently, or holds a
-    character JSON escapes or that changes under lowercasing.
+    number or a boolean, which JSON may spell differently, when it could lie
+    wholly inside one of Python's escapes, or when it holds a character JSON
+    escapes or that changes under lowercasing.
     """
     wanted = tuple(dict.fromkeys(needle.lower() for needle in needles))
     if not wanted or len(wanted) > _MAX_NEEDLES:
@@ -101,7 +112,7 @@ def text_prefilter(needles: tuple[str, ...]) -> tuple[str, ...] | None:
     for needle in wanted:
         if _NEEDLE.fullmatch(needle) is None or needle.endswith(" "):
             return None
-        if _is_scalar_text(needle):
+        if _is_scalar_text(needle) or _is_escape_start(needle):
             return None
         texts.append(needle)
         for index, char in enumerate(needle):
@@ -116,12 +127,16 @@ def text_prefilter(needles: tuple[str, ...]) -> tuple[str, ...] | None:
             if length == len(needle):
                 return None
             texts.append(needle[length:])
+        if needle[0] in _CONTROL_ESCAPES:
+            if len(needle) == 1:
+                return None
+            texts.append(needle[1:])
         if needle.endswith("i"):
             texts.append("\u0130")
     joined = "".join(wanted)
     texts.append("\\u")
     if "/" in joined:
-        texts.append("\\\\/")
+        texts.append("\\/")
     if "k" in joined:
         texts.append("\u212a")
     return tuple(dict.fromkeys(texts))
@@ -141,6 +156,18 @@ def _escape_tail_lengths(needle: str) -> list[int]:
         if needle[:1] == letter and len(body) == digits and _HEX.fullmatch(body):
             lengths.append(1 + digits)
     return lengths
+
+
+def _is_escape_start(needle: str) -> bool:
+    r"""Whether ``needle`` can lie wholly inside one of Python's ``\xNN``,
+    ``\uNNNN`` or ``\UNNNNNNNN`` escapes, from its letter on: ``x8`` is in the
+    ``\x80`` printed for a character the stored JSON holds as itself."""
+    return any(
+        needle[0] == letter
+        and len(needle) <= 1 + digits
+        and _HEX.fullmatch(needle[1:] or "0") is not None
+        for letter, digits in (("x", 2), ("u", 8))
+    )
 
 
 def _is_scalar_text(text: str, *, tail: bool = False) -> bool:

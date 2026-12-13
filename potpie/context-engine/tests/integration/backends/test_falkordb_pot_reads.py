@@ -378,6 +378,13 @@ _TEXTS = {
     # these needles begin with the escape itself.
     "service:t14": "r.note = ['\x7f-123']",
     "service:t15": "r.note = ['\u200e-456']",
+    # A tab, a line feed and a carriage return, which Python prints as "\\t",
+    # "\\n" and "\\r" and FalkorDB 4.16 stores in its JSON as they are.
+    "service:t16": "r.note = [$tab + '-77']",
+    "service:t17": "r.note = [$feed + '-88', $back + '-99']",
+    # A character Python prints as "\\x80": the needle "x8" is in that text
+    # only, so the query cannot say which claims hold it.
+    "service:t18": "r.note = [$pad]",
     # Decoded, this JSON text holds None, which JSON spells "null".
     "service:t13": "r.note = '{\"reviewer\": null}'",
 }
@@ -394,7 +401,7 @@ def _text_pot(backend, pot: str) -> None:
         graph.query(
             "MATCH (:Entity {entity_key: $key})-[r:RELATES_TO]->() "
             f"SET r.description = NULL, {assignment}",
-            {"key": key},
+            {"key": key, "tab": "\t", "feed": "\n", "back": "\r", "pad": "\x80"},
         )
 
 
@@ -409,6 +416,10 @@ def _text_pot(backend, pot: str) -> None:
         (("sk-9",), {"t12"}),
         (("x7f-123",), {"t14"}),
         (("u200e-456",), {"t15"}),
+        (("t-77",), {"t16"}),
+        (("n-88",), {"t17"}),
+        (("r-99",), {"t17"}),
+        (("x8",), {"t18"}),
         (("issue 42", "/issues/42"), set()),
         # The stored JSON does not spell a missing value as Python prints
         # it: every claim is fetched and checked.
@@ -581,6 +592,31 @@ def test_a_token_index_answers_exact_text_as_reading_every_claim_does(
     # A reset would leave the index describing claims that are gone.
     with pytest.raises(Exception, match="exact-text token index"):
         backend.mutation.apply(MutationBatch(reset_pot=True), expected_pot_id=pot)
+
+
+def test_a_token_index_is_refused_for_claims_that_share_an_identity(backend) -> None:
+    pot = "pot-shared"
+    backend.mutation.apply(
+        _claims(pot, ("service:a", "service:target"), ("service:b", "service:target")),
+        expected_pot_id=pot,
+    )
+    graph = backend.graph_provider(pot)
+    # As data from before identities were checked can be: two claims, one id.
+    graph.query(
+        "MATCH (:Entity {entity_key:'service:a'})-[a:RELATES_TO]->() "
+        "MATCH (:Entity {entity_key:'service:b'})-[b:RELATES_TO]->() "
+        "SET a.note = 'PR #42', b.note = 'PR #73', b.record_id = a.record_id"
+    )
+
+    with pytest.raises(ValueError, match="share a record_id"):
+        enable_text_tokens(graph, pot)
+
+    # Not ready, so each claim is still found by its own text.
+    for needles, subject in ((_PR_42, "service:a"), (_PR_73, "service:b")):
+        found = backend.claim_query.find_claims(
+            ClaimQueryFilter(pot_id=pot, exact_text_in=needles)
+        )
+        assert [row.subject_key for row in found] == [subject]
 
 
 def test_a_whole_pot_slice_is_the_same_page_from_its_first_subjects(

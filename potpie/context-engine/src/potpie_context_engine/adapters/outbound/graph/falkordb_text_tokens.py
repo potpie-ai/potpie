@@ -40,6 +40,12 @@ _TURN_ON = (
     f"OPTIONAL MATCH ()-[r:RELATES_TO]->() WHERE r.{TEXT_TOKENS} IS NOT NULL "
     f"SET r.{TEXT_TOKENS}=NULL RETURN count(r)"
 )
+# The backfill finds a claim by its record_id, the one indexed identity, so
+# two claims sharing one would both get the first one's tokens.
+_SHARED_IDENTITIES = (
+    "MATCH ()-[r:RELATES_TO]->() WHERE r.record_id IS NOT NULL "
+    "WITH r.record_id AS rid, count(r) AS claims WHERE claims > 1 RETURN count(rid)"
+)
 # Paged by claim id, so a page never depends on what the page before changed.
 _UNTOKENIZED = (
     "MATCH ()-[r:RELATES_TO]->() "
@@ -84,8 +90,9 @@ def enable_text_tokens(
     """Turn the pot's switch on, backfill its claims, index them, mark it ready.
 
     Safe to run again after a failure: it continues where the claims still
-    lack tokens. Raises when a claim cannot be given tokens, and leaves the
-    switch at ``building``, where reads do not use the index.
+    lack tokens. Raises when a claim cannot be given tokens of its own, such
+    as one of two that share a record_id, and leaves the switch at
+    ``building``, where reads do not use the index.
     """
     started = time.monotonic()
     graph.query(_TURN_ON, params={"pot": pot_id, "state": BUILDING})
@@ -95,6 +102,12 @@ def enable_text_tokens(
     report: dict[str, Any] = {"claims": 0, "tokens": 0, "claims_with_tokens": 0}
     if state[0][0] == READY:
         return report
+    if graph.ro_query(_SHARED_IDENTITIES).result_set[0][0]:
+        raise ValueError(
+            f"pot {pot_id!r} has claims that share a record_id, which the "
+            "exact-text token index cannot tell apart; its reads keep looking "
+            "at claim text"
+        )
     first = 0
     while True:
         claims = graph.ro_query(

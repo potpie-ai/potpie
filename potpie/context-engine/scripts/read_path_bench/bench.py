@@ -371,16 +371,21 @@ def open_pot(backend, embedder, pot_id: str) -> None:
 
 def graph_memory(connection, name: str) -> dict[str, Any]:
     """FalkorDB's own account of one graph's memory, and the server's total."""
-    usage = connection.execute_command("GRAPH.MEMORY", "USAGE", name)
-    usage = {
-        (key.decode() if isinstance(key, bytes) else key): value
-        for key, value in zip(usage[::2], usage[1::2])
-    }
+    usage = _reply_map(connection.execute_command("GRAPH.MEMORY", "USAGE", name))
+    by_type = _reply_map(usage["amortized_edge_attributes_by_type_sz_mb"])
     return {
         "used_memory_mb": round(connection.info("memory")["used_memory"] / 2**20, 1),
         "graph_mb": usage["total_graph_sz_mb"],
         "indices_mb": usage["indices_sz_mb"],
-        "edge_attributes_mb": usage["amortized_edge_attributes_by_type_sz_mb"][1],
+        "edge_attributes_mb": by_type.get("RELATES_TO", 0),
+    }
+
+
+def _reply_map(reply) -> dict[str, Any]:
+    """A reply of names and values: a map from FalkorDB 4.16, a flat list from 6."""
+    pairs = reply.items() if isinstance(reply, dict) else zip(reply[::2], reply[1::2])
+    return {
+        (key.decode() if isinstance(key, bytes) else key): value for key, value in pairs
     }
 
 
