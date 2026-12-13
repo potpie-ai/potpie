@@ -72,7 +72,10 @@ def report_status(
                 "message": "Context graph is disabled for this server.",
             }
         )
-    if container.graph is None:
+    graph_ready = container.graph is not None and (
+        container.backend is None or container.backend.mutation.readiness(pot_id).ready
+    )
+    if not graph_ready:
         gaps.append(
             {
                 "code": "resolver_unavailable",
@@ -145,7 +148,7 @@ def report_status(
                 }
             )
 
-    if container.graph is None:
+    if not graph_ready:
         capabilities = [
             ResolverCapability(
                 policy=c.policy,

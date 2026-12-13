@@ -1,8 +1,7 @@
 """Shared fixtures for the end-to-end integration tests.
 
 These fixtures are **opt-in**; only the e2e tests that request them use them.
-The ingestion server runs on its default backend, FalkorDB, in embedded Lite
-mode, so the only live service is the Postgres instance behind
+The ingestion server runs on FalkorDB in embedded Lite mode, so the only live service is the Postgres instance behind
 ``pg_test_db``, which skips when it is missing.
 """
 
@@ -43,13 +42,13 @@ def _parse_dotenv(path: Path) -> dict[str, str]:
 def settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     pytest.importorskip("redislite.falkordb_client")
     for name in (
-        "GRAPH_DB_BACKEND",
         "CONTEXT_ENGINE_FALKORDB_URL",
         "FALKORDB_URL",
         "CONTEXT_ENGINE_FALKORDB_MODE",
         "FALKORDB_MODE",
     ):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GRAPH_DB_BACKEND", "falkordb")
     monkeypatch.setenv("CONTEXT_GRAPH_ENABLED", "1")
     monkeypatch.setenv("CONTEXT_ENGINE_EMBEDDER", "none")
     monkeypatch.setenv("CONTEXT_ENGINE_FALKORDB_LITE_PATH", str(tmp_path / "graph.db"))
@@ -73,7 +72,7 @@ def repo_name() -> str:
 
 @pytest.fixture()
 def container(settings, pot_id, repo_name):
-    """A fully-wired container on the default graph backend, no LLM / DB / Redis.
+    """A fully-wired container on FalkorDB Lite, no LLM / DB / Redis.
 
     The pot resolves to a single GitHub repo via ``ExplicitPotResolution``.
     """

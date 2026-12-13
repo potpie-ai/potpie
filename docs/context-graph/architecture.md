@@ -95,8 +95,13 @@ flowchart TB
    optional reconciliation agent). That public FastAPI app is the **second HTTP
    root**. **Default backend here: `falkordb`** (via `settings.graph_db_backend()`),
    in embedded Lite mode unless `CONTEXT_ENGINE_FALKORDB_URL` and
-   `CONTEXT_ENGINE_FALKORDB_MODE=server` name a server.
+   `CONTEXT_ENGINE_FALKORDB_MODE=server` name a server. On Windows and Intel
+   macOS, where FalkorDB has no graph module, the default is `ladybug`.
    It is a distinct Context Engine delivery root.
+
+   Upgrade note: this server used to default to Neo4j, and Neo4j support is
+   removed. `GRAPH_DB_BACKEND=neo4j` is rejected at startup. No tool migrates a
+   Neo4j graph to FalkorDB; rebuild the graph by re-ingesting the pot's sources.
 
 Both roots run the same domain/application code over a swappable `GraphBackend`;
 they differ only in wiring and default storage.

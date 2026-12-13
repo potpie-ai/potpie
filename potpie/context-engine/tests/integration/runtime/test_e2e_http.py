@@ -58,7 +58,8 @@ def _seed(container, pot_id: str) -> None:
 
 
 def _count_entities(container, pot_id: str) -> int:
-    return container.backend.analytics.counts(pot_id)["entities"]
+    graph = container.backend.graph_provider(pot_id)
+    return graph.ro_query("MATCH (e:Entity) RETURN count(e)").result_set[0][0]
 
 
 @pytest.fixture()
@@ -133,6 +134,31 @@ def test_http_auth_dev_no_auth_mode_allows(make_client, pot_id) -> None:
     client = make_client(allow_no_auth=True)
     r = client.post(f"{API}/status", json={"pot_id": pot_id})
     assert r.status_code == 200
+
+
+def test_http_status_reports_an_unready_graph_backend(
+    settings, monkeypatch, pot_id, repo_name
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from potpie_context_engine.adapters.inbound.http import deps
+    from potpie_context_engine.adapters.inbound.http.app import create_app
+    from potpie_context_engine.bootstrap.http_projects import ExplicitPotResolution
+    from potpie_context_engine.bootstrap.ingestion_server import build_ingestion_server
+
+    monkeypatch.setenv("CONTEXT_ENGINE_FALKORDB_MODE", "server")
+    monkeypatch.setenv("CONTEXT_ENGINE_ALLOW_NO_AUTH", "1")
+    unready = build_ingestion_server(
+        settings=settings, pots=ExplicitPotResolution({pot_id: repo_name})
+    )
+    app = create_app()
+    app.dependency_overrides[deps.get_container_or_503] = lambda: unready
+    app.dependency_overrides[deps.get_db_optional] = lambda: None
+
+    body = TestClient(app).post(f"{API}/status", json={"pot_id": pot_id}).json()
+
+    assert body["ok"] is False
+    assert "resolver_unavailable" in body["coverage"]["missing"]
 
 
 # ---------------------------------------------------------------------------
