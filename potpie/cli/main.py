@@ -1,17 +1,28 @@
 """The ``potpie`` console entrypoint (see ``[project.scripts]``).
 
-The Typer app lives in :mod:`potpie.cli.app`. This module stays import-light,
-so the entry point can decide what an invocation needs before it loads the
-app. The app's names (``app``, ``build_app``, ``run_cli`` ...) are still read
-from here; they load :mod:`potpie.cli.app` when first asked for.
+``resolve``, ``search`` and ``record`` against the running local daemon are
+answered by :mod:`potpie.cli.fast_path`, which loads neither the command
+framework nor the operation catalog. Every other invocation, and any of those
+three the fast path declines, runs the Typer app in :mod:`potpie.cli.app`.
+
+This module stays import-light so the fast path is reached first. The app's
+names (``app``, ``build_app``, ``run_cli`` ...) are still read from here; they
+load :mod:`potpie.cli.app` when first asked for.
 
     Run: ``potpie --help`` (or ``python -m potpie.cli.main --help``)
 """
 
 from __future__ import annotations
 
+import sys
+
 
 def main() -> None:
+    from potpie.cli.fast_path import try_run
+
+    exit_code = try_run(sys.argv[1:])
+    if exit_code is not None:
+        raise SystemExit(exit_code)
     from potpie.cli.app import main as run_app
 
     run_app()

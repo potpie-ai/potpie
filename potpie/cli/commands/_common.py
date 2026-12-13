@@ -120,10 +120,28 @@ def _new_cli_state() -> dict[str, Any]:
         # memo spans the whole command.
         "pot_directory_factory": None,
         "managed_pots": None,
+        # ``time.perf_counter()`` at which a command resumed from a recorded
+        # exchange really began (see ``set_command_started_at``).
+        "command_started_at": None,
     }
 
 
 _state: dict[str, Any] = _new_cli_state()
+
+
+def set_command_started_at(started_at: float | None) -> None:
+    """Measure command durations from ``started_at`` instead of the body's start.
+
+    A command resumed from a recorded exchange runs its body after the
+    operation was already answered; its reported duration still has to cover
+    the whole invocation. ``None`` restores the default.
+    """
+    _state["command_started_at"] = started_at
+
+
+def _command_started_at() -> float:
+    started_at = _state.get("command_started_at")
+    return time.perf_counter() if started_at is None else started_at
 
 
 def set_json(value: bool) -> None:
@@ -542,6 +560,11 @@ def get_engine_client(explicit_pot: str | None = None, *, runtime: Any | None = 
                 )
             _state["engine_daemon_client"] = client
             _state["engine_daemon_key"] = key
+            # This process loaded the catalog and the daemon accepted it. If
+            # the fast path wanted a snapshot and had none, record one now.
+            snapshot = sys.modules.get("potpie.runtime.catalog_snapshot")
+            if snapshot is not None:
+                snapshot.store_if_requested(home)
         return client
 
     # Only a process that serves the engine itself needs the local engine; a
@@ -645,7 +668,7 @@ def activation_command_outcome(
         capture_activation_command_outcome,
     )
 
-    started_at = time.perf_counter()
+    started_at = _command_started_at()
 
     def capture(
         outcome: Literal["succeeded", "expected_failed", "cancelled"],
@@ -893,7 +916,7 @@ def contract() -> Iterator[None]:
     No command should leak a traceback; an unbuilt capability returns the
     structured not-implemented contract (exit 2) rather than crashing.
     """
-    start = time.perf_counter()
+    start = _command_started_at()
     result = "ok"
     error_code = "none"
     try:

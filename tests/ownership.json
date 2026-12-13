@@ -1305,6 +1305,37 @@
       ]
     },
     {
+      "path": "tests/cli/test_query_fast_path.py",
+      "owner": "cli",
+      "execution": "functional",
+      "tests": [
+        "test_a_plain_invocation_is_taken_and_read_as_the_command_reads_it",
+        "test_an_invocation_click_could_read_differently_is_left_to_click",
+        "test_whatever_the_fast_path_takes_it_reads_as_the_command_does",
+        "test_a_payload_is_what_the_typed_codec_sends_and_the_daemon_decodes"
+      ]
+    },
+    {
+      "path": "tests/cli/test_query_fast_path_daemon.py",
+      "owner": "cli",
+      "execution": "functional",
+      "tests": [
+        "test_a_plain_success_is_answered_without_the_command_framework_or_catalog",
+        "test_a_result_near_the_output_budget_is_cut_exactly_as_the_full_cli_cuts_it",
+        "test_a_failure_the_daemon_reports_is_shown_as_the_full_cli_shows_it",
+        "test_a_write_whose_reply_is_lost_is_sent_once_and_reported_as_unknown",
+        "test_a_write_the_store_refuses_is_not_reported_as_written",
+        "test_a_daemon_with_another_catalog_is_left_to_the_full_cli",
+        "test_what_the_fast_path_does_not_cover_runs_the_full_cli",
+        "test_the_first_command_records_the_catalog_and_the_next_one_is_fast",
+        "test_a_write_the_full_cli_would_not_send_is_not_sent",
+        "test_json_output_does_not_depend_on_the_text_layout",
+        "test_both_paths_record_the_same_telemetry",
+        "test_a_failure_finished_by_the_full_cli_is_timed_from_the_start",
+        "test_consent_given_while_the_daemon_answers_applies_to_the_next_command"
+      ]
+    },
+    {
       "path": "tests/cli/test_read_adjustments_cli.py",
       "previous_path": "tests/unit/test_read_adjustments_cli.py",
       "owner": "cli",
@@ -2489,6 +2520,18 @@
       ]
     },
     {
+      "path": "tests/runtime/test_catalog_snapshot.py",
+      "owner": "runtime",
+      "execution": "functional",
+      "tests": [
+        "test_a_stored_snapshot_gives_back_the_live_catalog",
+        "test_a_snapshot_that_no_longer_describes_the_install_is_not_used",
+        "test_a_snapshot_another_user_could_have_written_is_not_used",
+        "test_a_snapshot_is_written_only_when_a_fast_command_asked_for_it",
+        "test_a_snapshot_is_not_written_for_modules_that_changed_while_loaded"
+      ]
+    },
+    {
       "path": "tests/runtime/test_commit_access.py",
       "previous_path": "tests/unit/test_commit_access.py",
       "owner": "runtime",
@@ -2527,6 +2570,21 @@
       "tests": [
         "test_parse_env_line",
         "test_load_env_file_respects_existing"
+      ]
+    },
+    {
+      "path": "tests/runtime/test_fast_client.py",
+      "owner": "runtime",
+      "execution": "functional",
+      "tests": [
+        "test_a_daemon_that_is_not_exactly_compatible_is_not_sent_an_operation",
+        "test_a_success_is_read_from_the_recorded_exchange",
+        "test_the_typed_client_finishes_a_recorded_exchange_without_the_socket",
+        "test_a_recorded_exchange_answers_only_the_request_that_was_sent",
+        "test_a_lost_reply_is_replayed_as_lost_not_sent_again",
+        "test_an_answer_the_typed_client_would_reject_is_not_a_success",
+        "test_an_unreadable_answer_is_recorded_as_sent_and_unreadable",
+        "test_an_operation_no_connection_could_carry_is_recorded_as_not_sent"
       ]
     },
     {

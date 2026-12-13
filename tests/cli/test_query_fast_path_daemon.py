@@ -1,0 +1,486 @@
+"""The fast path against a daemon: same answers as the full CLI, one dispatch.
+
+Each test runs ``potpie`` as a process, twice: through the console entry
+point, which tries the fast path, and through ``potpie.cli.app``, which never
+does. A stand-in daemon scripts the answer and counts what it was sent.
+"""
+
+# ruff: noqa: S101 - pytest tests use assertions intentionally.
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+from potpie_context_engine import Success
+from potpie_context_engine.core.agent_envelope import (
+    DEFAULT_OUTPUT_BUDGET_BYTES,
+    AgentEnvelope,
+    CoverageReport,
+    EvidenceItem,
+)
+from potpie_context_engine.core.ports.agent_context import RecordReceipt
+
+from potpie.cli.telemetry.preferences import TelemetryPreferences, save_preferences
+from potpie.runtime import catalog_snapshot
+from potpie.runtime.codec import encode_response
+from potpie.runtime.protocol import SuccessResponse
+from tests.support.scripted_daemon import (
+    DROP,
+    ScriptedDaemon,
+    failure,
+    scripted_daemon,
+    success,
+)
+
+pytestmark = pytest.mark.integration
+
+FAST = "potpie.cli.main"
+FULL = "potpie.cli.app"
+#: Loading any of these is the cost the fast path exists to avoid.
+_HEAVY = ("typer", "httpx", "potpie.runtime.operations", "potpie.cli.app")
+_MARKER = "\nLOADED="
+_SCRIPT = """
+import sys
+sys.argv[0] = "potpie"
+from {module} import main
+try:
+    main()
+    code = 0
+except SystemExit as stop:
+    code = stop.code
+sys.stdout.flush()
+loaded = [name for name in {heavy!r} if name in sys.modules]
+sys.stderr.write({marker!r} + ",".join(loaded))
+raise SystemExit(code)
+"""
+
+
+@dataclass(frozen=True)
+class Run:
+    stdout: str
+    stderr: str
+    code: int
+    loaded: tuple[str, ...]
+
+    @property
+    def shown(self) -> tuple[str, str, int]:
+        """What the caller of ``potpie`` can observe."""
+        return self.stdout, self.stderr, self.code
+
+
+@pytest.fixture
+def home(tmp_path: Path) -> Path:
+    home = tmp_path / "state"
+    home.mkdir(mode=0o700)
+    # What the full CLI leaves behind after its first compatible handshake.
+    assert catalog_snapshot.store(home)
+    return home
+
+
+def _potpie(module: str, argv: list[str], home: Path, **env: str) -> Run:
+    root = home.parent
+    result = subprocess.run(  # noqa: S603 - this interpreter and fixed arguments
+        [
+            sys.executable,
+            "-c",
+            _SCRIPT.format(module=module, heavy=_HEAVY, marker=_MARKER),
+            *argv,
+        ],
+        cwd=root,
+        env={
+            **os.environ,
+            "HOME": str(root / "user"),
+            "XDG_CONFIG_HOME": str(root / "xdg"),
+            "CONTEXT_ENGINE_HOME": str(home),
+            "CONTEXT_ENGINE_HOST_MODE": "daemon",
+            "POTPIE_TELEMETRY_DISABLED": "1",
+            "NO_COLOR": "1",
+            "COLUMNS": "100",
+            **env,
+        },
+        text=True,
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+    stderr, _, loaded = result.stderr.rpartition(_MARKER)
+    return Run(
+        stdout=result.stdout,
+        stderr=stderr,
+        code=result.returncode,
+        loaded=tuple(name for name in loaded.split(",") if name),
+    )
+
+
+def _wire(value: object) -> object:
+    """``value`` as the daemon writes it into a response."""
+    response = SuccessResponse(
+        protocol_version=3, request_id="-", outcome=Success(value)
+    )
+    return encode_response(response)["outcome"]["value"]
+
+
+def _envelope(items: int, *, text: str = "retries need jitter") -> dict[str, Any]:
+    envelope = AgentEnvelope(
+        pot_id="pot_1",
+        intent="debugging",
+        items=tuple(
+            EvidenceItem(
+                include="decisions",
+                candidate_key=f"decision:{index}",
+                score=0.5,
+                payload={"summary": f"{text} {index}", "source_ref": f"adr/{index}"},
+                coverage_status="complete",
+                breakdown={"semantic": 0.5},
+            )
+            for index in range(items)
+        ),
+        coverage=(
+            CoverageReport(
+                include="decisions", status="complete", candidate_pool=items
+            ),
+        ),
+        overall_confidence="high",
+        as_of=datetime(2026, 12, 13, 9, 30, tzinfo=UTC),
+    )
+    wire = _wire(envelope)
+    assert isinstance(wire, dict)
+    for item in wire["items"]:
+        # A store may hand back whole numbers; JSON carries them as integers.
+        item["score"] = 1
+    return wire
+
+
+def _receipt(**changes: Any) -> object:
+    fields: dict[str, Any] = {
+        "pot_id": "pot_1",
+        "record_type": "fix",
+        "accepted": True,
+        "record_id": "rec_1",
+        "mutations_applied": 2,
+    }
+    return _wire(RecordReceipt(**{**fields, **changes}))
+
+
+RECORD = ["record", "--type", "fix", "--summary", "retries need jitter"]
+
+
+@pytest.mark.parametrize(
+    ("argv", "value"),
+    [
+        (["--json", "search", "retry policy", "--limit", "3"], _envelope(3)),
+        (["search", "retry policy"], _envelope(3)),
+        (
+            ["--json", "resolve", "fix the retry policy", "--pot", "payments"],
+            _envelope(2),
+        ),
+        (["resolve", "fix the retry policy", "--mode", "balanced"], _envelope(0)),
+        (["--json", *RECORD, "--detail", "why=a=b"], _receipt()),
+        (RECORD, _receipt(status="duplicate", mutations_applied=0)),
+    ],
+    ids=lambda case: " ".join(case) if isinstance(case, list) else "",
+)
+def test_a_plain_success_is_answered_without_the_command_framework_or_catalog(
+    argv: list[str], value: object, home: Path
+) -> None:
+    with scripted_daemon(home, lambda _request: success(value)) as daemon:
+        fast = _potpie(FAST, argv, home)
+        full = _potpie(FULL, argv, home)
+
+    assert fast.loaded == ()
+    assert {"typer", "potpie.runtime.operations"} <= set(full.loaded)
+    assert fast.code == 0
+    assert fast.stdout.strip()
+    assert fast.shown == full.shown
+    by_fast, by_full = _operations(daemon)
+    assert _sent(by_fast) == _sent(by_full)
+
+
+@pytest.mark.parametrize("output", [["--json"], []], ids=["json", "text"])
+@pytest.mark.parametrize("items", [80, 90, 400])
+def test_a_result_near_the_output_budget_is_cut_exactly_as_the_full_cli_cuts_it(
+    items: int, output: list[str], home: Path
+) -> None:
+    # 87 of these items fit the budget: 80 pass whole, 90 and 400 are cut.
+    value = _envelope(items, text="x" * 180)
+    argv = [*output, "search", "retry policy"]
+    with scripted_daemon(home, lambda _request: success(value)):
+        fast = _potpie(FAST, argv, home)
+        full = _potpie(FULL, argv, home)
+
+    assert fast.loaded == ()
+    assert fast.shown == full.shown
+    if output:
+        assert len(fast.stdout.encode()) <= DEFAULT_OUTPUT_BUDGET_BYTES + 1
+
+
+@pytest.mark.parametrize("output", [["--json"], []], ids=["json", "text"])
+def test_a_failure_the_daemon_reports_is_shown_as_the_full_cli_shows_it(
+    output: list[str], home: Path
+) -> None:
+    refused = failure(
+        category="selection",
+        code="pot_not_found",
+        message="no pot named 'payments'",
+    )
+    argv = [*output, "search", "retry policy", "--pot", "payments"]
+    with scripted_daemon(home, lambda _request: refused) as daemon:
+        fast = _potpie(FAST, argv, home)
+        full = _potpie(FULL, argv, home)
+
+    assert fast.code != 0
+    assert "no pot named 'payments'" in fast.stdout + fast.stderr
+    assert fast.shown == full.shown
+    by_fast, by_full = _operations(daemon)
+    assert _sent(by_fast) == _sent(by_full)
+
+
+@pytest.mark.parametrize("output", [["--json"], []], ids=["json", "text"])
+def test_a_write_whose_reply_is_lost_is_sent_once_and_reported_as_unknown(
+    output: list[str], home: Path
+) -> None:
+    argv = [*output, *RECORD]
+    with scripted_daemon(home, lambda _request: DROP) as daemon:
+        fast = _potpie(FAST, argv, home)
+        sent_by_fast = len(daemon.operations("record"))
+        full = _potpie(FULL, argv, home)
+
+    assert sent_by_fast == 1
+    assert fast.code != 0
+    assert "inspect operation state before retrying" in fast.stdout + fast.stderr
+    assert fast.shown == full.shown
+
+
+def test_a_write_the_store_refuses_is_not_reported_as_written(home: Path) -> None:
+    refused = _receipt(
+        accepted=False, status="rejected", mutations_applied=0, detail="unknown scope"
+    )
+    argv = ["--json", *RECORD]
+    with scripted_daemon(home, lambda _request: success(refused)) as daemon:
+        fast = _potpie(FAST, argv, home)
+        sent_by_fast = len(daemon.operations("record"))
+        full = _potpie(FULL, argv, home)
+
+    assert sent_by_fast == 1
+    assert fast.code != 0
+    assert fast.shown == full.shown
+
+
+def test_a_daemon_with_another_catalog_is_left_to_the_full_cli(home: Path) -> None:
+    argv = ["--json", "search", "retry policy"]
+    answer = lambda _request: success(_envelope(1))  # noqa: E731
+    with scripted_daemon(home, answer, fingerprint="0" * 64) as daemon:
+        fast = _potpie(FAST, argv, home)
+        full = _potpie(FULL, argv, home)
+
+    assert daemon.operations("search") == []
+    assert fast.code != 0
+    assert "potpie.cli.app" in fast.loaded
+    assert fast.shown == full.shown
+
+
+@pytest.mark.parametrize(
+    "decline",
+    [
+        {
+            "CONTEXT_ENGINE_HOST_MODE": "in_process",
+            "CONTEXT_ENGINE_BACKEND": "embedded",
+        },
+        {"POTPIE_FORCE_UI": "1"},
+    ],
+    ids=["in-process host", "styled output"],
+)
+def test_what_the_fast_path_does_not_cover_runs_the_full_cli(
+    decline: dict[str, str], home: Path
+) -> None:
+    with scripted_daemon(home, lambda _request: success(_envelope(1))):
+        declined = _potpie(FAST, ["search", "retry policy"], home, **decline)
+
+    assert "potpie.cli.app" in declined.loaded
+
+
+def test_the_first_command_records_the_catalog_and_the_next_one_is_fast(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "state"
+    argv = ["--json", "search", "retry policy"]
+    with scripted_daemon(home, lambda _request: success(_envelope(1))):
+        first = _potpie(FAST, argv, home)
+        second = _potpie(FAST, argv, home)
+
+    assert "potpie.runtime.operations" in first.loaded
+    assert second.loaded == ()
+    assert first.shown == second.shown
+
+
+@pytest.mark.parametrize(
+    ("argv", "decline"),
+    [
+        # What a shell runs to ask for completions; the words are not a command.
+        (RECORD, {"_POTPIE_COMPLETE": "source_bash"}),
+        (["--json", *RECORD, "--pot", " "], {}),
+    ],
+    ids=["shell completion", "blank pot"],
+)
+def test_a_write_the_full_cli_would_not_send_is_not_sent(
+    argv: list[str], decline: dict[str, str], home: Path
+) -> None:
+    with scripted_daemon(home, lambda _request: success(_receipt())) as daemon:
+        fast = _potpie(FAST, argv, home, **decline)
+        full = _potpie(FULL, argv, home, **decline)
+
+    assert daemon.operations("record") == []
+    assert fast.shown == full.shown
+
+
+def test_json_output_does_not_depend_on_the_text_layout(home: Path) -> None:
+    # The text layout cannot draw this payload; ``--json`` never lays it out.
+    value = _envelope(1)
+    value["items"][0]["payload"]["relations"] = 1
+    argv = ["--json", "search", "retry policy"]
+    with scripted_daemon(home, lambda _request: success(value)):
+        fast = _potpie(FAST, argv, home)
+        full = _potpie(FULL, argv, home)
+
+    assert fast.code == 0
+    assert json.loads(fast.stdout)["items"][0]["payload"]["relations"] == 1
+    assert fast.shown == full.shown
+
+
+#: A sink is configured, and the flusher that would ship the spool is not
+#: started, so the spool is what the command recorded.
+_TELEMETRY = {
+    "POTPIE_TELEMETRY_DISABLED": "0",
+    "POTPIE_PRODUCT_ANALYTICS_ENABLED": "1",
+    "POTPIE_POSTHOG_API_KEY": "phc_scripted",
+    "POTPIE_POSTHOG_HOST": "http://127.0.0.1:9",
+    "POTPIE_SENTRY_ENABLED": "1",
+    "POTPIE_SENTRY_DSN": "http://scripted@127.0.0.1:9/1",
+    "POTPIE_TELEMETRY_FLUSHER": "1",
+}
+_NOT_FOUND = failure(
+    category="selection", code="pot_not_found", message="no pot named 'payments'"
+)
+
+
+def _take_spool(home: Path) -> list[dict[str, Any]]:
+    path = home.parent / "xdg" / "potpie" / "telemetry" / "spool.jsonl"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+    path.unlink()
+    return [json.loads(line) for line in lines]
+
+
+def _recorded(spool: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+    """What was recorded, without the ids and durations that differ per run."""
+    recorded: list[tuple[Any, ...]] = []
+    for record in spool:
+        if record["kind"] == "analytics":
+            event = record["event"]
+            recorded.append(("analytics", event["event"], sorted(event["properties"])))
+        else:
+            recorded.append(("metric", record["name"], record["attributes"]))
+    return sorted(recorded, key=repr)
+
+
+@pytest.mark.parametrize(
+    ("argv", "outcome"),
+    [
+        (["--json", "search", "retry policy"], success(_envelope(3))),
+        (["resolve", "fix the retry policy"], success(_envelope(2))),
+        (["--json", *RECORD], success(_receipt())),
+        (["--json", "search", "retry policy", "--pot", "payments"], _NOT_FOUND),
+    ],
+    ids=["search", "resolve", "record", "failure"],
+)
+def test_both_paths_record_the_same_telemetry(
+    argv: list[str], outcome: object, home: Path
+) -> None:
+    with scripted_daemon(home, lambda _request: outcome):
+        _potpie(FAST, argv, home, **_TELEMETRY)
+        by_fast = _take_spool(home)
+        _potpie(FULL, argv, home, **_TELEMETRY)
+        by_full = _take_spool(home)
+
+    assert by_fast
+    assert _recorded(by_fast) == _recorded(by_full)
+
+
+def test_a_failure_finished_by_the_full_cli_is_timed_from_the_start(
+    home: Path,
+) -> None:
+    def slow(_request: dict[str, Any]) -> object:
+        time.sleep(0.4)
+        return _NOT_FOUND
+
+    with scripted_daemon(home, slow):
+        _potpie(FAST, ["--json", "search", "retry policy"], home, **_TELEMETRY)
+
+    spool = _take_spool(home)
+    activation = [
+        record["event"]["properties"]["duration_ms"]
+        for record in spool
+        if record["kind"] == "analytics"
+        and "duration_ms" in record["event"]["properties"]
+    ]
+    contract = [
+        record["value"]
+        for record in spool
+        if record["kind"] == "metric" and record["name"] == "ce.cli.duration_ms"
+    ]
+    assert activation and contract
+    assert min(activation + contract) >= 400
+
+
+@pytest.mark.parametrize(
+    "outcome", [success(_envelope(1)), _NOT_FOUND], ids=["success", "failure"]
+)
+def test_consent_given_while_the_daemon_answers_applies_to_the_next_command(
+    outcome: object, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home.parent / "xdg"))
+    argv = ["--json", "search", "retry policy"]
+
+    def opt_in_then_answer(_request: dict[str, Any]) -> object:
+        save_preferences(TelemetryPreferences(enabled=True))
+        return outcome
+
+    recorded = {}
+    with scripted_daemon(home, opt_in_then_answer):
+        for module in (FAST, FULL):
+            save_preferences(TelemetryPreferences(enabled=False))
+            _potpie(module, argv, home, **_TELEMETRY)
+            recorded[module] = _take_spool(home)
+
+    assert recorded == {FAST: [], FULL: []}
+
+
+def _operations(daemon: ScriptedDaemon) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The one operation each of the two runs sent, in order."""
+    sent = [
+        request
+        for request, _agent in daemon.received
+        if request["operation"] != "daemon.handshake"
+    ]
+    assert len(sent) == 2, sent
+    return sent[0], sent[1]
+
+
+def _sent(request: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        request["operation"],
+        request["selector"],
+        request["payload"],
+        request["destructive_intent"],
+    )

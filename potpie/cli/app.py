@@ -5,8 +5,8 @@ routes context operations through ``EngineClient`` and Potpie-owned operations
 through finite root services. ``CONTEXT_ENGINE_HOST_MODE`` selects the local or
 canonical daemon ``EngineClient`` without changing command contracts.
 
-The console entrypoint is ``potpie.cli.main``, which loads this module to run
-the app.
+The console entrypoint is ``potpie.cli.main``, which loads this module unless
+the invocation is one its fast path answers.
 
     Run: ``potpie --help`` (or ``python -m potpie.cli.main --help``)
 """
@@ -18,6 +18,7 @@ import json
 import platform
 import sys
 from collections.abc import Callable, Sequence
+from typing import Any
 from importlib import import_module
 
 import click
@@ -110,11 +111,19 @@ def _apply_host_override(raw: str) -> None:
 
 
 def prepare_invocation(
-    *, json_output: bool, verbose: bool, bind_telemetry: Callable[[], object]
+    *,
+    json_output: bool,
+    verbose: bool,
+    bind_telemetry: Callable[[], object],
+    telemetry: tuple[Any, Any] | None = None,
 ) -> None:
     """Set one invocation's output mode, environment, logging and telemetry.
 
-    Everything the root options decide before a command body runs.
+    Everything the root options decide before a command body runs, for the
+    root callback and for a command resumed without one. ``telemetry`` is the
+    ``(crash report, analytics)`` settings to use instead of reading them now:
+    a resumed command keeps the consent that held before its operation was
+    sent.
     """
     from potpie.cli.telemetry import sentry_runtime, settings
     from potpie.cli.telemetry.product_analytics import (
@@ -141,8 +150,12 @@ def prepare_invocation(
     bind_telemetry()
     # Arms crash capture and routes metrics to the telemetry spool; the
     # Sentry SDK is initialised only if an unexpected error needs reporting.
-    sentry_runtime.configure_cli_sentry(settings.load_sentry_settings())
-    configure_product_analytics(settings.load_product_analytics_settings())
+    crash_reports, analytics = telemetry or (
+        settings.load_sentry_settings(),
+        settings.load_product_analytics_settings(),
+    )
+    sentry_runtime.configure_cli_sentry(crash_reports)
+    configure_product_analytics(analytics)
 
 
 _Attach = Callable[[typer.Typer], None]
