@@ -7,8 +7,11 @@ real FalkorDB, through the backend as ``build_backend`` wires it.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
+from potpie_context_engine.adapters.outbound.graph import falkordb_inspection
 from potpie_context_engine.adapters.outbound.graph.backends import build_backend
 from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
     ensure_pot_indexes,
@@ -81,6 +84,32 @@ def _chain(pot_id: str, *keys: str, fact: str | None = None) -> MutationBatch:
     )
 
 
+def _claims(pot_id: str, *pairs: tuple[str, str]) -> MutationBatch:
+    """One ``DEPENDS_ON`` claim of ``pot_id`` per ``(subject, object)`` pair."""
+    keys = dict.fromkeys(key for pair in pairs for key in pair)
+    return MutationBatch(
+        event_ref=EventRef(
+            event_id=f"e-{pot_id}", source_system="agent", pot_id=pot_id
+        ),
+        summary="claims",
+        entity_upserts=[
+            EntityUpsert(entity_key=key, labels=("Service",)) for key in keys
+        ],
+        edge_upserts=[
+            EdgeUpsert(
+                edge_type="DEPENDS_ON",
+                from_entity_key=src,
+                to_entity_key=tgt,
+                properties={
+                    "fact": f"{src} depends on {tgt}",
+                    "claim_key": f"claim:{src}>{tgt}",
+                },
+            )
+            for src, tgt in pairs
+        ],
+    )
+
+
 def _pairs(rows) -> set[tuple[str, str]]:
     return {(row.subject_key, row.object_key) for row in rows}
 
@@ -127,6 +156,23 @@ def test_a_read_finds_only_its_own_pots_claims(backend) -> None:
     assert not backend.inspection.path(
         pot_id="pot-a", from_key="service:b1", to_key="service:b3"
     ).edges
+
+
+def test_claims_are_found_by_key_with_and_without_their_predicate(backend) -> None:
+    pairs = (("service:a", "service:b"), ("service:b", "service:c"))
+    backend.mutation.apply(_claims("pot-a", *pairs), expected_pot_id="pot-a")
+    backend.mutation.apply(_claims("pot-b", pairs[0]), expected_pot_id="pot-b")
+    find = backend.claim_query.find_claims
+
+    named = ClaimQueryFilter(
+        pot_id="pot-a", claim_key_in=("claim:service:b>service:c", "claim:none")
+    )
+    assert _pairs(find(named)) == {pairs[1]}
+    assert _pairs(find(replace(named, predicate_in=("DEPENDS_ON",)))) == {pairs[1]}
+    # The other filters still apply to a claim found by its key.
+    assert find(replace(named, predicate_in=("USES",))) == []
+    assert find(replace(named, subject_key_in=("service:a",))) == []
+    assert find(replace(named, pot_id="pot-b")) == []
 
 
 def test_no_read_of_a_pot_nobody_wrote_creates_its_graph(backend) -> None:
@@ -293,3 +339,151 @@ def test_a_slice_leaves_out_what_the_reader_may_not_see(backend) -> None:
         pot_id=pot, filter_=ClaimQueryFilter(pot_id=pot)
     )
     assert len(everything.nodes) == 4 and len(everything.edges) == 3
+
+
+#: What each claim of ``_text_pot`` holds besides its endpoints, by subject.
+_TEXTS = {
+    "service:t01": "r.fact = 'Merged PR #42 today'",
+    "service:t02": "r.source_refs = ['https://github.com/acme/app/pull/42']",
+    # JSON text, as an older engine stored a map: its slashes are escaped.
+    "service:t03": 'r.note = \'{"url":"https:\\\\/\\\\/g\\\\/pull\\\\/42"}\'',
+    # The needle "pr 42" lies across the end of one field and the next.
+    "service:t04": "r.fact = 'see the pr', r.description = '42 files changed'",
+    "service:t05": 'r.note = \'{"title":"\\\\u0050R #42"}\'',
+    "service:t06": "r.fact = 'PR 7 only'",
+    "service:t07": "r.fact = 'follow-up to pr 420'",
+    "service:t08": "r.count = 42",
+    "service:t09": "r.tags = ['release', 'PR-42']",
+    # A left-to-right mark, which Python prints as "\\u200e", before "ng-123".
+    "service:t10": "r.note = ['\u200eng-123']",
+    "service:t11": "r.fact = 'Closes ENG-123'",
+    # The Kelvin sign lowercases to "k".
+    "service:t12": "r.fact = 'Ticket S\u212a-9'",
+    # A delete character, which Python prints as "\\x7f", and the mark again:
+    # these needles begin with the escape itself.
+    "service:t14": "r.note = ['\x7f-123']",
+    "service:t15": "r.note = ['\u200e-456']",
+    # Decoded, this JSON text holds None, which JSON spells "null".
+    "service:t13": "r.note = '{\"reviewer\": null}'",
+}
+
+
+def _text_pot(backend, pot: str) -> None:
+    keys = sorted(_TEXTS)
+    backend.mutation.apply(
+        _claims(pot, *((key, "service:target") for key in keys)),
+        expected_pot_id=pot,
+    )
+    graph = backend.graph_provider(pot)
+    for key, assignment in _TEXTS.items():
+        graph.query(
+            "MATCH (:Entity {entity_key: $key})-[r:RELATES_TO]->() "
+            f"SET r.description = NULL, {assignment}",
+            {"key": key},
+        )
+
+
+@pytest.mark.parametrize(
+    ("needles", "subjects"),
+    (
+        (
+            ("pr #42", "pr 42", "pr:42", "pr-42", "pr/42", "/pull/42"),
+            {"t01", "t02", "t03", "t04", "t05", "t07", "t09"},
+        ),
+        (("eng-123",), {"t10", "t11"}),
+        (("sk-9",), {"t12"}),
+        (("x7f-123",), {"t14"}),
+        (("u200e-456",), {"t15"}),
+        (("issue 42", "/issues/42"), set()),
+        # The stored JSON does not spell a missing value as Python prints
+        # it: every claim is fetched and checked.
+        (("none",), {"t13"}),
+    ),
+)
+def test_exact_text_finds_every_claim_whose_hydrated_text_holds_it(
+    backend, needles, subjects
+) -> None:
+    pot = "pot-text"
+    _text_pot(backend, pot)
+    find = backend.claim_query.find_claims
+    wanted = {f"service:{subject}" for subject in subjects}
+
+    for scope in (
+        {},
+        {"predicate_in": ("DEPENDS_ON",)},
+        {"object_key_in": ("service:target",)},
+        {"subject_key_in": tuple(sorted(_TEXTS))},
+    ):
+        filter_ = ClaimQueryFilter(pot_id=pot, exact_text_in=needles, **scope)
+        assert {row.subject_key for row in find(filter_)} == wanted, scope
+        if wanted:
+            assert len(find(replace(filter_, limit=1))) == 1
+
+
+def test_a_whole_pot_slice_is_the_same_page_from_its_first_subjects(
+    backend, monkeypatch
+) -> None:
+    pot = "pot-page"
+    backend.mutation.apply(
+        _claims(
+            pot,
+            ("service:a", "service:b"),
+            ("service:b", "service:c"),
+            ("service:b", "service:e"),
+            ("service:b", "service:g"),
+            ("service:c", "service:d"),
+            ("service:e", "service:f"),
+            ("service:g", "service:h"),
+        ),
+        expected_pot_id=pot,
+    )
+    # What a page must not be thrown by: a second claim of one triple, a
+    # second entity with one key, and claims of a document section, which a
+    # slice shows after every other.
+    backend.graph_provider(pot).query(
+        "MATCH (a:Entity {entity_key:'service:a'})-[r:RELATES_TO]->(b:Entity) "
+        "CREATE (a)-[:RELATES_TO {name: r.name, record_id: 'second'}]->(b) "
+        "CREATE (twin:Entity {entity_key: 'service:b'}) "
+        "CREATE (x:Entity {entity_key: 'docsection:x'}) "
+        "CREATE (a)-[:RELATES_TO {name: 'DOCUMENTS', record_id: 'out'}]->(x) "
+        "CREATE (x)-[:RELATES_TO {name: 'DOCUMENTS', record_id: 'in'}]->(a) "
+        "WITH twin UNWIND ['service:d', 'service:f', 'service:h'] AS key "
+        "MATCH (target:Entity {entity_key: key}) "
+        "CREATE (twin)-[:RELATES_TO {name: 'DEPENDS_ON', record_id: key}]->(target)"
+    )
+    monkeypatch.setattr(falkordb_inspection, "_MAX_NODES", 3)
+
+    def page(edges: int, subjects: int):
+        monkeypatch.setattr(falkordb_inspection, "_MAX_EDGES", edges)
+        monkeypatch.setattr(falkordb_inspection, "_PAGE_SUBJECTS", subjects)
+        seen = backend.inspection.slice(
+            pot_id=pot, filter_=ClaimQueryFilter(pot_id=pot)
+        )
+        assert seen.truncated
+        return [
+            (edge.from_key, edge.to_key, dict(edge.properties)["record_id"])
+            for edge in seen.edges
+        ]
+
+    # With no subjects to start from, every claim of the pot is sorted.
+    whole = page(4, 0)
+    assert [edge[:2] for edge in whole] == [
+        ("service:a", "service:b"),
+        ("service:a", "service:b"),
+        ("service:b", "service:c"),
+        ("service:b", "service:d"),
+    ]
+    # One subject leaves the page short, two and three end between or on the
+    # entities that share a key, four fill it, nine are more than the pot has.
+    for subjects in (1, 2, 3, 4, 9):
+        assert page(4, subjects) == whole, subjects
+    # A page cut between the two claims of one triple keeps the same one.
+    assert page(1, 2) == page(1, 0) == whole[:1]
+
+    # With four subjects the page is theirs: the whole pot is never sorted.
+    def unused(*args, **kwargs):
+        raise AssertionError("sorted the whole pot")
+
+    monkeypatch.setattr(falkordb_inspection, "_edges_cypher", unused)
+    assert page(4, 4) == whole
+    assert page(1, 2) == whole[:1]

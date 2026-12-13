@@ -57,6 +57,10 @@ _MAX_NODES = 2000
 _MAX_EDGES = 4000
 _MAX_DEPTH = 4
 
+# Subjects whose claims a whole-pot slice reads before it sorts every claim.
+# A large pot fills the page from its first subjects; 6,000 is half as many
+# again as the edges of a page, for subjects that have no claim to show.
+_PAGE_SUBJECTS = 6000
 # Steps a path search may read per hop before it reports itself incomplete.
 _MAX_PATH_STEPS = 50_000
 
@@ -111,10 +115,52 @@ def _edges_cypher(
         + ("" if include_invalid else " AND r.invalid_at IS NULL")
         + (" AND r.name IN $preds" if predicates else "")
         + _visible(visible)
-        # The page is ordered and cut before any property map is built.
+        # The page is ordered and cut before any property map is built. The
+        # claim's id settles which of several claims of one triple the cut
+        # keeps, here and in ``_first_edges_cypher``.
         + "\nWITH a, r, b ORDER BY CASE WHEN a.entity_key STARTS WITH 'docsection:'"
         " OR b.entity_key STARTS WITH 'docsection:' THEN 1 ELSE 0 END,"
-        " a.entity_key, b.entity_key, r.name LIMIT $limit"
+        " a.entity_key, b.entity_key, r.name, id(r) LIMIT $limit"
+        "\nRETURN a.entity_key AS source, b.entity_key AS target,"
+        f" r.name AS predicate, {_EDGE_PROPS}"
+    )
+
+
+def _first_edges_cypher(
+    *, predicates: bool, include_invalid: bool, visible: tuple[str, ...] = ()
+) -> str:
+    """The head of ``_edges_cypher``'s page, read from its first subjects.
+
+    That page puts claims with no ``docsection:`` endpoint first, by subject
+    key. So the claims of the ``$subjects`` smallest such keys, in the same
+    order, are the head of the page: every other claim sorts after them. The
+    query returns them only when they fill the page and the last one is
+    ``settled``: its subject is not the last one read, whose key a second
+    entity cut off by the limit may share, unless every subject was read.
+    Otherwise it returns nothing, and the caller sorts every claim.
+
+    For a pot's own graph only: the subjects are not scoped by pot.
+    """
+    return (
+        # ``coalesce``: an entity without a key sorts with these, and last.
+        "MATCH (s:Entity) WHERE"
+        " coalesce(s.entity_key STARTS WITH 'docsection:', false) = false"
+        " AND coalesce(s.retired,false)=false"
+        "\nWITH s ORDER BY s.entity_key LIMIT $subjects"
+        "\nWITH collect(s) AS first UNWIND first AS a"
+        "\nMATCH (a)-[r:RELATES_TO]->(b:Entity)"
+        f" WHERE {_LIVE}"
+        " AND coalesce(b.entity_key STARTS WITH 'docsection:', false) = false"
+        + ("" if include_invalid else " AND r.invalid_at IS NULL")
+        + (" AND r.name IN $preds" if predicates else "")
+        + _visible(visible)
+        + "\nWITH a, r, b, (size(first) < $subjects"
+        " OR a.entity_key <> last(first).entity_key) AS settled"
+        " ORDER BY a.entity_key, b.entity_key, r.name, id(r) LIMIT $limit"
+        # No property map is built for a page that is not used.
+        "\nWITH collect([a, r, b, settled]) AS page"
+        " WHERE size(page) = $limit AND last(page)[3]"
+        "\nUNWIND page AS claim WITH claim[0] AS a, claim[1] AS r, claim[2] AS b"
         "\nRETURN a.entity_key AS source, b.entity_key AS target,"
         f" r.name AS predicate, {_EDGE_PROPS}"
     )
@@ -343,16 +389,23 @@ class FalkorDBInspection:
         edge_params: dict[str, Any] = {"gid": pot_id, "limit": _MAX_EDGES + 1}
         if preds:
             edge_params["preds"] = preds
-        edge_recs = self._query(
-            _edges_cypher(
-                self._per_pot,
-                predicates=bool(preds),
-                include_invalid=bool(filter_.include_invalidated),
-                visible=("r", "a", "b") if visible else (),
-            ),
-            edge_params,
-            allowed,
-        )
+        shape: dict[str, Any] = {
+            "predicates": bool(preds),
+            "include_invalid": bool(filter_.include_invalidated),
+            "visible": ("r", "a", "b") if visible else (),
+        }
+        edge_recs: list[dict[str, Any]] = []
+        # A pot whose entities fit the node page is cheap to sort whole.
+        if self._per_pot and _PAGE_SUBJECTS and len(node_recs) > _MAX_NODES:
+            edge_recs = self._query(
+                _first_edges_cypher(**shape),
+                {**edge_params, "subjects": _PAGE_SUBJECTS},
+                allowed,
+            )
+        if not edge_recs:
+            edge_recs = self._query(
+                _edges_cypher(self._per_pot, **shape), edge_params, allowed
+            )
         nodes = tuple(
             GraphNode(
                 key=rec["key"],

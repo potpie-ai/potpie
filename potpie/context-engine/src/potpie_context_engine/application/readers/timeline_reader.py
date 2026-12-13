@@ -47,6 +47,7 @@ from potpie_context_engine.core.ports.claim_query import (
 )
 from potpie_context_engine.domain.ranking import Candidate, RankingService
 from potpie_context_engine.application.search_identity import (
+    canonical_identity_conflicts,
     exact_identity,
     exact_text_needles,
     record_identity_matches,
@@ -195,6 +196,21 @@ class TimelineReader:
                 req=req,
                 seed_rows=rows,
             )
+
+        if identity:
+            # An Activity whose own key names another record of this kind is
+            # rejected below whatever its edges say. Dropping all of its edges
+            # here saves reading its properties. An Activity with an opaque
+            # key keeps every edge: any of them may carry its event time.
+            conflicts: dict[str, bool] = {}
+            kept = []
+            for row in rows:
+                key = _activity_key(row)
+                if key not in conflicts:
+                    conflicts[key] = canonical_identity_conflicts(identity, key)
+                if not conflicts[key]:
+                    kept.append(row)
+            rows = kept
 
         rows = _stamp_activity_event_times(
             rows, claim_query=self.claim_query, pot_id=req.pot_id

@@ -285,3 +285,59 @@ def test_canonical_pr_identity_beats_revert_title_but_permalink_handles_opaque_k
         )
     )
     assert [entity.key for entity in result.entities] == ["activity:opaque:abc123"]
+
+
+def test_named_record_keeps_every_edge_of_an_opaque_activity_inside_a_window() -> None:
+    from datetime import datetime, timezone
+
+    store = InMemoryClaimQueryStore()
+    repo = "repo:github.com/acme/widgets"
+    ingested = datetime(2026, 3, 10, tzinfo=timezone.utc)
+    # The permalink names the record; only the other edge says when it happened.
+    store.add(
+        ClaimRow(
+            pot_id="p1",
+            predicate="TOUCHED",
+            subject_key="activity:opaque:abc123",
+            object_key=repo,
+            fact="Restore exact lookup",
+            source_refs=("https://github.com/acme/widgets/pull/1074",),
+            valid_at=ingested,
+            evidence_strength="deterministic",
+        )
+    )
+    store.add(
+        ClaimRow(
+            pot_id="p1",
+            predicate="MENTIONS",
+            subject_key="activity:opaque:abc123",
+            object_key="service:lookup",
+            fact="PR #1074 mentions the lookup service",
+            valid_at=ingested,
+            evidence_strength="deterministic",
+            properties={"occurred_at": "2026-01-05T00:00:00+00:00"},
+        )
+    )
+    # Its key names another pull request, though its text holds "pr-1074".
+    store.add(
+        ClaimRow(
+            pot_id="p1",
+            predicate="TOUCHED",
+            subject_key="activity:github:acme/widgets:pr-10740",
+            object_key=repo,
+            fact="Unrelated cleanup",
+            valid_at=datetime(2026, 1, 6, tzinfo=timezone.utc),
+            evidence_strength="deterministic",
+        )
+    )
+
+    env = ReadOrchestrator(claim_query=store).resolve(
+        pot_id="p1",
+        query="PR #1074",
+        include=["timeline"],
+        since=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        until=datetime(2026, 1, 31, tzinfo=timezone.utc),
+    )
+
+    assert [item.candidate_key for item in env.items] == ["activity:opaque:abc123"]
+    assert env.items[0].payload["occurred_at"] == "2026-01-05T00:00:00+00:00"

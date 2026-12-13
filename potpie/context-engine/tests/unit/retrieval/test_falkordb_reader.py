@@ -352,9 +352,72 @@ def test_exact_identity_filters_hydrated_rows_before_limit(field, vector) -> Non
     )
     assert len(rows) == 1
     assert rows[0].subject_key == props[1]["subject_key"]
-    # FalkorDBLite corrupts memory matching text inside ANY, so the needles
-    # never reach a query.
-    assert all(params.get("exact_text") is None for _, params in graph.captured)
+    # FalkorDBLite corrupts memory matching text inside ANY, so no query
+    # uses it. The query only narrows the scan; the hydrated rows decide.
+    assert not any(" ANY(" in cypher.upper() for cypher, _ in graph.captured)
+
+
+@pytest.mark.parametrize(
+    ("needles", "in_query"),
+    (
+        (("pr #42", "pr 42", "/pull/42"), True),
+        (("eng-123",), True),
+        # Python prints a number, a boolean or an unprintable character its
+        # own way, and JSON escapes a quote: the stored JSON cannot say which
+        # claims hold these, so every claim is fetched and checked.
+        (("42",), False),
+        (("true",), False),
+        (("a0",), False),
+        (('say "pr 42"',), False),
+        (("caf\u00e9",), False),
+    ),
+)
+def test_exact_text_narrows_the_scan_only_when_the_stored_json_shows_it(
+    needles, in_query
+) -> None:
+    from potpie_context_engine.adapters.outbound.graph.falkordb_claim_cypher import (
+        build_claims_query,
+    )
+
+    filter_ = ClaimQueryFilter(
+        pot_id="p1", predicate_in=("TOUCHED",), exact_text_in=needles
+    )
+    for per_pot in (True, False):
+        query = build_claims_query(filter_, per_pot=per_pot)
+        assert ("CONTAINS" in query.cypher) is in_query
+        if in_query:
+            # Every needle is bound, lowercased; none is written into the text.
+            assert all(needle in query.params.values() for needle in needles)
+            assert not any(needle in query.cypher for needle in needles)
+
+
+def test_a_short_list_of_claim_keys_leads_the_scan_and_keeps_every_filter() -> None:
+    from potpie_context_engine.adapters.outbound.graph.falkordb_claim_cypher import (
+        build_claims_query,
+    )
+
+    def scan(keys: int) -> tuple[str, str]:
+        query = build_claims_query(
+            ClaimQueryFilter(
+                pot_id="p1",
+                predicate_in=("USES",),
+                claim_key_in=tuple(f"claim:{i}" for i in range(keys)),
+            ),
+            per_pot=True,
+        )
+        assert len(query.params["claim_keys"]) == keys
+        assert query.params["preds"] == ["USES"]
+        indexed, _, filtered = query.cypher.partition(" WITH r, startNode(r)")
+        return indexed, filtered
+
+    indexed, filtered = scan(100)
+    assert "r.claim_key IN $claim_keys" in indexed
+    assert "r.name IN $preds" in filtered
+    # FalkorDB checks each claim it scans against the whole list, so a long
+    # list starts from the predicates instead.
+    indexed, filtered = scan(5000)
+    assert "r.name IN $preds" in indexed
+    assert "r.claim_key IN $claim_keys" in filtered
 
 
 class _DispatchGraph:

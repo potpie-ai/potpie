@@ -14,6 +14,14 @@ docker run -d --name fdb416 -p 127.0.0.1:56379:6379 --entrypoint redis-server \
 	--appendonly no --save "" --protected-mode no
 ```
 
+Without Docker, run the module that the `local` extra installs with FalkorDBLite.
+`redis-server` and `falkordb.so` are in the `redislite/bin` directory of the environment's site-packages:
+
+```sh
+redis-server --port 56379 --bind 127.0.0.1 --loadmodule <site-packages>/redislite/bin/falkordb.so \
+	--appendonly no --save "" --protected-mode no
+```
+
 Every script takes `--url` when your server listens elsewhere.
 
 ## Load a dataset
@@ -40,6 +48,10 @@ Use it to time an older revision; see [Time an older revision](#time-an-older-re
 The `1m` size needs about 3 GB of memory before indexes.
 A vector index over all of it adds about as much again.
 Load one layout at a time on a machine with less than 16 GB.
+
+`--pots 200000,30000` loads only the first pot of each of those sizes, which is the pot `bench.py` measures.
+The four sizes of `1m` then need about 1.1 GB before indexes and 1.8 GB with them.
+Use the flag when you compare reads and do not need the memory of the whole layout.
 
 ## Time the reads
 

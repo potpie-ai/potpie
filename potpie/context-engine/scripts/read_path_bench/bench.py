@@ -155,6 +155,9 @@ def operations(backend, service, workbench) -> dict[str, Callable[[str], Any]]:
         "search_entities": lambda pot: service.search_entities(
             GraphEntitySearchRequest(pot_id=pot, query=QUERY)
         ),
+        "search_entities named record (PR 42)": lambda pot: service.search_entities(
+            GraphEntitySearchRequest(pot_id=pot, query="PR 42")
+        ),
         "read timeline": lambda pot: service.read(
             GraphReadRequest(pot_id=pot, subgraph="recent_changes", view="timeline")
         ),

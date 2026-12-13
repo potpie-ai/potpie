@@ -92,9 +92,10 @@ def test_native_readers_preserve_scopes_and_backend_filtering(
         "endpoint_label": "Entity",
     }
     if backend == "falkordb":
-        # FalkorDB binds only the scopes its query tests. Text, environment,
+        # FalkorDB binds only what its query tests: the scopes, and the texts
+        # a claim holding the exact text must contain. Text, environment,
         # truth and validity are checked on the hydrated rows.
-        assert driver.calls == [scopes]
+        assert driver.calls == [{**scopes, "text0": "web", "text1": "\\u"}]
         return
     assert driver.calls == [
         {
