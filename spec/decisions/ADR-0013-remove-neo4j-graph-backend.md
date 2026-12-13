@@ -24,8 +24,9 @@ ADR-0007 requires a separate compatibility decision before the
 
 ## Decision
 
-The Neo4j graph backend is removed. `GRAPH_DB_BACKEND=neo4j` is rejected at
-startup as an unknown profile.
+The Neo4j graph backend is removed. `GRAPH_DB_BACKEND=neo4j` is an unknown
+profile, so building the graph backend fails. The standalone HTTP app builds it
+on its first graph request, so that request fails while liveness still passes.
 
 With `GRAPH_DB_BACKEND` unset, the ingestion server selects `falkordb`, in
 embedded Lite mode unless a server URL and server mode are configured. On
