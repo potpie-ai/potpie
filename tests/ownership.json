@@ -2788,6 +2788,7 @@
         "test_malformed_or_unknown_request_is_typed_protocol_failure",
         "test_response_requires_exactly_one_outcome_shape",
         "test_wire_schema_descriptor_changes_for_field_and_type_drift",
+        "test_both_spellings_of_a_union_are_one_shape_in_the_fingerprint",
         "test_no_operation_request_can_carry_a_server_only_restore_type",
         "test_the_wire_type_walk_sees_a_nested_restore_plan",
         "test_restore_payloads_are_refused_by_the_typed_codec"
