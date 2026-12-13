@@ -102,9 +102,20 @@ flowchart TB
    Upgrade note: this server used to default to Neo4j, and Neo4j support is
    removed. `GRAPH_DB_BACKEND=neo4j` fails when the server builds its graph
    backend, which the standalone HTTP app does on its first graph request. No
-   tool migrates a Neo4j graph to FalkorDB. To rebuild a pot, reset it through
-   `POST /api/v1/context/reset` without `skip_ledger`, which also clears its
-   ingestion ledgers, then re-ingest its sources.
+   tool migrates a Neo4j graph to FalkorDB, and re-ingesting alone writes
+   nothing because the ledgers recognize the old events. To rebuild:
+
+   1. Unset `GRAPH_DB_BACKEND=neo4j`, or set a supported profile.
+   2. Keep the same `DATABASE_URL` (or `POSTGRES_URL`), so the reset reaches the
+      existing ledgers.
+   3. Reset each pot through `POST /api/v1/context/reset` without `skip_ledger`.
+      The reset policy needs an actor-scoped pot resolver; a standalone server
+      allows it only with `CONTEXT_ENGINE_ALLOW_NO_AUTH=1`, so set that only for
+      the maintenance window and only on a private network.
+   4. Check that the response reports `ledger_rows_deleted` and
+      `reconciliation_rows_deleted`. Without them the server had no database and
+      the ledgers still hold the old events.
+   5. Re-ingest each pot's sources.
 
 Both roots run the same domain/application code over a swappable `GraphBackend`;
 they differ only in wiring and default storage.
