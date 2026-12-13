@@ -147,22 +147,10 @@ def test_all_required_sections_present() -> None:
 def test_apply_graph_mutations_signature_matches_real_tool() -> None:
     """Skill documents apply_graph_mutations(plan, event_id, summary)."""
     _, body = _read_skill()
-    sig = inspect.signature(
-        PydanticDeepReconciliationAgent._build_mutation_tools.__wrapped__
-        if hasattr(PydanticDeepReconciliationAgent._build_mutation_tools, "__wrapped__")
-        else PydanticDeepReconciliationAgent._build_mutation_tools
-    )
-    del sig  # we inspect via source instead — the closure is what matters
-    source = inspect.getsource(PydanticDeepReconciliationAgent._build_mutation_tools)
-    # Real signature in the source:
-    assert (
-        "async def apply_graph_mutations(\n"
-        "            plan: dict[str, Any],\n"
-        "            event_id: str,\n"
-        "            summary: str,\n" in source
-    ), "apply_graph_mutations signature changed; update the skill"
-    # Skill documents the same arg order:
-    assert "apply_graph_mutations(plan, event_id, summary)" in body, (
+    (tool,) = PydanticDeepReconciliationAgent()._build_mutation_tools(None)
+    parameters = list(inspect.signature(tool.function).parameters)
+    assert tool.name == "apply_graph_mutations"
+    assert f"apply_graph_mutations({', '.join(parameters)})" in body, (
         "skill must document the real (plan, event_id, summary) signature"
     )
 
