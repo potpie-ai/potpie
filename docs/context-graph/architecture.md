@@ -108,7 +108,10 @@ flowchart TB
    1. Unset `GRAPH_DB_BACKEND=neo4j`, or set a supported profile.
    2. Keep the same `DATABASE_URL` (or `POSTGRES_URL`), so the reset reaches the
       existing ledgers.
-   3. Let each pot's queued events finish. The reset deletes queued events,
+   3. Stop new ingestion for each pot, let its queued events and in-flight
+      batches finish, and keep ingestion stopped until step 5 passes. A batch
+      still running after the reset writes to the reset graph with no ledger
+      event. The reset deletes queued events,
       including raw episode bodies that re-ingesting cannot restore, even when
       the graph reset then fails. Keep any raw episodes you still need, and
       submit them again after step 6.
@@ -120,8 +123,8 @@ flowchart TB
    5. Check that the response reports `ledger_rows_deleted` and
       `reconciliation_rows_deleted`. Without them the server had no database and
       the ledgers still hold the old events.
-   6. Re-ingest each pot's sources. A backfill lists only items updated in the
-      last 365 days, at most 300 per list. To rebuild older history, raise
+   6. Restart ingestion and re-ingest each pot's sources. A backfill lists only
+      items updated in the last 365 days, at most 300 per list. To rebuild older history, raise
       `CONTEXT_ENGINE_BACKFILL_WINDOW_DAYS` (`0` means all history) and
       `CONTEXT_ENGINE_BACKFILL_MAX_ITEMS` for the re-ingest.
 
