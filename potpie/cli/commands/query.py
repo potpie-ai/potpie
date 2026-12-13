@@ -7,10 +7,9 @@ become new ``--intent`` / ``--include`` / ``--type`` values, never new commands.
 
 from __future__ import annotations
 
-import json
-from collections.abc import Mapping
+from collections.abc import Callable
 from dataclasses import replace
-from typing import Literal
+from typing import Any
 
 import typer
 from potpie_context_engine.core.agent_context_port import (
@@ -24,10 +23,7 @@ from potpie_context_engine.core.context_records import (
     has_structured_schema,
 )
 from potpie_context_engine.core.ontology import PUBLIC_RECORD_TYPES
-from potpie_context_engine.core.source_references import (
-    RESOLVE_MODES,
-    evidence_review_warnings,
-)
+from potpie_context_engine.core.source_references import RESOLVE_MODES
 from potpie_context_engine.core.vocabulary import close_candidates
 from potpie_context_engine.requests import CatalogRequest as EngineCatalogRequest
 from potpie_context_engine.requests import (
@@ -50,12 +46,21 @@ from potpie.cli.commands._common import (
     require_text,
     run_engine_operation,
 )
-from potpie.cli.telemetry.onboarding_events import (
-    capture_context_result_returned,
+from potpie.cli.query_arguments import (
+    canonical_choice,
+    parse_detail_pairs,
+    split_includes,
 )
-from potpie.cli.telemetry.usage_events import (
-    capture_usage_command_succeeded,
+from potpie.cli.query_presenter import (
+    _envelope_human,
+    _profile_human,
+    _record_human,
+    record_payload,
 )
+from potpie.cli.telemetry.query_events import (
+    capture_context_result as _capture_context_result,
+)
+from potpie.cli.telemetry.query_events import capture_record_succeeded
 
 # Spelled out in --help because the values are not guessable: an agent with no
 # list in front of it reaches for the subgraph names it saw in `graph catalog`
@@ -112,21 +117,21 @@ _DETAIL_HELP = (
 )
 
 
-def _split(value: str | None, *, pot: str | None) -> tuple[str, ...]:
+def _split(
+    value: str | None, *, pot: str | None, client_for: ClientFor
+) -> tuple[str, ...]:
     """Comma-separated ``--include`` families, refusing unknown names.
 
     Extension families are advertised by the serving engine's catalog, so the
     catalog is asked only when a value is outside the built-in vocabulary;
     ordinary queries keep their existing cost.
     """
-    if not value:
+    values = split_includes(value)
+    if not values:
         return ()
-    values = tuple(v.strip() for v in value.split(",") if v.strip())
     allowed = set(CONTEXT_INCLUDE_VALUES)
     if set(values) - allowed:
-        catalog = run_engine_operation(
-            get_engine_client(pot).catalog(EngineCatalogRequest())
-        )
+        catalog = run_engine_operation(client_for(pot).catalog(EngineCatalogRequest()))
         allowed.update(
             include
             for view in catalog.views
@@ -155,8 +160,8 @@ def _require_choice(
     shallower read reported as the deep one, or a different set of reader
     families). A typo typed at this CLI has no compatible meaning to preserve.
     """
-    cleaned = (value or "").strip().lower()
-    if cleaned in allowed:
+    cleaned = canonical_choice(value, allowed)
+    if cleaned is not None:
         return cleaned
     fail(
         code="validation_error",
@@ -172,45 +177,196 @@ def _require_limit(limit: int) -> int:
     return limit
 
 
-def _parse_detail_pairs(pairs: list[str] | None) -> dict[str, object]:
-    """``--detail key=value`` entries → the ``details`` payload of a record.
+#: Gives a command the engine client for a pot. The Typer commands pass
+#: ``get_engine_client``.
+ClientFor = Callable[[str | None], Any]
 
-    Repeating a key builds a list, which is how the list-shaped fields
-    (``alternatives_rejected``, ``affects_refs``, ``fix_steps``) are reachable
-    from a shell. Split on the *first* ``=`` only: a rationale or a prescription
-    routinely contains one, and so does every URL.
 
-    Raised as ``ValueError`` so the shared ``contract()`` renders it as
-    ``validation_error``, the same way ``--scope`` does.
-    """
-    out: dict[str, object] = {}
-    for raw in pairs or ():
-        entry = raw.strip()
-        if not entry:
-            continue
-        key, sep, value = entry.partition("=")
-        if not sep:
-            raise ValueError(
-                f"invalid --detail entry {entry!r}; expected key=value pairs"
+def run_resolve(
+    *,
+    task: str,
+    intent: str | None,
+    include: str | None,
+    mode: str,
+    limit: int,
+    pot: str | None,
+    client_for: ClientFor | None = None,
+) -> None:
+    """The whole ``resolve`` command for already-parsed arguments."""
+    client_for = client_for or get_engine_client
+    with contract():
+        with activation_command_outcome(
+            command="resolve", result_kind="context_result"
+        ):
+            task = require_text(
+                task,
+                argument="task",
+                example="potpie resolve 'add rate limiting to the API'",
             )
-        key = key.strip()
-        if not key:
-            raise ValueError(
-                f"invalid --detail entry {entry!r}; detail keys must not be empty"
+            # Unset stays unset: Potpie infers the intent from the task text
+            # and reports ``intent_source`` in the envelope metadata.
+            if intent is not None:
+                intent = _require_choice(
+                    intent,
+                    argument="--intent",
+                    allowed=CONTEXT_INTENTS,
+                    example="--intent debugging",
+                )
+            mode = _require_choice(
+                mode,
+                argument="--mode",
+                allowed=RESOLVE_MODES,
+                example="--mode balanced",
             )
-        value = value.strip()
-        if not value:
-            raise ValueError(
-                f"invalid --detail entry {entry!r}; detail values must not be empty"
+            _require_limit(limit)
+            includes = _split(include, pot=pot, client_for=client_for)
+            client = client_for(pot)
+            env = run_engine_operation(
+                client.resolve(
+                    EngineResolveRequest(
+                        task=task,
+                        intent=intent,
+                        include=includes,
+                        mode=mode,
+                        max_items=limit,
+                    )
+                )
             )
-        existing = out.get(key)
-        if existing is None:
-            out[key] = value
-        elif isinstance(existing, list):
-            existing.append(value)
-        else:
-            out[key] = [existing, value]
-    return out
+            env = bound_agent_envelope(env)
+        _capture_context_result(
+            command="resolve",
+            item_count=len(env.items),
+            confidence=env.overall_confidence,
+        )
+        emit(env.to_dict(), human=_envelope_human(env))
+
+
+def run_search(
+    *,
+    query: str,
+    include: str | None,
+    intent: str | None,
+    limit: int,
+    scope: str | None,
+    profile: bool,
+    profile_plan: int | None,
+    pot: str | None,
+    client_for: ClientFor | None = None,
+) -> None:
+    """The whole ``search`` command for already-parsed arguments."""
+    client_for = client_for or get_engine_client
+    with contract():
+        with activation_command_outcome(command="search", result_kind="context_result"):
+            query = require_text(
+                query, argument="query", example="potpie search 'rate limiter'"
+            )
+            # Unset stays unset (Potpie picks the intent), but a value the
+            # caller did type is held to the vocabulary ``resolve`` uses.
+            if intent is not None:
+                intent = _require_choice(
+                    intent,
+                    argument="--intent",
+                    allowed=CONTEXT_INTENTS,
+                    example="--intent docs",
+                )
+            _require_limit(limit)
+            if profile_plan is not None and profile_plan < 1:
+                raise ValueError(
+                    "--profile-plan must be a positive statement number from --profile"
+                )
+            includes = _split(include, pot=pot, client_for=client_for)
+            search_scope = parse_scope_pairs(scope)
+            if {"doc", "document"} & search_scope.keys() and set(includes) != {
+                "resources"
+            }:
+                raise ValueError(
+                    "Document scope is supported only with --include resources. "
+                    "Remove the document scope to search summaries or other families."
+                )
+            client = client_for(pot)
+            env = run_engine_operation(
+                client.search(
+                    EngineSearchRequest(
+                        query=query,
+                        include=includes,
+                        intent=intent,
+                        max_items=limit,
+                        scope=search_scope,
+                        profile=profile,
+                        profile_plan=profile_plan,
+                    )
+                )
+            )
+            trace = None
+            if profile or profile_plan is not None:
+                metadata = dict(env.metadata)
+                trace = metadata.pop("search_profile", None)
+                if trace is None or (
+                    profile_plan is not None and "db_plan" not in trace
+                ):
+                    fail(
+                        code="profile_unavailable",
+                        message="The serving engine did not return the requested search diagnostics.",
+                        next_action="Use a host with search profiling support, or omit the profiling options.",
+                    )
+                env = replace(env, metadata=metadata)
+            env = bound_agent_envelope(env)
+        _capture_context_result(
+            command="search",
+            item_count=len(env.items),
+            confidence=env.overall_confidence,
+        )
+        payload = env.to_dict()
+        if trace is not None:
+            payload["metadata"]["search_profile"] = trace
+        emit(payload, human=_envelope_human(env))
+        if trace is not None and not is_json():
+            from potpie.cli.ui.format import print_human_block
+
+            typer.echo()
+            print_human_block(_profile_human(trace))
+
+
+def run_record(
+    *,
+    type: str,
+    summary: str,
+    detail: list[str] | None,
+    scope: str | None,
+    pot: str | None,
+    client_for: ClientFor | None = None,
+) -> None:
+    """The whole ``record`` command for already-parsed arguments."""
+    client_for = client_for or get_engine_client
+    with contract():
+        # Refused before the pot is resolved: this command writes, and a
+        # blank type or summary is a durable row nothing can retrieve.
+        type = require_text(type, argument="--type", example="--type fix")
+        type = _require_record_type(type)
+        summary = require_text(
+            summary,
+            argument="--summary",
+            example="--summary 'retries need a jittered backoff'",
+        )
+        receipt = run_engine_operation(
+            client_for(pot).record(
+                EngineRecordRequest(
+                    record_type=type,
+                    summary=summary,
+                    details=parse_detail_pairs(detail),
+                    scope=parse_scope_pairs(scope),
+                )
+            )
+        )
+        if receipt.accepted:
+            # Gated on the receipt like the exit code: a "command succeeded"
+            # event for a refused write would be a false success.
+            capture_record_succeeded(item_count=receipt.mutations_applied)
+        # ``accepted`` and ``detail`` say whether the write landed; without
+        # them a refused record read like a stored one.
+        emit(record_payload(receipt), human=_record_human(receipt))
+        if not receipt.accepted:
+            raise typer.Exit(code=EXIT_VALIDATION)
 
 
 def register(root: typer.Typer) -> None:
@@ -224,53 +380,9 @@ def register(root: typer.Typer) -> None:
         pot: str = typer.Option(None, "--pot"),
     ) -> None:
         """context_resolve — a bounded context wrap for a task."""
-        with contract():
-            with activation_command_outcome(
-                command="resolve", result_kind="context_result"
-            ):
-                task = require_text(
-                    task,
-                    argument="task",
-                    example="potpie resolve 'add rate limiting to the API'",
-                )
-                # Unset stays unset: Potpie infers the intent from the task text
-                # and reports ``intent_source`` in the envelope metadata.
-                if intent is not None:
-                    intent = _require_choice(
-                        intent,
-                        argument="--intent",
-                        allowed=CONTEXT_INTENTS,
-                        example="--intent debugging",
-                    )
-                mode = _require_choice(
-                    mode,
-                    argument="--mode",
-                    allowed=RESOLVE_MODES,
-                    example="--mode balanced",
-                )
-                _require_limit(limit)
-                includes = _split(include, pot=pot)
-                client = get_engine_client(pot)
-                env = run_engine_operation(
-                    client.resolve(
-                        EngineResolveRequest(
-                            task=task,
-                            intent=intent,
-                            include=includes,
-                            mode=mode,
-                            max_items=limit,
-                        )
-                    )
-                )
-                env = bound_agent_envelope(env)
-            _capture_context_result(
-                command="resolve",
-                item_count=len(env.items),
-                confidence=env.overall_confidence,
-            )
-            payload = env.to_dict()
-            human = _envelope_human(env)
-            emit(payload, human=human)
+        run_resolve(
+            task=task, intent=intent, include=include, mode=mode, limit=limit, pot=pot
+        )
 
     @root.command()
     def search(
@@ -304,78 +416,16 @@ def register(root: typer.Typer) -> None:
         pot: str = typer.Option(None, "--pot"),
     ) -> None:
         """context_search — narrow follow-up lookup."""
-        with contract():
-            with activation_command_outcome(
-                command="search", result_kind="context_result"
-            ):
-                query = require_text(
-                    query, argument="query", example="potpie search 'rate limiter'"
-                )
-                # Unset stays unset (Potpie picks the intent), but a value the
-                # caller did type is held to the vocabulary ``resolve`` uses.
-                if intent is not None:
-                    intent = _require_choice(
-                        intent,
-                        argument="--intent",
-                        allowed=CONTEXT_INTENTS,
-                        example="--intent docs",
-                    )
-                _require_limit(limit)
-                if profile_plan is not None and profile_plan < 1:
-                    raise ValueError(
-                        "--profile-plan must be a positive statement number from --profile"
-                    )
-                includes = _split(include, pot=pot)
-                search_scope = parse_scope_pairs(scope)
-                if {"doc", "document"} & search_scope.keys() and set(includes) != {
-                    "resources"
-                }:
-                    raise ValueError(
-                        "Document scope is supported only with --include resources. "
-                        "Remove the document scope to search summaries or other families."
-                    )
-                client = get_engine_client(pot)
-                env = run_engine_operation(
-                    client.search(
-                        EngineSearchRequest(
-                            query=query,
-                            include=includes,
-                            intent=intent,
-                            max_items=limit,
-                            scope=search_scope,
-                            profile=profile,
-                            profile_plan=profile_plan,
-                        )
-                    )
-                )
-                trace = None
-                if profile or profile_plan is not None:
-                    metadata = dict(env.metadata)
-                    trace = metadata.pop("search_profile", None)
-                    if trace is None or (
-                        profile_plan is not None and "db_plan" not in trace
-                    ):
-                        fail(
-                            code="profile_unavailable",
-                            message="The serving engine did not return the requested search diagnostics.",
-                            next_action="Use a host with search profiling support, or omit the profiling options.",
-                        )
-                    env = replace(env, metadata=metadata)
-                env = bound_agent_envelope(env)
-            _capture_context_result(
-                command="search",
-                item_count=len(env.items),
-                confidence=env.overall_confidence,
-            )
-            payload = env.to_dict()
-            if trace is not None:
-                payload["metadata"]["search_profile"] = trace
-            emit(payload, human=_envelope_human(env))
-            if trace is not None and not is_json():
-                from potpie.cli.ui.format import print_human_block
-
-                typer.echo()
-                print_human_block(_profile_human(trace))
+        run_search(
+            query=query,
+            include=include,
+            intent=intent,
+            limit=limit,
+            scope=scope,
+            profile=profile,
+            profile_plan=profile_plan,
+            pot=pot,
+        )
 
     @root.command()
     def record(
@@ -394,48 +444,7 @@ def register(root: typer.Typer) -> None:
         through a dedicated reader; free-form types store the summary plus any
         details as a note. ``--type`` help lists every accepted value.
         """
-        with contract():
-            # Refused before the pot is resolved: this command writes, and a
-            # blank type or summary is a durable row nothing can retrieve.
-            type = require_text(type, argument="--type", example="--type fix")
-            type = _require_record_type(type)
-            summary = require_text(
-                summary,
-                argument="--summary",
-                example="--summary 'retries need a jittered backoff'",
-            )
-            receipt = run_engine_operation(
-                get_engine_client(pot).record(
-                    EngineRecordRequest(
-                        record_type=type,
-                        summary=summary,
-                        details=_parse_detail_pairs(detail),
-                        scope=parse_scope_pairs(scope),
-                    )
-                )
-            )
-            if receipt.accepted:
-                # Gated on the receipt like the exit code: a "command succeeded"
-                # event for a refused write would be a false success.
-                capture_usage_command_succeeded(
-                    command="record",
-                    result_kind="record_result",
-                    item_count=receipt.mutations_applied,
-                )
-            # ``accepted`` and ``detail`` say whether the write landed; without
-            # them a refused record read like a stored one.
-            emit(
-                {
-                    "accepted": receipt.accepted,
-                    "status": receipt.status,
-                    "record_id": receipt.record_id,
-                    "mutations_applied": receipt.mutations_applied,
-                    "detail": receipt.detail,
-                },
-                human=_record_human(receipt),
-            )
-            if not receipt.accepted:
-                raise typer.Exit(code=EXIT_VALIDATION)
+        run_record(type=type, summary=summary, detail=detail, scope=scope, pot=pot)
 
 
 def _require_record_type(value: str) -> str:
@@ -445,9 +454,10 @@ def _require_record_type(value: str) -> str:
     a pot is resolved, with the closest valid types and one corrected command
     carrying the required ``--detail`` keys; nothing is written.
     """
-    cleaned = value.strip().lower()
-    if cleaned in PUBLIC_RECORD_TYPES:
+    cleaned = canonical_choice(value, PUBLIC_RECORD_TYPES)
+    if cleaned is not None:
         return cleaned
+    cleaned = value.strip().lower()
     candidates = list(close_candidates(cleaned, PUBLIC_RECORD_TYPES))
     suggested = candidates[0] if candidates else "fix"
     details = " ".join(
@@ -471,320 +481,4 @@ def _require_record_type(value: str) -> str:
     )
 
 
-def _record_human(receipt) -> str:
-    line = (
-        f"{receipt.status}: {receipt.record_id} ({receipt.mutations_applied} mutations)"
-    )
-    return f"{line}\n  ! {receipt.detail}" if receipt.detail else line
-
-
-# Both read commands emit ``AgentEnvelope.to_dict()`` rather than a payload
-# assembled here: a hand-rolled copy dropped ``candidate_key`` (what an agent
-# dedupes on), ``coverage_status``, ``breakdown``, ``candidate_pool``, ``as_of``
-# and ``metadata``. Serialisation belongs to the shape, once.
-
-# Human lines shown before the ``+N more`` footer takes over.
-_HUMAN_ITEM_LIMIT = 10
-
-
-def _profile_human(trace: Mapping) -> str:
-    lines = [
-        f"Search profile ({trace['backend']}): {trace['duration_ms']:.2f} ms engine wall, "
-        f"{trace['statement_count']} retrieval statements"
-    ]
-    depths = {None: 0}
-    metrics = {
-        "frontier": "frontier",
-        "next_frontier": "next",
-        "new_edges": "new",
-        "duplicates": "duplicates",
-        "rows_returned": "rows",
-        "rows_after_filter": "eligible",
-        "rows_kept": "kept",
-        "candidates": "candidates",
-        "returned": "returned",
-    }
-    for span in trace["spans"]:
-        depth = depths[span["id"]] = depths[span["parent_id"]] + 1
-        name = span["name"]
-        label = span.get("family", name)
-        if name == "hop":
-            label = f"hop {span['hop']} ({span['direction']})"
-        elif name == "statement":
-            label = f"{span['system']}.{span['operation']}"
-            if "statement_number" in span:
-                label = f"#{span['statement_number']} {label}"
-        elif name == "claim_lookup":
-            filters = span["filters"]
-            if "subject_key_in" in filters:
-                label = "outgoing lookup"
-            elif "object_key_in" in filters:
-                label = "incoming lookup"
-            elif "claim_key_in" in filters and "fact_query" in filters:
-                label = "rescore claims"
-            else:
-                label = "claim lookup"
-        detail = [span["match_mode"]] if "match_mode" in span else []
-        detail.extend(
-            f"{short}={span[key]:,}" for key, short in metrics.items() if key in span
-        )
-        if "db_ms" in span:
-            detail.append(f"db={span['db_ms']:.3f} ms")
-        if "fallback_reason" in span:
-            detail.append(f"fallback={span['fallback_reason']}")
-        if span.get("error"):
-            detail.append("error")
-        lines.append(
-            f"{'  ' * depth}{label}  {span['duration_ms']:.2f} ms  {' '.join(detail)}".rstrip()
-        )
-    if trace["dropped_spans"]:
-        lines.append(
-            f"  … {trace['dropped_spans']} spans omitted; statement count includes them"
-        )
-    lines.append(
-        "  Times are nested. Use --json for parameterized statements and filter shapes."
-    )
-    plan = trace.get("db_plan")
-    if plan:
-        title = f"  DB plan for #{plan['statement_number']}"
-        if "system" in plan:
-            title += f" {plan['system']}.{plan['operation']}"
-        if plan["status"] == "ok":
-            source = (
-                "actual replay"
-                if plan["kind"] == "replayed_actual"
-                else "estimated, no replay"
-            )
-            lines.append(
-                f"{title}: {source} ({plan['duration_ms']:.2f} ms outside search)"
-            )
-            for op in plan["operators"]:
-                counts = (
-                    f"  rows={op['rows']:,}  db={op['db_ms']:.3f} ms"
-                    if "rows" in op
-                    else ""
-                )
-                lines.append(f"    {'  ' * op['depth']}{op['operator']}{counts}")
-            if plan["truncated"]:
-                lines.append("    … remaining operators omitted")
-        else:
-            reasons = {
-                "not_found": "this search did not issue that statement",
-                "not_retained": "statement detail was truncated; no plan requested",
-                "unsupported": "this read has no supported native plan",
-                "statement_failed": "the original read failed; no plan requested",
-                "unavailable": "the database did not return a usable plan",
-            }
-            lines.append(f"{title}: {reasons.get(plan['status'], plan['status'])}")
-    elif any("statement_number" in s for s in trace["spans"]):
-        lines.append(
-            "  Use --profile-plan N to inspect one numbered statement on a local pot."
-        )
-    return "\n".join(lines)
-
-
-def _envelope_human(env) -> str:
-    """The envelope as lines an agent can act on without ``--json``.
-
-    Each claim line carries the triple — ``subject PREDICATE object`` — and then
-    the fact, because ``payload.fact`` alone is often only the evidence note.
-    The cut is announced (``+N more``), and a claim that two families found is
-    one line naming both.
-    """
-    metadata = dict(env.metadata or {})
-    intent = env.intent
-    if metadata.get("intent_source") == "inferred":
-        intent = f"{intent} (inferred)"
-    lines = [
-        f"pot={env.pot_id} intent={intent} confidence={env.overall_confidence} "
-        f"items={len(env.items)}"
-    ]
-    searched = metadata.get("searched_families") or ()
-    if searched:
-        lines.append(
-            f"searched={', '.join(searched)} "
-            f"match={metadata.get('match_status', 'unknown')}"
-        )
-    omitted = metadata.get("omitted_by_total_budget") or {}
-    if any(omitted.values()):
-        detail = ", ".join(
-            f"{family} {count}" for family, count in omitted.items() if count
-        )
-        lines.append(
-            f"  … total limit {metadata.get('total_result_budget')} omitted "
-            f"{sum(omitted.values())} results ({detail})"
-        )
-    byte_omitted = metadata.get("omitted_by_output_budget") or {}
-    if any(byte_omitted.values()) or metadata.get("omitted_fields_by_candidate"):
-        lines.append(
-            f"  … output budget {metadata.get('output_budget_bytes')} bytes; "
-            f"omitted results={sum(byte_omitted.values())}; "
-            f"bounded fields={len(metadata.get('omitted_fields_by_candidate') or {})}"
-        )
-    if metadata.get("more_results_available"):
-        lines.append(
-            "  … more results available; raise --limit or narrow the query or family"
-        )
-    if metadata.get("match_status") == "ambiguous_exact_match":
-        repos = metadata.get("matching_repositories") or ()
-        lines.append(
-            f"  ! exact ID exists in multiple repositories: {', '.join(repos)}"
-        )
-    elif metadata.get("match_status") == "no_exact_match":
-        exact = metadata.get("exact_identifier") or {}
-        lines.append(
-            f"  ! no exact match for {exact.get('display', 'the requested ID')}"
-        )
-    for family, reader in (metadata.get("readers") or {}).items():
-        lines.extend(
-            f"  ! [{family}] {warning}" for warning in reader.get("warnings", ())
-        )
-    shown = 0
-    hidden = 0
-    for includes, item in _dedupe_items(env.items):
-        body = _item_body(item)
-        if body is None:
-            continue
-        if shown >= _HUMAN_ITEM_LIMIT:
-            hidden += 1
-            continue
-        lines.append(f"  • [{', '.join(includes)}] {body}")
-        lines.extend(_resource_chunk_lines(item.payload))
-        lines.extend(_human_detail_lines(item.payload))
-        lines.extend(
-            f"    ! {warning}" for warning in evidence_review_warnings(item.payload)
-        )
-        shown += 1
-    if hidden:
-        lines.append(f"  … +{hidden} more (use --json)")
-    for unsup in env.unsupported_includes:
-        lines.append(f"  ! {unsup.name}: {unsup.reason}")
-    return "\n".join(lines)
-
-
-def _resource_chunk_lines(payload) -> list[str]:
-    """A resource hit's passage text and the one command that returns it whole."""
-    if payload.get("kind") != "resource_chunk":
-        return []
-    lines: list[str] = []
-    snippet = payload.get("snippet")
-    if isinstance(snippet, str) and snippet.strip():
-        lines.append(f"    {snippet.strip()}")
-    if payload.get("fetch"):
-        lines.append(f"    {payload['fetch']}")
-    return lines
-
-
-def _human_detail_lines(payload) -> list[str]:
-    """Render the same bounded answer fields the JSON envelope carries."""
-    details = payload.get("details")
-    if not isinstance(details, Mapping):
-        return []
-    lines: list[str] = []
-    for key, value in details.items():
-        if value is None or value == "" or value == []:
-            continue
-        rendered = (
-            json.dumps(value, ensure_ascii=False, sort_keys=True)
-            if isinstance(value, (Mapping, list, tuple))
-            else str(value)
-        )
-        lines.append(f"    {key}: {rendered}")
-    if details.get("omitted"):
-        lines.append(
-            "    fetch_more: use the item's source refs or an exact graph "
-            "neighborhood read for complete stored details"
-        )
-    follow_ups = payload.get("follow_up_commands")
-    if isinstance(follow_ups, Mapping):
-        for name, command in follow_ups.items():
-            if command:
-                lines.append(f"    {name}: {command}")
-    return lines
-
-
-def _dedupe_items(items) -> list[tuple[list[str], object]]:
-    """Items in envelope order, one entry per claim, with every include that
-    reached it. Keyed on ``claim_key`` (falling back to ``candidate_key``),
-    which is what an agent dedupes on across calls too."""
-    seen: dict[str, int] = {}
-    out: list[tuple[list[str], object]] = []
-    for item in items:
-        payload = dict(item.payload)
-        key = str(payload.get("claim_key") or item.candidate_key or "")
-        if key and key in seen:
-            includes = out[seen[key]][0]
-            if item.include not in includes:
-                includes.append(item.include)
-            continue
-        if key:
-            seen[key] = len(out)
-        out.append(([item.include], item))
-    return out
-
-
-def _item_body(item) -> str | None:
-    """One line of substance for an item, or ``None`` when it has none."""
-    payload = dict(item.payload)
-    score = f"{float(item.score):.2f}"
-    if payload.get("kind") == "resource_chunk":
-        where = "/".join(p for p in (payload.get("doc"), payload.get("section")) if p)
-        label = payload.get("label") or payload.get("section_title") or ""
-        head = " ".join(p for p in (where, payload.get("resource_id")) if p)
-        if not head and not label:
-            return None
-        return f"{head} — {label} ({score})" if label else f"{head} ({score})"
-    triple = _triple(payload)
-    fact = _collapse_repeats(
-        payload.get("fact") or payload.get("description") or payload.get("summary")
-    )
-    if not triple and not fact:
-        return None
-    truth = payload.get("truth")
-    tail = f"({truth}, {score})" if truth else f"({score})"
-    if triple and fact:
-        return f"{triple} · {fact} {tail}"
-    return f"{triple or fact} {tail}"
-
-
-def _triple(payload: dict) -> str | None:
-    subject = payload.get("subject_key")
-    predicate = payload.get("predicate")
-    obj = payload.get("object_key")
-    if not (subject and predicate and obj):
-        return None
-    return f"{subject} {predicate} {obj}"
-
-
-def _collapse_repeats(text) -> str | None:
-    """``"X • X"`` → ``"X"``. A bug pattern recorded with the same text for its
-    summary and symptom used to print the sentence twice."""
-    if not isinstance(text, str) or not text.strip():
-        return None
-    parts = [p.strip() for p in text.split(" • ")]
-    kept: list[str] = []
-    for part in parts:
-        if part and part not in kept:
-            kept.append(part)
-    return " • ".join(kept)
-
-
-__all__ = ["register"]
-
-
-def _capture_context_result(
-    *,
-    command: Literal["resolve", "search"],
-    item_count: int,
-    confidence: str,
-) -> None:
-    capture_context_result_returned(
-        command=command,
-        item_count=item_count,
-        confidence=confidence,
-    )
-    capture_usage_command_succeeded(
-        command=command,
-        result_kind="context_result",
-        item_count=item_count,
-    )
+__all__ = ["register", "run_record", "run_resolve", "run_search"]

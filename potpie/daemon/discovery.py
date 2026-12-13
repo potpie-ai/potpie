@@ -7,13 +7,15 @@ import json
 import os
 import socket
 import stat
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Mapping, cast
 
-from potpie.runtime.protocol import PROTOCOL_MAX_VERSION, PROTOCOL_MIN_VERSION
-from potpie.runtime.transport import RuntimeEndpoint
+from potpie.runtime.protocol_version import (
+    PROTOCOL_MAX_VERSION,
+    PROTOCOL_MIN_VERSION,
+)
+from potpie.runtime.runtime_endpoint import RuntimeEndpoint
 
 
 DISCOVERY_SCHEMA_VERSION = 1
@@ -278,6 +280,8 @@ def _uds_path(home: Path, *, instance_id: str) -> Path:
     candidate = home / "daemon.sock"
     if len(os.fsencode(candidate)) <= _CONSERVATIVE_UDS_PATH_LIMIT:
         return candidate
+    import tempfile
+
     uid = os.getuid() if hasattr(os, "getuid") else 0
     private_tmp = Path(tempfile.gettempdir()) / f"potpie-runtime-{uid}"
     digest = hashlib.sha256(str(home).encode()).hexdigest()[:16]
@@ -302,6 +306,8 @@ def _prepare_private_directory(path: Path) -> None:
 
 
 def _atomic_private_write(path: Path, data: str) -> None:
+    import tempfile
+
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.",
         dir=path.parent,

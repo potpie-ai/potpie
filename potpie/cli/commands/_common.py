@@ -36,10 +36,14 @@ from potpie_context_engine.core.errors import (
 )
 
 from potpie.auth.ports.credentials import CredentialStore
+from potpie.cli.query_arguments import context_selector_parts, parse_scope_pairs
 from potpie.cli.repo_location import (
     current_git_remote as shared_current_git_remote,
     normalize_repo_ref as shared_normalize_repo_ref,
     repo_identity_key,
+)
+from potpie.cli.telemetry.contract_metrics import (
+    record_cli_contract_metrics as _record_cli_contract_metrics,
 )
 from potpie.pots.resolution import (
     ARCHIVED_POT_NEXT_ACTION,
@@ -120,18 +124,6 @@ def _new_cli_state() -> dict[str, Any]:
 
 
 _state: dict[str, Any] = _new_cli_state()
-_CLI_METRIC_ATTRIBUTE_KEYS: Final[frozenset[str]] = frozenset(
-    {
-        "arch",
-        "cli_version",
-        "command",
-        "error_code",
-        "os",
-        "output_mode",
-        "result",
-        "subcommand",
-    }
-)
 
 
 def set_json(value: bool) -> None:
@@ -782,12 +774,10 @@ def _run_engine_awaitable(awaitable):
 def _context_selector(explicit_pot: str | None):
     from potpie.runtime import ContextSelector
 
-    if explicit_pot:
-        return ContextSelector(kind="explicit", value=explicit_pot)
-    repo = current_repo_identity_for_cli()
-    if repo:
-        return ContextSelector(kind="repository", value=repo_identity_key(repo))
-    return ContextSelector(kind="active")
+    kind, value = context_selector_parts(
+        explicit_pot, repo_identity=current_repo_identity_for_cli
+    )
+    return ContextSelector(kind=kind, value=value)
 
 
 def get_store() -> CredentialStore:
@@ -1097,53 +1087,6 @@ def _fail_with_boundary_error(error: object, *, fallback: str) -> NoReturn:
     )
 
 
-def _record_cli_contract_metrics(
-    *,
-    started_at: float,
-    result: str,
-    error_code: str,
-) -> None:
-    from potpie_context_engine.bootstrap import sentry_metrics_runtime
-
-    attributes = _cli_metric_attributes(result=result, error_code=error_code)
-    duration_ms = max((time.perf_counter() - started_at) * 1000.0, 0.0)
-    # No flush here: the CLI routes these to the telemetry spool, which a
-    # detached flusher ships after the command has already answered.
-    try:
-        sentry_metrics_runtime.count(
-            "ce.cli.invocations_total",
-            attributes=attributes,
-        )
-        sentry_metrics_runtime.distribution(
-            "ce.cli.duration_ms",
-            duration_ms,
-            unit="millisecond",
-            attributes=attributes,
-        )
-    except Exception:  # noqa: BLE001
-        pass
-
-
-def _cli_metric_attributes(
-    *,
-    result: str,
-    error_code: str,
-) -> dict[str, str | int | float | bool]:
-    from potpie.cli.telemetry.context import current_telemetry_context
-
-    telemetry = current_telemetry_context()
-    attributes: dict[str, str | int | float | bool] = {
-        "error_code": error_code,
-        "result": result,
-    }
-    if telemetry is None:
-        return attributes
-    for key, value in telemetry.fields().items():
-        if key in _CLI_METRIC_ATTRIBUTE_KEYS:
-            attributes[key] = value
-    return attributes
-
-
 def resolve_pot_scope(
     host: Any, explicit: str | None = None, *, infer_from_repo: bool = True
 ) -> tuple[str, str]:
@@ -1273,43 +1216,6 @@ def _matches_on_other_origins(origin: str, ref: str) -> list[str]:
         if live is not None:
             found.append(host_registry.qualify(other, live.name))
     return found
-
-
-def parse_scope_pairs(scope: str | None) -> dict[str, str]:
-    """``key:value[,key:value]`` → dict, refusing anything that is not that.
-
-    One parser for every ``--scope`` flag. A lenient copy on the write path
-    dropped a malformed pair and wrote an unscoped claim at exit 0, so the
-    caller's narrowing silently became no narrowing at all. A scope the CLI
-    cannot read is a refusal, never a smaller filter.
-
-    Raised as ``ValueError`` so the shared ``contract()`` renders it as
-    ``validation_error`` in whichever output mode the caller asked for.
-    """
-    if not scope:
-        return {}
-    out: dict[str, str] = {}
-    for pair in scope.split(","):
-        pair = pair.strip()
-        if not pair:
-            continue
-        if ":" not in pair:
-            raise ValueError(
-                f"invalid --scope entry {pair!r}; expected key:value pairs"
-            )
-        key, value = pair.split(":", 1)
-        key = key.strip()
-        if not key:
-            raise ValueError(
-                f"invalid --scope entry {pair!r}; scope keys must not be empty"
-            )
-        value = value.strip()
-        if not value:
-            raise ValueError(
-                f"invalid --scope entry {pair!r}; scope values must not be empty"
-            )
-        out[key] = value
-    return out
 
 
 def require_text(value: str | None, *, argument: str, example: str) -> str:
