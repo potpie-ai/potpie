@@ -377,7 +377,11 @@ def _finish(
         return None
     activation_ms = int(max((time.perf_counter() - started_at) * 1000.0, 0.0))
 
+    # The command has its result, so the full CLI has recorded a success by
+    # now. Whatever cuts the output short changes how the command ends, and
+    # the success is recorded all the same.
     exit_code = 0
+    output_error: OSError | None = None
     try:
         text = _text(invocation, result)
         # Nothing below may send the caller back to the full CLI: the answer
@@ -390,12 +394,14 @@ def _finish(
 
             # What ``print_human_block`` does when styling is off.
             Console().print(text, markup=False)
-    except OSError:
-        return 1
     except KeyboardInterrupt:
-        # The command has its result, so the full CLI has recorded a success
-        # by now. Only the exit code says that the output was cut short.
         exit_code = _EXIT_INTERRUPTED
+    except SystemExit as stop:
+        # Rich leaves this way when the reader of the pipe has gone.
+        exit_code = stop.code if isinstance(stop.code, int) else 1
+    except OSError as error:
+        output_error = error
+        exit_code = 1
     try:
         _record_telemetry(
             invocation.command,
@@ -404,10 +410,33 @@ def _finish(
             json_output=invocation.json_output,
             started_at=started_at,
             activation_ms=activation_ms,
+            output_error=output_error,
         )
     except Exception:  # noqa: BLE001, S110 - telemetry never fails a command.
         pass
+    if output_error is not None:
+        _report_output_error(invocation, output_error)
     return exit_code
+
+
+def _report_output_error(invocation: Invocation, error: OSError) -> None:
+    """Say what the full CLI says when stdout cannot be written."""
+    import errno
+
+    try:
+        if error.errno == errno.EPIPE:
+            # The reader has gone, as in ``potpie --json search ... | head``.
+            # That is not worth a message, and the text that is still
+            # buffered must not fail again when the interpreter exits.
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        elif not invocation.json_output:
+            from potpie.cli.ui.format import print_structured_error
+
+            # ``--json`` reports an error on stdout, which is what failed.
+            message = "Unexpected internal error."
+            print_structured_error(title=message, message=message)
+    except Exception:  # noqa: BLE001, S110 - the exit code already says it failed.
+        pass
 
 
 def _result(invocation: Invocation, exchange: RecordedExchange) -> Any | None:
@@ -460,8 +489,14 @@ def _record_telemetry(
     json_output: bool,
     started_at: float,
     activation_ms: int,
+    output_error: OSError | None = None,
 ) -> None:
-    """What the root callback, the command and its boundary record on success."""
+    """What the root callback, the command and its boundary record on success.
+
+    ``output_error`` is what stopped the answer from being written. The
+    success is recorded with it too, and the command boundary counts the
+    invocation as an unexpected error.
+    """
     if telemetry is None:
         return
 
@@ -490,7 +525,19 @@ def _record_telemetry(
             item_count=len(result.items),
             confidence=result.overall_confidence,
         )
-    record_cli_contract_metrics(started_at=started_at, result="ok", error_code="none")
+    if output_error is None:
+        record_cli_contract_metrics(
+            started_at=started_at, result="ok", error_code="none"
+        )
+        return
+
+    from potpie.cli.telemetry.sentry_runtime import capture_unexpected_cli_error
+
+    code = "unexpected_cli_error"
+    capture_unexpected_cli_error(output_error, error_code=code, error_kind="unexpected")
+    record_cli_contract_metrics(
+        started_at=started_at, result="unexpected", error_code=code
+    )
 
 
 def _bind_telemetry(

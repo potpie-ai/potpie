@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import pytest
 from potpie_context_engine import Success
@@ -62,7 +62,10 @@ try:
     code = 0
 except SystemExit as stop:
     code = stop.code
-sys.stdout.flush()
+try:
+    sys.stdout.flush()
+except OSError:
+    pass
 loaded = [name for name in {heavy!r} if name in sys.modules]
 sys.stderr.write({marker!r} + ",".join(loaded))
 raise SystemExit(code)
@@ -92,7 +95,12 @@ def home(tmp_path: Path) -> Path:
 
 
 def _start(
-    module: str, argv: list[str], home: Path, prelude: str = "", **env: str
+    module: str,
+    argv: list[str],
+    home: Path,
+    prelude: str = "",
+    stdout: IO[str] | int = subprocess.PIPE,
+    **env: str,
 ) -> subprocess.Popen[str]:
     """Start ``potpie``; ``prelude`` is Python the child runs before the CLI."""
     root = home.parent
@@ -120,7 +128,7 @@ def _start(
             "COLUMNS": "100",
             **env,
         },
-        stdout=subprocess.PIPE,
+        stdout=stdout,
         stderr=subprocess.PIPE,
         # The CLI writes UTF-8 whatever the locale of this process is.
         encoding="utf-8",
@@ -136,7 +144,7 @@ def _wait(process: subprocess.Popen[str]) -> Run:
         raise
     stderr, _, loaded = raw_stderr.rpartition(_MARKER)
     return Run(
-        stdout=stdout,
+        stdout=stdout or "",
         stderr=stderr,
         code=process.returncode,
         loaded=tuple(name for name in loaded.split(",") if name),
@@ -639,6 +647,97 @@ def test_a_command_interrupted_after_it_has_its_result_is_recorded_as_succeeded(
         else:
             assert activation is None
     assert ended[FAST] == ended[FULL]
+
+
+def _unwritable(kind: str) -> IO[str]:
+    """A stdout that refuses what the command writes to it."""
+    if kind == "full disk":
+        return open("/dev/full", "w", encoding="utf-8")  # noqa: SIM115
+    read, write = os.pipe()
+    os.close(read)
+    return os.fdopen(write, "w", encoding="utf-8")
+
+
+_FULL_DISK = pytest.mark.skipif(
+    not os.path.exists("/dev/full"), reason="needs /dev/full"
+)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pipes and devices")
+@pytest.mark.parametrize(
+    ("kind", "argv", "outcome", "counted_as"),
+    [
+        pytest.param(
+            "full disk",
+            ["--json", "search", "retry policy"],
+            success(_envelope(2)),
+            "unexpected",
+            marks=_FULL_DISK,
+            id="full disk, json search",
+        ),
+        pytest.param(
+            "full disk",
+            ["search", "retry policy"],
+            success(_envelope(2)),
+            "unexpected",
+            marks=_FULL_DISK,
+            id="full disk, search",
+        ),
+        pytest.param(
+            "full disk",
+            RECORD,
+            success(_receipt()),
+            "unexpected",
+            marks=_FULL_DISK,
+            id="full disk, record",
+        ),
+        pytest.param(
+            "closed pipe",
+            ["--json", "search", "retry policy"],
+            success(_envelope(2)),
+            "unexpected",
+            id="closed pipe, json search",
+        ),
+        pytest.param(
+            "closed pipe",
+            ["search", "retry policy"],
+            success(_envelope(2)),
+            "ok",
+            id="closed pipe, search",
+        ),
+    ],
+)
+def test_a_result_that_cannot_be_written_is_still_recorded_as_succeeded(
+    kind: str, argv: list[str], outcome: object, counted_as: str, home: Path
+) -> None:
+    command = next(word for word in argv if not word.startswith("--"))
+    ended = {}
+    spooled = {}
+    with scripted_daemon(home, lambda _request: outcome) as daemon:
+        for module in (FAST, FULL):
+            with _unwritable(kind) as stdout:
+                run = _wait(_start(module, argv, home, stdout=stdout, **_TELEMETRY))
+            spooled[module] = _take_spool(home)
+            ended[module] = (run.stderr, run.code, _recorded(spooled[module]))
+        sent = len(daemon.operations(command))
+
+    assert sent == 2
+    for module in (FAST, FULL):
+        assert ended[module][1] != 0
+        events = _analytics(spooled[module])
+        assert events["cli_usage_command_succeeded"]["command"] == command
+        assert {
+            record["attributes"]["result"]
+            for record in spooled[module]
+            if record["kind"] != "analytics"
+        } == {counted_as}
+    if kind == "full disk" and "--json" in argv:
+        # The full CLI reports the failure on stdout again and dies of that
+        # with a traceback. The fast path reports nothing more.
+        assert "Traceback" not in ended[FAST][0]
+        assert ended[FAST][1:] == ended[FULL][1:]
+    else:
+        assert ended[FAST] == ended[FULL]
 
 
 def _operations(daemon: ScriptedDaemon) -> tuple[dict[str, Any], dict[str, Any]]:
