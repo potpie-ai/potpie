@@ -314,3 +314,98 @@ def test_neighborhood_cli_byte_budget_includes_workbench_envelope(monkeypatch) -
     body = _assert_graph_envelope(json.loads(result.output), "graph.neighborhood")
     assert body["nodes"][0]["properties"]["root_cause"] == "Shared cookie name"
     assert body["omitted_relation_count"] > 0
+
+
+def _hub_inspection(monkeypatch, *, fact: str = "") -> None:
+    """Back the CLI with the real in-memory walk over a hub and three hits."""
+    from potpie_context_engine.adapters.outbound.graph.backends.in_memory_backend import (
+        InMemoryClaimQueryStore,
+    )
+    from potpie_context_engine.adapters.outbound.graph.backends.in_memory_backend import (
+        _Inspection as InMemoryInspection,
+    )
+    from potpie_context_engine.core.ports.claim_query import ClaimRow
+
+    store = InMemoryClaimQueryStore()
+    for anchor, degree in (("hub", 180), ("b", 30), ("c", 20), ("d", 10)):
+        store.rows.extend(
+            ClaimRow(
+                pot_id="p",
+                predicate="DEPENDS_ON",
+                subject_key=f"service:{anchor}",
+                object_key=f"service:{anchor}-{index:03d}",
+                claim_key=f"claim:{anchor}:{index}",
+                fact=fact,
+                source_refs=(f"repo:{anchor}",),
+            )
+            for index in reversed(range(degree))
+        )
+    real = InMemoryInspection(store)
+
+    def neighborhood(self, *, pot_id, **kwargs):
+        return real.neighborhood(pot_id="p", **kwargs)
+
+    monkeypatch.setattr(_Inspection, "neighborhood", neighborhood)
+    _common.set_json(True)
+    _common.set_runtime(_Host(_Graph(), backend=_Backend()))
+
+
+def _neighborhood_body(*args: str) -> dict:
+    result = CliRunner().invoke(graph.graph_app, ["neighborhood", *args])
+    assert result.exit_code == 0, result.output
+    return _assert_graph_envelope(json.loads(result.output), "graph.neighborhood")
+
+
+def test_batched_neighborhood_shares_the_total_and_matches_single_calls(
+    monkeypatch,
+) -> None:
+    _hub_inspection(monkeypatch)
+    anchors = ["service:hub", "service:b", "service:c", "service:d"]
+    entity_args = [token for key in anchors for token in ("--entity", key)]
+
+    body = _neighborhood_body(
+        *entity_args, "--entity", "service:b", "--total-limit", "100",
+        "--detail", "full", "--unbounded",
+    )  # fmt: skip
+
+    assert [hit["entity_key"] for hit in body["hits"]] == anchors
+    assert body["duplicate_entity_count"] == 1
+    # The hub is cut to an equal share; the other hits keep every edge.
+    assert [hit["relation_count"] for hit in body["hits"]] == [40, 30, 20, 10]
+    assert [hit["truncated_by"] for hit in body["hits"]] == [
+        "total_limit", None, None, None,
+    ]  # fmt: skip
+    assert body["relation_count"] == 100
+    for hit in body["hits"]:
+        single = _neighborhood_body(
+            "--entity", hit["entity_key"], "--limit", str(hit["granted"]),
+            "--detail", "full", "--unbounded",
+        )  # fmt: skip
+        for field in ("relations", "nodes", "edges", "truncated", "identity_status"):
+            assert hit[field] == single[field], (hit["entity_key"], field)
+        assert all(rel["source_refs"] for rel in hit["relations"])
+
+
+def test_batched_neighborhood_output_budget_trims_the_hub_first(monkeypatch) -> None:
+    _hub_inspection(monkeypatch, fact="x" * 400)
+
+    from potpie_context_engine.core.agent_envelope import DEFAULT_OUTPUT_BUDGET_BYTES
+
+    result = CliRunner().invoke(
+        graph.graph_app,
+        ["neighborhood", "--entity", "service:hub", "--entity", "service:d",
+         "--limit", "200"],
+    )  # fmt: skip
+
+    assert result.exit_code == 0, result.output
+    assert len(result.output.encode("utf-8")) <= DEFAULT_OUTPUT_BUDGET_BYTES
+    envelope = json.loads(result.output)
+    body = _assert_graph_envelope(envelope, "graph.neighborhood")
+    hub, small = body["hits"]
+    assert body["truncated"] is True
+    assert hub["omitted_relation_count"] > 0
+    # The later, smaller hit keeps every relation.
+    assert small["relation_count"] == 10
+    assert "omitted_relation_count" not in small
+    assert "--entity service:d --depth 2" in envelope["recommended_next_action"]
+    assert "--unbounded" in envelope["recommended_next_action"]

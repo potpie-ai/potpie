@@ -61,6 +61,7 @@ from potpie_context_engine.core.ports.graph.inspection import (
     GraphEdge,
     GraphNode,
     GraphSlice,
+    neighborhood_edge_order,
 )
 from potpie_context_engine.core.ports.graph.mutation import (
     BackendReadiness,
@@ -518,6 +519,7 @@ class _Inspection:
             if not current:
                 break
             visited_frontier.update(current)
+            hop: list[ClaimRow] = []
             for row in self.store.rows:
                 if row.retired or row.pot_id != pot_id:
                     continue
@@ -531,26 +533,34 @@ class _Inspection:
                 follows_in = walk_in and row.object_key in current
                 if not (follows_out or follows_in):
                     continue
-                edge_key = (
-                    row.subject_key,
-                    row.predicate,
-                    row.object_key,
-                    row.record_id or str(row.claim_key or ""),
-                )
-                if edge_key not in seen_edges:
-                    seen_edges.add(edge_key)
-                    edges.append(_edge(row))
-                    if max_edges is not None and len(edges) >= max_edges:
-                        truncated = True
-                for key in (row.subject_key, row.object_key):
-                    if key not in seen_nodes:
-                        seen_nodes[key] = self._node(pot_id, key)
+                hop.append(row)
                 if follows_out:
                     next_frontier.add(row.object_key)
                 if follows_in:
                     next_frontier.add(row.subject_key)
-                if truncated:
+            # Sort before cutting, as the FalkorDB walk does, so a truncated
+            # walk keeps the same edges whatever order the rows were written.
+            for edge in sorted(map(_edge, hop), key=neighborhood_edge_order):
+                edge_key = (
+                    edge.from_key,
+                    edge.predicate,
+                    edge.to_key,
+                    str(
+                        edge.properties.get("record_id")
+                        or edge.properties.get("claim_key")
+                        or ""
+                    ),
+                )
+                if edge_key in seen_edges:
+                    continue
+                if max_edges is not None and len(edges) >= max_edges:
+                    truncated = True
                     break
+                seen_edges.add(edge_key)
+                edges.append(edge)
+                for key in (edge.from_key, edge.to_key):
+                    if key not in seen_nodes:
+                        seen_nodes[key] = self._node(pot_id, key)
             if truncated:
                 break
             frontier = next_frontier - visited_frontier

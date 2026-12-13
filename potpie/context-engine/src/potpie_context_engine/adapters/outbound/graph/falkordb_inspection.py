@@ -28,6 +28,7 @@ from potpie_context_engine.core.ports.graph.inspection import (
     GraphEdge,
     GraphNode,
     GraphSlice,
+    neighborhood_edge_order,
 )
 
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
@@ -205,6 +206,7 @@ class FalkorDBInspection:
                 "b",
             )
             new: set[str] = set()
+            hop: dict[tuple[str, ...], GraphEdge] = {}
             for rec in recs:
                 src, tgt, pred = rec["source"], rec["target"], rec["predicate"]
                 if predicate_set and str(pred).upper() not in predicate_set:
@@ -222,20 +224,30 @@ class FalkorDBInspection:
                     or props.get("claim_key")
                     or ""
                 )
-                edges[(src, pred, tgt, identity)] = GraphEdge(
-                    predicate=pred,
-                    from_key=src,
-                    to_key=tgt,
-                    properties=props,
-                )
+                if (src, pred, tgt, identity) not in edges:
+                    hop[(src, pred, tgt, identity)] = GraphEdge(
+                        predicate=pred,
+                        from_key=src,
+                        to_key=tgt,
+                        properties=props,
+                    )
                 if follows_out and tgt not in visited:
                     new.add(tgt)
                 if follows_in and src not in visited:
                     new.add(src)
+            # The query is unordered; sort before cutting so a truncated walk
+            # keeps the same edges on every run.
+            for key, edge in sorted(
+                hop.items(), key=lambda item: neighborhood_edge_order(item[1])
+            ):
                 if len(edges) >= max_edges:
                     truncated = True
                     break
+                edges[key] = edge
             if truncated:
+                # Keep the endpoints of the edges that made the cut.
+                for edge in edges.values():
+                    visited.update((edge.from_key, edge.to_key))
                 break
             visited |= new
             frontier = new

@@ -162,6 +162,11 @@ graph_app.add_typer(bulk_app, name="bulk")
 _ENVELOPE_RESERVE_BYTES = 2_048
 _GRAPH_BODY_BUDGET_BYTES = DEFAULT_OUTPUT_BUDGET_BYTES - _ENVELOPE_RESERVE_BYTES
 
+#: Batched ``graph neighborhood``: the most anchors one call takes (search's
+#: own ceiling) and the default edge total across them (the query API's cap).
+_NEIGHBORHOOD_MAX_ENTITIES = 50
+_NEIGHBORHOOD_TOTAL_LIMIT = 200
+
 
 class _GraphCliCommandContext:
     def __init__(self, command: str) -> None:
@@ -1511,11 +1516,23 @@ def graph_describe(
 
 @graph_app.command("neighborhood")
 def graph_neighborhood(
-    entity: str = typer.Option(..., "--entity"),
+    entity: list[str] = typer.Option(
+        ...,
+        "--entity",
+        help="anchor entity key; repeat for several search hits, answered in order",
+    ),
     predicate: str = typer.Option(None, "--predicate"),
     depth: int = typer.Option(2, "--depth"),
     direction: str = typer.Option("both", "--direction"),
-    limit: int = typer.Option(50, "--limit"),
+    limit: int = typer.Option(50, "--limit", help="edges per entity"),
+    total_limit: int = typer.Option(
+        _NEIGHBORHOOD_TOTAL_LIMIT,
+        "--total-limit",
+        help=(
+            "edges across all entities when --entity repeats; over it, every "
+            "entity gets an equal share so one hub cannot crowd out later hits"
+        ),
+    ),
     detail: str = typer.Option("summary", "--detail", help="summary | full"),
     unbounded: bool = typer.Option(
         False,
@@ -1535,6 +1552,16 @@ def graph_neighborhood(
             raise ValueError("--depth must be >= 1")
         if limit < 1:
             raise ValueError("--limit must be >= 1")
+        entities = list(dict.fromkeys(entity))
+        if len(entities) > _NEIGHBORHOOD_MAX_ENTITIES:
+            raise ValueError(
+                f"--entity accepts at most {_NEIGHBORHOOD_MAX_ENTITIES} entities"
+            )
+        if len(entities) > 1 and total_limit < len(entities):
+            raise ValueError(
+                "--total-limit must be at least the number of distinct --entity "
+                f"values ({len(entities)})"
+            )
         adjustments: list[Adjustment] = []
         detail_mode = (detail or "summary").strip().lower()
         if detail_mode == "compact":
@@ -1558,70 +1585,162 @@ def graph_neighborhood(
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         predicates = _parse_predicates(predicate)
-        sl = run_engine_operation(
-            get_engine_client(pot).neighborhood(
-                EngineNeighborhoodRequest(
-                    entity_key=entity,
-                    depth=depth,
-                    direction=normalized_direction,
-                    predicates=predicates,
-                    limit=limit,
-                )
+        client = get_engine_client(pot)
+
+        def hit(key: str, hit_limit: int) -> dict[str, Any]:
+            return _neighborhood_hit(
+                client,
+                key,
+                depth=depth,
+                direction=normalized_direction,
+                predicates=predicates,
+                limit=hit_limit,
+                detail=detail_mode,
+                pot_id=pot_id,
             )
-        )
-        relations = [_neighborhood_relation(edge) for edge in sl.edges]
-        anchor_present = any(node.key == entity for node in sl.nodes)
-        if relations:
-            identity_status = "exact"
-        elif not anchor_present:
-            identity_status = "missing"
-        elif predicates or normalized_direction != "both":
-            identity_status = "no_matching_relations"
-        else:
-            identity_status = "isolated"
+
+        if len(entities) == 1:
+            payload = hit(entities[0], limit)
+            if not unbounded:
+                payload = _bound_neighborhood_payload(payload, pot_id=pot_id)
+            _emit_graph_result(
+                ctx,
+                payload,
+                human=_neighborhood_human(payload),
+                adjustments=tuple(adjustments),
+            )
+            return
+
+        hits = [hit(key, limit) for key in entities]
+        counts = [row["relation_count"] for row in hits]
+        shares = _equal_shares(counts, total_limit)
+        for index, share in enumerate(shares):
+            if share < counts[index]:
+                # Rerun at the share rather than slicing, so the hit is exactly
+                # what a single call with --limit <share> returns.
+                hits[index] = hit(entities[index], share)
+                hits[index]["granted"] = share
+                hits[index]["truncated_by"] = "total_limit"
+            else:
+                hits[index]["granted"] = limit
+                hits[index]["truncated_by"] = (
+                    "limit" if hits[index]["truncated"] else None
+                )
         payload = {
-            "identity_status": identity_status,
-            "entity_key": entity,
+            "entities": entities,
             "depth": depth,
             "direction": normalized_direction,
             "limit": limit,
+            "total_limit": total_limit,
             "predicates": list(predicates),
             "detail": detail_mode,
-            "node_count": len(sl.nodes),
-            "relation_count": len(relations),
-            "relations": relations,
-            "truncated": sl.truncated,
+            "hit_count": len(hits),
+            "relation_count": sum(row["relation_count"] for row in hits),
+            "truncated": any(row["truncated"] for row in hits),
+            "hits": hits,
         }
-        if detail_mode == "full":
-            payload["nodes"] = [
-                {
-                    "key": n.key,
-                    "labels": list(n.labels),
-                    "properties": project_public_metadata(n.properties),
-                }
-                for n in sl.nodes
-            ]
-            payload["edges"] = [
-                {
-                    "predicate": e.predicate,
-                    "from": e.from_key,
-                    "to": e.to_key,
-                    "properties": project_public_metadata(e.properties),
-                }
-                for e in sl.edges
-            ]
-        if identity_status == "missing":
-            payload["recommended_next_action"] = graph_search_entities_command(
-                entity, pot_id=pot_id
-            )
+        duplicates = len(entity) - len(entities)
+        if duplicates:
+            payload["duplicate_entity_count"] = duplicates
         if not unbounded:
-            payload = _bound_neighborhood_payload(payload, pot_id=pot_id)
+            payload = _bound_neighborhood_batch(payload, pot_id=pot_id)
         _emit_graph_result(
             ctx,
             payload,
-            human=_neighborhood_human(payload),
+            human=_neighborhood_batch_human(payload),
             adjustments=tuple(adjustments),
         )
+
+
+def _neighborhood_hit(
+    client: Any,
+    entity: str,
+    *,
+    depth: int,
+    direction: str,
+    predicates: tuple[str, ...],
+    limit: int,
+    detail: str,
+    pot_id: str,
+) -> dict[str, Any]:
+    """One anchor's neighborhood body, before the output budget."""
+    sl = run_engine_operation(
+        client.neighborhood(
+            EngineNeighborhoodRequest(
+                entity_key=entity,
+                depth=depth,
+                direction=direction,
+                predicates=predicates,
+                limit=limit,
+            )
+        )
+    )
+    relations = [_neighborhood_relation(edge) for edge in sl.edges]
+    anchor_present = any(node.key == entity for node in sl.nodes)
+    if relations:
+        identity_status = "exact"
+    elif not anchor_present:
+        identity_status = "missing"
+    elif predicates or direction != "both":
+        identity_status = "no_matching_relations"
+    else:
+        identity_status = "isolated"
+    payload = {
+        "identity_status": identity_status,
+        "entity_key": entity,
+        "depth": depth,
+        "direction": direction,
+        "limit": limit,
+        "predicates": list(predicates),
+        "detail": detail,
+        "node_count": len(sl.nodes),
+        "relation_count": len(relations),
+        "relations": relations,
+        "truncated": sl.truncated,
+    }
+    if detail == "full":
+        payload["nodes"] = [
+            {
+                "key": n.key,
+                "labels": list(n.labels),
+                "properties": project_public_metadata(n.properties),
+            }
+            for n in sl.nodes
+        ]
+        payload["edges"] = [
+            {
+                "predicate": e.predicate,
+                "from": e.from_key,
+                "to": e.to_key,
+                "properties": project_public_metadata(e.properties),
+            }
+            for e in sl.edges
+        ]
+    if identity_status == "missing":
+        payload["recommended_next_action"] = graph_search_entities_command(
+            entity, pot_id=pot_id
+        )
+    return payload
+
+
+def _equal_shares(sizes: list[int], total: int) -> list[int]:
+    """Cap each size at the largest equal share whose sum fits ``total``.
+
+    Sizes under the share keep everything; what is left over goes one each to
+    the earliest capped entries. With room for all, every size is its own share.
+    """
+    if sum(sizes) <= total:
+        return list(sizes)
+    share = 0
+    while sum(min(size, share + 1) for size in sizes) <= total:
+        share += 1
+    shares = [min(size, share) for size in sizes]
+    spare = total - sum(shares)
+    for index, size in enumerate(sizes):
+        if spare and size > share:
+            shares[index] += 1
+            spare -= 1
+    return shares
 
 
 @graph_app.command("propose")
@@ -3532,8 +3651,95 @@ def _bounded_neighborhood_answer(value: Any) -> tuple[str, str | None]:
     return rendered, None
 
 
-def _bound_neighborhood_payload(
+def _neighborhood_batch_human(payload: Mapping[str, Any]) -> str:
+    lines = [
+        (
+            f"hits={payload.get('hit_count')} "
+            f"relations={payload.get('relation_count')} "
+            f"limit={payload.get('limit')} total_limit={payload.get('total_limit')} "
+            f"detail={payload.get('detail')}"
+        )
+    ]
+    if payload.get("duplicate_entity_count"):
+        lines.append(
+            f"{payload['duplicate_entity_count']} repeated --entity values were "
+            "answered once, at their first position."
+        )
+    for hit in payload.get("hits") or ():
+        cut = hit.get("truncated_by")
+        lines.append("")
+        lines.append(
+            _neighborhood_human(hit)
+            + (f"\n  cut by {cut} at {hit.get('granted')} edges" if cut else "")
+        )
+    if payload.get("recommended_next_action"):
+        lines.append("")
+        lines.append(f"Next: {payload['recommended_next_action']}")
+    return "\n".join(lines)
+
+
+def _bound_neighborhood_batch(
     payload: dict[str, Any], *, pot_id: str
+) -> dict[str, Any]:
+    """Bound a batched neighborhood body to the graph output budget.
+
+    Each hit gets an equal share of the bytes, and hits under their share keep
+    everything, so the largest hits lose relations first and a hub's text
+    cannot push out later hits.
+    """
+
+    def size(value: Any) -> int:
+        return len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8"))
+
+    if size(payload) <= _GRAPH_BODY_BUDGET_BYTES:
+        return payload
+    hits = payload["hits"]
+    frame = size({**payload, "hits": []}) + len(hits)
+    sizes = [size(hit) for hit in hits]
+    shares = _equal_shares(sizes, max(0, _GRAPH_BODY_BUDGET_BYTES - frame))
+    bounded_hits = [
+        _bound_neighborhood_payload(hit, pot_id=pot_id, budget_bytes=share)
+        if share < hit_size
+        else hit
+        for hit, hit_size, share in zip(hits, sizes, shares)
+    ]
+    bounded = dict(payload)
+    bounded["hits"] = bounded_hits
+    bounded["relation_count"] = sum(hit["relation_count"] for hit in bounded_hits)
+    bounded["omitted_relation_count"] = sum(
+        hit.get("omitted_relation_count", 0) for hit in bounded_hits
+    )
+    bounded["output_budget_bytes"] = DEFAULT_OUTPUT_BUDGET_BYTES
+    bounded["truncated"] = True
+    tokens = ["potpie", "graph", "neighborhood"]
+    for key in payload["entities"]:
+        tokens.extend(("--entity", key))
+    tokens.extend(
+        (
+            "--depth",
+            str(payload["depth"]),
+            "--direction",
+            payload["direction"],
+            "--limit",
+            str(payload["limit"]),
+            "--total-limit",
+            str(payload["total_limit"]),
+            "--detail",
+            payload["detail"],
+        )
+    )
+    if payload.get("predicates"):
+        tokens.extend(("--predicate", ",".join(payload["predicates"])))
+    tokens.extend(("--unbounded", "--pot", pot_id))
+    bounded["recommended_next_action"] = join_command(tokens)
+    return bounded
+
+
+def _bound_neighborhood_payload(
+    payload: dict[str, Any],
+    *,
+    pot_id: str,
+    budget_bytes: int = _GRAPH_BODY_BUDGET_BYTES,
 ) -> dict[str, Any]:
     """Bound a neighborhood body to the graph output budget.
 
@@ -3545,7 +3751,7 @@ def _bound_neighborhood_payload(
     def size(value: dict[str, Any]) -> int:
         return len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8"))
 
-    if size(payload) <= _GRAPH_BODY_BUDGET_BYTES:
+    if size(payload) <= budget_bytes:
         return payload
     bounded = dict(payload)
     relations = [dict(row) for row in payload["relations"]]
@@ -3587,7 +3793,7 @@ def _bound_neighborhood_payload(
             }
     total_relations = len(relations)
     total_nodes = len(nodes)
-    while size(bounded) > _GRAPH_BODY_BUDGET_BYTES and relations:
+    while size(bounded) > budget_bytes and relations:
         relations.pop()
         if edges:
             edges.pop()
@@ -3596,7 +3802,7 @@ def _bound_neighborhood_payload(
         for row in relations:
             visible_keys.update((row.get("from_key"), row.get("to_key")))
         nodes[:] = [node for node in nodes if node.get("key") in visible_keys]
-    if size(bounded) > _GRAPH_BODY_BUDGET_BYTES:
+    if size(bounded) > budget_bytes:
         essential = {"name", "summary", "description", *_NEIGHBORHOOD_ANSWER_FIELDS}
         for node in nodes:
             properties = node.get("properties")
