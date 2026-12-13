@@ -31,14 +31,23 @@ on its first graph request, so that request fails while liveness still passes.
 With `GRAPH_DB_BACKEND` unset, the ingestion server selects `falkordb`, in
 embedded Lite mode unless a server URL and server mode are configured. On
 Windows and Intel macOS it selects `ladybug`, matching the CLI default.
-Explicit selections are unchanged.
+Explicit selections of a supported profile are unchanged.
 
 ## Consequences
 
 A deployment that relied on the Neo4j default reads and writes a different
 store after upgrading. Its Neo4j data is not deleted, but no Potpie component
-reads it. No tool migrates a Neo4j graph. To rebuild a pot, operators first
-reset it through `POST /api/v1/context/reset` without `skip_ledger`, which also
-clears its ingestion and reconciliation ledgers, and then re-ingest its
-sources. Without the reset, the ledgers recognize the old events and nothing
-reaches the new graph.
+reads it. No tool migrates a Neo4j graph. Re-ingesting alone writes nothing,
+because the ledgers recognize the old events. To rebuild, operators:
+
+1. Unset `GRAPH_DB_BACKEND=neo4j`, or set a supported profile.
+2. Keep the same `DATABASE_URL` (or `POSTGRES_URL`), so the reset reaches the
+   existing ledgers.
+3. Reset each pot through `POST /api/v1/context/reset` without `skip_ledger`.
+   The reset policy needs an actor-scoped pot resolver; a standalone server
+   allows it only with `CONTEXT_ENGINE_ALLOW_NO_AUTH=1`, so set that only for
+   the maintenance window and only on a private network.
+4. Check that the response reports `ledger_rows_deleted` and
+   `reconciliation_rows_deleted`. Without them the server had no database and
+   the ledgers still hold the old events.
+5. Re-ingest each pot's sources.
