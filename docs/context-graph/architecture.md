@@ -458,7 +458,10 @@ limits        import 64 MiB of UTF-8 per call; get at most 128 ids per call
   by an earlier version is split this way the first time it is opened. Vectors
   are scoped by a Qdrant tenant payload index. Searches read
   SQLite on pooled read-only connections and do not wait for imports or the
-  vector drain. See the
+  vector drain. With embedded Qdrant, a vector query holds the interpreter
+  lock, so while documents are being imported two searches run at a time and
+  the rest take turns in arrival order; with a Qdrant service searches are
+  never limited. See the
   [Qdrant setup](../getting-started/installation.md#resource-semantic-search).
   Similarity bands are calibrated for
   `all-MiniLM-L6-v2` only: other embedders get rank-and-coverage relevance and

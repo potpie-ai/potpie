@@ -130,8 +130,7 @@ def _plan_operator(detail: str) -> str:
 # External content: the postings reference ``chunks`` by rowid rather than
 # keeping a second copy of every chunk body. That is ~200MB saved on a
 # 50k-chunk corpus, at the cost of deletes having to hand FTS5 the original
-# column values — which ``_delete_document_rows`` does, because it has read them
-# already.
+# column values — which ``_delete_document_rows`` does, from the rows themselves.
 #
 # This is the shared table, for the pots without a postings table of their own
 # (see ``MAX_POT_POSTINGS_TABLES``). ``pot_id`` is indexed so a search can AND
@@ -810,7 +809,6 @@ class SqliteFtsResourceIndex:
             for row in manifest.sections
             for ref in row.chunks
         }
-        windows_written = 0
         with self._lock:
             try:
                 conn.execute("BEGIN IMMEDIATE")
@@ -862,17 +860,21 @@ class SqliteFtsResourceIndex:
                 # rows are already in.
                 postings = _postings_for_write(conn, pot_id)
                 removed = self._delete_document_rows(conn, pot_id=pot_id, doc=doc)
-                first_window = 1 + int(
-                    conn.execute("SELECT COALESCE(MAX(id),0) FROM windows").fetchone()[
-                        0
-                    ]
-                )
-                first_chunk_of_section: dict[str, int] = {}
-                for chunk in chunks:
-                    cursor = conn.execute(
-                        "INSERT INTO chunks(pot_id, doc, section, seq, resource_id, "
-                        "section_title, label, text, chars, revision, source_ref) "
-                        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                first_window = 0
+                if vectors:
+                    first_window = 1 + int(
+                        conn.execute(
+                            "SELECT COALESCE(MAX(id),0) FROM windows"
+                        ).fetchone()[0]
+                    )
+                # A few statements for the whole document, not three per
+                # chunk: see ``write_rows``.
+                write_rows(
+                    conn,
+                    "INSERT INTO chunks(pot_id, doc, section, seq, resource_id, "
+                    "section_title, label, text, chars, revision, source_ref) "
+                    "VALUES {rows}",
+                    [
                         (
                             pot_id,
                             doc,
@@ -885,25 +887,42 @@ class SqliteFtsResourceIndex:
                             chunk.chars,
                             chunk.revision,
                             chunk.source_ref,
-                        ),
-                    )
-                    chunk_id = int(cursor.lastrowid or 0)
-                    posting = (
-                        chunk_id,
-                        chunk.text,
-                        labels.get((chunk.section, chunk.seq), ""),
-                        titles.get(chunk.section, ""),
-                    )
-                    if not postings.dedicated:
-                        posting += (pot_id,)
-                    conn.execute(
-                        f"INSERT INTO {postings.table}({postings.columns}) "
-                        f"VALUES({','.join('?' * len(posting))})",
-                        posting,
-                    )
-                    first_chunk_of_section.setdefault(chunk.section, chunk_id)
-                    windows_written += self._write_chunk_windows(
+                        )
+                        for chunk in chunks
+                    ],
+                )
+                # ``chunks_resource`` makes a resource id name one chunk of
+                # the pot, so the ids need no assumption about their order.
+                chunk_ids = {
+                    str(row["resource_id"]): int(row["id"])
+                    for row in read_rows(
                         conn,
+                        "SELECT id, resource_id FROM chunks WHERE pot_id=? AND doc=?",
+                        (pot_id, doc),
+                        ("id", "resource_id"),
+                    )
+                }
+                scope = () if postings.dedicated else (pot_id,)
+                write_rows(
+                    conn,
+                    f"INSERT INTO {postings.table}({postings.columns}) VALUES {{rows}}",
+                    [
+                        (
+                            chunk_ids[chunk.resource_id],
+                            chunk.text,
+                            labels.get((chunk.section, chunk.seq), ""),
+                            titles.get(chunk.section, ""),
+                            *scope,
+                        )
+                        for chunk in chunks
+                    ],
+                )
+                first_chunk_of_section: dict[str, int] = {}
+                windows: list[tuple[Any, ...]] = []
+                for chunk in chunks:
+                    chunk_id = chunk_ids[chunk.resource_id]
+                    first_chunk_of_section.setdefault(chunk.section, chunk_id)
+                    windows += self._chunk_windows(
                         pot_id=pot_id,
                         doc=doc,
                         section=chunk.section,
@@ -911,13 +930,19 @@ class SqliteFtsResourceIndex:
                         text=chunk.text,
                         vectors=vectors,
                     )
-                windows_written += self._write_section_windows(
-                    conn,
+                windows += self._section_windows(
                     pot_id=pot_id,
                     doc=doc,
                     manifest=manifest,
                     anchors=first_chunk_of_section,
                     vectors=vectors,
+                )
+                windows_written = write_rows(
+                    conn,
+                    "INSERT INTO windows(pot_id, doc, section, chunk_id, kind, "
+                    "ordinal, start, length, text, embedding, embedder, dimensions) "
+                    "VALUES {rows}",
+                    windows,
                 )
                 if vectors:
                     self._vectors_added(first_window)
@@ -968,9 +993,8 @@ class SqliteFtsResourceIndex:
             ).fetchone()[0]
         )
 
-    def _write_chunk_windows(
+    def _chunk_windows(
         self,
-        conn: sqlite3.Connection,
         *,
         pot_id: str,
         doc: str,
@@ -978,28 +1002,23 @@ class SqliteFtsResourceIndex:
         chunk_id: int,
         text: str,
         vectors: Mapping[str, tuple[Any, ...]],
-    ) -> int:
-        spans = embed_windows(text)
-        conn.executemany(
-            "INSERT INTO windows(pot_id, doc, section, chunk_id, kind, ordinal, "
-            "start, length, text, embedding, embedder, dimensions) "
-            "VALUES(?,?,?,?,?,?,?,?,NULL,?,?,?)",
-            [
-                (
-                    pot_id,
-                    doc,
-                    section,
-                    chunk_id,
-                    WINDOW_KIND_CHUNK,
-                    ordinal,
-                    start,
-                    length,
-                    *vectors.get(text[start : start + length], _NO_VECTOR),
-                )
-                for ordinal, (start, length) in enumerate(spans)
-            ],
-        )
-        return len(spans)
+    ) -> list[tuple[Any, ...]]:
+        """A chunk's window rows: offsets into its text, never a copy of it."""
+        return [
+            (
+                pot_id,
+                doc,
+                section,
+                chunk_id,
+                WINDOW_KIND_CHUNK,
+                ordinal,
+                start,
+                length,
+                None,
+                *vectors.get(text[start : start + length], _NO_VECTOR),
+            )
+            for ordinal, (start, length) in enumerate(embed_windows(text))
+        ]
 
     def _reusable_vectors(
         self, conn: sqlite3.Connection, *, pot_id: str, doc: str
@@ -1032,16 +1051,15 @@ class SqliteFtsResourceIndex:
         """Windows from ``first_window_id`` up were written with vectors."""
         del first_window_id
 
-    def _write_section_windows(
+    def _section_windows(
         self,
-        conn: sqlite3.Connection,
         *,
         pot_id: str,
         doc: str,
         manifest: DocumentManifest,
         anchors: Mapping[str, int],
         vectors: Mapping[str, tuple[Any, ...]],
-    ) -> int:
+    ) -> list[tuple[Any, ...]]:
         """Embed each section's summary, anchored to its first chunk.
 
         The summaries already exist and there are ~25x fewer of them than
@@ -1051,7 +1069,7 @@ class SqliteFtsResourceIndex:
         and the agent then picks a chunk by label — that is the documented flow,
         and it keeps the promise that every hit is addressable by one id.
         """
-        rows = [
+        return [
             (
                 pot_id,
                 doc,
@@ -1067,13 +1085,6 @@ class SqliteFtsResourceIndex:
             for row in manifest.sections
             if row.slug in anchors and (text := f"{row.title}\n{row.summary}".strip())
         ]
-        conn.executemany(
-            "INSERT INTO windows(pot_id, doc, section, chunk_id, kind, ordinal, "
-            "start, length, text, embedding, embedder, dimensions) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            rows,
-        )
-        return len(rows)
 
     def _delete_document_rows(
         self, conn: sqlite3.Connection, *, pot_id: str, doc: str
@@ -1082,30 +1093,32 @@ class SqliteFtsResourceIndex:
 
         The FTS5 ``'delete'`` command needs the *original* column values, not
         just the rowid — external content means the postings cannot look them
-        up once the row is gone. So the rows are read first and the postings
-        are retired before the base table is touched.
+        up once the row is gone. So the postings are retired from the rows
+        themselves before the base table is touched.
         """
-        rows = conn.execute(
-            "SELECT id, text, label, section_title FROM chunks WHERE pot_id=? AND doc=?",
-            (pot_id, doc),
-        ).fetchall()
-        if rows:
+        of = (pot_id, doc)
+        removed = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM chunks WHERE pot_id=? AND doc=?", of
+            ).fetchone()[0]
+        )
+        if removed:
+            # One statement each, however many chunks: see ``write_rows``.
             postings = _postings_of(conn, pot_id)
-            scope = () if postings.dedicated else (pot_id,)
-            conn.executemany(
+            values = postings.columns.replace("rowid", "id")
+            conn.execute(
                 f"INSERT INTO {postings.table}({postings.table}, {postings.columns}) "
-                f"VALUES('delete'{', ?' * (4 + len(scope))})",
-                [
-                    (r["id"], r["text"], r["label"], r["section_title"], *scope)
-                    for r in rows
-                ],
+                f"SELECT 'delete', {values} FROM chunks WHERE pot_id=? AND doc=?",
+                of,
             )
-            conn.executemany(
-                "DELETE FROM windows WHERE chunk_id=?", [(r["id"],) for r in rows]
+            conn.execute(
+                "DELETE FROM windows WHERE chunk_id IN "
+                "(SELECT id FROM chunks WHERE pot_id=? AND doc=?)",
+                of,
             )
-        conn.execute("DELETE FROM chunks WHERE pot_id=? AND doc=?", (pot_id, doc))
-        conn.execute("DELETE FROM documents WHERE pot_id=? AND doc=?", (pot_id, doc))
-        return len(rows)
+            conn.execute("DELETE FROM chunks WHERE pot_id=? AND doc=?", of)
+        conn.execute("DELETE FROM documents WHERE pot_id=? AND doc=?", of)
+        return removed
 
     def drop_document(self, *, pot_id: str, slug: str) -> bool:
         doc = require_resource_slug(slug, kind="document")
@@ -1183,14 +1196,8 @@ class SqliteFtsResourceIndex:
         """
         packed = bool(columns) and _packs_rows()
         if packed:
-            names = ",".join(f"c{number}" for number in range(len(columns)))
-            # Materialized, so an FTS5 function such as snippet() runs on its
-            # own table's rows and not inside the aggregate, where it fails.
             # The rows come back in no promised order.
-            sql = (
-                f"WITH packed({names}) AS MATERIALIZED ({sql}) "
-                f"SELECT json_group_array(json_array({names})) FROM packed"
-            )
+            sql = _packed(sql, len(columns))
         with statement(
             "sqlite", operation, template or sql, bind_count=len(params)
         ) as span:
@@ -1702,6 +1709,69 @@ class SqliteFtsResourceIndex:
 
 # --- helpers ----------------------------------------------------------------
 
+#: Values one statement binds: under 999, the limit of SQLite before 3.32.
+_BOUND_VALUES = 900
+
+
+def write_rows(
+    conn: sqlite3.Connection, sql: str, rows: Sequence[Sequence[Any]]
+) -> int:
+    """Write ``rows`` in one step per few hundred; returns the rows changed.
+
+    ``sql`` has ``{rows}`` where its ``VALUES`` list goes. ``executemany``
+    steps once per row, and ``sqlite3`` gives up the GIL for every step and
+    takes it back from whichever thread got it meanwhile. Beside eight
+    searching threads that hand-off costs a writer 0.6 ms a step against
+    0.06 ms alone, all of it while holding the index lock, so an import and
+    the drain each queue behind the other's steps.
+    """
+    if not rows:
+        return 0
+    width = len(rows[0])
+    one = f"({','.join('?' * width)})"
+    size = max(1, _BOUND_VALUES // width)
+    changed = 0
+    for start in range(0, len(rows), size):
+        part = rows[start : start + size]
+        count = conn.execute(
+            sql.replace("{rows}", ",".join([one] * len(part))),
+            [value for row in part for value in row],
+        ).rowcount
+        if count < 0:
+            # ``sqlite3`` counts only for a statement that starts with its
+            # verb, which one that names its rows in a WITH clause does not.
+            count = conn.execute("SELECT changes()").fetchone()[0]
+        changed += count
+    return changed
+
+
+def read_rows(
+    conn: sqlite3.Connection, sql: str, params: Sequence[Any], columns: Sequence[str]
+) -> list[dict[str, Any]]:
+    """A statement's rows by column name, fetched in one step where SQLite can.
+
+    The rows come back in no promised order, and a BLOB column cannot cross
+    JSON: select ``hex()`` of it. See ``write_rows`` for what a step costs.
+    """
+    packed = _packs_rows()
+    rows: list[Any] = conn.execute(
+        _packed(sql, len(columns)) if packed else sql, params
+    ).fetchall()
+    if packed:
+        rows = json.loads(rows[0][0])
+    return [dict(zip(columns, row, strict=True)) for row in rows]
+
+
+def _packed(sql: str, columns: int) -> str:
+    """``sql`` rewritten to return its rows as one JSON row."""
+    names = ",".join(f"c{number}" for number in range(columns))
+    # Materialized, so an FTS5 function such as snippet() runs on its own
+    # table's rows and not inside the aggregate, where it fails.
+    return (
+        f"WITH packed({names}) AS MATERIALIZED ({sql}) "
+        f"SELECT json_group_array(json_array({names})) FROM packed"
+    )
+
 
 @functools.cache
 def _packs_rows() -> bool:
@@ -1930,6 +2000,8 @@ __all__ = [
     "embed_windows",
     "fts_match_expression",
     "iter_window_texts",
+    "read_rows",
     "reciprocal_rank_fusion",
     "replica_identity",
+    "write_rows",
 ]

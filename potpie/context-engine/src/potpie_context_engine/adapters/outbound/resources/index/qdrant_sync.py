@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from typing import Any, Iterator, Sequence
 
 from .qdrant_store import QdrantError
+from .sqlite_fts import read_rows, write_rows
 
 EMBEDDED = "embedded"
 """The destination of embedded Qdrant Edge; a service is named by its URL."""
@@ -205,25 +206,32 @@ def prepare_points(
             "VALUES(?,?)",
             (collection, destination),
         )
-        rows = conn.execute(
-            "SELECT w.id,w.pot_id,w.embedding FROM windows w "
-            "JOIN qdrant_windows i ON i.window_id=w.id "
-            "LEFT JOIN qdrant_points p ON p.window_id=w.id AND p.collection=? "
-            "WHERE p.point_id IS NULL AND w.embedding IS NOT NULL "
-            "AND w.embedder=? AND w.dimensions=? AND i.skipped_collection IS NOT ? "
-            "AND w.id>?" + scope + " ORDER BY w.id LIMIT ?",
-            params,
-        ).fetchall()
-        conn.executemany(
-            "INSERT INTO qdrant_points(window_id,collection,point_id,pot_id,embedding) "
-            "VALUES(?,?,?,?,?)",
-            [
-                (r["id"], collection, str(uuid.uuid4()), r["pot_id"], r["embedding"])
-                for r in rows
-            ],
+        # The ids in one step and their points in another; the vectors never
+        # leave SQLite. See ``write_rows`` for what a step per window cost.
+        windows = sorted(
+            int(row["id"])
+            for row in read_rows(
+                conn,
+                "SELECT w.id FROM windows w "
+                "JOIN qdrant_windows i ON i.window_id=w.id "
+                "LEFT JOIN qdrant_points p ON p.window_id=w.id AND p.collection=? "
+                "WHERE p.point_id IS NULL AND w.embedding IS NOT NULL "
+                "AND w.embedder=? AND w.dimensions=? AND i.skipped_collection IS NOT ? "
+                "AND w.id>?" + scope + " ORDER BY w.id LIMIT ?",
+                params,
+                ("id",),
+            )
         )
-        if len(rows) == size:
-            return int(rows[-1]["id"])
+        write_rows(
+            conn,
+            "WITH fresh(window_id,collection,point_id) AS (VALUES {rows}) "
+            "INSERT INTO qdrant_points(window_id,collection,point_id,pot_id,embedding) "
+            "SELECT w.id,fresh.collection,fresh.point_id,w.pot_id,w.embedding "
+            "FROM fresh JOIN windows w ON w.id=fresh.window_id",
+            [(window, collection, str(uuid.uuid4())) for window in windows],
+        )
+        if len(windows) == size:
+            return windows[-1]
         # The scan ran off the end of the table: everything is covered.
         return int(
             conn.execute("SELECT COALESCE(MAX(id),0) FROM windows").fetchone()[0]
@@ -249,20 +257,23 @@ def publish(
     with write_transaction(conn):
         if not model_matches(conn, model, dimensions):
             raise QdrantError("resource embedder changed; reopen the index")
-        rows = conn.execute(
+        rows = read_rows(
+            conn,
             # The partial index holds only unpublished points; any other index
             # would visit every published one to find them.
-            "SELECT p.point_id,p.window_id,p.embedding,w.pot_id,w.doc "
+            "SELECT p.point_id,p.window_id,hex(p.embedding),w.pot_id,w.doc "
             "FROM qdrant_points p INDEXED BY qdrant_pending "
             "JOIN windows w ON w.id=p.window_id "
             "WHERE p.collection=? AND p.synced=0" + scope + " ORDER BY w.id LIMIT ?",
             params,
-        ).fetchall()
+            ("point_id", "window_id", "embedding", "pot_id", "doc"),
+        )
+        rows.sort(key=lambda row: row["window_id"])
         points = []
         skipped = []
         for row in rows:
             try:
-                vector = unpack_vector(row["embedding"], dimensions)
+                vector = unpack_vector(bytes.fromhex(row["embedding"]), dimensions)
             except QdrantError:
                 vector = []
             # A corrupt cache entry or undefined cosine must not block valid
@@ -283,8 +294,9 @@ def publish(
             )
         if points:
             transport.upsert(collection, points)
-        conn.executemany(
-            "UPDATE qdrant_points SET synced=1 WHERE point_id=?",
+        write_rows(
+            conn,
+            "UPDATE qdrant_points SET synced=1 WHERE point_id IN (VALUES {rows})",
             [(point["id"],) for point in points],
         )
         conn.executemany(
@@ -330,8 +342,10 @@ def delete_pending(
             collections[row["collection"]].append(row["point_id"])
         for collection, point_ids in collections.items():
             transport.delete(collection, point_ids)
-            conn.executemany(
-                "UPDATE qdrant_deletes SET completed=1 WHERE point_id=?",
+            write_rows(
+                conn,
+                "UPDATE qdrant_deletes SET completed=1 "
+                "WHERE point_id IN (VALUES {rows})",
                 [(point_id,) for point_id in point_ids],
             )
     return len(rows)
@@ -396,6 +410,31 @@ def _pending_windows(
         [collection, *pot, collection],
     ).fetchone()[0]
     return int(windows - settled - skipped_unsettled)
+
+
+def reachable_window_count(
+    conn: sqlite3.Connection, *, collection: str, pot_id: str | None
+) -> int:
+    """Pending windows a drain pass reaches without scanning behind its mark.
+
+    Those are the windows awaiting a vector and the points awaiting
+    publication, each counted from a partial index that lists nothing else.
+    A pending window beyond this count has a vector and no point.
+    """
+    unembedded = conn.execute(
+        "SELECT COUNT(*) FROM windows w "
+        f"INDEXED BY {'windows_pending' if pot_id else 'windows_pending_id'} "
+        "JOIN qdrant_windows i ON i.window_id=w.id "
+        "WHERE w.embedding IS NULL AND i.skipped_collection IS NOT ?"
+        + (" AND w.pot_id=?" if pot_id else ""),
+        [collection, *([pot_id] if pot_id else [])],
+    ).fetchone()[0]
+    unpublished = conn.execute(
+        "SELECT COUNT(*) FROM qdrant_points INDEXED BY qdrant_pending "
+        "WHERE collection=? AND synced=0" + (" AND pot_id=?" if pot_id else ""),
+        [collection, *([pot_id] if pot_id else [])],
+    ).fetchone()[0]
+    return int(unembedded + unpublished)
 
 
 def pending_delete_count(

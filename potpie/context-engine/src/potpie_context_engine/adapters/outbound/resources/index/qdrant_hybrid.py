@@ -14,8 +14,11 @@ import logging
 import math
 import os
 import sqlite3
+import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections import deque
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -36,13 +39,102 @@ from .sqlite_fts import (
     WINDOW_KIND_SECTION,
     _clean_snippet,
     iter_window_texts,
+    read_rows,
+    write_rows,
 )
 
 EMBED_BATCH = 64
 #: Point ids resolved per statement, under SQLite's oldest bound-variable limit.
 _RESOLVE_BATCH = 500
+SEARCHES_BESIDE_IMPORT = 2
+"""Searches embedded Qdrant runs at once while documents are being imported.
+
+Measured with eight callers on 100,000 documents: unlimited, an import runs
+at 28 documents a second beside 49 searches a second; limited to four, 66
+beside 41; to two, 109 beside 38; to one, 180 beside 26. The callers' p95
+stays near 520 ms down to two and rises to 718 ms at one.
+"""
+IMPORT_GAP_SECONDS = 0.25
+"""How long after one document is imported the next is still expected."""
 pack_vector = sync.pack_vector
 logger = logging.getLogger(__name__)
+
+
+class _ImportPriority:
+    """Admits few searches at a time while documents are being imported.
+
+    A search of embedded Qdrant holds the GIL through its vector query, and
+    an import has to win the GIL back after every SQLite statement. Eight
+    searching threads therefore slow one importing thread far more than they
+    slow each other. While an import is running, waiting for the index, or
+    ended less than ``IMPORT_GAP_SECONDS`` ago, ``SEARCHES_BESIDE_IMPORT``
+    searches run and the rest wait their turn in arrival order. Searches
+    already running when an import starts count against that number.
+
+    The gap is how long the limit outlasts an import, not a bound on a wait:
+    a queued search is admitted when a running one finishes, or within two
+    gaps of the last import ending. Two searches that hang hold up the queue
+    for as long as imports keep coming.
+    """
+
+    def __init__(self) -> None:
+        self._mutex = threading.Lock()
+        self._importing = 0
+        self._imported = float("-inf")
+        self._searching = 0
+        self._queued: deque[threading.Event] = deque()
+
+    @contextmanager
+    def importing(self) -> Iterator[None]:
+        with self._mutex:
+            self._importing += 1
+        try:
+            yield
+        finally:
+            with self._mutex:
+                self._importing -= 1
+                self._imported = time.monotonic()
+
+    @contextmanager
+    def searching(self) -> Iterator[None]:
+        turn: threading.Event | None = None
+        with self._mutex:
+            self._admit()
+            if self._limited() and self._searching >= SEARCHES_BESIDE_IMPORT:
+                turn = threading.Event()
+                self._queued.append(turn)
+            else:
+                self._searching += 1
+        try:
+            if turn is not None:
+                # Nothing announces that the last import was the last one, so
+                # the queue looks for itself.
+                while not turn.wait(IMPORT_GAP_SECONDS):
+                    with self._mutex:
+                        self._admit()
+            yield
+        finally:
+            with self._mutex:
+                if turn is not None and not turn.is_set():
+                    self._queued.remove(turn)
+                else:
+                    self._searching -= 1
+                self._admit()
+
+    def _limited(self) -> bool:
+        return (
+            self._importing > 0
+            or time.monotonic() - self._imported < IMPORT_GAP_SECONDS
+        )
+
+    def _admit(self) -> None:
+        """Give queued searches their turn. Call holding the mutex."""
+        limited = self._limited()
+        while self._queued and (
+            not limited or self._searching < SEARCHES_BESIDE_IMPORT
+        ):
+            self._searching += 1
+            self._queued.popleft().set()
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +176,10 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
     still leaves work forgets the mark and scans again, which finds vectors
     written behind it by anything else.
     """
+
+    _priority: _ImportPriority = field(
+        default_factory=_ImportPriority, init=False, repr=False
+    )
 
     def _reconcile_embedder(self, conn: sqlite3.Connection) -> None:
         self._namespace = sync.initialize(conn)
@@ -212,6 +308,13 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
         )
 
     def search(self, **kwargs: Any) -> Any:
+        if self.qdrant_url:
+            # A service answers the vector query outside this process's GIL.
+            return self._search(**kwargs)
+        with self._priority.searching():
+            return self._search(**kwargs)
+
+    def _search(self, **kwargs: Any) -> Any:
         if self._vector_error():
             annotate(fallback_reason="vector_unavailable")
         conn = self._try_connect()
@@ -453,16 +556,22 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
         # Both partial indexes list only pending windows, in id order.
         pending = "windows_pending" if pot_id else "windows_pending_id"
         with self._lock:
-            rows = conn.execute(
-                f"SELECT w.*,i.token,c.text AS body FROM windows w INDEXED BY {pending} "
+            # One step for the batch and one for its vectors below, where a
+            # step per window kept the index from imports: see ``write_rows``.
+            rows = read_rows(
+                conn,
+                "SELECT w.id,w.chunk_id,w.kind,w.start,w.length,w.text,i.token,"
+                f"c.text AS body FROM windows w INDEXED BY {pending} "
                 "JOIN qdrant_windows i ON i.window_id=w.id JOIN chunks c ON c.id=w.chunk_id "
                 "WHERE w.embedding IS NULL AND i.skipped_collection IS NOT ? AND w.id>?"
                 + scope
                 + " ORDER BY w.id LIMIT ?",
                 params,
-            ).fetchall()
+                ("id", "chunk_id", "kind", "start", "length", "text", "token", "body"),
+            )
         if not rows:
             return _EmbeddingBatch()
+        rows.sort(key=lambda row: row["id"])
         texts = list(
             iter_window_texts(
                 rows, bodies={int(r["chunk_id"]): str(r["body"]) for r in rows}
@@ -482,7 +591,7 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                 raise ValueError("incomplete embedding batch")
         except Exception:
             vectors = [None] * len(rows)
-        completed: list[tuple[sqlite3.Row, bytes | None]] = []
+        completed: list[tuple[dict[str, Any], bytes | None]] = []
         failed = False
         for row, text, vector in zip(rows, texts, vectors, strict=True):
             try:
@@ -514,13 +623,22 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                         "WHERE id=qdrant_windows.window_id AND embedding IS NULL)",
                         (self.collection, row["id"], row["token"]),
                     ).rowcount
-                    continue
-                updated += conn.execute(
-                    "UPDATE windows SET embedding=?,embedder=?,dimensions=? WHERE id=? "
-                    "AND embedding IS NULL AND EXISTS(SELECT 1 FROM qdrant_windows "
-                    "WHERE window_id=windows.id AND token=?)",
-                    (blob, name, dimensions, row["id"], row["token"]),
-                ).rowcount
+            # A window replaced since the batch was read has another token.
+            updated = write_rows(
+                conn,
+                "WITH batch(id,token,embedding,embedder,dimensions) AS (VALUES {rows}) "
+                "UPDATE windows SET (embedding,embedder,dimensions)="
+                "(SELECT embedding,embedder,dimensions FROM batch "
+                "WHERE batch.id=windows.id) "
+                "WHERE id IN (SELECT batch.id FROM batch JOIN qdrant_windows i "
+                "ON i.window_id=batch.id AND i.token=batch.token) "
+                "AND embedding IS NULL",
+                [
+                    (row["id"], row["token"], blob, name, dimensions)
+                    for row, blob in completed
+                    if blob is not None
+                ],
+            )
             if updated:
                 self._vectors_added(int(rows[0]["id"]))
         return _EmbeddingBatch(
@@ -606,11 +724,15 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                 spare = budget - published if attempted < budget else 0
             except QdrantError as exc:
                 error = self._failed(exc)
-        remaining = self.pending_count(pot_id=pot_id)
-        if remaining and spare and error is None and self._forget_mark(pot_id):
+        remaining, stranded = self._pending(
+            pot_id, stranded=bool(spare) and error is None
+        )
+        if stranded and self._forget_mark(pot_id):
             # Every pending window was visited and publication stopped early,
-            # yet work remains. A vector written behind the mark, by a repair or
-            # another process, is the case this pass can still finish.
+            # yet a window with a vector has no point. A vector written behind
+            # the mark, by a repair or another process, is the case this pass
+            # can still finish. Windows an import added meanwhile are not: the
+            # rescan reads every window, two seconds of it on 100,000 documents.
             try:
                 processed += self._publish_pending(conn, pot_id=pot_id, budget=spare)
             except QdrantError as exc:
@@ -689,7 +811,8 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             logger.warning("resource vector store compaction failed: %s", exc)
 
     def index_document(self, **kwargs: Any) -> Any:
-        report = SqliteFtsResourceIndex.index_document(self, **kwargs)
+        with self._priority.importing():
+            report = SqliteFtsResourceIndex.index_document(self, **kwargs)
         if self.embedder is not None and report.windows:
             return dataclasses.replace(report, pending_embeddings=report.windows)
         return report
@@ -704,20 +827,33 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
         )
 
     def pending_count(self, *, pot_id: str | None = None) -> int:
-        conn = self._try_connect()
-        if conn is None:
-            return 0
-        with self._lock:
-            if self.embedder is None:
-                return sync.pending_delete_count(
-                    conn, destination=self.destination, pot_id=pot_id
-                )
-            return sync.pending_count(
-                conn,
-                collection=self.collection,
-                destination=self.destination,
-                pot_id=pot_id,
+        return self._pending(pot_id)[0]
+
+    def _pending(
+        self, pot_id: str | None, *, stranded: bool = False
+    ) -> tuple[int, int]:
+        """Work left for the drain and, if asked, how much no batch will reach.
+
+        Counted on a read snapshot, not under the index lock. The drain asks
+        after every pass and the count reads an index entry per window: 81 ms
+        on 100,000 documents, during which no import could start.
+        """
+        if self._try_connect() is None:
+            return 0, 0
+        with self._read_snapshot() as reader:
+            deletes = sync.pending_delete_count(
+                reader, destination=self.destination, pot_id=pot_id
             )
+            if self.embedder is None:
+                return deletes, 0
+            scope = {"collection": self.collection, "pot_id": pot_id}
+            windows = sync.pending_window_count(reader, **scope)
+            reachable = (
+                sync.reachable_window_count(reader, **scope)
+                if stranded and windows
+                else windows
+            )
+        return windows + deletes, max(0, windows - reachable)
 
     def status(self, *, pot_id: str | None = None) -> ResourceIndexStatus:
         report = SqliteFtsResourceIndex.status(self, pot_id=pot_id)

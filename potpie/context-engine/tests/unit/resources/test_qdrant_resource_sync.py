@@ -13,6 +13,7 @@ from unittest.mock import Mock
 import pytest
 
 from potpie_context_engine.adapters.outbound.resources.index import (
+    qdrant_hybrid,
     qdrant_sync,
     sqlite_fts,
 )
@@ -1314,3 +1315,112 @@ def test_an_empty_index_with_one_postings_table_gains_the_pot_column(
     import_doc(upgraded, pot="p", doc="guide")
     found = upgraded.search(pot_id="p", query="ERR_QUOTA_EXCEEDED")
     assert found.lexical_candidates == 1 and found.hits[0].doc == "guide"
+
+
+def test_a_vector_written_behind_the_drain_is_published_beside_skipped_windows(
+    tmp_path,
+):
+    class InvalidInput(Embedder):
+        def embed(self, text):
+            return None if "unembeddable" in text else super().embed(text)
+
+    index = make_index(tmp_path, embedder=InvalidInput())
+    import_doc(index, doc="bad", text="unembeddable")
+    import_doc(index, doc="good")
+    assert index.drain().remaining == 0
+    points = index.transport.collections[index.collection]
+    assert len(points) == 5
+    # Another process repairs one vector. Its window lies behind everything
+    # this index has given a point, among windows that will never have one.
+    conn = index._connect()
+    window_id = conn.execute(
+        "SELECT MIN(id) FROM windows WHERE embedding IS NOT NULL"
+    ).fetchone()[0]
+    conn.execute(
+        "UPDATE windows SET embedding=? WHERE id=?",
+        (pack_vector([0.5, 1.0, 0.5]), window_id),
+    )
+    conn.commit()
+    assert index.pending_count() == 2  # the window and its old point's tombstone
+    assert index.drain().remaining == 0
+    assert len(points) == 5
+    assert [0.5, 1.0, 0.5] in [point["vector"] for point in points.values()]
+
+
+def test_searches_take_turns_in_arrival_order_while_a_document_is_imported(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(qdrant_hybrid, "IMPORT_GAP_SECONDS", 0.05)
+    remote = FakeQdrant()
+    index = make_index(tmp_path, remote)
+    import_doc(index)
+    index.drain()
+    entered, leave = threading.Semaphore(0), threading.Semaphore(0)
+    admitted, answered = [], []
+    answer = remote.query
+
+    def query(*args, **kwargs):
+        admitted.append(threading.current_thread().name)
+        entered.release()
+        leave.acquire(timeout=10)
+        return answer(*args, **kwargs)
+
+    remote.query = query
+    manifest, chunks = build_conformance_document(pot_id="p", doc="next")
+    importing, finish = threading.Event(), threading.Event()
+
+    def revision():
+        importing.set()
+        finish.wait(10)
+        return manifest.revision
+
+    importer = threading.Thread(
+        target=index.index_document,
+        kwargs={
+            "pot_id": "p",
+            "manifest": manifest,
+            "chunks": chunks,
+            "current_revision": revision,
+        },
+    )
+    importer.start()
+    assert importing.wait(10)
+    callers = [
+        threading.Thread(
+            target=lambda: answered.append(index.search(pot_id="p", query="quota")),
+            name=f"caller-{number}",
+        )
+        for number in range(4)
+    ]
+    try:
+        for caller in callers[:2]:
+            caller.start()
+            assert entered.acquire(timeout=10)
+        for waiting, caller in enumerate(callers[2:], start=1):
+            caller.start()
+            for _ in range(1000):
+                if len(index._priority._queued) == waiting:
+                    break
+                threading.Event().wait(0.01)
+        # Two searches run beside the import; the other two wait for a turn.
+        assert not entered.acquire(timeout=0.2)
+        assert admitted == ["caller-0", "caller-1"]
+        leave.release()
+        assert entered.acquire(timeout=10)
+        assert admitted[2] == "caller-2"
+        # Once the import is over nobody waits, even behind searches that hang.
+        finish.set()
+        importer.join(10)
+        assert not importer.is_alive()
+        # Well inside the ten seconds after which a held search lets go.
+        assert entered.acquire(timeout=1)
+        assert admitted[3] == "caller-3"
+    finally:
+        finish.set()
+        for _ in range(16):
+            leave.release()
+        importer.join(10)
+        for caller in callers:
+            caller.join(10)
+    assert len(answered) == 4
+    assert all(result.match_mode == "hybrid" for result in answered)
