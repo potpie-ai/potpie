@@ -81,6 +81,7 @@ from potpie_context_engine.core.adjustments import (
 from potpie_context_engine.core.agent_envelope import DEFAULT_OUTPUT_BUDGET_BYTES
 from potpie_context_engine.core.cli_commands import (
     append_pot,
+    graph_neighborhood_command,
     graph_read_command,
     graph_search_entities_command,
     is_template,
@@ -121,6 +122,7 @@ from potpie_context_engine.requests import (
     DataPlaneStatusRequest as EngineDataPlaneStatusRequest,
     DescribeRequest as EngineDescribeRequest,
     ExportSnapshotRequest as EngineExportSnapshotRequest,
+    GraphPathRequest as EngineGraphPathRequest,
     HistoryRequest as EngineHistoryRequest,
     ImportSnapshotRequest as EngineImportSnapshotRequest,
     InboxAddRequest as EngineInboxAddRequest,
@@ -1741,6 +1743,222 @@ def _equal_shares(sizes: list[int], total: int) -> list[int]:
             shares[index] += 1
             spare -= 1
     return shares
+
+
+#: FalkorDB's inspection walks at most this many hops; deeper asks are refused
+#: rather than silently clamped.
+_PATH_MAX_DEPTH = 4
+
+
+@graph_app.command("path")
+def graph_path(
+    from_key: str = typer.Option(..., "--from", help="entity key the path starts at"),
+    to_key: str = typer.Option(..., "--to", help="entity key the path ends at"),
+    predicate: str = typer.Option(
+        None, "--predicate", help="comma-separated predicates allowed on the path"
+    ),
+    max_depth: int = typer.Option(
+        _PATH_MAX_DEPTH, "--max-depth", help="most hops to search, 1 to 4"
+    ),
+    detail: str = typer.Option("summary", "--detail", help="summary | full"),
+    unbounded: bool = typer.Option(
+        False,
+        "--unbounded",
+        help=("Return the complete path even if it exceeds the normal output budget."),
+    ),
+    pot: str = typer.Option(None, "--pot"),
+) -> None:
+    """Shortest path between two entities, ignoring edge direction."""
+    with _graph_command("graph.path") as ctx:
+        if from_key == to_key:
+            raise ValueError("--from and --to must name different entities")
+        if not 1 <= max_depth <= _PATH_MAX_DEPTH:
+            raise ValueError(f"--max-depth must be between 1 and {_PATH_MAX_DEPTH}")
+        detail_mode = (detail or "summary").strip().lower()
+        if detail_mode not in {"summary", "full"}:
+            raise ValueError("--detail must be one of: summary, full")
+        host = get_root_runtime()
+        pot_id = resolve_pot_id(host, pot)
+        ctx.set_pot_id(pot_id)
+        predicates = _parse_predicates(predicate)
+        sl = run_engine_operation(
+            get_engine_client(pot).graph_path(
+                EngineGraphPathRequest(
+                    from_key=from_key,
+                    to_key=to_key,
+                    max_depth=max_depth,
+                    predicates=predicates,
+                )
+            )
+        )
+        # Backends return path edges in walk order but nodes in any order, and
+        # an edge's stored direction need not match the walk.
+        path_keys = [from_key]
+        for edge in sl.edges:
+            here = path_keys[-1]
+            path_keys.append(edge.to_key if edge.from_key == here else edge.from_key)
+        payload: dict[str, Any] = {
+            "status": "found" if sl.edges else "no_path",
+            "from_key": from_key,
+            "to_key": to_key,
+            "max_depth": max_depth,
+            "predicates": list(predicates),
+            "detail": detail_mode,
+            "hops": len(sl.edges),
+            "path": path_keys if sl.edges else [],
+            "relations": [_neighborhood_relation(edge) for edge in sl.edges],
+            "truncated": sl.truncated,
+        }
+        if detail_mode == "full" and sl.edges:
+            by_key = {node.key: node for node in sl.nodes}
+            payload["nodes"] = [
+                {
+                    "key": key,
+                    "labels": list(by_key[key].labels),
+                    "properties": project_public_metadata(by_key[key].properties),
+                }
+                for key in path_keys
+                if key in by_key
+            ]
+            payload["edges"] = [
+                {
+                    "predicate": e.predicate,
+                    "from": e.from_key,
+                    "to": e.to_key,
+                    "properties": project_public_metadata(e.properties),
+                }
+                for e in sl.edges
+            ]
+        if not sl.edges:
+            # An empty answer cannot say whether an endpoint is missing or the
+            # entities are farther apart; the neighborhood read tells them apart.
+            payload["recommended_next_action"] = graph_neighborhood_command(
+                from_key, pot_id=pot_id, detail="summary"
+            )
+        elif not unbounded:
+            payload = _bound_path_payload(payload, pot_id=pot_id)
+        _emit_graph_result(ctx, payload, human=_path_human(payload))
+
+
+def _path_human(payload: Mapping[str, Any]) -> str:
+    lines = [
+        f"from={payload['from_key']} to={payload['to_key']} "
+        f"status={payload['status']} hops={payload['hops']} "
+        f"max_depth={payload['max_depth']} detail={payload['detail']}"
+    ]
+    if payload["status"] != "found":
+        scope = (
+            f" using only {', '.join(payload['predicates'])}"
+            if payload["predicates"]
+            else ""
+        )
+        lines.append(
+            f"No path within {payload['max_depth']} hops{scope}, or an endpoint "
+            "does not exist."
+        )
+        if payload.get("truncated"):
+            lines.append("The search stopped at the node cap before reaching --to.")
+        lines.append(f"Next: {payload['recommended_next_action']}")
+        return "\n".join(lines)
+    keys = payload["path"]
+    for index, rel in enumerate(payload["relations"]):
+        arrow = (
+            f"-[{rel['predicate']}]->"
+            if rel["from_key"] == keys[index]
+            else f"<-[{rel['predicate']}]-"
+        )
+        refs = ", ".join(_string_list(rel.get("source_refs"))) or "no-source-ref"
+        fact = f" {rel['fact']}" if rel.get("fact") else ""
+        lines.append(f"  {keys[index]} {arrow} {keys[index + 1]} [{refs}]{fact}")
+    for node in payload.get("nodes") or ():
+        lines.append(
+            f"  node {node['key']} [{', '.join(node['labels'])}] "
+            f"properties={_bounded_neighborhood_properties(node['properties'])}"
+        )
+    for edge in payload.get("edges") or ():
+        lines.append(
+            f"  edge {edge['from']} {edge['predicate']} {edge['to']} "
+            f"properties={_bounded_neighborhood_properties(edge['properties'])}"
+        )
+    if payload.get("omitted_field_count"):
+        lines.append(
+            f"  … {payload['omitted_field_count']} fields clipped by output budget."
+        )
+    return "\n".join(lines)
+
+
+def _bound_path_payload(payload: dict[str, Any], *, pot_id: str) -> dict[str, Any]:
+    """Bound a path body to the graph output budget.
+
+    Every step of the path stays, since a partial path answers nothing. Long
+    facts, citation lists, and property values are clipped first, then node
+    properties other than name and summary and all edge properties are
+    dropped. The reply names the exact ``--unbounded`` rerun.
+    """
+
+    def size(value: dict[str, Any]) -> int:
+        return len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8"))
+
+    if size(payload) <= _GRAPH_BODY_BUDGET_BYTES:
+        return payload
+    omitted = 0
+
+    def clip(value: Any) -> Any:
+        nonlocal omitted
+        if isinstance(value, str) and len(value) > 2_000:
+            omitted += 1
+            return value[:2_000]
+        if isinstance(value, (list, tuple)):
+            if len(value) > 12:
+                omitted += 1
+            return [clip(item) for item in value[:12]]
+        if isinstance(value, Mapping):
+            return {key: clip(item) for key, item in value.items()}
+        return value
+
+    bounded = dict(payload)
+    bounded["relations"] = [
+        {**rel, "fact": clip(rel["fact"]), "source_refs": clip(rel["source_refs"])}
+        for rel in payload["relations"]
+    ]
+    for key in ("nodes", "edges"):
+        if key in payload:
+            bounded[key] = [
+                {**row, "properties": clip(row["properties"])} for row in payload[key]
+            ]
+    if size(bounded) > _GRAPH_BODY_BUDGET_BYTES:
+        for node in bounded.get("nodes", ()):
+            kept = {
+                key: value
+                for key, value in node["properties"].items()
+                if key in {"name", "summary", "description"}
+            }
+            omitted += len(node["properties"]) - len(kept)
+            node["properties"] = kept
+        for edge in bounded.get("edges", ()):
+            omitted += len(edge["properties"])
+            edge["properties"] = {}
+    bounded["omitted_field_count"] = omitted
+    bounded["output_budget_bytes"] = DEFAULT_OUTPUT_BUDGET_BYTES
+    bounded["truncated"] = True
+    tokens = [
+        "potpie",
+        "graph",
+        "path",
+        "--from",
+        payload["from_key"],
+        "--to",
+        payload["to_key"],
+        "--max-depth",
+        str(payload["max_depth"]),
+        "--detail",
+        payload["detail"],
+    ]
+    if payload["predicates"]:
+        tokens.extend(("--predicate", ",".join(payload["predicates"])))
+    tokens.extend(("--unbounded", "--pot", pot_id))
+    bounded["recommended_next_action"] = join_command(tokens)
+    return bounded
 
 
 @graph_app.command("propose")
@@ -3879,6 +4097,7 @@ def _catalog_payload_for_profile(
             "search-entities",
             "read",
             "neighborhood",
+            "path",
         }
     ]
     result["commands"] = read_commands

@@ -302,6 +302,11 @@ def test_graph_required_inputs_are_declared_in_help(
     ("args", "capability", "method"),
     [
         (["neighborhood", "--entity", "service:web"], "inspection", "neighborhood"),
+        (
+            ["path", "--from", "service:web", "--to", "service:api"],
+            "inspection",
+            "path",
+        ),
         (["export", "out.json", "--graph-only"], "snapshot", "export_data"),
         (["import", "in.json", "--yes"], "snapshot", "import_data"),
     ],

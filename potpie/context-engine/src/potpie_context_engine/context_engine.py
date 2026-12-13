@@ -25,6 +25,7 @@ from potpie_context_engine.results import (
     DescribeResult,
     DisableRollbackResult,
     ExportSnapshotResult,
+    GraphPathResult,
     GraphSliceResult,
     HistoryResult,
     ImportSnapshotResult,
@@ -78,6 +79,7 @@ from potpie_context_engine.requests import (
     DisableRollbackRequest,
     EngineRequest,
     ExportSnapshotRequest,
+    GraphPathRequest,
     GraphSliceRequest,
     HistoryRequest,
     ImportSnapshotRequest,
@@ -206,6 +208,10 @@ class GraphOperations(Protocol):
     async def slice(
         self, context: ContextIdentity, request: GraphSliceRequest
     ) -> GraphSliceResult | Outcome[GraphSliceResult]: ...
+
+    async def path(
+        self, context: ContextIdentity, request: GraphPathRequest
+    ) -> GraphPathResult | Outcome[GraphPathResult]: ...
 
     async def export_snapshot(
         self, context: ContextIdentity, request: ExportSnapshotRequest
@@ -565,6 +571,16 @@ class ContextEngine:
                 "graph_slice", _not_composed("graph_slice"), request
             )
         return await self._invoke("graph_slice", handler, request)
+
+    async def path(self, request: GraphPathRequest) -> Outcome[GraphPathResult]:
+        """A shortest path between two entities, as the ``graph_path`` operation."""
+
+        handler = getattr(self._dependencies.graph, "path", None)
+        if handler is None:
+            return await self._invoke(
+                "graph_path", _not_composed("graph_path"), request
+            )
+        return await self._invoke("graph_path", handler, request)
 
     async def export_snapshot(
         self, request: ExportSnapshotRequest

@@ -85,6 +85,7 @@ from potpie_context_engine.requests import (
     DisableRollbackRequest,
     EngineRequest,
     ExportSnapshotRequest,
+    GraphPathRequest,
     GraphSliceRequest,
     HistoryRequest,
     ImportSnapshotRequest,
@@ -252,6 +253,9 @@ class EngineClient(ABC):
 
     async def graph_slice(self, request: GraphSliceRequest) -> ClientOutcome:
         return await self._dispatch(EngineOperation.GRAPH_SLICE, request)
+
+    async def graph_path(self, request: GraphPathRequest) -> ClientOutcome:
+        return await self._dispatch(EngineOperation.GRAPH_PATH, request)
 
     async def export_snapshot(self, request: ExportSnapshotRequest) -> ClientOutcome:
         return await self._dispatch(EngineOperation.EXPORT_SNAPSHOT, request)
@@ -441,6 +445,8 @@ async def _invoke_engine(
             return await engine.inspect(cast(InspectRequest, request))
         case EngineOperation.GRAPH_SLICE:
             return await engine.slice(cast(GraphSliceRequest, request))
+        case EngineOperation.GRAPH_PATH:
+            return await engine.path(cast(GraphPathRequest, request))
         case EngineOperation.EXPORT_SNAPSHOT:
             return await engine.export_snapshot(cast(ExportSnapshotRequest, request))
         case EngineOperation.IMPORT_SNAPSHOT:

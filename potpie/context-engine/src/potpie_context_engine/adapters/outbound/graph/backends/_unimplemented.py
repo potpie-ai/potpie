@@ -124,8 +124,15 @@ class UnimplementedInspection:
         return _raise(self.profile, "inspection", "neighborhood")
 
     def path(
-        self, *, pot_id: str, from_key: str, to_key: str, max_depth: int = 4
+        self,
+        *,
+        pot_id: str,
+        from_key: str,
+        to_key: str,
+        max_depth: int = 4,
+        predicates: tuple[str, ...] = (),
     ) -> GraphSlice:
+        del predicates
         return _raise(self.profile, "inspection", "path")
 
     def labels(

@@ -36,6 +36,7 @@ from potpie_context_engine.requests import (
     DisableRollbackRequest,
     EngineRequest,
     ExportSnapshotRequest,
+    GraphPathRequest,
     GraphSliceRequest,
     HistoryRequest,
     ImportSnapshotRequest,
@@ -88,6 +89,7 @@ from potpie_context_engine.results import (
     DescribeResult,
     DisableRollbackResult,
     ExportSnapshotResult,
+    GraphPathResult,
     GraphSliceResult,
     HistoryResult,
     ImportSnapshotResult,
@@ -144,6 +146,7 @@ class EngineOperation(StrEnum):
     NEIGHBORHOOD = "neighborhood"
     INSPECT = "inspect"
     GRAPH_SLICE = "graph_slice"
+    GRAPH_PATH = "graph_path"
     EXPORT_SNAPSHOT = "export_snapshot"
     IMPORT_SNAPSHOT = "import_snapshot"
     REPAIR = "repair"
@@ -291,6 +294,7 @@ _SPECS = (
     OperationSpec(
         EngineOperation.GRAPH_SLICE, GraphSliceRequest, GraphSliceResult, _READ
     ),
+    OperationSpec(EngineOperation.GRAPH_PATH, GraphPathRequest, GraphPathResult, _READ),
     OperationSpec(
         EngineOperation.EXPORT_SNAPSHOT,
         ExportSnapshotRequest,

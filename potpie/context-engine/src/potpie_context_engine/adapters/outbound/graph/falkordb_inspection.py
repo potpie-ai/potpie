@@ -33,7 +33,6 @@ from potpie_context_engine.core.ports.graph.inspection import (
 
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
     allowed_params,
-    visible_cypher,
     visible_only,
 )
 from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
@@ -395,40 +394,66 @@ class FalkorDBInspection:
         from_key: str,
         to_key: str,
         max_depth: int = 4,
+        predicates: tuple[str, ...] = (),
         allowed: AllowedSources | None = None,
     ) -> GraphSlice:
+        # Breadth-first over undirected edges, one hop per query. FalkorDB
+        # allows ``shortestPath`` only in WITH or RETURN, and cannot filter its
+        # edges by predicate, retirement, or visibility; the incident query can.
         max_depth = max(1, min(int(max_depth), _MAX_DEPTH))
-        # A path with a hidden step is no path the caller may see.
-        visible = (
-            f"AND all(n IN nodes(p) WHERE {visible_cypher('n')}) "
-            f"AND all(r IN relationships(p) WHERE {visible_cypher('r')}) "
-            if allowed is not None
-            else ""
+        predicate_set = {p.upper() for p in predicates if p}
+        reached_by: dict[str, GraphEdge | None] = {from_key: None}
+        frontier = {from_key}
+        truncated = False
+        for _ in range(max_depth):
+            if to_key in reached_by or not frontier:
+                break
+            recs = self._query(
+                _INCIDENT_CYPHER,
+                {"gid": pot_id, "frontier": sorted(frontier), "include_invalid": False},
+                allowed,
+                "r",
+                "a",
+                "b",
+            )
+            recs.sort(key=lambda rec: (rec["source"], rec["predicate"], rec["target"]))
+            reached: set[str] = set()
+            for rec in recs:
+                src, tgt, pred = rec["source"], rec["target"], rec["predicate"]
+                if predicate_set and str(pred).upper() not in predicate_set:
+                    continue
+                for here, there in ((src, tgt), (tgt, src)):
+                    if here in frontier and there not in reached_by:
+                        reached_by[there] = GraphEdge(
+                            predicate=pred,
+                            from_key=src,
+                            to_key=tgt,
+                            properties=_clean_props(rec.get("props")),
+                        )
+                        reached.add(there)
+            if len(reached_by) > _MAX_NODES and to_key not in reached_by:
+                truncated = True
+                break
+            frontier = reached
+        if to_key not in reached_by:
+            return GraphSlice(pot_id=pot_id, truncated=truncated)
+        keys = [to_key]
+        edges: list[GraphEdge] = []
+        while (edge := reached_by[keys[-1]]) is not None:
+            edges.append(edge)
+            keys.append(edge.from_key if edge.to_key == keys[-1] else edge.to_key)
+        keys.reverse()
+        edges.reverse()
+        nodes = self._hydrate_nodes(pot_id, keys, allowed)
+        if len(nodes) != len(set(keys)):
+            # A retired or hidden endpoint is no path the caller may see.
+            return GraphSlice(pot_id=pot_id)
+        order = {key: index for index, key in enumerate(keys)}
+        return GraphSlice(
+            pot_id=pot_id,
+            nodes=tuple(sorted(nodes, key=lambda node: order[node.key])),
+            edges=tuple(edges),
         )
-        cypher = (
-            "MATCH (a:Entity {group_id: $gid}), (b:Entity {group_id: $gid}), "
-            f"p = shortestPath((a)-[:RELATES_TO*1..{max_depth}]-(b)) "
-            "WHERE a.entity_key = $from AND b.entity_key = $to AND coalesce(a.retired,false)=false AND coalesce(b.retired,false)=false "
-            "AND all(n IN nodes(p) WHERE coalesce(n.retired,false)=false) "
-            "AND all(r IN relationships(p) WHERE coalesce(r.retired,false)=false AND r.invalid_at IS NULL) "
-            f"{visible}"
-            "RETURN [n IN nodes(p) | n.entity_key] AS keys, "
-            "[r IN relationships(p) | [startNode(r).entity_key, r.name, endNode(r).entity_key]] AS rels "
-            "LIMIT 1"
-        )
-        params = {"gid": pot_id, "from": from_key, "to": to_key}
-        if allowed is not None:
-            params.update(allowed_params(allowed))
-        recs = self._query(cypher, params)
-        if not recs:
-            return GraphSlice(pot_id=pot_id, nodes=(), edges=())
-        rec = recs[0]
-        edges = tuple(
-            GraphEdge(predicate=r[1], from_key=r[0], to_key=r[2])
-            for r in (rec.get("rels") or [])
-        )
-        nodes = self._hydrate_nodes(pot_id, list(rec.get("keys") or []))
-        return GraphSlice(pot_id=pot_id, nodes=nodes, edges=edges)
 
 
 __all__ = ["FalkorDBInspection"]

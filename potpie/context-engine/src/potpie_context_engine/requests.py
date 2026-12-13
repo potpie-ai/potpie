@@ -145,6 +145,20 @@ class InspectRequest(NeighborhoodRequest):
 
 
 @dataclass(frozen=True, slots=True)
+class GraphPathRequest(EngineRequest):
+    """A shortest path between two entities, ignoring edge direction.
+
+    ``max_depth`` caps the hops; a non-empty ``predicates`` allows only those
+    predicates on the path.
+    """
+
+    from_key: str = ""
+    to_key: str = ""
+    max_depth: int = 4
+    predicates: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class GraphSliceRequest(EngineRequest):
     """The whole graph of one pot as nodes and edges (the explorer's view).
 

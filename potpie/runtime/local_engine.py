@@ -100,6 +100,7 @@ from potpie_context_engine.requests import (
     DisableRollbackRequest,
     EngineRequest,
     ExportSnapshotRequest,
+    GraphPathRequest,
     GraphSliceRequest,
     HistoryRequest,
     ImportSnapshotRequest,
@@ -486,6 +487,19 @@ class ServiceEngineOperations:
     ) -> Outcome[object]:
         return await self._call(
             lambda: self._inspection_neighborhood(context=context, request=request)
+        )
+
+    async def path(
+        self, context: ContextIdentity, request: GraphPathRequest
+    ) -> Outcome[object]:
+        return await self._call(
+            lambda: self._inspection_port("path").path(
+                pot_id=context.value,
+                from_key=_required_value(request.from_key, "from_key"),
+                to_key=_required_value(request.to_key, "to_key"),
+                max_depth=request.max_depth,
+                predicates=request.predicates,
+            )
         )
 
     async def slice(
@@ -1119,6 +1133,7 @@ class ServiceEngineOperations:
             EngineOperation.NEIGHBORHOOD: self.neighborhood,
             EngineOperation.INSPECT: self.inspect,
             EngineOperation.GRAPH_SLICE: self.slice,
+            EngineOperation.GRAPH_PATH: self.path,
             EngineOperation.EXPORT_SNAPSHOT: self.export_snapshot,
             EngineOperation.IMPORT_SNAPSHOT: self.import_snapshot,
             EngineOperation.REPAIR: self.repair,
@@ -1174,6 +1189,16 @@ class ServiceEngineOperations:
         context: ContextIdentity,
         request: NeighborhoodRequest | InspectRequest,
     ) -> object:
+        return self._inspection_port("neighborhood").neighborhood(
+            pot_id=context.value,
+            entity_key=_required_value(request.entity_key, "entity_key"),
+            depth=request.depth,
+            direction=request.direction,
+            predicates=request.predicates,
+            limit=request.limit,
+        )
+
+    def _inspection_port(self, method: str) -> Any:
         capabilities = self._services.backend.capabilities()
         if not bool(getattr(capabilities, "inspection", False)):
             profile = getattr(
@@ -1182,24 +1207,16 @@ class ServiceEngineOperations:
                 getattr(self._services.backend, "profile", "unknown"),
             )
             raise CapabilityNotImplemented(
-                f"graph.{profile}.inspection.neighborhood",
+                f"graph.{profile}.inspection.{method}",
                 detail=(
-                    "graph neighborhood is not supported by the active "
-                    f"'{profile}' backend"
+                    f"graph {method} is not supported by the active '{profile}' backend"
                 ),
                 recommended_next_action=(
                     "run 'potpie backend status' to inspect capabilities, or switch "
                     "to a backend that implements inspection"
                 ),
             )
-        return self._services.backend.inspection.neighborhood(
-            pot_id=context.value,
-            entity_key=_required_value(request.entity_key, "entity_key"),
-            depth=request.depth,
-            direction=request.direction,
-            predicates=request.predicates,
-            limit=request.limit,
-        )
+        return self._services.backend.inspection
 
     def _snapshot_port(self, method: str) -> object:
         capabilities = self._services.backend.capabilities()

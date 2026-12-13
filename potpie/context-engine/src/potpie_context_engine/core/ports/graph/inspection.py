@@ -79,9 +79,19 @@ class GraphInspectionPort(Protocol):
         ...
 
     def path(
-        self, *, pot_id: str, from_key: str, to_key: str, max_depth: int = 4
+        self,
+        *,
+        pot_id: str,
+        from_key: str,
+        to_key: str,
+        max_depth: int = 4,
+        predicates: tuple[str, ...] = (),
     ) -> GraphSlice:
-        """Return a shortest path (if any) between two entities."""
+        """Return a shortest path (if any) between two entities.
+
+        The walk ignores edge direction. A non-empty ``predicates`` allows only
+        edges with those predicates on the path.
+        """
         ...
 
     def labels(

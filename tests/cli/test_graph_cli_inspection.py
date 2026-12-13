@@ -409,3 +409,130 @@ def test_batched_neighborhood_output_budget_trims_the_hub_first(monkeypatch) -> 
     assert "omitted_relation_count" not in small
     assert "--entity service:d --depth 2" in envelope["recommended_next_action"]
     assert "--unbounded" in envelope["recommended_next_action"]
+
+
+def _path_slice(self, *, pot_id, from_key, to_key, max_depth=4, predicates=()):
+    # The second hop is stored against the walk: api USES orders.
+    return GraphSlice(
+        pot_id=pot_id,
+        nodes=(
+            GraphNode(key="datastore:orders", labels=("DataStore",)),
+            GraphNode(key=to_key, labels=("Service",)),
+            GraphNode(key=from_key, labels=("Service",)),
+        ),
+        edges=(
+            GraphEdge(
+                predicate="USES",
+                from_key=from_key,
+                to_key="datastore:orders",
+                properties={"fact": "web reads orders", "source_refs": ["repo:web"]},
+            ),
+            GraphEdge(
+                predicate="USES",
+                from_key=to_key,
+                to_key="datastore:orders",
+                properties={"source_refs": ["repo:api"]},
+            ),
+        ),
+    )
+
+
+def test_graph_path_returns_ordered_cited_steps(monkeypatch) -> None:
+    calls = []
+
+    def path(self, **kwargs):
+        calls.append(kwargs)
+        return _path_slice(self, **kwargs)
+
+    monkeypatch.setattr(_Inspection, "path", path, raising=False)
+    _common.set_runtime(_Host(_Graph(), backend=_Backend()))
+    args = ["path", "--from", "service:web", "--to", "service:api"]
+
+    _common.set_json(True)
+    result = CliRunner().invoke(
+        graph.graph_app, [*args, "--predicate", "uses", "--max-depth", "3"]
+    )
+
+    assert result.exit_code == 0, result.output
+    body = _assert_graph_envelope(json.loads(result.output), "graph.path")
+    assert calls[0]["predicates"] == ("USES",)
+    assert calls[0]["max_depth"] == 3
+    assert body["status"] == "found"
+    assert body["hops"] == 2
+    assert body["path"] == ["service:web", "datastore:orders", "service:api"]
+    assert [r["source_refs"] for r in body["relations"]] == [["repo:web"], ["repo:api"]]
+
+    _common.set_json(False)
+    text = CliRunner().invoke(graph.graph_app, args).output
+    assert "service:web -[USES]-> datastore:orders [repo:web]" in text
+    assert "datastore:orders <-[USES]- service:api [repo:api]" in text
+
+
+def test_graph_path_without_a_path_points_at_the_neighborhood(monkeypatch) -> None:
+    def path(self, *, pot_id, **kwargs):
+        return GraphSlice(pot_id=pot_id)
+
+    monkeypatch.setattr(_Inspection, "path", path, raising=False)
+    _common.set_json(True)
+    _common.set_runtime(_Host(_Graph(), backend=_Backend()))
+
+    result = CliRunner().invoke(
+        graph.graph_app, ["path", "--from", "service:web", "--to", "service:gone"]
+    )
+
+    assert result.exit_code == 0, result.output
+    emitted = json.loads(result.output)
+    body = _assert_graph_envelope(emitted, "graph.path")
+    assert body["status"] == "no_path"
+    assert body["path"] == []
+    assert emitted["recommended_next_action"].startswith(
+        "potpie graph neighborhood --entity service:web"
+    )
+
+
+def test_graph_path_refuses_depth_beyond_the_backend_cap() -> None:
+    _common.set_json(True)
+    _common.set_runtime(_Host(_Graph(), backend=_Backend()))
+
+    result = CliRunner().invoke(
+        graph.graph_app, ["path", "--from", "a:1", "--to", "a:2", "--max-depth", "5"]
+    )
+
+    assert result.exit_code != 0
+    assert "--max-depth must be between 1 and 4" in result.output
+
+
+def test_graph_path_budget_keeps_every_step_and_names_the_rerun() -> None:
+    payload = {
+        "status": "found",
+        "from_key": "service:web",
+        "to_key": "service:api",
+        "max_depth": 4,
+        "predicates": ["USES"],
+        "detail": "full",
+        "hops": 2,
+        "path": ["service:web", "datastore:orders", "service:api"],
+        "relations": [
+            {"fact": "x" * 30_000, "source_refs": [f"r:{i}" for i in range(40)]}
+            for _ in range(2)
+        ],
+        "nodes": [
+            {
+                "key": "service:web",
+                "labels": [],
+                "properties": {"name": "web", "blob": "y" * 30_000},
+            }
+        ],
+        "edges": [],
+        "truncated": False,
+    }
+
+    bounded = graph._bound_path_payload(payload, pot_id="p")
+
+    assert len(json.dumps(bounded).encode()) <= graph._GRAPH_BODY_BUDGET_BYTES
+    assert len(bounded["relations"]) == 2
+    assert bounded["nodes"][0]["properties"]["name"] == "web"
+    assert bounded["truncated"] is True
+    assert bounded["recommended_next_action"].endswith(
+        "--predicate USES --unbounded --pot p"
+    )

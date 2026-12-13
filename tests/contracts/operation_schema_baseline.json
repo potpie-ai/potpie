@@ -175,6 +175,22 @@
    },
    "safety": "shared_context_read_exclusive_resource_write"
   },
+  "graph_path": {
+   "context_required": true,
+   "destructive": false,
+   "family": "engine",
+   "request": {
+    "kind": "ref",
+    "name": "GraphPathRequest"
+   },
+   "resource_identity_fields": [],
+   "resource_type": null,
+   "result": {
+    "kind": "ref",
+    "name": "GraphSlice"
+   },
+   "safety": "shared_context_read"
+  },
   "graph_slice": {
    "context_required": true,
    "destructive": false,
@@ -4575,6 +4591,43 @@
    ],
    "kind": "object",
    "python": "potpie_context_engine.domain.nudge.GraphNudgeResult"
+  },
+  "GraphPathRequest": {
+   "fields": [
+    {
+     "default": "",
+     "name": "from_key",
+     "schema": {
+      "kind": "string"
+     }
+    },
+    {
+     "default": "",
+     "name": "to_key",
+     "schema": {
+      "kind": "string"
+     }
+    },
+    {
+     "default": 4,
+     "name": "max_depth",
+     "schema": {
+      "kind": "integer"
+     }
+    },
+    {
+     "default": [],
+     "name": "predicates",
+     "schema": {
+      "items": {
+       "kind": "string"
+      },
+      "kind": "array"
+     }
+    }
+   ],
+   "kind": "object",
+   "python": "potpie_context_engine.requests.GraphPathRequest"
   },
   "GraphQualityFinding": {
    "fields": [

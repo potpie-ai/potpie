@@ -18,9 +18,10 @@ async def test_dispatch_reaches_the_named_engine_method(
     operation: EngineOperation,
 ) -> None:
     engine = create_autospec(ContextEngine, instance=True)
-    method_name = (
-        "slice" if operation is EngineOperation.GRAPH_SLICE else operation.value
-    )
+    method_name = {
+        EngineOperation.GRAPH_SLICE: "slice",
+        EngineOperation.GRAPH_PATH: "path",
+    }.get(operation, operation.value)
     method = cast(AsyncMock, getattr(engine, method_name))
     expected = Success(object())
     method.return_value = expected

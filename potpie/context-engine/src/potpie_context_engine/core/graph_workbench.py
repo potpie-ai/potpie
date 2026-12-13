@@ -23,6 +23,7 @@ GRAPH_WORKBENCH_COMMANDS: tuple[str, ...] = (
     "search-entities",
     "read",
     "neighborhood",
+    "path",
     "propose",
     "commit",
     "bulk",

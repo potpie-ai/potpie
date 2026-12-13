@@ -575,12 +575,21 @@ class _Inspection:
 
     @coherent_store_read
     def path(
-        self, *, pot_id: str, from_key: str, to_key: str, max_depth: int = 4
+        self,
+        *,
+        pot_id: str,
+        from_key: str,
+        to_key: str,
+        max_depth: int = 4,
+        predicates: tuple[str, ...] = (),
     ) -> GraphSlice:
         # Naive BFS over undirected claim edges.
+        predicate_set = {p.upper() for p in predicates if p}
         adjacency: dict[str, list[ClaimRow]] = {}
         for row in self.store.rows:
             if row.retired or row.invalid_at is not None or row.pot_id != pot_id:
+                continue
+            if predicate_set and row.predicate.upper() not in predicate_set:
                 continue
             adjacency.setdefault(row.subject_key, []).append(row)
             adjacency.setdefault(row.object_key, []).append(row)
