@@ -545,36 +545,99 @@ def test_a_command_interrupted_while_the_daemon_answers_ends_as_the_full_cli_end
     assert ended[FAST] == ended[FULL]
 
 
-#: Ctrl+C arriving while the answer is being prepared for printing.
-_INTERRUPT_BEFORE_OUTPUT = """
+def _analytics(spool: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """The properties of each analytics event in ``spool``, by event name."""
+    return {
+        record["event"]["event"]: record["event"]["properties"]
+        for record in spool
+        if record["kind"] == "analytics"
+    }
+
+
+#: Ctrl+C arriving while the answer is decoded and bounded.
+_INTERRUPT_BEFORE_THE_RESULT = """
 import potpie_context_engine.core.agent_envelope as agent_envelope
 def interrupted(*arguments, **options):
     raise KeyboardInterrupt
 agent_envelope.bound_agent_envelope = interrupted
 """
+#: Ctrl+C arriving while the result is laid out as text.
+_INTERRUPT_DURING_LAYOUT = """
+import potpie.cli.query_presenter as query_presenter
+def interrupted(*arguments, **options):
+    raise KeyboardInterrupt
+query_presenter._envelope_human = interrupted
+query_presenter._record_human = interrupted
+"""
 
 
-def test_a_command_interrupted_before_it_prints_is_recorded_as_cancelled(
+def test_a_command_interrupted_before_it_has_its_result_is_recorded_as_cancelled(
     home: Path,
 ) -> None:
     argv = ["--json", "search", "retry policy"]
     ended = {}
+    spooled = {}
     with scripted_daemon(home, lambda _request: success(_envelope(2))) as daemon:
         for module in (FAST, FULL):
             run = _wait(
                 _start(
-                    module, argv, home, prelude=_INTERRUPT_BEFORE_OUTPUT, **_TELEMETRY
+                    module,
+                    argv,
+                    home,
+                    prelude=_INTERRUPT_BEFORE_THE_RESULT,
+                    **_TELEMETRY,
                 )
             )
-            ended[module] = (run.shown, _recorded(_take_spool(home)))
+            spooled[module] = _take_spool(home)
+            ended[module] = (run.shown, _recorded(spooled[module]))
         sent = len(daemon.operations("search"))
 
     assert sent == 2
-    shown, recorded = ended[FAST]
-    assert shown == ("", "", 130)
-    assert ("analytics", "cli_onboarding_activation_command_outcome") in [
-        record[:2] for record in recorded
-    ]
+    assert ended[FAST][0] == ("", "", 130)
+    for module in (FAST, FULL):
+        events = _analytics(spooled[module])
+        outcome = events["cli_onboarding_activation_command_outcome"]
+        assert outcome["outcome"] == "cancelled"
+        assert outcome["failure_category"] == "cancellation"
+        assert "cli_usage_command_succeeded" not in events
+    assert ended[FAST] == ended[FULL]
+
+
+@pytest.mark.parametrize(
+    ("argv", "outcome"),
+    [
+        (["search", "retry policy"], success(_envelope(2))),
+        (RECORD, success(_receipt())),
+    ],
+    ids=["search", "record"],
+)
+def test_a_command_interrupted_after_it_has_its_result_is_recorded_as_succeeded(
+    argv: list[str], outcome: object, home: Path
+) -> None:
+    ended = {}
+    spooled = {}
+    with scripted_daemon(home, lambda _request: outcome) as daemon:
+        for module in (FAST, FULL):
+            run = _wait(
+                _start(
+                    module, argv, home, prelude=_INTERRUPT_DURING_LAYOUT, **_TELEMETRY
+                )
+            )
+            spooled[module] = _take_spool(home)
+            ended[module] = (run.shown, _recorded(spooled[module]))
+        sent = len(daemon.operations(argv[0]))
+
+    assert sent == 2
+    assert ended[FAST][0] == ("", "", 130)
+    for module in (FAST, FULL):
+        events = _analytics(spooled[module])
+        assert events["cli_usage_command_succeeded"]["command"] == argv[0]
+        activation = events.get("cli_onboarding_activation_command_outcome")
+        if argv[0] == "search":
+            assert activation is not None
+            assert activation["outcome"] == "succeeded"
+        else:
+            assert activation is None
     assert ended[FAST] == ended[FULL]
 
 

@@ -368,19 +368,20 @@ def _finish(
 ) -> int | None:
     """Print a plain success and return 0, or ``None`` when it is not one."""
     try:
-        rendered = _render(invocation, exchange, started_at)
+        result = _result(invocation, exchange)
     except KeyboardInterrupt:
-        # Nothing is printed yet, so this is still a command that was stopped
-        # while it waited for its answer.
+        # The full CLI counts a command stopped before its result is decoded
+        # and bounded as cancelled. Nothing is printed yet.
         return _interrupted(invocation, started_at, telemetry)
-    if rendered is None:
+    if result is None:
         return None
-    result, text, activation_ms = rendered
-    command = invocation.command
+    activation_ms = int(max((time.perf_counter() - started_at) * 1000.0, 0.0))
 
-    # Nothing below may send the caller back to the full CLI: the answer is
-    # about to be on stdout.
+    exit_code = 0
     try:
+        text = _text(invocation, result)
+        # Nothing below may send the caller back to the full CLI: the answer
+        # is about to be on stdout.
         if invocation.json_output:
             sys.stdout.write(text + "\n")
             sys.stdout.flush()
@@ -391,9 +392,13 @@ def _finish(
             Console().print(text, markup=False)
     except OSError:
         return 1
+    except KeyboardInterrupt:
+        # The command has its result, so the full CLI has recorded a success
+        # by now. Only the exit code says that the output was cut short.
+        exit_code = _EXIT_INTERRUPTED
     try:
         _record_telemetry(
-            command,
+            invocation.command,
             result,
             telemetry,
             json_output=invocation.json_output,
@@ -402,52 +407,49 @@ def _finish(
         )
     except Exception:  # noqa: BLE001, S110 - telemetry never fails a command.
         pass
-    return 0
+    return exit_code
 
 
-def _render(
-    invocation: Invocation, exchange: RecordedExchange, started_at: float
-) -> tuple[Any, str, int] | None:
-    """``(result, text to print, duration)`` of a plain success, else ``None``."""
+def _result(invocation: Invocation, exchange: RecordedExchange) -> Any | None:
+    """The receipt or bounded envelope of a plain success, else ``None``."""
     from potpie.runtime.fast_client import success_value
 
     value = success_value(exchange)
     if value is None:
         return None
 
-    import json
-
-    from potpie.cli import query_presenter
     from potpie_context_engine.typed_serialization import decode_typed_value
 
-    command = invocation.command
-    if command == "record":
+    if invocation.command == "record":
         from potpie_context_engine.core.ports.agent_context import RecordReceipt
 
         receipt = decode_typed_value(value, RecordReceipt, unknown="ignore")
-        if not receipt.accepted:
-            # A refused write has its own exit code and its own metrics.
-            return None
-        payload = query_presenter.record_payload(receipt)
-        human = query_presenter._record_human
-        result: Any = receipt
-    else:
-        from potpie_context_engine.core.agent_envelope import (
-            AgentEnvelope,
-            bound_agent_envelope,
-        )
+        # A refused write has its own exit code and its own metrics.
+        return receipt if receipt.accepted else None
 
-        result = bound_agent_envelope(
-            decode_typed_value(value, AgentEnvelope, unknown="ignore")
-        )
-        payload = result.to_dict()
-        human = query_presenter._envelope_human
-    activation_ms = int(max((time.perf_counter() - started_at) * 1000.0, 0.0))
+    from potpie_context_engine.core.agent_envelope import (
+        AgentEnvelope,
+        bound_agent_envelope,
+    )
+
+    return bound_agent_envelope(
+        decode_typed_value(value, AgentEnvelope, unknown="ignore")
+    )
+
+
+def _text(invocation: Invocation, result: Any) -> str:
+    """What the command prints for ``result``."""
+    from potpie.cli import query_presenter
+
+    record = invocation.command == "record"
     if invocation.json_output:
-        text = json.dumps(payload, default=str)
-    else:
-        text = human(result)
-    return result, text, activation_ms
+        import json
+
+        payload = query_presenter.record_payload(result) if record else result.to_dict()
+        return json.dumps(payload, default=str)
+    if record:
+        return query_presenter._record_human(result)
+    return query_presenter._envelope_human(result)
 
 
 def _record_telemetry(
