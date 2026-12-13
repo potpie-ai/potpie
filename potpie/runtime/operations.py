@@ -55,6 +55,7 @@ from potpie_context_engine.requests import (
     ProposeRequest,
     QualityRequest,
     ReadRequest,
+    StatsRequest,
     RebuildCommitsRequest,
     RecordRequest,
     RepairRequest,
@@ -106,6 +107,7 @@ from potpie_context_engine.results import (
     ProposeResult,
     QualityResult,
     ReadResult,
+    StatsResult,
     RebuildCommitsResult,
     RecordResult,
     RepairResult,
@@ -150,6 +152,7 @@ class EngineOperation(StrEnum):
     COMMIT = "commit"
     HISTORY = "history"
     QUALITY = "quality"
+    STATS = "stats"
     INBOX_ADD = "inbox_add"
     INBOX_LIST = "inbox_list"
     INBOX_SHOW = "inbox_show"
@@ -321,6 +324,7 @@ _SPECS = (
     OperationSpec(EngineOperation.COMMIT, CommitRequest, CommitResult, _WRITE),
     OperationSpec(EngineOperation.HISTORY, HistoryRequest, HistoryResult, _READ),
     OperationSpec(EngineOperation.QUALITY, QualityRequest, QualityResult, _READ),
+    OperationSpec(EngineOperation.STATS, StatsRequest, StatsResult, _READ),
     OperationSpec(EngineOperation.INBOX_ADD, InboxAddRequest, InboxAddResult, _WRITE),
     OperationSpec(EngineOperation.INBOX_LIST, InboxListRequest, InboxListResult, _READ),
     OperationSpec(EngineOperation.INBOX_SHOW, InboxShowRequest, InboxShowResult, _READ),

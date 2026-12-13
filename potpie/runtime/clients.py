@@ -104,6 +104,7 @@ from potpie_context_engine.requests import (
     ProposeRequest,
     QualityRequest,
     ReadRequest,
+    StatsRequest,
     RebuildCommitsRequest,
     RecordRequest,
     RepairRequest,
@@ -295,6 +296,9 @@ class EngineClient(ABC):
     async def quality(self, request: QualityRequest) -> ClientOutcome:
         return await self._dispatch(EngineOperation.QUALITY, request)
 
+    async def stats(self, request: StatsRequest) -> ClientOutcome:
+        return await self._dispatch(EngineOperation.STATS, request)
+
     async def inbox_add(self, request: InboxAddRequest) -> ClientOutcome:
         return await self._dispatch(EngineOperation.INBOX_ADD, request)
 
@@ -453,6 +457,8 @@ async def _invoke_engine(
             return await engine.history(cast(HistoryRequest, request))
         case EngineOperation.QUALITY:
             return await engine.quality(cast(QualityRequest, request))
+        case EngineOperation.STATS:
+            return await engine.stats(cast(StatsRequest, request))
         case EngineOperation.INBOX_ADD:
             return await engine.inbox_add(cast(InboxAddRequest, request))
         case EngineOperation.INBOX_LIST:

@@ -137,18 +137,23 @@ from potpie_context_engine.requests import (
     ReadRequest as EngineReadRequest,
     RepairRequest as EngineRepairRequest,
     SearchEntitiesRequest as EngineSearchEntitiesRequest,
+    StatsRequest as EngineStatsRequest,
 )
 from potpie_context_engine.domain.nudge import NUDGE_EVENT_HELP
 
 graph_app = typer.Typer(help="Graph reads/admin via capability ports.")
 inbox_app = typer.Typer(help="Pending graph-work inbox.")
 quality_app = typer.Typer(help="Read-only graph quality reports.")
+stats_app = typer.Typer(
+    help="Read-only graph stats over one cohort, from one full claim scan."
+)
 bulk_app = typer.Typer(help="Chunked semantic graph mutation application.")
 backend_app = typer.Typer(help="GraphBackend profile selection + health.")
 timeline_app = typer.Typer(help="Timeline reads over the active project pot.")
 
 graph_app.add_typer(inbox_app, name="inbox")
 graph_app.add_typer(quality_app, name="quality")
+graph_app.add_typer(stats_app, name="stats")
 graph_app.add_typer(bulk_app, name="bulk")
 
 # Graph command bodies are bounded to the shared agent output budget minus a
@@ -287,6 +292,9 @@ def _graph_telemetry_shape(command: str) -> tuple[str, dict[str, str]]:
     if parts[0] == "quality":
         attrs = {"report": parts[1] if len(parts) > 1 else "summary"}
         return "graph.quality", attrs
+    if parts[0] == "stats":
+        attrs = {"report": parts[1] if len(parts) > 1 else "unknown"}
+        return "graph.stats", attrs
     return f"graph.{parts[0]}", {}
 
 
@@ -2321,6 +2329,138 @@ def _run_quality_report(
             )
         )
         _emit_quality_result(ctx, result)
+
+
+def _split_values(values: list[str] | None) -> tuple[str, ...]:
+    """Repeatable options that also accept comma-separated values."""
+    out: list[str] = []
+    for value in values or ():
+        out.extend(part.strip() for part in value.split(",") if part.strip())
+    return tuple(dict.fromkeys(out))
+
+
+def _cohort_entity_keys(
+    entities: list[str] | None, ids_file: str | None
+) -> tuple[str, ...]:
+    keys = list(_split_values(entities))
+    if ids_file:
+        path = local_path(ids_file)
+        if not path.is_file():
+            raise ValueError(f"--ids-file not found: {path}")
+        for line in path.read_text(encoding="utf-8").splitlines():
+            clean = line.strip()
+            if clean and not clean.startswith("#"):
+                keys.append(clean)
+    return tuple(dict.fromkeys(keys))
+
+
+@stats_app.command("connectivity")
+def graph_stats_connectivity(
+    entity: list[str] | None = typer.Option(
+        None, "--entity", help="Cohort entity key; repeat or comma-separate."
+    ),
+    ids_file: str = typer.Option(
+        None, "--ids-file", help="File with one cohort entity key per line."
+    ),
+    mutation_id: list[str] | None = typer.Option(
+        None, "--mutation-id", help="Cohort: entities one plan's claims touch."
+    ),
+    subgraph: list[str] | None = typer.Option(None, "--subgraph"),
+    label: list[str] | None = typer.Option(None, "--label"),
+    source_ref: list[str] | None = typer.Option(None, "--source-ref"),
+    source_system: list[str] | None = typer.Option(None, "--source-system"),
+    revision: int = typer.Option(
+        None, "--revision", help="Must be the head revision; others are refused."
+    ),
+    predicate: list[str] | None = typer.Option(
+        None,
+        "--predicate",
+        help=(
+            "Predicates that count as links. Default: all but SECTION_OF and MENTIONS."
+        ),
+    ),
+    top: int = typer.Option(5, "--top", help="Largest components to list."),
+    uncovered_offset: int = typer.Option(0, "--uncovered-offset"),
+    uncovered_limit: int = typer.Option(25, "--uncovered-limit"),
+    by: str = typer.Option(None, "--by", help="Coverage breakdown: source-kind."),
+    strongly_connected: bool = typer.Option(
+        False,
+        "--strongly-connected",
+        "--scc",
+        help="Also report strongly connected components (edge direction).",
+    ),
+    pot: str = typer.Option(None, "--pot"),
+) -> None:
+    """Components, peer coverage, and gap reasons for a cohort."""
+    with _graph_command("graph.stats.connectivity") as ctx:
+        host = get_root_runtime()
+        pot_id = resolve_pot_id(host, pot)
+        ctx.set_pot_id(pot_id)
+        result = run_engine_operation(
+            get_engine_client(pot).stats(
+                EngineStatsRequest(
+                    report="connectivity",
+                    entity_keys=_cohort_entity_keys(entity, ids_file),
+                    mutation_ids=_split_values(mutation_id),
+                    subgraphs=_split_values(subgraph),
+                    labels=_split_values(label),
+                    source_refs=_split_values(source_ref),
+                    source_systems=_split_values(source_system),
+                    revision=revision,
+                    predicates=_split_values(predicate),
+                    top=top,
+                    uncovered_offset=uncovered_offset,
+                    uncovered_limit=uncovered_limit,
+                    by=by,
+                    strongly_connected=strongly_connected,
+                )
+            )
+        )
+        _emit_graph_result(
+            ctx,
+            _bound_stats_payload(result.to_dict()),
+            human=_stats_human(result),
+        )
+
+
+@stats_app.command("shape")
+def graph_stats_shape(
+    subgraph: list[str] | None = typer.Option(None, "--subgraph"),
+    source_system: list[str] | None = typer.Option(None, "--source-system"),
+    label: list[str] | None = typer.Option(None, "--label"),
+    mutation_id: list[str] | None = typer.Option(None, "--mutation-id"),
+    source_ref: list[str] | None = typer.Option(None, "--source-ref"),
+    entity: list[str] | None = typer.Option(None, "--entity"),
+    ids_file: str = typer.Option(None, "--ids-file"),
+    revision: int = typer.Option(
+        None, "--revision", help="Must be the head revision; others are refused."
+    ),
+    pot: str = typer.Option(None, "--pot"),
+) -> None:
+    """Counts per label, predicate, subgraph, and source, and what is empty."""
+    with _graph_command("graph.stats.shape") as ctx:
+        host = get_root_runtime()
+        pot_id = resolve_pot_id(host, pot)
+        ctx.set_pot_id(pot_id)
+        result = run_engine_operation(
+            get_engine_client(pot).stats(
+                EngineStatsRequest(
+                    report="shape",
+                    entity_keys=_cohort_entity_keys(entity, ids_file),
+                    mutation_ids=_split_values(mutation_id),
+                    subgraphs=_split_values(subgraph),
+                    labels=_split_values(label),
+                    source_refs=_split_values(source_ref),
+                    source_systems=_split_values(source_system),
+                    revision=revision,
+                )
+            )
+        )
+        _emit_graph_result(
+            ctx,
+            _bound_stats_payload(result.to_dict()),
+            human=_stats_human(result),
+        )
 
 
 @graph_app.command("export")
@@ -4735,6 +4875,77 @@ def _quality_human(result) -> str:
         lines.append(
             f"  {finding.get('finding_id')} [{finding.get('severity')}] "
             f"{finding.get('summary')}"
+        )
+    return "\n".join(lines)
+
+
+def _bound_stats_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Trim the shape matrix, smallest triples first, to the output budget."""
+
+    def size(value: Mapping[str, Any]) -> int:
+        return len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8"))
+
+    metrics = payload.get("metrics") or {}
+    matrix = list(metrics.get("matrix") or ())
+    if size(payload) <= _GRAPH_BODY_BUDGET_BYTES or not matrix:
+        return payload
+    matrix.sort(key=lambda row: -int(row.get("claims") or 0))
+    total = len(matrix)
+    bounded = {**payload, "metrics": {**metrics, "matrix": matrix}}
+    while matrix and size(bounded) > _GRAPH_BODY_BUDGET_BYTES:
+        keep = len(matrix) * 3 // 4 if len(matrix) > 1 else 0
+        del matrix[keep:]
+    bounded["metrics"]["matrix_total"] = total
+    bounded["metrics"]["matrix_omitted"] = total - len(matrix)
+    bounded["truncated"] = True
+    return bounded
+
+
+def _stats_human(result) -> str:
+    payload = result.to_dict()
+    scan = payload.get("scan", {})
+    metrics = payload.get("metrics", {})
+    lines = [
+        f"stats {payload.get('report')}: status={payload.get('status')} "
+        f"revision={payload.get('revision')} scanned={scan.get('scanned')}/"
+        f"{scan.get('total')} complete={scan.get('complete')}"
+    ]
+    cohort = payload.get("cohort", {})
+    lines.append(
+        f"cohort: {cohort.get('size')} entities, "
+        f"{cohort.get('missing_count', 0)} requested IDs never landed"
+    )
+    components = metrics.get("components")
+    if components:
+        lines.append(
+            f"components: {components['count']} "
+            f"(singletons {components['singleton_count']}) "
+            f"sizes {components['size_histogram']}"
+        )
+    coverage = metrics.get("coverage")
+    if coverage:
+        lines.append(
+            f"peer coverage: {coverage['covered']}/{coverage['total']} "
+            f"({coverage['percentage']}%)"
+        )
+        for item in coverage.get("uncovered", [])[:10]:
+            lines.append(f"  uncovered {item['entity_key']} [{item['gap']}]")
+    entities = metrics.get("entities")
+    if isinstance(entities, Mapping):
+        claims = metrics.get("claims") or {}
+        empty = metrics.get("empty") or {}
+        lines.append(
+            f"entities: {entities.get('total')} "
+            f"(without claims {entities.get('without_claims')}), "
+            f"claims: {claims.get('total')}"
+        )
+        for kind in ("labels", "predicates", "subgraphs", "source_systems"):
+            if empty.get(kind):
+                lines.append(f"  empty {kind}: {', '.join(empty[kind][:15])}")
+    attachment = metrics.get("attachment")
+    if attachment:
+        lines.append(
+            f"attached outside cohort: {attachment['attached']}/{attachment['total']}"
         )
     return "\n".join(lines)
 

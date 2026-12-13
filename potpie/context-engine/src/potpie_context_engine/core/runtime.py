@@ -31,6 +31,7 @@ from potpie_context_engine.core.definition import (
     DEFAULT_GRAPH_DEFINITION,
     GraphDefinition,
 )
+from potpie_context_engine.core.errors import CapabilityNotImplemented
 from potpie_context_engine.core.mutation_policy import (
     DEFAULT_MUTATION_POLICY,
     GraphMutationPolicy,
@@ -275,6 +276,26 @@ class _ClaimQueryPortBridge:
             if await self.entity_properties_async(pot_id=pot_id, entity_key=key):
                 out[key] = value
         return out
+
+    def entity_keys(self, *, pot_id: str) -> tuple[str, ...]:
+        """Every visible live entity; an optional capability of the port."""
+        if not callable(getattr(self._target, "entity_keys", None)) and not callable(
+            getattr(self._target, "entity_keys_async", None)
+        ):
+            raise CapabilityNotImplemented(
+                "claim_query.entity_keys",
+                detail="this backend cannot list entities that no claim cites",
+            )
+        allowed = allowed_for_read(self._allowed, pot_id)
+        if allowed is not None and self._in_query:
+            return tuple(
+                self._bridge.call("entity_keys", pot_id=pot_id, allowed=allowed)
+            )
+        keys = tuple(self._bridge.call("entity_keys", pot_id=pot_id))
+        if allowed is None:
+            return keys
+        visible = self.entity_properties_many(pot_id=pot_id, entity_keys=keys)
+        return tuple(key for key in keys if visible.get(key))
 
     def entity_properties_many(self, *, pot_id, entity_keys):
         allowed = allowed_for_read(self._allowed, pot_id)
@@ -878,6 +899,9 @@ class GraphRuntime(GraphCommitSurface):
     def quality(self, **kwargs):
         return self.workbench.quality(**kwargs)
 
+    def stats(self, **kwargs):
+        return self.workbench.stats(**kwargs)
+
     def inbox_add(self, **kwargs):
         return self.workbench.inbox_add(**kwargs)
 
@@ -1019,6 +1043,9 @@ class GraphRuntime(GraphCommitSurface):
 
     async def quality_async(self, **kwargs):
         return await _async_call(self.workbench, "quality", **kwargs)
+
+    async def stats_async(self, **kwargs):
+        return await _async_call(self.workbench, "stats", **kwargs)
 
     async def inbox_add_async(self, **kwargs):
         return await _async_call(self.workbench, "inbox_add", **kwargs)

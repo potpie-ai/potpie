@@ -35,6 +35,7 @@ GRAPH_WORKBENCH_COMMANDS: tuple[str, ...] = (
     "apply-preview",
     "inbox",
     "quality",
+    "stats",
 )
 
 GRAPH_WORKBENCH_ADMIN_COMMANDS: tuple[str, ...] = (

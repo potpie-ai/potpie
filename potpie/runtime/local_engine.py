@@ -118,6 +118,7 @@ from potpie_context_engine.requests import (
     ProposeRequest,
     QualityRequest,
     ReadRequest,
+    StatsRequest,
     RebuildCommitsRequest,
     RecordRequest,
     RepairRequest,
@@ -598,6 +599,29 @@ class ServiceEngineOperations:
                 subgraph=request.subgraph,
                 limit=request.limit,
                 confidence_threshold=request.confidence_threshold,
+            )
+        )
+
+    async def stats(
+        self, context: ContextIdentity, request: StatsRequest
+    ) -> Outcome[object]:
+        return await self._call(
+            lambda: self._services.graph_workbench.stats(
+                pot_id=context.value,
+                report=_required_value(request.report, "report"),
+                entity_keys=request.entity_keys,
+                mutation_ids=request.mutation_ids,
+                subgraphs=request.subgraphs,
+                labels=request.labels,
+                source_refs=request.source_refs,
+                source_systems=request.source_systems,
+                revision=request.revision,
+                predicates=request.predicates,
+                top=request.top,
+                uncovered_offset=request.uncovered_offset,
+                uncovered_limit=request.uncovered_limit,
+                by=request.by,
+                strongly_connected=request.strongly_connected,
             )
         )
 
@@ -1103,6 +1127,7 @@ class ServiceEngineOperations:
             EngineOperation.COMMIT: self.commit,
             EngineOperation.HISTORY: self.history,
             EngineOperation.QUALITY: self.quality,
+            EngineOperation.STATS: self.stats,
             EngineOperation.INBOX_ADD: self.inbox_add,
             EngineOperation.INBOX_LIST: self.inbox_list,
             EngineOperation.INBOX_SHOW: self.inbox_show,

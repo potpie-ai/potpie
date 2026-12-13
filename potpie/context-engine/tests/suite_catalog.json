@@ -161,6 +161,12 @@
     {
       "domain": "mutations",
       "tier": "core",
+      "test_definitions": 2,
+      "path": "core/mutations/test_graph_shape.py"
+    },
+    {
+      "domain": "mutations",
+      "tier": "core",
       "test_definitions": 27,
       "path": "core/mutations/test_graph_views.py"
     },
@@ -965,8 +971,14 @@
     {
       "domain": "mutations",
       "tier": "unit",
-      "test_definitions": 16,
+      "test_definitions": 17,
       "path": "unit/mutations/test_graph_workbench_quality.py"
+    },
+    {
+      "domain": "mutations",
+      "tier": "unit",
+      "test_definitions": 3,
+      "path": "unit/mutations/test_graph_workbench_stats.py"
     },
     {
       "domain": "mutations",

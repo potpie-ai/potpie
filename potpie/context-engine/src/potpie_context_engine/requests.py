@@ -253,6 +253,30 @@ class QualityRequest(EngineRequest):
 
 
 @dataclass(frozen=True, slots=True)
+class StatsRequest(EngineRequest):
+    """One ``graph stats`` report over a cohort at the head revision.
+
+    The cohort fields select entities the same way for every report; the rest
+    tune the connectivity report. ``revision`` other than head is refused.
+    """
+
+    report: str = "connectivity"
+    entity_keys: tuple[str, ...] = ()
+    mutation_ids: tuple[str, ...] = ()
+    subgraphs: tuple[str, ...] = ()
+    labels: tuple[str, ...] = ()
+    source_refs: tuple[str, ...] = ()
+    source_systems: tuple[str, ...] = ()
+    revision: int | None = None
+    predicates: tuple[str, ...] = ()
+    top: int = 5
+    uncovered_offset: int = 0
+    uncovered_limit: int = 25
+    by: str | None = None
+    strongly_connected: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class InboxAddRequest(EngineRequest):
     summary: str = ""
     details: str | None = None

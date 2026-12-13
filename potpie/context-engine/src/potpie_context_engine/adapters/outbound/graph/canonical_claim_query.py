@@ -6,7 +6,7 @@ import dataclasses
 import math
 import re
 from collections.abc import Iterable
-from datetime import datetime, timezone
+from datetime import datetime
 
 from potpie_context_engine.core.repository_visibility import NO_REPOSITORY
 from potpie_context_engine.core.ports.claim_query import (
@@ -19,6 +19,7 @@ from potpie_context_engine.core.claim_codec import (
     CONTRACT_EDGE_KEYS,
     RESERVED_EDGE_KEYS,
     _as_utc,
+    claim_is_applicable,
     iso,
     parse_dt,
     row_from_record,
@@ -59,28 +60,6 @@ def claim_query_params(
         "subject_label": filter_.subject_label,
         "object_label": filter_.object_label,
     }
-
-
-def claim_is_applicable(row: ClaimRow, *, as_of: datetime | None = None) -> bool:
-    """Return whether a claim applies in the half-open valid-time interval."""
-    # Malformed persisted times cannot establish applicability. Diagnostic
-    # reads with include_invalidated retain the row for explicit inspection.
-    if any(
-        value is not None and (value.tzinfo is None or value.utcoffset() is None)
-        for value in (row.valid_at, row.valid_until, row.invalid_at)
-    ):
-        return False
-    point = _as_utc(as_of or datetime.now(timezone.utc))
-    start = _as_utc(row.valid_at) if row.valid_at is not None else None
-    valid_until = _as_utc(row.valid_until) if row.valid_until is not None else None
-    invalid_at = _as_utc(row.invalid_at) if row.invalid_at is not None else None
-    if start is not None and start > point:
-        return False
-    if valid_until is not None and point >= valid_until:
-        return False
-    if invalid_at is not None and point >= invalid_at:
-        return False
-    return True
 
 
 def claim_matches_time_filter(
@@ -323,6 +302,12 @@ def visible_only(cypher: str, *elements: str) -> str:
     return f"{head}{clauses}\nRETURN {tail}"
 
 
+ENTITY_KEYS_CYPHER = """
+MATCH (e:Entity {group_id: $gid})
+WHERE coalesce(e.retired,false)=false
+RETURN e.entity_key AS key
+"""
+
 ENTITY_LABELS_CYPHER = """
 MATCH (e:Entity {group_id: $gid})
 WHERE e.entity_key IN $keys AND coalesce(e.retired,false)=false
@@ -332,6 +317,7 @@ RETURN e.entity_key AS key, labels(e) AS labels
 
 __all__ = [
     "CONTRACT_EDGE_KEYS",
+    "ENTITY_KEYS_CYPHER",
     "ENTITY_LABELS_CYPHER",
     "FIND_CLAIMS_CYPHER",
     "RESERVED_EDGE_KEYS",

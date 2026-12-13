@@ -42,6 +42,19 @@ from potpie_context_engine.core.graph_plans import (
     GraphMutationPlanRecord,
     GraphMutationProposal,
 )
+from potpie_context_engine.core.graph_stats import (
+    DEFAULT_EXCLUDED_PREDICATES,
+    STATS_REPORTS,
+    GraphCohortSelector,
+    GraphStatsResult,
+    cohort_label_keys,
+    cohort_rows,
+    connectivity_report,
+    require_head_revision,
+    scan_claims,
+    select_cohort,
+)
+from potpie_context_engine.core.graph_shape import shape_report
 from potpie_context_engine.core.graph_quality import (
     EpisodicEdgeConflictInput,
     GraphQualityFinding,
@@ -452,6 +465,167 @@ class GraphWorkbenchService(GraphCommitSurface):
             detail=detail,
             recommended_next_action=recommended,
             subgraph_versions=versions,
+        )
+
+    def stats(
+        self,
+        *,
+        pot_id: str,
+        report: str = "connectivity",
+        entity_keys: Sequence[str] = (),
+        mutation_ids: Sequence[str] = (),
+        subgraphs: Sequence[str] = (),
+        labels: Sequence[str] = (),
+        source_refs: Sequence[str] = (),
+        source_systems: Sequence[str] = (),
+        revision: int | None = None,
+        predicates: Sequence[str] = (),
+        top: int = 5,
+        uncovered_offset: int = 0,
+        uncovered_limit: int = 25,
+        by: str | None = None,
+        strongly_connected: bool = False,
+    ) -> GraphStatsResult:
+        """Return a read-only stats report over one cohort at the head revision."""
+        clean_report = (report or "connectivity").strip().lower()
+        if clean_report not in STATS_REPORTS:
+            raise ValueError(
+                f"unknown stats report {clean_report!r}; expected one of: "
+                f"{', '.join(STATS_REPORTS)}"
+            )
+        clean_by = (by or "").strip().lower().replace("_", "-") or None
+        if clean_by not in (None, "source-kind"):
+            raise ValueError(f"unknown --by {by!r}; expected: source-kind")
+        selector = GraphCohortSelector(
+            entity_keys=_clean_tuple(tuple(entity_keys)),
+            mutation_ids=_clean_tuple(tuple(mutation_ids)),
+            subgraphs=_clean_tuple(tuple(subgraphs)),
+            labels=_clean_tuple(tuple(labels)),
+            source_refs=_clean_tuple(tuple(source_refs)),
+            source_systems=_clean_tuple(tuple(source_systems)),
+        )
+        clean_predicates = _clean_tuple(tuple(predicates))
+        clean_top = max(1, min(int(top), 20))
+        clean_offset = max(0, int(uncovered_offset))
+        clean_limit = max(0, min(int(uncovered_limit), 200))
+        require_head_revision(self.backend, pot_id, revision)
+        scan = scan_claims(self.backend, pot_id=pot_id)
+        if revision is not None and scan.revision != revision:
+            require_head_revision(self.backend, pot_id, revision)
+        unsupported: list[Mapping[str, Any]] = []
+        entity_labels: Mapping[str, tuple[str, ...]] = {}
+        label_keys = cohort_label_keys(scan, selector)
+        if label_keys:
+            try:
+                entity_labels = dict(
+                    self.backend.claim_query.entity_labels(
+                        pot_id=pot_id, entity_keys=label_keys
+                    )
+                )
+            except CapabilityNotImplemented as exc:
+                unsupported.append(
+                    _unsupported_from_exception(
+                        exc, fallback="claim_query.entity_labels"
+                    )
+                )
+        cohort = select_cohort(scan, selector, labels=entity_labels)
+        if clean_report == "shape":
+            rows = cohort_rows(scan, selector, cohort)
+            whole_pot = selector.is_empty
+            shape_keys = sorted(
+                {key for row in rows for key in (row.subject_key, row.object_key)}
+                | (set(scan.entity_keys or ()) if whole_pot else set(cohort.keys))
+            )
+            try:
+                shape_labels = dict(
+                    self.backend.claim_query.entity_labels(
+                        pot_id=pot_id, entity_keys=shape_keys
+                    )
+                    if shape_keys
+                    else {}
+                )
+            except CapabilityNotImplemented as exc:
+                shape_labels = {}
+                unsupported.append(
+                    _unsupported_from_exception(
+                        exc, fallback="claim_query.entity_labels"
+                    )
+                )
+            metrics = shape_report(
+                rows,
+                labels=shape_labels,
+                definition=self.definition,
+                entity_keys=(scan.entity_keys or ()) if whole_pot else cohort.keys,
+            )
+        else:
+            metrics = connectivity_report(
+                scan.rows,
+                cohort.keys,
+                predicates=clean_predicates,
+                excluded_predicates=DEFAULT_EXCLUDED_PREDICATES,
+                top=clean_top,
+                uncovered_offset=clean_offset,
+                uncovered_limit=clean_limit,
+                by_source_kind=clean_by == "source-kind",
+                strongly_connected=strongly_connected,
+            )
+        warnings: list[str] = []
+        if not scan.complete:
+            warnings.append(
+                f"scanned {scan.scanned} of {scan.total} claims; counts cover "
+                "only the scanned claims"
+            )
+        if scan.entity_keys is None:
+            unsupported.append(
+                {
+                    "name": "claim_query.entity_keys",
+                    "reason": "not_implemented",
+                    "detail": "entities that no claim cites cannot be listed",
+                }
+            )
+        if cohort.missing:
+            warnings.append(
+                f"{len(cohort.missing)} requested IDs never landed in the graph"
+            )
+        next_offset = metrics.get("coverage", {}).get("next_uncovered_offset")
+        recommended = (
+            f"Rerun with --uncovered-offset {next_offset} for the next page of "
+            "uncovered entities."
+            if next_offset is not None
+            else None
+        )
+        filters: dict[str, Any] = {
+            "report": clean_report,
+            "top": clean_top,
+            "uncovered_offset": clean_offset,
+            "uncovered_limit": clean_limit,
+            "strongly_connected": bool(strongly_connected),
+        }
+        if clean_predicates:
+            filters["predicates"] = list(clean_predicates)
+        if clean_by:
+            filters["by"] = clean_by
+        return GraphStatsResult(
+            ok=True,
+            pot_id=pot_id,
+            report=clean_report,
+            status="partial" if unsupported or not scan.complete else "ok",
+            revision=scan.revision,
+            scan=scan.to_dict(),
+            cohort={
+                "selector": selector.to_dict(),
+                "size": len(cohort.keys),
+                "missing_count": len(cohort.missing),
+                "missing_entity_keys": list(cohort.missing[:50]),
+            },
+            metrics=metrics,
+            filters=filters,
+            warnings=tuple(warnings),
+            unsupported=tuple(unsupported),
+            recommended_next_action=recommended,
+            subgraph_versions=(
+                {"_global": scan.revision} if scan.revision is not None else {}
+            ),
         )
 
     def inbox_add(
@@ -1178,6 +1352,7 @@ def _quality_deep_report(
     limit: int,
     confidence_threshold: float,
     definition: GraphDefinition,
+    summary: bool = False,
 ) -> tuple[
     tuple[GraphQualityFinding, ...],
     dict[str, Any],
@@ -1206,6 +1381,13 @@ def _quality_deep_report(
             subgraph=subgraph,
             limit=limit,
             definition=definition,
+        )
+    if report == "orphan-entities" and summary:
+        return _quality_orphan_claim_endpoints(
+            backend,
+            pot_id=pot_id,
+            subgraph=subgraph,
+            limit=limit,
         )
     if report == "orphan-entities":
         return _quality_orphan_entities(
@@ -1285,6 +1467,7 @@ def _quality_summary_result(
             limit=limit,
             confidence_threshold=confidence_threshold,
             definition=definition,
+            summary=True,
         )
         report_status = _quality_status(findings, report_unsupported)
         finding_count = len(findings)
@@ -1552,6 +1735,97 @@ def _quality_orphan_entities(
 ) -> tuple[
     tuple[GraphQualityFinding, ...], dict[str, Any], tuple[Mapping[str, Any], ...]
 ]:
+    """Entities with no live claim to another entity, from the shared scan.
+
+    Every live entity counts, including ones no claim cites, and every
+    predicate counts, so the orphan count equals the singleton count of
+    ``graph stats connectivity`` over the same scope with all predicates.
+    """
+    try:
+        scan = scan_claims(backend, pot_id=pot_id)
+    except CapabilityNotImplemented as exc:
+        return (
+            (),
+            {"scanned_claims": 0},
+            (_unsupported_from_exception(exc, fallback="claim_query.find_claims"),),
+        )
+    unsupported: list[Mapping[str, Any]] = []
+    if subgraph:
+        # A subgraph has no entity list of its own: its entities are the
+        # endpoints of its claims, invalidated ones included.
+        scoped = tuple(
+            row for row in (*scan.rows, *scan.inactive_rows) if row.subgraph == subgraph
+        )
+        universe = {key for row in scoped for key in (row.subject_key, row.object_key)}
+        edges = tuple(row for row in scan.rows if row.subgraph == subgraph)
+    else:
+        scoped = (*scan.rows, *scan.inactive_rows)
+        universe = scan.known_entities()
+        edges = scan.rows
+        if scan.entity_keys is None:
+            unsupported.append(
+                {
+                    "name": "claim_query.entity_keys",
+                    "reason": "not_implemented",
+                    "detail": "entities that no claim cites cannot be listed",
+                }
+            )
+    report = connectivity_report(
+        edges, universe, excluded_predicates=(), uncovered_limit=limit
+    )
+    coverage = report["coverage"]
+    page = tuple(item["entity_key"] for item in coverage["uncovered"])
+    wanted = set(page)
+    refs: dict[str, list[str]] = defaultdict(list)
+    for row in scoped:
+        for key in {row.subject_key, row.object_key} & wanted:
+            refs[key].extend(_row_source_refs(row))
+    findings = tuple(
+        _quality_finding(
+            kind="orphan-entity",
+            severity="warning",
+            summary=f"{item['entity_key']} has no live useful claims",
+            entity_keys=(item["entity_key"],),
+            source_refs=tuple(refs.get(item["entity_key"], ())),
+            suggested_action={
+                "type": "review",
+                "command": "graph inbox add",
+                "reason": "Verify whether the entity should be reconnected or cleaned up.",
+            },
+            payload={"gap": item["gap"]},
+        )
+        for item in coverage["uncovered"]
+    )
+    return (
+        findings,
+        {
+            "scanned_claims": scan.scanned,
+            "scanned_entities": len(universe),
+            "orphan_count": coverage["uncovered_count"],
+            "scanned": scan.scanned,
+            "total": scan.total,
+            "complete": scan.complete,
+        },
+        tuple(unsupported),
+    )
+
+
+def _quality_orphan_claim_endpoints(
+    backend: GraphBackend,
+    *,
+    pot_id: str,
+    subgraph: str | None,
+    limit: int,
+) -> tuple[
+    tuple[GraphQualityFinding, ...], dict[str, Any], tuple[Mapping[str, Any], ...]
+]:
+    """The bounded orphan check ``quality summary`` runs on every status call.
+
+    It reads a bounded page of claims and sees only their endpoints, so it
+    stays cheap for ``graph status`` and commit verification; an entity-only
+    plan does not count as a regression. ``graph quality orphan-entities``
+    runs the full check.
+    """
     rows, unsupported = _quality_claim_rows(
         backend,
         pot_id=pot_id,
@@ -1562,35 +1836,35 @@ def _quality_orphan_entities(
     if unsupported:
         return (), {"scanned_claims": 0}, unsupported
     all_entities = {key for row in rows for key in (row.subject_key, row.object_key)}
-    live_degree: dict[str, int] = defaultdict(int)
-    for row in rows:
-        if row.invalid_at is not None:
-            continue
-        live_degree[row.subject_key] += 1
-        live_degree[row.object_key] += 1
-    orphan_keys = tuple(
-        sorted(key for key in all_entities if live_degree.get(key, 0) == 0)
-    )
-    findings: list[GraphQualityFinding] = []
-    for key in orphan_keys[:limit]:
-        source_refs = _source_refs_for_entities(rows, (key,))
-        findings.append(
-            _quality_finding(
-                kind="orphan-entity",
-                severity="warning",
-                summary=f"{key} has no live useful claims",
-                entity_keys=(key,),
-                source_refs=source_refs,
-                suggested_action={
-                    "type": "review",
-                    "command": "graph inbox add",
-                    "reason": "Verify whether the entity should be reconnected or cleaned up.",
-                },
-            )
+    live = {
+        key
+        for row in rows
+        if row.invalid_at is None
+        for key in (row.subject_key, row.object_key)
+    }
+    orphan_keys = sorted(all_entities - live)
+    findings = tuple(
+        _quality_finding(
+            kind="orphan-entity",
+            severity="warning",
+            summary=f"{key} has no live useful claims",
+            entity_keys=(key,),
+            source_refs=_source_refs_for_entities(rows, (key,)),
+            suggested_action={
+                "type": "review",
+                "command": "graph quality orphan-entities",
+                "reason": "Run the full orphan check, which also counts entities with no claims.",
+            },
         )
+        for key in orphan_keys[:limit]
+    )
     return (
-        tuple(findings),
-        {"scanned_claims": len(rows), "scanned_entities": len(all_entities)},
+        findings,
+        {
+            "scanned_claims": len(rows),
+            "scanned_entities": len(all_entities),
+            "scope": "claim_endpoints",
+        },
         unsupported,
     )
 

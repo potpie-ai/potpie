@@ -23,6 +23,9 @@ from potpie_context_engine.core.search_profile import (
 )
 
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
+    ENTITY_KEYS_CYPHER as _ENTITY_KEYS_CYPHER,
+)
+from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
     ENTITY_LABELS_CYPHER as _ENTITY_LABELS_CYPHER,
 )
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
@@ -209,6 +212,11 @@ class Neo4jClaimQueryStore:
                 fallback_reason="vector_hits_filtered" if records else "no_vector_hits"
             )
         return stamp_scored_rows(rows[:limit])
+
+    def entity_keys(self, *, pot_id: str) -> tuple[str, ...]:
+        """Every live entity in the pot, including ones no claim cites."""
+        records = self._query("entity_keys", _ENTITY_KEYS_CYPHER, {"gid": pot_id})
+        return tuple(sorted({rec["key"] for rec in records}))
 
     def entity_labels(
         self, *, pot_id: str, entity_keys: Iterable[str]
