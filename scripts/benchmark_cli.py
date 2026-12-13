@@ -7,6 +7,19 @@ and the resident memory of the idle daemon.
 
     uv run python scripts/benchmark_cli.py --runs 15
     uv run python scripts/benchmark_cli.py --json > after.json
+    uv run python scripts/benchmark_cli.py --baseline before.json
+
+What the numbers describe: repeat runs of an unchanged install (the first
+``resolve``, ``search`` or ``record`` after an install or an edit loads the
+operation catalog and is not what the median shows), a pot with next to
+nothing in it, embeddings off, ``NO_COLOR`` set, and stdout and stderr
+discarded, so no terminal styling. Peak memory is the median of each process's
+peak; the daemon's memory is one sample taken at the end.
+
+The working directory is a git repository with an ``origin`` remote, because
+that is where the CLI is run and the remote is how a command finds its pot.
+``--source`` measures another checkout of the same code (a worktree of an
+earlier commit) with this environment's dependencies.
 """
 
 from __future__ import annotations
@@ -41,6 +54,19 @@ COMMANDS: dict[str, tuple[str, ...]] = {
         "--detail",
         "policy_kind=style",
     ),
+    # Without --json the output is the text an agent reads from a pipe.
+    "search (text)": ("search", "retry policy"),
+    "resolve (text)": ("resolve", "fix the retry policy"),
+    "record (text)": (
+        "record",
+        "--type",
+        "preference",
+        "--summary",
+        "prefer spaces in yaml, rule {run}",
+        "--detail",
+        "policy_kind=style",
+    ),
+    "search --pot": ("--json", "search", "retry policy", "--pot", "default"),
     "graph catalog": ("--json", "graph", "catalog"),
     "status": ("--json", "status"),
     "pot list": ("--json", "pot", "list"),
@@ -70,6 +96,20 @@ def run_once(command: list[str], env: dict[str, str], cwd: Path) -> tuple[float,
     return elapsed, usage.ru_maxrss
 
 
+def init_repository(repo: Path, env: dict[str, str]) -> None:
+    """Make ``repo`` a git repository with an ``origin`` remote, if git exists."""
+    for arguments in (
+        ("init", "--quiet"),
+        ("remote", "add", "origin", "https://example.com/bench/repo.git"),
+    ):
+        try:
+            subprocess.run(  # noqa: S603, S607 - fixed argv
+                ["git", *arguments], cwd=repo, env=env, check=False, capture_output=True
+            )
+        except OSError:
+            return
+
+
 def resident_kib(pid: int) -> int | None:
     try:
         status = Path(f"/proc/{pid}/status").read_text()
@@ -85,7 +125,22 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--runs", type=int, default=11)
     parser.add_argument("--json", action="store_true", help="Print JSON only.")
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        help="A --json report to compare with: adds speedup and memory columns.",
+    )
+    parser.add_argument(
+        "--source",
+        type=Path,
+        help="Measure the potpie source tree at this path instead of the installed one.",
+    )
     arguments = parser.parse_args()
+    baseline = (
+        json.loads(arguments.baseline.read_text())["commands"]
+        if arguments.baseline
+        else {}
+    )
 
     potpie = [sys.executable, "-m", "potpie.cli.main"]
     with TemporaryDirectory(prefix="potpie-bench-") as scratch:
@@ -99,7 +154,13 @@ def main() -> None:
             "NO_COLOR": "1",
         }
         env.pop("CONTEXT_ENGINE_HOST_MODE", None)
+        if arguments.source:
+            source = arguments.source.resolve()
+            env["PYTHONPATH"] = os.pathsep.join(
+                [str(source), str(source / "potpie" / "context-engine" / "src")]
+            )
         (root / "user").mkdir()
+        init_repository(repo, env)
         report: dict[str, object] = {}
         commands: dict[str, dict[str, float]] = {}
         # From setup on, a daemon may be running; stop it on any failure
@@ -157,12 +218,22 @@ def main() -> None:
     if arguments.json:
         print(json.dumps(report, indent=2))
         return
-    print(f"{'command':<16}{'median':>10}{'min':>10}{'peak RSS':>12}")
+    print(f"{'command':<16}{'median':>10}{'min':>10}{'peak RSS':>12}", end="")
+    print(f"{'faster':>10}{'less RSS':>10}" if baseline else "")
     for label, row in commands.items():
         print(
             f"{label:<16}{row['median_ms']:>8} ms{row['min_ms']:>7} ms"
-            f"{row['peak_rss_mib']:>8} MiB"
+            f"{row['peak_rss_mib']:>8} MiB",
+            end="",
         )
+        before = baseline.get(label)
+        if before:
+            print(
+                f"{before['median_ms'] / row['median_ms']:>9.1f}x"
+                f"{before['peak_rss_mib'] / row['peak_rss_mib']:>9.1f}x",
+                end="",
+            )
+        print()
     print(f"setup (first run, starts the daemon): {report['setup_seconds']} s")
     daemon_rss = report["daemon_rss_mib"]
     print(
