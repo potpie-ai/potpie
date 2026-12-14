@@ -2208,3 +2208,36 @@ def test_coding_preferences_reader_matches_a_package_relative_path_in_a_list() -
     assert [r.candidate.payload["subject_key"] for r in response.items] == [
         "policy:client"
     ]
+
+
+def test_coding_preferences_reader_keeps_the_target_file_when_a_glob_covers_it() -> (
+    None
+):
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:client",
+            object_key="code:repo:acme/api:src/payments/client.py",
+            fact="client rule",
+            properties={
+                "code_scope": {
+                    "file_paths": ["**/src/payments/client.py", "src/ledger/client.py"]
+                }
+            },
+        )
+    )
+    reader = CodingPreferencesReader(claim_query=store, ranker=RankingService())
+
+    def keys(path: str) -> list[str]:
+        response = reader.read(
+            ReadRequest(
+                pot_id="pot-1",
+                scope={"repo": "acme/api", "file_path": path},
+                max_items=10,
+            )
+        )
+        return [r.candidate.payload["subject_key"] for r in response.items]
+
+    assert keys("src/payments/client.py") == ["policy:client"]
+    assert keys("packages/other/src/payments/client.py") == []

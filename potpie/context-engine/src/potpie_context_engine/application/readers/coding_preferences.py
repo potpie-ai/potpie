@@ -259,6 +259,8 @@ def _scope_conflicts(
     return rule_scope is not None and code_scope_conflicts(task_scope, rule_scope)
 
 
+_GLOB_CHARS = frozenset("*?[")
+
 # Plural spellings a saved rule scope may use, read as their singular.
 _PLURAL_SCOPE_KEYS = frozenset(
     {
@@ -349,7 +351,9 @@ def _rule_scope(row: ClaimRow) -> dict[str, Any] | None:
             same := [
                 path
                 for path in scope_values(value)
-                if _equivalent_paths(merged[key], path)
+                # A glob is a pattern, not another spelling of the target;
+                # the containment check below handles one that covers it.
+                if not _GLOB_CHARS & set(path) and _equivalent_paths(merged[key], path)
             ]
         ):
             # CodeAsset keys can be relative to a package while explicit scope
