@@ -1,36 +1,30 @@
 ---
-title: Potpie
-description: Store codebase and software development context in a graph for AI agents.
+title: Introduction to Potpie
+description: Learn what Potpie stores, how coding agents use it, and how to get started locally.
+sidebar:
+  label: Overview
+  order: 1
 ---
 
-## Overview
+Potpie is an open-source CLI that stores a context graph for each project on your machine. The graph links code to the decisions, past fixes, owners, and conventions behind it. Each fact carries a reference to its source. Claude Code, Codex, Cursor, and OpenCode read the graph and write to it across sessions.
 
-[Potpie](https://potpie.ai) stores codebase and software development context in a graph for AI agents.
-It indexes code, structure, decisions, source history, team knowledge and engineering workflows, so agents can answer questions, plan changes, debug failures, and write code with project-specific context.
+[Follow the quickstart](/products/potpie/quickstart/) to set up Potpie in a repository and record your first decision. The local setup needs no Potpie account.
 
-![Potpie context graph demo](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/context_graph.gif)
+![The Potpie graph explorer showing project entities and the links between them](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/web_ui.png)
 
-## Start here
+## How it works
 
-- [Installation](./getting-started/installation.md)
-- [First steps](./getting-started/first-steps.md)
-- [Integrations and coding harnesses](./guides/integrations.md)
-- [CLI reference](./reference/cli.md)
-- [Context Graph](./context-graph/index.md)
+You use the Potpie CLI to register sources, such as repositories and issue trackers, in a pot. Registration stores only the source's location. It does not read the source. Potpie installs skills into your coding agent. When you ask the agent to learn a repository or investigate a change, the skills tell it to read the sources and record what it finds. On a later task, the agent retrieves those facts and checks their evidence. Potpie stores and retrieves the facts. The coding agent decides what they mean for the task.
 
-## Architecture
+By default, the graph is stored on your machine. The [architecture overview](/products/potpie/concepts/architecture/) explains the roles of the CLI, the daemon, and storage. To share a graph with a team, see [Managed hosts](/products/potpie/guides/managed-hosts/).
 
-Humans and agents use the same Potpie CLI. Read about the services, storage, and runtime in [Context graph architecture](./context-graph/architecture.md).
+## Where to go next
 
-## License
+These pages cover the next steps:
 
-This project is licensed under the Apache 2.0 License. See [LICENSE](https://github.com/potpie-ai/potpie/blob/main/LICENSE).
-
-## Community and support
-
-- [GitHub Issues](https://github.com/potpie-ai/potpie/issues): bugs and repository-scoped requests
-- [Discord](https://discord.gg/ryk5CMD5v6): community discussion and support
-- [Docs](https://docs.potpie.ai): setup, product guides, and integration details
-
-Read the [contributing guide](https://github.com/potpie-ai/potpie/blob/main/.github/CONTRIBUTING.md)
-to set up your environment, understand the workflow, and open a pull request.
+- [Install the CLI](/products/potpie/installation/), then [set up your first repository](/products/potpie/quickstart/).
+- Learn [what the graph stores](/products/potpie/concepts/context-graph/) and [how pots and sources scope context](/products/potpie/concepts/pots-and-sources/).
+- [Read and record context](/products/potpie/guides/using-context/), [explore the graph](/products/potpie/guides/graph-explorer/), or [add documents](/products/potpie/guides/documents/).
+- Configure a [coding agent](/products/potpie/integrations/coding-agents/), connect [source control](/products/potpie/integrations/source-control/), or add [project tools](/products/potpie/integrations/project-tools/).
+- [Diagnose setup, daemon, or search problems](/products/potpie/troubleshooting/).
+- [Set up a development checkout, run tests, or propose a change](/products/potpie/contributing/).

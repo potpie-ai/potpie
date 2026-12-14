@@ -71,6 +71,16 @@ def configure_cli_logging(verbose: bool) -> None:
     llm_level = logging.INFO if verbose else logging.WARNING
     for name in ("urllib3", "openai", "LiteLLM", "litellm"):
         logging.getLogger(name).setLevel(llm_level)
+    # Failed operations log their traceback for the daemon log. In-process the
+    # CLI already prints the typed error, and the traceback would corrupt
+    # --json output on stderr.
+    dispatch_level = logging.DEBUG if verbose else logging.CRITICAL
+    for name in (
+        "potpie.runtime.clients",
+        "potpie.runtime.endpoint",
+        "potpie.runtime.local_engine",
+    ):
+        logging.getLogger(name).setLevel(dispatch_level)
 
 
 @dataclass
@@ -421,8 +431,8 @@ def print_ingest_result(out: dict[str, Any], *, as_json: bool) -> None:
             else:
                 _err.print(f"  [{UI_MUTED_STYLE}]{escape(str(row))}[/{UI_MUTED_STYLE}]")
         _err.print(
-            f"[{UI_MUTED_STYLE}]Hint: widen ontology (see docs/context-graph/graph.md) "
-            f"or rephrase the input.[/{UI_MUTED_STYLE}]"
+            f"[{UI_MUTED_STYLE}]Hint: check accepted entity types and predicates "
+            f"with 'potpie graph catalog', or rephrase the input.[/{UI_MUTED_STYLE}]"
         )
         return
     if status == "queued":
