@@ -53,7 +53,12 @@ from potpie.cli.commands._common import (
 )
 from potpie.cli.commands.graph_commits import register_commit_commands
 from potpie.cli.catalog_presenter import render_catalog
-from potpie.cli.snapshot_io import local_path, read_snapshot, write_snapshot
+from potpie.cli.snapshot_io import (
+    local_path,
+    read_snapshot,
+    recover_interrupted_replace,
+    write_snapshot,
+)
 from potpie.cli.read_presenter import (
     build_presentation_context,
     prepare_items,
@@ -2347,6 +2352,7 @@ def graph_export(
         # The snapshot comes back as data and this process writes it, so an
         # existing destination is refused before the engine reads anything.
         path = local_path(file)
+        recover_interrupted_replace(path)
         if path.exists() and not overwrite:
             raise ValueError(
                 f"export destination already exists: {path}; pass --overwrite to "

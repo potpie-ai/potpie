@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -222,6 +223,48 @@ def test_a_killed_folder_overwrite_is_recovered_on_the_next_use(
 
     assert (payload, path) == (_payload(), destination)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["backup"]
+
+
+def test_export_after_a_killed_overwrite_refuses_before_the_engine_call(
+    tmp_path: Path,
+) -> None:
+    destination = tmp_path / "backup"
+    write_snapshot(str(destination), _payload())
+    destination.rename(tmp_path / ".backup.backup-0123456789ab")
+    snapshot = _Snapshot(_payload())
+
+    result = _invoke(snapshot, ["export", str(destination)])
+
+    assert result.exit_code == _common.EXIT_VALIDATION, result.output
+    assert "--overwrite" in json.loads(result.output)["error"]["message"]
+    assert snapshot.export_calls == []
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["backup"]
+
+
+def test_overwriting_a_json_export_never_leaves_the_path_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A kill after any rename must still leave an export at the path.
+    from potpie.cli import snapshot_io
+
+    destination = tmp_path / "backup.json"
+    destination.write_text("{}", encoding="utf-8")
+    rename = os.replace
+    missing_after: list[tuple[str, str]] = []
+
+    def checked_rename(source, target):
+        rename(source, target)
+        if not destination.exists():
+            missing_after.append((Path(source).name, Path(target).name))
+
+    monkeypatch.setattr(snapshot_io.os, "replace", checked_rename)
+
+    write_snapshot(str(destination), _payload(), overwrite=True)
+
+    assert missing_after == []
+
+    assert json.loads(destination.read_text(encoding="utf-8")) == _payload()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["backup.json"]
 
 
 def test_an_overwrite_deletes_backups_left_beside_an_export(tmp_path: Path) -> None:

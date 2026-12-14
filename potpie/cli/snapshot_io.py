@@ -53,7 +53,7 @@ def read_snapshot(raw_path: str) -> tuple[dict[str, Any], Path]:
     """Read and validate a folder or single-file snapshot."""
 
     path = local_path(raw_path)
-    _recover_interrupted_replace(path)
+    recover_interrupted_replace(path)
     if path.is_dir():
         if path.is_symlink():
             raise SnapshotIOError(f"snapshot folder must not be a symlink: {path}")
@@ -266,7 +266,7 @@ def _write_folder_atomic(
 
 
 def _replace_staged(stage: Path, destination: Path, *, overwrite: bool) -> None:
-    _recover_interrupted_replace(destination)
+    recover_interrupted_replace(destination)
     if not destination.exists():
         os.replace(stage, destination)
         return
@@ -285,7 +285,9 @@ def _replace_staged(stage: Path, destination: Path, *, overwrite: bool) -> None:
     try:
         os.replace(stage, destination)
     except BaseException:
-        os.replace(backup, destination)
+        # A concurrent import may already have put the backup back.
+        if backup.exists() or backup.is_symlink():
+            os.replace(backup, destination)
         raise
     if backup.is_dir():
         shutil.rmtree(backup)
@@ -297,7 +299,7 @@ def _backup_prefix(destination: Path) -> str:
     return f".{destination.name}.backup-"
 
 
-def _recover_interrupted_replace(destination: Path) -> None:
+def recover_interrupted_replace(destination: Path) -> None:
     """Undo what a killed overwrite left beside ``destination``.
 
     A folder is replaced in two renames: the old export moves to a hidden
@@ -305,6 +307,10 @@ def _recover_interrupted_replace(destination: Path) -> None:
     leaves no export and only the backup. Put the newest backup back when the
     export is missing; once an export is in place, the backups are stale
     copies of older exports and are deleted.
+
+    Import runs this too, so an import of a path while an overwrite of the
+    same path is between its two renames restores the old export, and that
+    overwrite fails with the old export kept.
     """
 
     prefix = _backup_prefix(destination)
@@ -343,6 +349,7 @@ def _reject_symlink_path(path: Path, *, root: Path) -> None:
 __all__ = [
     "SnapshotIOError",
     "local_path",
+    "recover_interrupted_replace",
     "read_snapshot",
     "validate_payload",
     "write_snapshot",
