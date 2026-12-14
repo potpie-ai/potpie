@@ -59,6 +59,7 @@ from potpie_context_engine.adapters.outbound.postgres.reconciliation_ledger impo
 )
 from potpie_context_engine.adapters.outbound.settings_env import (
     EnvContextEngineSettings,
+    context_engine_graph_db_backend,
 )
 from potpie_context_engine.application.services.source_connector_registry import (
     SourceConnectorRegistry,
@@ -268,7 +269,10 @@ def build_ingestion_server(
         )
     stream_publisher = event_stream_publisher or _default_event_stream_publisher()
     backend_kind = (
-        (s.graph_db_backend() or "falkordb").strip().lower().replace("-", "_")
+        (s.graph_db_backend() or context_engine_graph_db_backend())
+        .strip()
+        .lower()
+        .replace("-", "_")
     )
     registry = connectors or SourceConnectorRegistry()
     backend = build_backend(backend_kind, settings=s)
