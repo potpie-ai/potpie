@@ -64,32 +64,35 @@ because the ledgers recognize the old events. To rebuild, operators:
    ```sql
    SELECT id, ingestion_kind, source_channel, source_system, event_type,
           action, source_id, source_event_id, provider, provider_host,
-          repo_name, occurred_at, payload, idempotency_key
+          repo_name, occurred_at, payload, idempotency_key, actor_user_id,
+          actor_surface, actor_client_name, actor_auth_method
    FROM context_events
    WHERE pot_id = '<pot-id>'
    ORDER BY received_at;
    ```
 
-   `source_channel` tells the rows apart: `webhook` rows came from a
-   connected source's webhook, and `cli`, `mcp`, and `http` rows were
-   submitted through the API. Re-ingesting does not replay each `webhook`
-   row; it backfills a bounded set of the source's items (see step 6). Keep
-   the export, and skip a `webhook` row only once the backfill covers it. Rows from any other
-   channel came from code calling the engine directly; check `source_system`
-   before you skip one.
+   `source_channel` tells the rows apart: `webhook` rows came from a connected
+   source's webhook, and `cli`, `mcp`, and `http` rows were submitted through
+   the API. Re-ingesting does not replay each `webhook` row; it backfills a
+   bounded set of the source's items (see step 6). Keep the export, and skip a
+   `webhook` row only once the backfill covers it. Rows from any other channel
+   came from code calling the engine directly; check `source_system` before
+   you skip one.
 
    After step 6, submit the ones you still need again with the same `pot_id`.
-   A `raw_episode` row's `payload` holds the `name`, `episode_body`,
-   `source_description`, and `reference_time` that
-   `POST /api/v1/context/ingest` takes; send its `idempotency_key` too. That
-   endpoint takes no event ID, so a replayed raw episode gets a new one, and
-   lookups by the old ID return 404. A row of any other kind maps field for
-   field onto `POST /api/v1/context/events/reconcile`, `ingestion_kind`,
-   `provider`, and `provider_host` included; send its `id` as `event_id` so
-   callers that kept the ID can still look the event up. That endpoint records
-   every replayed row with `source_channel` `http` and the calling actor, so
-   the original channel and actor survive only in your export. Skip rows that
-   a connected source will deliver again.
+   A `raw_episode` row with `source_system` `context_engine_raw` came through
+   `POST /api/v1/context/ingest`, and its `payload` holds the `name`,
+   `episode_body`, `source_description`, and `reference_time` that endpoint
+   takes; send its `idempotency_key` too. That endpoint takes no event ID, so
+   a replayed raw episode gets a new one, and lookups by the old ID return
+   404. Every other row, including a `raw_episode` row with another
+   `source_system`, maps field for field onto
+   `POST /api/v1/context/events/reconcile`, `ingestion_kind`, `provider`,
+   and `provider_host` included; send its `id` as `event_id` so callers that kept
+   the ID can still look the event up. That endpoint records every replayed
+   row with `source_channel` `http` and no actor, so the original channel and
+   `actor_*` columns survive only in your export. Skip rows that a connected
+   source will deliver again.
 4. Reset each pot through `POST /api/v1/context/reset` without `skip_ledger`.
    The reset policy needs an actor-scoped pot resolver; a standalone server
    allows it only with `CONTEXT_ENGINE_ALLOW_NO_AUTH=1`. Set that only for the
