@@ -421,8 +421,8 @@ def print_ingest_result(out: dict[str, Any], *, as_json: bool) -> None:
             else:
                 _err.print(f"  [{UI_MUTED_STYLE}]{escape(str(row))}[/{UI_MUTED_STYLE}]")
         _err.print(
-            f"[{UI_MUTED_STYLE}]Hint: widen ontology (see docs/context-graph/graph.md) "
-            f"or rephrase the input.[/{UI_MUTED_STYLE}]"
+            f"[{UI_MUTED_STYLE}]Hint: check accepted entity types and predicates "
+            f"with 'potpie graph catalog', or rephrase the input.[/{UI_MUTED_STYLE}]"
         )
         return
     if status == "queued":
