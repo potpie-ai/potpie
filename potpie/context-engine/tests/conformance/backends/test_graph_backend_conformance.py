@@ -319,6 +319,11 @@ def test_embedded_unbuilt_profile_fails_closed():
     assert exc.value.capability == "graph.neo4j.mutation.apply_async"
 
 
+def test_removed_neo4j_profile_points_to_the_upgrade_steps():
+    with pytest.raises(ValueError, match="ADR-0013"):
+        build_backend("neo4j")
+
+
 @pytest.mark.parametrize("profile", RUNNABLE_PROFILES)
 def test_retracted_claim_can_be_reasserted(profile, tmp_path, monkeypatch):
     """Assert → retract → assert the *same* claim must leave it live.
