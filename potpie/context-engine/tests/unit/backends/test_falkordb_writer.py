@@ -757,6 +757,12 @@ def test_ensure_lite_durability_stops_waiting_on_a_rewrite_that_writes_nothing(
 
     def _info(_section: str) -> dict[str, object]:
         polls["n"] += 1
+        # Writes still arrive and grow the incremental AOF; that is not the
+        # rewrite making progress.
+        incr = os.path.join(_aof_dir(path), "temp-appendonly.aof.incr")
+        os.makedirs(os.path.dirname(incr), exist_ok=True)
+        with open(incr, "a") as f:
+            f.write("x")
         if polls["n"] >= 100:  # end the loop either way; asserted below
             return {"aof_rewrite_in_progress": 0, "aof_last_bgrewrite_status": "err"}
         return {"aof_rewrite_in_progress": 1, "aof_last_bgrewrite_status": "ok"}

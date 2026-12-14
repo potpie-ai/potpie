@@ -632,7 +632,11 @@ def _ensure_lite_durability(db: Any, path: str) -> None:
 
 
 def _rewrite_bytes_written(path: str) -> int:
-    """Bytes in the temp files an AOF rewrite writes beside the db so far."""
+    """Bytes the rewrite child has written to its temp files so far.
+
+    Only ``temp-rewriteaof-*``: writes made meanwhile land in the incremental
+    AOF, and counting them would keep a stalled rewrite looking busy.
+    """
     total = 0
     for directory in (os.path.dirname(path) or ".", _aof_dir(path)):
         try:
@@ -640,7 +644,7 @@ def _rewrite_bytes_written(path: str) -> int:
         except OSError:
             continue
         for entry in entries:
-            if entry.name.startswith("temp-"):
+            if entry.name.startswith("temp-rewriteaof-"):
                 try:
                     total += entry.stat().st_size
                 except OSError:
