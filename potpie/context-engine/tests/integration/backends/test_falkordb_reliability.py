@@ -126,7 +126,7 @@ def context(plan, mid="m1", *, version=0, request="request-one", query=None):
 
 
 def backend(graph):
-    return FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    return FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
 
 
 def snapshot(graph):

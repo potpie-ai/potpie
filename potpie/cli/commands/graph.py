@@ -35,6 +35,7 @@ from potpie.cli.commands._common import (
     EXIT_VALIDATION,
     confirm_destructive_operation,
     contract,
+    current_origin,
     empty_pot_warnings,
     emit,
     fail,
@@ -51,6 +52,7 @@ from potpie.cli.commands._common import (
     run_engine_outcome,
     set_json,
 )
+from potpie.config.host_registry import MANAGED, persisted_origin, qualify
 from potpie.cli.commands.graph_commits import register_commit_commands
 from potpie.cli.catalog_presenter import render_catalog
 from potpie.cli.snapshot_io import local_path, read_snapshot, write_snapshot
@@ -1461,8 +1463,24 @@ def graph_describe(
         else:
             subgraph, subgraph_adjustments = resolve_subgraph_name(subgraph)
             adjustments.extend(subgraph_adjustments)
+        pot_ref = None
+        if pot is not None:
+            # Resolve like every other graph command: refuse an unknown or
+            # archived pot, and describe the host that `--host` or a
+            # `managed:` ref selects. No runtime is passed, so the local graph
+            # is built only when the pot is on this machine.
+            pot_id = resolve_pot_id(None, pot)
+            ctx.set_pot_id(pot_id)
+            # Suggested commands run later without `--host`, so they name the
+            # host whenever it is not the one a bare ref would reach.
+            origin = current_origin()
+            pot_ref = (
+                qualify(origin, pot_id)
+                if MANAGED in (origin, persisted_origin())
+                else pot_id
+            )
         payload = run_engine_operation(
-            get_engine_client().describe(
+            get_engine_client(pot_ref).describe(
                 EngineDescribeRequest(
                     subgraph=subgraph,
                     view=view,
@@ -1470,14 +1488,14 @@ def graph_describe(
                 )
             )
         )
-        payload = _scoped_describe_payload(payload, pot_id=pot)
+        payload = _scoped_describe_payload(payload, pot_id=pot_ref)
         subgraph_name = payload["subgraph"]["name"]
         if view:
             view_payload = payload["view"]
             next_read = graph_read_command(
                 subgraph_name,
                 str(view_payload.get("view") or view),
-                pot_id=pot,
+                pot_id=pot_ref,
                 required_scope=view_payload.get("required_scope") or (),
                 required_any_scope=view_payload.get("required_any_scope") or (),
                 json_output=True,
@@ -1488,10 +1506,10 @@ def graph_describe(
                 else f"Run `{next_read}`."
             )
         else:
-            recommended = (
-                "Use `potpie graph describe <subgraph> --view <view> --json` "
-                "for one backed view."
+            next_describe = append_pot(
+                "potpie graph describe <subgraph> --view <view> --json", pot_ref
             )
+            recommended = f"Use `{next_describe}` for one backed view."
         _emit_graph_result(
             ctx,
             payload,

@@ -59,6 +59,12 @@ from potpie_context_engine.adapters.outbound.graph.cypher import (
     upsert_entities_async,
 )
 from potpie_context_engine.adapters.outbound.graph.writer_port import GraphWriterPort
+from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
+    NO_GRAPH,
+    FalkorDBGraphProvider,
+    ensure_pot_indexes,
+    read_query,
+)
 from potpie_context_engine.adapters.outbound.graph.falkordb_native import (
     validate_falkordb_lite_binaries,
     validate_falkordb_lite_installation,
@@ -94,48 +100,8 @@ _OPEN_SERVERS: dict[str, list[Any]] = {}
 
 _T = TypeVar("_T")
 
-# Unnamed index DDL (FalkorDB rejects named indexes + IF NOT EXISTS). Mirrors
-# the canonical indexes the Position-B traversal patterns rely on.
-_INDEX_STATEMENTS = (
-    "CREATE INDEX FOR (n:Entity) ON (n.group_id, n.entity_key)",
-    "CREATE INDEX FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.name)",
-    "CREATE INDEX FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.invalid_at)",
-    "CREATE INDEX FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.name, r.valid_at)",
-    # Writes look up only their own receipt.
-    "CREATE INDEX FOR (r:PotpieMutationReceipt) ON (r.pot_id, r.mutation_id)",
-    # Writes check a new entity's identities against existing owners.
-    "CREATE INDEX FOR (n:Entity) ON (n.record_id)",
-    "CREATE INDEX FOR (n:Entity) ON (n.uuid)",
-    "CREATE INDEX FOR ()-[r:RELATES_TO]-() ON (r.record_id)",
-    "CREATE INDEX FOR ()-[r:RELATES_TO]-() ON (r.uuid)",
-)
-
 # reset_pot batch size for the client-side delete loop.
 _RESET_BATCH = 500
-
-
-def _index_statements(embedding_dim: int) -> tuple[str, ...]:
-    return (
-        *_INDEX_STATEMENTS,
-        "CREATE VECTOR INDEX FOR ()-[r:RELATES_TO]->() ON (r.fact_embedding) "
-        f"OPTIONS {{dimension:{int(embedding_dim)}, similarityFunction:'cosine'}}",
-    )
-
-
-def _create_index(graph: Any, stmt: str) -> None:
-    """Create one index, best-effort.
-
-    Re-running a statement fails with "already indexed", which is expected.
-    Any other failure leaves the lookups that need the index scanning instead,
-    so it is logged at warning.
-    """
-    try:
-        graph.query(stmt)
-    except Exception as exc:  # noqa: BLE001
-        if "already indexed" in str(exc).lower():
-            logger.debug("falkordb index exists (%s)", stmt)
-        else:
-            logger.warning("falkordb index not created (%s): %s", stmt, exc)
 
 
 def _records_from_result(result: Any) -> list[dict[str, Any]]:
@@ -236,15 +202,26 @@ class _FalkorAsyncDriver:
 
 
 def build_falkordb_graph(settings: ContextEngineSettingsPort) -> Any:
-    """Build a FalkorDB graph handle from settings.
+    """Open the graph named in settings, with no pot scope.
+
+    Pots live in their own graphs (see ``falkordb_pots``); this handle is the
+    graph that held every pot before that, kept for adopting its pots.
+    """
+    return build_falkordb_database(settings).select_graph(
+        settings.falkordb_graph_name()
+    )
+
+
+def build_falkordb_database(settings: ContextEngineSettingsPort) -> Any:
+    """Connect to FalkorDB from settings.
 
     Default (``lite``) → embedded FalkorDBLite via ``redislite``, backed by a
     local file: no server, no Docker. ``server`` mode → connect to a running
     FalkorDB over a redis URL (deferred profile; needs the optional
-    ``falkordb`` client). Both expose the same ``graph.query(...)`` →
-    ``result.header`` / ``result.result_set`` surface this adapter relies on.
+    ``falkordb`` client). Both expose ``select_graph(name)``, whose handles
+    share the ``graph.query(...)`` → ``result.header`` / ``result.result_set``
+    surface this adapter relies on.
     """
-    name = settings.falkordb_graph_name()
     if settings.falkordb_mode() == "server":
         url = settings.falkordb_url()
         if not url:
@@ -254,7 +231,7 @@ def build_falkordb_graph(settings: ContextEngineSettingsPort) -> Any:
             )
         from falkordb import FalkorDB
 
-        return FalkorDB.from_url(url).select_graph(name)
+        return FalkorDB.from_url(url)
     # Lite (default): embedded FalkorDBLite over a local file — no server.
     validate_falkordb_lite_installation()
     try:
@@ -281,8 +258,9 @@ def build_falkordb_graph(settings: ContextEngineSettingsPort) -> Any:
     _refuse_untrustworthy_state(path)
     db = LiteFalkorDB(path, serverconfig=_lite_server_config(path))
     _ensure_lite_durability(db, path)
+    _stop_lite_query_log(db)
     _remember_open_server(db, path)
-    return db.select_graph(name)
+    return db
 
 
 def _settings_file(path: str) -> str:
@@ -601,6 +579,24 @@ def _ensure_lite_durability(db: Any, path: str) -> None:
         )
 
 
+def _stop_lite_query_log(db: Any) -> None:
+    """Stop the embedded server from keeping a copy of every query it runs.
+
+    FalkorDB appends each query, with its parameters, to a ``telemetry{<graph>}``
+    Redis stream of up to 1,000 entries per graph. Nothing reads it on a server
+    Potpie starts for itself, it repeats the facts being written, and with a
+    graph per pot it holds close to a megabyte for every pot. Which of the two
+    settings stops it depends on the FalkorDB version, so both are set.
+
+    Best-effort: a module that refuses either setting works as it did before.
+    """
+    for setting, value in (("CMD_INFO", "no"), ("MAX_INFO_QUERIES", 0)):
+        try:
+            db.connection.execute_command("GRAPH.CONFIG", "SET", setting, value)
+        except Exception as exc:  # noqa: BLE001 - an optimisation, never fatal
+            logger.debug("falkordb_lite: could not set %s (%s)", setting, exc)
+
+
 def _local_extra_next_action(
     system: str | None = None, machine: str | None = None
 ) -> str:
@@ -631,39 +627,6 @@ def _local_extra_next_action(
     )
 
 
-class FalkorDBGraphProvider:
-    """Lazily build and memoize **one** shared FalkorDB graph handle.
-
-    The writer and reader must share a single handle so they talk to the same
-    embedded FalkorDBLite instance (two handles on one db file would each spawn
-    a redis-server). Lazy so ``build_container`` never connects at wiring time.
-    """
-
-    def __init__(
-        self,
-        settings: ContextEngineSettingsPort,
-        *,
-        ensure_indexes: bool = False,
-    ) -> None:
-        self._settings = settings
-        self._graph: Any | None = None
-        self._ensure_indexes = ensure_indexes
-
-    def __call__(self) -> Any:
-        if self._graph is None:
-            graph = build_falkordb_graph(self._settings)
-            if self._ensure_indexes:
-                # Writes look entities and receipts up by these range indexes,
-                # but only `potpie setup` created them, and it does not run
-                # again when a release adds one. Existing indexes make each
-                # statement a fast no-op. The vector index stays with setup:
-                # it changes how reads rank claims.
-                for stmt in _INDEX_STATEMENTS:
-                    _create_index(graph, stmt)
-            self._graph = graph
-        return self._graph
-
-
 class FalkorDBGraphWriter(GraphWriterPort):
     """Production-shaped writer for the lightweight FalkorDB local backend."""
 
@@ -672,14 +635,14 @@ class FalkorDBGraphWriter(GraphWriterPort):
         settings: ContextEngineSettingsPort,
         *,
         graph: Any | None = None,
-        graph_provider: Callable[[], Any] | None = None,
+        graph_provider: Callable[[str], Any] | None = None,
         embedder: Any | None = None,
         definition: GraphDefinition = DEFAULT_GRAPH_DEFINITION,
     ) -> None:
         self._settings = settings
         self._enabled = settings.is_enabled()
-        self._graph = graph  # injectable for unit tests
-        self._graph_provider = graph_provider  # shared handle from the container
+        self._graph = graph  # one graph for every pot, injectable for unit tests
+        self._graph_provider = graph_provider  # pot graphs shared by the container
         self._embedder = embedder
         self._definition = definition
 
@@ -706,26 +669,69 @@ class FalkorDBGraphWriter(GraphWriterPort):
             return bool(self._settings.falkordb_url())
         return self._settings.falkordb_mode() == "lite"
 
-    def _get_graph(self) -> Any:
-        if self._graph is None:
-            self._graph = (
-                self._graph_provider()
-                if self._graph_provider is not None
-                else build_falkordb_graph(self._settings)
-            )
-        return self._graph
+    def _vector_dimensions(self) -> int | None:
+        """The claim vector index's size; None when nothing embeds claims."""
+        if self._embedder is None:
+            return None
+        return int(getattr(self._embedder, "dimensions", 1536))
 
-    async def _with_driver(self, fn: Callable[[Any], Coroutine[Any, Any, _T]]) -> _T:
-        driver = _FalkorAsyncDriver(self._get_graph())
-        return await fn(driver)
+    def _get_graph(self, pot_id: str, *, for_write: bool = True) -> Any:
+        """The pot's graph.
+
+        A graph opened to write has its indexes in place when the provider
+        keeps them, which creates the graph. One opened to read is left alone,
+        so reading a pot nobody wrote creates nothing.
+        """
+        if self._graph is not None:
+            return self._graph
+        if self._graph_provider is None:
+            self._graph_provider = FalkorDBGraphProvider(self._settings)
+        for_write = (
+            getattr(self._graph_provider, "for_write", None) if for_write else None
+        )
+        if for_write is None:
+            return self._graph_provider(pot_id)
+        return for_write(pot_id, vector_dimensions=self._vector_dimensions())
+
+    async def _with_driver(
+        self, pot_id: str, fn: Callable[[Any], Coroutine[Any, Any, _T]]
+    ) -> _T:
+        # Opening a pot can copy it out of the shared graph and create its
+        # indexes, which must not stall the event loop.
+        graph = (
+            self._graph
+            if self._graph is not None
+            else await asyncio.to_thread(self._get_graph, pot_id)
+        )
+        return await fn(_FalkorAsyncDriver(graph))
 
     async def ensure_indexes(self) -> bool:
         if not self.enabled:
             return False
-        graph = self._get_graph()
-        embedding_dim = int(getattr(self._embedder, "dimensions", 1536))
-        await asyncio.to_thread(self._ensure_indexes_sync, graph, embedding_dim)
+        await asyncio.to_thread(self._ensure_indexes_sync)
         return True
+
+    def _ensure_indexes_sync(self) -> None:
+        """Index every pot's graph, copying pots still in the shared graph first."""
+        dimensions = self._vector_dimensions()
+        if self._graph is not None:
+            ensure_pot_indexes(self._graph, vector_dimensions=dimensions)
+            return
+        if self._graph_provider is None:
+            self._graph_provider = FalkorDBGraphProvider(self._settings)
+        provider = self._graph_provider
+        if not isinstance(provider, FalkorDBGraphProvider):
+            # A plain callable opens a pot's graph but cannot list the pots.
+            raise TypeError(
+                "provisioning indexes every pot, so it needs a FalkorDBGraphProvider "
+                f"or an injected graph, not {type(provider).__name__}"
+            )
+        for pot_id in provider.pot_ids(include_shared=True):
+            ensure_pot_indexes(
+                provider(pot_id),
+                vector_dimensions=dimensions,
+                vector_min_facts=provider.vector_min_facts,
+            )
 
     async def claim_rows(
         self,
@@ -749,17 +755,16 @@ class FalkorDBGraphWriter(GraphWriterPort):
             return []
         cypher, params = query
 
-        async def read(driver: Any) -> list[ClaimRow]:
-            async with driver.session() as session:
-                result = await session.run(cypher, **params)
-                return [row_from_record(record) async for record in result]
+        def read() -> list[ClaimRow]:
+            # A read: a pot nobody has written gets no graph or indexes from it.
+            result = read_query(
+                self._get_graph(pot_id, for_write=False), cypher, params
+            )
+            if result is NO_GRAPH:
+                return []
+            return [row_from_record(record) for record in _records_from_result(result)]
 
-        return await self._with_driver(read)
-
-    @staticmethod
-    def _ensure_indexes_sync(graph: Any, embedding_dim: int = 1536) -> None:
-        for stmt in _index_statements(embedding_dim):
-            _create_index(graph, stmt)
+        return await asyncio.to_thread(read)
 
     async def upsert_entities(
         self, pot_id: str, items: list[EntityUpsert], provenance: ProvenanceRef
@@ -767,13 +772,14 @@ class FalkorDBGraphWriter(GraphWriterPort):
         if not items:
             return 0
         return await self._with_driver(
+            pot_id,
             lambda d: upsert_entities_async(
                 d,
                 pot_id,
                 items,
                 provenance,
                 definition=self._definition,
-            )
+            ),
         )
 
     async def upsert_edges(
@@ -782,6 +788,7 @@ class FalkorDBGraphWriter(GraphWriterPort):
         if not items:
             return 0
         written = await self._with_driver(
+            pot_id,
             lambda d: upsert_edges_async(
                 d,
                 pot_id,
@@ -789,7 +796,7 @@ class FalkorDBGraphWriter(GraphWriterPort):
                 provenance,
                 definition=self._definition,
                 embedder=self._embedder,
-            )
+            ),
         )
         return written
 
@@ -799,13 +806,14 @@ class FalkorDBGraphWriter(GraphWriterPort):
         if not items:
             return 0
         return await self._with_driver(
+            pot_id,
             lambda d: delete_edges_async(
                 d,
                 pot_id,
                 items,
                 provenance,
                 definition=self._definition,
-            )
+            ),
         )
 
     async def invalidate(
@@ -814,13 +822,14 @@ class FalkorDBGraphWriter(GraphWriterPort):
         if not items:
             return 0
         return await self._with_driver(
+            pot_id,
             lambda d: apply_invalidations_async(
                 d,
                 pot_id,
                 items,
                 provenance,
                 definition=self._definition,
-            )
+            ),
         )
 
     async def reset_pot(self, pot_id: str) -> dict[str, Any]:
@@ -839,7 +848,7 @@ class FalkorDBGraphWriter(GraphWriterPort):
     def _reset_pot_sync(self, pot_id: str) -> dict[str, Any]:
         from .falkordb_atomic import reset_pot
 
-        return reset_pot(self._get_graph(), pot_id)
+        return reset_pot(self._get_graph(pot_id), pot_id)
 
     @staticmethod
     def _count(graph: Any, pot_id: str) -> int:
@@ -854,6 +863,7 @@ class FalkorDBGraphWriter(GraphWriterPort):
 __all__ = [
     "FalkorDBGraphProvider",
     "FalkorDBGraphWriter",
+    "build_falkordb_database",
     "build_falkordb_graph",
     "embedded_server_report",
     "shutdown_embedded_servers",
