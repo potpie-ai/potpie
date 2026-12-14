@@ -7,6 +7,10 @@ on:
         description: Skip the macos-x86_64 wheel. Pull requests set this; main and releases build all six.
         type: boolean
         default: false
+      targets:
+        description: JSON list of wheel targets to build. Test runs narrow it; releases build all.
+        type: string
+        default: '["linux-x86_64", "linux-aarch64", "windows-amd64", "windows-arm64", "macos-arm64", "macos-x86_64"]'
 
 permissions:
   contents: read
@@ -23,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [linux-x86_64, linux-aarch64, windows-amd64, windows-arm64, macos-arm64, macos-x86_64]
+        target: ${{ fromJSON(inputs.targets) }}
         exclude:
           - target: ${{ inputs.skip-intel-macos && 'macos-x86_64' || 'none' }}
     defaults:

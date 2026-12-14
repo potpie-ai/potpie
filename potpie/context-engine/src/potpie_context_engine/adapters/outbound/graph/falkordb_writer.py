@@ -79,10 +79,16 @@ logger = logging.getLogger(__name__)
 _AOF_DIRNAME = "appendonlydir"
 _AOF_MANIFEST = "appendonly.aof.manifest"
 
-# A rewrite of a local graph is sub-second; this bound only exists so a wedged
-# rewrite degrades instead of hanging the CLI.
-_AOF_REWRITE_TIMEOUT_S = 30.0
+# A rewrite takes about 1.6 s per million claims. It is waited for however long
+# it runs while it makes progress; this is only how often a long one is logged.
+_AOF_PROGRESS_LOG_S = 30.0
+# How long a running rewrite may write nothing before it counts as stuck. Its
+# temp file grows by tens of megabytes a second while it works.
+_AOF_STALL_S = 60.0
 _AOF_POLL_S = 0.05
+# How long the server may report no rewrite at all, finished or running, before
+# the migration counts as stopped.
+_AOF_IDLE_S = 1.0
 
 # ``redislite`` writes this handshake file beside the db so a second process
 # attaches to the running server instead of spawning its own, and removes it
@@ -549,8 +555,14 @@ def _ensure_lite_durability(db: Any, path: str) -> None:
     handful of claims per interaction — the per-write fsync is affordable at
     that volume, and it makes "committed" mean durable.
 
-    Best-effort: a store that will not take the setting is still usable exactly
-    as it was before, so this warns rather than failing startup.
+    So the wait has no deadline while the rewrite makes progress: giving up on
+    a healthy rewrite would acknowledge writes a crash then loses. It ends when
+    the rewrite fails, stops without a manifest, or writes nothing for
+    ``_AOF_STALL_S`` (a stuck disk), so a hung rewrite cannot hang the open.
+
+    Best-effort: a store that will not take the setting, or whose rewrite
+    fails, is still usable exactly as it was before, so this warns rather than
+    failing startup.
     """
     if _aof_is_ready(path):
         return
@@ -558,17 +570,57 @@ def _ensure_lite_durability(db: Any, path: str) -> None:
         conn = db.connection
         conn.config_set("appendfsync", "always")
         conn.config_set("appendonly", "yes")
-        deadline = time.monotonic() + _AOF_REWRITE_TIMEOUT_S
-        while time.monotonic() < deadline:
+        started = time.monotonic()
+        next_log = started + _AOF_PROGRESS_LOG_S
+        idle_since: float | None = None
+        progress: tuple[int, int] | None = None
+        progressed_at = started
+        while True:
             info = conn.info("persistence")
-            if not info.get("aof_rewrite_in_progress") and _aof_is_ready(path):
+            rewriting = info.get("aof_rewrite_in_progress") or info.get(
+                "aof_rewrite_scheduled"
+            )
+            if not rewriting and _aof_is_ready(path):
                 return
+            # A failed rewrite is retried with a growing backoff, which can
+            # outlast any reasonable wait, so the first failure ends it. The
+            # status stays "err" while a retry runs, so a retry already under
+            # way is still waited for.
+            if info.get("aof_last_bgrewrite_status") == "err" and not info.get(
+                "aof_rewrite_in_progress"
+            ):
+                reason = "failed"
+                break
+            now = time.monotonic()
+            # Redis's own progress counters count keys, and a graph is one
+            # key, so they sit at zero until the end. The temp file grows.
+            seen = (_rewrite_bytes_written(path), int(bool(rewriting)))
+            if seen != progress:
+                progress, progressed_at = seen, now
+            elif rewriting and now - progressed_at >= _AOF_STALL_S:
+                reason = f"wrote nothing for {_AOF_STALL_S:.0f}s"
+                break
+            if rewriting:
+                idle_since = None
+            elif idle_since is None:
+                idle_since = now
+            elif now - idle_since >= _AOF_IDLE_S:
+                reason = "stopped without finishing"
+                break
+            if now >= next_log:
+                logger.warning(
+                    "falkordb_lite: still turning on crash-safe writes at %s "
+                    "after %.0fs; the graph opens once the rewrite finishes",
+                    _aof_dir(path),
+                    now - started,
+                )
+                next_log = now + _AOF_PROGRESS_LOG_S
             time.sleep(_AOF_POLL_S)
         logger.warning(
-            "falkordb_lite: AOF rewrite at %s did not complete within %.0fs; "
-            "the graph persists only on clean shutdown until it does",
+            "falkordb_lite: AOF rewrite at %s %s; the graph persists only on "
+            "clean shutdown until it succeeds",
             _aof_dir(path),
-            _AOF_REWRITE_TIMEOUT_S,
+            reason,
         )
     except Exception as exc:  # noqa: BLE001 - degrade, never block startup
         logger.warning(
@@ -577,6 +629,27 @@ def _ensure_lite_durability(db: Any, path: str) -> None:
             _aof_dir(path),
             exc,
         )
+
+
+def _rewrite_bytes_written(path: str) -> int:
+    """Bytes the rewrite child has written to its temp files so far.
+
+    Only ``temp-rewriteaof-*``: writes made meanwhile land in the incremental
+    AOF, and counting them would keep a stalled rewrite looking busy.
+    """
+    total = 0
+    for directory in (os.path.dirname(path) or ".", _aof_dir(path)):
+        try:
+            entries = list(os.scandir(directory))
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name.startswith("temp-rewriteaof-"):
+                try:
+                    total += entry.stat().st_size
+                except OSError:
+                    continue  # renamed as the rewrite finished
+    return total
 
 
 def _stop_lite_query_log(db: Any) -> None:
