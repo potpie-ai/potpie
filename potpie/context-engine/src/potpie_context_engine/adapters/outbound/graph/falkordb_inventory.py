@@ -16,6 +16,7 @@ from potpie_context_engine.core.record_identity import (
 )
 
 
+from .falkordb_connection import prefetch
 from .falkordb_journal import _read
 
 
@@ -62,12 +63,18 @@ _TOUCHED_ENTITIES = (
 )
 
 
+def touched_entities_request(plan, *, pot_id):
+    """The read :func:`touched_entities` makes, or None when it makes none."""
+    keys = sorted({item.entity_key for item in plan.entity_upserts})
+    return (_TOUCHED_ENTITIES, {"pot": pot_id, "keys": keys}) if keys else None
+
+
 def touched_entities(graph, pipe, plan, *, pot_id):
     """Raw before-images of the entities a batch upserts, and nothing else."""
-    keys = sorted({item.entity_key for item in plan.entity_upserts})
-    if not keys:
+    request = touched_entities_request(plan, pot_id=pot_id)
+    if request is None:
         return []
-    rows = _read(graph, pipe, _TOUCHED_ENTITIES, {"pot": pot_id, "keys": keys})
+    rows = _read(graph, pipe, *request)
     names = ("locator", "key", "labels", "props")
     return [
         inventory_record(dict(zip(names, values)), pot_id=pot_id, kind="entity")
@@ -135,12 +142,36 @@ _CLAIM_OWNERS = (
 )
 
 
-# No label, so no index serves this: it scans every node in the graph, across
-# all pots, inside the WATCH bracket. It runs only for batches that create a
-# key, and is the one write-path check whose cost grows with the graph.
+# No label, so no index serves this: it scans every node in the graph. It runs
+# only when the node counts below show the graph holds a node writes cannot see.
 _KEY_OWNERS = (
     "MATCH (e) WHERE e.group_id = $pot AND e.entity_key IN $keys RETURN count(e)"
 )
+# Counts FalkorDB answers from its matrices without visiting a node: every
+# node, then the nodes under each label a write creates. When the labeled ones
+# add up to every node, no node lacks its label and the scan above has nothing
+# to find. (A node carrying two of these labels would hide one unlabeled node;
+# no write creates one.)
+_NODE_COUNTS = (
+    "MATCH (n) RETURN count(n)",
+    "MATCH (n:Entity) RETURN count(n)",
+    "MATCH (n:PotpieRevision) RETURN count(n)",
+    "MATCH (n:PotpieMutationReceipt) RETURN count(n)",
+)
+
+
+def unlabeled_key_requests(plan):
+    """The counts :func:`_refuse_unlabeled_keys` reads for a batch."""
+    return [(query, {}) for query in _NODE_COUNTS] if plan.entity_upserts else []
+
+
+def _every_node_is_labeled(graph, pipe):
+    prefetch(pipe, [(query, {}) for query in _NODE_COUNTS])
+    total, *labeled = (
+        rows[0][0] if (rows := _read(graph, pipe, query, {})) else 0
+        for query in _NODE_COUNTS
+    )
+    return total == sum(labeled)
 
 
 def _refuse_unlabeled_keys(graph, pipe, plan, staged, *, pot_id):
@@ -150,13 +181,17 @@ def _refuse_unlabeled_keys(graph, pipe, plan, staged, *, pot_id):
     node for that key. Only keys the Entity read did not find are looked up.
     """
     keys = sorted({item.entity_key for item in plan.entity_upserts} - staged.keys())
-    if keys and _read(graph, pipe, _KEY_OWNERS, {"pot": pot_id, "keys": keys})[0][0]:
+    if not keys or _every_node_is_labeled(graph, pipe):
+        return
+    if _read(graph, pipe, _KEY_OWNERS, {"pot": pot_id, "keys": keys})[0][0]:
         raise ValueError(
             "invalid stored entity: existing entity is missing its Entity label"
         )
 
 
 # The same ownership check by range index, cheap enough for every new entity.
+# One attribute per query: FalkorDB 6 scans instead of using a range index
+# when a filter ORs two attributes.
 _INDEXED_OWNERS = tuple(
     f"MATCH {pattern} WHERE {var}.{name} IN $ids AND {var}.group_id = $pot "
     f"RETURN count({var})"
@@ -184,6 +219,7 @@ def _refuse_owned_identities(graph, pipe, plan, staged, *, pot_id):
     if not supplied:
         return
     params = {"pot": pot_id, "ids": supplied}
+    prefetch(pipe, [(query, params) for query in (_ENTITY_OWNERS, _CLAIM_OWNERS)])
     for query in (_ENTITY_OWNERS, _CLAIM_OWNERS):
         if _read(graph, pipe, query, params)[0][0]:
             raise ValueError("physical identity is shared by multiple records")
@@ -206,6 +242,7 @@ def _refuse_indexed_owners(graph, pipe, plan, new_keys, *, pot_id):
     if not ids:
         return
     params = {"pot": pot_id, "ids": ids}
+    prefetch(pipe, [(query, params) for query in _INDEXED_OWNERS])
     for query in _INDEXED_OWNERS:
         if _read(graph, pipe, query, params)[0][0]:
             raise ValueError("physical identity is shared by multiple records")

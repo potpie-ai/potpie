@@ -56,6 +56,9 @@ stays near 520 ms down to two and rises to 718 ms at one.
 """
 IMPORT_GAP_SECONDS = 0.25
 """How long after one document is imported the next is still expected."""
+#: How often a read may re-probe a store that failed. The drain probes on
+#: every pass, so this only bounds recovery where no drain is running.
+HEALTH_RETRY_SECONDS = 30.0
 pack_vector = sync.pack_vector
 logger = logging.getLogger(__name__)
 
@@ -176,6 +179,8 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
     still leaves work forgets the mark and scans again, which finds vectors
     written behind it by anything else.
     """
+    _unacknowledged: set[str] = field(default_factory=set, init=False, repr=False)
+    """Upload attempts whose failure could not be recorded; the drain retries."""
 
     _priority: _ImportPriority = field(
         default_factory=_ImportPriority, init=False, repr=False
@@ -249,15 +254,17 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
         conn = self._try_connect()
         if conn is None:
             return self._open_error or "index database unavailable"
-        if refresh or self._health_checked == float("-inf"):
+        age = time.monotonic() - self._health_checked
+        if refresh or (self._health_checked == float("-inf") and self._health_error):
+            # The drain, and the first check ever, wait for the answer.
             self._lock.acquire()
         else:
             # A search must not queue behind an import or the drain to learn
-            # what it already knows. A fresh answer is reused as is; a stale
-            # one is refreshed only when no writer holds the index, and the
-            # writers refresh it themselves.
-            age = time.monotonic() - self._health_checked
-            if age < (1 if self._health_error else 2):
+            # what it already knows. Outside the drain, a healthy store is not
+            # probed again: a failed query marks it unhealthy, and only then
+            # may a read retry, rate-limited and only when no writer holds the
+            # index.
+            if self._health_error is None or age < HEALTH_RETRY_SECONDS:
                 return self._health_error
             if not self._lock.acquire(blocking=False):
                 return self._health_error
@@ -268,33 +275,29 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                 )
             # Search already holds a SQLite snapshot; never open a nested write
             # transaction or repeat a health probe inside that snapshot.
-            age = time.monotonic() - self._health_checked
-            if conn.in_transaction or (
-                not refresh and age < (1 if self._health_error else 2)
-            ):
+            if conn.in_transaction:
                 return self._health_error
+            collection = self.collection
             try:
-
-                def before_create() -> None:
-                    # Commit before remote creation: a lost response or process
-                    # crash must leave a durable republish obligation.
-                    with sync.write_transaction(conn):
-                        conn.execute(
-                            "UPDATE qdrant_points SET synced=0 "
-                            "WHERE collection=? AND synced=1",
-                            (self.collection,),
-                        )
-
-                self._client().ensure_collection(
-                    self.collection, dimensions, on_missing=before_create
-                )
-                self._health_error = None
-                self._health_checked = time.monotonic()
-            except (QdrantError, sqlite3.Error) as exc:
-                return self._failed(QdrantError(str(exc)))
-            return self._health_error
+                client = self._client()
+            except QdrantError as exc:
+                return self._failed(exc)
         finally:
             self._lock.release()
+
+        def before_create() -> None:
+            with self._lock, sync.write_transaction(conn):
+                sync.mark_collection_created(conn, collection)
+
+        try:
+            client.ensure_collection(collection, dimensions, on_missing=before_create)
+        except (QdrantError, sqlite3.Error) as exc:
+            with self._lock:
+                return self._failed(QdrantError(str(exc)))
+        with self._lock:
+            self._health_error = None
+            self._health_checked = time.monotonic()
+            return None
 
     def capabilities(self) -> IndexCapabilities:
         vectors = self._vector_error() is None
@@ -340,10 +343,7 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             try:
                 conn.execute("PRAGMA busy_timeout=0")
                 with sync.write_transaction(conn):
-                    conn.executemany(
-                        "UPDATE qdrant_deletes SET completed=0 WHERE point_id=?",
-                        [(point_id,) for point_id in stale],
-                    )
+                    sync.rearm_deletes(conn, stale)
                 self._stale_point_ids.difference_update(stale)
             except sqlite3.Error as exc:
                 logger.debug("resource stale-point cleanup deferred: %s", exc)
@@ -663,14 +663,15 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             error = None
             if conn is not None and budget > 0:
                 try:
-                    with self._lock:
-                        processed += sync.delete_pending(
-                            conn,
-                            self._client(),
-                            destination=self.destination,
-                            pot_id=pot_id,
-                            size=budget,
-                        )
+                    self._reconcile_unacknowledged(conn)
+                    processed += sync.delete_pending(
+                        conn,
+                        self._client(),
+                        destination=self.destination,
+                        pot_id=pot_id,
+                        size=budget,
+                        lock=self._lock,
+                    )
                 except QdrantError as exc:
                     error = self._failed(exc)
             remaining = self.pending_count(pot_id=pot_id)
@@ -688,14 +689,15 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
             try:
                 # Each category has a finite budget, so deletion/migration cannot
                 # starve embedding or make a pass run indefinitely.
-                with self._lock:
-                    processed += sync.delete_pending(
-                        conn,
-                        self._client(),
-                        destination=self.destination,
-                        pot_id=pot_id,
-                        size=budget,
-                    )
+                self._reconcile_unacknowledged(conn)
+                processed += sync.delete_pending(
+                    conn,
+                    self._client(),
+                    destination=self.destination,
+                    pot_id=pot_id,
+                    size=budget,
+                    lock=self._lock,
+                )
                 attempted = after_id = 0
                 while attempted < budget:
                     batch = self._drain_batch(
@@ -752,7 +754,11 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
     def _publish_pending(
         self, conn: sqlite3.Connection, *, pot_id: str | None, budget: int
     ) -> int:
-        """Give embedded windows their points and send up to ``budget`` of them."""
+        """Give embedded windows their points and send up to ``budget`` of them.
+
+        Only the bookkeeping holds the index lock; the upload itself does not,
+        so searches and imports never wait on Qdrant.
+        """
         name, dimensions = self._embedder_identity()
         mark = (self.collection, pot_id)
         published = 0
@@ -769,16 +775,18 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
                     size=size,
                     after_id=self._prepared.get(mark, 0),
                 )
-                count = sync.publish(
-                    conn,
-                    self._client(),
-                    collection=self.collection,
-                    namespace=self._namespace,
-                    model=name,
-                    dimensions=dimensions,
-                    pot_id=pot_id,
-                    size=size,
-                )
+            count = sync.publish(
+                conn,
+                self._client(),
+                collection=self.collection,
+                namespace=self._namespace,
+                model=name,
+                dimensions=dimensions,
+                pot_id=pot_id,
+                size=size,
+                lock=self._lock,
+                unacknowledged=self._unacknowledged,
+            )
             if not count:
                 break
             published += count
@@ -794,6 +802,14 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
         for mark, window_id in self._prepared.items():
             if window_id >= first_window_id:
                 self._prepared[mark] = first_window_id - 1
+
+    def _reconcile_unacknowledged(self, conn: sqlite3.Connection) -> None:
+        if not self._unacknowledged:
+            return
+        try:
+            sync.reconcile_attempts(conn, self._unacknowledged, lock=self._lock)
+        except sqlite3.Error as exc:
+            raise QdrantError(f"upload record still unavailable: {exc}") from exc
 
     def _compact(self, processed: int, remaining: int, error: str | None) -> None:
         """Compact the vector store once a pass's writes have settled.
@@ -840,8 +856,11 @@ class QdrantHybridResourceIndex(SqliteFtsResourceIndex):
         """
         if self._try_connect() is None:
             return 0, 0
+        # An unrecorded upload outcome is outstanding work until the drain
+        # records it.
+        unrecorded = len(self._unacknowledged)
         with self._read_snapshot() as reader:
-            deletes = sync.pending_delete_count(
+            deletes = unrecorded + sync.pending_delete_count(
                 reader, destination=self.destination, pot_id=pot_id
             )
             if self.embedder is None:

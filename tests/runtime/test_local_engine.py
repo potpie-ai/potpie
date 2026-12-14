@@ -2,6 +2,7 @@ from __future__ import annotations
 
 # ruff: noqa: S101 - pytest unit tests use assertions intentionally.
 
+import logging
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -116,6 +117,32 @@ async def test_local_client_executes_typed_search_against_bound_context() -> Non
     assert request.query == "typed boundary"
     assert request.include == ("raw_graph",)
     assert request.max_items == 3
+    assert (await manager.shutdown()) == Success(None)
+
+
+@pytest.mark.anyio
+async def test_an_engine_failure_log_names_its_operation_and_request(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.ERROR, logger="potpie.runtime.local_engine")
+    selected = PotInfo(pot_id="pot-1", name="selected", active=True)
+    services = _services(_Pots([selected], selected))
+    services.agent_context.search.side_effect = RuntimeError("index went away")
+    manager = build_local_resource_manager(services)
+    client = LocalEngineClient(
+        selector=ContextSelector(kind="explicit", value="selected"),
+        authentication={"kind": "local_cli"},
+        resource_manager=manager,
+        coordinator=OperationCoordinator(),
+        request_id_factory=lambda: "request-9",
+    )
+
+    outcome = await client.search(SearchRequest(query="retries"))
+
+    assert isinstance(outcome, Failure)
+    (logged,) = [r.getMessage() for r in caplog.records]
+    assert "search (request request-9)" in logged
+    assert "RuntimeError: index went away" in logged
     assert (await manager.shutdown()) == Success(None)
 
 
