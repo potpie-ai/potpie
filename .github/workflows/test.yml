@@ -131,8 +131,10 @@ jobs:
     uses: ./.github/workflows/build_potpie_parsing.yml
     with:
       targets: ${{ needs.changes.outputs.targets }}
-      # No PR job installs the Intel macOS wheel; main and releases still build it.
-      skip-intel-macos: ${{ github.event_name == 'pull_request' }}
+      # No test job installs the Intel macOS wheel, so only the nightly run
+      # and releases build it.
+      skip-intel-macos: ${{ github.event_name != 'schedule' }}
+      use-cache: true
 
   artifact-smoke:
     name: Artifact smoke (${{ matrix.target }}, Python ${{ matrix.python }}, ${{ matrix.profile }})
@@ -387,7 +389,10 @@ jobs:
           cache-suffix: test-parsing
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: potpie/parsing
       - uses: actions/download-artifact@v4
         with:
           name: dist-parsing-linux-x86_64
@@ -461,6 +466,8 @@ jobs:
         python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12"]' || '["3.12", "3.13", "3.14"]') }}
     steps:
       - uses: actions/checkout@v4
+      - name: Trust the container workspace
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.10.7"
