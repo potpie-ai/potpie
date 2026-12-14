@@ -80,16 +80,18 @@ because the ledgers recognize the old events. To rebuild, operators:
    you skip one.
 
    After step 6, submit the ones you still need again with the same `pot_id`.
-   A `raw_episode` row with `source_system` `context_engine_raw` came through
-   `POST /api/v1/context/ingest`, and its `payload` holds the `name`,
+   Raw episodes sent to `POST /api/v1/context/ingest` are stored with
+   `ingestion_kind` `raw_episode` and `source_system` `context_engine_raw`,
+   but `/events/reconcile` accepts both values from its caller, so they do not
+   prove which endpoint a row came through. Replay a row through `/ingest`
+   only when you know it was sent there and its `payload` holds the `name`,
    `episode_body`, `source_description`, and `reference_time` that endpoint
    takes; send its `idempotency_key` too. That endpoint takes no event ID, so
    a replayed raw episode gets a new one, and lookups by the old ID return
-   404. Every other row, including a `raw_episode` row with another
-   `source_system`, maps field for field onto
+   404. Every other row maps field for field onto
    `POST /api/v1/context/events/reconcile`, `ingestion_kind`, `provider`,
-   and `provider_host` included; send its `id` as `event_id` so callers that kept
-   the ID can still look the event up. That endpoint records every replayed
+   and `provider_host` included; send its `id` as `event_id` so callers that
+   kept the ID can still look the event up. That endpoint records every replayed
    row with `source_channel` `http` and no actor, so the original channel and
    `actor_*` columns survive only in your export. Skip rows that a connected
    source will deliver again.
