@@ -1882,7 +1882,15 @@ def graph_bulk_apply(
         # engine call and is rewritten after every chunk, including one the
         # daemon failed on.
         _write_bulk_manifest(manifest, run)
-        quoted_pot = shlex.quote(pot_id)
+        # Suggested commands run later without `--host`, so they name the host
+        # whenever a bare pot ID would reach a different one.
+        origin = current_origin()
+        pot_ref = (
+            qualify(origin, pot_id)
+            if MANAGED in (origin, persisted_origin())
+            else pot_id
+        )
+        quoted_pot = shlex.quote(pot_ref)
 
         for chunk in chunks:
             index = int(chunk["index"])
@@ -2057,7 +2065,7 @@ def graph_bulk_apply(
             ctx,
             run,
             human=_bulk_human(run),
-            recommended_next_action=_bulk_next_action(run),
+            recommended_next_action=_bulk_next_action(run, pot_ref=pot_ref),
         )
         if not ok:
             raise typer.Exit(code=EXIT_VALIDATION)
@@ -3315,7 +3323,7 @@ def _bulk_run_status(
     return "validated" if dry_run else "committed"
 
 
-def _bulk_next_action(run: Mapping[str, Any]) -> str | None:
+def _bulk_next_action(run: Mapping[str, Any], *, pot_ref: str) -> str | None:
     if run.get("ok"):
         if run.get("dry_run"):
             return "Rerun without --dry-run to commit the proposed chunks."
@@ -3323,7 +3331,7 @@ def _bulk_next_action(run: Mapping[str, Any]) -> str | None:
     issues = [i for i in run.get("issues") or () if isinstance(i, Mapping)]
     if issues and all(i.get("code") == "verification_unavailable" for i in issues):
         # Every chunk succeeded; only the read-only status check failed.
-        pot = shlex.quote(str(run.get("pot_id") or ""))
+        pot = shlex.quote(pot_ref)
         if run.get("dry_run"):
             return (
                 "All chunks validated and nothing was committed. Once the daemon "

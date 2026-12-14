@@ -459,9 +459,25 @@ def test_concurrent_closes_produce_exactly_one_winner(tmp_path) -> None:
     added = workbench.inbox_add(pot_id=POT, summary="Contended close")
     assert added.item is not None
     barrier = threading.Barrier(4)
+    store = workbench.inbox_store
+    first_read = threading.local()
+
+    class _ReadTogether:
+        # Every worker reads the pending item before any of them writes, so
+        # only an atomic swap keeps the losers from overwriting the winner.
+        def __getattr__(self, name):
+            return getattr(store, name)
+
+        def get(self, **kwargs):
+            item = store.get(**kwargs)
+            if not getattr(first_read, "done", False):
+                first_read.done = True
+                barrier.wait(timeout=5)
+            return item
+
+    workbench.inbox_store = _ReadTogether()
 
     def close(actor: str):
-        barrier.wait(timeout=5)
         return workbench.inbox_close(
             pot_id=POT,
             item_id=added.item.item_id,
@@ -474,6 +490,9 @@ def test_concurrent_closes_produce_exactly_one_winner(tmp_path) -> None:
 
     winners = [result for result in results if result.ok]
     assert len(winners) == 1
+    for loser in (result for result in results if not result.ok):
+        assert loser.detail == "inbox item changed while it was being closed"
+        assert "graph inbox show" in (loser.recommended_next_action or "")
     stored = LocalJsonGraphInboxStore(home=tmp_path).get(
         pot_id=POT,
         item_id=added.item.item_id,

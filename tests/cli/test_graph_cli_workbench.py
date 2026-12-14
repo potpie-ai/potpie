@@ -466,6 +466,28 @@ def test_graph_bulk_apply_records_a_failed_verify_status_in_the_manifest(
     assert "graph status --pot p" in next_action
 
 
+def test_graph_bulk_recovery_commands_name_a_managed_host(
+    tmp_path, monkeypatch
+) -> None:
+    # Suggested commands run later without --host; a bare pot ID would send
+    # them to the local host instead of the managed one this run used.
+    monkeypatch.setattr(graph, "current_origin", lambda: "managed")
+    _common.set_json(True)
+    graph_service = _Graph()
+
+    def unavailable(pot_id):
+        raise ConnectionError("daemon went away")
+
+    graph_service.data_plane_status = unavailable
+    workbench = BulkRecorder(proposal=_proposal(), commit_result=_commit_result())
+    _common.set_runtime(_Host(graph_service, graph_workbench=workbench))
+
+    result, _manifest = _run_bulk(tmp_path, "--verify")
+
+    next_action = json.loads(result.output)["recommended_next_action"]
+    assert "graph status --pot managed:p" in next_action
+
+
 def test_graph_bulk_dry_run_with_failed_verify_does_not_claim_commits(
     tmp_path,
 ) -> None:
