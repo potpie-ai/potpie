@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       skip-intel-macos:
-        description: Skip the macos-x86_64 wheel. Pull requests set this; main and releases build all six.
+        description: Skip the macos-x86_64 wheel. Test runs set this except the nightly run; releases build all six.
         type: boolean
         default: false
       targets:

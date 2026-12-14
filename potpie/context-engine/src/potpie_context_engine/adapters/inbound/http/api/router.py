@@ -39,6 +39,9 @@ def _check_graph(container: Any) -> tuple[bool, str | None]:
             return False, "context graph disabled"
         if container.backend is None:
             return False, "no graph backend"
+        readiness = container.backend.mutation.readiness("__readiness_probe__")
+        if not readiness.ready:
+            return False, readiness.detail
         container.backend.analytics.counts("__readiness_probe__")
         return True, None
     except Exception as exc:  # noqa: BLE001
