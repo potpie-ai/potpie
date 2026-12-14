@@ -285,6 +285,30 @@ def test_fact_query_falls_back_to_lexical_when_embedder_fails() -> None:
     assert rows[0].properties["semantic_similarity"] > 0
 
 
+def test_short_page_text_matches_break_ties_on_the_claim_key() -> None:
+    graph = _props_graph(
+        *[
+            {
+                "group_id": "p1",
+                "name": "X",
+                "subject_key": key,
+                "object_key": "o",
+                "claim_key": f"claim:{key}",
+                "fact": "connection pool exhausted",
+            }
+            for key in ("z", "a")
+        ]
+    )
+    store = FalkorDBClaimQueryStore(settings=object(), graph=graph)  # type: ignore[arg-type]
+    rows = store._text_matches(
+        ClaimQueryFilter(pot_id="p1", fact_query="connection pool"),
+        datetime.now(timezone.utc),
+        1,
+        [],
+    )
+    assert [row.claim_key for row in rows] == ["claim:a"]
+
+
 def test_limit_truncates() -> None:
     graph = _props_graph(
         *[

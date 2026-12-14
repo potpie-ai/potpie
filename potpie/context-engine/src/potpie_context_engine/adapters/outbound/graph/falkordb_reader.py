@@ -49,6 +49,7 @@ from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import 
     FIND_CLAIMS_CYPHER,
     allowed_params,
     claim_matches_post_filter,
+    claim_tie_key,
     embedding_score,
     row_from_record,
     stamp_scored_rows,
@@ -359,11 +360,12 @@ class FalkorDBClaimQueryStore:
             for _, row in self._fetch(filter_, query_time=query_time, limit=None)
             if (row.record_id or row.claim_key) not in seen
         )
+        # Ties break on the claim key, not on the backend's scan order.
         matches = stamp_scored_rows(
-            heapq.nlargest(
+            heapq.nsmallest(
                 slots,
                 (pair for pair in scored if pair[0] > 0),
-                key=lambda pair: pair[0],
+                key=lambda pair: (-pair[0], claim_tie_key(pair[1])),
             )
         )
         annotate(text_matches=len(matches))

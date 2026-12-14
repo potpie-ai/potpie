@@ -2076,3 +2076,19 @@ def test_query_ties_between_keyless_claims_break_on_their_triple() -> None:
         ClaimQueryFilter(pot_id="pot-1", fact_query="postgres ledger", limit=1)
     )
     assert [row.subject_key for row in rows] == ["decision:a"]
+
+
+def test_query_ties_tell_apart_keyless_triples_that_join_to_the_same_text() -> None:
+    store = InMemoryClaimQueryStore()
+    for subject, obj in (("entity:a:b", "c"), ("entity:a", "b:c")):
+        row = _row(
+            predicate="DECIDED",
+            subject_key=subject,
+            object_key=obj,
+            fact="use postgres for ledger storage",
+        )
+        store.add(replace(row, claim_key=None))
+    rows = store.find_claims(
+        ClaimQueryFilter(pot_id="pot-1", fact_query="postgres ledger", limit=1)
+    )
+    assert [row.subject_key for row in rows] == ["entity:a"]
