@@ -3342,34 +3342,76 @@ def _bulk_next_action(run: Mapping[str, Any], *, pot_ref: str) -> str | None:
             "All chunks committed; do not rerun them. Once the daemon is ready, "
             f"check the graph with 'potpie --json graph status --pot {pot}'."
         )
-    for chunk in run.get("chunks") or ():
-        if isinstance(chunk, Mapping) and chunk.get("outcome_unknown"):
-            return (
-                f"Chunk {chunk.get('index')} may already be applied: check with "
-                f"'{chunk.get('history_command')}' before rerunning with --start-chunk."
+    return _bulk_recovery_advice(run, pot_ref=pot_ref)
+
+
+def _bulk_recovery_advice(run: Mapping[str, Any], *, pot_ref: str) -> str:
+    """Advice built from every chunk's outcome, so nothing applied is rerun.
+
+    With --continue-on-error, chunks after a failure can still commit, so the
+    first failure alone does not say where a resume is safe.
+    """
+    chunks = [
+        chunk
+        for chunk in run.get("chunks") or ()
+        if isinstance(chunk, Mapping) and chunk.get("status") != "skipped"
+    ]
+    pot = shlex.quote(pot_ref)
+    parts: list[str] = []
+    committed: list[int] = []
+    not_applied: list[int] = []
+    for chunk in chunks:
+        index = int(chunk.get("index") or 0)
+        commit = chunk.get("commit")
+        if chunk.get("outcome_unknown"):
+            parts.append(
+                f"Chunk {index} may already be applied: check with "
+                f"'{chunk.get('history_command')}' before retrying it."
             )
-    for chunk in run.get("chunks") or ():
-        commit = chunk.get("commit") if isinstance(chunk, Mapping) else None
-        verification = (
-            commit.get("verification") if isinstance(commit, Mapping) else None
-        )
-        if commit and commit.get("ok") and verification and not verification.get("ok"):
-            # The chunk is applied; rerunning it would write it again. Retry
-            # the check through the saved plan instead.
-            retry = verification.get("recommended_next_action")
-            check = f" Recheck it with '{retry}'." if retry else ""
-            resume = ""
-            index = int(chunk.get("index") or 0)
-            if index < int(run.get("chunks_total") or 0):
-                resume = f" Resume the rest with --start-chunk {index + 1}."
-            return (
-                f"Chunk {index} committed but did not verify; do not rerun it."
-                f"{check}{resume}"
+        elif isinstance(commit, Mapping) and commit.get("ok"):
+            committed.append(index)
+            verification = commit.get("verification")
+            if isinstance(verification, Mapping) and not verification.get("ok"):
+                # Applied already; only its check can be repeated, through
+                # the saved plan.
+                plan = shlex.quote(str(chunk.get("plan_id") or ""))
+                advice = verification.get("recommended_next_action")
+                parts.append(
+                    f"Chunk {index} committed but did not verify; do not rerun it."
+                    + (f" {advice}" if advice and " --verify" not in advice else "")
+                    + f" Recheck it with 'potpie --json graph commit {plan} "
+                    f"--verify --pot {pot}'."
+                )
+        elif chunk.get("status") == "review_required":
+            not_applied.append(index)
+            parts.append(
+                f"Chunk {index} needs approval: review its plan, then rerun it "
+                "with --approved-by when policy allows."
             )
-    for issue in run.get("issues") or ():
-        if isinstance(issue, Mapping) and issue.get("code") == "approval_required":
-            return "Review the chunk plan, then rerun with --approved-by when policy allows."
-    return "Inspect the failed chunk, fix the mutation input, and rerun with --start-chunk if earlier chunks succeeded."
+        else:
+            not_applied.append(index)
+    if not_applied:
+        first = min(not_applied)
+        listed = ", ".join(str(i) for i in not_applied)
+        if any(i > first for i in committed):
+            parts.append(
+                f"Chunks {listed} did not apply, and later chunks already "
+                f"committed: --start-chunk {first} proposes those again, so use it "
+                "only with the run's --idempotency-key, which reuses their plans."
+            )
+        else:
+            parts.append(
+                f"Chunks {listed} did not apply: fix their input and rerun with "
+                f"--start-chunk {first}."
+            )
+    else:
+        last = max((int(chunk.get("index") or 0) for chunk in chunks), default=0)
+        if last and last < int(run.get("chunks_total") or 0):
+            parts.append(f"Resume the rest with --start-chunk {last + 1}.")
+    return " ".join(parts) or (
+        "Inspect the failed chunk, fix the mutation input, and rerun with "
+        "--start-chunk if earlier chunks succeeded."
+    )
 
 
 def _bulk_human(run: Mapping[str, Any]) -> str:

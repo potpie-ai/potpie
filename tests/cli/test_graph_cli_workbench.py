@@ -655,6 +655,50 @@ def test_graph_bulk_verify_reports_content_loss_separately_from_committed_count(
     assert all(call[3] is True for call in workbench.commit_calls)
 
 
+class _FirstChunkFailsVerification(BulkRecorder):
+    def verify_commit(self, plan_id, *, pot_id):
+        self.verify_calls.append((plan_id, pot_id))
+        if len(self.verify_calls) == 1:
+            return GraphIngestionVerificationResult(
+                ok=False,
+                status="degraded",
+                plan_id=plan_id,
+                pot_id=pot_id,
+                detail="content readback differs from the committed plan",
+                recommended_next_action=(
+                    "Inspect content_readback and graph history before proposing "
+                    "a correction."
+                ),
+            )
+        return GraphIngestionVerificationResult(
+            ok=True, status="ok", plan_id=plan_id, pot_id=pot_id
+        )
+
+
+def test_graph_bulk_advice_never_resumes_into_committed_chunks(tmp_path) -> None:
+    # With --continue-on-error, chunk 2 commits after chunk 1 fails to verify.
+    # Advising --start-chunk 2 would propose chunk 2 a second time.
+    _common.set_json(True)
+    workbench = _FirstChunkFailsVerification(
+        proposal=_proposal(), commit_result=_commit_result()
+    )
+    _common.set_runtime(_Host(_Graph(), graph_workbench=workbench))
+
+    result, manifest = _run_bulk(tmp_path, "--verify", "--continue-on-error")
+
+    assert result.exit_code == 1, result.output
+    assert manifest["chunks_committed"] == 2
+    next_action = json.loads(result.output)["recommended_next_action"]
+    assert "--start-chunk" not in next_action
+    assert "Chunk 1 committed but did not verify; do not rerun it." in next_action
+    # The engine's prose stays prose; the runnable retry is its own command.
+    assert "Inspect content_readback and graph history" in next_action
+    assert (
+        "Recheck it with 'potpie --json graph commit mutation-plan:test "
+        "--verify --pot p'"
+    ) in next_action
+
+
 class HistoryRecorder:
     def __init__(self, *, history_result):
         self.history_result = history_result
