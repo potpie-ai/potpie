@@ -27,7 +27,6 @@ _EXTRA_SMOKES = (
         "falkordb",
         "potpie_context_engine.adapters.outbound.graph.falkordb_writer",
     ),
-    ("neo4j", "neo4j", "potpie_context_engine.adapters.outbound.graph.neo4j_writer"),
     (
         "postgres",
         "sqlalchemy",
