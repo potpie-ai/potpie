@@ -127,6 +127,13 @@ def build_backend(
         )
     if name in _STUB_PROFILES:
         return StubGraphBackend(name)
+    if name == "neo4j":
+        raise ValueError(
+            "The neo4j graph backend was removed. Set GRAPH_DB_BACKEND and "
+            "CONTEXT_ENGINE_BACKEND to a supported profile "
+            f"({', '.join(KNOWN_PROFILES)}) and rebuild the graph as "
+            "spec/decisions/ADR-0013-remove-neo4j-graph-backend.md describes."
+        )
     raise ValueError(
         f"Unknown graph backend profile '{profile}'. "
         f"Known profiles: {', '.join(KNOWN_PROFILES)}."
