@@ -107,24 +107,35 @@ flowchart TB
 
    1. Unset `GRAPH_DB_BACKEND=neo4j`, or set a supported profile.
    2. Keep the same `DATABASE_URL` (or `POSTGRES_URL`), so the reset reaches the
-      existing ledgers.
+      existing ledgers. Context records written through
+      `POST /api/v1/context/record` live only in the graph, with no event row,
+      so neither the reset nor re-ingesting brings them back, and the server no
+      longer reads the old Neo4j graph. Copy any you still need out of Neo4j
+      before you switch, and record them again after step 6.
    3. Stop new ingestion for each pot, let its queued events and in-flight
       batches finish, and keep ingestion stopped until step 5 passes. A batch
       still running after the reset writes to the reset graph with no ledger
-      event. Then export the pot's raw episodes. The reset deletes every event
-      row for the pot, finished or queued, even when the graph reset then fails,
-      and re-ingesting sources cannot restore a raw episode body:
+      event. Then export the events you submitted yourself. The reset deletes
+      every event row for the pot, finished or queued, even when the graph reset
+      then fails. Re-ingesting restores events from connected sources, but not
+      raw episodes or events you posted to `/events/reconcile`:
 
       ```sql
-      SELECT payload, idempotency_key FROM context_events
-      WHERE pot_id = '<pot-id>' AND ingestion_kind = 'raw_episode'
+      SELECT ingestion_kind, source_system, event_type, action, source_id,
+             source_event_id, repo_name, occurred_at, payload, idempotency_key
+      FROM context_events
+      WHERE pot_id = '<pot-id>'
+        AND ingestion_kind IN ('raw_episode', 'agent_reconciliation')
       ORDER BY received_at;
       ```
 
-      Each `payload` holds the `name`, `episode_body`, `source_description`, and
-      `reference_time` that `POST /api/v1/context/ingest` takes. Submit the ones
-      you still need again, with the same `pot_id` and `idempotency_key`, after
-      step 6.
+      After step 6, submit the ones you still need again with the same `pot_id`.
+      A `raw_episode` row's `payload` holds the `name`, `episode_body`,
+      `source_description`, and `reference_time` that
+      `POST /api/v1/context/ingest` takes; send its `idempotency_key` too. An
+      `agent_reconciliation` row maps field for field onto
+      `POST /api/v1/context/events/reconcile`. Skip rows that a connected source
+      will deliver again.
    4. Reset each pot through `POST /api/v1/context/reset` without `skip_ledger`.
       The reset policy needs an actor-scoped pot resolver; a standalone server
       allows it only with `CONTEXT_ENGINE_ALLOW_NO_AUTH=1`. Set that only for the
@@ -137,13 +148,17 @@ flowchart TB
         ledgers still hold the old events. Fix the database URL and repeat step 4.
       - HTTP 502 with `journal_capture_active` deleted nothing. Repeat step 4 once
         the pot's graph journal capture has ended.
-      - Any other HTTP 502 means the graph reset failed after the ledgers were
-        already cleared. Repeat step 4 until it returns 200; the ledger deletes
-        then find nothing left to remove.
+      - Any other HTTP 502 means the graph reset failed. If the server has a
+        database, the ledgers were already cleared; repeat step 4 until it
+        returns 200, and the ledger deletes then find nothing left to remove.
+        Without a database the ledgers were not touched, so fix the database URL
+        before repeating step 4.
    6. Restart ingestion and re-ingest each pot's sources. A backfill lists only
       items updated in the last 365 days, at most 300 per list. To rebuild older
       history, raise `CONTEXT_ENGINE_BACKFILL_WINDOW_DAYS` (`0` means all
-      history) and `CONTEXT_ENGINE_BACKFILL_MAX_ITEMS` for the re-ingest.
+      history) and `CONTEXT_ENGINE_BACKFILL_MAX_ITEMS` for the re-ingest. A
+      GitHub `one_shot_ingest` event also lists only its `count` items per kind,
+      50 by default, so set `count` in its payload as high as the ceiling.
 
 Both roots run the same domain/application code over a swappable `GraphBackend`;
 they differ only in wiring and default storage.
