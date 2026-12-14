@@ -67,7 +67,7 @@ try:
 except OSError:
     pass
 loaded = [name for name in {heavy!r} if name in sys.modules]
-sys.stderr.write({marker!r} + ",".join(loaded))
+sys.stderr.write({marker!r} + ",".join(loaded) + "\\n")
 raise SystemExit(code)
 """
 
@@ -142,10 +142,13 @@ def _wait(process: subprocess.Popen[str]) -> Run:
         process.kill()
         process.communicate()
         raise
-    stderr, _, loaded = raw_stderr.rpartition(_MARKER)
+    # The marker line is the child script's. What the interpreter writes after
+    # it, while it shuts down, is the command's stderr too.
+    before, _, marked = raw_stderr.rpartition(_MARKER)
+    loaded, _, after = marked.partition("\n")
     return Run(
         stdout=stdout or "",
-        stderr=stderr,
+        stderr=before + after,
         code=process.returncode,
         loaded=tuple(name for name in loaded.split(",") if name),
     )
@@ -733,11 +736,73 @@ def test_a_result_that_cannot_be_written_is_still_recorded_as_succeeded(
         } == {counted_as}
     if kind == "full disk" and "--json" in argv:
         # The full CLI reports the failure on stdout again and dies of that
-        # with a traceback. The fast path reports nothing more.
+        # with a traceback. The fast path adds nothing to what the interpreter
+        # says when it exits with the answer still unwritten.
         assert "Traceback" not in ended[FAST][0]
+        assert ended[FAST][0]
+        assert ended[FULL][0].endswith(ended[FAST][0])
         assert ended[FAST][1:] == ended[FULL][1:]
     else:
         assert ended[FAST] == ended[FULL]
+
+
+#: Ctrl+C arriving while the output failure is reported as a crash.
+_INTERRUPT_DURING_THE_CRASH_REPORT = """
+import potpie.cli.telemetry.sentry_runtime as sentry_runtime
+def interrupted(*arguments, **options):
+    raise KeyboardInterrupt
+sentry_runtime.capture_unexpected_cli_error = interrupted
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pipes and devices")
+@pytest.mark.parametrize(
+    ("kind", "argv"),
+    [
+        pytest.param(
+            "closed pipe", ["--json", "search", "retry policy"], id="closed pipe"
+        ),
+        pytest.param(
+            "full disk", ["search", "retry policy"], marks=_FULL_DISK, id="full disk"
+        ),
+    ],
+)
+def test_an_unwritten_result_is_counted_when_its_crash_report_is_interrupted(
+    kind: str, argv: list[str], home: Path
+) -> None:
+    ended = {}
+    spooled = {}
+    with scripted_daemon(home, lambda _request: success(_envelope(2))) as daemon:
+        for module in (FAST, FULL):
+            with _unwritable(kind) as stdout:
+                run = _wait(
+                    _start(
+                        module,
+                        argv,
+                        home,
+                        prelude=_INTERRUPT_DURING_THE_CRASH_REPORT,
+                        stdout=stdout,
+                        **_TELEMETRY,
+                    )
+                )
+            spooled[module] = _take_spool(home)
+            ended[module] = (run.stderr, run.code, _recorded(spooled[module]))
+        sent = len(daemon.operations("search"))
+
+    assert sent == 2
+    for module in (FAST, FULL):
+        assert ended[module][1] != 0
+        names = [
+            record["event"]["event"] if record["kind"] == "analytics" else "metric"
+            for record in spooled[module]
+        ]
+        assert names.count("cli_usage_command_succeeded") == 1
+        assert {
+            record["attributes"]["result"]
+            for record in spooled[module]
+            if record["kind"] != "analytics"
+        } == {"unexpected"}
+    assert ended[FAST] == ended[FULL]
 
 
 def _operations(daemon: ScriptedDaemon) -> tuple[dict[str, Any], dict[str, Any]]:

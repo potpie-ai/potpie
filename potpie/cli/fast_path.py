@@ -534,10 +534,16 @@ def _record_telemetry(
     from potpie.cli.telemetry.sentry_runtime import capture_unexpected_cli_error
 
     code = "unexpected_cli_error"
-    capture_unexpected_cli_error(output_error, error_code=code, error_kind="unexpected")
-    record_cli_contract_metrics(
-        started_at=started_at, result="unexpected", error_code=code
-    )
+    try:
+        capture_unexpected_cli_error(
+            output_error, error_code=code, error_kind="unexpected"
+        )
+    finally:
+        # Counted even when Ctrl+C stops the report, as the command boundary
+        # of the full CLI counts it.
+        record_cli_contract_metrics(
+            started_at=started_at, result="unexpected", error_code=code
+        )
 
 
 def _bind_telemetry(

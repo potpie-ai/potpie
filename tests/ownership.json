@@ -1336,7 +1336,8 @@
         "test_a_command_interrupted_while_the_daemon_answers_ends_as_the_full_cli_ends_it",
         "test_a_command_interrupted_before_it_has_its_result_is_recorded_as_cancelled",
         "test_a_command_interrupted_after_it_has_its_result_is_recorded_as_succeeded",
-        "test_a_result_that_cannot_be_written_is_still_recorded_as_succeeded"
+        "test_a_result_that_cannot_be_written_is_still_recorded_as_succeeded",
+        "test_an_unwritten_result_is_counted_when_its_crash_report_is_interrupted"
       ]
     },
     {
