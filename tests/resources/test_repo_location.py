@@ -15,3 +15,10 @@ def test_normalize_repo_ref_keeps_port_without_credentials() -> None:
         normalize_repo_ref("https://user:token@git.example.com:8443/acme/repo.git")
         == "git.example.com:8443/acme/repo"
     )
+
+
+def test_normalize_repo_ref_strips_git_suffix_before_trailing_slash() -> None:
+    assert (
+        normalize_repo_ref("https://github.com/potpie-ai/potpie.git/")
+        == "github.com/potpie-ai/potpie"
+    )
