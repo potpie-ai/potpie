@@ -332,8 +332,13 @@ def recover_interrupted_replace(destination: Path) -> None:
     while backups and not (destination.exists() or destination.is_symlink()):
         try:
             os.replace(backups.pop(), destination)
-        except FileNotFoundError:
-            continue
+        except OSError as exc:
+            # An overwrite that installed its export meanwhile wins; a backup
+            # another run consumed leaves the next one to try.
+            if destination.exists() or destination.is_symlink():
+                break
+            if not isinstance(exc, FileNotFoundError):
+                raise
     if not (destination.exists() or destination.is_symlink()):
         return
     for backup in backups:
@@ -342,7 +347,9 @@ def recover_interrupted_replace(destination: Path) -> None:
                 shutil.rmtree(backup)
             else:
                 backup.unlink(missing_ok=True)
-        except FileNotFoundError:
+        except OSError:
+            # Best effort: a stale backup must not block a usable export,
+            # for example on a read-only mount.
             continue
 
 

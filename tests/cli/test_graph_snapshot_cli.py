@@ -267,6 +267,26 @@ def test_overwriting_a_json_export_never_leaves_the_path_empty(
     assert sorted(p.name for p in tmp_path.iterdir()) == ["backup.json"]
 
 
+def test_a_backup_that_cannot_be_deleted_does_not_block_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from potpie.cli import snapshot_io
+
+    destination = tmp_path / "backup"
+    write_snapshot(str(destination), _payload())
+    (tmp_path / ".backup.backup-0123456789ab").mkdir()
+
+    def read_only(path, *args, **kwargs):
+        raise PermissionError(13, "Read-only file system", str(path))
+
+    # chmod does not stop root, so stand in for a read-only mount.
+    monkeypatch.setattr(snapshot_io.shutil, "rmtree", read_only)
+
+    payload, path = read_snapshot(str(destination))
+
+    assert (payload, path) == (_payload(), destination)
+
+
 def test_an_overwrite_deletes_backups_left_beside_an_export(tmp_path: Path) -> None:
     destination = tmp_path / "backup"
     write_snapshot(str(destination), _payload())
