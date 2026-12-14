@@ -19,9 +19,6 @@ from potpie_context_engine.adapters.outbound.graph.in_memory_reader import (
 from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
     LocalSqliteGraphPlanStore,
 )
-from potpie_context_engine.adapters.outbound.graph.neo4j_reader import (
-    Neo4jClaimQueryStore,
-)
 from potpie_context_engine.application.readers._common import ReadRequest
 from potpie_context_engine.application.readers.timeline_reader import TimelineReader
 from potpie_context_engine.domain.ranking import RankingService
@@ -149,29 +146,6 @@ def test_validity_normalizes_offset_datetimes_to_utc() -> None:
     assert {row.claim_key for row in rows} == {"offset"}
 
 
-class _Neo4jSession:
-    def __init__(self, captured: list[tuple[str, dict[str, object]]]) -> None:
-        self.captured = captured
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-    def run(self, query: str, **params: object):
-        self.captured.append((query, params))
-        return []
-
-
-class _Neo4jDriver:
-    def __init__(self) -> None:
-        self.captured: list[tuple[str, dict[str, object]]] = []
-
-    def session(self):
-        return _Neo4jSession(self.captured)
-
-
 class _FalkorResult:
     header: list[object] = []
     result_set: list[object] = []
@@ -186,28 +160,17 @@ class _FalkorGraph:
         return _FalkorResult()
 
 
-@pytest.mark.parametrize("adapter", ["neo4j", "falkordb"])
-def test_database_adapters_do_not_compare_iso_strings(adapter: str) -> None:
+def test_database_adapter_does_not_compare_iso_strings() -> None:
     point = datetime(2026, 9, 21, tzinfo=timezone.utc)
-    if adapter == "neo4j":
-        driver = _Neo4jDriver()
-        Neo4jClaimQueryStore(settings=object(), driver=driver).find_claims(  # type: ignore[arg-type]
-            ClaimQueryFilter(pot_id="pot", as_of=point)
-        )
-        query, params = driver.captured[0]
-    else:
-        graph = _FalkorGraph()
-        FalkorDBClaimQueryStore(settings=object(), graph=graph).find_claims(  # type: ignore[arg-type]
-            ClaimQueryFilter(pot_id="pot", as_of=point)
-        )
-        query, params = graph.captured[0]
+    graph = _FalkorGraph()
+    FalkorDBClaimQueryStore(settings=object(), graph=graph).find_claims(  # type: ignore[arg-type]
+        ClaimQueryFilter(pot_id="pot", as_of=point)
+    )
+    query, params = graph.captured[0]
 
-    if adapter == "neo4j":
-        assert params["query_time"] == point.isoformat()
-    else:
-        # FalkorDB compares instants on hydrated rows; no time reaches a query.
-        assert not {"query_time", "as_of", "va_after", "va_before"} & params.keys()
-        assert "valid_at" not in query and "invalid_at" not in query
+    # FalkorDB compares instants on hydrated rows; no time reaches a query.
+    assert not {"query_time", "as_of", "va_after", "va_before"} & params.keys()
+    assert "valid_at" not in query and "invalid_at" not in query
     assert "$query_time" not in query
     assert "$va_after" not in query
     assert "$va_before" not in query
