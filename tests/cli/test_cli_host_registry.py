@@ -145,6 +145,7 @@ def test_no_check_refuses_an_address_it_could_never_use(home, monkeypatch, url) 
         # Typos that fail an earlier check still hold the secret.
         ("user:secret@your-host.example", "scheme"),
         ("https://user:secret@[::1", "not a URL"),
+        ("https://user:secret@your-host.example\uff0fevil", "not a URL"),
         ("http://your-host.example/?token=secret", "query string"),
     ],
 )

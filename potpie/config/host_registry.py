@@ -387,7 +387,9 @@ def normalize_managed_url(url: str, *, allow_insecure_host: str | None = None) -
     try:
         parts = urlsplit(raw)
     except ValueError as exc:
-        raise ValueError(f"Managed host URL{shown} is not a URL: {exc}.") from exc
+        # The parser's message quotes the address too.
+        detail = "" if hidden else f": {exc}"
+        raise ValueError(f"Managed host URL{shown} is not a URL{detail}.") from exc
     # Potpie authenticates with its own token, and anything after ``?`` or
     # ``#`` would end up in front of the API path.
     if "@" in parts.netloc:
