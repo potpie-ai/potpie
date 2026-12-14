@@ -3348,6 +3348,24 @@ def _bulk_next_action(run: Mapping[str, Any], *, pot_ref: str) -> str | None:
                 f"Chunk {chunk.get('index')} may already be applied: check with "
                 f"'{chunk.get('history_command')}' before rerunning with --start-chunk."
             )
+    for chunk in run.get("chunks") or ():
+        commit = chunk.get("commit") if isinstance(chunk, Mapping) else None
+        verification = (
+            commit.get("verification") if isinstance(commit, Mapping) else None
+        )
+        if commit and commit.get("ok") and verification and not verification.get("ok"):
+            # The chunk is applied; rerunning it would write it again. Retry
+            # the check through the saved plan instead.
+            retry = verification.get("recommended_next_action")
+            check = f" Recheck it with '{retry}'." if retry else ""
+            resume = ""
+            index = int(chunk.get("index") or 0)
+            if index < int(run.get("chunks_total") or 0):
+                resume = f" Resume the rest with --start-chunk {index + 1}."
+            return (
+                f"Chunk {index} committed but did not verify; do not rerun it."
+                f"{check}{resume}"
+            )
     for issue in run.get("issues") or ():
         if isinstance(issue, Mapping) and issue.get("code") == "approval_required":
             return "Review the chunk plan, then rerun with --approved-by when policy allows."

@@ -647,6 +647,10 @@ def test_graph_bulk_verify_reports_content_loss_separately_from_committed_count(
         "mismatches"
     ][0]["properties"] == ["description"]
     assert body["issues"][0]["code"] == "verification_failed"
+    # The chunk is applied, so the advice is not to rerun it.
+    next_action = json.loads(result.output)["recommended_next_action"]
+    assert "Chunk 1 committed but did not verify; do not rerun it." in next_action
+    assert "--start-chunk 2" in next_action
     # Every chunk commit was asked to verify itself.
     assert all(call[3] is True for call in workbench.commit_calls)
 
