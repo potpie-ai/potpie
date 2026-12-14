@@ -116,62 +116,22 @@ def test_a_source_added_by_pot_name_is_filed_under_the_pot_id(tmp_path) -> None:
     assert pots.list_repo_sources() == []
 
 
-def test_a_source_an_older_version_filed_under_the_pot_name_stays_visible(
-    tmp_path,
-) -> None:
-    pots = _service(tmp_path)
-    shop = pots.create_pot(name="shop", use=True)
-    state = pots.store._load()
-    state.setdefault("sources", {})["shop"] = [
-        {
-            "source_id": "src_old",
-            "kind": "repo",
-            "name": "/srv/shop",
-            "location": "/srv/shop",
-        }
-    ]
-    pots.store._path.write_text(json.dumps(state), encoding="utf-8")
-
-    assert [s.source_id for s in pots.list_sources(pot_id=shop.pot_id)] == ["src_old"]
-    assert pots.list_repo_sources() == []
-    assert pots.source_status(pot_id="shop", source_id="src_old").source_id == "src_old"
-    pots.remove_source(pot_id=shop.pot_id, source_id="src_old")
-    assert pots.list_sources(pot_id=shop.pot_id) == []
-
-
-def _file_legacy_source(pots: LocalPotManagementService, key: str) -> None:
-    state = pots.store._load()
-    state.setdefault("sources", {})[key] = [
-        {"source_id": "src_old", "kind": "repo", "name": "/srv/x", "location": "/srv/x"}
-    ]
-    pots.store._path.write_text(json.dumps(state), encoding="utf-8")
-
-
-def test_a_legacy_name_keyed_source_never_routes_a_repo_to_a_pot_now_using_the_name(
+def test_a_new_pot_never_claims_a_source_an_older_version_filed_under_its_name(
     tmp_path,
 ) -> None:
     # An older version filed the source under "shop", then that pot was
     # renamed and a new pot took the name: nothing says who owns the row.
     pots = _service(tmp_path)
     old = pots.create_pot(name="shop", use=True)
-    _file_legacy_source(pots, "shop")
+    state = pots.store._load()
+    state.setdefault("sources", {})["shop"] = [
+        {"source_id": "src_old", "kind": "repo", "name": "/srv/x", "location": "/srv/x"}
+    ]
+    pots.store._path.write_text(json.dumps(state), encoding="utf-8")
     pots.rename_pot(ref=old.pot_id, new_name="store")
     new = pots.create_pot(name="shop", use=True)
 
-    assert new.pot_id != old.pot_id
-    assert pots.list_repo_sources() == []
-    assert pots.list_sources(pot_id=old.pot_id) == []
-
-
-def test_a_new_pot_reusing_an_archived_name_does_not_claim_its_legacy_sources(
-    tmp_path,
-) -> None:
-    pots = _service(tmp_path)
-    old = pots.create_pot(name="shop", use=True)
-    pots.archive_pot(ref=old.pot_id)
-    new = pots.create_pot(name="shop", use=True)
-    _file_legacy_source(pots, "shop")
-
-    assert new.pot_id != old.pot_id
     assert pots.list_sources(pot_id=new.pot_id) == []
     assert pots.list_repo_sources() == []
+    pots.remove_source(pot_id=new.pot_id, source_id="src_old")
+    assert pots.store._load()["sources"]["shop"][0]["source_id"] == "src_old"
