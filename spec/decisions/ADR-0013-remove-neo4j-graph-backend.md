@@ -68,8 +68,10 @@ because the ledgers recognize the old events. To rebuild, operators:
    ```
 
    `source_channel` tells the rows apart: `webhook` rows came from a
-   connected source's webhook and arrive again on re-ingest, and `cli`,
-   `mcp`, and `http` rows were submitted through the API. Rows from any other
+   connected source's webhook, and `cli`, `mcp`, and `http` rows were
+   submitted through the API. Re-ingesting does not replay each `webhook`
+   row; it backfills a bounded set of the source's items (see step 6). Keep
+   the export, and skip a `webhook` row only once the backfill covers it. Rows from any other
    channel came from code calling the engine directly; check `source_system`
    before you skip one.
 
