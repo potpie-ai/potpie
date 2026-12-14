@@ -1730,9 +1730,9 @@ def repo_keys_from_option(repo: str | None) -> tuple[str, ...]:
     The canonical key comes first. A URL that spells out its scheme's default
     port also has the ``host:443/o/r`` key older versions stored.
     """
-    if repo in (None, "", ".", "current"):
-        return _current_repo_keys()
     value = (repo or "").strip()
+    if value in ("", ".", "current"):
+        return _current_repo_keys()
     key = repo_identity_key(value)
     if not key:
         return ()

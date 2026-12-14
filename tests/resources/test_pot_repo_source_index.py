@@ -7,6 +7,7 @@ it once, from one load of its state.
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -113,3 +114,26 @@ def test_a_source_added_by_pot_name_is_filed_under_the_pot_id(tmp_path) -> None:
     assert pots.list_sources(pot_id="shop") == pots.list_sources(pot_id=shop.pot_id)
     pots.remove_source(pot_id="shop", source_id=source.source_id)
     assert pots.list_repo_sources() == []
+
+
+def test_a_source_an_older_version_filed_under_the_pot_name_stays_visible(
+    tmp_path,
+) -> None:
+    pots = _service(tmp_path)
+    shop = pots.create_pot(name="shop", use=True)
+    state = pots.store._load()
+    state.setdefault("sources", {})["shop"] = [
+        {
+            "source_id": "src_old",
+            "kind": "repo",
+            "name": "/srv/shop",
+            "location": "/srv/shop",
+        }
+    ]
+    pots.store._path.write_text(json.dumps(state), encoding="utf-8")
+
+    assert [s.source_id for s in pots.list_sources(pot_id=shop.pot_id)] == ["src_old"]
+    assert [r.pot_id for r in pots.list_repo_sources()] == [shop.pot_id]
+    assert pots.source_status(pot_id="shop", source_id="src_old").source_id == "src_old"
+    pots.remove_source(pot_id=shop.pot_id, source_id="src_old")
+    assert pots.list_sources(pot_id=shop.pot_id) == []

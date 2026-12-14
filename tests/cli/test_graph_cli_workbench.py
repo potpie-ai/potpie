@@ -683,3 +683,32 @@ def test_the_daemon_selector_keeps_the_scheme_when_an_older_spelling_exists(
         "repository",
         "https://github.com:443/acme/shop",
     )
+
+
+@pytest.mark.parametrize("alias", [" current ", " . ", "  "])
+def test_a_padded_current_alias_means_the_current_repo(monkeypatch, alias) -> None:
+    monkeypatch.setattr(
+        _common, "_current_repo_keys", lambda: ("github.com/acme/shop",)
+    )
+
+    assert _common.repo_keys_from_option(alias) == ("github.com/acme/shop",)
+
+
+def test_an_ipv6_origin_keeps_its_brackets_in_the_daemon_selector(monkeypatch) -> None:
+    from pathlib import Path
+
+    from potpie.cli import repo_location
+    from potpie_context_engine.core.repository_identity import normalize_repo_ref
+
+    monkeypatch.setattr(
+        repo_location,
+        "run_git_probe",
+        lambda *_a, **_k: "https://[2001:db8::1]:443/acme/shop.git",
+    )
+
+    locator = repo_location.current_git_remote_locator(Path("."))
+
+    assert locator == "https://[2001:db8::1]:443/acme/shop"
+    assert normalize_repo_ref(locator) == normalize_repo_ref(
+        "https://[2001:db8::1]/acme/shop"
+    )

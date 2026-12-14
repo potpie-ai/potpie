@@ -171,7 +171,11 @@ class LocalPotStore:
             return row
 
     def list_sources(self, *, pot_id: str) -> list[dict[str, Any]]:
-        return self._load().get("sources", {}).get(pot_id, [])
+        state = self._load()
+        sources = state.get("sources", {})
+        return [
+            row for key in _source_keys(state, pot_id) for row in sources.get(key, [])
+        ]
 
     def list_repo_sources(self) -> list[dict[str, Any]]:
         """Repo sources of every live pot, joined to their pot, from one load.
@@ -186,7 +190,11 @@ class LocalPotStore:
         for pot_id, pot in state.get("pots", {}).items():
             if pot.get("archived"):
                 continue
-            for row in sources.get(pot_id, []):
+            for row in (
+                row
+                for key in _source_keys(state, pot_id)
+                for row in sources.get(key, [])
+            ):
                 if row.get("kind") != "repo":
                     continue
                 rows.append(
@@ -201,10 +209,12 @@ class LocalPotStore:
 
     def remove_source(self, *, pot_id: str, source_id: str) -> None:
         with local_json_transaction(self._path, default_factory=_empty_state) as state:
-            rows = state.get("sources", {}).get(pot_id, [])
-            state.setdefault("sources", {})[pot_id] = [
-                r for r in rows if r.get("source_id") != source_id
-            ]
+            sources = state.setdefault("sources", {})
+            for key in _source_keys(state, pot_id):
+                if key in sources:
+                    sources[key] = [
+                        r for r in sources[key] if r.get("source_id") != source_id
+                    ]
 
     # --- repo defaults ------------------------------------------------------
     def repo_default(self, *, repo: str) -> str | None:
@@ -253,6 +263,26 @@ class LocalPotStore:
             if _legacy_key_identity(str(repo)) == str(repo):
                 listed[str(repo)] = str(pot_id)
         return listed
+
+
+def _source_keys(state: dict[str, Any], pot_id: str) -> tuple[str, ...]:
+    """The keys a pot's sources may be filed under in ``state["sources"]``.
+
+    Older versions filed a source added by pot name under that name. A live
+    pot's name is unique among live pots and never another pot's id, so rows
+    under it belong to that pot; an archived pot's name may be reused, so its
+    name-keyed rows are not claimed.
+    """
+    pot = state.get("pots", {}).get(pot_id) or {}
+    name = pot.get("name")
+    if (
+        pot.get("archived")
+        or not name
+        or name == pot_id
+        or name in state.get("pots", {})
+    ):
+        return (pot_id,)
+    return (pot_id, str(name))
 
 
 def _repo_identity_key(value: str) -> str | None:

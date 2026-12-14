@@ -71,7 +71,10 @@ def current_git_remote_locator(cwd: Path) -> str | None:
         return None
     parsed = urlparse(remote.strip())
     path = parsed.path.strip("/").removesuffix(".git")
-    return f"{parsed.scheme.lower()}://{parsed.hostname}:{parsed.port}/{path}"
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"  # IPv6: unbracketed, the port would read as part of it
+    return f"{parsed.scheme.lower()}://{host}:{parsed.port}/{path}"
 
 
 def document_source_ref(source: Path, parsed_sha256: str | None) -> str | None:
