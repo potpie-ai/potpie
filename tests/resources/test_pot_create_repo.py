@@ -79,9 +79,13 @@ class _Host:
 
 
 def test_pot_create_repo_dot_uses_source_add_normalization(monkeypatch) -> None:
-    monkeypatch.setattr(
-        repo_location, "current_git_remote", lambda cwd: "github.com/acme/shop"
-    )
+    lookups: list[object] = []
+
+    def remote(cwd):
+        lookups.append(cwd)
+        return "github.com/acme/shop"
+
+    monkeypatch.setattr(repo_location, "current_git_remote", remote)
     fake_pots = _Pots()
     _common.set_runtime(_Host(pots=fake_pots))
     _common.set_json(True)
@@ -109,6 +113,7 @@ def test_pot_create_repo_dot_uses_source_add_normalization(monkeypatch) -> None:
         }
     ]
     assert fake_pots.repo_defaults == {"github.com/acme/shop": "pot-new"}
+    assert len(lookups) == 1, "the repo location was resolved more than once"
 
 
 def test_pot_create_repo_is_idempotent_when_pot_and_source_exist(monkeypatch) -> None:

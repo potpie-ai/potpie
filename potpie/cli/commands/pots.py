@@ -378,7 +378,11 @@ def pot_create(
     with contract():
         host = get_root_runtime()
         if repo is not None:
-            check_repo_source(host, location=repo, make_default=not no_default)
+            # Resolved once: register_repo_source re-checks the resolved form,
+            # which needs no second git lookup.
+            repo, _ = check_repo_source(
+                host, location=repo, make_default=not no_default
+            )
         pot = pot_directory(runtime=host).create_pot(name=name, use=use)
         # ``create`` reuses a live pot of the same name so ``setup`` can re-run.
         # Saying "created" for a pot that already holds a project's memory reads

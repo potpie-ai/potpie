@@ -88,6 +88,7 @@ def render_timeline_events(
             _timeline_event_bullet_lines(event, item_index=item_index, ctx=ctx)
         )
     lines.extend(_omitted_item_lines(events, limit=limit, noun="events"))
+    lines.extend(_more_events_lines(result))
     return "\n".join(lines)
 
 
@@ -161,6 +162,7 @@ def render_timeline_table(
         row.append(_escape_table_cell(relations_cell))
         lines.append(" | ".join(str(cell) for cell in row))
     lines.extend(_omitted_item_lines(events, limit=limit, noun="events"))
+    lines.extend(_more_events_lines(result))
 
     if ctx.relations == "full":
         seen_activities: set[str] = set()
@@ -453,6 +455,23 @@ def _detail_lines(details: Mapping[str, Any], *, indent: str) -> list[str]:
         else:
             lines.append(f"{indent}{key}: {value}")
     return lines
+
+
+def engine_fetch_was_full(result) -> bool:
+    """Whether the engine returned as many items as the read asked it for.
+
+    Timeline reads ask for more than ``--limit`` and dedupe, so a full fetch
+    means events beyond it may exist that no count here includes.
+    """
+    asked = (getattr(result, "effective_request", None) or {}).get("limit")
+    items = getattr(result, "items", None) or ()
+    return isinstance(asked, int) and asked > 0 and len(items) >= asked
+
+
+def _more_events_lines(result) -> list[str]:
+    if not engine_fetch_was_full(result):
+        return []
+    return ["more_events_may_exist: the read returned as many items as it fetched"]
 
 
 def _omitted_item_lines(

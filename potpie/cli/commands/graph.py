@@ -56,6 +56,7 @@ from potpie.cli.catalog_presenter import render_catalog
 from potpie.cli.snapshot_io import local_path, read_snapshot, write_snapshot
 from potpie.cli.read_presenter import (
     build_presentation_context,
+    engine_fetch_was_full,
     prepare_items,
     render_items_bullets,
     render_items_table,
@@ -3714,6 +3715,7 @@ def _emit_graph_read(
         payload["rows"] = rows
         payload["row_count"] = len(rows)
         payload["omitted_event_count"] = omitted
+        payload["more_events_may_exist"] = engine_fetch_was_full(result)
     else:
         payload = _read_payload(
             result,
@@ -3766,6 +3768,12 @@ def _emit_read(
         if omitted:
             typer.echo(
                 f"! omitted_events={omitted}: rerun with a larger --limit for more",
+                err=True,
+            )
+        if engine_fetch_was_full(result):
+            typer.echo(
+                "! more_events_may_exist: the read returned as many items as it "
+                "fetched",
                 err=True,
             )
         if not rows:
@@ -4085,7 +4093,10 @@ def _read_payload(
     payload["read_shape"] = "events"
     payload["events"] = events
     payload["event_count"] = len(events)
+    # Counts only what --limit cut from this fetch; a full fetch can leave
+    # more behind in the graph, which more_events_may_exist reports.
     payload["omitted_event_count"] = omitted
+    payload["more_events_may_exist"] = engine_fetch_was_full(result)
     payload["freshness"] = _timeline_freshness(events)
     return payload
 
