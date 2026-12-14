@@ -27,9 +27,9 @@ potpie daemon logs --follow
 potpie daemon restart
 ```
 
-`daemon status` exits with `0` only when the daemon is ready and was started by this Potpie version. When the daemon is down, does not answer, or was started by a different version, it exits with `2`. In a script, check `potpie --json daemon status` before calling `potpie daemon start`, because `daemon start` fails if a stale or unresponsive daemon is still running.
+`daemon status` exits with `0` when the daemon is ready and compatible with this CLI's protocol and operation catalog, and `2` otherwise (when the daemon is down, does not answer, or is incompatible). In a script, check `potpie --json daemon status` before calling `potpie daemon start`, because `daemon start` fails if an unresponsive or incompatible daemon is still running.
 
-If a different Potpie version started the daemon, `daemon status` exits with `2` and reports `stale: true` (error code `daemon_incompatible`). Run `potpie daemon restart` to replace that daemon.
+If a different Potpie version started the daemon, `daemon status` reports `stale: true` (exiting `0` if compatible, or `2` with `daemon_incompatible` if not). Run `potpie daemon restart` to replace that daemon. If a live daemon does not answer, `daemon restart` refuses because it cannot read the running backend; run `potpie daemon stop`, or inspect the `pid` from `potpie --json daemon status` and stop the stuck `potpie-daemon` process manually before running `potpie daemon start`.
 
 The daemon writes its log to `logs/potpied.log` in the Potpie home directory (`~/.potpie`). `daemon logs` shows the last 200 lines by default.
 

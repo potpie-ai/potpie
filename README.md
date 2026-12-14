@@ -81,6 +81,8 @@ potpie record --type decision \
   --detail rationale="Agents and people use the same commands"
 ```
 
+On a rerun in a repository that already uses another pot, pass `--pot <your existing pot>` to `potpie setup --yes`, or setup switches the repository's default pot to `default`.
+
 For every command and option, see the [Potpie documentation](https://docs.potpie.ai).
 
 ## Integrations and coding agents

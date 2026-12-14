@@ -86,7 +86,7 @@ In scripts and CI, pass your choices as flags and add `--yes`:
 potpie setup --repo . --agent codex --yes
 ```
 
-With `--yes`, setup asks no questions. It creates a pot named `default`, or the name you pass with `--pot`. It registers the repository from `--repo` and installs skills for the agent from `--agent`. `--agent` accepts `claude`, `codex`, `cursor`, or `opencode`. The default is `claude`. To list the setup steps without running them, add `--dry-run`.
+With `--yes`, setup asks no questions. It creates a pot named `default`, or the name you pass with `--pot`. On a rerun in a repository that already uses another pot, pass `--pot <your existing pot>`, or setup makes `default` active and points the repository's default pot at it. It registers the repository from `--repo` and installs skills for the agent from `--agent`. `--agent` accepts `claude`, `codex`, `cursor`, or `opencode`. The default is `claude`. To list the setup steps without running them, add `--dry-run`.
 
 ## Upgrade
 

@@ -29,6 +29,6 @@ A **host** is the destination for context operations. The **local host** is the 
 
 When you select a managed host, context operations go to that service. The selection does not move a local pot, and it does not install skills on the managed host. Setup, daemon management, skill installation, and integration logins always run on your machine. `potpie --host managed setup` fails. If you made the managed host active with `potpie host use managed`, `potpie setup` runs against your machine instead.
 
-A host-qualified pot reference such as `managed:payments` selects the host and the pot for one command. It does not change the active host. `potpie` looks up an unqualified name such as `payments` on the selected host only. It does not search the other host.
+A host-qualified pot reference such as `managed:payments` selects the host and the pot for one command without changing the active host. `potpie pot use` is the exception: `potpie pot use managed:payments` persists `managed` as the active host, so later unqualified commands target the managed host. `potpie` looks up an unqualified name such as `payments` on the selected host only. It does not search the other host.
 
 Pot names are labels on one host. If two teammates each have a local pot named `payments`, the names match but the data lives on two machines. To work from the same evidence, both people need access to the same pot on the same managed host. See [Use a managed host](/products/potpie/guides/managed-hosts/) for setup.

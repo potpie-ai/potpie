@@ -119,9 +119,13 @@ To also make a read-only API call to each connected provider, add `--verify`:
 potpie auth status --verify
 ```
 
-To check access to a repository or project, use the `repos` or `select`
-commands above for GitLab, GitBucket, or GitHub repositories your account owns.
-For GitHub organization or collaborator repositories, confirm access on GitHub.
+To check access to a named GitLab project, run
+`potpie gitlab select --project group/repo`. For GitBucket,
+`potpie gitbucket repos` returns one page (default 30, maximum 100 via
+`--limit`) and has no `select` command, so an accessible repository past the
+first page can be omitted. For GitHub, `potpie github repos` lists owned
+repositories only; confirm access to organization or collaborator repositories
+on GitHub.
 
 The CLI stores credentials in `~/.config/potpie/`, or in
 `$XDG_CONFIG_HOME/potpie/` when `XDG_CONFIG_HOME` is set. Only your user

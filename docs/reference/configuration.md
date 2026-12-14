@@ -39,7 +39,7 @@ token, secret, password, API key, or credential.
 | `graph.protocols` | `on` or `off` (default). Turns on the optional protocol ontology. |
 | `ledger.binding`, `ledger.org`, `ledger.url` | Event Ledger binding. `potpie ledger use` sets these keys. |
 
-The daemon reads the embedding, document index, and `graph.protocols` keys when it starts. After you change one of them, run `potpie daemon restart`. The `profile`, `backend`, and `home` keys record the choices made at setup. The daemon does not read them. The daemon takes its graph backend from `CONTEXT_ENGINE_BACKEND`, or from the platform default, and `potpie daemon restart` keeps the backend of the running daemon. To change the backend, stop the daemon, set `CONTEXT_ENGINE_BACKEND`, and start the daemon again.
+The daemon reads the embedding, document index, and `graph.protocols` keys when it starts. After you change one of them, run `potpie daemon restart`. The `profile`, `backend`, and `home` keys record the choices made at setup. The daemon does not read them. The daemon takes its graph backend from `CONTEXT_ENGINE_BACKEND` (or the legacy `GRAPH_DB_BACKEND` variable if `CONTEXT_ENGINE_BACKEND` is unset), or from the platform default, and `potpie daemon restart` keeps the backend of the running daemon. To change the backend, stop the daemon, set `CONTEXT_ENGINE_BACKEND`, and start the daemon again.
 
 ## Environment variables
 
