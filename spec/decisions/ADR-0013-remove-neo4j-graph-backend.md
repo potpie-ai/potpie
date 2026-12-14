@@ -41,8 +41,11 @@ reads it. No tool migrates a Neo4j graph. Re-ingesting alone writes nothing,
 because the ledgers recognize the old events. To rebuild, operators:
 
 1. Unset `GRAPH_DB_BACKEND=neo4j` and `CONTEXT_ENGINE_BACKEND=neo4j`, or set
-   a supported profile in both. `CONTEXT_ENGINE_BACKEND` wins when both are
-   set. Stop and start the daemon so it picks up the new backend.
+   the same supported profile in both. The CLI and daemon prefer
+   `CONTEXT_ENGINE_BACKEND`, but the standalone HTTP server reads only
+   `GRAPH_DB_BACKEND`, so different values send the reset and the daemon to
+   different graphs. Stop and start the daemon and the standalone server; a
+   running server keeps the backend it started with.
 2. Keep the same `DATABASE_URL` (or `POSTGRES_URL`), so the reset reaches the
    existing ledgers. Context records written through
    `POST /api/v1/context/record` live only in the graph, with no event row,
@@ -78,12 +81,15 @@ because the ledgers recognize the old events. To rebuild, operators:
    After step 6, submit the ones you still need again with the same `pot_id`.
    A `raw_episode` row's `payload` holds the `name`, `episode_body`,
    `source_description`, and `reference_time` that
-   `POST /api/v1/context/ingest` takes; send its `idempotency_key` too. A
-   row of any other kind maps field for field onto
-   `POST /api/v1/context/events/reconcile`, `ingestion_kind`, `provider`, and
-   `provider_host` included; send its `id` as `event_id` so callers that kept
-   the ID can still look the event up. Skip rows that a connected source will
-   deliver again.
+   `POST /api/v1/context/ingest` takes; send its `idempotency_key` too. That
+   endpoint takes no event ID, so a replayed raw episode gets a new one, and
+   lookups by the old ID return 404. A row of any other kind maps field for
+   field onto `POST /api/v1/context/events/reconcile`, `ingestion_kind`,
+   `provider`, and `provider_host` included; send its `id` as `event_id` so
+   callers that kept the ID can still look the event up. That endpoint records
+   every replayed row with `source_channel` `http` and the calling actor, so
+   the original channel and actor survive only in your export. Skip rows that
+   a connected source will deliver again.
 4. Reset each pot through `POST /api/v1/context/reset` without `skip_ledger`.
    The reset policy needs an actor-scoped pot resolver; a standalone server
    allows it only with `CONTEXT_ENGINE_ALLOW_NO_AUTH=1`. Set that only for the
