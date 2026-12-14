@@ -747,8 +747,57 @@ def test_graph_bulk_advice_does_not_resume_past_an_unknown_commit(
     ]
     next_action = json.loads(result.output)["recommended_next_action"]
     assert "Chunk 2 may already be applied" in next_action
-    assert "use it only with the run's --idempotency-key" in next_action
-    assert "rerun with --start-chunk 1" not in next_action
+    # The test payload carries an idempotency key, so chunk 2 reuses its plan.
+    assert "only with the same input and --idempotency-key" in next_action
+    assert "fix their input and rerun" not in next_action
+
+
+def test_graph_bulk_advice_refuses_resume_past_an_unkeyed_unknown_commit(
+    tmp_path, monkeypatch
+) -> None:
+    # Without a key, a resumed chunk 2 would get a new plan and write again.
+    from potpie.cli import commit_recovery
+
+    def lost_response(*_args, history_command, **_kwargs):
+        raise _common.EngineClientError(
+            SimpleNamespace(
+                code="transport_failed",
+                message="response lost",
+                category="protocol_transport",
+                details={"outcome_unknown": True},
+                recommended_next_action=history_command,
+            )
+        )
+
+    monkeypatch.setattr(commit_recovery, "commit_with_recovery", lost_response)
+    _common.set_json(True)
+    workbench = _FirstProposalRejected(
+        proposal=_proposal(), commit_result=_commit_result()
+    )
+    _common.set_runtime(_Host(_Graph(), graph_workbench=workbench))
+    payload = _bulk_mutation_payload(2)
+    payload.pop("idempotency_key", None)
+    payload_file = tmp_path / "bulk.json"
+    payload_file.write_text(json.dumps(payload), encoding="utf-8")
+
+    result = CliRunner().invoke(
+        graph.graph_app,
+        [
+            "bulk",
+            "apply",
+            "--file",
+            str(payload_file),
+            "--chunk-size",
+            "1",
+            "--continue-on-error",
+        ],
+    )
+
+    assert result.exit_code == 1, result.output
+    assert workbench.propose_calls[1][0].get("idempotency_key") is None
+    next_action = json.loads(result.output)["recommended_next_action"]
+    assert "Do not rerun with --start-chunk 1" in next_action
+    assert "Retry chunks 1 on their own" in next_action
 
 
 class HistoryRecorder:

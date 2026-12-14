@@ -3360,6 +3360,10 @@ def _bulk_recovery_advice(run: Mapping[str, Any], *, pot_ref: str) -> str:
     parts: list[str] = []
     committed: list[int] = []
     not_applied: list[int] = []
+    keyed = {
+        int(chunk.get("index") or 0): bool(chunk.get("idempotency_key"))
+        for chunk in chunks
+    }
     for chunk in chunks:
         index = int(chunk.get("index") or 0)
         commit = chunk.get("commit")
@@ -3395,11 +3399,22 @@ def _bulk_recovery_advice(run: Mapping[str, Any], *, pot_ref: str) -> str:
     if not_applied:
         first = min(not_applied)
         listed = ", ".join(str(i) for i in not_applied)
-        if any(i > first for i in committed):
+        later = [i for i in committed if i > first]
+        unkeyed = [i for i in later if not keyed.get(i)]
+        if unkeyed:
+            # Without its original key, a resumed chunk gets a new plan and
+            # its operations are written a second time.
             parts.append(
-                f"Chunks {listed} did not apply, and later chunks committed or "
-                f"may have: --start-chunk {first} proposes those again, so use it "
-                "only with the run's --idempotency-key, which reuses their plans."
+                f"Do not rerun with --start-chunk {first}: chunks "
+                f"{', '.join(str(i) for i in unkeyed)} committed or may have and "
+                f"have no idempotency key, so they would be written again. Retry "
+                f"chunks {listed} on their own instead."
+            )
+        elif later:
+            parts.append(
+                f"Chunks {listed} did not apply. Rerun with --start-chunk {first} "
+                "only with the same input and --idempotency-key, so the chunks "
+                "that committed after them reuse their plans."
             )
         else:
             parts.append(
