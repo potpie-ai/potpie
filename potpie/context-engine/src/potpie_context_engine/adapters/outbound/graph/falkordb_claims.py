@@ -11,7 +11,7 @@ from potpie_context_engine.core.claim_codec import claim_properties
 from potpie_context_engine.core.claim_lifecycle import ClaimLifecycleConflict
 
 from .cypher import (
-    _coerce_props_for_neo4j,
+    _coerce_props,
     _embedding_props,
     claim_embedding_card,
     embed_claim_cards,
@@ -206,7 +206,7 @@ def _encode_writes(plan, params, provenance, embedder, original, rows, embedding
                 "record_id": identity,
                 "source": row.subject_key,
                 "target": row.object_key,
-                "props": _coerce_props_for_neo4j(props),
+                "props": _coerce_props(props),
             }
         )
     return writes, counts

@@ -25,7 +25,7 @@ def hard_reset_pot(
 ) -> dict[str, Any]:
     """Clear Postgres pipeline rows first, then reset the graph and resources.
 
-    Reconciliation / ingestion ledger rows are removed **before** Neo4j so async
+    Reconciliation / ingestion ledger rows are removed **before** the graph so async
     workers still holding ``event_id`` see ``unknown_event`` and cannot re-apply
     episodes after the graph was cleared. Resource bytes are purged **after**
     the graph succeeds so a failed graph reset cannot leave claims pointing at
