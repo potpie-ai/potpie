@@ -1122,6 +1122,7 @@
       "execution": "functional",
       "tests": [
         "test_propose_commit_and_history_share_the_persisted_plan",
+        "test_graph_writes_from_subdirectory_use_repo_pot",
         "test_bulk_chunks_persist_their_plans_and_only_apply_when_requested",
         "test_inbox_claim_and_apply_persist_the_same_item",
         "test_inbox_terminal_transitions_persist_the_actor_and_reason"
@@ -1862,6 +1863,7 @@
       "tests": [
         "test_the_extension_onboarding_sequence",
         "test_engine_commands_reach_the_managed_host",
+        "test_managed_graph_commands_use_host_repo_selection",
         "test_a_reader_reads_but_cannot_write",
         "test_a_pot_without_a_grant_does_not_exist",
         "test_a_refused_key_is_an_authentication_failure",

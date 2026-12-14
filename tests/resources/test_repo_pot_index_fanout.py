@@ -150,20 +150,19 @@ def test_the_fallback_walk_skips_archived_pots(in_shop_repo) -> None:
     assert service.source_calls == ["p2"]
 
 
-def test_index_keeps_path_matching_client_side(monkeypatch, tmp_path) -> None:
-    """A repo registered by parent path still matches a nested working tree.
-
-    Whether a path contains the cwd is a client-side fact; pushing the match
-    into the pot service would have lost it.
-    """
+@pytest.mark.parametrize("inside", [True, False], ids=["inside-source", "above-source"])
+def test_index_keeps_path_matching_client_side(monkeypatch, tmp_path, inside) -> None:
+    """A registered path covers its contents, not the surrounding workspace."""
     workdir = tmp_path / "repo" / "packages" / "api"
     workdir.mkdir(parents=True)
-    monkeypatch.chdir(workdir)
+    monkeypatch.chdir(workdir if inside else tmp_path)
     monkeypatch.setattr(_common, "_current_git_remote", lambda cwd: None)
-    pots = [_Pot("p1", "monorepo")]
-    service = _Pots(pots, {"p1": [_Source(str(tmp_path / "repo"))]}, active=None)
+    active = _Pot("p2", "active", True)
+    pots = [_Pot("p1", "monorepo"), active]
+    service = _Pots(pots, {"p1": [_Source(str(tmp_path / "repo"))]}, active=active)
 
-    assert _common.resolve_pot_scope(_Host(service)) == ("p1", "linked_repo")
+    expected = ("p1", "linked_repo") if inside else ("p2", "active_pot")
+    assert _common.resolve_pot_scope(_Host(service)) == expected
     assert service.index_calls == 1
 
 
