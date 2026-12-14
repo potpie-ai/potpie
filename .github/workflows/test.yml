@@ -131,8 +131,9 @@ jobs:
     uses: ./.github/workflows/build_potpie_parsing.yml
     with:
       targets: ${{ needs.changes.outputs.targets }}
-      # No test job installs the Intel macOS wheel; releases still build it.
-      skip-intel-macos: true
+      # No test job installs the Intel macOS wheel, so only the nightly run
+      # and releases build it.
+      skip-intel-macos: ${{ github.event_name != 'schedule' }}
       use-cache: true
 
   artifact-smoke:
