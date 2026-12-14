@@ -9,11 +9,13 @@ class ContextEngineSettingsPort(Protocol):
 
     # -- Graph backend selection -------------------------------------------
     # Concrete defaults (not ``...``) so existing implementers keep working
-    # without change: anything that doesn't override these reports the
-    # default ``falkordb`` backend.
+    # without change.
     def graph_db_backend(self) -> str:
-        """Which graph backend to use: ``falkordb`` (default), ``ladybug``, etc."""
-        return "falkordb"
+        """Which graph backend to use, such as ``falkordb`` or ``ladybug``.
+
+        Empty means the platform default the ingestion server picks.
+        """
+        return ""
 
     def falkordb_url(self) -> str | None:
         """Redis-protocol URL for FalkorDB server/container mode."""
