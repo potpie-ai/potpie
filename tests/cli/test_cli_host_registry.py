@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import traceback
 from typing import Any
 
 import pytest
@@ -132,6 +133,31 @@ def test_no_check_refuses_an_address_it_could_never_use(home, monkeypatch, url) 
     assert json.loads(result.output)["code"] == "validation_error"
     assert hosts.managed_endpoint() is None
     assert not (home / "cli_hosts.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("url", "part"),
+    [
+        ("https://user:secret@your-host.example", "password"),
+        ("https://secret@your-host.example:8090/graph", "password"),
+        ("https://your-host.example/graph?token=secret", "query string"),
+        ("https://your-host.example/graph?", "query string"),
+        ("https://your-host.example#secret", "fragment"),
+        # Typos that fail an earlier check still hold the secret.
+        ("user:secret@your-host.example", "scheme"),
+        ("https://user:secret@[::1", "not a URL"),
+        ("https://user:secret@your-host.example\uff0fevil", "not a URL"),
+        ("https://user:secret/foo@your-host.example", "port"),
+        ("http://your-host.example/?token=secret", "query string"),
+    ],
+)
+def test_a_managed_url_carries_no_credentials_query_or_fragment(url, part) -> None:
+    """Potpie sends its own token, and its API path is appended to the URL."""
+    with pytest.raises(ValueError, match=part) as refused:
+        hosts.normalize_managed_url(url)
+    # A secret typed into the address is never printed back, not even in a
+    # traceback of the chained exceptions.
+    assert "secret" not in "".join(traceback.format_exception(refused.value))
 
 
 def test_a_successful_set_stores_the_pair_with_credential_permissions(
