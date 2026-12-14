@@ -327,11 +327,15 @@ def recover_interrupted_replace(destination: Path) -> None:
         except FileNotFoundError:
             continue  # Another run consumed it while we listed.
     backups = [path for _, path in sorted(found)]
-    if backups and not (destination.exists() or destination.is_symlink()):
+    # Restore the newest backup still present; one another run consumed
+    # first leaves the next newest to try.
+    while backups and not (destination.exists() or destination.is_symlink()):
         try:
             os.replace(backups.pop(), destination)
         except FileNotFoundError:
-            pass  # Another run restored it first.
+            continue
+    if not (destination.exists() or destination.is_symlink()):
+        return
     for backup in backups:
         try:
             if backup.is_dir() and not backup.is_symlink():
