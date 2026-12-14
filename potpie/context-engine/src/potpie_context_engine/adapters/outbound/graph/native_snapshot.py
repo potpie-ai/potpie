@@ -92,7 +92,7 @@ def _export_native_times(properties: Mapping[str, Any]) -> dict[str, Any]:
         if isinstance(value, datetime):
             exported[key] = value.isoformat()
         elif callable(getattr(value, "to_native", None)):
-            # Neo4j temporal values provide their exact ISO representation.
+            # Driver temporal values provide their exact ISO representation.
             native = value.to_native()
             if isinstance(native, datetime):
                 exported[key] = value.iso_format()

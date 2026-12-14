@@ -8,10 +8,28 @@ from pathlib import Path
 from potpie_context_engine.domain.ports.settings import ContextEngineSettingsPort
 
 
+_NEO4J_URL_VARS = (
+    "CONTEXT_ENGINE_NEO4J_URI",
+    "CONTEXT_ENGINE_NEO4J_URL",
+    "NEO4J_URI",
+    "NEO4J_URL",
+)
+
+
 def context_engine_graph_db_backend() -> str:
     v = (os.getenv("GRAPH_DB_BACKEND") or "").strip().lower()
     if v:
         return v
+    # A deployment that ran on the old Neo4j default would otherwise start on
+    # an empty local graph without noticing.
+    leftover = [name for name in _NEO4J_URL_VARS if (os.getenv(name) or "").strip()]
+    if leftover:
+        raise ValueError(
+            f"{leftover[0]} is set but GRAPH_DB_BACKEND is not. Potpie no longer "
+            "supports Neo4j. Rebuild the graph as "
+            "spec/decisions/ADR-0013-remove-neo4j-graph-backend.md describes, "
+            "then set GRAPH_DB_BACKEND and remove the Neo4j settings."
+        )
     # FalkorDB publishes no Windows or Intel macOS graph module.
     intel_mac = sys.platform == "darwin" and platform.machine() == "x86_64"
     return "ladybug" if sys.platform == "win32" or intel_mac else "falkordb"
