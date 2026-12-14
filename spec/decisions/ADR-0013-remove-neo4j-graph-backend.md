@@ -90,11 +90,12 @@ because the ledgers recognize the old events. To rebuild, operators:
    a replayed raw episode gets a new one, and lookups by the old ID return
    404. Every other row maps field for field onto
    `POST /api/v1/context/events/reconcile`, `ingestion_kind`, `provider`,
-   and `provider_host` included; send its `id` as `event_id` so callers that
-   kept the ID can still look the event up. That endpoint records every replayed
-   row with `source_channel` `http` and no actor, so the original channel and
-   `actor_*` columns survive only in your export. Skip rows that a connected
-   source will deliver again.
+   and `provider_host` included, except `idempotency_key`: that endpoint does
+   not accept it and checks duplicates by `source_id`. Send the row's `id` as
+   `event_id` so callers that kept the ID can still look the event up. That
+   endpoint records every replayed row with `source_channel` `http` and no
+   actor, so the original channel and `actor_*` columns survive only in your
+   export. Skip rows that a connected source will deliver again.
 4. Reset each pot through `POST /api/v1/context/reset` without `skip_ledger`.
    The reset policy needs an actor-scoped pot resolver; a standalone server
    allows it only with `CONTEXT_ENGINE_ALLOW_NO_AUTH=1`. Set that only for the
