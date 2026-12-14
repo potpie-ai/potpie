@@ -256,8 +256,14 @@ class _ClaimQueryPortBridge:
         labels = self._bridge.call("entity_labels", pot_id=pot_id, entity_keys=keys)
         if allowed is None:
             return labels
-        visible = self.entity_properties_many(pot_id=pot_id, entity_keys=keys)
-        return {key: value for key, value in labels.items() if visible.get(key)}
+        # Judge the stored properties: an entity with none records no source,
+        # which the visibility rule shows, as ``entity_keys`` does.
+        found = self._raw_properties_many(pot_id=pot_id, entity_keys=keys, extra={})
+        return {
+            key: value
+            for key, value in labels.items()
+            if not is_hidden(found.get(key), allowed)
+        }
 
     async def entity_labels_async(self, *, pot_id: str, entity_keys: Any) -> Any:
         keys = tuple(entity_keys)
@@ -273,7 +279,10 @@ class _ClaimQueryPortBridge:
             return labels
         out = {}
         for key, value in labels.items():
-            if await self.entity_properties_async(pot_id=pot_id, entity_key=key):
+            props = await self._bridge.call_async(
+                "entity_properties", pot_id=pot_id, entity_key=key
+            )
+            if not is_hidden(props, allowed):
                 out[key] = value
         return out
 

@@ -4040,11 +4040,19 @@ def _shrink_neighborhood_batch(bounded: dict[str, Any], *, size) -> None:
                 rows.append({**row, "properties": kept})
             hit[key] = rows
         hit["omitted_field_count"] = hit.get("omitted_field_count", 0) + omitted
+    shrunk: list[dict[str, Any]] = []
     while size(bounded) > _GRAPH_BODY_BUDGET_BYTES:
         candidates = [hit for hit in hits if hit["relations"]]
         if not candidates:
             break
         hit = max(candidates, key=size)
+        if not any(hit is seen for seen in shrunk):
+            # Totals describe the hit before any trimming, so keep the ones
+            # the per-hit bounder set and record them for hits it skipped.
+            shrunk.append(hit)
+            hit.setdefault("total_relation_count", len(hit["relations"]))
+            if "nodes" in hit:
+                hit.setdefault("total_node_count", len(hit["nodes"]))
         hit["relations"] = hit["relations"][:-1]
         if hit.get("edges"):
             hit["edges"] = hit["edges"][:-1]
@@ -4056,6 +4064,10 @@ def _shrink_neighborhood_batch(bounded: dict[str, Any], *, size) -> None:
         hit["omitted_relation_count"] = hit.get("omitted_relation_count", 0) + 1
         hit["relation_count"] = len(hit["relations"])
         hit["truncated"] = True
+    for hit in shrunk:
+        if "nodes" in hit:
+            hit["node_count"] = len(hit["nodes"])
+            hit["omitted_node_count"] = hit["total_node_count"] - len(hit["nodes"])
     bounded["relation_count"] = sum(hit["relation_count"] for hit in hits)
     bounded["omitted_relation_count"] = sum(
         hit.get("omitted_relation_count", 0) for hit in hits
@@ -5470,12 +5482,30 @@ def _bound_stats_payload(payload: dict[str, Any]) -> dict[str, Any]:
     coverage = (bounded.get("metrics") or {}).get("coverage")
     if isinstance(coverage, dict) and "metrics.coverage.uncovered" in omitted:
         # The page now ends earlier, so the next page starts earlier too.
-        next_offset = coverage["uncovered_offset"] + len(coverage["uncovered"])
-        coverage["next_uncovered_offset"] = next_offset
-        bounded["recommended_next_action"] = (
-            f"Rerun with --uncovered-offset {next_offset} for the next page of "
-            "uncovered entities."
-        )
+        offset = coverage["uncovered_offset"]
+        next_offset = offset + len(coverage["uncovered"])
+        skipped = ""
+        if not coverage["uncovered"]:
+            # Not even the first entry fits. Repeating this offset would
+            # return the same empty page, so step past the oversized entry.
+            coverage["oversized_uncovered_offsets"] = [offset]
+            next_offset = offset + 1
+            skipped = (
+                f"The uncovered entity at offset {offset} is larger than the "
+                "output budget and was left out. "
+            )
+        if next_offset < int(coverage.get("uncovered_count") or 0):
+            coverage["next_uncovered_offset"] = next_offset
+            bounded["recommended_next_action"] = (
+                f"{skipped}Rerun with --uncovered-offset {next_offset} for the "
+                "next page of uncovered entities."
+            )
+        else:
+            coverage["next_uncovered_offset"] = None
+            if skipped:
+                bounded["recommended_next_action"] = skipped.strip()
+            else:
+                bounded.pop("recommended_next_action", None)
     bounded["omitted_counts"] = omitted
     bounded["output_budget_bytes"] = DEFAULT_OUTPUT_BUDGET_BYTES
     bounded["truncated"] = True

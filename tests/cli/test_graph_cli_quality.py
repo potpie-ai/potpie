@@ -146,3 +146,31 @@ def test_graph_stats_budget_trims_lists_and_keeps_totals() -> None:
     assert coverage["next_uncovered_offset"] == kept
     assert f"--uncovered-offset {kept}" in bounded["recommended_next_action"]
     assert bounded["omitted_counts"]["metrics.coverage.uncovered"] == 200 - kept
+
+
+def test_graph_stats_budget_steps_past_an_entry_too_large_to_show() -> None:
+    oversized = "e:" + "x" * (graph._GRAPH_BODY_BUDGET_BYTES + 100)
+    payload = {
+        "ok": True,
+        "report": "connectivity",
+        "cohort": {"size": 3},
+        "metrics": {
+            "coverage": {
+                "covered": 0,
+                "total": 3,
+                "uncovered_count": 3,
+                "uncovered_offset": 1,
+                "next_uncovered_offset": 2,
+                "uncovered": [{"entity_key": oversized, "gap": "no_live_edges"}],
+            }
+        },
+    }
+
+    bounded = graph._bound_stats_payload(payload)
+
+    coverage = bounded["metrics"]["coverage"]
+    assert coverage["uncovered"] == []
+    assert coverage["oversized_uncovered_offsets"] == [1]
+    # The hint must advance; offset 1 again would return this empty page.
+    assert coverage["next_uncovered_offset"] == 2
+    assert "--uncovered-offset 2" in bounded["recommended_next_action"]

@@ -151,3 +151,21 @@ def test_orphans_are_not_claimed_from_a_partial_scan(monkeypatch) -> None:
     assert result.findings == ()
     assert result.metrics["orphan_count"] is None
     assert result.status == "partial"
+
+
+def test_stats_shape_counts_only_the_selected_entities() -> None:
+    workbench, backend = _service()
+    _add(backend, "USES", "a", "b")
+    backend.store.set_entity_label(pot_id=POT, entity_key="a", labels=("Service",))
+    backend.store.set_entity_label(pot_id=POT, entity_key="b", labels=("Person",))
+
+    metrics = workbench.stats(pot_id=POT, report="shape", entity_keys=("a",)).metrics
+
+    # The claim still counts, with both ends labelled, but b is not selected.
+    assert metrics["entities"]["total"] == 1
+    assert metrics["entities"]["by_label"] == {"Service": 1}
+    assert metrics["entities"]["without_claims"] == 0
+    assert metrics["claims"]["total"] == 1
+    assert [(m["subject_label"], m["object_label"]) for m in metrics["matrix"]] == [
+        ("Service", "Person")
+    ]

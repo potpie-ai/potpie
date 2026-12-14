@@ -579,3 +579,32 @@ def test_graph_path_budget_shortens_citations_rather_than_steps() -> None:
     assert len(json.dumps(bounded)) <= graph._GRAPH_BODY_BUDGET_BYTES
     assert len(bounded["relations"]) == 4
     assert all(rel["source_refs"] for rel in bounded["relations"])
+
+
+def test_batched_neighborhood_final_shrink_keeps_node_counts_true() -> None:
+    def hit(anchor: str, leaves: int) -> dict:
+        keys = [f"{anchor}:leaf{i}" for i in range(leaves)]
+        return {
+            "entity_key": anchor,
+            "relation_count": leaves,
+            "relations": [
+                {"from_key": anchor, "to_key": key, "fact": "f" * 300} for key in keys
+            ],
+            "edges": [{"from": anchor, "to": key, "properties": {}} for key in keys],
+            "nodes": [
+                {"key": key, "properties": {"name": "n" * 150}}
+                for key in (anchor, *keys)
+            ],
+            "node_count": leaves + 1,
+        }
+
+    batch = {"hits": [hit("hub", 120), hit("small", 2)]}
+
+    graph._shrink_neighborhood_batch(batch, size=graph._emitted_size)
+
+    assert graph._emitted_size(batch) <= graph._GRAPH_BODY_BUDGET_BYTES
+    hub = batch["hits"][0]
+    assert 0 < hub["relation_count"] < 120
+    assert hub["node_count"] == len(hub["nodes"]) == hub["relation_count"] + 1
+    assert hub["total_node_count"] == 121
+    assert hub["omitted_node_count"] == 121 - hub["node_count"]

@@ -559,7 +559,8 @@ class GraphWorkbenchService(GraphCommitSurface):
                 rows,
                 labels=shape_labels,
                 definition=self.definition,
-                entity_keys=(scan.entity_keys or ()) if whole_pot else cohort.keys,
+                entity_keys=(scan.entity_keys or ()) if whole_pot else (),
+                cohort=None if whole_pot else cohort.keys,
             )
             if not scan.complete:
                 # Claims past the cap may cite these entities, so their

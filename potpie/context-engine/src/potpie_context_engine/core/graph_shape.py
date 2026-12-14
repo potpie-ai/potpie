@@ -32,6 +32,7 @@ def shape_report(
     definition: GraphDefinition,
     entity_keys: Iterable[str] = (),
     expected_source_systems: Iterable[str] = (),
+    cohort: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Count entities, claims, and label→predicate→label triples in ``rows``.
 
@@ -42,13 +43,22 @@ def shape_report(
     names sources that should have written claims, such as those registered
     to the pot, so the ones that wrote nothing are listed as empty.
 
+    ``cohort``, when given, is the set of entities the report is about: the
+    entity totals and label counts cover only it, while claim and matrix
+    counts still use both ends of each row, so an incident claim does not pull
+    its other endpoint into the entity counts.
+
     A source's ``latest_observed_at`` is its newest ``observed_at``. Writers
     stamp it with the write time unless the claim supplies its own, so it is
     the latest observation, not necessarily the latest write; rows without
     one fall back to ``valid_at``.
     """
     cited = {key for row in rows for key in (row.subject_key, row.object_key)}
-    entities = cited | set(entity_keys)
+    if cohort is not None:
+        entities = set(cohort)
+        cited &= entities
+    else:
+        entities = cited | set(entity_keys)
 
     def entity_labels(key: str) -> tuple[str, ...]:
         found = tuple(

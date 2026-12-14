@@ -168,6 +168,23 @@ def test_a_path_routes_around_a_hidden_shortcut():
     ]
 
 
+def test_an_entity_that_records_no_source_keeps_its_labels_when_reads_filter():
+    host = _Host()
+    host.write(REPO_A, "service:b")
+    # Labelled, but no write recorded a source or any property on it.
+    host.stores[0].store.set_entity_label(
+        pot_id=POT, entity_key="service:bare", labels=("Service",)
+    )
+    host.hidden = [REPO_A]
+    claims = host.runtime.backend.claim_query
+
+    keys = ("service:a", "service:bare")
+    assert claims.entity_keys(pot_id=POT) == ("service:bare",)
+    assert claims.entity_labels(pot_id=POT, entity_keys=keys) == {
+        "service:bare": ("Service",)
+    }
+
+
 def test_a_repository_removed_from_the_pot_is_hidden_until_it_is_added_back():
     host = _Host()
     host.write(REPO_A, "service:b")
