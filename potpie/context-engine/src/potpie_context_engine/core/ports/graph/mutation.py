@@ -122,7 +122,7 @@ class GraphMutationPort(Protocol):
         invalidations) against the canonical store for ``expected_pot_id``.
 
         Sync entry, for non-async callers (CLI, tests). Backends whose store is
-        async (Neo4j) bridge with ``asyncio.run`` and therefore refuse to run
+        async bridge with ``asyncio.run`` and therefore refuse to run
         inside a running event loop — async callers must use :meth:`apply_async`.
         """
         ...
@@ -136,7 +136,7 @@ class GraphMutationPort(Protocol):
     ) -> MutationResult:
         """Async-native ``apply``. Preferred when called from inside an event
         loop (FastAPI handlers, agent tools, Celery workers): backends whose
-        store is async (Neo4j) ``await`` their writer directly instead of
+        store is async ``await`` their writer directly instead of
         bridging through ``asyncio.run`` — which raises inside a running loop and
         can cross-bind a connection pool to a dead loop. Sync backends just
         return ``apply(...)``. Mirror of ``ContextGraphPort.apply_plan_async``."""
@@ -160,14 +160,8 @@ class GraphMutationPort(Protocol):
         removed and its execution identity for recoverable retries."""
         ...
 
-    def readiness(self, pot_id: str, *, ping: bool = False) -> BackendReadiness:
-        """Cheap readiness probe for ``context_status`` / ``backend status``.
-
-        ``ping=True`` asks the backend to also check that its server answers;
-        ``backend doctor --ping`` sets it. Only Neo4j honors it today; every
-        other backend, including FalkorDB in server mode, ignores it and
-        reports configuration-only readiness.
-        """
+    def readiness(self, pot_id: str) -> BackendReadiness:
+        """Cheap readiness probe for ``context_status`` / ``backend status``."""
         ...
 
 

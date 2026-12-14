@@ -810,19 +810,6 @@ def test_native_caps_reject_before_any_canonical_change(backend, limits):
     )
 
 
-def test_neo4j_capability_is_explicitly_unavailable():
-    from potpie_context_engine.adapters.outbound.graph.backends.neo4j_backend import (
-        Neo4jGraphBackend,
-    )
-
-    from types import SimpleNamespace
-
-    backend = Neo4jGraphBackend(SimpleNamespace(is_enabled=lambda: False))
-    assert not backend.journal.journal_capability("p").journal_supported
-    with pytest.raises(JournalError, match="deferred"):
-        backend.journal.activate(pot_id="p")
-
-
 def test_identity_migration_rejects_duplicate_ids_without_activation(backend):
     result = backend.mutation.compare_and_apply(
         MutationBatch(

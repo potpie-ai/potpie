@@ -4,7 +4,7 @@ Implements all six capability ports over one shared
 :class:`InMemoryClaimQueryStore`. It is a *real* backend (not a dummy): records
 written through ``mutation.apply`` become claim rows that ``claim_query`` and
 the readers see, which is what lets the POC prove the resolve → record → resolve
-round trip without Neo4j. It is the backend the conformance suite runs against.
+round trip without a graph server. It is the backend the conformance suite runs against.
 
 Not a substitute for a persistent backend — there is no durability, no real
 embeddings, and traversal is naive — but the *contract* is complete.
@@ -439,7 +439,7 @@ class _Mutation:
     ) -> dict[str, Any]:
         return self.reset_pot(pot_id, mutation_id=mutation_id)
 
-    def readiness(self, pot_id: str, *, ping: bool = False) -> BackendReadiness:
+    def readiness(self, pot_id: str) -> BackendReadiness:
         return BackendReadiness(
             profile=self.profile,
             ready=True,

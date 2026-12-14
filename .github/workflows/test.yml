@@ -131,8 +131,10 @@ jobs:
     uses: ./.github/workflows/build_potpie_parsing.yml
     with:
       targets: ${{ needs.changes.outputs.targets }}
-      # No PR job installs the Intel macOS wheel; main and releases still build it.
-      skip-intel-macos: ${{ github.event_name == 'pull_request' }}
+      # No test job installs the Intel macOS wheel, so only the nightly run
+      # and releases build it.
+      skip-intel-macos: ${{ github.event_name != 'schedule' }}
+      use-cache: true
 
   artifact-smoke:
     name: Artifact smoke (${{ matrix.target }}, Python ${{ matrix.python }}, ${{ matrix.profile }})
@@ -281,12 +283,9 @@ jobs:
     if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-latest
     env:
-      POTPIE_RELIABILITY_PROFILES: in_memory,embedded,falkordb_lite,falkordb,neo4j
+      POTPIE_RELIABILITY_PROFILES: in_memory,embedded,falkordb_lite,falkordb
       PROTOCOL_TEST_FALKORDB_URL: redis://127.0.0.1:6380
       POTPIE_JOURNAL_FALKOR_PORT: "6380"
-      PROTOCOL_TEST_NEO4J_URI: bolt://127.0.0.1:7687
-      PROTOCOL_TEST_NEO4J_USERNAME: neo4j
-      PROTOCOL_TEST_NEO4J_PASSWORD: protocol-test
       POSTGRES_SERVER: postgresql://postgres:postgres@localhost:5432/postgres
       ENV: development
     services:
@@ -300,12 +299,6 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres" --health-interval 5s
           --health-timeout 5s --health-retries 5
-      redis:
-        image: redis:7
-        ports: ["6379:6379"]
-        options: >-
-          --health-cmd "redis-cli ping" --health-interval 5s
-          --health-timeout 5s --health-retries 5
       protocol-falkordb:
         image: falkordb/falkordb:v4.16.0
         env:
@@ -315,14 +308,6 @@ jobs:
         options: >-
           --health-cmd "redis-cli ping" --health-interval 5s
           --health-timeout 5s --health-retries 10
-      protocol-neo4j:
-        image: neo4j:5.26-community
-        env:
-          NEO4J_AUTH: neo4j/protocol-test
-        ports: ["7687:7687"]
-        options: >-
-          --health-cmd "cypher-shell -u neo4j -p protocol-test 'RETURN 1'"
-          --health-interval 10s --health-timeout 10s --health-retries 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -377,7 +362,6 @@ jobs:
       - name: Require serial native restart recovery without skips
         env:
           POTPIE_TEST_FALKORDB_RESTART_CONTAINER: ${{ job.services.protocol-falkordb.id }}
-          PROTOCOL_TEST_NEO4J_CONTAINER: ${{ job.services.protocol-neo4j.id }}
           POTPIE_JOURNAL_CRASH_CONTAINER: pie-journal-crash-ci
           POTPIE_JOURNAL_CRASH_PORT: "6381"
         run: >-
@@ -405,7 +389,10 @@ jobs:
           cache-suffix: test-parsing
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: potpie/parsing
       - uses: actions/download-artifact@v4
         with:
           name: dist-parsing-linux-x86_64
@@ -479,6 +466,8 @@ jobs:
         python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12"]' || '["3.12", "3.13", "3.14"]') }}
     steps:
       - uses: actions/checkout@v4
+      - name: Trust the container workspace
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.10.7"

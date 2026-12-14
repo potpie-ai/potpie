@@ -81,24 +81,13 @@ def backend_factory(profile: str, home: Path, monkeypatch, *, require_endpoint=T
         pytest.skip("optional Ladybug native dependency is unavailable")
     if profile == "falkordb_lite":
         pytest.importorskip("redislite.falkordb_client")
-    if profile in {"neo4j", "falkordb"}:
-        prefix = "PROTOCOL_TEST_" + (
-            "NEO4J_URI" if profile == "neo4j" else "FALKORDB_URL"
-        )
-        endpoint = os.environ.get(prefix)
+    if profile == "falkordb":
+        endpoint = os.environ.get("PROTOCOL_TEST_FALKORDB_URL")
         if not endpoint and require_endpoint:
-            pytest.skip(prefix + " must name an isolated test server")
+            pytest.skip("PROTOCOL_TEST_FALKORDB_URL must name an isolated test server")
         if endpoint:
-            if profile == "neo4j":
-                for suffix, value in {
-                    "URI": endpoint,
-                    "USERNAME": os.environ.get("PROTOCOL_TEST_NEO4J_USERNAME", "neo4j"),
-                    "PASSWORD": os.environ.get("PROTOCOL_TEST_NEO4J_PASSWORD", "test"),
-                }.items():
-                    monkeypatch.setenv("CONTEXT_ENGINE_NEO4J_" + suffix, value)
-            else:
-                monkeypatch.setenv("CONTEXT_ENGINE_FALKORDB_URL", endpoint)
-                monkeypatch.setenv("CONTEXT_ENGINE_FALKORDB_MODE", "server")
+            monkeypatch.setenv("CONTEXT_ENGINE_FALKORDB_URL", endpoint)
+            monkeypatch.setenv("CONTEXT_ENGINE_FALKORDB_MODE", "server")
 
     def factory():
         if profile in {"embedded", "ladybug"}:
@@ -119,17 +108,13 @@ def backend_factory(profile: str, home: Path, monkeypatch, *, require_endpoint=T
 
 
 @contextmanager
-def isolated_backend(profile: str, home: Path, monkeypatch, *, pots=()):
+def isolated_backend(profile: str, home: Path, monkeypatch):
     factory = backend_factory(profile, home, monkeypatch)
     pot = "reliability-" + uuid.uuid4().hex
     backend = factory()
-    cleanup_pots = (pot, *pots)
     try:
         yield pot, backend
     finally:
-        if profile == "neo4j":
-            for pot_id in cleanup_pots:
-                backend.mutation.reset_pot(pot_id)
         if profile in {"falkordb", "falkordb_lite"}:
             # Every pot has its own graph.
             provider = backend.graph_provider

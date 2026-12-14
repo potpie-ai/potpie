@@ -1,7 +1,7 @@
 """Claim-query port for the graph read-surface readers.
 
 Each reader needs a small, well-defined query surface against the canonical
-:RELATES_TO claim store. Rather than coupling every reader to Neo4j/FalkorDB
+:RELATES_TO claim store. Rather than coupling every reader to one graph store
 directly, we expose a port:
 
     ClaimQueryPort.find_claims(...) -> list[ClaimRow]

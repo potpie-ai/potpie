@@ -1,7 +1,7 @@
 """FalkorDB ``GraphBackend`` profile.
 
 This backend wraps the existing FalkorDB reader/writer adapters behind the same
-capability bundle used by Neo4j. Application services see only
+capability bundle as the other backends. Application services see only
 ``GraphBackend``; Falkor-specific graph handles, Lite/server mode, and Cypher
 shim details stay in outbound adapters.
 """
@@ -413,7 +413,7 @@ class _FalkorDBMutation:
     ) -> dict[str, Any]:
         return await asyncio.to_thread(self.reset_pot, pot_id, mutation_id=mutation_id)
 
-    def readiness(self, pot_id: str, *, ping: bool = False) -> BackendReadiness:
+    def readiness(self, pot_id: str) -> BackendReadiness:
         driver = _missing_driver_module(self.settings)
         ready = bool(getattr(self.writer, "enabled", False)) and driver is None
         if driver is not None:

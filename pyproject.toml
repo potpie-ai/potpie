@@ -33,7 +33,7 @@ dependencies = [
     "click>=8.1.8",
     "fastapi>=0.115.0",
     "httpx>=0.28.0",
-    "potpie-context-engine[http,local]==0.2.1",
+    "potpie-context-engine[http,local]==0.3.0",
     "potpie-parsing>=0.1,<0.2",
     "rich>=13.0",
     "starlette>=1.3.1",
