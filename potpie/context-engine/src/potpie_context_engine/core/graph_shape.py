@@ -42,8 +42,9 @@ def shape_report(
     names sources that should have written claims, such as those registered
     to the pot, so the ones that wrote nothing are listed as empty.
 
-    The last write of a source is its newest ``observed_at``, which the
-    claim writer stamps with the write time on every backend; rows without
+    A source's ``latest_observed_at`` is its newest ``observed_at``. Writers
+    stamp it with the write time unless the claim supplies its own, so it is
+    the latest observation, not necessarily the latest write; rows without
     one fall back to ``valid_at``.
     """
     cited = {key for row in rows for key in (row.subject_key, row.object_key)}
@@ -66,7 +67,7 @@ def shape_report(
     by_predicate: Counter[str] = Counter()
     by_subgraph: Counter[str] = Counter()
     by_source: Counter[str] = Counter()
-    last_write: dict[str, datetime] = {}
+    latest_observed_at: dict[str, datetime] = {}
     matrix: Counter[tuple[str, str, str]] = Counter()
     for row in rows:
         source = row.source_system or UNLABELED
@@ -75,9 +76,9 @@ def shape_report(
         by_source[source] += 1
         stamp = _utc(row.observed_at or row.valid_at)
         if stamp is not None and (
-            source not in last_write or stamp > last_write[source]
+            source not in latest_observed_at or stamp > latest_observed_at[source]
         ):
-            last_write[source] = stamp
+            latest_observed_at[source] = stamp
         for subject_label in entity_labels(row.subject_key):
             for object_label in entity_labels(row.object_key):
                 matrix[(subject_label, row.predicate, object_label)] += 1
@@ -104,8 +105,10 @@ def shape_report(
             {
                 "source_system": source,
                 "claims": count,
-                "last_write": (
-                    last_write[source].isoformat() if source in last_write else None
+                "latest_observed_at": (
+                    latest_observed_at[source].isoformat()
+                    if source in latest_observed_at
+                    else None
                 ),
             }
             for source, count in _ranked(by_source).items()

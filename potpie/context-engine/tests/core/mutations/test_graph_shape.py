@@ -38,7 +38,7 @@ def test_shape_counts_types_sources_and_reports_what_is_empty() -> None:
         ),
         # Naive stamps are UTC; this one is older than the aware one above.
         _claim("DEPENDS_ON", "svc:api", "svc:cache", observed_at=datetime(2026, 12, 9)),
-        # No observed_at: last write falls back to valid_at.
+        # No observed_at: the latest observation falls back to valid_at.
         _claim(
             "DECIDED",
             "person:ana",
@@ -99,14 +99,14 @@ def test_shape_counts_types_sources_and_reports_what_is_empty() -> None:
         {
             "source_system": "github",
             "claims": 2,
-            "last_write": "2026-12-10T09:00:00+00:00",
+            "latest_observed_at": "2026-12-10T09:00:00+00:00",
         },
-        {"source_system": UNLABELED, "claims": 1, "last_write": None},
-        {"source_system": "agent", "claims": 1, "last_write": None},
+        {"source_system": UNLABELED, "claims": 1, "latest_observed_at": None},
+        {"source_system": "agent", "claims": 1, "latest_observed_at": None},
         {
             "source_system": "linear",
             "claims": 1,
-            "last_write": "2026-11-01T00:00:00+00:00",
+            "latest_observed_at": "2026-11-01T00:00:00+00:00",
         },
     ]
 

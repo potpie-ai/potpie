@@ -49,6 +49,13 @@ GAP_EXCLUDED_PREDICATES_ONLY = "excluded_predicates_only"
 GAP_SELF_LINKS_ONLY = "self_links_only"
 GAP_OUTSIDE_COHORT_ONLY = "outside_cohort_only"
 
+#: Stored timestamps that decide whether a claim applies. A claim with a
+#: malformed one hydrates as if the field were absent, so its applicability
+#: is unknown and it never counts as live.
+_VALIDITY_FIELDS = frozenset(
+    {"valid_at", "valid_from", "invalid_at", "valid_until", "valid_to"}
+)
+
 _UNKNOWN_SOURCE_KIND = "unknown"
 _EXAMPLES_PER_PREDICATE = 3
 _COMPONENT_SAMPLE = 5
@@ -279,7 +286,10 @@ def _scan_once(
     live: list[ClaimRow] = []
     inactive: list[ClaimRow] = []
     for row in kept:
-        (live if claim_is_applicable(row, as_of=now) else inactive).append(row)
+        applies = claim_is_applicable(row, as_of=now) and not (
+            _VALIDITY_FIELDS & set(row.temporal_diagnostics)
+        )
+        (live if applies else inactive).append(row)
     entity_keys: tuple[str, ...] | None = None
     list_entities = getattr(backend.claim_query, "entity_keys", None)
     if callable(list_entities):

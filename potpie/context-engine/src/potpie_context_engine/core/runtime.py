@@ -294,29 +294,35 @@ class _ClaimQueryPortBridge:
         keys = tuple(self._bridge.call("entity_keys", pot_id=pot_id))
         if allowed is None:
             return keys
-        visible = self.entity_properties_many(pot_id=pot_id, entity_keys=keys)
-        return tuple(key for key in keys if visible.get(key))
+        # Judge the stored properties: an entity with none records no source,
+        # which the visibility rule shows.
+        found = self._raw_properties_many(pot_id=pot_id, entity_keys=keys, extra={})
+        return tuple(key for key in keys if not is_hidden(found.get(key), allowed))
 
-    def entity_properties_many(self, *, pot_id, entity_keys):
-        allowed = allowed_for_read(self._allowed, pot_id)
-        # A port that hides in its query leaves hidden entities out itself.
-        extra = {"allowed": allowed} if allowed is not None and self._in_query else {}
+    def _raw_properties_many(self, *, pot_id, entity_keys, extra):
         if callable(getattr(self._target, "entity_properties_many", None)) or callable(
             getattr(self._target, "entity_properties_many_async", None)
         ):
-            found = self._bridge.call(
+            return self._bridge.call(
                 "entity_properties_many",
                 pot_id=pot_id,
                 entity_keys=entity_keys,
                 **extra,
             )
-        else:
-            found = {
-                key: self._bridge.call(
-                    "entity_properties", pot_id=pot_id, entity_key=key, **extra
-                )
-                for key in entity_keys
-            }
+        return {
+            key: self._bridge.call(
+                "entity_properties", pot_id=pot_id, entity_key=key, **extra
+            )
+            for key in entity_keys
+        }
+
+    def entity_properties_many(self, *, pot_id, entity_keys):
+        allowed = allowed_for_read(self._allowed, pot_id)
+        # A port that hides in its query leaves hidden entities out itself.
+        extra = {"allowed": allowed} if allowed is not None and self._in_query else {}
+        found = self._raw_properties_many(
+            pot_id=pot_id, entity_keys=entity_keys, extra=extra
+        )
         if extra or allowed is None:
             return found
         return {
@@ -429,11 +435,18 @@ class _InspectionPortBridge:
         self._allowed = allowed
         self._claims = claims
         self._in_query = _hides_in_query(target)
+        # A search must skip hidden elements while it runs: hiding them from
+        # its answer afterwards turns a hidden shortcut into "no path".
+        self._path_in_query = self._in_query or bool(
+            getattr(target, "path_hides_in_query", False)
+        )
 
-    def _args(self, pot_id: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+    def _args(
+        self, pot_id: str, kwargs: dict[str, Any], *, in_query: bool | None = None
+    ) -> dict[str, Any]:
         """A call's arguments, with the allowed sources for a port that takes them."""
         allowed = allowed_for_read(self._allowed, pot_id)
-        if allowed is not None and self._in_query:
+        if allowed is not None and (self._in_query if in_query is None else in_query):
             return {"pot_id": pot_id, **kwargs, "allowed": allowed}
         return {"pot_id": pot_id, **kwargs}
 
@@ -463,15 +476,12 @@ class _InspectionPortBridge:
         )
 
     def path(self, *, pot_id: str, **kwargs: Any) -> Any:
-        return self._path(
-            self._bridge.call("path", **self._args(pot_id, kwargs)), pot_id
-        )
+        args = self._args(pot_id, kwargs, in_query=self._path_in_query)
+        return self._path(self._bridge.call("path", **args), pot_id)
 
     async def path_async(self, *, pot_id: str, **kwargs: Any) -> Any:
-        return self._path(
-            await self._bridge.call_async("path", **self._args(pot_id, kwargs)),
-            pot_id,
-        )
+        args = self._args(pot_id, kwargs, in_query=self._path_in_query)
+        return self._path(await self._bridge.call_async("path", **args), pot_id)
 
     def labels(self, *, pot_id: str, entity_keys: Any) -> Any:
         keys = tuple(entity_keys)

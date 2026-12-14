@@ -497,7 +497,7 @@ class ServiceEngineOperations:
                 pot_id=context.value,
                 from_key=_required_value(request.from_key, "from_key"),
                 to_key=_required_value(request.to_key, "to_key"),
-                max_depth=request.max_depth,
+                max_depth=_path_depth(request.max_depth),
                 predicates=request.predicates,
             )
         )
@@ -1590,6 +1590,21 @@ def build_local_resource_manager(services: Any) -> ContextResourceManager:
         authorizer=LocalCliAuthorizer(services),
         composer=ServiceResourceComposer(services),
     )
+
+
+#: The deepest path any backend walks. Backends disagree outside 1 to 4
+#: (FalkorDB clamps, in-memory does not), so the boundary refuses it.
+_PATH_MAX_DEPTH = 4
+
+
+def _path_depth(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("max_depth must be an integer")
+    if not 1 <= value <= _PATH_MAX_DEPTH:
+        raise ValueError(
+            f"max_depth must be between 1 and {_PATH_MAX_DEPTH}, got {value}"
+        )
+    return value
 
 
 def _required_value(value: str | None, field: str) -> str:

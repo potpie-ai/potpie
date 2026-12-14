@@ -977,7 +977,7 @@
     {
       "domain": "mutations",
       "tier": "unit",
-      "test_definitions": 3,
+      "test_definitions": 5,
       "path": "unit/mutations/test_graph_workbench_stats.py"
     },
     {

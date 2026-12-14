@@ -17,7 +17,10 @@ from potpie_context_engine.core.definition import (
     GraphDefinition,
 )
 from potpie_context_engine.core.entity_canonicalization import coherent_entity_labels
-from potpie_context_engine.core.errors import CapabilityNotImplemented
+from potpie_context_engine.core.errors import (
+    CapabilityNotImplemented,
+    GraphMutationVersionConflict,
+)
 from potpie_context_engine.core.graph_mutations import ProvenanceContext
 from potpie_context_engine.core.graph_contract import (
     EVIDENCE_REQUIRED_TRUTH_CLASSES,
@@ -50,6 +53,7 @@ from potpie_context_engine.core.graph_stats import (
     cohort_label_keys,
     cohort_rows,
     connectivity_report,
+    head_revision,
     require_head_revision,
     scan_claims,
     select_cohort,
@@ -557,6 +561,10 @@ class GraphWorkbenchService(GraphCommitSurface):
                 definition=self.definition,
                 entity_keys=(scan.entity_keys or ()) if whole_pot else cohort.keys,
             )
+            if not scan.complete:
+                # Claims past the cap may cite these entities, so their
+                # absence is unproven.
+                metrics["entities"]["without_claims"] = None
         else:
             metrics = connectivity_report(
                 scan.rows,
@@ -586,6 +594,13 @@ class GraphWorkbenchService(GraphCommitSurface):
         if cohort.missing:
             warnings.append(
                 f"{len(cohort.missing)} requested IDs never landed in the graph"
+            )
+        head = head_revision(self.backend, pot_id)
+        if head != scan.revision:
+            # A write landed during the label reads, so the labels and the
+            # claims describe different revisions.
+            raise GraphMutationVersionConflict(
+                expected=scan.revision or 0, current=head or 0
             )
         next_offset = metrics.get("coverage", {}).get("next_uncovered_offset")
         recommended = (
@@ -1770,6 +1785,31 @@ def _quality_orphan_entities(
                     "detail": "entities that no claim cites cannot be listed",
                 }
             )
+    if not scan.complete:
+        # Claims past the scan cap may link any listed entity, so no entity
+        # can be called an orphan.
+        unsupported.append(
+            {
+                "name": "graph.stats.scan",
+                "reason": "incomplete",
+                "detail": (
+                    f"scanned {scan.scanned} of {scan.total} claims; orphans "
+                    "cannot be established from a partial scan"
+                ),
+            }
+        )
+        return (
+            (),
+            {
+                "scanned_claims": scan.scanned,
+                "scanned_entities": len(universe),
+                "orphan_count": None,
+                "scanned": scan.scanned,
+                "total": scan.total,
+                "complete": False,
+            },
+            tuple(unsupported),
+        )
     report = connectivity_report(
         edges, universe, excluded_predicates=(), uncovered_limit=limit
     )

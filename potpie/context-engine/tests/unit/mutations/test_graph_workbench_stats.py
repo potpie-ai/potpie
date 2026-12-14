@@ -28,6 +28,7 @@ def _add(
     object_: str,
     *,
     invalid_at: datetime | None = None,
+    temporal_diagnostics: dict[str, str] | None = None,
 ) -> None:
     key = f"{subject}-{object_}"
     backend.store.add(
@@ -41,6 +42,7 @@ def _add(
             source_system="github",
             source_ref=f"ref:{key}",
             invalid_at=invalid_at,
+            temporal_diagnostics=temporal_diagnostics or {},
         )
     )
 
@@ -117,3 +119,35 @@ def test_stats_refuses_a_revision_other_than_head() -> None:
     assert workbench.stats(pot_id=POT, revision=head).revision == head
     with pytest.raises(CapabilityNotImplemented, match="head revision"):
         workbench.stats(pot_id=POT, revision=head + 1)
+
+
+def test_stats_never_count_a_claim_whose_validity_is_unreadable() -> None:
+    workbench, backend = _service()
+    _add(backend, "USES", "a", "b")
+    # A malformed stored invalid_at hydrates as None; the claim may be closed.
+    _add(backend, "USES", "c", "d", temporal_diagnostics={"invalid_at": "malformed"})
+
+    coverage = workbench.stats(pot_id=POT).metrics["coverage"]
+
+    assert (coverage["covered"], coverage["total"]) == (2, 4)
+
+
+def test_orphans_are_not_claimed_from_a_partial_scan(monkeypatch) -> None:
+    from potpie_context_engine.core import graph_stats, workbench_service
+
+    workbench, backend = _service()
+    _add(backend, "USES", "a", "b")
+    _add(backend, "USES", "c", "d")
+    monkeypatch.setattr(
+        workbench_service,
+        "scan_claims",
+        lambda backend, *, pot_id: graph_stats.scan_claims(
+            backend, pot_id=pot_id, max_claims=1
+        ),
+    )
+
+    result = workbench.quality(pot_id=POT, report="orphan-entities")
+
+    assert result.findings == ()
+    assert result.metrics["orphan_count"] is None
+    assert result.status == "partial"

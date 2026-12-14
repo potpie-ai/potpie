@@ -164,6 +164,25 @@ graph_app.add_typer(bulk_app, name="bulk")
 _ENVELOPE_RESERVE_BYTES = 2_048
 _GRAPH_BODY_BUDGET_BYTES = DEFAULT_OUTPUT_BUDGET_BYTES - _ENVELOPE_RESERVE_BYTES
 
+
+def _emitted_size(value: Any) -> int:
+    """Bytes ``value`` takes as ``emit`` writes it: ASCII JSON, escapes included."""
+    return len(json.dumps(value, default=str))
+
+
+def _rerun_pot(pot_id: str) -> str:
+    """The ``--pot`` value a follow-up command needs to reach the same host.
+
+    A ref such as ``managed:api`` moves only this invocation to its host, so
+    a rerun that names the bare id would run against the default host.
+    """
+    from potpie.config import host_registry
+
+    if host_registry.origin_overridden():
+        return host_registry.qualify(host_registry.current_origin(), pot_id)
+    return pot_id
+
+
 #: Batched ``graph neighborhood``: the most anchors one call takes (search's
 #: own ceiling) and the default edge total across them (the query API's cap).
 _NEIGHBORHOOD_MAX_ENTITIES = 50
@@ -1798,7 +1817,10 @@ def graph_path(
             here = path_keys[-1]
             path_keys.append(edge.to_key if edge.from_key == here else edge.from_key)
         payload: dict[str, Any] = {
-            "status": "found" if sl.edges else "no_path",
+            # A search stopped at its node cap proved nothing about absence.
+            "status": "found"
+            if sl.edges
+            else ("incomplete" if sl.truncated else "no_path"),
             "from_key": from_key,
             "to_key": to_key,
             "max_depth": max_depth,
@@ -1833,7 +1855,7 @@ def graph_path(
             # An empty answer cannot say whether an endpoint is missing or the
             # entities are farther apart; the neighborhood read tells them apart.
             payload["recommended_next_action"] = graph_neighborhood_command(
-                from_key, pot_id=pot_id, detail="summary"
+                from_key, pot_id=_rerun_pot(pot_id), detail="summary"
             )
         elif not unbounded:
             payload = _bound_path_payload(payload, pot_id=pot_id)
@@ -1852,12 +1874,17 @@ def _path_human(payload: Mapping[str, Any]) -> str:
             if payload["predicates"]
             else ""
         )
-        lines.append(
-            f"No path within {payload['max_depth']} hops{scope}, or an endpoint "
-            "does not exist."
-        )
-        if payload.get("truncated"):
-            lines.append("The search stopped at the node cap before reaching --to.")
+        if payload["status"] == "incomplete":
+            lines.append(
+                f"The search stopped at the node cap before reaching --to; a path "
+                f"within {payload['max_depth']} hops{scope} may still exist. Lower "
+                "--max-depth or narrow --predicate."
+            )
+        else:
+            lines.append(
+                f"No path within {payload['max_depth']} hops{scope}, or an "
+                "endpoint does not exist."
+            )
         lines.append(f"Next: {payload['recommended_next_action']}")
         return "\n".join(lines)
     keys = payload["path"]
@@ -1897,7 +1924,7 @@ def _bound_path_payload(payload: dict[str, Any], *, pot_id: str) -> dict[str, An
     """
 
     def size(value: dict[str, Any]) -> int:
-        return len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8"))
+        return _emitted_size(value)
 
     if size(payload) <= _GRAPH_BODY_BUDGET_BYTES:
         return payload
@@ -1938,6 +1965,24 @@ def _bound_path_payload(payload: dict[str, Any], *, pot_id: str) -> dict[str, An
         for edge in bounded.get("edges", ()):
             omitted += len(edge["properties"])
             edge["properties"] = {}
+    # Every hop stays; only its citations and text get shorter.
+    for refs_cap, text_cap in ((3, 500), (1, 200)):
+        if size(bounded) <= _GRAPH_BODY_BUDGET_BYTES:
+            break
+        for rel in bounded["relations"]:
+            refs = list(rel.get("source_refs") or ())
+            if len(refs) > refs_cap:
+                omitted += 1
+                rel["source_refs"] = refs[:refs_cap]
+            fact = rel.get("fact")
+            if isinstance(fact, str) and len(fact) > text_cap:
+                omitted += 1
+                rel["fact"] = fact[:text_cap]
+        for node in bounded.get("nodes", ()):
+            for key, value in node["properties"].items():
+                if isinstance(value, str) and len(value) > text_cap:
+                    omitted += 1
+                    node["properties"][key] = value[:text_cap]
     bounded["omitted_field_count"] = omitted
     bounded["output_budget_bytes"] = DEFAULT_OUTPUT_BUDGET_BYTES
     bounded["truncated"] = True
@@ -1956,7 +2001,7 @@ def _bound_path_payload(payload: dict[str, Any], *, pot_id: str) -> dict[str, An
     ]
     if payload["predicates"]:
         tokens.extend(("--predicate", ",".join(payload["predicates"])))
-    tokens.extend(("--unbounded", "--pot", pot_id))
+    tokens.extend(("--unbounded", "--pot", _rerun_pot(pot_id)))
     bounded["recommended_next_action"] = join_command(tokens)
     return bounded
 
@@ -2684,11 +2729,22 @@ def _cohort_entity_keys(
         path = local_path(ids_file)
         if not path.is_file():
             raise ValueError(f"--ids-file not found: {path}")
-        for line in path.read_text(encoding="utf-8").splitlines():
-            clean = line.strip()
-            if clean and not clean.startswith("#"):
-                keys.append(clean)
+        listed = [
+            line.strip()
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        if not listed:
+            # An empty selector means the whole pot, which an empty list of
+            # IDs never asked for.
+            raise ValueError(f"--ids-file lists no entity keys: {path}")
+        keys.extend(listed)
     return tuple(dict.fromkeys(keys))
+
+
+def _literal_values(values: list[str] | None) -> tuple[str, ...]:
+    """Repeatable options whose values may contain commas, kept whole."""
+    return tuple(dict.fromkeys(v.strip() for v in values or () if v.strip()))
 
 
 @stats_app.command("connectivity")
@@ -2704,7 +2760,9 @@ def graph_stats_connectivity(
     ),
     subgraph: list[str] | None = typer.Option(None, "--subgraph"),
     label: list[str] | None = typer.Option(None, "--label"),
-    source_ref: list[str] | None = typer.Option(None, "--source-ref"),
+    source_ref: list[str] | None = typer.Option(
+        None, "--source-ref", help="Repeat for several refs; commas stay literal."
+    ),
     source_system: list[str] | None = typer.Option(None, "--source-system"),
     revision: int = typer.Option(
         None, "--revision", help="Must be the head revision; others are refused."
@@ -2741,7 +2799,7 @@ def graph_stats_connectivity(
                     mutation_ids=_split_values(mutation_id),
                     subgraphs=_split_values(subgraph),
                     labels=_split_values(label),
-                    source_refs=_split_values(source_ref),
+                    source_refs=_literal_values(source_ref),
                     source_systems=_split_values(source_system),
                     revision=revision,
                     predicates=_split_values(predicate),
@@ -2766,7 +2824,9 @@ def graph_stats_shape(
     source_system: list[str] | None = typer.Option(None, "--source-system"),
     label: list[str] | None = typer.Option(None, "--label"),
     mutation_id: list[str] | None = typer.Option(None, "--mutation-id"),
-    source_ref: list[str] | None = typer.Option(None, "--source-ref"),
+    source_ref: list[str] | None = typer.Option(
+        None, "--source-ref", help="Repeat for several refs; commas stay literal."
+    ),
     entity: list[str] | None = typer.Option(None, "--entity"),
     ids_file: str = typer.Option(None, "--ids-file"),
     revision: int = typer.Option(
@@ -2787,7 +2847,7 @@ def graph_stats_shape(
                     mutation_ids=_split_values(mutation_id),
                     subgraphs=_split_values(subgraph),
                     labels=_split_values(label),
-                    source_refs=_split_values(source_ref),
+                    source_refs=_literal_values(source_ref),
                     source_systems=_split_values(source_system),
                     revision=revision,
                 )
@@ -3907,7 +3967,7 @@ def _bound_neighborhood_batch(
     """
 
     def size(value: Any) -> int:
-        return len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8"))
+        return _emitted_size(value)
 
     if size(payload) <= _GRAPH_BODY_BUDGET_BYTES:
         return payload
@@ -3948,9 +4008,58 @@ def _bound_neighborhood_batch(
     )
     if payload.get("predicates"):
         tokens.extend(("--predicate", ",".join(payload["predicates"])))
-    tokens.extend(("--unbounded", "--pot", pot_id))
+    tokens.extend(("--unbounded", "--pot", _rerun_pot(pot_id)))
     bounded["recommended_next_action"] = join_command(tokens)
+    _shrink_neighborhood_batch(bounded, size=size)
     return bounded
+
+
+def _shrink_neighborhood_batch(bounded: dict[str, Any], *, size) -> None:
+    """Fit the assembled batch, whose shares cannot see the batch's own fields.
+
+    Every hit stays. Node and edge properties shrink to the name first, then
+    the largest hit loses relations, one at a time.
+    """
+    if size(bounded) <= _GRAPH_BODY_BUDGET_BYTES:
+        return
+    hits = bounded["hits"] = [dict(hit) for hit in bounded["hits"]]
+    for hit in hits:
+        omitted = 0
+        for key in ("nodes", "edges"):
+            if key not in hit:
+                continue
+            rows = []
+            for row in hit[key]:
+                properties = row.get("properties") or {}
+                kept = {
+                    name: (value[:200] if isinstance(value, str) else value)
+                    for name, value in properties.items()
+                    if name == "name"
+                }
+                omitted += len(properties) - len(kept)
+                rows.append({**row, "properties": kept})
+            hit[key] = rows
+        hit["omitted_field_count"] = hit.get("omitted_field_count", 0) + omitted
+    while size(bounded) > _GRAPH_BODY_BUDGET_BYTES:
+        candidates = [hit for hit in hits if hit["relations"]]
+        if not candidates:
+            break
+        hit = max(candidates, key=size)
+        hit["relations"] = hit["relations"][:-1]
+        if hit.get("edges"):
+            hit["edges"] = hit["edges"][:-1]
+        if "nodes" in hit:
+            needed = {hit["entity_key"]}
+            for row in hit["relations"]:
+                needed.update((row.get("from_key"), row.get("to_key")))
+            hit["nodes"] = [n for n in hit["nodes"] if n.get("key") in needed]
+        hit["omitted_relation_count"] = hit.get("omitted_relation_count", 0) + 1
+        hit["relation_count"] = len(hit["relations"])
+        hit["truncated"] = True
+    bounded["relation_count"] = sum(hit["relation_count"] for hit in hits)
+    bounded["omitted_relation_count"] = sum(
+        hit.get("omitted_relation_count", 0) for hit in hits
+    )
 
 
 def _bound_neighborhood_payload(
@@ -3967,7 +4076,7 @@ def _bound_neighborhood_payload(
     """
 
     def size(value: dict[str, Any]) -> int:
-        return len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8"))
+        return _emitted_size(value)
 
     if size(payload) <= budget_bytes:
         return payload
@@ -4010,16 +4119,24 @@ def _bound_neighborhood_payload(
                 key: bound_value(value) for key, value in properties.items()
             }
     total_relations = len(relations)
-    total_nodes = len(nodes)
+    all_nodes = list(nodes)
+    total_nodes = len(all_nodes)
+
+    def keep_needed_nodes() -> None:
+        # Measure each relation prefix with only the nodes it names, so
+        # unrelated nodes never cost a relation.
+        if all_nodes:
+            needed = {payload["entity_key"]}
+            for row in relations:
+                needed.update((row.get("from_key"), row.get("to_key")))
+            nodes[:] = [node for node in all_nodes if node.get("key") in needed]
+
+    keep_needed_nodes()
     while size(bounded) > budget_bytes and relations:
         relations.pop()
         if edges:
             edges.pop()
-    if nodes:
-        visible_keys = {payload["entity_key"]}
-        for row in relations:
-            visible_keys.update((row.get("from_key"), row.get("to_key")))
-        nodes[:] = [node for node in nodes if node.get("key") in visible_keys]
+        keep_needed_nodes()
     if size(bounded) > budget_bytes:
         essential = {"name", "summary", "description", *_NEIGHBORHOOD_ANSWER_FIELDS}
         for node in nodes:
@@ -4058,7 +4175,7 @@ def _bound_neighborhood_payload(
     ]
     if payload.get("predicates"):
         tokens.extend(("--predicate", ",".join(payload["predicates"])))
-    tokens.extend(("--unbounded", "--pot", pot_id))
+    tokens.extend(("--unbounded", "--pot", _rerun_pot(pot_id)))
     bounded["recommended_next_action"] = join_command(tokens)
     return bounded
 
@@ -5305,23 +5422,62 @@ def _quality_human(result) -> str:
 
 
 def _bound_stats_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Trim the shape matrix, smallest triples first, to the output budget."""
+    """Bound a stats body to the graph output budget.
+
+    Lists and ranked counts in the cohort and metrics are halved, the largest
+    first, until the body fits; scalar totals and percentages never change.
+    Each list and ranked count keeps its leading entries, which are the
+    largest ones, and ``omitted_counts`` says how many each lost.
+    """
 
     def size(value: Mapping[str, Any]) -> int:
-        return len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8"))
+        return _emitted_size(value)
 
-    metrics = payload.get("metrics") or {}
-    matrix = list(metrics.get("matrix") or ())
-    if size(payload) <= _GRAPH_BODY_BUDGET_BYTES or not matrix:
+    if size(payload) <= _GRAPH_BODY_BUDGET_BYTES:
         return payload
-    matrix.sort(key=lambda row: -int(row.get("claims") or 0))
-    total = len(matrix)
-    bounded = {**payload, "metrics": {**metrics, "matrix": matrix}}
-    while matrix and size(bounded) > _GRAPH_BODY_BUDGET_BYTES:
-        keep = len(matrix) * 3 // 4 if len(matrix) > 1 else 0
-        del matrix[keep:]
-    bounded["metrics"]["matrix_total"] = total
-    bounded["metrics"]["matrix_omitted"] = total - len(matrix)
+    bounded = json.loads(json.dumps(payload, default=str))
+
+    def trimmable(node: Any, path: str):
+        if isinstance(node, list) and node:
+            yield path, node
+        if isinstance(node, dict):
+            if node and all(isinstance(v, int) for v in node.values()):
+                yield path, node
+            for key, value in node.items():
+                yield from trimmable(value, f"{path}.{key}")
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    yield from trimmable(item, f"{path}[]")
+
+    omitted: dict[str, int] = {}
+    while size(bounded) > _GRAPH_BODY_BUDGET_BYTES:
+        found = [
+            item
+            for section in ("cohort", "metrics")
+            for item in trimmable(bounded.get(section), section)
+        ]
+        if not found:
+            break
+        path, container = max(found, key=lambda item: size({"v": item[1]}))
+        keep = len(container) // 2
+        omitted[path] = omitted.get(path, 0) + len(container) - keep
+        if isinstance(container, list):
+            del container[keep:]
+        else:
+            for key in list(container)[keep:]:
+                del container[key]
+    coverage = (bounded.get("metrics") or {}).get("coverage")
+    if isinstance(coverage, dict) and "metrics.coverage.uncovered" in omitted:
+        # The page now ends earlier, so the next page starts earlier too.
+        next_offset = coverage["uncovered_offset"] + len(coverage["uncovered"])
+        coverage["next_uncovered_offset"] = next_offset
+        bounded["recommended_next_action"] = (
+            f"Rerun with --uncovered-offset {next_offset} for the next page of "
+            "uncovered entities."
+        )
+    bounded["omitted_counts"] = omitted
+    bounded["output_budget_bytes"] = DEFAULT_OUTPUT_BUDGET_BYTES
     bounded["truncated"] = True
     return bounded
 
@@ -5340,19 +5496,30 @@ def _stats_human(result) -> str:
         f"cohort: {cohort.get('size')} entities, "
         f"{cohort.get('missing_count', 0)} requested IDs never landed"
     )
-    components = metrics.get("components")
-    if components:
+    for label, key in (("components", "components"), ("strong", "strong_components")):
+        components = metrics.get(key)
+        if not components:
+            continue
         lines.append(
-            f"components: {components['count']} "
+            f"{label}: {components['count']} "
             f"(singletons {components['singleton_count']}) "
             f"sizes {components['size_histogram']}"
         )
+        for group in components.get("largest", []):
+            lines.append(
+                f"  size {group['size']}: {', '.join(group['sample_entity_keys'])}"
+            )
     coverage = metrics.get("coverage")
     if coverage:
         lines.append(
             f"peer coverage: {coverage['covered']}/{coverage['total']} "
             f"({coverage['percentage']}%)"
         )
+        for kind, bucket in (coverage.get("by_source_kind") or {}).items():
+            lines.append(
+                f"  {kind}: {bucket['covered']}/{bucket['total']} "
+                f"({bucket['percentage']}%)"
+            )
         for item in coverage.get("uncovered", [])[:10]:
             lines.append(f"  uncovered {item['entity_key']} [{item['gap']}]")
     entities = metrics.get("entities")
@@ -5364,6 +5531,21 @@ def _stats_human(result) -> str:
             f"(without claims {entities.get('without_claims')}), "
             f"claims: {claims.get('total')}"
         )
+        for title, counts in (
+            ("labels", entities.get("by_label")),
+            ("predicates", claims.get("by_predicate")),
+            ("subgraphs", claims.get("by_subgraph")),
+        ):
+            if counts:
+                shown = ", ".join(f"{k}={v}" for k, v in list(counts.items())[:10])
+                more = f" (+{len(counts) - 10} more)" if len(counts) > 10 else ""
+                lines.append(f"  {title}: {shown}{more}")
+        sources = metrics.get("sources") or []
+        if sources:
+            shown = ", ".join(
+                f"{row['source_system']}={row['claims']}" for row in sources[:10]
+            )
+            lines.append(f"  sources: {shown}")
         for kind in ("labels", "predicates", "subgraphs", "source_systems"):
             if empty.get(kind):
                 lines.append(f"  empty {kind}: {', '.join(empty[kind][:15])}")

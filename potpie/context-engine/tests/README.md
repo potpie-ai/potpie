@@ -19,7 +19,7 @@ test functions; pytest can collect several named cases from one function.
 | `benchmarks` | 12 | 54 |
 | `durability` | 16 | 135 |
 | `ingestion` | 24 | 165 |
-| `mutations` | 45 | 548 |
+| `mutations` | 45 | 550 |
 | `observability` | 14 | 76 |
 | `ontology` | 17 | 196 |
 | `resources` | 13 | 180 |

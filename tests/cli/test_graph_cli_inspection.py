@@ -490,6 +490,23 @@ def test_graph_path_without_a_path_points_at_the_neighborhood(monkeypatch) -> No
     )
 
 
+def test_graph_path_stopped_at_the_node_cap_is_incomplete(monkeypatch) -> None:
+    def path(self, *, pot_id, **kwargs):
+        return GraphSlice(pot_id=pot_id, truncated=True)
+
+    monkeypatch.setattr(_Inspection, "path", path, raising=False)
+    _common.set_json(True)
+    _common.set_runtime(_Host(_Graph(), backend=_Backend()))
+
+    result = CliRunner().invoke(
+        graph.graph_app, ["path", "--from", "service:web", "--to", "service:far"]
+    )
+
+    assert result.exit_code == 0, result.output
+    body = _assert_graph_envelope(json.loads(result.output), "graph.path")
+    assert body["status"] == "incomplete"
+
+
 def test_graph_path_refuses_depth_beyond_the_backend_cap() -> None:
     _common.set_json(True)
     _common.set_runtime(_Host(_Graph(), backend=_Backend()))
@@ -536,3 +553,29 @@ def test_graph_path_budget_keeps_every_step_and_names_the_rerun() -> None:
     assert bounded["recommended_next_action"].endswith(
         "--predicate USES --unbounded --pot p"
     )
+
+
+def test_graph_path_budget_shortens_citations_rather_than_steps() -> None:
+    # Summary mode has no properties to drop; four hops of long citations
+    # still exceed the budget after the field caps.
+    payload = {
+        "status": "found",
+        "from_key": "a:0",
+        "to_key": "a:4",
+        "max_depth": 4,
+        "predicates": [],
+        "detail": "summary",
+        "hops": 4,
+        "path": [f"a:{i}" for i in range(5)],
+        "relations": [
+            {"fact": "f", "source_refs": [f"r{i}:" + "s" * 1_000 for i in range(12)]}
+            for _ in range(4)
+        ],
+        "truncated": False,
+    }
+
+    bounded = graph._bound_path_payload(payload, pot_id="p")
+
+    assert len(json.dumps(bounded)) <= graph._GRAPH_BODY_BUDGET_BYTES
+    assert len(bounded["relations"]) == 4
+    assert all(rel["source_refs"] for rel in bounded["relations"])
