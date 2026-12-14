@@ -607,6 +607,173 @@ def test_ensure_lite_durability_enables_aof_and_waits_for_the_rewrite(
     assert _aof_is_ready(path), "must not return before the manifest exists"
 
 
+def test_ensure_lite_durability_waits_for_a_rewrite_however_long_it_runs(
+    tmp_path, monkeypatch
+) -> None:
+    # A big graph rewrites for longer than any fixed bound. Returning early
+    # lets the caller acknowledge writes that a crash then loses.
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    clock = {"now": 0.0}
+
+    def _tick() -> float:
+        clock["now"] += 10.0  # every poll looks ten seconds later
+        return clock["now"]
+
+    monkeypatch.setattr(
+        falkordb_writer, "time", SimpleNamespace(monotonic=_tick, sleep=lambda _s: None)
+    )
+    path = _lite_db(tmp_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    polls = {"n": 0}
+
+    def _info(_section: str) -> dict[str, object]:
+        polls["n"] += 1
+        if polls["n"] < 30:  # about five minutes of rewriting, still writing
+            with open(
+                os.path.join(os.path.dirname(path), "temp-rewriteaof-1.aof"), "a"
+            ) as f:
+                f.write("x")
+            return {"aof_rewrite_in_progress": 1, "aof_last_bgrewrite_status": "ok"}
+        aof = _aof_dir(path)
+        os.makedirs(aof, exist_ok=True)
+        open(os.path.join(aof, "appendonly.aof.manifest"), "w").write("x")
+        return {"aof_rewrite_in_progress": 0, "aof_last_bgrewrite_status": "ok"}
+
+    db = SimpleNamespace(
+        connection=SimpleNamespace(config_set=lambda _k, _v: None, info=_info)
+    )
+    _ensure_lite_durability(db, path)
+
+    assert _aof_is_ready(path), "returned before a still-running rewrite finished"
+
+
+def test_ensure_lite_durability_stops_waiting_when_the_rewrite_fails(
+    tmp_path, monkeypatch
+) -> None:
+    # Redis retries a failed rewrite with a growing backoff, so the rewrite
+    # still looks scheduled; the failure status must end the wait.
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    clock = {"now": 0.0}
+
+    def _tick() -> float:
+        clock["now"] += 10.0
+        return clock["now"]
+
+    monkeypatch.setattr(
+        falkordb_writer, "time", SimpleNamespace(monotonic=_tick, sleep=lambda _s: None)
+    )
+    path = _lite_db(tmp_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    db = SimpleNamespace(
+        connection=SimpleNamespace(
+            config_set=lambda _k, _v: None,
+            # What Redis reports between a failed rewrite and its retry.
+            info=lambda _section: {
+                "aof_rewrite_in_progress": 0,
+                "aof_rewrite_scheduled": 1,
+                "aof_last_bgrewrite_status": "err",
+            },
+        )
+    )
+    _ensure_lite_durability(db, path)
+    assert _aof_is_ready(path) is False
+
+
+def test_ensure_lite_durability_waits_for_a_retry_already_running(
+    tmp_path, monkeypatch
+) -> None:
+    # A second open can attach while Redis retries an earlier failure. The
+    # status still says "err" then, but the retry may yet finish the AOF.
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    monkeypatch.setattr(
+        falkordb_writer,
+        "time",
+        SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda _s: None),
+    )
+    path = _lite_db(tmp_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    polls = {"n": 0}
+
+    def _info(_section: str) -> dict[str, object]:
+        polls["n"] += 1
+        if polls["n"] < 5:
+            return {"aof_rewrite_in_progress": 1, "aof_last_bgrewrite_status": "err"}
+        aof = _aof_dir(path)
+        os.makedirs(aof, exist_ok=True)
+        open(os.path.join(aof, "appendonly.aof.manifest"), "w").write("x")
+        return {"aof_rewrite_in_progress": 0, "aof_last_bgrewrite_status": "ok"}
+
+    db = SimpleNamespace(
+        connection=SimpleNamespace(config_set=lambda _k, _v: None, info=_info)
+    )
+    _ensure_lite_durability(db, path)
+    assert _aof_is_ready(path), "stopped waiting while a retry was running"
+
+
+def _durability_clock(monkeypatch, step: float):
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    clock = {"now": 0.0}
+
+    def _tick() -> float:
+        clock["now"] += step
+        return clock["now"]
+
+    monkeypatch.setattr(
+        falkordb_writer, "time", SimpleNamespace(monotonic=_tick, sleep=lambda _s: None)
+    )
+
+
+def test_ensure_lite_durability_stops_waiting_when_the_rewrite_stops_unfinished(
+    tmp_path, monkeypatch
+) -> None:
+    # Nothing running and no manifest: the migration stopped, so waiting on
+    # would hang the open for nothing.
+    _durability_clock(monkeypatch, 0.5)
+    path = _lite_db(tmp_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    db = SimpleNamespace(
+        connection=SimpleNamespace(
+            config_set=lambda _k, _v: None,
+            info=lambda _section: {"aof_rewrite_in_progress": 0},
+        )
+    )
+    _ensure_lite_durability(db, path)
+    assert _aof_is_ready(path) is False
+
+
+def test_ensure_lite_durability_stops_waiting_on_a_rewrite_that_writes_nothing(
+    tmp_path, monkeypatch
+) -> None:
+    # A rewrite stuck on its disk reports itself running forever. Without a
+    # bound the first open, and every request queued behind it, hangs.
+    _durability_clock(monkeypatch, 10.0)
+    path = _lite_db(tmp_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    polls = {"n": 0}
+
+    def _info(_section: str) -> dict[str, object]:
+        polls["n"] += 1
+        # Writes still arrive and grow the incremental AOF; that is not the
+        # rewrite making progress.
+        incr = os.path.join(_aof_dir(path), "temp-appendonly.aof.incr")
+        os.makedirs(os.path.dirname(incr), exist_ok=True)
+        with open(incr, "a") as f:
+            f.write("x")
+        if polls["n"] >= 100:  # end the loop either way; asserted below
+            return {"aof_rewrite_in_progress": 0, "aof_last_bgrewrite_status": "err"}
+        return {"aof_rewrite_in_progress": 1, "aof_last_bgrewrite_status": "ok"}
+
+    db = SimpleNamespace(
+        connection=SimpleNamespace(config_set=lambda _k, _v: None, info=_info)
+    )
+    _ensure_lite_durability(db, path)
+    assert polls["n"] < 100, "kept waiting on a rewrite that wrote nothing"
+
+
 def test_ensure_lite_durability_warns_but_never_blocks_startup(tmp_path) -> None:
     # A store that will not take the setting is exactly as usable as before, so
     # this degrades rather than bricking the CLI.
