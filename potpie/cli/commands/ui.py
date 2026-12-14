@@ -94,19 +94,32 @@ def ui_command(
                 # need it too, or their page would load onto a wall of 401s.
                 params[_HANDOFF_PARAM] = code
         url = f"{base}/ui?{urlencode(params)}"
+        manual_open = False
         if open_browser and warning is None:
             try:
                 opened = webbrowser.open(url)
             except Exception:  # noqa: BLE001
                 opened = False
             if not opened:
-                warning = "could not open a browser — open the URL above yourself."
+                warning = "Failed to open browser."
+                manual_open = True
+                if _HANDOFF_PARAM in params:
+                    # A launcher can redeem the code before reporting failure.
+                    code, handoff_warning = _handoff_code(base, headers)
+                    if code:
+                        params[_HANDOFF_PARAM] = code
+                        url = f"{base}/ui?{urlencode(params)}"
+                    if handoff_warning:
+                        warning = f"{warning} {handoff_warning}"
+                        manual_open = False
         lines = [
             f"Potpie Graph Explorer → {url}",
             f"  host: {host_registry.origin_label(target)}",
         ]
         if warning:
             lines.append(f"  ! {warning}")
+            if manual_open:
+                lines.append("    Open the URL above manually.")
         elif open_browser:
             lines.append("  (opening in your browser…)")
         emit(

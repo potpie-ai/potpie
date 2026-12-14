@@ -142,18 +142,27 @@ def test_the_browser_is_opened_on_the_handoff_url(calls, monkeypatch, capsys) ->
 def test_browser_launch_failure_keeps_the_handoff_url(
     calls, monkeypatch, capsys, error
 ) -> None:
+    import httpx
+
+    codes = iter(["launch-code", "manual-code"] * 2)
+    monkeypatch.setattr(
+        httpx, "post", lambda *a, **k: _Response(200, {"code": next(codes)})
+    )
     launch = Mock(return_value=False, side_effect=error)
     monkeypatch.setattr(ui_cmd.webbrowser, "open", launch)
 
     ui_cmd.ui_command(open_browser=True, pot=None)
     printed = capsys.readouterr().out
 
-    assert "open the URL above yourself" in printed
+    launch.assert_called_once_with(f"{BASE}/ui?host=local&k=launch-code")
+    assert "  ! Failed to open browser." in printed.splitlines()
+    assert "Open the URL above manually." in printed
+    assert "launch-code" not in printed
     assert "opening in your browser" not in printed
     payload = _run_json("--open")
-    assert payload["url"] == f"{BASE}/ui?host=local&k=handoff-code"
+    assert payload["url"] == f"{BASE}/ui?host=local&k=manual-code"
     assert payload["url"] in printed
-    assert "open the URL above yourself" in payload["warning"]
+    assert payload["warning"] == "Failed to open browser."
 
 
 def test_a_daemon_that_rejects_the_credential_is_reported(calls, monkeypatch) -> None:
