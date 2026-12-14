@@ -40,7 +40,9 @@ store after upgrading. Its Neo4j data is not deleted, but no Potpie component
 reads it. No tool migrates a Neo4j graph. Re-ingesting alone writes nothing,
 because the ledgers recognize the old events. To rebuild, operators:
 
-1. Unset `GRAPH_DB_BACKEND=neo4j`, or set a supported profile.
+1. Unset `GRAPH_DB_BACKEND=neo4j` and `CONTEXT_ENGINE_BACKEND=neo4j`, or set
+   a supported profile in both. `CONTEXT_ENGINE_BACKEND` wins when both are
+   set. Stop and start the daemon so it picks up the new backend.
 2. Keep the same `DATABASE_URL` (or `POSTGRES_URL`), so the reset reaches the
    existing ledgers. Context records written through
    `POST /api/v1/context/record` live only in the graph, with no event row,
@@ -53,26 +55,33 @@ because the ledgers recognize the old events. To rebuild, operators:
    event. Then export the events you submitted yourself. The reset deletes
    every event row for the pot, finished or queued, even when the graph reset
    then fails. Re-ingesting restores events from connected sources, but not
-   raw episodes or events you posted to `/events/reconcile`:
+   raw episodes or events you posted to `/events/reconcile`, whatever
+   `ingestion_kind` they carry:
 
    ```sql
-   SELECT ingestion_kind, source_system, event_type, action, source_id,
-          source_event_id, provider, provider_host, repo_name, occurred_at,
-          payload, idempotency_key
+   SELECT id, ingestion_kind, source_channel, source_system, event_type,
+          action, source_id, source_event_id, provider, provider_host,
+          repo_name, occurred_at, payload, idempotency_key
    FROM context_events
    WHERE pot_id = '<pot-id>'
-     AND ingestion_kind IN ('raw_episode', 'agent_reconciliation')
    ORDER BY received_at;
    ```
+
+   `source_channel` tells the rows apart: `webhook` rows came from a
+   connected source's webhook and arrive again on re-ingest, and `cli`,
+   `mcp`, and `http` rows were submitted through the API. Rows from any other
+   channel came from code calling the engine directly; check `source_system`
+   before you skip one.
 
    After step 6, submit the ones you still need again with the same `pot_id`.
    A `raw_episode` row's `payload` holds the `name`, `episode_body`,
    `source_description`, and `reference_time` that
-   `POST /api/v1/context/ingest` takes; send its `idempotency_key` too. An
-   `agent_reconciliation` row, `provider` and `provider_host` included,
-   maps field for field onto
-   `POST /api/v1/context/events/reconcile`. Skip rows that a connected source
-   will deliver again.
+   `POST /api/v1/context/ingest` takes; send its `idempotency_key` too. A
+   row of any other kind maps field for field onto
+   `POST /api/v1/context/events/reconcile`, `ingestion_kind`, `provider`, and
+   `provider_host` included; send its `id` as `event_id` so callers that kept
+   the ID can still look the event up. Skip rows that a connected source will
+   deliver again.
 4. Reset each pot through `POST /api/v1/context/reset` without `skip_ledger`.
    The reset policy needs an actor-scoped pot resolver; a standalone server
    allows it only with `CONTEXT_ENGINE_ALLOW_NO_AUTH=1`. Set that only for the
