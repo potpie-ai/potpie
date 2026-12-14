@@ -323,7 +323,7 @@
     {
       "domain": "backends",
       "tier": "integration",
-      "test_definitions": 3,
+      "test_definitions": 4,
       "path": "integration/backends/test_falkordb_lite_server_lifecycle.py"
     },
     {
@@ -331,6 +331,18 @@
       "tier": "integration",
       "test_definitions": 13,
       "path": "integration/backends/test_falkordb_reliability.py"
+    },
+    {
+      "domain": "backends",
+      "tier": "integration",
+      "test_definitions": 18,
+      "path": "integration/backends/test_falkordb_pot_graphs.py"
+    },
+    {
+      "domain": "backends",
+      "tier": "integration",
+      "test_definitions": 6,
+      "path": "integration/backends/test_falkordb_pot_reads.py"
     },
     {
       "domain": "backends",
@@ -575,7 +587,7 @@
     {
       "domain": "backends",
       "tier": "unit",
-      "test_definitions": 6,
+      "test_definitions": 8,
       "path": "unit/backends/test_falkordb_analytics.py"
     },
     {
@@ -599,13 +611,13 @@
     {
       "domain": "backends",
       "tier": "unit",
-      "test_definitions": 10,
+      "test_definitions": 11,
       "path": "unit/backends/test_falkordb_native.py"
     },
     {
       "domain": "backends",
       "tier": "unit",
-      "test_definitions": 38,
+      "test_definitions": 41,
       "path": "unit/backends/test_falkordb_writer.py"
     },
     {
@@ -1187,7 +1199,7 @@
     {
       "domain": "retrieval",
       "tier": "unit",
-      "test_definitions": 14,
+      "test_definitions": 20,
       "path": "unit/retrieval/test_falkordb_reader.py"
     },
     {

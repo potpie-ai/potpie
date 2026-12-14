@@ -8,8 +8,10 @@ snapshot folder or JSON file and validates it before any engine call.
 
 from __future__ import annotations
 
+import glob
 import json
 import os
+import re
 import secrets
 import shutil
 import tempfile
@@ -52,6 +54,7 @@ def read_snapshot(raw_path: str) -> tuple[dict[str, Any], Path]:
     """Read and validate a folder or single-file snapshot."""
 
     path = local_path(raw_path)
+    recover_interrupted_replace(path)
     if path.is_dir():
         if path.is_symlink():
             raise SnapshotIOError(f"snapshot folder must not be a symlink: {path}")
@@ -264,6 +267,7 @@ def _write_folder_atomic(
 
 
 def _replace_staged(stage: Path, destination: Path, *, overwrite: bool) -> None:
+    recover_interrupted_replace(destination)
     if not destination.exists():
         os.replace(stage, destination)
         return
@@ -271,17 +275,82 @@ def _replace_staged(stage: Path, destination: Path, *, overwrite: bool) -> None:
         raise SnapshotIOError(
             f"export destination already exists: {destination}; pass --overwrite to replace it"
         )
-    backup = destination.with_name(f".{destination.name}.backup-{secrets.token_hex(6)}")
+    if stage.is_file() and not destination.is_dir():
+        # One rename replaces a file atomically, so there is no gap to recover.
+        os.replace(stage, destination)
+        return
+    backup = destination.with_name(
+        f"{_backup_prefix(destination)}{secrets.token_hex(6)}"
+    )
     os.replace(destination, backup)
     try:
         os.replace(stage, destination)
     except BaseException:
-        os.replace(backup, destination)
+        # A concurrent import may already have put the backup back.
+        if backup.exists() or backup.is_symlink():
+            os.replace(backup, destination)
         raise
     if backup.is_dir():
         shutil.rmtree(backup)
     else:
         backup.unlink(missing_ok=True)
+
+
+def _backup_prefix(destination: Path) -> str:
+    return f".{destination.name}.backup-"
+
+
+def recover_interrupted_replace(destination: Path) -> None:
+    """Undo what a killed overwrite left beside ``destination``.
+
+    A folder is replaced in two renames: the old export moves to a hidden
+    backup, then the new one moves into place. A process killed between them
+    leaves no export and only the backup. Put the newest backup back when the
+    export is missing; once an export is in place, the backups are stale
+    copies of older exports and are deleted.
+
+    Import runs this too, so an import of a path while an overwrite of the
+    same path is between its two renames restores the old export, and that
+    overwrite fails with the old export kept.
+    """
+
+    # Only a name this module generates: the prefix and 12 hex digits.
+    name = re.compile(rf"{re.escape(_backup_prefix(destination))}[0-9a-f]{{12}}")
+    found: list[tuple[float, Path]] = []
+    for candidate in destination.parent.glob(
+        f"{glob.escape(_backup_prefix(destination))}*"
+    ):
+        if not name.fullmatch(candidate.name):
+            continue
+        try:
+            found.append((candidate.lstat().st_mtime, candidate))
+        except FileNotFoundError:
+            continue  # Another run consumed it while we listed.
+    backups = [path for _, path in sorted(found)]
+    # Restore the newest backup still present; one another run consumed
+    # first leaves the next newest to try.
+    while backups and not (destination.exists() or destination.is_symlink()):
+        try:
+            os.replace(backups.pop(), destination)
+        except OSError as exc:
+            # An overwrite that installed its export meanwhile wins; a backup
+            # another run consumed leaves the next one to try.
+            if destination.exists() or destination.is_symlink():
+                break
+            if not isinstance(exc, FileNotFoundError):
+                raise
+    if not (destination.exists() or destination.is_symlink()):
+        return
+    for backup in backups:
+        try:
+            if backup.is_dir() and not backup.is_symlink():
+                shutil.rmtree(backup)
+            else:
+                backup.unlink(missing_ok=True)
+        except OSError:
+            # Best effort: a stale backup must not block a usable export,
+            # for example on a read-only mount.
+            continue
 
 
 def _safe_resource_name(raw_name: Any) -> str:
@@ -306,6 +375,7 @@ def _reject_symlink_path(path: Path, *, root: Path) -> None:
 __all__ = [
     "SnapshotIOError",
     "local_path",
+    "recover_interrupted_replace",
     "read_snapshot",
     "validate_payload",
     "write_snapshot",
