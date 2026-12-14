@@ -387,9 +387,12 @@ def normalize_managed_url(url: str, *, allow_insecure_host: str | None = None) -
     try:
         parts = urlsplit(raw)
     except ValueError as exc:
-        # The parser's message quotes the address too.
+        # The parser's message quotes the address too, so neither it nor
+        # the chained exception may reach a traceback.
         detail = "" if hidden else f": {exc}"
-        raise ValueError(f"Managed host URL{shown} is not a URL{detail}.") from exc
+        raise ValueError(f"Managed host URL{shown} is not a URL{detail}.") from (
+            None if hidden else exc
+        )
     # Potpie authenticates with its own token, and anything after ``?`` or
     # ``#`` would end up in front of the API path.
     if "@" in parts.netloc:
@@ -414,9 +417,12 @@ def normalize_managed_url(url: str, *, allow_insecure_host: str | None = None) -
         # and only parses the port when asked for it.
         parts.port
     except ValueError as exc:
-        raise ValueError(
-            f"Managed host URL{shown} has an invalid port: {exc}."
-        ) from exc
+        # The port text can hold a password when a '/' ends the authority
+        # before the '@'.
+        detail = "" if hidden else f": {exc}"
+        raise ValueError(f"Managed host URL{shown} has an invalid port{detail}.") from (
+            None if hidden else exc
+        )
     if parts.scheme == "http" and not is_loopback_host(parts.hostname):
         key = _host_port_key(parts)
         if not (allow_insecure_host or "").strip():

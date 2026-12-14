@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import traceback
 from typing import Any
 
 import pytest
@@ -146,6 +147,7 @@ def test_no_check_refuses_an_address_it_could_never_use(home, monkeypatch, url) 
         ("user:secret@your-host.example", "scheme"),
         ("https://user:secret@[::1", "not a URL"),
         ("https://user:secret@your-host.example\uff0fevil", "not a URL"),
+        ("https://user:secret/foo@your-host.example", "port"),
         ("http://your-host.example/?token=secret", "query string"),
     ],
 )
@@ -153,8 +155,9 @@ def test_a_managed_url_carries_no_credentials_query_or_fragment(url, part) -> No
     """Potpie sends its own token, and its API path is appended to the URL."""
     with pytest.raises(ValueError, match=part) as refused:
         hosts.normalize_managed_url(url)
-    # A secret typed into the address is never printed back.
-    assert "secret" not in str(refused.value)
+    # A secret typed into the address is never printed back, not even in a
+    # traceback of the chained exceptions.
+    assert "secret" not in "".join(traceback.format_exception(refused.value))
 
 
 def test_a_successful_set_stores_the_pair_with_credential_permissions(
