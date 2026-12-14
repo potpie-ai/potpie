@@ -379,13 +379,17 @@ def normalize_managed_url(url: str, *, allow_insecure_host: str | None = None) -
     raw = (url or "").strip()
     if not raw:
         raise ValueError("Managed host URL is empty.")
+    # A secret is typed into an address as user info or a query parameter,
+    # and either can survive into a typo that fails a later check, so no
+    # message repeats an address that holds '@', '?' or '#'.
+    hidden = any(mark in raw for mark in "@?#")
+    shown = "" if hidden else f" {raw!r}"
     try:
         parts = urlsplit(raw)
     except ValueError as exc:
-        raise ValueError(f"Managed host URL {raw!r} is not a URL: {exc}.") from exc
-    # Checked before any message quotes the URL back: a password typed into
-    # it would otherwise be printed. Potpie authenticates with its own token,
-    # and anything after ``?`` or ``#`` ends up in front of the API path.
+        raise ValueError(f"Managed host URL{shown} is not a URL: {exc}.") from exc
+    # Potpie authenticates with its own token, and anything after ``?`` or
+    # ``#`` would end up in front of the API path.
     if "@" in parts.netloc:
         raise ValueError(
             "Managed host URL must not include a user name or password; "
@@ -394,36 +398,36 @@ def normalize_managed_url(url: str, *, allow_insecure_host: str | None = None) -
         )
     if "?" in raw or "#" in raw:
         raise ValueError(
-            f"Managed host URL {raw!r} must not include a query string or "
+            "Managed host URL must not include a query string or "
             "fragment; remove everything from '?' or '#' on."
         )
     if parts.scheme not in ("http", "https"):
         raise ValueError(
-            f"Managed host URL {raw!r} needs an http:// or https:// scheme."
+            f"Managed host URL{shown} needs an http:// or https:// scheme."
         )
     if not parts.hostname:
-        raise ValueError(f"Managed host URL {raw!r} names no host.")
+        raise ValueError(f"Managed host URL{shown} names no host.")
     try:
         # Reading the property is the check: urlsplit keeps the netloc verbatim
         # and only parses the port when asked for it.
         parts.port
     except ValueError as exc:
         raise ValueError(
-            f"Managed host URL {raw!r} has an invalid port: {exc}."
+            f"Managed host URL{shown} has an invalid port: {exc}."
         ) from exc
     if parts.scheme == "http" and not is_loopback_host(parts.hostname):
         key = _host_port_key(parts)
         if not (allow_insecure_host or "").strip():
             raise ValueError(
-                f"Managed host URL {raw!r} uses plain http:// for a non-loopback "
+                f"Managed host URL{shown} uses plain http:// for a non-loopback "
                 "host; use https://, or opt in this one host with "
-                f"'potpie host set {raw} --allow-insecure' "
+                f"'potpie host set {'<url>' if hidden else raw} --allow-insecure' "
                 f"({ALLOW_INSECURE_HOST_ENV}={key} for {MANAGED_URL_ENV})."
             )
         allowed = normalize_insecure_host(str(allow_insecure_host))
         if allowed != key:
             raise ValueError(
-                f"Managed host URL {raw!r} uses plain http://, and the insecure "
+                f"Managed host URL{shown} uses plain http://, and the insecure "
                 f"opt-in names {allowed!r}, not {key!r}."
             )
     return raw.rstrip("/")

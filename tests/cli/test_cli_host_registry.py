@@ -139,16 +139,20 @@ def test_no_check_refuses_an_address_it_could_never_use(home, monkeypatch, url) 
     [
         ("https://user:secret@your-host.example", "password"),
         ("https://secret@your-host.example:8090/graph", "password"),
-        ("https://your-host.example/graph?a=b", "query string"),
+        ("https://your-host.example/graph?token=secret", "query string"),
         ("https://your-host.example/graph?", "query string"),
-        ("https://your-host.example#top", "fragment"),
+        ("https://your-host.example#secret", "fragment"),
+        # Typos that fail an earlier check still hold the secret.
+        ("user:secret@your-host.example", "scheme"),
+        ("https://user:secret@[::1", "not a URL"),
+        ("http://your-host.example/?token=secret", "query string"),
     ],
 )
 def test_a_managed_url_carries_no_credentials_query_or_fragment(url, part) -> None:
     """Potpie sends its own token, and its API path is appended to the URL."""
     with pytest.raises(ValueError, match=part) as refused:
         hosts.normalize_managed_url(url)
-    # A password typed into the address is never printed back.
+    # A secret typed into the address is never printed back.
     assert "secret" not in str(refused.value)
 
 
