@@ -52,11 +52,11 @@ because the ledgers recognize the old events. To rebuild, operators:
 3. Stop new ingestion for each pot, let its queued events and in-flight
    batches finish, and keep ingestion stopped until step 5 passes. A batch
    still running after the reset writes to the reset graph with no ledger
-   event. Then export the events you submitted yourself. The reset deletes
-   every event row for the pot, finished or queued, even when the graph reset
-   then fails. Re-ingesting restores events from connected sources, but not
-   raw episodes or events you posted to `/events/reconcile`, whatever
-   `ingestion_kind` they carry:
+   event. Then export every event row for the pot. The reset deletes every
+   event row for the pot, finished or queued, even when the graph reset then
+   fails. Re-ingesting backfills a bounded set of each connected source's
+   items, and never restores raw episodes or events you posted to
+   `/events/reconcile`, whatever `ingestion_kind` they carry:
 
    ```sql
    SELECT id, ingestion_kind, source_channel, source_system, event_type,
