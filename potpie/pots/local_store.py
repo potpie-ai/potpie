@@ -143,7 +143,6 @@ class LocalPotStore:
             pid = self._resolve_ref(state, ref)
             if pid is None:
                 return None
-            _adopt_legacy_sources(state, pid)
             state["pots"][pid]["name"] = new_name
             return {**state["pots"][pid], "active": state.get("active") == pid}
 
@@ -152,7 +151,6 @@ class LocalPotStore:
             pid = self._resolve_ref(state, ref)
             if pid is None:
                 return None
-            _adopt_legacy_sources(state, pid)
             state["pots"][pid]["archived"] = True
             if state.get("active") == pid:
                 state["active"] = None
@@ -184,7 +182,9 @@ class LocalPotStore:
 
         Pot order follows :meth:`list_pots`, so a caller picking "the single
         matching pot" sees the order the per-pot walk produced. Archived pots
-        are left out: they are not routing candidates for a repo.
+        are left out: they are not routing candidates for a repo. Rows an
+        older version filed under a pot name are left out too: a name can
+        have moved to another pot since, so it cannot decide routing.
         """
         state = self._load()
         sources = state.get("sources", {})
@@ -192,11 +192,7 @@ class LocalPotStore:
         for pot_id, pot in state.get("pots", {}).items():
             if pot.get("archived"):
                 continue
-            for row in (
-                row
-                for key in _source_keys(state, pot_id)
-                for row in sources.get(key, [])
-            ):
+            for row in sources.get(pot_id, []):
                 if row.get("kind") != "repo":
                     continue
                 rows.append(
@@ -270,10 +266,11 @@ class LocalPotStore:
 def _source_keys(state: dict[str, Any], pot_id: str) -> tuple[str, ...]:
     """The keys a pot's sources may be filed under in ``state["sources"]``.
 
-    Older versions filed a source added by pot name under that name. Rows
-    under a live pot's name belong to it only when no other pot, archived
-    ones included, has carried that name: a reused name is ambiguous, so its
-    rows are left unclaimed rather than handed to the newer pot.
+    Older versions filed a source added by pot name under that name, and
+    read it back by the pot's current name. Those rows stay readable that
+    way, but nothing records which pot wrote them, so they never route a
+    repo. A name another pot, archived ones included, also carries is
+    ambiguous, so its rows are left unclaimed.
     """
     pots = state.get("pots", {})
     pot = pots.get(pot_id) or {}
@@ -289,18 +286,6 @@ def _source_keys(state: dict[str, Any], pot_id: str) -> tuple[str, ...]:
     ):
         return (pot_id,)
     return (pot_id, str(name))
-
-
-def _adopt_legacy_sources(state: dict[str, Any], pot_id: str) -> None:
-    """File a pot's name-keyed rows under its id before its name changes.
-
-    A rename or archive breaks the name link, so the rows move first.
-    """
-    sources = state.setdefault("sources", {})
-    for key in _source_keys(state, pot_id)[1:]:
-        rows = sources.pop(key, [])
-        if rows:
-            sources.setdefault(pot_id, []).extend(rows)
 
 
 def _repo_identity_key(value: str) -> str | None:
