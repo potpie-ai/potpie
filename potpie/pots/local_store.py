@@ -143,6 +143,7 @@ class LocalPotStore:
             pid = self._resolve_ref(state, ref)
             if pid is None:
                 return None
+            _adopt_legacy_sources(state, pid)
             state["pots"][pid]["name"] = new_name
             return {**state["pots"][pid], "active": state.get("active") == pid}
 
@@ -151,6 +152,7 @@ class LocalPotStore:
             pid = self._resolve_ref(state, ref)
             if pid is None:
                 return None
+            _adopt_legacy_sources(state, pid)
             state["pots"][pid]["archived"] = True
             if state.get("active") == pid:
                 state["active"] = None
@@ -268,21 +270,37 @@ class LocalPotStore:
 def _source_keys(state: dict[str, Any], pot_id: str) -> tuple[str, ...]:
     """The keys a pot's sources may be filed under in ``state["sources"]``.
 
-    Older versions filed a source added by pot name under that name. A live
-    pot's name is unique among live pots and never another pot's id, so rows
-    under it belong to that pot; an archived pot's name may be reused, so its
-    name-keyed rows are not claimed.
+    Older versions filed a source added by pot name under that name. Rows
+    under a live pot's name belong to it only when no other pot, archived
+    ones included, has carried that name: a reused name is ambiguous, so its
+    rows are left unclaimed rather than handed to the newer pot.
     """
-    pot = state.get("pots", {}).get(pot_id) or {}
+    pots = state.get("pots", {})
+    pot = pots.get(pot_id) or {}
     name = pot.get("name")
     if (
         pot.get("archived")
         or not name
         or name == pot_id
-        or name in state.get("pots", {})
+        or name in pots
+        or any(
+            other.get("name") == name for pid, other in pots.items() if pid != pot_id
+        )
     ):
         return (pot_id,)
     return (pot_id, str(name))
+
+
+def _adopt_legacy_sources(state: dict[str, Any], pot_id: str) -> None:
+    """File a pot's name-keyed rows under its id before its name changes.
+
+    A rename or archive breaks the name link, so the rows move first.
+    """
+    sources = state.setdefault("sources", {})
+    for key in _source_keys(state, pot_id)[1:]:
+        rows = sources.pop(key, [])
+        if rows:
+            sources.setdefault(pot_id, []).extend(rows)
 
 
 def _repo_identity_key(value: str) -> str | None:

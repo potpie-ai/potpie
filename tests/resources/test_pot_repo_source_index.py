@@ -137,3 +137,40 @@ def test_a_source_an_older_version_filed_under_the_pot_name_stays_visible(
     assert pots.source_status(pot_id="shop", source_id="src_old").source_id == "src_old"
     pots.remove_source(pot_id=shop.pot_id, source_id="src_old")
     assert pots.list_sources(pot_id=shop.pot_id) == []
+
+
+def _file_legacy_source(pots: LocalPotManagementService, key: str) -> None:
+    state = pots.store._load()
+    state.setdefault("sources", {})[key] = [
+        {"source_id": "src_old", "kind": "repo", "name": "/srv/x", "location": "/srv/x"}
+    ]
+    pots.store._path.write_text(json.dumps(state), encoding="utf-8")
+
+
+def test_a_legacy_name_keyed_source_follows_its_pot_through_a_rename(
+    tmp_path,
+) -> None:
+    pots = _service(tmp_path)
+    shop = pots.create_pot(name="shop", use=True)
+    _file_legacy_source(pots, "shop")
+
+    pots.rename_pot(ref=shop.pot_id, new_name="store")
+
+    assert [s.source_id for s in pots.list_sources(pot_id=shop.pot_id)] == ["src_old"]
+    assert [r.pot_id for r in pots.list_repo_sources()] == [shop.pot_id]
+    pots.remove_source(pot_id=shop.pot_id, source_id="src_old")
+    assert pots.list_sources(pot_id=shop.pot_id) == []
+
+
+def test_a_new_pot_reusing_an_archived_name_does_not_claim_its_legacy_sources(
+    tmp_path,
+) -> None:
+    pots = _service(tmp_path)
+    old = pots.create_pot(name="shop", use=True)
+    pots.archive_pot(ref=old.pot_id)
+    new = pots.create_pot(name="shop", use=True)
+    _file_legacy_source(pots, "shop")
+
+    assert new.pot_id != old.pot_id
+    assert pots.list_sources(pot_id=new.pot_id) == []
+    assert pots.list_repo_sources() == []
