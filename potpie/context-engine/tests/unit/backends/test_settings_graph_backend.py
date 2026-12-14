@@ -32,6 +32,10 @@ def _clear(monkeypatch: pytest.MonkeyPatch) -> None:
         "FALKORDB_LITE_PATH",
         "CONTEXT_ENGINE_LADYBUG_PATH",
         "LADYBUG_PATH",
+        "CONTEXT_ENGINE_NEO4J_URI",
+        "CONTEXT_ENGINE_NEO4J_URL",
+        "NEO4J_URI",
+        "NEO4J_URL",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -59,6 +63,17 @@ def test_explicit_backend_overrides_the_platform_default(
 ) -> None:
     _clear(monkeypatch)
     monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setenv("GRAPH_DB_BACKEND", "falkordb")
+    assert EnvContextEngineSettings().graph_db_backend() == "falkordb"
+
+
+def test_leftover_neo4j_url_without_a_backend_refuses_to_pick_a_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear(monkeypatch)
+    monkeypatch.setenv("NEO4J_URI", "bolt://graph:7687")
+    with pytest.raises(ValueError, match="ADR-0013"):
+        EnvContextEngineSettings().graph_db_backend()
     monkeypatch.setenv("GRAPH_DB_BACKEND", "falkordb")
     assert EnvContextEngineSettings().graph_db_backend() == "falkordb"
 
