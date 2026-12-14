@@ -57,7 +57,8 @@ because the ledgers recognize the old events. To rebuild, operators:
 
    ```sql
    SELECT ingestion_kind, source_system, event_type, action, source_id,
-          source_event_id, repo_name, occurred_at, payload, idempotency_key
+          source_event_id, provider, provider_host, repo_name, occurred_at,
+          payload, idempotency_key
    FROM context_events
    WHERE pot_id = '<pot-id>'
      AND ingestion_kind IN ('raw_episode', 'agent_reconciliation')
@@ -68,7 +69,8 @@ because the ledgers recognize the old events. To rebuild, operators:
    A `raw_episode` row's `payload` holds the `name`, `episode_body`,
    `source_description`, and `reference_time` that
    `POST /api/v1/context/ingest` takes; send its `idempotency_key` too. An
-   `agent_reconciliation` row maps field for field onto
+   `agent_reconciliation` row, `provider` and `provider_host` included,
+   maps field for field onto
    `POST /api/v1/context/events/reconcile`. Skip rows that a connected source
    will deliver again.
 4. Reset each pot through `POST /api/v1/context/reset` without `skip_ledger`.
