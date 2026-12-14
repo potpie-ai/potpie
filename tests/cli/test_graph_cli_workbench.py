@@ -699,6 +699,58 @@ def test_graph_bulk_advice_never_resumes_into_committed_chunks(tmp_path) -> None
     ) in next_action
 
 
+class _FirstProposalRejected(BulkRecorder):
+    def propose(self, payload, **kwargs):
+        if not self.propose_calls:
+            self.propose_calls.append((payload, None, None))
+            return _proposal(
+                ok=False,
+                status="invalid",
+                issues=(
+                    {"code": "invalid_endpoints", "message": "bad", "op_index": 0},
+                ),
+            )
+        return super().propose(payload, **kwargs)
+
+
+def test_graph_bulk_advice_does_not_resume_past_an_unknown_commit(
+    tmp_path, monkeypatch
+) -> None:
+    # Chunk 1 fails to propose, then chunk 2's commit response is lost. If
+    # chunk 2 landed, --start-chunk 1 would propose it a second time.
+    from potpie.cli import commit_recovery
+
+    def lost_response(*_args, history_command, **_kwargs):
+        raise _common.EngineClientError(
+            SimpleNamespace(
+                code="transport_failed",
+                message="response lost",
+                category="protocol_transport",
+                details={"outcome_unknown": True},
+                recommended_next_action=history_command,
+            )
+        )
+
+    monkeypatch.setattr(commit_recovery, "commit_with_recovery", lost_response)
+    _common.set_json(True)
+    workbench = _FirstProposalRejected(
+        proposal=_proposal(), commit_result=_commit_result()
+    )
+    _common.set_runtime(_Host(_Graph(), graph_workbench=workbench))
+
+    result, manifest = _run_bulk(tmp_path, "--continue-on-error")
+
+    assert result.exit_code == 1, result.output
+    assert [c["status"] for c in manifest["chunks"]] == [
+        "proposal_failed",
+        "commit_outcome_unknown",
+    ]
+    next_action = json.loads(result.output)["recommended_next_action"]
+    assert "Chunk 2 may already be applied" in next_action
+    assert "use it only with the run's --idempotency-key" in next_action
+    assert "rerun with --start-chunk 1" not in next_action
+
+
 class HistoryRecorder:
     def __init__(self, *, history_result):
         self.history_result = history_result

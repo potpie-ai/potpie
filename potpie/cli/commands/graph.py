@@ -3364,6 +3364,8 @@ def _bulk_recovery_advice(run: Mapping[str, Any], *, pot_ref: str) -> str:
         index = int(chunk.get("index") or 0)
         commit = chunk.get("commit")
         if chunk.get("outcome_unknown"):
+            # It may have landed, so a resume from before it is not safe.
+            committed.append(index)
             parts.append(
                 f"Chunk {index} may already be applied: check with "
                 f"'{chunk.get('history_command')}' before retrying it."
@@ -3395,8 +3397,8 @@ def _bulk_recovery_advice(run: Mapping[str, Any], *, pot_ref: str) -> str:
         listed = ", ".join(str(i) for i in not_applied)
         if any(i > first for i in committed):
             parts.append(
-                f"Chunks {listed} did not apply, and later chunks already "
-                f"committed: --start-chunk {first} proposes those again, so use it "
+                f"Chunks {listed} did not apply, and later chunks committed or "
+                f"may have: --start-chunk {first} proposes those again, so use it "
                 "only with the run's --idempotency-key, which reuses their plans."
             )
         else:
