@@ -94,6 +94,17 @@ def test_hashing_embedder_embeds_non_latin_text() -> None:
     for text in ("データベース接続のタイムアウト", "Тайм-аут подключения к базе"):
         assert any(embedder.embed(text))
     assert embedder.embed("snake_case Value") == embedder.embed("snake case value")
+    # Devanagari vowel signs are combining marks; dropping them made हि and हा
+    # the same word.
+    assert embedder.embed("हि") != embedder.embed("हा")
+
+
+def test_word_overlap_score_ignores_punctuation() -> None:
+    from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
+        embedding_score,
+    )
+
+    assert embedding_score("login", "login,") == embedding_score("login", "login")
 
 
 def test_nan_vector_distance_is_not_a_perfect_match() -> None:

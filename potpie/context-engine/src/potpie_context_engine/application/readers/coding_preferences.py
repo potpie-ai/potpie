@@ -41,7 +41,10 @@ from potpie_context_engine.core.ports.claim_query import (
 from potpie_context_engine.core.repository_identity import normalize_repo_ref
 from potpie_context_engine.core.identity import _slugify
 from potpie_context_engine.domain.ranking import Candidate, RankingService
-from potpie_context_engine.domain.scope_match import hierarchical_scope_overlap
+from potpie_context_engine.domain.scope_match import (
+    hierarchical_scope_overlap,
+    path_contains,
+)
 
 
 @dataclass(slots=True)
@@ -191,7 +194,7 @@ def _normalise_scope_for_overlap(scope: Mapping[str, Any]) -> dict[str, Any]:
 def _normalise_scope_value(key: str, value: str) -> str:
     normalized = value.strip().lower()
     if key == "repo":
-        return normalize_repo_ref(value)
+        return normalize_repo_ref(normalized) or normalized
     if key == "project":
         return _slugify(normalized.removeprefix("project:"))
     if key == "service":
@@ -222,6 +225,9 @@ def _row_applies(
     hard_scope: Mapping[str, Any],
     scope_keys: Mapping[str, Any],
 ) -> bool:
+    if _scope_unreadable(row):
+        # A saved scope we cannot read must not pass as global.
+        return False
     rule_scope = _rule_scope(row)
     if _scope_conflicts(row, hard_scope, rule_scope=rule_scope):
         return False
@@ -270,6 +276,26 @@ _PLURAL_SCOPE_KEYS = frozenset(
 )
 
 
+def _scope_unreadable(row: ClaimRow) -> bool:
+    """Whether the rule's saved scope holds a value that is not text or a list of text."""
+    raw = row.properties.get("code_scope")
+    if raw is None:
+        return False
+    if not isinstance(raw, Mapping):
+        return True
+    return any(
+        not (
+            value is None
+            or isinstance(value, str)
+            or (
+                isinstance(value, (list, tuple))
+                and all(isinstance(item, str) for item in value)
+            )
+        )
+        for value in raw.values()
+    )
+
+
 def _rule_scope(row: ClaimRow) -> dict[str, Any] | None:
     """Return the rule's authoritative target plus explicit refinements.
 
@@ -280,8 +306,8 @@ def _rule_scope(row: ClaimRow) -> dict[str, Any] | None:
     conflict checking rejects it for either target rather than guessing.
 
     A list value (or plural key such as ``services``) applies to any of its
-    values. A value that is neither text nor a list of text is kept as is, so
-    the scope matcher refuses it instead of treating the rule as global.
+    values. Callers reject rows with unreadable values first
+    (:func:`_scope_unreadable`), so every value here is text or a list of text.
     """
     target_scope = _scope_from_target(row.object_key)
     raw = row.properties.get("code_scope")
@@ -304,8 +330,6 @@ def _rule_scope(row: ClaimRow) -> dict[str, Any] | None:
             )
             if values:
                 explicit[key] = values[0] if len(values) == 1 else values
-        elif value is not None:
-            explicit[key] = value
     if row.environment:
         explicit.setdefault("environment", row.environment.strip().lower())
 
@@ -330,6 +354,12 @@ def _rule_scope(row: ClaimRow) -> dict[str, Any] | None:
             # is relative to the repository root.  Keep the more specific
             # spelling when one is a complete trailing path of the other.
             merged[key] = max((merged[key], value), key=len)
+        elif key in {"file_path", "path"} and any(
+            path_contains(path, merged[key]) for path in scope_values(value)
+        ):
+            # A refinement such as ``src/payments/**`` that covers the target
+            # path agrees with it; the target is the narrower of the two.
+            continue
         elif merged[key] != value:
             # Preserve both facts as an impossible value.  This ensures the
             # rule cannot match either contradictory scope accidentally.

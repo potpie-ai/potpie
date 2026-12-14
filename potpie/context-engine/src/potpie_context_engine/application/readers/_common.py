@@ -19,6 +19,7 @@ from potpie_context_engine.domain.ranking import (
     TaskContext,
 )
 from potpie_context_engine.domain.scope_match import path_contains
+from potpie_context_engine.domain.words import words as split_words
 
 
 # Resource-store section claims live under the knowledge subgraph. Non-docs
@@ -481,9 +482,6 @@ def _query_haystack(row: ClaimRow) -> str:
     return " ".join(part for part in parts if part).lower()
 
 
-# Words in any script; punctuation, slashes and dashes separate them.
-_WORD_RE = re.compile(r"\w+")
-
 # Two-letter words that carry no topic. Other short words ("db", "ui", "go",
 # "ci") are what the user is asking about and must match.
 _SHORT_STOPWORDS = frozenset(
@@ -493,7 +491,8 @@ _SHORT_STOPWORDS = frozenset(
 
 
 def _words(value: str) -> tuple[str, ...]:
-    return tuple(_WORD_RE.findall(value.casefold()))
+    """Words in any script; punctuation, slashes and dashes separate them."""
+    return tuple(split_words(value))
 
 
 def _query_tokens(value: str) -> tuple[str, ...]:

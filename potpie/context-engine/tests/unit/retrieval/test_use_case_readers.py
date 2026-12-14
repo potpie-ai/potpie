@@ -244,6 +244,8 @@ def test_coding_preferences_reader_applies_plural_file_paths_and_rejects_unreada
         ("The decision was made last week", "ci", False),
         ("Fix the flaky CI/CD pipeline", "ci", True),
         ("ログイン 失敗 タイムアウト", "タイムアウト", True),
+        ("कि", "की", False),
+        ("किताब पढ़ो", "किताब", True),
     ],
 )
 def test_row_matches_query_compares_whole_words(
@@ -2121,3 +2123,54 @@ def test_infra_topology_depth_disclosure_reader_bound_is_the_view_contracts_boun
         2,
         response.meta["effective_depth"],
     )
+
+
+def test_coding_preferences_reader_keeps_saved_scopes_consistent() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:api",
+            object_key="repo:acme/api",
+            fact="api rule",
+        )
+    )
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:client",
+            object_key="code:repo:acme/api:src/payments/client.py",
+            fact="client rule",
+            properties={"code_scope": {"file_paths": ["src/payments/**"]}},
+        )
+    )
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:bad-project",
+            object_key="scope:any",
+            fact="bad project rule",
+            properties={"code_scope": {"project": 123}},
+        )
+    )
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:bad-service",
+            object_key="service:payments",
+            fact="bad service rule",
+            properties={"code_scope": {"services": {"name": "ledger"}}},
+        )
+    )
+    reader = CodingPreferencesReader(claim_query=store, ranker=RankingService())
+
+    def keys(scope: dict[str, object]) -> set[str]:
+        response = reader.read(ReadRequest(pot_id="pot-1", scope=scope, max_items=10))
+        return {r.candidate.payload["subject_key"] for r in response.items}
+
+    assert keys({"repos": ["REPO:acme/api"]}) >= {"policy:api"}
+    assert "policy:client" in keys(
+        {"repo": "acme/api", "file_path": "src/payments/client.py"}
+    )
+    assert "policy:bad-project" not in keys({"project": "ledger"})
+    assert not {"policy:bad-project", "policy:bad-service"} & keys({})

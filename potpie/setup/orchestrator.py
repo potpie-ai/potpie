@@ -311,17 +311,17 @@ class DefaultSetupOrchestrator:
         prepare = getattr(embedder, "prepare", None)
         if embedder is None or not callable(prepare):
             if mode in SEMANTIC_EMBEDDER_ALIASES and (
-                getattr(embedder, "name", None) == "local-hashing-v1"
+                getattr(embedder, "name", None) == "local-hashing-v2"
             ):
                 return StepResult(
                     "embeddings.model",
                     FAILED,
-                    "sentence-transformers is unavailable; using local-hashing-v1 "
+                    "sentence-transformers is unavailable; using local-hashing-v2 "
                     f"— {SEMANTIC_EMBEDDINGS_INSTALL_HINT}",
                     metadata={
                         "mode": plan.embeddings,
                         "model": plan.embedding_model,
-                        "fallback": "local-hashing-v1",
+                        "fallback": "local-hashing-v2",
                     },
                 )
             return StepResult(

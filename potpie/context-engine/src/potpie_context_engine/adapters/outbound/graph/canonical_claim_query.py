@@ -9,6 +9,7 @@ from collections.abc import Iterable, Sequence
 from datetime import datetime, timezone
 
 from potpie_context_engine.core.repository_visibility import NO_REPOSITORY
+from potpie_context_engine.domain.words import words as split_words
 from potpie_context_engine.core.ports.claim_query import (
     ClaimQueryFilter,
     ClaimRow,
@@ -145,8 +146,9 @@ def embedding_score(fact: str | None, query: str) -> float:
     """Token-overlap stand-in for native vector similarity."""
     if not fact:
         return 0.0
-    a = set(query.lower().split())
-    b = set(fact.lower().split())
+    # Whole words, so "login," in a query still matches "login" in a fact.
+    a = set(split_words(query))
+    b = set(split_words(fact))
     if not a or not b:
         return 0.0
     base = len(a & b) / len(a | b)

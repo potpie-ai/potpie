@@ -67,7 +67,7 @@ class FakeResources:
             chunks=9,
             windows=31,
             pending_embeddings=0,
-            embedder="local-hashing-v1",
+            embedder="local-hashing-v2",
             dimensions=256,
             location="index/resources.sqlite3",
             replica="host:1",

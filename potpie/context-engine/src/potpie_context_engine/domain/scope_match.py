@@ -18,7 +18,6 @@ unified retriever) so scope logic lives in one place. It scores how well a
 
 from __future__ import annotations
 
-import re
 from typing import Any, Iterable, Mapping
 
 # ``path``/``file_path`` and ``symbol`` use containment; every other dimension
@@ -85,29 +84,66 @@ def normalize_path(path: str) -> str:
     return "/".join(parts)
 
 
-def _glob_regex(pattern: str) -> re.Pattern[str]:
+def _glob_tokens(pattern: str) -> list[str]:
+    """Split a glob into ``**/``, ``/**`` (at the end), ``**``, ``*``, ``?`` and
+    single literal characters."""
     out: list[str] = []
     i = 0
     while i < len(pattern):
         if pattern.startswith("**/", i):
-            out.append("(?:.*/)?")
+            out.append("**/")
             i += 3
         elif pattern.startswith("/**", i) and i + 3 == len(pattern):
-            out.append("(?:/.*)?")
+            out.append("/**")
             i += 3
         elif pattern.startswith("**", i):
-            out.append(".*")
+            out.append("**")
             i += 2
-        elif pattern[i] == "*":
-            out.append("[^/]*")
-            i += 1
-        elif pattern[i] == "?":
-            out.append("[^/]")
-            i += 1
         else:
-            out.append(re.escape(pattern[i]))
+            out.append(pattern[i])
             i += 1
-    return re.compile("".join(out))
+    return out
+
+
+def _glob_match(pattern: str, text: str) -> bool:
+    """Whether the whole of ``text`` matches ``pattern``.
+
+    ``*`` and ``?`` stay within one path segment, ``**`` crosses segments,
+    ``**/`` matches zero or more leading directories, a trailing ``/**`` matches
+    the directory and everything under it, and every other character is
+    literal. It tracks the set of text positions each step can reach instead of
+    backtracking, so a glob with many ``*`` costs at most
+    ``len(pattern) * len(text) ** 2`` steps rather than exponential time.
+    """
+    n = len(text)
+    reach = {0}
+    for token in _glob_tokens(pattern):
+        nxt: set[int] = set()
+        for p in reach:
+            if token == "*":
+                q = p
+                nxt.add(q)
+                while q < n and text[q] != "/":
+                    q += 1
+                    nxt.add(q)
+            elif token == "**":
+                nxt.update(range(p, n + 1))
+            elif token == "**/":
+                nxt.add(p)
+                nxt.update(q + 1 for q in range(p, n) if text[q] == "/")
+            elif token == "/**":
+                nxt.add(p)
+                if p < n and text[p] == "/":
+                    nxt.update(range(p + 1, n + 1))
+            elif token == "?":
+                if p < n and text[p] != "/":
+                    nxt.add(p + 1)
+            elif p < n and text[p] == token:
+                nxt.add(p + 1)
+        if not nxt:
+            return False
+        reach = nxt
+    return n in reach
 
 
 def path_contains(rule_path: str, task_path: str) -> bool:
@@ -122,10 +158,9 @@ def path_contains(rule_path: str, task_path: str) -> bool:
         return True  # a bare glob == repo-wide
     if not _GLOB_CHARS & set(rule):
         return task == rule or task.startswith(rule + "/")
-    pattern = _glob_regex(rule)
     parts = task.split("/")
     return any(
-        pattern.fullmatch("/".join(parts[:end])) for end in range(len(parts), 0, -1)
+        _glob_match(rule, "/".join(parts[:end])) for end in range(len(parts), 0, -1)
     )
 
 

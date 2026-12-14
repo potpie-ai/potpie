@@ -32,7 +32,6 @@ import json
 import logging
 import math
 import os
-import re
 import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -52,12 +51,10 @@ from potpie_context_engine.core.ports.resource_index import (
     embedding_model_is_calibrated,
 )
 from potpie_context_engine.domain.ports.embedder import EmbedderPort
+from potpie_context_engine.domain.words import words as split_words
 
 _DEFAULT_DIMENSIONS = 256
 DEFAULT_SENTENCE_TRANSFORMER_MODEL = "all-MiniLM-L6-v2"
-# Letters and digits in any script. Underscore still separates words, as the
-# ASCII-only pattern did, so ASCII text hashes exactly as before.
-_WORD_RE = re.compile(r"[^\W_]+")
 _CHAR_NGRAM_MIN = 3
 _CHAR_NGRAM_MAX = 4
 _KNOWN_SENTENCE_TRANSFORMER_DIMS = {
@@ -72,7 +69,9 @@ class HashingEmbedder:
     """Deterministic feature-hashing embedder (the bundled local default)."""
 
     dimensions: int = _DEFAULT_DIMENSIONS
-    name: str = "local-hashing-v1"
+    # v2: words in every script, not ASCII only. The new name tells stores
+    # that vectors written by v1 are in a different space and need re-embedding.
+    name: str = "local-hashing-v2"
 
     calibrated: bool = False
     """Its cosine ranks, but does not measure meaning — see ``EmbedderPort``.
@@ -198,7 +197,10 @@ def _features(text: str):
     """
     if not text:
         return
-    words = _WORD_RE.findall(text.casefold())
+    # Letters, digits and combining marks in any script. Underscore still
+    # separates words, as the ASCII-only pattern did, so ASCII text hashes
+    # exactly as before.
+    words = split_words(text, underscore=False)
     for word in words:
         yield (f"w:{word}", 1.0)
         # Bound the n-gram cost on very long tokens.

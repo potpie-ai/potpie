@@ -100,3 +100,27 @@ def test_unreadable_rule_scope_is_not_global() -> None:
     assert (
         hierarchical_scope_overlap({"service": "x"}, {"service": {"name": "x"}}) == 0.0
     )
+
+
+def test_wildcard_heavy_glob_is_checked_in_bounded_time() -> None:
+    import time
+
+    started = time.perf_counter()
+    assert not path_contains("*a" * 14 + "b", "a" * 28)
+    assert time.perf_counter() - started < 0.5
+
+
+@pytest.mark.parametrize(
+    ("rule", "task", "expected"),
+    [
+        ("src/*/client.py", "src/payments/client.py", True),
+        ("src/*.py", "src/payments/client.py", False),
+        ("src/**/*.py", "src/payments/api/client.py", True),
+        ("**/client.py", "client.py", True),
+        ("src/payments/**", "src/payments", True),
+        ("src/pay?ents", "src/payments/client.py", True),
+        ("src/pay?ents", "src/pay/ents", False),
+    ],
+)
+def test_glob_segments_and_double_star(rule: str, task: str, expected: bool) -> None:
+    assert path_contains(rule, task) is expected

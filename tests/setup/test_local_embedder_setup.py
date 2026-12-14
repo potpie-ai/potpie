@@ -45,7 +45,7 @@ def test_no_config_defaults_to_bundled_hashing_embedder(
     embedder = local_embedder.build_embedder()
 
     assert isinstance(embedder, HashingEmbedder)
-    assert embedder.name == "local-hashing-v1"
+    assert embedder.name == "local-hashing-v2"
 
 
 def test_build_embedder_reads_setup_sentence_transformer_config(
@@ -243,10 +243,10 @@ def test_setup_reports_semantic_alias_hashing_fallback() -> None:
 
     assert step.state == FAILED
     assert step.detail.startswith(
-        "sentence-transformers is unavailable; using local-hashing-v1"
+        "sentence-transformers is unavailable; using local-hashing-v2"
     )
     assert "potpie[embeddings]" in step.detail
-    assert step.metadata["fallback"] == "local-hashing-v1"
+    assert step.metadata["fallback"] == "local-hashing-v2"
 
 
 def test_explicit_sentence_transformers_without_the_extra_names_it(
