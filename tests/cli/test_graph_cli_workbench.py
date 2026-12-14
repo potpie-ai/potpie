@@ -748,7 +748,8 @@ def test_graph_bulk_advice_does_not_resume_past_an_unknown_commit(
     next_action = json.loads(result.output)["recommended_next_action"]
     assert "Chunk 2 may already be applied" in next_action
     # The test payload carries an idempotency key, so chunk 2 reuses its plan.
-    assert "only with the same input and --idempotency-key" in next_action
+    assert "only with the original input and flags unchanged" in next_action
+    assert "exactly as the first run passed or omitted it" in next_action
     assert "fix their input and rerun" not in next_action
 
 

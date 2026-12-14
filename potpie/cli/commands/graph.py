@@ -3413,8 +3413,9 @@ def _bulk_recovery_advice(run: Mapping[str, Any], *, pot_ref: str) -> str:
         elif later:
             parts.append(
                 f"Chunks {listed} did not apply. Rerun with --start-chunk {first} "
-                "only with the same input and --idempotency-key, so the chunks "
-                "that committed after them reuse their plans."
+                "only with the original input and flags unchanged, including "
+                "--idempotency-key exactly as the first run passed or omitted it, "
+                "so every chunk keeps its key and reuses its plan."
             )
         else:
             parts.append(
