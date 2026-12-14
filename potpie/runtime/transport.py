@@ -12,7 +12,13 @@ from typing import Literal
 import httpx
 
 from potpie.runtime.codec import decode_response, encode_http_body
+from potpie.runtime.operations import (
+    ENGINE_OPERATION_CATALOG,
+    SafetyClass,
+    effective_operation_spec,
+)
 from potpie.runtime.protocol import (
+    EngineOperationRequest,
     ProtocolRequest,
     ProtocolResponse,
     TransportFailure,
@@ -57,7 +63,15 @@ class RuntimeEndpoint:
 
 
 class HttpDaemonTransport:
-    """Send one typed protocol over authenticated UDS or loopback TCP HTTP."""
+    """Send one typed protocol over authenticated UDS or loopback TCP HTTP.
+
+    ``timeout_s`` bounds every request except the wait for a write's answer.
+    A read that times out is safe to retry, but a write keeps running in the
+    daemon after the client stops waiting, so giving up only turns a long
+    import or repair into an unknown outcome that invites a second write.
+    Connecting and sending stay bounded, so a daemon that is down still fails
+    fast.
+    """
 
     def __init__(
         self,
@@ -73,6 +87,7 @@ class HttpDaemonTransport:
         self.endpoint = endpoint
         self._bearer_token = bearer_token
         self._timeout = httpx.Timeout(timeout_s)
+        self._write_timeout = httpx.Timeout(timeout_s, read=None)
         self._client: httpx.AsyncClient | None = None
         self._client_lock = asyncio.Lock()
 
@@ -86,6 +101,7 @@ class HttpDaemonTransport:
                     "Authorization": f"Bearer {self._bearer_token}",
                     "Content-Type": "application/json",
                 },
+                timeout=self._timeout_for(request),
             )
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
             raise TransportFailure(code="daemon_unavailable", dispatched=False) from exc
@@ -117,6 +133,15 @@ class HttpDaemonTransport:
                 dispatched=True,
             )
         return decoded.value
+
+    def _timeout_for(self, request: ProtocolRequest) -> httpx.Timeout:
+        if isinstance(request, EngineOperationRequest):
+            spec = effective_operation_spec(
+                ENGINE_OPERATION_CATALOG[request.operation], request.payload
+            )
+            if spec.safety is not SafetyClass.SHARED_CONTEXT_READ:
+                return self._write_timeout
+        return self._timeout
 
     async def close(self) -> None:
         async with self._client_lock:

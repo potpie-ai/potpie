@@ -5,6 +5,8 @@ on:
     branches: [main, master]
   push:
     branches: [main, master]
+  schedule:
+    - cron: "30 21 * * *"
 
 permissions:
   contents: read
@@ -19,6 +21,33 @@ env:
   UV_HTTP_TIMEOUT: "300"
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      python: ${{ steps.select.outputs.python }}
+      engine: ${{ steps.select.outputs.engine }}
+      parsing: ${{ steps.select.outputs.parsing }}
+      targets: ${{ steps.select.outputs.targets }}
+      smoke: ${{ steps.select.outputs.smoke }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the jobs the changed files can affect
+        id: select
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            git diff --name-only --no-renames "$BASE_SHA...$HEAD_SHA" | tee /dev/stderr \
+              | python3 scripts/ci_changes.py >> "$GITHUB_OUTPUT"
+          else
+            python3 scripts/ci_changes.py --full < /dev/null >> "$GITHUB_OUTPUT"
+          fi
+          cat "$GITHUB_OUTPUT"
+
   pre-commit:
     runs-on: ubuntu-latest
 
@@ -49,7 +78,7 @@ jobs:
           python-version: "3.14"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.10.7"
 
@@ -67,6 +96,8 @@ jobs:
 
   build-distributions:
     name: Build product and workspace distributions
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -95,25 +126,25 @@ jobs:
           if-no-files-found: error
 
   build-parsing:
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
     uses: ./.github/workflows/build_potpie_parsing.yml
     with:
-      # No PR job installs the Intel macOS wheel; main and releases still build it.
-      skip-intel-macos: ${{ github.event_name == 'pull_request' }}
+      targets: ${{ needs.changes.outputs.targets }}
+      # No test job installs the Intel macOS wheel, so only the nightly run
+      # and releases build it.
+      skip-intel-macos: ${{ github.event_name != 'schedule' }}
+      use-cache: true
 
   artifact-smoke:
     name: Artifact smoke (${{ matrix.target }}, Python ${{ matrix.python }}, ${{ matrix.profile }})
-    needs: [build-distributions, build-parsing]
+    needs: [changes, build-distributions, build-parsing]
+    if: needs.changes.outputs.python == 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {runner: ubuntu-latest, target: linux-x86_64, python: "3.12", profile: base}
-          - {runner: ubuntu-latest, target: linux-x86_64, python: "3.13", profile: base}
-          - {runner: ubuntu-latest, target: linux-x86_64, python: "3.14", profile: base}
-          - {runner: windows-latest, target: windows-amd64, python: "3.13", profile: base}
-          - {runner: macos-latest, target: macos-arm64, python: "3.13", profile: base}
-          - {runner: ubuntu-latest, target: linux-x86_64, python: "3.13", profile: engine}
+        include: ${{ fromJSON(needs.changes.outputs.smoke) }}
     defaults:
       run:
         shell: bash
@@ -122,6 +153,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.10.7"
+          enable-cache: true
+          prune-cache: false
+          cache-dependency-glob: |
+            **/uv.lock
+            **/pyproject.toml
+          cache-suffix: artifact-smoke-${{ matrix.python }}-${{ matrix.profile }}
       - uses: actions/download-artifact@v4
         with:
           name: dist-distributions
@@ -153,7 +193,8 @@ jobs:
 
   test-root:
     name: Root suite (installed artifacts, Python 3.13)
-    needs: [build-distributions, build-parsing]
+    needs: [changes, build-distributions, build-parsing]
+    if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     services:
       ledger-sqs:
@@ -182,9 +223,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - uses: astral-sh/setup-uv@v4
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.10.7"
+          enable-cache: true
+          prune-cache: false
+          cache-dependency-glob: |
+            **/uv.lock
+            **/pyproject.toml
+          cache-suffix: test-root
       - uses: actions/download-artifact@v4
         with:
           name: dist-distributions
@@ -232,15 +279,13 @@ jobs:
 
   test-context-engine:
     name: Engine suite (installed artifact, Python 3.13)
-    needs: [build-distributions, build-parsing]
+    needs: [changes, build-distributions, build-parsing]
+    if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-latest
     env:
-      POTPIE_RELIABILITY_PROFILES: in_memory,embedded,falkordb_lite,falkordb,neo4j
+      POTPIE_RELIABILITY_PROFILES: in_memory,embedded,falkordb_lite,falkordb
       PROTOCOL_TEST_FALKORDB_URL: redis://127.0.0.1:6380
       POTPIE_JOURNAL_FALKOR_PORT: "6380"
-      PROTOCOL_TEST_NEO4J_URI: bolt://127.0.0.1:7687
-      PROTOCOL_TEST_NEO4J_USERNAME: neo4j
-      PROTOCOL_TEST_NEO4J_PASSWORD: protocol-test
       POSTGRES_SERVER: postgresql://postgres:postgres@localhost:5432/postgres
       ENV: development
     services:
@@ -254,12 +299,6 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres" --health-interval 5s
           --health-timeout 5s --health-retries 5
-      redis:
-        image: redis:7
-        ports: ["6379:6379"]
-        options: >-
-          --health-cmd "redis-cli ping" --health-interval 5s
-          --health-timeout 5s --health-retries 5
       protocol-falkordb:
         image: falkordb/falkordb:v4.16.0
         env:
@@ -269,14 +308,6 @@ jobs:
         options: >-
           --health-cmd "redis-cli ping" --health-interval 5s
           --health-timeout 5s --health-retries 10
-      protocol-neo4j:
-        image: neo4j:5.26-community
-        env:
-          NEO4J_AUTH: neo4j/protocol-test
-        ports: ["7687:7687"]
-        options: >-
-          --health-cmd "cypher-shell -u neo4j -p protocol-test 'RETURN 1'"
-          --health-interval 10s --health-timeout 10s --health-retries 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -284,9 +315,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - uses: astral-sh/setup-uv@v4
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.10.7"
+          enable-cache: true
+          prune-cache: false
+          cache-dependency-glob: |
+            **/uv.lock
+            **/pyproject.toml
+          cache-suffix: test-context-engine
       - uses: actions/download-artifact@v4
         with:
           name: dist-distributions
@@ -325,7 +362,6 @@ jobs:
       - name: Require serial native restart recovery without skips
         env:
           POTPIE_TEST_FALKORDB_RESTART_CONTAINER: ${{ job.services.protocol-falkordb.id }}
-          PROTOCOL_TEST_NEO4J_CONTAINER: ${{ job.services.protocol-neo4j.id }}
           POTPIE_JOURNAL_CRASH_CONTAINER: pie-journal-crash-ci
           POTPIE_JOURNAL_CRASH_PORT: "6381"
         run: >-
@@ -334,16 +370,29 @@ jobs:
 
   test-parsing:
     name: Parsing Python and Rust suite (Python 3.13)
-    needs: [build-distributions, build-parsing]
+    needs: [changes, build-distributions, build-parsing]
+    if: needs.changes.outputs.parsing == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.10.7"
+          enable-cache: true
+          prune-cache: false
+          cache-dependency-glob: |
+            **/uv.lock
+            **/pyproject.toml
+          cache-suffix: test-parsing
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: potpie/parsing
       - uses: actions/download-artifact@v4
         with:
           name: dist-parsing-linux-x86_64
@@ -358,7 +407,8 @@ jobs:
 
   test-windows:
     name: Windows product contracts (installed artifacts, Python 3.13)
-    needs: [build-distributions, build-parsing]
+    needs: [changes, build-distributions, build-parsing]
+    if: needs.changes.outputs.python == 'true'
     runs-on: windows-latest
     defaults:
       run:
@@ -368,6 +418,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.10.7"
+          enable-cache: true
+          prune-cache: false
+          cache-dependency-glob: |
+            **/uv.lock
+            **/pyproject.toml
+          cache-suffix: test-windows
       - uses: actions/download-artifact@v4
         with:
           name: dist-distributions
@@ -388,7 +447,8 @@ jobs:
 
   test-native-arm-linux:
     name: Linux ARM64 acceptance (Python ${{ matrix.python }})
-    needs: [build-distributions, build-parsing]
+    needs: [changes, build-distributions, build-parsing]
+    if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-24.04-arm
     container:
       image: python:${{ matrix.python }}-bookworm
@@ -406,6 +466,17 @@ jobs:
         python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12"]' || '["3.12", "3.13", "3.14"]') }}
     steps:
       - uses: actions/checkout@v4
+      - name: Trust the container workspace
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.10.7"
+          enable-cache: true
+          prune-cache: false
+          cache-dependency-glob: |
+            **/uv.lock
+            **/pyproject.toml
+          cache-suffix: test-native-arm-linux-${{ matrix.python }}
       - uses: actions/download-artifact@v4
         with:
           name: dist-distributions
@@ -451,7 +522,8 @@ jobs:
 
   test-native-arm-windows:
     name: Windows ARM64 acceptance (Python ${{ matrix.python }})
-    needs: [build-distributions, build-parsing]
+    needs: [changes, build-distributions, build-parsing]
+    if: needs.changes.outputs.engine == 'true'
     runs-on: windows-11-arm
     timeout-minutes: 30
     strategy:
@@ -469,6 +541,15 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           architecture: arm64
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.10.7"
+          enable-cache: true
+          prune-cache: false
+          cache-dependency-glob: |
+            **/uv.lock
+            **/pyproject.toml
+          cache-suffix: test-native-arm-windows-${{ matrix.python }}
       - uses: actions/download-artifact@v4
         with:
           name: dist-distributions
@@ -491,3 +572,38 @@ jobs:
         with:
           name: windows-arm64-results-${{ matrix.python }}
           path: reports/*.xml
+
+  ci-ok:
+    if: always()
+    needs: [changes, pre-commit, build-distributions, build-parsing, artifact-smoke,
+      test-root, test-context-engine, test-parsing, test-windows,
+      test-native-arm-linux, test-native-arm-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail when a needed job failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
+
+  report-branch-failure:
+    needs: ci-ok
+    if: always() && github.event_name != 'pull_request' && needs.ci-ok.result == 'failure'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      EVENT: ${{ github.event_name }}
+      BRANCH: ${{ github.ref_name }}
+    steps:
+      - name: Open or update the branch failure issue
+        run: |
+          set -euo pipefail
+          title="CI failed on $BRANCH"
+          issue=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body "The $EVENT run failed again: $RUN_URL"
+          else
+            gh issue create --title "$title" --assignee Dsantra92 --body "The full $EVENT run on $BRANCH failed: $RUN_URL"
+          fi

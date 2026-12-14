@@ -484,7 +484,7 @@ def test_default_backend_preserves_primary_env_precedence(
 
     monkeypatch.setattr(lifecycle.sys, "platform", platform)
     monkeypatch.setenv("CONTEXT_ENGINE_BACKEND", " embedded ")
-    monkeypatch.setenv("GRAPH_DB_BACKEND", "neo4j")
+    monkeypatch.setenv("GRAPH_DB_BACKEND", "falkordb")
 
     assert default_backend_profile() == "embedded"
 
