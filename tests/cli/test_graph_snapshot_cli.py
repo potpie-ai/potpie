@@ -275,10 +275,14 @@ def test_an_overwrite_deletes_backups_left_beside_an_export(tmp_path: Path) -> N
     (stale / "manifest.json").write_text("{}", encoding="utf-8")
     unrelated = tmp_path / ".other.backup-0123456789ab"
     unrelated.mkdir()
+    # Named like a backup, but not one this command generates.
+    lookalike = tmp_path / ".backup.backup-not-a-token"
+    lookalike.mkdir()
 
     write_snapshot(str(destination), _payload(), overwrite=True)
 
     assert sorted(p.name for p in tmp_path.iterdir()) == [
+        ".backup.backup-not-a-token",
         ".other.backup-0123456789ab",
         "backup",
     ]

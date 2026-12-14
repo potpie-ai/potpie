@@ -11,6 +11,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import re
 import secrets
 import shutil
 import tempfile
@@ -313,18 +314,32 @@ def recover_interrupted_replace(destination: Path) -> None:
     overwrite fails with the old export kept.
     """
 
-    prefix = _backup_prefix(destination)
-    backups = sorted(
-        destination.parent.glob(f"{glob.escape(prefix)}*"),
-        key=lambda path: path.lstat().st_mtime,
-    )
+    # Only a name this module generates: the prefix and 12 hex digits.
+    name = re.compile(rf"{re.escape(_backup_prefix(destination))}[0-9a-f]{{12}}")
+    found: list[tuple[float, Path]] = []
+    for candidate in destination.parent.glob(
+        f"{glob.escape(_backup_prefix(destination))}*"
+    ):
+        if not name.fullmatch(candidate.name):
+            continue
+        try:
+            found.append((candidate.lstat().st_mtime, candidate))
+        except FileNotFoundError:
+            continue  # Another run consumed it while we listed.
+    backups = [path for _, path in sorted(found)]
     if backups and not (destination.exists() or destination.is_symlink()):
-        os.replace(backups.pop(), destination)
+        try:
+            os.replace(backups.pop(), destination)
+        except FileNotFoundError:
+            pass  # Another run restored it first.
     for backup in backups:
-        if backup.is_dir() and not backup.is_symlink():
-            shutil.rmtree(backup)
-        else:
-            backup.unlink(missing_ok=True)
+        try:
+            if backup.is_dir() and not backup.is_symlink():
+                shutil.rmtree(backup)
+            else:
+                backup.unlink(missing_ok=True)
+        except FileNotFoundError:
+            continue
 
 
 def _safe_resource_name(raw_name: Any) -> str:
