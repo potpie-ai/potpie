@@ -44,8 +44,8 @@ def test_engine_services_are_composed_on_first_use_and_only_once(
     built: list[object] = []
     build_index = composition._resource_index
 
-    def counting_index():
-        built.append(index := build_index())
+    def counting_index(home):
+        built.append(index := build_index(home))
         return index
 
     monkeypatch.setattr(composition, "_resource_index", counting_index)
@@ -73,7 +73,7 @@ def test_a_failed_engine_composition_closes_what_it_opened(
     monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
     closed: list[int] = []
 
-    def opening_index() -> SimpleNamespace:
+    def opening_index(_home: object) -> SimpleNamespace:
         attempt = len(closed)
         return SimpleNamespace(close=lambda: closed.append(attempt))
 
@@ -89,6 +89,26 @@ def test_a_failed_engine_composition_closes_what_it_opened(
             _ = runtime.engine
 
     assert closed == [0, 1]
+
+
+def test_engine_services_use_the_home_the_runtime_was_built_with(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The engine is composed later, so a home changed in between must not
+    # split its stores across two homes.
+    built_home = tmp_path / "built"
+    later_home = tmp_path / "later"
+    monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(built_home))
+    runtime = build_local_runtime(backend=InMemoryGraphBackend())
+    monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(later_home))
+    try:
+        resources = runtime.engine.resources
+
+        assert resources.store.home == built_home
+        assert resources.index.home == built_home
+        assert not later_home.exists()
+    finally:
+        runtime.close()
 
 
 @pytest.mark.parametrize("package", ["potpie.runtime", "potpie_context_engine"])

@@ -3,6 +3,7 @@ from __future__ import annotations
 # ruff: noqa: S101 - pytest integration tests use assertions intentionally.
 
 import asyncio
+import os
 import signal
 import stat
 import subprocess
@@ -413,4 +414,67 @@ async def test_cancelled_start_terminates_the_unrecorded_child() -> None:
     assert observer.pid is not None
     assert not pid_alive(observer.pid)
     assert controller.pid is None
+    assert observer.closed == 1
+
+
+class _StubbornChildObserver(_FallbackObserver):
+    """Fails readiness once the child has started ignoring SIGTERM."""
+
+    def __init__(self, marker: Path) -> None:
+        super().__init__(ready=False)
+        self.marker = marker
+        self.failed = asyncio.Event()
+        self.pid: int | None = None
+
+    async def wait_ready(self, process, *, timeout_s: float):
+        self.pid = process.pid
+        deadline = asyncio.get_running_loop().time() + timeout_s
+        while not self.marker.exists():
+            assert asyncio.get_running_loop().time() < deadline, "child never started"
+            await asyncio.sleep(0.01)
+        self.failed.set()
+        return await super().wait_ready(process, timeout_s=timeout_s)
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM cannot be ignored")
+async def test_cancelling_a_failed_start_while_stopping_kills_the_child(
+    tmp_path: Path,
+) -> None:
+    # Readiness failed and the child ignores SIGTERM, so start() is waiting
+    # out the stop timeout when Ctrl+C lands. It must not leave the child
+    # running unrecorded.
+    marker = tmp_path / "ignoring-sigterm"
+    child = (
+        "import pathlib, signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "pathlib.Path(sys.argv[1]).touch()\n"
+        "time.sleep(60)\n"
+    )
+    observer = _StubbornChildObserver(marker)
+    controller = DaemonController(
+        boot_factory=lambda: DaemonBootSpec(
+            launch=DaemonLaunchSpec(
+                command=(sys.executable, "-c", child, str(marker)),
+            ),
+            observer=observer,
+        ),
+        readiness_timeout_s=30,
+        stop_timeout_s=60,
+    )
+
+    start = asyncio.ensure_future(controller.start())
+    await asyncio.wait_for(observer.failed.wait(), timeout=30)
+    await asyncio.sleep(0.2)
+    assert not start.done()
+    start.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start
+
+    assert observer.pid is not None
+    _, status = await asyncio.wait_for(
+        asyncio.to_thread(os.waitpid, observer.pid, 0), timeout=10
+    )
+    assert os.WIFSIGNALED(status)
+    assert os.WTERMSIG(status) == signal.SIGKILL
     assert observer.closed == 1

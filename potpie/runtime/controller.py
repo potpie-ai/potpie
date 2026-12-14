@@ -331,11 +331,7 @@ class DaemonController:
                 if not isinstance(exc, Exception):
                     # Cancellation or Ctrl+C. The child runs in its own session
                     # and is not yet recorded, so nothing else would stop it.
-                    try:
-                        await self._bounded_terminate(process)
-                    finally:
-                        await self._close_observer(boot.observer)
-                        await self._close_log_target()
+                    await self._abandon_start(process, boot.observer)
                     raise
                 ready = Failure(
                     ResourceLifecycleError(
@@ -345,9 +341,7 @@ class DaemonController:
                     )
                 )
             if isinstance(ready, Failure):
-                await self._bounded_terminate(process)
-                await self._close_observer(boot.observer)
-                await self._close_log_target()
+                await self._abandon_start(process, boot.observer)
                 return Failure(
                     ResourceLifecycleError(
                         code="daemon_readiness_failed",
@@ -540,6 +534,24 @@ class DaemonController:
             if path.exists():
                 return path.read_text(encoding="utf-8", errors="replace").splitlines()
         return []
+
+    async def _abandon_start(
+        self, process: DaemonProcessHandle, observer: DaemonProcessObserver
+    ) -> None:
+        """Stop the child of a start that did not succeed, then release the rest.
+
+        Nothing else knows this child yet, so a cancellation that lands while
+        it is being stopped kills it outright instead of leaving it running.
+        """
+        try:
+            await self._bounded_terminate(process)
+        except BaseException:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            raise
+        finally:
+            await self._close_observer(observer)
+            await self._close_log_target()
 
     async def _bounded_terminate(self, process: DaemonProcessHandle) -> StopResult:
         if process.returncode is not None:
