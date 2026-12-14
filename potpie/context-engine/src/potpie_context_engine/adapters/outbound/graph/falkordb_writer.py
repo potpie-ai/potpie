@@ -80,8 +80,11 @@ _AOF_DIRNAME = "appendonlydir"
 _AOF_MANIFEST = "appendonly.aof.manifest"
 
 # A rewrite takes about 1.6 s per million claims. It is waited for however long
-# it runs; this is only how often a long one is logged.
+# it runs while it makes progress; this is only how often a long one is logged.
 _AOF_PROGRESS_LOG_S = 30.0
+# How long a running rewrite may write nothing before it counts as stuck. Its
+# temp file grows by tens of megabytes a second while it works.
+_AOF_STALL_S = 60.0
 _AOF_POLL_S = 0.05
 # How long the server may report no rewrite at all, finished or running, before
 # the migration counts as stopped.
@@ -552,9 +555,10 @@ def _ensure_lite_durability(db: Any, path: str) -> None:
     handful of claims per interaction — the per-write fsync is affordable at
     that volume, and it makes "committed" mean durable.
 
-    So the wait has no deadline while the server is still rewriting: giving up
-    on a healthy rewrite would acknowledge writes a crash then loses. It ends
-    when the rewrite fails or stops without a manifest.
+    So the wait has no deadline while the rewrite makes progress: giving up on
+    a healthy rewrite would acknowledge writes a crash then loses. It ends when
+    the rewrite fails, stops without a manifest, or writes nothing for
+    ``_AOF_STALL_S`` (a stuck disk), so a hung rewrite cannot hang the open.
 
     Best-effort: a store that will not take the setting, or whose rewrite
     fails, is still usable exactly as it was before, so this warns rather than
@@ -569,6 +573,8 @@ def _ensure_lite_durability(db: Any, path: str) -> None:
         started = time.monotonic()
         next_log = started + _AOF_PROGRESS_LOG_S
         idle_since: float | None = None
+        progress: tuple[int, int] | None = None
+        progressed_at = started
         while True:
             info = conn.info("persistence")
             rewriting = info.get("aof_rewrite_in_progress") or info.get(
@@ -586,6 +592,14 @@ def _ensure_lite_durability(db: Any, path: str) -> None:
                 reason = "failed"
                 break
             now = time.monotonic()
+            # Redis's own progress counters count keys, and a graph is one
+            # key, so they sit at zero until the end. The temp file grows.
+            seen = (_rewrite_bytes_written(path), int(bool(rewriting)))
+            if seen != progress:
+                progress, progressed_at = seen, now
+            elif rewriting and now - progressed_at >= _AOF_STALL_S:
+                reason = f"wrote nothing for {_AOF_STALL_S:.0f}s"
+                break
             if rewriting:
                 idle_since = None
             elif idle_since is None:
@@ -615,6 +629,23 @@ def _ensure_lite_durability(db: Any, path: str) -> None:
             _aof_dir(path),
             exc,
         )
+
+
+def _rewrite_bytes_written(path: str) -> int:
+    """Bytes in the temp files an AOF rewrite writes beside the db so far."""
+    total = 0
+    for directory in (os.path.dirname(path) or ".", _aof_dir(path)):
+        try:
+            entries = list(os.scandir(directory))
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name.startswith("temp-"):
+                try:
+                    total += entry.stat().st_size
+                except OSError:
+                    continue  # renamed as the rewrite finished
+    return total
 
 
 def _stop_lite_query_log(db: Any) -> None:
