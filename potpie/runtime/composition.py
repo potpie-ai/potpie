@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 from collections.abc import Callable
@@ -297,7 +298,10 @@ def build_local_runtime(
         from potpie_context_engine.core.coherence import assert_runtime_coherence
         from potpie_context_engine.core.runtime import build_graph_runtime
 
-        with correlation_scope(source="local_runtime"):
+        with (
+            correlation_scope(source="local_runtime"),
+            contextlib.ExitStack() as on_failure,
+        ):
             graph_definition = definition
             if graph_definition is None:
                 graph_definition = (
@@ -309,6 +313,11 @@ def build_local_runtime(
             # an import is visible to the very next search.
             resource_store = LocalResourceStore()
             resource_index = _resource_index()
+            # The next use composes again after a failure, so a failed attempt
+            # closes the index it opened instead of leaving it to leak.
+            close_index = getattr(resource_index, "close", None)
+            if callable(close_index):
+                on_failure.callback(close_index)
             resource_drain = ResourceIndexDrain(index=resource_index)
             graph_runtime = build_graph_runtime(
                 selected_backend,
@@ -350,7 +359,7 @@ def build_local_runtime(
                 workbench=graph_workbench,
             )
             nudge = NudgeService(graph=graph, ledger=LocalInjectionLedger())
-            return LocalEngineServices(
+            services = LocalEngineServices(
                 pots=pots,
                 agent_context=agent_context,
                 graph=graph,
@@ -359,6 +368,8 @@ def build_local_runtime(
                 nudge=nudge,
                 resources=resources,
             )
+            on_failure.pop_all()
+            return services
 
     return LocalRuntimeComposition(
         root=RootRuntimeServices(

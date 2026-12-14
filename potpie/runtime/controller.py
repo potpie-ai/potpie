@@ -599,9 +599,10 @@ class DaemonController:
 
 
 class _DetachedChild:
-    """A child this process created and whose lifetime it does not own.
+    """A child that outlives the process that started it.
 
-    The daemon outlives the CLI invocation that starts it. An
+    The daemon outlives the CLI invocation that starts it, unless the start
+    fails or is cancelled, in which case the controller stops it. An
     ``asyncio.subprocess`` child cannot: its transport kills a child that is
     still running when the transport is closed or garbage-collected, so a
     daemon started that way died whenever the starting interpreter happened to

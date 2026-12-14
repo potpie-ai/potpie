@@ -63,6 +63,48 @@ def test_engine_services_are_composed_on_first_use_and_only_once(
     runtime.close()
 
 
+def test_a_failed_engine_composition_closes_what_it_opened(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The next use composes again, so each failed attempt must close its index.
+    from potpie.runtime import composition
+    from potpie_context_engine.core import runtime as core_runtime
+
+    monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
+    closed: list[int] = []
+
+    def opening_index() -> SimpleNamespace:
+        attempt = len(closed)
+        return SimpleNamespace(close=lambda: closed.append(attempt))
+
+    def failing_build(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("graph store unavailable")
+
+    monkeypatch.setattr(composition, "_resource_index", opening_index)
+    monkeypatch.setattr(core_runtime, "build_graph_runtime", failing_build)
+    runtime = build_local_runtime(backend=InMemoryGraphBackend())
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="graph store unavailable"):
+            _ = runtime.engine
+
+    assert closed == [0, 1]
+
+
+@pytest.mark.parametrize("package", ["potpie.runtime", "potpie_context_engine"])
+def test_every_lazy_export_is_public_and_every_public_name_is_lazy(
+    package: str,
+) -> None:
+    # A name in ``__all__`` without a lazy entry breaks star-imports, and an
+    # entry missing from ``__all__`` is reachable but undocumented.
+    import importlib
+
+    module = importlib.import_module(package)
+
+    assert set(module._EXPORTS) == set(module.__all__)
+    assert len(module.__all__) == len(set(module.__all__))
+
+
 def test_pot_resource_service_exposes_only_finite_control_plane_operations() -> None:
     backend = MagicMock()
     backend.list_pots.return_value = ["pot-1"]

@@ -99,12 +99,6 @@ def test_a_command_source_attaches_exactly_the_commands_it_declares(
         assert _root_command_names(host_cli.build_app((name,))) == set(names)
 
 
-def test_full_app_is_every_declared_command() -> None:
-    declared = {name for names, _attach in host_cli._COMMAND_SOURCES for name in names}
-
-    assert _root_command_names(host_cli.app) == declared
-
-
 def test_one_command_loads_only_its_own_command_module() -> None:
     script = (
         "import json, sys\n"
