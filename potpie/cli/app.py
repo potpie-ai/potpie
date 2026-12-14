@@ -184,7 +184,7 @@ def _group(module: str, attribute: str, name: str, **options: str) -> _Attach:
 #: is imported only when one of its commands is attached, so an invocation
 #: loads the module of the command it names and no other (see ``_app_for``).
 #: Top-level commands come first (the four-tool surface, bootstrap, auth/login),
-#: then one group per cli-flow.md section. Cloud stays discoverable but below
+#: then the command groups. Cloud stays discoverable but below
 #: the local happy path: managed routing is still in development.
 _COMMAND_SOURCES: tuple[tuple[tuple[str, ...], _Attach], ...] = (
     (("resolve", "search", "record"), _registrar("query")),
