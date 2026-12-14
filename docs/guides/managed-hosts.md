@@ -60,10 +60,11 @@ These examples target a host for one command:
 
 ```bash
 potpie pot list --managed
-potpie pot use managed:api --also-default-for-current-repo
 potpie --host local status
 potpie ui --pot managed:api
 ```
+
+`potpie pot use` is the exception: `potpie pot use managed:api --also-default-for-current-repo` switches the active host to `managed` and makes `managed:api` the active pot and the default for the current repository.
 
 ## Share a pot
 

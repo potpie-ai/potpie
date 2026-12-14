@@ -27,7 +27,7 @@ Potpie **skills** are instruction files that `potpie` installs into a coding age
 
 A **host** is the destination for context operations. The **local host** is the daemon on your machine, and it is the default. A **managed host** is a separately configured context graph service that can give teammates access to the same pots. You configure it with `potpie host set <url>`.
 
-When you select a managed host, context operations go to that service. The selection does not move a local pot, and it does not install skills on the managed host. Setup, daemon management, skill installation, and integration logins always run on your machine. `potpie --host managed setup` fails. If you made the managed host active with `potpie host set` or `potpie host use managed`, `potpie setup` runs against your machine instead.
+When you select a managed host, context operations go to that service. The selection does not move a local pot, and it does not install skills on the managed host. Setup, daemon management, skill installation, and integration logins always run on your machine. `potpie --host managed setup` fails. If you made the managed host active with `potpie host use managed`, `potpie setup` runs against your machine instead.
 
 A host-qualified pot reference such as `managed:payments` selects the host and the pot for one command. It does not change the active host. `potpie` looks up an unqualified name such as `payments` on the selected host only. It does not search the other host.
 

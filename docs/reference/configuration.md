@@ -81,8 +81,10 @@ that starts the daemon, then restart the daemon.
 | `in_memory` | In-memory store for tests. Data doesn't persist. |
 | `postgres`, `chroma`, `hosted` | Listed but not implemented. Commands against them return a not-implemented error. |
 
-To choose a backend, run `potpie setup --backend <profile>`, or start the
-daemon with `CONTEXT_ENGINE_BACKEND` set. To check the backend, run
+To choose a backend for a setup run, pass `--backend <profile>` to
+`potpie setup`. To keep that backend across daemon starts, set
+`CONTEXT_ENGINE_BACKEND` before starting the daemon, because the daemon does
+not read the `backend` key from `config.json`. To check the backend, run
 `potpie backend status` and `potpie backend doctor`.
 
 Server backends read their connection settings from the environment:
