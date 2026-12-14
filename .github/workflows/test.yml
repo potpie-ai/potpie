@@ -583,9 +583,9 @@ jobs:
         if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: exit 1
 
-  report-nightly-failure:
+  report-main-failure:
     needs: ci-ok
-    if: always() && github.event_name == 'schedule' && needs.ci-ok.result == 'failure'
+    if: always() && github.event_name != 'pull_request' && needs.ci-ok.result == 'failure'
     runs-on: ubuntu-latest
     permissions:
       issues: write
@@ -593,14 +593,15 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      EVENT: ${{ github.event_name }}
     steps:
-      - name: Open or update the nightly failure issue
+      - name: Open or update the main failure issue
         run: |
           set -euo pipefail
-          title="Nightly CI failed"
+          title="CI failed on main"
           issue=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
           if [ -n "$issue" ]; then
-            gh issue comment "$issue" --body "Failed again: $RUN_URL"
+            gh issue comment "$issue" --body "The $EVENT run failed again: $RUN_URL"
           else
-            gh issue create --title "$title" --assignee Dsantra92 --body "The nightly full run on main failed: $RUN_URL"
+            gh issue create --title "$title" --assignee Dsantra92 --body "The full $EVENT run on main failed: $RUN_URL"
           fi
