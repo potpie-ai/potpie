@@ -541,13 +541,16 @@ class DaemonController:
         """Stop the child of a start that did not succeed, then release the rest.
 
         Nothing else knows this child yet, so a cancellation that lands while
-        it is being stopped kills it outright instead of leaving it running.
+        it is being stopped kills and reaps it instead of leaving it running.
         """
         try:
             await self._bounded_terminate(process)
         except BaseException:
             with contextlib.suppress(ProcessLookupError):
                 process.kill()
+            # SIGKILL ends the child at once, so this wait is short; a second
+            # cancellation still propagates.
+            await process.wait()
             raise
         finally:
             await self._close_observer(observer)

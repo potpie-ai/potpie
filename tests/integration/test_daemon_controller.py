@@ -424,10 +424,10 @@ class _StubbornChildObserver(_FallbackObserver):
         super().__init__(ready=False)
         self.marker = marker
         self.failed = asyncio.Event()
-        self.pid: int | None = None
+        self.process = None
 
     async def wait_ready(self, process, *, timeout_s: float):
-        self.pid = process.pid
+        self.process = process
         deadline = asyncio.get_running_loop().time() + timeout_s
         while not self.marker.exists():
             assert asyncio.get_running_loop().time() < deadline, "child never started"
@@ -471,10 +471,8 @@ async def test_cancelling_a_failed_start_while_stopping_kills_the_child(
     with pytest.raises(asyncio.CancelledError):
         await start
 
-    assert observer.pid is not None
-    _, status = await asyncio.wait_for(
-        asyncio.to_thread(os.waitpid, observer.pid, 0), timeout=10
-    )
-    assert os.WIFSIGNALED(status)
-    assert os.WTERMSIG(status) == signal.SIGKILL
+    # The controller killed the child and reaped it: nothing is left to wait on.
+    assert observer.process.returncode == -signal.SIGKILL
+    with pytest.raises(ChildProcessError):
+        os.waitpid(observer.process.pid, os.WNOHANG)
     assert observer.closed == 1
