@@ -471,8 +471,9 @@ async def test_cancelling_a_failed_start_while_stopping_kills_the_child(
     with pytest.raises(asyncio.CancelledError):
         await start
 
-    # The controller killed the child and reaped it: nothing is left to wait on.
-    assert observer.process.returncode == -signal.SIGKILL
+    # The controller killed the child and reaped it: nothing is left to wait
+    # on. Check before reading ``returncode``, whose poll would reap it too.
     with pytest.raises(ChildProcessError):
         os.waitpid(observer.process.pid, os.WNOHANG)
+    assert observer.process.returncode == -signal.SIGKILL
     assert observer.closed == 1
