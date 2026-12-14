@@ -1,6 +1,6 @@
 """In-memory :class:`ClaimQueryPort` for tests + offline benches.
 
-Production uses the Neo4j adapter against the canonical edge store. This
+Production uses the FalkorDB or Ladybug adapter against the canonical edge store. This
 implementation is *not* a substitute for that — it covers the filter semantics
 defined on :class:`ClaimQueryFilter` so reader tests can drive every code path
 without a live graph.
