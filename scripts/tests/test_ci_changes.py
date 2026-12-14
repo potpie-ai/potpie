@@ -106,4 +106,4 @@ def test_ci_ok_needs_every_job_in_test_workflow():
         r"^  ci-ok:\n(?:    .*\n)*?    needs: \[([^\]]*)\]", workflow, re.M
     )
     needs = {name.strip() for name in ci_ok.group(1).split(",")}
-    assert needs == jobs - {"ci-ok", "report-nightly-failure"}
+    assert needs == jobs - {"ci-ok", "report-main-failure"}
