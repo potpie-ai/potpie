@@ -114,3 +114,11 @@ def test_nan_vector_distance_is_not_a_perfect_match() -> None:
 
     assert _distance_to_similarity(float("nan")) == 0.0
     assert _distance_to_similarity(0.25) == 0.75
+
+
+def test_a_lone_variation_selector_is_not_a_word() -> None:
+    from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
+        embedding_score,
+    )
+
+    assert embedding_score("\u26a0\ufe0f", "\u2764\ufe0f") == 0.0

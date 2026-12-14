@@ -345,15 +345,17 @@ def _rule_scope(row: ClaimRow) -> dict[str, Any] | None:
         elif isinstance(value, tuple) and merged[key] in value:
             # The relation target already names one of the listed values.
             continue
-        elif (
-            key in {"file_path", "path"}
-            and isinstance(value, str)
-            and _equivalent_paths(merged[key], value)
+        elif key in {"file_path", "path"} and (
+            same := [
+                path
+                for path in scope_values(value)
+                if _equivalent_paths(merged[key], path)
+            ]
         ):
             # CodeAsset keys can be relative to a package while explicit scope
             # is relative to the repository root.  Keep the more specific
             # spelling when one is a complete trailing path of the other.
-            merged[key] = max((merged[key], value), key=len)
+            merged[key] = max((merged[key], *same), key=len)
         elif key in {"file_path", "path"} and any(
             path_contains(path, merged[key]) for path in scope_values(value)
         ):

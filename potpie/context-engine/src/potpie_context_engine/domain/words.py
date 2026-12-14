@@ -30,7 +30,9 @@ def words(text: str, *, underscore: bool = True) -> list[str]:
         if (
             ch.isalnum()
             or (underscore and ch == "_")
-            or unicodedata.category(ch).startswith("M")
+            # A mark belongs to the word before it; alone (an emoji's
+            # variation selector) it is not a word.
+            or (current and unicodedata.category(ch).startswith("M"))
         ):
             current.append(ch)
         elif current:

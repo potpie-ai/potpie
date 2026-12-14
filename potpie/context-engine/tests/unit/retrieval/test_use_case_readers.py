@@ -2174,3 +2174,37 @@ def test_coding_preferences_reader_keeps_saved_scopes_consistent() -> None:
     )
     assert "policy:bad-project" not in keys({"project": "ledger"})
     assert not {"policy:bad-project", "policy:bad-service"} & keys({})
+
+
+def test_coding_preferences_reader_matches_a_package_relative_path_in_a_list() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:client",
+            object_key="code:repo:acme/api:src/payments/client.py",
+            fact="client rule",
+            properties={
+                "code_scope": {
+                    "file_paths": [
+                        "packages/api/src/payments/client.py",
+                        "src/ledger/client.py",
+                    ]
+                }
+            },
+        )
+    )
+    reader = CodingPreferencesReader(claim_query=store, ranker=RankingService())
+    response = reader.read(
+        ReadRequest(
+            pot_id="pot-1",
+            scope={
+                "repo": "acme/api",
+                "file_path": "packages/api/src/payments/client.py",
+            },
+            max_items=10,
+        )
+    )
+    assert [r.candidate.payload["subject_key"] for r in response.items] == [
+        "policy:client"
+    ]
