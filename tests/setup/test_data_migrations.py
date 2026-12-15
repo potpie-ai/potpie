@@ -156,18 +156,17 @@ def test_a_graph_the_backup_misses_is_refused_before_it_is_opened(
     tmp_path, monkeypatch, where
 ):
     home = _old_home(tmp_path)
+    (home / "logs" / "potpied.log").write_text("keep me")
     graph, data = _graph_outside(home, tmp_path, where)
     monkeypatch.setenv("CONTEXT_ENGINE_FALKORDB_LITE_PATH", str(graph))
-    monkeypatch.setattr(
-        data_migrations,
-        "MIGRATIONS",
-        (Migration(CURRENT_FORMAT, "x", data_migrations._falkordb_record_ids),),
-    )
 
+    # The real migration list: the refusal must come before any backup or rollback.
     with pytest.raises(DataMigrationError, match="does not cover"):
         migrate_home(home)
 
     assert data.read_bytes() == b"graph"
+    assert (home / "logs" / "potpied.log").read_text() == "keep me"
+    assert not (home / "backups").exists()
     assert read_format(home) is None
 
 
@@ -309,13 +308,13 @@ def test_a_retry_in_the_same_second_gets_its_own_backup(tmp_path, monkeypatch):
         (".potpie/data/x.sock", None),
         # A covered target reached through a link the backup skips.
         (".potpie/data/format.json", ".potpie/data/x.sock"),
+        # A target the backup copies: a rollback still puts back only the link.
+        (".potpie/data/format.json", None),
         # ...or through a skipped link to the directory that holds it.
         (".potpie/data/real/format.json", ".potpie/data/x.sock/"),
     ],
 )
-def test_a_format_file_linked_where_the_backup_misses_is_refused(
-    tmp_path, monkeypatch, target, via
-):
+def test_a_linked_format_file_is_refused(tmp_path, monkeypatch, target, via):
     home = _old_home(tmp_path)
     real = tmp_path / target
     real.parent.mkdir(parents=True)
@@ -335,7 +334,7 @@ def test_a_format_file_linked_where_the_backup_misses_is_refused(
         (Migration(CURRENT_FORMAT, "x", lambda _home: applied.append(1) or "ran"),),
     )
 
-    with pytest.raises(DataMigrationError, match="does not cover"):
+    with pytest.raises(DataMigrationError, match="is a link"):
         migrate_home(home)
 
     assert applied == []

@@ -70,6 +70,8 @@ class Migration:
     apply: Callable[[Path], str]
     # The top-level home entries ``apply`` may change, put back if it fails.
     owns: Callable[[Path], tuple[str, ...]] = lambda _home: ()
+    # Raises before the backup is taken when a failure could not be undone.
+    check: Callable[[Path], None] = lambda _home: None
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,18 +114,8 @@ def _falkordb_record_ids(home: Path) -> str:
             return str(path)
 
     settings = _LiteSettings()
-    aof = path.parent / "appendonlydir"
-    if not path.exists() and not aof.exists():
+    if not path.exists() and not (path.parent / "appendonlydir").exists():
         return "no local FalkorDB graph"
-    # A failure here can be undone only if the backup holds every graph file.
-    for file in (path, aof, *(aof.iterdir() if aof.is_dir() else ())):
-        if not _backed_up(home, file):
-            raise DataMigrationError(
-                f"the FalkorDB graph file {file} is stored at {file.resolve()}, "
-                f"which the backup of {home} does not cover. Copy the graph "
-                "somewhere safe, then point CONTEXT_ENGINE_FALKORDB_LITE_PATH "
-                f"at {home / 'context_graph'}, or unset it"
-            )
     database = build_falkordb_database(settings)
     done = backfill_record_ids(database, settings.falkordb_graph_name())
     if done.unidentified:
@@ -136,6 +128,20 @@ def _falkordb_record_ids(home: Path) -> str:
         f"gave {done.entities} entities and {done.claims} claims "
         "the record_id this release requires"
     )
+
+
+def _falkordb_graph_is_backed_up(home: Path) -> None:
+    """Refuse, before the backup, a graph file a rollback could not put back."""
+    path = _lite_path(home)
+    aof = path.parent / "appendonlydir"
+    for file in (path, aof, *(aof.iterdir() if aof.is_dir() else ())):
+        if (file.exists() or file.is_symlink()) and not _backed_up(home, file):
+            raise DataMigrationError(
+                f"the FalkorDB graph file {file} is stored at {file.resolve()}, "
+                f"which the backup of {home} does not cover. Copy the graph "
+                "somewhere safe, then point CONTEXT_ENGINE_FALKORDB_LITE_PATH "
+                f"at {home / 'context_graph'}, or unset it"
+            )
 
 
 def _embedded_record_ids(home: Path) -> str:
@@ -157,6 +163,7 @@ MIGRATIONS: tuple[Migration, ...] = (
         "0002-falkordb-record-ids",
         _falkordb_record_ids,
         owns=lambda home: _top_level(home, _lite_path(home)),
+        check=_falkordb_graph_is_backed_up,
     ),
     Migration(
         3,
@@ -191,14 +198,16 @@ def migrate_home(home: Path | None = None) -> MigrationReport:
         _refuse_if_daemon_holds(home)
         _refuse_if_graph_server_runs(home)
         marker = home / FORMAT_FILE
-        if marker.is_symlink() and not _backed_up(home, marker):
-            # The backup keeps only the link, so a rollback could not undo the
-            # format recorded after each step, and a retry would skip one.
+        if marker.is_symlink():
+            # Each step records its format through the link, but a rollback
+            # puts back only the link, so a retry would skip a step.
             raise DataMigrationError(
-                f"{marker} links to {marker.resolve()}, which the backup of "
-                f"{home} does not cover. Replace the link with a copy of that "
+                f"{marker} is a link to {marker.resolve()}, so a failed upgrade "
+                "could not be rolled back. Replace the link with a copy of that "
                 "file, then retry"
             )
+        for migration in pending:
+            migration.check(home)
         backup = _back_up(home, f"f{current}-to-f{CURRENT_FORMAT}")
         applied: list[str] = []
         for migration in pending:
@@ -207,7 +216,12 @@ def migrate_home(home: Path | None = None) -> MigrationReport:
                 detail = migration.apply(home)
                 _write_format(home, migration.target, applied=(migration.id, backup))
             except Exception as exc:
-                owned = {FORMAT_FILE}.union(*(m.owns(home) for m in pending))
+                # Only entries the backup copied: anything else stays as it is.
+                owned = {
+                    name
+                    for name in {FORMAT_FILE}.union(*(m.owns(home) for m in pending))
+                    if _is_stateful(name)
+                }
                 _fail_and_restore(home, backup, sorted(owned), migration.id, exc)
             logger.info("upgraded Potpie data: %s: %s", migration.id, detail)
             applied.append(detail)
