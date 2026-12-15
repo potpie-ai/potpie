@@ -124,6 +124,10 @@ def _start(
             # The developer's own output switches must not reach the child.
             "POTPIE_PLAIN": "",
             "POTPIE_FORCE_UI": "",
+            # CI sets this. With it, a failed write leaves nothing for the
+            # interpreter to flush at exit, so the exit code and stderr of an
+            # unwritable stdout would depend on where the tests run.
+            "PYTHONUNBUFFERED": "",
             "NO_COLOR": "1",
             "COLUMNS": "100",
             **env,
