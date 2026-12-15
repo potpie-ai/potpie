@@ -359,16 +359,20 @@ def _visible_rows(rows: Any, allowed: AllowedSources, limit: int | None) -> list
 
 
 def _visible_slice(graph_slice: Any, allowed: AllowedSources) -> Any:
-    gone = {n.key for n in graph_slice.nodes if is_hidden(n.properties, allowed)}
+    """What a reader allowed ``allowed`` sees of a slice.
+
+    A claim shows when its own sources are allowed. An entity shows when its
+    own are; one that a source the reader may not read also knew is left out
+    of the nodes, so a claim that reaches it names it by its key alone, and
+    none of what that source may have written about it shows.
+    """
     return replace(
         graph_slice,
-        nodes=tuple(n for n in graph_slice.nodes if n.key not in gone),
+        nodes=tuple(
+            n for n in graph_slice.nodes if not is_hidden(n.properties, allowed)
+        ),
         edges=tuple(
-            e
-            for e in graph_slice.edges
-            if not is_hidden(e.properties, allowed)
-            and e.from_key not in gone
-            and e.to_key not in gone
+            e for e in graph_slice.edges if not is_hidden(e.properties, allowed)
         ),
     )
 

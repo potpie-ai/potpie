@@ -89,6 +89,25 @@ def _visible(elements: tuple[str, ...]) -> str:
     return "".join(f" AND {visible_cypher(e)}" for e in elements)
 
 
+def _ends_shown(visible: tuple[str, ...]) -> str:
+    """Whether the reader may see each end, returned with a filtered edge.
+
+    A claim shows when its own sources are allowed. An end known also to a
+    source the reader may not read is left out of the nodes, so the claim
+    names it by its key alone.
+    """
+    if not visible:
+        return ""
+    return (
+        f", {visible_cypher('a')} AS source_shown, {visible_cypher('b')} AS target_shown"
+    )
+
+
+def _hidden_ends(rec: Mapping[str, Any]) -> set[str]:
+    """The live ends of an edge that ``_ends_shown`` found hidden."""
+    return {rec[end] for end in ("source", "target") if rec.get(f"{end}_shown") is False}
+
+
 def _nodes_cypher(per_pot: bool, *, visible: tuple[str, ...] = ()) -> str:
     scope = "" if per_pot else " {group_id: $gid}"
     # Order and cut on the key alone, then read the properties of the page.
@@ -140,7 +159,7 @@ def _edges_cypher(
         " OR b.entity_key STARTS WITH 'docsection:' THEN 1 ELSE 0 END,"
         f" {_EDGE_ORDER} SKIP $skip LIMIT $limit"
         "\nRETURN a.entity_key AS source, b.entity_key AS target,"
-        f" r.name AS predicate, {_EDGE_PROPS}"
+        f" r.name AS predicate, {_EDGE_PROPS}{_ends_shown(visible)}"
     )
 
 
@@ -180,7 +199,7 @@ def _first_edges_cypher(
         " WHERE size(page) = $limit AND last(page)[3]"
         "\nUNWIND page AS claim WITH claim[0] AS a, claim[1] AS r, claim[2] AS b"
         "\nRETURN a.entity_key AS source, b.entity_key AS target,"
-        f" r.name AS predicate, {_EDGE_PROPS}"
+        f" r.name AS predicate, {_EDGE_PROPS}{_ends_shown(visible)}"
     )
 
 
@@ -220,7 +239,7 @@ def _incident_cypher(
         + "\nWITH a, r, b ORDER BY a.entity_key, b.entity_key, r.name, r.claim_key,"
         " coalesce(r.record_id, r.uuid) SKIP $skip LIMIT $limit"
         "\nRETURN a.entity_key AS source, b.entity_key AS target,"
-        f" r.name AS predicate, {_EDGE_PROPS}"
+        f" r.name AS predicate, {_EDGE_PROPS}{_ends_shown(visible)}"
     )
 
 
@@ -272,7 +291,7 @@ class FalkorDBInspection:
     """:class:`GraphInspectionPort` over canonical ``:RELATES_TO`` edges in FalkorDB.
 
     Given ``allowed`` sources, every query leaves out the nodes and edges they
-    do not show, and edges whose endpoints are hidden.
+    do not show. An edge with a hidden endpoint names it by its key alone.
     """
 
     hides_in_query = True
@@ -376,7 +395,8 @@ class FalkorDBInspection:
         )
         preds = sorted({p.upper() for p in predicates if p})
         axes = tuple(axis for axis in ("out", "in") if direction in (axis, "both"))
-        visible = ("r", "a", "b") if allowed is not None else ()
+        visible = ("r",) if allowed is not None else ()
+        hidden: set[str] = set()
         visited: set[str] = {entity_key}
         frontier: set[str] = {entity_key}
         edges: dict[tuple[str, ...], GraphEdge] = {}
@@ -425,6 +445,7 @@ class FalkorDBInspection:
                 )
                 visited |= unseen
                 new |= unseen
+                hidden |= _hidden_ends(rec)
             frontier = new
             if truncated:
                 break
@@ -438,8 +459,8 @@ class FalkorDBInspection:
             pot_id, sorted(visited), allowed, server_limit=server_limit
         )
         # The graph can change between the edge reads and this node load, so
-        # keep only edges whose ends both loaded.
-        loaded = {node.key for node in nodes}
+        # keep only edges whose ends both loaded, or are hidden.
+        loaded = {node.key for node in nodes} | hidden
         return GraphSlice(
             pot_id=pot_id,
             nodes=nodes,
@@ -538,7 +559,7 @@ class FalkorDBInspection:
             allowed,
         )
         # An edge counts toward the limit only with both its ends among the
-        # nodes returned, so none dangles past the node cap.
+        # nodes returned, or hidden, so none dangles past the node cap.
         kept_nodes = {rec["key"] for rec in node_recs[:_MAX_NODES]}
         edge_params: dict[str, Any] = {"gid": pot_id}
         server_limit, limit_known = self._server_limit(pot_id)
@@ -547,7 +568,7 @@ class FalkorDBInspection:
         shape: dict[str, Any] = {
             "predicates": bool(preds),
             "include_invalid": bool(filter_.include_invalidated),
-            "visible": ("r", "a", "b") if visible else (),
+            "visible": ("r",) if visible else (),
         }
         # A pot whose entities fit the node page is cheap to sort whole. A
         # larger one starts from its first subjects, and one whose first
@@ -572,7 +593,7 @@ class FalkorDBInspection:
                         include_invalid=bool(filter_.include_invalidated),
                         first=first,
                     )
-                    if rec["source"] in kept_nodes and rec["target"] in kept_nodes
+                    if {rec["source"], rec["target"]} <= kept_nodes | _hidden_ends(rec)
                 ),
                 max_edges + 1,
             )
@@ -609,12 +630,13 @@ class FalkorDBInspection:
             if filter_.limit is not None and filter_.limit >= 0
             else _MAX_EDGES
         )
-        # Claims with a hidden or retired end are dropped after the query.
+        # Claims with a retired end are dropped after the query.
         # When too many are dropped, read the rest once rather than in
         # growing rounds: the store may scan every claim on each call.
         probe = requested_limit + 1
         found = self._claim_query.find_claims(replace(filter_, limit=probe))
-        hydrated: dict[str, GraphNode] = {}
+        # An end hidden from the reader is kept as None: named, not shown.
+        hydrated: dict[str, GraphNode | None] = {}
         tried: set[str] = set()
         server_limit, limit_known = self._server_limit(pot_id)
 
@@ -657,7 +679,11 @@ class FalkorDBInspection:
         rows = kept
         return GraphSlice(
             pot_id=pot_id,
-            nodes=tuple(hydrated[key] for key in sorted(node_keys)),
+            nodes=tuple(
+                node
+                for key in sorted(node_keys)
+                if (node := hydrated[key]) is not None
+            ),
             edges=tuple(
                 GraphEdge(
                     predicate=row.predicate,
@@ -684,7 +710,7 @@ class FalkorDBInspection:
         pot_id: str,
         filter_: ClaimQueryFilter,
         claims: list[ClaimRow],
-        hydrated: dict[str, GraphNode],
+        hydrated: dict[str, GraphNode | None],
         tried: set[str],
         *,
         want: int,
@@ -693,8 +719,9 @@ class FalkorDBInspection:
     ) -> list[ClaimRow]:
         """The first ``want`` claims whose ends both load, loading in batches.
 
-        ``hydrated`` collects the loaded nodes and ``tried`` the keys known
-        not to load, so a later call asks for neither again.
+        ``hydrated`` collects the loaded nodes, None for one hidden from the
+        reader, and ``tried`` the keys known not to load, so a later call asks
+        for neither again.
         """
         shown: list[ClaimRow] = []
         for start in range(0, len(claims), _HYDRATE_BATCH):
@@ -708,6 +735,15 @@ class FalkorDBInspection:
                 server_limit=server_limit,
             ):
                 hydrated[node.key] = node
+            missing = keys - tried - hydrated.keys()
+            if filter_.allowed is not None and missing:
+                for node in self._hydrate_nodes(
+                    pot_id,
+                    sorted(missing),
+                    include_retired=filter_.include_retired,
+                    server_limit=server_limit,
+                ):
+                    hydrated[node.key] = None
             # Without the server's row limit a short read may have been cut,
             # so a key that did not load is known absent only with it.
             tried |= keys if limit_known else keys & hydrated.keys()
