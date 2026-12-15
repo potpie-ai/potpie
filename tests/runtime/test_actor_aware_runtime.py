@@ -45,6 +45,7 @@ from potpie.runtime._source_scope import (
     scoped_source_id,
     scoped_source_repository,
     scoped_viewer,
+    scoped_whole_pot,
 )
 from potpie.runtime.request_policy import RemoteRequestPolicy
 from potpie.runtime.resource_manager import PassThroughAuthenticator
@@ -877,6 +878,12 @@ def test_scope_refuses_malformed_sources_rather_than_dropping_them():
     for bad in (7, ""):
         with scoped(viewer=bad), pytest.raises(ValueError):
             scoped_viewer("pot_a")
+    # Only a scope that says True reads the whole pot.
+    assert not scoped_whole_pot("pot_a")
+    with scoped(whole_pot=True):
+        assert scoped_whole_pot("pot_a") and not scoped_whole_pot("pot_b")
+    with scoped(whole_pot="true"):
+        assert not scoped_whole_pot("pot_a")
     # A malformed allow list fails the read instead of allowing nothing.
     for bad in (8, "8", [True, 1], [1, True], [2**63], list(range(1, 10_002))):
         with scoped(allowed_source_ids=bad), pytest.raises(ValueError):

@@ -1288,3 +1288,40 @@ def test_a_portless_hidden_url_does_not_hide_another_endpoint() -> None:
 
     assert not allowed.allows_repository("git.example.com/a/r")
     assert allowed.allows_repository("git.example.com:22/a/r")
+
+
+def test_documents_show_in_a_filtered_read_only_to_a_reader_of_the_whole_pot(
+    tmp_path,
+):
+    from potpie_context_engine.adapters.outbound.resources.index.sqlite_fts import (
+        SqliteFtsResourceIndex,
+    )
+    from potpie_context_engine.core.ports.agent_context import SearchRequest
+    from potpie_context_engine.testing.conformance import build_conformance_document
+
+    index = SqliteFtsResourceIndex(home=tmp_path)
+    manifest, chunks = build_conformance_document(pot_id=POT, doc="runbook")
+    index.index_document(pot_id=POT, manifest=manifest, chunks=chunks)
+    host: dict = {"ids": None, "whole": False}
+    runtime = build_graph_runtime_with_sources(
+        build_test_backend(),
+        InMemoryGraphPlanStore(),
+        InMemoryGraphInboxStore(),
+        resource_index=index,
+        allowed_source_ids=lambda pot_id: host["ids"],
+        whole_pot=lambda pot_id: host["whole"],
+    )
+
+    def passages() -> int:
+        request = SearchRequest(
+            pot_id=POT, query="ERR_QUOTA_EXCEEDED", include=("resources",)
+        )
+        return len(runtime.graph.search(request).items)
+
+    # Not filtered: documents show. Filtered, they show only to a reader of
+    # the whole pot; to anyone else the search finds nothing.
+    assert passages() > 0
+    host["ids"] = [1]
+    assert passages() == 0
+    host["whole"] = True
+    assert passages() > 0

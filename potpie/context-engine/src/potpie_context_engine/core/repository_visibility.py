@@ -443,6 +443,7 @@ def allowed_lookup(
     source_ids: Callable[[str], Collection[int] | None] | None,
     hidden_repositories: Callable[[str], Collection[str] | None] | None = None,
     viewer: Callable[[str], str | None] | None = None,
+    whole_pot: Callable[[str], bool] | None = None,
 ) -> Callable[[str], AllowedSources | None] | None:
     """One lookup over a host's allowed repositories and allowed source ids.
 
@@ -500,7 +501,10 @@ def allowed_lookup(
             # notes their authors do not hold.
             return (
                 AllowedSources(
-                    any_source=True, hidden_repositories=hidden, viewer=reader
+                    any_source=True,
+                    hidden_repositories=hidden,
+                    viewer=reader,
+                    whole_pot=not hidden,
                 )
                 if hidden or reader is not None
                 else None
@@ -510,6 +514,7 @@ def allowed_lookup(
             if checked_source_id(item) is None:
                 raise ValueError("an allowed source id must be a positive integer")
         return AllowedSources(
+            whole_pot=bool(whole_pot and whole_pot(pot_id) is True),
             ids=frozenset(ids or ()),
             repositories=frozenset(
                 name for item in names or () for name in repository(item)
@@ -535,6 +540,12 @@ def writing() -> Iterator[None]:
         yield
     finally:
         _WRITING.reset(token)
+
+
+def documents_hidden(allowed: AllowedSources | None) -> bool:
+    """Whether a read must leave documents out: they record no source, so a
+    read that filters shows them only to a reader of the whole pot."""
+    return allowed is not None and not allowed.whole_pot
 
 
 def allowed_for_read(

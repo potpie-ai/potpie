@@ -90,6 +90,10 @@ class AllowedSources:
     #: tied to no source, is shown only to an author it records, and one
     #: with no verified author to no one.
     viewer: str | None = None
+    #: The reader may read every source the pot's imports can have come
+    #: from. Documents record no source, so a filtered read shows them only
+    #: then.
+    whole_pot: bool = False
 
     def allows_id(self, source_id: int) -> bool:
         return self.any_source or source_id in self.ids

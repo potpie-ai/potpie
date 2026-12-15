@@ -108,6 +108,21 @@ def scoped_viewer(pot_id: str) -> str | None:
     return viewer
 
 
+def scoped_whole_pot(pot_id: str) -> bool:
+    """Whether the running operation may read every source of ``pot_id``.
+
+    The ``whole_pot`` callback for an embedding host's graph runtime, read
+    from the scope's ``whole_pot`` attribute; only ``True`` counts.
+    """
+
+    scope = _SCOPE.get()
+    return (
+        scope is not None
+        and scope.context.value == pot_id
+        and scope.attributes.get("whole_pot") is True
+    )
+
+
 def scoped_allowed_source_ids(pot_id: str) -> frozenset[int] | None:
     """The source ids the running operation's scope may read in ``pot_id``.
 
