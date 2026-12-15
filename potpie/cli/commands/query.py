@@ -54,9 +54,9 @@ from potpie.cli.query_arguments import (
     split_includes,
 )
 from potpie.cli.query_presenter import (
-    _envelope_human,
-    _profile_human,
-    _record_human,
+    envelope_human,
+    profile_human,
+    record_human,
     record_payload,
 )
 from potpie.cli.telemetry.query_events import (
@@ -252,7 +252,7 @@ def run_resolve(
             item_count=len(env.items),
             confidence=env.overall_confidence,
         )
-        _emit(env.to_dict(), lambda: _envelope_human(env))
+        _emit(env.to_dict(), lambda: envelope_human(env))
 
 
 def run_search(
@@ -333,12 +333,12 @@ def run_search(
         payload = env.to_dict()
         if trace is not None:
             payload["metadata"]["search_profile"] = trace
-        _emit(payload, lambda: _envelope_human(env))
+        _emit(payload, lambda: envelope_human(env))
         if trace is not None and not is_json():
             from potpie.cli.ui.format import print_human_block
 
             typer.echo()
-            print_human_block(_profile_human(trace))
+            print_human_block(profile_human(trace))
 
 
 def run_record(
@@ -378,7 +378,7 @@ def run_record(
             capture_record_succeeded(item_count=receipt.mutations_applied)
         # ``accepted`` and ``detail`` say whether the write landed; without
         # them a refused record read like a stored one.
-        _emit(record_payload(receipt), lambda: _record_human(receipt))
+        _emit(record_payload(receipt), lambda: record_human(receipt))
         if not receipt.accepted:
             raise typer.Exit(code=EXIT_VALIDATION)
 

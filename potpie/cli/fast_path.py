@@ -477,8 +477,8 @@ def _text(invocation: Invocation, result: Any) -> str:
         payload = query_presenter.record_payload(result) if record else result.to_dict()
         return json.dumps(payload, default=str)
     if record:
-        return query_presenter._record_human(result)
-    return query_presenter._envelope_human(result)
+        return query_presenter.record_human(result)
+    return query_presenter.envelope_human(result)
 
 
 def _record_telemetry(

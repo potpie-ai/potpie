@@ -21,7 +21,7 @@ def record_payload(receipt) -> dict[str, object]:
     }
 
 
-def _record_human(receipt) -> str:
+def record_human(receipt) -> str:
     line = (
         f"{receipt.status}: {receipt.record_id} ({receipt.mutations_applied} mutations)"
     )
@@ -37,7 +37,7 @@ def _record_human(receipt) -> str:
 _HUMAN_ITEM_LIMIT = 10
 
 
-def _profile_human(trace: Mapping) -> str:
+def profile_human(trace: Mapping) -> str:
     lines = [
         f"Search profile ({trace['backend']}): {trace['duration_ms']:.2f} ms engine wall, "
         f"{trace['statement_count']} retrieval statements"
@@ -133,7 +133,7 @@ def _profile_human(trace: Mapping) -> str:
     return "\n".join(lines)
 
 
-def _envelope_human(env) -> str:
+def envelope_human(env) -> str:
     """The envelope as lines an agent can act on without ``--json``.
 
     Each claim line carries the triple — ``subject PREDICATE object`` — and then
@@ -323,8 +323,8 @@ def _collapse_repeats(text) -> str | None:
 
 
 __all__ = [
-    "_envelope_human",
-    "_profile_human",
-    "_record_human",
+    "envelope_human",
+    "profile_human",
+    "record_human",
     "record_payload",
 ]

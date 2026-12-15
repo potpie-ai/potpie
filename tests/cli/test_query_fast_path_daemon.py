@@ -581,8 +581,8 @@ _INTERRUPT_DURING_LAYOUT = """
 import potpie.cli.query_presenter as query_presenter
 def interrupted(*arguments, **options):
     raise KeyboardInterrupt
-query_presenter._envelope_human = interrupted
-query_presenter._record_human = interrupted
+query_presenter.envelope_human = interrupted
+query_presenter.record_human = interrupted
 """
 
 
