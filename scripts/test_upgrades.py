@@ -69,6 +69,8 @@ def install(version: str, frozen_at: str, venvs: Path) -> Path:
             "pip",
             "install",
             "-q",
+            # As a user gets it: not with this repository's dependency overrides.
+            "--no-config",
             "--python",
             venv,
             "--exclude-newer",
