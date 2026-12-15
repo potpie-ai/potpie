@@ -46,7 +46,7 @@ def test_command_output_preserves_unicode_on_both_streams(as_json: bool) -> None
     script = textwrap.dedent(
         r"""
         import sys
-        from potpie.cli import main as cli
+        from potpie.cli import app as cli
         from potpie.cli.commands import _common
         from potpie.cli.ui.output import configure_error_output, emit_error
 

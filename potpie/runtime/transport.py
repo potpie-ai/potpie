@@ -3,16 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import secrets
 import ssl
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Literal
 
 import httpx
 
-from potpie.runtime.codec import decode_response, encode_http_body
+from potpie.runtime.codec import encode_http_body, response_from_document
 from potpie.runtime.operations import (
     ENGINE_OPERATION_CATALOG,
     SafetyClass,
@@ -24,43 +20,13 @@ from potpie.runtime.protocol import (
     ProtocolResponse,
     TransportFailure,
 )
-from potpie_context_engine import Failure
+from potpie.runtime.runtime_endpoint import RuntimeEndpoint
 
 
 def generate_bearer_token() -> str:
     """Generate one 256-bit local bearer secret for a daemon boot."""
 
     return secrets.token_urlsafe(32)
-
-
-@dataclass(frozen=True, slots=True)
-class RuntimeEndpoint:
-    kind: Literal["uds", "tcp"]
-    address: str
-    port: int | None = None
-
-    def __post_init__(self) -> None:
-        if self.kind == "uds":
-            if self.port is not None:
-                raise ValueError("Unix-domain endpoints cannot carry a TCP port")
-            if not Path(self.address).is_absolute():
-                raise ValueError("Unix-domain socket paths must be absolute")
-            return
-        try:
-            address = ipaddress.ip_address(self.address)
-        except ValueError as exc:
-            raise ValueError("TCP endpoint address must be a loopback IP") from exc
-        if not address.is_loopback:
-            raise ValueError("daemon TCP endpoint must be loopback-only")
-        if self.port is None or not 0 < self.port <= 65535:
-            raise ValueError("TCP endpoint requires a valid port")
-
-    @property
-    def display(self) -> str:
-        if self.kind == "uds":
-            return self.address
-        host = f"[{self.address}]" if ":" in self.address else self.address
-        return f"{host}:{self.port}"
 
 
 class HttpDaemonTransport:
@@ -127,13 +93,7 @@ class HttpDaemonTransport:
             raise TransportFailure(
                 code="daemon_response_not_json", dispatched=True
             ) from exc
-        decoded = decode_response(document, request=request)
-        if isinstance(decoded, Failure):
-            raise TransportFailure(
-                code=decoded.error.code,
-                dispatched=True,
-            )
-        return decoded.value
+        return response_from_document(document, request=request)
 
     def _timeout_for(self, request: ProtocolRequest) -> httpx.Timeout:
         if isinstance(request, EngineOperationRequest):
