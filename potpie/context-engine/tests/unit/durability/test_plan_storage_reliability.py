@@ -333,6 +333,7 @@ def test_json_plan_store_from_a_release_is_imported(tmp_path, release):
             assert record is not None
             assert record.status == payload["status"]
             assert record.original_payload == payload["original_payload"]
+            assert record.mutation_id == payload["mutation_id"]
     assert json.loads((tmp_path / "graph_plans.json.migrated").read_text()) == legacy
 
 

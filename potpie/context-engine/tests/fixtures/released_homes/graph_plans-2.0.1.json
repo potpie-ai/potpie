@@ -278,6 +278,287 @@
         "validation_issues": [],
         "warnings": []
       }
+    },
+    "pot_748a78cc5078": {
+      "mutation-plan:677701e53cba": {
+        "accepted_ops": [
+          {
+            "claim_keys": [],
+            "op": "upsert_entity",
+            "op_index": 0,
+            "risk": "low",
+            "status": "accepted",
+            "subgraph": "memory"
+          },
+          {
+            "claim_keys": [
+              "claim:pot_748a78cc5078:features:repo:github.com/acme/widget:PROVIDES:feature:checkout:2c6d25dfbbf2"
+            ],
+            "op": "assert_claim",
+            "op_index": 1,
+            "risk": "low",
+            "status": "accepted",
+            "subgraph": "features",
+            "truth": "source_observation"
+          },
+          {
+            "claim_keys": [
+              "claim:pot_748a78cc5078:infra_topology:service:api:DEFINED_IN:repo:github.com/acme/widget:095a7abb47fd"
+            ],
+            "op": "link_entities",
+            "op_index": 2,
+            "risk": "low",
+            "status": "accepted",
+            "subgraph": "infra_topology",
+            "truth": "source_observation"
+          }
+        ],
+        "approval": null,
+        "commit_attempt_id": null,
+        "commit_attempt_started_at": null,
+        "committed_at": "2026-12-15T07:40:18.031428+00:00",
+        "created_at": "2026-12-15T07:40:13.419988+00:00",
+        "current_subgraph_versions": {
+          "_global": 1
+        },
+        "detail": null,
+        "diff": {
+          "claim_keys": [
+            "claim:pot_748a78cc5078:features:repo:github.com/acme/widget:PROVIDES:feature:checkout:2c6d25dfbbf2",
+            "claim:pot_748a78cc5078:infra_topology:service:api:DEFINED_IN:repo:github.com/acme/widget:095a7abb47fd"
+          ],
+          "claims_asserted": 2,
+          "claims_retracted": 0,
+          "edge_deletes": 0,
+          "edge_upserts": 2,
+          "entity_upserts": 3,
+          "invalidations": 0
+        },
+        "expected_subgraph_versions": {
+          "_global": 1
+        },
+        "expires_at": "2026-12-15T08:40:13.419988+00:00",
+        "final_subgraph_versions": {
+          "_global": 3
+        },
+        "graph_contract_version": "v1.5",
+        "lowered_batch": {
+          "confidence": null,
+          "edge_deletes": [],
+          "edge_upserts": [
+            {
+              "edge_type": "PROVIDES",
+              "from_entity_key": "repo:github.com/acme/widget",
+              "properties": {
+                "claim_key": "claim:pot_748a78cc5078:features:repo:github.com/acme/widget:PROVIDES:feature:checkout:2c6d25dfbbf2",
+                "confidence": 0.9,
+                "created_by": {
+                  "harness": "codex",
+                  "surface": "cli"
+                },
+                "description": "Marker plan text",
+                "evidence": [
+                  {
+                    "authority": "repository_metadata",
+                    "source_ref": "repo:acme/widget#README"
+                  }
+                ],
+                "evidence_strength": "deterministic",
+                "fact": "Marker plan text",
+                "graph_contract_version": "v1.5",
+                "idempotency_key": "baseline:acme/widget:v1",
+                "identity_key": [
+                  "repo:github.com/acme/widget",
+                  "PROVIDES",
+                  "feature:checkout"
+                ],
+                "observed_at": "2026-12-15T07:40:13.421881+00:00",
+                "ontology_version": "2026-06-graph",
+                "source_ref": "repo:acme/widget#README",
+                "source_refs": [
+                  "repo:acme/widget#README"
+                ],
+                "source_system": "cli",
+                "subgraph": "features",
+                "truth": "source_observation",
+                "valid_at": "2026-12-15T07:40:13.421867+00:00",
+                "valid_from": "2026-12-15T07:40:13.421867+00:00"
+              },
+              "to_entity_key": "feature:checkout"
+            },
+            {
+              "edge_type": "DEFINED_IN",
+              "from_entity_key": "service:api",
+              "properties": {
+                "claim_key": "claim:pot_748a78cc5078:infra_topology:service:api:DEFINED_IN:repo:github.com/acme/widget:095a7abb47fd",
+                "confidence": 0.9,
+                "created_by": {
+                  "harness": "codex",
+                  "surface": "cli"
+                },
+                "description": "Marker plan text",
+                "evidence": [
+                  {
+                    "authority": "repository_metadata",
+                    "source_ref": "repo:acme/widget#package.json"
+                  }
+                ],
+                "evidence_strength": "deterministic",
+                "fact": "Marker plan text",
+                "graph_contract_version": "v1.5",
+                "idempotency_key": "baseline:acme/widget:v1",
+                "identity_key": [
+                  "service:api",
+                  "DEFINED_IN",
+                  "repo:github.com/acme/widget"
+                ],
+                "observed_at": "2026-12-15T07:40:13.421926+00:00",
+                "ontology_version": "2026-06-graph",
+                "source_ref": "repo:acme/widget#package.json",
+                "source_refs": [
+                  "repo:acme/widget#package.json"
+                ],
+                "source_system": "cli",
+                "subgraph": "infra_topology",
+                "truth": "source_observation",
+                "valid_at": "2026-12-15T07:40:13.421922+00:00",
+                "valid_from": "2026-12-15T07:40:13.421922+00:00"
+              },
+              "to_entity_key": "repo:github.com/acme/widget"
+            }
+          ],
+          "entity_upserts": [
+            {
+              "entity_key": "repo:github.com/acme/widget",
+              "labels": [
+                "Repository"
+              ],
+              "properties": {
+                "description": "Marker plan text",
+                "name": "widget",
+                "summary": "Marker plan text"
+              }
+            },
+            {
+              "entity_key": "feature:checkout",
+              "labels": [
+                "Feature"
+              ],
+              "properties": {
+                "description": "Marker plan text",
+                "name": "Marker plan text",
+                "summary": "Marker plan text"
+              }
+            },
+            {
+              "entity_key": "service:api",
+              "labels": [
+                "Service"
+              ],
+              "properties": {}
+            }
+          ],
+          "event_ref": null,
+          "evidence": [],
+          "invalidations": [],
+          "ontology_downgrades": [],
+          "summary": "",
+          "warnings": []
+        },
+        "mutation_id": "9506a08ad80143b2a00a9f4cab32dbc2",
+        "ontology_version": "2026-06-graph",
+        "original_payload": {
+          "created_by": {
+            "harness": "codex",
+            "surface": "cli"
+          },
+          "idempotency_key": "baseline:acme/widget:v1",
+          "operations": [
+            {
+              "op": "upsert_entity",
+              "subject": {
+                "description": "Marker plan text",
+                "key": "repo:github.com/acme/widget",
+                "name": "widget",
+                "summary": "Marker plan text",
+                "type": "Repository"
+              }
+            },
+            {
+              "confidence": 0.9,
+              "description": "Marker plan text",
+              "evidence": [
+                {
+                  "authority": "repository_metadata",
+                  "source_ref": "repo:acme/widget#README"
+                }
+              ],
+              "object": {
+                "description": "Marker plan text",
+                "key": "feature:checkout",
+                "name": "Marker plan text",
+                "summary": "Marker plan text",
+                "type": "Feature"
+              },
+              "op": "assert_claim",
+              "predicate": "PROVIDES",
+              "subject": {
+                "key": "repo:github.com/acme/widget",
+                "type": "Repository"
+              },
+              "truth": "source_observation"
+            },
+            {
+              "confidence": 0.9,
+              "description": "Marker plan text",
+              "evidence": [
+                {
+                  "authority": "repository_metadata",
+                  "source_ref": "repo:acme/widget#package.json"
+                }
+              ],
+              "object": {
+                "key": "repo:github.com/acme/widget",
+                "type": "Repository"
+              },
+              "op": "link_entities",
+              "predicate": "DEFINED_IN",
+              "subject": {
+                "key": "service:api",
+                "type": "Service"
+              },
+              "truth": "source_observation"
+            }
+          ],
+          "pot_id": "pot_748a78cc5078"
+        },
+        "plan_id": "mutation-plan:677701e53cba",
+        "pot_id": "pot_748a78cc5078",
+        "provenance": {
+          "actor_auth_method": null,
+          "actor_client_name": "codex",
+          "actor_surface": "cli",
+          "actor_user_id": null,
+          "created_by_agent": "codex",
+          "event_occurred_at": null,
+          "event_received_at": null,
+          "mutation_id": null,
+          "reconciliation_run_id": null,
+          "source_event_id": null,
+          "source_kind": null,
+          "source_ref": "baseline:acme/widget:v1",
+          "source_system": null
+        },
+        "rejected_ops": [],
+        "review_required_ops": [],
+        "risk": "low",
+        "status": "committed",
+        "subgraph_versions": {
+          "_global": 1
+        },
+        "validation_issues": [],
+        "warnings": []
+      }
     }
   }
 }
