@@ -38,7 +38,7 @@ class Actor:
     auth_method: ActorAuthMethod = "api_key"
 
     def to_properties(self) -> dict[str, Any]:
-        """Render as Neo4j ``actor_*`` properties (skip empties)."""
+        """Render as graph ``actor_*`` properties (skip empties)."""
         out: dict[str, Any] = {
             "actor_user_id": self.user_id,
             "actor_surface": self.surface,

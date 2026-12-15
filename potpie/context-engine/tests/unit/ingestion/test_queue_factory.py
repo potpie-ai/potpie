@@ -1,5 +1,6 @@
 """Context graph job queue factory (``potpie_context_engine.bootstrap.queue_factory``)."""
 
+import importlib.util
 import sys
 from types import ModuleType
 
@@ -62,7 +63,11 @@ def test_unknown_backend_raises(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_explicit_hatchet_without_token_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CONTEXT_GRAPH_JOB_QUEUE_BACKEND", "hatchet")
     monkeypatch.delenv("HATCHET_CLIENT_TOKEN", raising=False)
-    with pytest.raises(Exception):
+    if importlib.util.find_spec("hatchet_sdk") is None:
+        expected = "requires the hatchet-sdk package"
+    else:
+        expected = "Token must be set|token is required"
+    with pytest.raises((ValueError, RuntimeError), match=expected):
         get_context_graph_job_queue()
 
 

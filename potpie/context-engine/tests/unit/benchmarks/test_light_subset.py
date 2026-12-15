@@ -56,14 +56,8 @@ def test_loader_picks_up_light_false_explicit(tmp_path: Path):
 
 @pytest.mark.source_contract
 def test_corpus_has_one_light_scenario_per_dimension():
-    """The shipped light corpus has five scenarios — one
-    per dimension. Editing this test is fine; let it remind you.
-    """
     scenarios = discover_scenarios(BENCHMARKS_ROOT)
     light = [s for s in scenarios if s.light]
-    assert len(light) == 5, (
-        f"expected 5 light scenarios; got {len(light)}: {sorted(s.id for s in light)}"
-    )
     by_dim = Counter(s.use_case for s in light)
     assert dict(by_dim) == {"PREF": 1, "INFRA": 1, "TIME": 1, "BUG": 1, "COMBO": 1}, (
         f"each dimension must have exactly one light scenario; got {dict(by_dim)}"

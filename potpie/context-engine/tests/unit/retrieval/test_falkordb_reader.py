@@ -3,7 +3,7 @@
 No live FalkorDB: an injected fake graph returns canned ``result_set`` rows so
 we exercise param-building, row parsing (reusing ``_row_from_record``), the
 fact_query token-overlap stamping + ordering, limit truncation, and
-``entity_labels`` — mirroring ``test_neo4j_claim_query`` for parity.
+``entity_labels``.
 """
 
 from __future__ import annotations

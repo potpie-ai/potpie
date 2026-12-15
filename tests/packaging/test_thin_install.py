@@ -120,7 +120,7 @@ def test_the_embeddings_extra_is_where_the_ml_stack_lives() -> None:
 def test_all_restores_every_engine_adapter() -> None:
     closure = _resolved_closure(("all",))
 
-    for package in ("sentence-transformers", "neo4j", "pygithub", "sentry-sdk"):
+    for package in ("sentence-transformers", "psycopg", "pygithub", "sentry-sdk"):
         assert package in closure, package
 
 
