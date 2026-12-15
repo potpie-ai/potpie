@@ -35,6 +35,7 @@ from potpie.cli.commands._common import (
     EXIT_VALIDATION,
     confirm_destructive_operation,
     contract,
+    current_origin,
     empty_pot_warnings,
     emit,
     fail,
@@ -51,15 +52,19 @@ from potpie.cli.commands._common import (
     run_engine_outcome,
     set_json,
 )
+from potpie.config.host_registry import MANAGED, persisted_origin, qualify
 from potpie.cli.commands.graph_commits import register_commit_commands
 from potpie.cli.catalog_presenter import render_catalog
 from potpie.cli.snapshot_io import (
     check_export_destination,
+    local_path,
     read_snapshot,
+    recover_interrupted_replace,
     write_snapshot,
 )
 from potpie.cli.read_presenter import (
     build_presentation_context,
+    engine_fetch_was_full,
     prepare_items,
     render_items_bullets,
     render_items_table,
@@ -1465,8 +1470,24 @@ def graph_describe(
         else:
             subgraph, subgraph_adjustments = resolve_subgraph_name(subgraph)
             adjustments.extend(subgraph_adjustments)
+        pot_ref = None
+        if pot is not None:
+            # Resolve like every other graph command: refuse an unknown or
+            # archived pot, and describe the host that `--host` or a
+            # `managed:` ref selects. No runtime is passed, so the local graph
+            # is built only when the pot is on this machine.
+            pot_id = resolve_pot_id(None, pot)
+            ctx.set_pot_id(pot_id)
+            # Suggested commands run later without `--host`, so they name the
+            # host whenever it is not the one a bare ref would reach.
+            origin = current_origin()
+            pot_ref = (
+                qualify(origin, pot_id)
+                if MANAGED in (origin, persisted_origin())
+                else pot_id
+            )
         payload = run_engine_operation(
-            get_engine_client().describe(
+            get_engine_client(pot_ref).describe(
                 EngineDescribeRequest(
                     subgraph=subgraph,
                     view=view,
@@ -1474,14 +1495,14 @@ def graph_describe(
                 )
             )
         )
-        payload = _scoped_describe_payload(payload, pot_id=pot)
+        payload = _scoped_describe_payload(payload, pot_id=pot_ref)
         subgraph_name = payload["subgraph"]["name"]
         if view:
             view_payload = payload["view"]
             next_read = graph_read_command(
                 subgraph_name,
                 str(view_payload.get("view") or view),
-                pot_id=pot,
+                pot_id=pot_ref,
                 required_scope=view_payload.get("required_scope") or (),
                 required_any_scope=view_payload.get("required_any_scope") or (),
                 json_output=True,
@@ -1492,10 +1513,10 @@ def graph_describe(
                 else f"Run `{next_read}`."
             )
         else:
-            recommended = (
-                "Use `potpie graph describe <subgraph> --view <view> --json` "
-                "for one backed view."
+            next_describe = append_pot(
+                "potpie graph describe <subgraph> --view <view> --json", pot_ref
             )
+            recommended = f"Use `{next_describe}` for one backed view."
         _emit_graph_result(
             ctx,
             payload,
@@ -1973,6 +1994,9 @@ def graph_history(
     mutation: str = typer.Option(None, "--mutation"),
     since: str = typer.Option(None, "--since"),
     until: str = typer.Option(None, "--until"),
+    until_plan: str = typer.Option(
+        None, "--until-plan", help="Continue after this plan (next_until_plan_id)."
+    ),
     limit: int = typer.Option(50, "--limit"),
     pot: str = typer.Option(None, "--pot"),
 ) -> None:
@@ -1992,6 +2016,7 @@ def graph_history(
                     mutation_id=mutation,
                     since=since_dt,
                     until=until_dt,
+                    until_plan_id=until_plan,
                     limit=limit,
                 )
             )
@@ -2347,6 +2372,7 @@ def graph_export(
         # The snapshot comes back as data and this process writes it, so a
         # destination it must not replace is refused before the engine reads
         # anything.
+        recover_interrupted_replace(local_path(file))
         check_export_destination(file, overwrite=overwrite)
         exported = run_engine_operation(
             get_engine_client(pot_id).export_snapshot(
@@ -3692,7 +3718,9 @@ def _emit_graph_read(
         return
 
     if normalized_format == "jsonl":
-        rows = _timeline_events(result, sort=sort, dedupe=dedupe, limit=event_limit)
+        rows, omitted = _limit_events(
+            _timeline_events(result, sort=sort, dedupe=dedupe), event_limit
+        )
         if not rows:
             rows = _raw_item_rows(result)
         payload = _read_payload(
@@ -3707,6 +3735,8 @@ def _emit_graph_read(
         payload["read_shape"] = "jsonl"
         payload["rows"] = rows
         payload["row_count"] = len(rows)
+        payload["omitted_event_count"] = omitted
+        payload["more_events_may_exist"] = engine_fetch_was_full(result)
     else:
         payload = _read_payload(
             result,
@@ -3753,7 +3783,20 @@ def _emit_read(
             typer.echo(line, err=True)
         for warning in warnings:
             typer.echo(f"! {warning}", err=True)
-        rows = _timeline_events(result, sort=sort, dedupe=dedupe, limit=event_limit)
+        rows, omitted = _limit_events(
+            _timeline_events(result, sort=sort, dedupe=dedupe), event_limit
+        )
+        if omitted:
+            typer.echo(
+                f"! omitted_events={omitted}: rerun with a larger --limit for more",
+                err=True,
+            )
+        if engine_fetch_was_full(result):
+            typer.echo(
+                "! more_events_may_exist: the read returned as many items as it "
+                "fetched",
+                err=True,
+            )
         if not rows:
             rows = _raw_item_rows(result)
         for row in rows:
@@ -4063,12 +4106,18 @@ def _read_payload(
         # `--format` is a rendering choice over the same items, so they stay
         # in the machine body too.
         return payload
-    events = _timeline_events(result, sort=sort, dedupe=dedupe, limit=event_limit)
+    events, omitted = _limit_events(
+        _timeline_events(result, sort=sort, dedupe=dedupe), event_limit
+    )
     if payload.get("detail") != "full":
         payload.pop("items", None)
     payload["read_shape"] = "events"
     payload["events"] = events
     payload["event_count"] = len(events)
+    # Counts only what --limit cut from this fetch; a full fetch can leave
+    # more behind in the graph, which more_events_may_exist reports.
+    payload["omitted_event_count"] = omitted
+    payload["more_events_may_exist"] = engine_fetch_was_full(result)
     payload["freshness"] = _timeline_freshness(events)
     return payload
 
@@ -4138,7 +4187,7 @@ def _read_human_body(
     )
     shaped_items = prepare_items(result)
     if _is_timeline_view(ctx.view):
-        events = _timeline_events(result, sort=sort, dedupe=dedupe, limit=event_limit)
+        events = _timeline_events(result, sort=sort, dedupe=dedupe)
         if format_ == "table":
             return render_timeline_table(result, events, shaped_items, ctx)
         if format_ == "events":
@@ -4189,7 +4238,6 @@ def _timeline_events(
     *,
     sort: str = "auto",
     dedupe: str = "auto",
-    limit: int | None = None,
 ) -> list[dict[str, Any]]:
     payload = result.to_dict()
     if not _is_timeline_view(payload.get("view")):
@@ -4213,8 +4261,20 @@ def _timeline_events(
             ordered.append(event)
             if key is not None:
                 by_key[key] = event
-    events = _sort_events(ordered, sort=sort)
-    return events[:limit] if limit is not None and limit >= 0 else events
+    return _sort_events(ordered, sort=sort)
+
+
+def _limit_events(
+    events: list[dict[str, Any]], limit: int | None
+) -> tuple[list[dict[str, Any]], int]:
+    """The first ``limit`` events, and how many that leaves out.
+
+    Timeline reads ask the engine for several times ``--limit`` so dedupe has
+    enough to work with, so the cut here is where results go missing.
+    """
+    if limit is None or limit < 0:
+        return events, 0
+    return events[:limit], max(0, len(events) - limit)
 
 
 def _events_from_item(item: Mapping[str, Any]) -> list[dict[str, Any]]:

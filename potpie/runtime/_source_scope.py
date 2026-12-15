@@ -1,0 +1,122 @@
+"""Source scoping for an embedding host: internal, not part of Potpie's API.
+
+A host that limits reads to sources passes these callbacks to
+``build_graph_runtime_with_sources``. They read the running operation's
+authorization scope. Like that builder they may change between revisions;
+a host that uses them pins an exact Potpie revision. The stable way to hide
+a source's knowledge is to remove the source from its pot.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Collection
+
+from potpie.runtime.commit_access import _SCOPE
+from potpie_context_engine.core.repository_identity import normalize_repo_ref
+from potpie_context_engine.core.repository_visibility import (
+    MAX_ALLOWED_SOURCES,
+    checked_source_id,
+)
+
+
+def scoped_source_repository(pot_id: str) -> str | None:
+    """The repository the running operation writes from in ``pot_id``, if any.
+
+    The ``source_repository`` callback for an embedding host's graph runtime,
+    read from the scope's ``source_repository`` attribute.
+    """
+
+    scope = _SCOPE.get()
+    if scope is None or scope.context.value != pot_id:
+        return None
+    repository = scope.attributes.get("source_repository")
+    return repository if isinstance(repository, str) and repository else None
+
+
+def scoped_allowed_repositories(pot_id: str) -> frozenset[str] | None:
+    """The repositories, as ``host/owner/repo``, the running operation's scope
+    may read in ``pot_id``.
+
+    The ``allowed_repositories`` callback for an embedding host's graph
+    runtime, read from the scope's ``allowed_repositories`` attribute. A scope
+    without it, a scope for another pot, or no scope answers ``None``. A
+    malformed attribute fails the read rather than allow nothing.
+    """
+
+    names = _scoped_collection(pot_id, "allowed_repositories")
+    if names is None:
+        return None
+    normalized = set()
+    for name in names:
+        repository = normalize_repo_ref(name) if isinstance(name, str) else None
+        if not repository:
+            raise ValueError(f"an allowed repository must be a name, not {name!r}")
+        normalized.add(repository)
+    return frozenset(normalized)
+
+
+def scoped_source_id(pot_id: str) -> int | None:
+    """The source id the running operation writes from in ``pot_id``, if any.
+
+    The ``source_id`` callback for an embedding host's graph runtime, read
+    from the scope's ``source_id`` attribute.
+    """
+
+    scope = _SCOPE.get()
+    if scope is None or scope.context.value != pot_id:
+        return None
+    return checked_source_id(scope.attributes.get("source_id"))
+
+
+def scoped_allowed_source_ids(pot_id: str) -> frozenset[int] | None:
+    """The source ids the running operation's scope may read in ``pot_id``.
+
+    The ``allowed_source_ids`` callback for an embedding host's graph runtime,
+    read from the scope's ``allowed_source_ids`` attribute. A scope without
+    it, a scope for another pot, or no scope answers ``None``. A malformed
+    attribute fails the read rather than allow nothing.
+    """
+
+    ids = _scoped_collection(pot_id, "allowed_source_ids")
+    if ids is None:
+        return None
+    # Checked before the set is built, which would merge True into 1.
+    for source_id in ids:
+        if checked_source_id(source_id) is None:
+            raise ValueError("an allowed source id must be a positive integer")
+    return frozenset(ids)
+
+
+def _scoped_collection(pot_id: str, name: str) -> Collection | None:
+    """The scope's ``name`` attribute for ``pot_id``: a bounded collection,
+    or ``None`` when absent or the scope is for another pot."""
+    scope = _SCOPE.get()
+    if scope is None or scope.context.value != pot_id:
+        return None
+    value = scope.attributes.get(name)
+    if value is None:
+        return None
+    if not isinstance(value, (set, frozenset, list, tuple)):
+        raise ValueError(f"the scope's {name} must be a collection")
+    if len(value) > MAX_ALLOWED_SOURCES:
+        raise ValueError(f"the scope's {name} may name at most {MAX_ALLOWED_SOURCES}")
+    return value
+
+
+def scoped_hidden_repositories(pot_id: str) -> frozenset[str] | None:
+    """The repositories removed from ``pot_id``, as ``host/owner/repo``.
+
+    The ``hidden_repositories`` callback for an embedding host's graph
+    runtime, read from the scope's ``hidden_repositories`` attribute.
+    """
+
+    names = _scoped_collection(pot_id, "hidden_repositories")
+    if names is None:
+        return None
+    normalized = set()
+    for name in names:
+        repository = normalize_repo_ref(name) if isinstance(name, str) else None
+        if not repository:
+            raise ValueError(f"a hidden repository must be a name, not {name!r}")
+        normalized.add(repository)
+    return frozenset(normalized)

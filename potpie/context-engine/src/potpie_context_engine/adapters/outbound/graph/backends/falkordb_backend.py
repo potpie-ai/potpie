@@ -1,7 +1,7 @@
 """FalkorDB ``GraphBackend`` profile.
 
 This backend wraps the existing FalkorDB reader/writer adapters behind the same
-capability bundle used by Neo4j. Application services see only
+capability bundle as the other backends. Application services see only
 ``GraphBackend``; Falkor-specific graph handles, Lite/server mode, and Cypher
 shim details stay in outbound adapters.
 """
@@ -19,10 +19,12 @@ from potpie_context_engine.core.definition import (
 )
 from potpie_context_engine.core.errors import (
     CapabilityNotImplemented,
-    GraphMutationVersionConflict,
 )
 from potpie_context_engine.core.graph_mutations import InvalidationOp, ProvenanceContext
-from potpie_context_engine.core.mutation_execution import MutationCapabilities
+from potpie_context_engine.core.mutation_execution import (
+    MutationCapabilities,
+    MutationPersistenceError,
+)
 from potpie_context_engine.core.ports.claim_query import ClaimQueryPort
 from potpie_context_engine.core.ports.graph.backend import BackendCapabilities
 from potpie_context_engine.core.ports.graph.mutation import (
@@ -47,6 +49,7 @@ from potpie_context_engine.adapters.outbound.graph.backends.claim_query_semantic
 )
 from potpie_context_engine.adapters.outbound.graph.backends.falkordb_analytics import (
     FalkorDBAnalytics,
+    PotSummaryCache,
 )
 from potpie_context_engine.adapters.outbound.graph.falkordb_inspection import (
     FalkorDBInspection,
@@ -55,9 +58,11 @@ from potpie_context_engine.adapters.outbound.graph.falkordb_reader import (
     FalkorDBClaimQueryStore,
 )
 from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
-    FalkorDBGraphProvider,
     FalkorDBGraphWriter,
     _local_extra_next_action,
+)
+from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
+    FalkorDBGraphProvider,
 )
 from potpie_context_engine.adapters.outbound.graph.writer_port import GraphWriterPort
 from potpie_context_engine.domain.ports.provisioning import BackendProvisionResult
@@ -107,19 +112,26 @@ def _missing_driver_module(settings: Any) -> str | None:
     return None if found else module
 
 
-def _run_sync(coro: Any) -> Any:
-    """Drive an async writer call from a sync backend port."""
-    import asyncio
-
+def _refuse_running_loop() -> None:
+    """A sync mutation would block the event loop it is called from."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(coro)
-    coro.close()
+        return
     raise RuntimeError(
         "FalkorDBGraphBackend sync mutation cannot run inside an event loop; "
         "use the async door (mutation.apply_async)."
     )
+
+
+def _run_sync(coro: Any) -> Any:
+    """Drive an async writer call from a sync backend port."""
+    try:
+        _refuse_running_loop()
+    except RuntimeError:
+        coro.close()
+        raise
+    return asyncio.run(coro)
 
 
 @dataclass(slots=True)
@@ -153,6 +165,18 @@ class _FalkorDBMutation:
                 detail="the injected writer has no authoritative native execution surface",
             )
 
+    @staticmethod
+    def _context(provenance_context: ProvenanceContext | None) -> ProvenanceContext:
+        """The caller's provenance with a mutation ID, generated when absent."""
+        mutation_id = (
+            provenance_context.mutation_id
+            if provenance_context is not None and provenance_context.mutation_id
+            else uuid.uuid4().hex
+        )
+        return replace(
+            provenance_context or ProvenanceContext(), mutation_id=mutation_id
+        )
+
     async def apply_async(
         self,
         plan: MutationBatch,
@@ -161,15 +185,8 @@ class _FalkorDBMutation:
         provenance_context: ProvenanceContext | None = None,
         reconciliation_config: ReconciliationConfig | None = None,
     ) -> MutationResult:
-        mutation_id = (
-            provenance_context.mutation_id
-            if provenance_context is not None and provenance_context.mutation_id
-            else uuid.uuid4().hex
-        )
-        context = replace(
-            provenance_context or ProvenanceContext(),
-            mutation_id=mutation_id,
-        )
+        context = self._context(provenance_context)
+        mutation_id = context.mutation_id
         validate_prepared_execution(
             plan, pot_id=expected_pot_id, mutation_id=mutation_id, provenance=context
         )
@@ -204,7 +221,7 @@ class _FalkorDBMutation:
             current_version,
         )
 
-        return current_version(self.writer._get_graph(), pot_id)
+        return current_version(self.writer._get_graph(pot_id, for_write=False), pot_id)
 
     async def current_version_async(self, pot_id: str) -> int:
         return await asyncio.to_thread(self.current_version, pot_id)
@@ -251,26 +268,18 @@ class _FalkorDBMutation:
             apply_atomic,
         )
 
-        while True:
-            version = (
-                self.current_version(pot_id)
-                if expected_version is None
-                else expected_version
-            )
-            try:
-                return apply_atomic(
-                    self.writer._get_graph(),
-                    plan,
-                    expected_pot_id=pot_id,
-                    expected_version=version,
-                    provenance_context=context,
-                    definition=self.definition,
-                    reconciliation_config=config,
-                    embedder=getattr(self.writer, "_embedder", None),
-                )
-            except GraphMutationVersionConflict:
-                if expected_version is not None or context.prepared is not None:
-                    raise
+        # With no expected version the write applies at whichever revision it
+        # reads inside its own bracket, and retries there when it loses a race.
+        return apply_atomic(
+            self.writer._get_graph(pot_id),
+            plan,
+            expected_pot_id=pot_id,
+            expected_version=expected_version,
+            provenance_context=context,
+            definition=self.definition,
+            reconciliation_config=config,
+            embedder=getattr(self.writer, "_embedder", None),
+        )
 
     def lookup_execution(
         self,
@@ -296,7 +305,7 @@ class _FalkorDBMutation:
         )
 
         return lookup_execution(
-            self.writer._get_graph(),
+            self.writer._get_graph(expected_pot_id, for_write=False),
             plan,
             expected_pot_id=expected_pot_id,
             mutation_id=mutation_id,
@@ -324,13 +333,27 @@ class _FalkorDBMutation:
         provenance_context: ProvenanceContext | None = None,
         reconciliation_config: ReconciliationConfig | None = None,
     ) -> MutationResult:
-        return _run_sync(
-            self.apply_async(
-                plan,
-                expected_pot_id=expected_pot_id,
-                provenance_context=provenance_context,
-                reconciliation_config=reconciliation_config,
+        if not self.atomic_mutations_supported:
+            return _run_sync(
+                self.apply_async(
+                    plan,
+                    expected_pot_id=expected_pot_id,
+                    provenance_context=provenance_context,
+                    reconciliation_config=reconciliation_config,
+                )
             )
+        # The native write is synchronous already; an event loop and a worker
+        # thread per call would only add time.
+        _refuse_running_loop()
+        context = self._context(provenance_context)
+        validate_prepared_execution(
+            plan,
+            pot_id=expected_pot_id,
+            mutation_id=context.mutation_id,
+            provenance=context,
+        )
+        return self._compare_and_apply_sync(
+            plan, expected_pot_id, None, context, reconciliation_config
         )
 
     def invalidate(
@@ -374,6 +397,9 @@ class _FalkorDBMutation:
                 mutation_id=mutation_id or uuid.uuid4().hex
             ),
         )
+        if result.execution is None:
+            # A replay of a reset stored before execution metadata existed.
+            raise MutationPersistenceError("reset receipt has no execution metadata")
         return {
             "ok": result.ok,
             **result.administrative_summary,
@@ -442,6 +468,8 @@ class FalkorDBGraphBackend:
         repr=False,
     )
     resource_exists: Any = None
+    # Kept on the backend because ``analytics`` builds a new adapter per access.
+    summary_cache: PotSummaryCache = field(default_factory=PotSummaryCache, repr=False)
     _claim_query: ClaimQueryPort = field(init=False)
     _mutation: _FalkorDBMutation = field(init=False)
     _semantic: ClaimQuerySemanticSearch = field(init=False)
@@ -490,7 +518,7 @@ class FalkorDBGraphBackend:
         )
 
         return FalkorJournal(
-            self.graph_provider(),
+            self.graph_provider,
             self.definition,
             profile=self.profile_name,
             resource_exists=self.resource_exists,
@@ -529,6 +557,7 @@ class FalkorDBGraphBackend:
             fallback=FalkorDBRepair(
                 self._claim_query, self.graph_provider, self.mutation, self.definition
             ),
+            cache=self.summary_cache,
         )
 
     @property

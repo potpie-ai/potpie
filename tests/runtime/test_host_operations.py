@@ -87,6 +87,7 @@ EXPECTED = {
     "host.pot_status": ("shared_context_read", True),
     "host.source_list": ("shared_context_read", True),
     "host.source_add": ("exclusive_context_mutation", True),
+    "host.source_remove": ("exclusive_context_mutation", True),
     "host.whoami": ("shared_context_read", False),
     "host.grant_list": ("shared_context_read", True),
     "host.grant_set": ("exclusive_resource_mutation", True),
@@ -94,7 +95,7 @@ EXPECTED = {
 }
 
 
-def test_the_host_catalog_has_the_twelve_operations_and_their_safety() -> None:
+def test_the_host_catalog_has_the_thirteen_operations_and_their_safety() -> None:
     actual = {
         spec.name: (spec.safety.value, spec.context_required)
         for spec in HOST_OPERATION_CATALOG.values()

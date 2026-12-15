@@ -357,7 +357,7 @@ def test_graph_capability_failures_come_from_the_executing_backend(
     emitted = json.loads(result.output)
     _assert_graph_envelope(emitted, f"graph.{args[0]}", ok=False)
     assert emitted["error"]["code"] == "not_implemented"
-    assert f"graph.neo4j.{capability}.{method}" in emitted["error"]["message"]
+    assert f"graph.falkordb.{capability}.{method}" in emitted["error"]["message"]
     assert emitted["recommended_next_action"]
     assert backend.accessed_ports == []
 
