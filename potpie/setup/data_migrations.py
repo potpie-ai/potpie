@@ -95,16 +95,19 @@ def _falkordb_record_ids(home: Path) -> str:
             return "lite"
 
     settings = _LiteSettings()
-    path = Path(settings.falkordb_lite_path()).resolve()
-    if not path.exists() and not (path.parent / "appendonlydir").exists():
+    path = Path(settings.falkordb_lite_path())
+    aof = path.parent / "appendonlydir"
+    if not path.exists() and not aof.exists():
         return "no local FalkorDB graph"
-    if not path.is_relative_to(home):
-        # The backup covers the home only; a failure here could not be undone.
-        raise DataMigrationError(
-            f"the FalkorDB graph at {path} is outside {home}, so it cannot be "
-            "backed up before upgrading. Copy it somewhere safe, then point "
-            "CONTEXT_ENGINE_FALKORDB_LITE_PATH inside the home, or unset it"
-        )
+    # A failure here can be undone only if the backup holds every graph file.
+    for file in (path, aof, *(aof.iterdir() if aof.is_dir() else ())):
+        if not _backed_up(home, file):
+            raise DataMigrationError(
+                f"the FalkorDB graph file {file} is stored at {file.resolve()}, "
+                f"which the backup of {home} does not cover. Copy the graph "
+                "somewhere safe, then point CONTEXT_ENGINE_FALKORDB_LITE_PATH "
+                f"at {home / 'context_graph'}, or unset it"
+            )
     database = build_falkordb_database(settings)
     done = backfill_record_ids(database, settings.falkordb_graph_name())
     if done.unidentified:
@@ -289,13 +292,25 @@ def _refuse_if_daemon_holds(home: Path) -> None:
     probe.release()
 
 
+def _is_stateful(name: str) -> bool:
+    return (
+        name not in _NOT_BACKED_UP
+        and not name.startswith(("daemon.", "."))
+        and not name.endswith((".lock", ".sock", ".tmp"))
+    )
+
+
 def _stateful(home: Path) -> list[Path]:
-    return sorted(
-        path
-        for path in home.iterdir()
-        if path.name not in _NOT_BACKED_UP
-        and not path.name.startswith(("daemon.", "."))
-        and not path.name.endswith((".lock", ".sock", ".tmp"))
+    return sorted(path for path in home.iterdir() if _is_stateful(path.name))
+
+
+def _backed_up(home: Path, path: Path) -> bool:
+    """Does the backup hold ``path``, following symlinks, which it copies as links?"""
+    real = path.resolve()
+    return (
+        real != home
+        and real.is_relative_to(home)
+        and _is_stateful(real.relative_to(home).parts[0])
     )
 
 
@@ -339,6 +354,11 @@ def _restore(home: Path, backup: Path) -> None:
     )
 
     shutdown_embedded_servers()
+    # Every Potpie process that opens the graph queues on the migration lock
+    # first, so only something outside it, such as an older release sharing the
+    # home, can attach after the check in migrate_home. Its next save would
+    # overwrite the restored files, so leave the home and the backup alone.
+    _refuse_if_graph_server_runs()
     for entry in _stateful(home):
         if entry.is_dir() and not entry.is_symlink():
             shutil.rmtree(entry)
