@@ -1,9 +1,8 @@
 """FalkorDB :class:`GraphWriterPort` adapter (lightweight local backend).
 
-Same Position-B substrate as the Neo4j writer, same five write verbs. The
-mutation Cypher (`MERGE` / `ON CREATE SET randomUUID()` / `timestamp()` /
-dynamic `SET e:Label`) is identical on FalkorDB (verified by the Phase-0
-spike), so this adapter **reuses** ``cypher.py``'s async mutation functions
+Position-B substrate with five write verbs. The mutation Cypher (`MERGE` /
+`ON CREATE SET randomUUID()` / `timestamp()` / dynamic `SET e:Label`) runs
+as written on FalkorDB (verified by the Phase-0 spike), so this adapter **reuses** ``cypher.py``'s async mutation functions
 through a thin async-driver shim over the synchronous ``falkordb`` client —
 rather than duplicating the bitemporal / supersession logic.
 
@@ -111,10 +110,10 @@ _RESET_BATCH = 500
 
 
 def _records_from_result(result: Any) -> list[dict[str, Any]]:
-    """Map a FalkorDB ``QueryResult`` to Neo4j-shaped record dicts.
+    """Map a FalkorDB ``QueryResult`` to record dicts keyed by column.
 
     ``header`` is ``[[type_code, name], ...]`` and ``result_set`` is a list of
-    rows; we key each row by its column alias so reused Neo4j code can do
+    rows; we key each row by its column alias so ``cypher.py`` can do
     ``rec["props"]`` / ``rec["cnt"]`` unchanged.
     """
     header = getattr(result, "header", None) or []
@@ -141,7 +140,7 @@ class _FalkorAsyncResult:
 class _FalkorAsyncSession:
     """Async-shaped session over the sync ``falkordb`` graph handle.
 
-    Mirrors the slice of the Neo4j async session API that ``cypher.py`` uses:
+    Provides the async session API that ``cypher.py`` uses:
     ``async with``, ``await run(...)`` → result with ``await single()`` /
     ``await consume()``.
     """

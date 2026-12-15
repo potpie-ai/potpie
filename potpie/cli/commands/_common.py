@@ -48,6 +48,7 @@ from potpie.cli.repo_location import (
 from potpie.cli.repo_location import (
     current_git_remote_spellings as shared_current_git_remote_spellings,
 )
+from potpie.config.local_state import LocalStateUnreadableError
 from potpie.pots.resolution import (
     ARCHIVED_POT_NEXT_ACTION,
     archived_pot_message,
@@ -986,6 +987,16 @@ def contract() -> Iterator[None]:
             next_action="list pots with 'potpie pot list' or create one with 'potpie setup'",
             exit_code=EXIT_VALIDATION,
         )
+    except LocalStateUnreadableError as exc:
+        # The user's own file needs repair; it is not an internal error.
+        result = "local_state_unreadable"
+        error_code = "local_state_unreadable"
+        fail(
+            code="local_state_unreadable",
+            message=str(exc),
+            next_action=f"repair {exc.path} or move it aside",
+            exit_code=EXIT_VALIDATION,
+        )
     except ValueError as exc:
         result = "validation_error"
         error_code = "validation_error"
@@ -1903,6 +1914,8 @@ def _lookup(fn, default, *, strict: bool):
         return _safe_call(fn, default)
     try:
         return fn()
+    except LocalStateUnreadableError:
+        raise  # The user's own file needs repair; say so, not "daemon".
     except Exception:  # noqa: BLE001 - any lookup failure is "cannot say"
         fail(
             code="context_selection_unavailable",

@@ -6,15 +6,20 @@ import asyncio
 import contextlib
 import logging
 import os
+import socket
 from collections.abc import Awaitable, Callable
+from typing import Any
 from pathlib import Path
 
 import uvicorn
 
 from potpie import build_info
 from potpie.daemon.discovery import (
+    canonical_discovery,
     remove_daemon_runtime_records,
     write_daemon_credential,
+    write_daemon_discovery,
+    write_daemon_pid,
 )
 from potpie.daemon.http.ui import build_ui_app
 from potpie.daemon.ledger_sync import DaemonLedgerSync
@@ -22,16 +27,17 @@ from potpie.runtime import CanonicalDaemonRuntime, DaemonBuild, RuntimeEndpoint
 from potpie.runtime.clients import LocalEngineClient, TypedEngineOperationHandler
 from potpie.runtime.composition import LocalRuntimeComposition, build_local_runtime
 from potpie.runtime.local_engine import build_local_resource_manager
+from potpie.runtime.ownership import RuntimeOwnershipLock
 from potpie.runtime.resource_manager import ContextResourceManager, ContextSelector
 from potpie.runtime.server import run_foreground
+from potpie_context_engine import Failure
 from potpie_context_engine.bootstrap.logging_setup import configure_logging
 
 _ENV_ENDPOINT_KIND = "POTPIE_DAEMON_ENDPOINT_KIND"
 _ENV_ENDPOINT_ADDRESS = "POTPIE_DAEMON_ENDPOINT_ADDRESS"
-_ENV_ENDPOINT_PORT = "POTPIE_DAEMON_ENDPOINT_PORT"
 _ENV_INSTANCE_ID = "POTPIE_DAEMON_INSTANCE_ID"
-_ENV_UI_PORT = "POTPIE_DAEMON_UI_PORT"
 _ENV_BEARER_TOKEN = "POTPIE_DAEMON_BEARER_TOKEN"  # noqa: S105 - env key name
+_OWNERSHIP_RETRY_S = 1.0
 
 logger = logging.getLogger(__name__)
 
@@ -69,14 +75,67 @@ async def _run() -> None:
     home = Path(_required_env("CONTEXT_ENGINE_HOME")).resolve()
     instance_id = _required_env(_ENV_INSTANCE_ID)
     endpoint = _endpoint_from_environment()
-    ui_port = int(_required_env(_ENV_UI_PORT))
-    ui_url = f"http://127.0.0.1:{ui_port}"
     bearer_token = _consume_required_env(_ENV_BEARER_TOKEN)
     # Read at boot: an editable install reads its stamp from git, and the
     # checkout may move on while this process keeps serving the code it
     # started with.
     stamp = build_info.build_stamp()
 
+    # Ownership comes first. A boot that loses the race to another daemon must
+    # not open the graph, start the drain or bind a port: it would stop
+    # embedded servers and remove a socket the winner is using as it exits.
+    ownership = await _acquire_ownership(home / "daemon.runtime.lock")
+    try:
+        await _serve(
+            home=home,
+            ownership=ownership,
+            instance_id=instance_id,
+            endpoint=endpoint,
+            bearer_token=bearer_token,
+            stamp=stamp,
+        )
+    finally:
+        ownership.release()
+
+
+async def _acquire_ownership(path: Path) -> RuntimeOwnershipLock:
+    """Take the runtime lock, allowing for a CLI that holds it briefly.
+
+    ``potpie daemon status`` takes the lock for a moment to tell stale records
+    from a live daemon's, so a free lock can read as held just as this boot
+    tries it. Another daemon holds it for good, and this boot then gives up.
+    """
+    ownership = RuntimeOwnershipLock(path)
+    deadline = asyncio.get_running_loop().time() + _OWNERSHIP_RETRY_S
+    while True:
+        acquired = ownership.acquire()
+        if not isinstance(acquired, Failure):
+            return ownership
+        if asyncio.get_running_loop().time() >= deadline:
+            raise RuntimeError(acquired.error.code)
+        await asyncio.sleep(0.05)
+
+
+async def _serve(
+    *,
+    home: Path,
+    ownership: RuntimeOwnershipLock,
+    instance_id: str,
+    endpoint: RuntimeEndpoint | None,
+    bearer_token: str,
+    stamp: dict[str, Any],
+) -> None:
+    # Both ports are bound here and served as bound, and the CLI learns them
+    # from what this daemon reports. A port the CLI probed free and passed in
+    # could be taken by another program before this process bound it.
+    ui_socket = _bind_loopback()
+    ui_url = f"http://127.0.0.1:{ui_socket.getsockname()[1]}"
+    endpoint_socket: socket.socket | None = None
+    if endpoint is None:
+        endpoint_socket = _bind_loopback()
+        endpoint = RuntimeEndpoint(
+            kind="tcp", address="127.0.0.1", port=endpoint_socket.getsockname()[1]
+        )
     composition = build_local_runtime()
     # The daemon serves engine operations for its whole life, so it owns the
     # resource-index drain: pending embeddings from earlier imports resume here.
@@ -84,11 +143,10 @@ async def _run() -> None:
     resource_manager = build_local_resource_manager(composition.engine)
     ui_server = _build_ui_server(
         composition=composition,
-        port=ui_port,
         bearer_token=bearer_token,
         resource_manager=resource_manager,
     )
-    ui_task = asyncio.create_task(ui_server.serve())
+    ui_task = asyncio.create_task(ui_server.serve(sockets=[ui_socket]))
     sync = DaemonLedgerSync(
         home, _local_engine_client(composition, resource_manager, "ledger_sync")
     )
@@ -96,9 +154,31 @@ async def _run() -> None:
         _then_close_composition(resource_manager.shutdown, composition)
     )
 
+    async def stop_ui() -> None:
+        ui_server.should_exit = True
+        with contextlib.suppress(Exception):
+            await ui_task
+
     async def shutdown_resources():
+        # The explorer reads the same engine, so it stops (finishing the
+        # requests it is serving) before anything it reads is closed.
+        await stop_ui()
         await sync.stop()
         return await close_resources()
+
+    def publish_runtime_records(_ownership: RuntimeOwnershipLock) -> None:
+        # Written by the daemon under its own lock, not by the CLI after
+        # readiness, so a daemon whose starting command was interrupted can
+        # still be found, queried and stopped.
+        pid = os.getpid()
+        write_daemon_credential(home, bearer_token)
+        write_daemon_discovery(
+            home,
+            canonical_discovery(
+                home=home, instance_id=instance_id, pid=pid, endpoint=endpoint
+            ),
+        )
+        write_daemon_pid(home, pid)
 
     runtime = CanonicalDaemonRuntime(
         endpoint=endpoint,
@@ -108,12 +188,10 @@ async def _run() -> None:
             coordinator=composition.coordinator,
             context_free_handler=composition.graph_metadata,
         ),
-        ownership_lock_path=home / "daemon.runtime.lock",
+        ownership=ownership,
         instance_id=instance_id,
         shutdown_resources=shutdown_resources,
-        after_ownership_acquired=lambda _ownership: write_daemon_credential(
-            home, bearer_token
-        ),
+        after_ownership_acquired=publish_runtime_records,
         before_ownership_release=lambda _ownership: remove_daemon_runtime_records(
             home,
             expected_instance_id=instance_id,
@@ -128,6 +206,7 @@ async def _run() -> None:
             built_at=stamp.get("built_at"),
         ),
         coordinator=composition.coordinator,
+        listen_socket=endpoint_socket,
     )
     try:
         await _wait_for_ui_start(ui_server, ui_task)
@@ -135,9 +214,7 @@ async def _run() -> None:
         sync.start()
         await run_foreground(runtime)
     finally:
-        ui_server.should_exit = True
-        with contextlib.suppress(Exception):
-            await ui_task
+        await stop_ui()
         with contextlib.suppress(Exception):
             await runtime.stop()
 
@@ -207,7 +284,6 @@ def _stop_embedded_graph_servers() -> None:
 def _build_ui_server(
     *,
     composition: LocalRuntimeComposition,
-    port: int,
     bearer_token: str,
     resource_manager: ContextResourceManager,
 ) -> uvicorn.Server:
@@ -221,10 +297,9 @@ def _build_ui_server(
         bearer_token=bearer_token,
         engine_client=_local_engine_client(composition, resource_manager, "daemon_ui"),
     )
+    # Served on a socket the daemon already bound, so no host or port here.
     config = uvicorn.Config(
         app,
-        host="127.0.0.1",
-        port=port,
         log_level="info",
         access_log=False,
     )
@@ -268,18 +343,27 @@ async def _wait_for_ui_start(
         await asyncio.sleep(0.01)
 
 
-def _endpoint_from_environment() -> RuntimeEndpoint:
+def _endpoint_from_environment() -> RuntimeEndpoint | None:
+    """The socket path to serve, or ``None`` for a loopback TCP port."""
+
     kind = _required_env(_ENV_ENDPOINT_KIND)
-    address = _required_env(_ENV_ENDPOINT_ADDRESS)
     if kind == "uds":
-        return RuntimeEndpoint(kind="uds", address=address)
+        return RuntimeEndpoint(kind="uds", address=_required_env(_ENV_ENDPOINT_ADDRESS))
     if kind == "tcp":
-        return RuntimeEndpoint(
-            kind="tcp",
-            address=address,
-            port=int(_required_env(_ENV_ENDPOINT_PORT)),
-        )
+        return None
     raise RuntimeError("unsupported daemon endpoint kind")
+
+
+def _bind_loopback() -> socket.socket:
+    """A loopback TCP socket on a port the OS picks, bound and kept open."""
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+    except OSError:
+        sock.close()
+        raise
+    return sock
 
 
 def _required_env(name: str) -> str:

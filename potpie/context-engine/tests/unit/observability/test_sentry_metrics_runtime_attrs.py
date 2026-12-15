@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import ast
 from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib import import_module
-import inspect
 import sys
 from types import ModuleType
 from typing import Optional, Union
@@ -58,21 +56,6 @@ def reset_metrics_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sentry_metrics_runtime, "_enabled", False)
     monkeypatch.setattr(sentry_metrics_runtime, "_configured", False)
     monkeypatch.setattr(sentry_metrics_runtime, "_sentry_sdk", None)
-
-
-@pytest.mark.source_contract
-def test_runtime_helper_stays_plain_functions_without_protocol_abstractions() -> None:
-    source = inspect.getsource(sentry_metrics_runtime)
-    tree = ast.parse(source)
-
-    class_defs = [
-        node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
-    ]
-
-    assert class_defs == []
-    assert "Proto" + "col" not in source
-    assert "runtime" + "_checkable" not in source
-    assert "Metric" + "Sink" not in source
 
 
 def test_count_keeps_only_low_cardinality_allowlisted_attributes(

@@ -43,7 +43,7 @@ ROOT = {
     "engine": False,
     "parsing": False,
     "targets": {"linux-x86_64", "windows-amd64"},
-    "smoke": {("linux-x86_64", "3.13", "base"), ("windows-amd64", "3.13", "base")},
+    "smoke": {("linux-x86_64", "3.13", "base")},
 }
 ENGINE = {
     "python": True,
@@ -52,20 +52,21 @@ ENGINE = {
     "targets": {"linux-x86_64", "linux-aarch64", "windows-amd64", "windows-arm64"},
     "smoke": ROOT["smoke"] | {("linux-x86_64", "3.13", "engine")},
 }
-ALL_SMOKE = ENGINE["smoke"] | {
-    ("linux-x86_64", "3.12", "base"),
-    ("linux-x86_64", "3.14", "base"),
-    ("macos-arm64", "3.13", "base"),
-}
+PULL_REQUEST_SMOKE = ENGINE["smoke"] | {("macos-arm64", "3.13", "base")}
 ALL_TARGETS = ENGINE["targets"] | {"macos-arm64", "macos-x86_64"}
 DEPS = {
     "python": True,
     "engine": True,
     "parsing": False,
     "targets": ALL_TARGETS,
-    "smoke": ALL_SMOKE,
+    "smoke": PULL_REQUEST_SMOKE,
 }
 EVERYTHING = {**DEPS, "parsing": True}
+FULL = {
+    **EVERYTHING,
+    "smoke": PULL_REQUEST_SMOKE
+    | {("linux-x86_64", "3.12", "base"), ("linux-x86_64", "3.14", "base")},
+}
 
 
 @pytest.mark.parametrize(
@@ -93,7 +94,7 @@ def test_changed_paths_select_only_the_jobs_they_can_affect(paths, expected):
 
 
 def test_full_runs_ignore_the_changed_paths():
-    assert _run("docs/index.md", full=True) == EVERYTHING
+    assert _run("docs/index.md", full=True) == FULL
 
 
 def test_ci_ok_needs_every_job_in_test_workflow():

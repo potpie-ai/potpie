@@ -28,7 +28,7 @@ help: ## Show this help
 # the global `potpie` / `potpie-daemon` on your PATH run straight from the repo
 # source, so code changes — including the in-process daemon — are live on the
 # next invocation with no reinstall. The CLI also auto-loads this repo's .env
-# (Neo4j/Postgres creds) regardless of which directory you run it from, so a
+# (graph and Postgres settings) regardless of which directory you run it from, so a
 # global `potpie` reaches your local backends out of the box. Re-run
 # `make cli-install` only when dependencies or entry points change.
 CE_DIR := potpie/context-engine

@@ -31,6 +31,7 @@ from potpie_context_engine.core.workbench_service import (
 )
 from potpie.cli.commands._common import (
     CliCancellationExit,
+    EngineClientError,
     EXIT_UNAVAILABLE,
     EXIT_VALIDATION,
     confirm_destructive_operation,
@@ -125,7 +126,6 @@ from potpie_context_engine.core.graph_views import (
 )
 from potpie_context_engine.requests import (
     CatalogRequest as EngineCatalogRequest,
-    CommitRequest as EngineCommitRequest,
     DataPlaneStatusRequest as EngineDataPlaneStatusRequest,
     DescribeRequest as EngineDescribeRequest,
     ExportSnapshotRequest as EngineExportSnapshotRequest,
@@ -863,6 +863,22 @@ def timeline_recent(
                 )
             )
         )
+        if getattr(result, "ok", True) is False:
+            # A refused read is an error, as it is for graph read; printed as
+            # an empty timeline with exit 0 it reads as "nothing happened".
+            payload = _read_payload(
+                result,
+                format_="raw",
+                sort="occurred_at",
+                dedupe="source_ref",
+                event_limit=limit,
+            )
+            fail(
+                code=_error_code_from_result(payload),
+                message=_error_message_from_result(payload),
+                detail=with_adjustments(payload, tuple(adjustments)),
+                next_action=payload.get("recommended_next_action"),
+            )
         _emit_read(
             result,
             format_=format_,
@@ -1860,6 +1876,21 @@ def graph_bulk_apply(
         )
         client = get_engine_client(pot_id)
         ok = True
+        from potpie.cli.commit_recovery import commit_with_recovery, outcome_unknown
+
+        # A resume script reads this file, so it exists before the first
+        # engine call and is rewritten after every chunk, including one the
+        # daemon failed on.
+        _write_bulk_manifest(manifest, run)
+        # Suggested commands run later without `--host`, so they name the host
+        # whenever a bare pot ID would reach a different one.
+        origin = current_origin()
+        pot_ref = (
+            qualify(origin, pot_id)
+            if MANAGED in (origin, persisted_origin())
+            else pot_id
+        )
+        quoted_pot = shlex.quote(pot_ref)
 
         for chunk in chunks:
             index = int(chunk["index"])
@@ -1870,14 +1901,22 @@ def graph_bulk_apply(
             entry = _bulk_chunk_entry(chunk)
             run["chunks_attempted"] += 1
             run["operations_attempted"] += entry["operation_count"]
-            proposal = run_engine_operation(
-                client.propose(
-                    EngineProposeRequest(
-                        mutation=_context_bound_mutation(chunk["payload"]),
-                        ttl_seconds=ttl_seconds,
+            try:
+                proposal = run_engine_operation(
+                    client.propose(
+                        EngineProposeRequest(
+                            mutation=_context_bound_mutation(chunk["payload"]),
+                            ttl_seconds=ttl_seconds,
+                        )
                     )
                 )
-            )
+            except EngineClientError as exc:
+                ok = False
+                _bulk_record_engine_error(run, entry, exc, status="proposal_failed")
+                _write_bulk_manifest(manifest, run)
+                if not continue_on_error:
+                    break
+                continue
             entry["proposal"] = _bulk_proposal_summary(proposal)
             entry["plan_id"] = proposal.plan_id
 
@@ -1922,15 +1961,41 @@ def graph_bulk_apply(
                     break
                 continue
 
-            commit = run_engine_operation(
-                client.commit(
-                    EngineCommitRequest(
-                        plan_id=proposal.plan_id,
-                        approved_by=approved_by,
-                        verify=verify,
-                    )
-                )
+            quoted_plan = shlex.quote(proposal.plan_id)
+            history_command = (
+                f"potpie --json graph history --plan {quoted_plan} --pot {quoted_pot}"
             )
+            try:
+                commit = commit_with_recovery(
+                    client,
+                    plan_id=proposal.plan_id,
+                    pot_id=pot_id,
+                    approved_by=approved_by,
+                    verify=verify,
+                    history_command=history_command,
+                    retry_command=(
+                        f"potpie --json graph commit {quoted_plan} --verify "
+                        f"--pot {quoted_pot}"
+                    ),
+                    run=run_engine_outcome,
+                )
+            except EngineClientError as exc:
+                ok = False
+                if outcome_unknown(exc.error):
+                    # The chunk may have landed. Say so, and name the read that
+                    # settles it, so a resume does not apply it a second time.
+                    _bulk_record_engine_error(
+                        run, entry, exc, status="commit_outcome_unknown"
+                    )
+                    entry["outcome_unknown"] = True
+                    entry["history_command"] = history_command
+                    run["issues"][-1]["code"] = "commit_outcome_unknown"
+                else:
+                    _bulk_record_engine_error(run, entry, exc, status="commit_failed")
+                _write_bulk_manifest(manifest, run)
+                if not continue_on_error:
+                    break
+                continue
             entry["commit"] = _bulk_commit_summary(commit)
             verification = getattr(commit, "verification", None)
             if verification is not None and not verification.ok:
@@ -1965,20 +2030,42 @@ def graph_bulk_apply(
             if not entry["ok"] and not continue_on_error:
                 break
 
+        if verify:
+            # Committed counts are saved now, but the run stays nonterminal
+            # until the status read settles, so an interrupted read cannot
+            # leave a finished-and-verified manifest behind.
+            run["verification"] = {"status": "pending"}
+            _write_bulk_manifest(manifest, run)
+            try:
+                status = run_engine_operation(
+                    client.data_plane_status(EngineDataPlaneStatusRequest())
+                )
+                run["verification"] = _data_plane_status_payload(status)
+            except EngineClientError as exc:
+                # The committed counts stand; the run is not verified.
+                ok = False
+                code = str(getattr(exc.error, "code", "context_operation_failed"))
+                run["verification"] = {
+                    "ok": False,
+                    "status": "unavailable",
+                    "error": {"code": code, "message": str(exc)},
+                }
+                run["issues"].append(
+                    {
+                        "code": "verification_unavailable",
+                        "message": f"graph data-plane status failed: {exc}",
+                        "severity": "error",
+                    }
+                )
+
         run["ok"] = ok
         run["status"] = _bulk_run_status(run, dry_run=dry_run, ok=ok)
-        if verify:
-            status = run_engine_operation(
-                client.data_plane_status(EngineDataPlaneStatusRequest())
-            )
-            run["verification"] = _data_plane_status_payload(status)
-
         _write_bulk_manifest(manifest, run)
         _emit_graph_result(
             ctx,
             run,
             human=_bulk_human(run),
-            recommended_next_action=_bulk_next_action(run),
+            recommended_next_action=_bulk_next_action(run, pot_ref=pot_ref),
         )
         if not ok:
             raise typer.Exit(code=EXIT_VALIDATION)
@@ -3198,6 +3285,33 @@ def _bulk_issues_from_proposal(result, chunk_index: int) -> list[dict[str, Any]]
     return issues
 
 
+def _bulk_record_engine_error(
+    run: dict[str, Any],
+    entry: dict[str, Any],
+    exc: EngineClientError,
+    *,
+    status: str,
+) -> None:
+    """Record a daemon failure against its chunk instead of aborting the run."""
+    error = exc.error
+    entry["ok"] = False
+    entry["status"] = status
+    entry["error"] = {
+        "code": str(getattr(error, "code", "context_operation_failed")),
+        "message": str(exc),
+        "recommended_next_action": getattr(error, "recommended_next_action", None),
+    }
+    run["issues"].append(
+        {
+            "code": entry["error"]["code"],
+            "message": str(exc),
+            "severity": "error",
+            "chunk": entry["index"],
+        }
+    )
+    run["chunks"].append(entry)
+
+
 def _bulk_run_status(
     run: Mapping[str, Any],
     *,
@@ -3211,15 +3325,113 @@ def _bulk_run_status(
     return "validated" if dry_run else "committed"
 
 
-def _bulk_next_action(run: Mapping[str, Any]) -> str | None:
+def _bulk_next_action(run: Mapping[str, Any], *, pot_ref: str) -> str | None:
     if run.get("ok"):
         if run.get("dry_run"):
             return "Rerun without --dry-run to commit the proposed chunks."
         return None
-    for issue in run.get("issues") or ():
-        if isinstance(issue, Mapping) and issue.get("code") == "approval_required":
-            return "Review the chunk plan, then rerun with --approved-by when policy allows."
-    return "Inspect the failed chunk, fix the mutation input, and rerun with --start-chunk if earlier chunks succeeded."
+    issues = [i for i in run.get("issues") or () if isinstance(i, Mapping)]
+    if issues and all(i.get("code") == "verification_unavailable" for i in issues):
+        # Every chunk succeeded; only the read-only status check failed.
+        pot = shlex.quote(pot_ref)
+        if run.get("dry_run"):
+            return (
+                "All chunks validated and nothing was committed. Once the daemon "
+                f"is ready, check it with 'potpie --json graph status --pot {pot}', "
+                "then rerun without --dry-run to commit."
+            )
+        return (
+            "All chunks committed; do not rerun them. Once the daemon is ready, "
+            f"check the graph with 'potpie --json graph status --pot {pot}'."
+        )
+    return _bulk_recovery_advice(run, pot_ref=pot_ref)
+
+
+def _bulk_recovery_advice(run: Mapping[str, Any], *, pot_ref: str) -> str:
+    """Advice built from every chunk's outcome, so nothing applied is rerun.
+
+    With --continue-on-error, chunks after a failure can still commit, so the
+    first failure alone does not say where a resume is safe.
+    """
+    chunks = [
+        chunk
+        for chunk in run.get("chunks") or ()
+        if isinstance(chunk, Mapping) and chunk.get("status") != "skipped"
+    ]
+    pot = shlex.quote(pot_ref)
+    parts: list[str] = []
+    committed: list[int] = []
+    not_applied: list[int] = []
+    keyed = {
+        int(chunk.get("index") or 0): bool(chunk.get("idempotency_key"))
+        for chunk in chunks
+    }
+    for chunk in chunks:
+        index = int(chunk.get("index") or 0)
+        commit = chunk.get("commit")
+        if chunk.get("outcome_unknown"):
+            # It may have landed, so a resume from before it is not safe.
+            committed.append(index)
+            parts.append(
+                f"Chunk {index} may already be applied: check with "
+                f"'{chunk.get('history_command')}' before retrying it."
+            )
+        elif isinstance(commit, Mapping) and commit.get("ok"):
+            committed.append(index)
+            verification = commit.get("verification")
+            if isinstance(verification, Mapping) and not verification.get("ok"):
+                # Applied already; only its check can be repeated, through
+                # the saved plan.
+                plan = shlex.quote(str(chunk.get("plan_id") or ""))
+                advice = verification.get("recommended_next_action")
+                parts.append(
+                    f"Chunk {index} committed but did not verify; do not rerun it."
+                    + (f" {advice}" if advice and " --verify" not in advice else "")
+                    + f" Recheck it with 'potpie --json graph commit {plan} "
+                    f"--verify --pot {pot}'."
+                )
+        elif chunk.get("status") == "review_required":
+            not_applied.append(index)
+            parts.append(
+                f"Chunk {index} needs approval: review its plan, then rerun it "
+                "with --approved-by when policy allows."
+            )
+        else:
+            not_applied.append(index)
+    if not_applied:
+        first = min(not_applied)
+        listed = ", ".join(str(i) for i in not_applied)
+        later = [i for i in committed if i > first]
+        unkeyed = [i for i in later if not keyed.get(i)]
+        if unkeyed:
+            # Without its original key, a resumed chunk gets a new plan and
+            # its operations are written a second time.
+            parts.append(
+                f"Do not rerun with --start-chunk {first}: chunks "
+                f"{', '.join(str(i) for i in unkeyed)} committed or may have and "
+                f"have no idempotency key, so they would be written again. Retry "
+                f"chunks {listed} on their own instead."
+            )
+        elif later:
+            parts.append(
+                f"Chunks {listed} did not apply. Rerun with --start-chunk {first} "
+                "only with the original input and flags unchanged, including "
+                "--idempotency-key exactly as the first run passed or omitted it, "
+                "so every chunk keeps its key and reuses its plan."
+            )
+        else:
+            parts.append(
+                f"Chunks {listed} did not apply: fix their input and rerun with "
+                f"--start-chunk {first}."
+            )
+    else:
+        last = max((int(chunk.get("index") or 0) for chunk in chunks), default=0)
+        if last and last < int(run.get("chunks_total") or 0):
+            parts.append(f"Resume the rest with --start-chunk {last + 1}.")
+    return " ".join(parts) or (
+        "Inspect the failed chunk, fix the mutation input, and rerun with "
+        "--start-chunk if earlier chunks succeeded."
+    )
 
 
 def _bulk_human(run: Mapping[str, Any]) -> str:
