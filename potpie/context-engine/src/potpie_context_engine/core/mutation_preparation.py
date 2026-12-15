@@ -30,7 +30,9 @@ from .graph_mutations import ProvenanceContext
 from .claim_preparation import prepare_claim_assertions
 from .repository_identity import normalize_repo_ref
 from .repository_visibility import (
+    HiddenFromWriter,
     checked_author,
+    guard_writes,
     checked_source_id,
     record_sources,
     writing,
@@ -231,6 +233,14 @@ def propose_mutation(
                 query=self.backend.claim_query,
                 definition=self.definition,
             )
+            # Judged by the writer's own allow list: a write sees everything,
+            # so what it may end is checked apart from what it reads.
+            guard_writes(
+                semantic_plan.batch,
+                pot_id=pot_id,
+                allowed=self.allowed_sources(pot_id) if self.allowed_sources else None,
+                query=self.backend.claim_query,
+            )
             record_sources(
                 semantic_plan.batch,
                 pot_id=pot_id,
@@ -239,12 +249,20 @@ def propose_mutation(
                 query=self.backend.claim_query,
                 author=self.note_author,
             )
-        except (ClaimLifecycleConflict, MutationBatchValidationError) as exc:
+        except (
+            ClaimLifecycleConflict,
+            MutationBatchValidationError,
+            HiddenFromWriter,
+        ) as exc:
             status = GraphMutationPlanStatus.invalid.value
             semantic_plan.issues = (
                 *semantic_plan.issues,
                 SemanticMutationValidationIssue(
-                    code="invalid_endpoints" if dropped else "claim_lifecycle_conflict",
+                    code="hidden_from_writer"
+                    if isinstance(exc, HiddenFromWriter)
+                    else "invalid_endpoints"
+                    if dropped
+                    else "claim_lifecycle_conflict",
                     message=str(exc),
                 ),
             )
