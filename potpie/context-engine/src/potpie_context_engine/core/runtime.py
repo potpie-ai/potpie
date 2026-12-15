@@ -52,6 +52,7 @@ from potpie_context_engine.core.reconciliation_flags import (
 )
 from potpie_context_engine.core.repository_visibility import (
     allowed_for_read,
+    NoteAuthor,
     allowed_lookup,
     is_hidden,
 )
@@ -1196,6 +1197,7 @@ def build_graph_runtime_with_sources(
     source_id: Callable[[str], int | None] | None = None,
     allowed_source_ids: AllowedSourceIds | None = None,
     hidden_repositories: AllowedRepositories | None = None,
+    note_author: Callable[[str], NoteAuthor | None] | None = None,
 ) -> GraphRuntime:
     """``build_graph_runtime`` for a host that limits reads to sources.
 
@@ -1224,13 +1226,22 @@ def build_graph_runtime_with_sources(
       repositories removed from it, or ``None``. What they recorded is hidden
       from every read, whatever the allow lists say; with no allow list, the
       rest is shown.
+    * ``note_author``: a callable taking a pot id and returning the
+      ``NoteAuthor`` of a write tied to no source: the actor the host
+      verified wrote it, and whether the run it came from recorded every
+      source it used. Every node and claim such a write touches adds the
+      actor to its ``prov_authors`` list, and is marked ``prov_partial``
+      unless the run's record is complete. ``None``, or omitted, records the
+      write as known outside sources. A payload cannot set either.
 
     A read filters when either allow callback answers something other than
     ``None``; a kind answered ``None`` then allows nothing, and an empty
     collection allows nothing of that kind. A read that filters shows a node
-    or claim only when a write tied to no source touched it, it records no
-    source at all, or every source id and every repository it records is
-    allowed: a source nobody allowed hides it. Claims and entities left out
+    or claim that records no source (a note, or one stored before sources
+    were recorded), or one whose every source id and repository is allowed:
+    a source nobody allowed hides it. When ``allowed_source_ids`` answers a
+    list, one that records a repository but no source id (an untagged
+    import) is hidden too. Claims and entities left out
     are missing from what the claim, semantic and inspection ports return,
     from plan and commit history, and from restore previews; writes still see
     them. Omitted, or both answering ``None``, reads return everything.
@@ -1308,6 +1319,7 @@ def build_graph_runtime_with_sources(
         ("source_id", source_id),
         ("allowed_source_ids", allowed_source_ids),
         ("hidden_repositories", hidden_repositories),
+        ("note_author", note_author),
     ):
         if value is not None and not callable(value):
             raise RuntimeCompositionError(f"{name} must be callable")
@@ -1353,6 +1365,7 @@ def build_graph_runtime_with_sources(
         source_repository=source_repository,
         source_id=source_id,
         allowed_sources=allowed_sources,
+        note_author=note_author,
     )
     graph = composition.build_graph_service(
         backend=runtime_backend,

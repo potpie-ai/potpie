@@ -15,6 +15,8 @@ from potpie.runtime.commit_access import _SCOPE
 from potpie_context_engine.core.repository_identity import normalize_repo_ref
 from potpie_context_engine.core.repository_visibility import (
     MAX_ALLOWED_SOURCES,
+    NoteAuthor,
+    checked_author,
     checked_source_id,
 )
 
@@ -64,6 +66,28 @@ def scoped_source_id(pot_id: str) -> int | None:
     if scope is None or scope.context.value != pot_id:
         return None
     return checked_source_id(scope.attributes.get("source_id"))
+
+
+def scoped_note_author(pot_id: str) -> NoteAuthor | None:
+    """Who the running operation's note in ``pot_id`` is by, if the host says.
+
+    The ``note_author`` callback for an embedding host's graph runtime, read
+    from the scope's ``note_author`` attribute (the actor the host verified)
+    and ``note_complete`` (``True`` only when the run that wrote it recorded
+    every source it used). A malformed author refuses the write.
+    """
+
+    scope = _SCOPE.get()
+    if scope is None or scope.context.value != pot_id:
+        return None
+    actor = scope.attributes.get("note_author")
+    if actor is None:
+        return None
+    if not isinstance(actor, str):
+        raise ValueError("the scope's note_author must be an actor id")
+    return checked_author(
+        NoteAuthor(actor, complete=scope.attributes.get("note_complete") is True)
+    )
 
 
 def scoped_allowed_source_ids(pot_id: str) -> frozenset[int] | None:

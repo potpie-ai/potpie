@@ -332,19 +332,21 @@ def visible_cypher(element: str) -> str:
     """A predicate that holds when every source ``element`` records is allowed.
 
     The in-query form of ``repository_visibility.is_hidden``, over the
-    ``$allowed_ids``, ``$allowed_repos``, ``$any_source`` and ``$hidden_repos``
-    parameters of ``allowed_params``: an element marked known outside sources,
-    or recording none, holds too.
+    ``$allowed_ids``, ``$allowed_repos``, ``$any_source``, ``$hidden_repos``
+    and ``$require_ids`` parameters of ``allowed_params``: an element that
+    records no source holds too.
     """
     ids = _stored_list_cypher(f"{element}.prov_sources", ids=True)
-    names = _stored_list_cypher(f"{element}.prov_repositories", ids=False)
+    stored_names = _stored_list_cypher(f"{element}.prov_repositories", ids=False)
+    names = f"[prov_name IN {stored_names} WHERE prov_name <> '{NO_REPOSITORY}']"
     unreadable = " OR ".join(
         _unreadable_cypher(f"{element}.{name}", ids=name == "prov_sources")
         for name in ("prov_sources", "prov_repositories")
     )
     return (
-        f"(NOT ({unreadable}) AND ('{NO_REPOSITORY}' IN {names}"
-        f" OR (all(prov_id IN {ids} WHERE $any_source OR prov_id IN $allowed_ids)"
+        f"(NOT ({unreadable}) AND ((size({ids}) = 0 AND size({names}) = 0)"
+        f" OR (NOT ($require_ids AND size({ids}) = 0)"
+        f" AND all(prov_id IN {ids} WHERE $any_source OR prov_id IN $allowed_ids)"
         f" AND all(prov_repo IN {names} WHERE NOT prov_repo IN $hidden_repos"
         f" AND ($any_source OR prov_repo IN $allowed_repos)))))"
     )
@@ -356,6 +358,7 @@ def allowed_params(allowed: AllowedSources) -> dict[str, object]:
         "allowed_repos": sorted(allowed.repositories),
         "any_source": allowed.any_source,
         "hidden_repos": sorted(allowed.hidden_repositories),
+        "require_ids": allowed.require_source_ids,
     }
 
 

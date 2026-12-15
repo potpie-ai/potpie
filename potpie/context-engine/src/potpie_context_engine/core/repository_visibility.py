@@ -10,10 +10,16 @@ A source is recorded two ways: as an opaque integer id the host assigns
 (``prov_sources``) and as a normalized repository name (``prov_repositories``).
 When a read filters, an element is shown only when every source it records,
 of both kinds, is allowed: a source nobody allowed, such as one added after
-the host built its answer, hides what it knows. What a write tied to no
-source touched stays visible, and so does what was stored before sources were
-recorded. A read for which the host allows nothing of either kind (``None``
-from both callbacks) is not filtered at all.
+the host built its answer, hides what it knows. A host that names sources by
+id hides what records a repository but no id (an untagged import) until it is
+written again with one.
+
+A write tied to no source is a note. The host may name its verified author
+and whether the run that wrote it recorded every source it used; both are
+kept (``prov_authors``, ``prov_partial``) for the host's own rules on notes.
+A note, and what was stored before sources were recorded, stays visible. A
+read for which the host allows nothing of either kind (``None`` from both
+callbacks) is not filtered at all.
 """
 
 from __future__ import annotations
@@ -22,8 +28,8 @@ import json
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import replace
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import Any, Literal
 
 from .graph_journal import CommitReceipt, FieldValue, JournalRecord, RecordChange
 from .ports.claim_query import (
@@ -41,10 +47,56 @@ REPOSITORIES_PROPERTY = "prov_repositories"
 #: The stored list of contributing source ids, as the host assigned them.
 SOURCES_PROPERTY = "prov_sources"
 
-#: Recorded for a write the host ties to no source (a person's own note,
-#: say). What carries it is known outside sources, so it is never hidden.
+#: The verified authors of the notes that touched an element, as the host
+#: named them.
+AUTHORS_PROPERTY = "prov_authors"
+
+#: Set when a note that touched an element came from a run whose record of
+#: the sources it used is incomplete, or unknown.
+PARTIAL_PROPERTY = "prov_partial"
+
+#: Recorded for a write tied to no source whose author the host does not
+#: name. It hides nothing: what records only it is shown.
 #: Upper case, so no normalized repository can equal it.
 NO_REPOSITORY = "NONE"
+
+_RECORDED_PROPERTIES = (
+    REPOSITORIES_PROPERTY,
+    SOURCES_PROPERTY,
+    AUTHORS_PROPERTY,
+    PARTIAL_PROPERTY,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class NoteAuthor:
+    """Who wrote a note, as the host verified it, and whether the run that
+    wrote it recorded every source it used."""
+
+    actor: str
+    complete: bool = False
+
+
+ProvenanceKind = Literal["import", "untagged_import", "note", "legacy_note"]
+
+
+@dataclass(frozen=True, slots=True)
+class Provenance:
+    """What an element records about where its knowledge came from.
+
+    * ``import``: written from sources, each by its host-assigned id.
+    * ``untagged_import``: written from a repository but with no source id.
+    * ``note``: written by people the host verified (``authors``), from runs
+      that recorded every source they used only when ``complete``.
+    * ``legacy_note``: written before authors were recorded, or by a write
+      whose author the host did not name.
+    """
+
+    kind: ProvenanceKind
+    source_ids: tuple[int, ...] = ()
+    authors: tuple[str, ...] = ()
+    complete: bool = False
+
 
 #: The largest source id: graph stores keep ids as signed 64-bit integers.
 MAX_SOURCE_ID = 2**63 - 1
@@ -119,6 +171,37 @@ def sources_of(properties: Mapping[str, Any] | None) -> tuple[int, ...]:
     )
 
 
+def authors_of(properties: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """The verified note authors stored on one element's properties."""
+    return tuple(
+        item
+        for item in _stored_list(properties, AUTHORS_PROPERTY)
+        if isinstance(item, str) and item
+    )
+
+
+def provenance_of(properties: Mapping[str, Any] | None) -> Provenance:
+    """Where one element's knowledge came from, as its properties record it."""
+    ids = sources_of(properties)
+    names = [name for name in repositories_of(properties) if name != NO_REPOSITORY]
+    authors = authors_of(properties)
+    if ids:
+        kind: ProvenanceKind = "import"
+    elif names:
+        kind = "untagged_import"
+    elif authors and NO_REPOSITORY not in repositories_of(properties):
+        kind = "note"
+    else:
+        kind = "legacy_note"
+    return Provenance(
+        kind=kind,
+        source_ids=ids,
+        authors=authors,
+        complete=kind == "note"
+        and (properties or {}).get(PARTIAL_PROPERTY) is not True,
+    )
+
+
 def checked_source_id(value: Any) -> int | None:
     """A host's source id: ``None`` or a positive integer the stores can hold,
     else an error."""
@@ -148,6 +231,22 @@ def merge_repositories(*groups: Iterable[str | None]) -> list[str]:
     return sorted(merged)
 
 
+def checked_author(value: Any) -> NoteAuthor | None:
+    """A host's note author: ``None`` or a ``NoteAuthor`` naming an actor
+    graph queries can read in a list, else an error."""
+    if value is None:
+        return None
+    if (
+        not isinstance(value, NoteAuthor)
+        or not isinstance(value.actor, str)
+        or not value.actor.strip()
+        or set(value.actor) & (_SPLIT | {"\\"})
+        or not isinstance(value.complete, bool)
+    ):
+        raise ValueError(f"a note author must name an actor, not {value!r}")
+    return value
+
+
 def record_sources(
     batch: MutationBatch,
     *,
@@ -155,22 +254,30 @@ def record_sources(
     repository: Callable[[str], str | None] | None,
     source_id: Callable[[str], int | None] | None,
     query: ClaimQueryPort,
+    author: Callable[[str], NoteAuthor | None] | None = None,
 ) -> None:
-    """Set each written element's sources: those it has plus this write's.
+    """Set each written element's provenance: what it has plus this write's.
 
-    Runs inside the preparation's revision-checked read, after claim
-    assertions are resolved, so a concurrent write cannot drop a source.
-    The stored lists always replace whatever the payload carried under the
-    same properties: only the host's callbacks can add to them. A host that
-    names neither callback records nothing.
+    A write from a source adds the source; one tied to no source is a note
+    and adds its author, when the host names one. Runs inside the
+    preparation's revision-checked read, after claim assertions are
+    resolved, so a concurrent write cannot drop a source. The stored
+    properties always replace whatever the payload carried under the same
+    names: only the host's callbacks can add to them. A host that names no
+    callback records nothing.
     """
     for item in (*batch.entity_upserts, *batch.edge_upserts):
-        item.properties.pop(REPOSITORIES_PROPERTY, None)
-        item.properties.pop(SOURCES_PROPERTY, None)
-    if repository is None and source_id is None:
+        for recorded in _RECORDED_PROPERTIES:
+            item.properties.pop(recorded, None)
+    if repository is None and source_id is None and author is None:
         return
     name = normalize_repo_ref(repository(pot_id) or "") if repository else None
     ident = checked_source_id(source_id(pot_id)) if source_id else None
+    note = (
+        checked_author(author(pot_id))
+        if author and ident is None and not name
+        else None
+    )
     # A retired entity keeps its sources: the upsert replaces the stored lists.
     entities = entity_properties_many(
         query,
@@ -179,7 +286,9 @@ def record_sources(
         include_retired=True,
     )
     for item in batch.entity_upserts:
-        item.properties.update(_extended(entities.get(item.entity_key), name, ident))
+        item.properties.update(
+            _extended(entities.get(item.entity_key), name, ident, note)
+        )
     kept = [
         edge.resolution.record_id
         for edge in batch.edge_upserts
@@ -202,33 +311,49 @@ def record_sources(
     )
     for edge in batch.edge_upserts:
         row = stored.get(edge.resolution.record_id) if edge.resolution else None
-        edge.properties.update(_extended(row.properties if row else None, name, ident))
+        edge.properties.update(
+            _extended(row.properties if row else None, name, ident, note)
+        )
 
 
 def _extended(
-    stored: Mapping[str, Any] | None, name: str | None, ident: int | None
-) -> dict[str, list]:
+    stored: Mapping[str, Any] | None,
+    name: str | None,
+    ident: int | None,
+    note: NoteAuthor | None,
+) -> dict[str, Any]:
     """What a stored element already records, plus this write.
 
-    An element stored without either list predates recording, so it counts
+    An element stored without any record predates recording, so it counts
     as known outside any source rather than as known only from this write.
-    A write with neither an id nor a name is tied to no source.
+    A write with neither an id nor a name is tied to no source: a note,
+    recorded by its author, or marked known outside sources when the host
+    names none.
     """
     ids = set(sources_of(stored))
     names = set(repositories_of(stored))
-    if stored and not ids and not names:
+    authors = set(authors_of(stored))
+    partial = (stored or {}).get(PARTIAL_PROPERTY) is True
+    if stored and not ids and not names and not authors:
         names.add(NO_REPOSITORY)
     if ident is not None:
         ids.add(ident)
     if name:
         names.add(name)
-    if ident is None and not name:
+    if note is not None:
+        authors.add(note.actor)
+        partial = partial or not note.complete
+    elif ident is None and not name:
         names.add(NO_REPOSITORY)
-    out: dict[str, list] = {}
+    out: dict[str, Any] = {}
     if ids:
         out[SOURCES_PROPERTY] = sorted(ids)
     if names:
         out[REPOSITORIES_PROPERTY] = merge_repositories(names)
+    if authors:
+        out[AUTHORS_PROPERTY] = sorted(authors)
+    if partial:
+        out[PARTIAL_PROPERTY] = True
     return out
 
 
@@ -237,22 +362,27 @@ def is_hidden(
 ) -> bool:
     """Whether a read that allows only ``allowed`` must leave an element out.
 
-    The one rule for every read: with ``allowed`` set, an element is shown
-    when it is marked known outside sources, or when every source id and
-    every repository it records is allowed. One that records no source at
-    all, stored before sources were recorded, is shown too; one whose
-    sources are kept as text graph queries misread is not. ``None`` filters
-    nothing. Backends that filter in their own query apply the same rule.
+    The one rule for every read: with ``allowed`` set, an element that
+    records a source is shown only when every source id and every repository
+    it records is allowed, and, when the host names sources by id, only when
+    it records an id. One that records no source (a note, a write marked
+    known outside sources, or one stored before sources were recorded) is
+    shown; one whose sources are kept as text graph queries misread is not.
+    ``None`` filters nothing. Backends that filter in their own query apply
+    the same rule.
     """
     if allowed is None:
         return False
     if _unreadable(properties):
         return True
-    names = repositories_of(properties)
-    if NO_REPOSITORY in names:
+    ids = sources_of(properties)
+    names = [name for name in repositories_of(properties) if name != NO_REPOSITORY]
+    if not ids and not names:
         return False
+    if allowed.require_source_ids and not ids:
+        return True
     return not (
-        all(allowed.allows_id(item) for item in sources_of(properties))
+        all(allowed.allows_id(item) for item in ids)
         and all(allowed.allows_repository(name) for name in names)
     )
 
@@ -358,6 +488,7 @@ def allowed_lookup(
                 name for item in names or () for name in repository(item)
             ),
             hidden_repositories=hidden,
+            require_source_ids=ids is not None,
         )
 
     return lookup
