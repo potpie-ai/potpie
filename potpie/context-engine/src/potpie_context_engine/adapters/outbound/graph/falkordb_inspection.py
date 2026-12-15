@@ -398,7 +398,9 @@ class FalkorDBInspection:
             "visible": ("r", "a", "b") if visible else (),
         }
         edge_recs: list[dict[str, Any]] = []
-        # A pot whose entities fit the node page is cheap to sort whole.
+        # A pot whose entities fit the node page is cheap to sort whole. A
+        # larger one whose first subjects cannot fill the page, because few
+        # of its entities have claims to show, is read twice.
         if self._per_pot and _PAGE_SUBJECTS and len(node_recs) > _MAX_NODES:
             edge_recs = self._query(
                 _first_edges_cypher(**shape),

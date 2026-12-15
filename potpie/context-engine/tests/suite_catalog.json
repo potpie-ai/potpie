@@ -1205,7 +1205,7 @@
     {
       "domain": "retrieval",
       "tier": "unit",
-      "test_definitions": 24,
+      "test_definitions": 22,
       "path": "unit/retrieval/test_falkordb_reader.py"
     },
     {

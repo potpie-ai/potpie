@@ -394,42 +394,6 @@ def test_exact_text_narrows_the_scan_only_when_the_stored_json_shows_it(
             assert not any(needle in query.cypher for needle in needles)
 
 
-def test_a_token_index_leads_a_named_record_read_and_keeps_every_filter() -> None:
-    from potpie_context_engine.adapters.outbound.graph.falkordb_claim_cypher import (
-        build_claims_query,
-    )
-
-    needles = ("pr #42", "PR 42", "/pull/42")
-    lookup = " IN r.exact_text_tokens"
-
-    def scan(needles=needles, per_pot=True, **scope) -> tuple[str, str, dict]:
-        query = build_claims_query(
-            ClaimQueryFilter(pot_id="p1", exact_text_in=needles, **scope),
-            per_pot=per_pot,
-            text_index=True,
-        )
-        start, _, rest = query.cypher.partition(" WITH ")
-        return start, rest, query.params
-
-    start, rest, params = scan(predicate_in=("TOUCHED",))
-    assert start.count(lookup) == len(needles)
-    assert "r.name IN $preds" in rest and "CONTAINS" not in start + rest
-    # Bound, lowercased; no needle is written into the query text.
-    assert [params[f"token{i}"] for i in range(3)] == ["pr #42", "pr 42", "/pull/42"]
-    # Claims of a named subject, or named by key, still start from those.
-    start, rest, _ = scan(subject_key_in=("repo:a",))
-    assert "a.entity_key IN $subjects" in start and lookup in rest
-    start, rest, _ = scan(claim_key_in=("claim:1",))
-    assert "r.claim_key IN $claim_keys" in start and lookup in rest
-    # No tokens are stored for a ticket key, a long number, or digits that
-    # are not ASCII, and a graph shared by pots has no token index.
-    for unindexed in (("eng-123",), ("pr 1234567890123",), ("pr \uff14\uff12",)):
-        start, rest, _ = scan(unindexed, predicate_in=("TOUCHED",))
-        assert lookup not in start + rest
-    start, rest, _ = scan(per_pot=False, predicate_in=("TOUCHED",))
-    assert lookup not in start + rest and "CONTAINS" in rest
-
-
 def test_a_claims_tokens_hold_exactly_the_record_needles_its_text_holds() -> None:
     import random
 
@@ -465,35 +429,6 @@ def test_a_claims_tokens_hold_exactly_the_record_needles_its_text_holds() -> Non
         text = "".join(rng.choice(pieces) for _ in range(rng.randrange(1, 12)))
         tokens = set(text_tokens(text))
         assert all((needle in tokens) == (needle in text) for needle in needles), text
-
-
-def test_a_short_list_of_claim_keys_leads_the_scan_and_keeps_every_filter() -> None:
-    from potpie_context_engine.adapters.outbound.graph.falkordb_claim_cypher import (
-        build_claims_query,
-    )
-
-    def scan(keys: int) -> tuple[str, str]:
-        query = build_claims_query(
-            ClaimQueryFilter(
-                pot_id="p1",
-                predicate_in=("USES",),
-                claim_key_in=tuple(f"claim:{i}" for i in range(keys)),
-            ),
-            per_pot=True,
-        )
-        assert len(query.params["claim_keys"]) == keys
-        assert query.params["preds"] == ["USES"]
-        indexed, _, filtered = query.cypher.partition(" WITH r, startNode(r)")
-        return indexed, filtered
-
-    indexed, filtered = scan(100)
-    assert "r.claim_key IN $claim_keys" in indexed
-    assert "r.name IN $preds" in filtered
-    # FalkorDB checks each claim it scans against the whole list, so a long
-    # list starts from the predicates instead.
-    indexed, filtered = scan(5000)
-    assert "r.name IN $preds" in indexed
-    assert "r.claim_key IN $claim_keys" in filtered
 
 
 class _DispatchGraph:

@@ -63,6 +63,8 @@ _HEX = re.compile(r"[0-9a-f]+")
 _WORD_VALUES = ("true", "false", "none", "nan", "inf")
 #: The letters of ``\t``, ``\n`` and ``\r``, as Python prints those characters.
 _CONTROL_ESCAPES = "tnr"
+#: How every ``\uXXXX`` that spells an ASCII character begins, U+0000 to U+007F.
+_ASCII_ESCAPES = tuple(f"\\u00{digit}" for digit in "01234567")
 _MAX_NEEDLES = 16
 
 
@@ -84,7 +86,10 @@ def text_prefilter(needles: tuple[str, ...]) -> tuple[str, ...] | None:
       also matches where one field ends and the next begins. The first of the
       two then ends with the needle's text before that space.
     * A property stored as JSON text is decoded first, which undoes ``\/``
-      and ``\uXXXX``. Any claim holding such an escape is let through.
+      and ``\uXXXX``. A claim holding ``\/``, or a ``\uXXXX`` that spells an
+      ASCII character, is let through. No other escape can hide a needle,
+      which is ASCII: the character it spells is either in no needle, or is
+      one of the two below, or is printed by Python as an escape.
     * Python prints a character it cannot show as an escape such as ``\xa0``,
       so a needle that starts with hexadecimal digits also matches where such
       a character comes before the rest of it. The rest is let through.
@@ -93,11 +98,13 @@ def text_prefilter(needles: tuple[str, ...]) -> tuple[str, ...] | None:
       into the JSON, so the rest of a needle that starts with one of those
       letters is let through.
     * U+212A, the Kelvin sign, lowercases to ``k``, and U+0130 to an ``i``
-      with a combining dot. A FalkorDB that lowercases ASCII only leaves both
-      in the text.
+      with a combining dot: the only two characters outside ASCII whose
+      lowercase holds an ASCII one. A FalkorDB that lowercases ASCII only
+      leaves both in the text, and JSON text may spell them ``\u212a`` and
+      ``\u0130``.
 
     FalkorDB 4.16 writes a string's backslashes into the JSON as they are and
-    later releases double them. The texts for ``\/`` and ``\u`` hold one
+    later releases double them. The texts for ``\/`` and ``\uXXXX`` hold one
     backslash, which both forms contain.
 
     A needle is refused when it could match the text Python prints for a
@@ -132,13 +139,13 @@ def text_prefilter(needles: tuple[str, ...]) -> tuple[str, ...] | None:
                 return None
             texts.append(needle[1:])
         if needle.endswith("i"):
-            texts.append("\u0130")
+            texts += ("\u0130", "\\u0130")
     joined = "".join(wanted)
-    texts.append("\\u")
+    texts += _ASCII_ESCAPES
     if "/" in joined:
         texts.append("\\/")
     if "k" in joined:
-        texts.append("\u212a")
+        texts += ("\u212a", "\\u212a")
     return tuple(dict.fromkeys(texts))
 
 

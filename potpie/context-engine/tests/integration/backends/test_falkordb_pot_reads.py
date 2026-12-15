@@ -188,6 +188,12 @@ def test_claims_are_found_by_key_with_and_without_their_predicate(backend) -> No
     assert find(replace(named, predicate_in=("USES",))) == []
     assert find(replace(named, subject_key_in=("service:a",))) == []
     assert find(replace(named, pot_id="pot-b")) == []
+    # A list too long to start the read from finds the same claim.
+    long = replace(
+        named, claim_key_in=(*named.claim_key_in, *(f"claim:{i}" for i in range(2000)))
+    )
+    assert _pairs(find(replace(long, predicate_in=("DEPENDS_ON",)))) == {pairs[1]}
+    assert find(replace(long, predicate_in=("USES",))) == []
 
 
 def test_no_read_of_a_pot_nobody_wrote_creates_its_graph(backend) -> None:
@@ -385,6 +391,11 @@ _TEXTS = {
     # A character Python prints as "\\x80": the needle "x8" is in that text
     # only, so the query cannot say which claims hold it.
     "service:t18": "r.note = [$pad]",
+    # JSON text that spells with an escape the U+0130 that lowercases to "i"
+    # and a dot, the Kelvin sign, and the letter "v".
+    "service:t19": "r.note = '[\"ZQ\\\\u0130\"]'",
+    "service:t20": "r.note = '[\"\\\\u212a9-68\"]'",
+    "service:t21": "r.note = '[\"re\\\\u0076-21\"]'",
     # Decoded, this JSON text holds None, which JSON spells "null".
     "service:t13": "r.note = '{\"reviewer\": null}'",
 }
@@ -420,6 +431,9 @@ def _text_pot(backend, pot: str) -> None:
         (("n-88",), {"t17"}),
         (("r-99",), {"t17"}),
         (("x8",), {"t18"}),
+        (("zqi",), {"t19"}),
+        (("k9-68",), {"t20"}),
+        (("rev-21",), {"t21"}),
         (("issue 42", "/issues/42"), set()),
         # The stored JSON does not spell a missing value as Python prints
         # it: every claim is fetched and checked.
@@ -636,12 +650,33 @@ def test_a_whole_pot_slice_is_the_same_page_from_its_first_subjects(
         ),
         expected_pot_id=pot,
     )
-    # What a page must not be thrown by: a second claim of one triple, a
-    # second entity with one key, and claims of a document section, which a
-    # slice shows after every other.
-    backend.graph_provider(pot).query(
-        "MATCH (a:Entity {entity_key:'service:a'})-[r:RELATES_TO]->(b:Entity) "
-        "CREATE (a)-[:RELATES_TO {name: r.name, record_id: 'second'}]->(b) "
+    graph = backend.graph_provider(pot)
+    # Two more claims of one triple. FalkorDB gives the later one the id of
+    # the claim deleted before it, so it stores the two in one order and
+    # numbers them in the other.
+    again = (
+        "MATCH (a:Entity {entity_key:'service:a'})-[r:RELATES_TO]->"
+        "(b:Entity {entity_key:'service:b'}) WITH a, b, r LIMIT 1 "
+        "CREATE (a)-[:RELATES_TO {name: r.name, record_id: $id}]->(b)"
+    )
+    graph.query(
+        "MATCH (a:Entity {entity_key:'service:a'}) "
+        "CREATE (a)-[:RELATES_TO {name: 'SPARE', record_id: 'spare'}]->(a)"
+    )
+    graph.query(again, {"id": "late"})
+    graph.query("MATCH ()-[r:RELATES_TO {record_id: 'spare'}]->() DELETE r")
+    graph.query(again, {"id": "early"})
+    ids = dict(
+        graph.ro_query(
+            "MATCH ()-[r:RELATES_TO]->() WHERE r.record_id IN ['early', 'late'] "
+            "RETURN r.record_id, id(r)"
+        ).result_set
+    )
+    assert ids["early"] < ids["late"]
+    # What else a page must not be thrown by: a second entity with one key,
+    # and claims of a document section, which a slice shows after every other.
+    graph.query(
+        "MATCH (a:Entity {entity_key:'service:a'}) "
         "CREATE (twin:Entity {entity_key: 'service:b'}) "
         "CREATE (x:Entity {entity_key: 'docsection:x'}) "
         "CREATE (a)-[:RELATES_TO {name: 'DOCUMENTS', record_id: 'out'}]->(x) "
@@ -669,15 +704,26 @@ def test_a_whole_pot_slice_is_the_same_page_from_its_first_subjects(
     assert [edge[:2] for edge in whole] == [
         ("service:a", "service:b"),
         ("service:a", "service:b"),
+        ("service:a", "service:b"),
         ("service:b", "service:c"),
-        ("service:b", "service:d"),
     ]
+    # The claims of one triple are in the order of their ids, whichever
+    # FalkorDB reads first.
+    assert [edge[2] for edge in whole[1:3]] == ["early", "late"]
     # One subject leaves the page short, two and three end between or on the
-    # entities that share a key, four fill it, nine are more than the pot has.
+    # entities that share a key, four fill it, nine are every one the pot has.
     for subjects in (1, 2, 3, 4, 9):
         assert page(4, subjects) == whole, subjects
-    # A page cut between the two claims of one triple keeps the same one.
-    assert page(1, 2) == page(1, 0) == whole[:1]
+    # A page cut between the claims of one triple keeps the same ones.
+    assert page(2, 2) == page(2, 0) == whole[:2]
+    # Every subject of the pot is read and their claims leave a page of
+    # thirteen short: the claims of the document section complete it.
+    short = page(13, 20)
+    assert short == page(13, 0)
+    assert [edge[:2] for edge in short[11:]] == [
+        ("service:g", "service:h"),
+        ("docsection:x", "service:a"),
+    ]
 
     # With four subjects the page is theirs: the whole pot is never sorted.
     def unused(*args, **kwargs):
@@ -685,4 +731,4 @@ def test_a_whole_pot_slice_is_the_same_page_from_its_first_subjects(
 
     monkeypatch.setattr(falkordb_inspection, "_edges_cypher", unused)
     assert page(4, 4) == whole
-    assert page(1, 2) == whole[:1]
+    assert page(2, 2) == whole[:2]
