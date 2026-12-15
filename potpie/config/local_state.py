@@ -22,6 +22,50 @@ except ImportError:  # pragma: no cover - POSIX uses fcntl above.
     _msvcrt = None  # type: ignore[assignment]
 
 
+class CorruptLocalState(ValueError):
+    """A local state file exists but cannot be read as a JSON object.
+
+    Reading it as empty would be worse than failing: the next write would save
+    that empty state over it, and every pot or setting it held would be gone.
+    """
+
+    def __init__(self, path: Path, problem: str) -> None:
+        self.path = path
+        backups = path.parent / "backups"
+        self.recommended_next_action = (
+            f"repair {path}, or move it aside to start with an empty one"
+            + (f"; earlier copies are under {backups}" if backups.is_dir() else "")
+        )
+        super().__init__(
+            f"{path} is unreadable ({problem}). Potpie left it untouched "
+            "rather than read it as empty and overwrite it"
+        )
+
+
+def read_local_json(
+    path: Path, *, default_factory: Callable[[], dict[str, Any]]
+) -> dict[str, Any]:
+    """Read one JSON-object state file; a missing or blank file is the default.
+
+    Raises :class:`CorruptLocalState` for anything else that is not an object.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return default_factory()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise CorruptLocalState(path, str(exc)) from exc
+    if not text.strip():
+        return default_factory()
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise CorruptLocalState(path, f"not valid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise CorruptLocalState(path, "not a JSON object")
+    return data
+
+
 _LOCKS_GUARD = threading.Lock()
 _PATH_LOCKS: dict[Path, threading.RLock] = {}
 
@@ -41,7 +85,7 @@ def local_json_transaction(
         with lock_path.open("a+b") as lock_file:
             _acquire_process_lock(lock_file)
             try:
-                state = _load_json(resolved, default_factory=default_factory)
+                state = read_local_json(resolved, default_factory=default_factory)
                 yield state
                 _atomic_write_json(resolved, state)
             finally:
@@ -51,16 +95,6 @@ def local_json_transaction(
 def _thread_lock(path: Path) -> threading.RLock:
     with _LOCKS_GUARD:
         return _PATH_LOCKS.setdefault(path, threading.RLock())
-
-
-def _load_json(
-    path: Path, *, default_factory: Callable[[], dict[str, Any]]
-) -> dict[str, Any]:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, OSError, json.JSONDecodeError):
-        return default_factory()
-    return data if isinstance(data, dict) else default_factory()
 
 
 def _atomic_write_json(path: Path, state: dict[str, Any]) -> None:
@@ -106,4 +140,4 @@ def _release_process_lock(lock_file: Any) -> None:
         _msvcrt.locking(lock_file.fileno(), _msvcrt.LK_UNLCK, 1)
 
 
-__all__ = ["local_json_transaction"]
+__all__ = ["CorruptLocalState", "local_json_transaction", "read_local_json"]
