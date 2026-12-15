@@ -7,11 +7,13 @@ from __future__ import annotations
 import json
 
 import pytest
+from potpie_context_engine.core.lifecycle import FAILED
 
 from potpie.setup import data_migrations
 from potpie.setup.data_migrations import (
     CURRENT_FORMAT,
     DataMigrationError,
+    GraphServerRunning,
     Migration,
     migrate_home,
     read_format,
@@ -196,3 +198,53 @@ def test_a_graph_server_that_attaches_mid_upgrade_blocks_the_restore(
     assert (home / "pots.json").read_text() == "{}"
     (backup,) = (home / "backups").iterdir()
     assert (backup / "pots.json").read_text() == '{"pots": {}}'
+
+
+def test_the_graph_repaired_is_the_one_in_the_home_given(tmp_path, monkeypatch):
+    from potpie_context_engine.adapters.outbound.graph import (
+        falkordb_record_ids,
+        falkordb_writer,
+    )
+
+    home = _old_home(tmp_path)
+    other = tmp_path / "other-home"
+    other.mkdir()
+    monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(other))
+    monkeypatch.delenv("CONTEXT_ENGINE_FALKORDB_LITE_PATH", raising=False)
+    monkeypatch.delenv("FALKORDB_LITE_PATH", raising=False)
+    opened = []
+    monkeypatch.setattr(
+        falkordb_writer,
+        "build_falkordb_database",
+        lambda settings: opened.append(settings.falkordb_lite_path()),
+    )
+    monkeypatch.setattr(
+        falkordb_record_ids,
+        "backfill_record_ids",
+        lambda _db, _graph: falkordb_record_ids.RecordIdBackfill(),
+    )
+    monkeypatch.setattr(
+        data_migrations,
+        "MIGRATIONS",
+        (Migration(CURRENT_FORMAT, "x", data_migrations._falkordb_record_ids),),
+    )
+
+    migrate_home(home)
+
+    assert opened == [str(home / "context_graph" / "falkordb.db")]
+
+
+def test_a_graph_server_another_process_runs_stops_the_upgrade(tmp_path, monkeypatch):
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    home = _old_home(tmp_path)
+    before = _snapshot(home)
+    monkeypatch.setattr(falkordb_writer, "embedded_server_is_running", lambda _p: True)
+
+    with pytest.raises(GraphServerRunning):
+        migrate_home(home)
+    # Setup must stop here: unlike a daemon, no restart will upgrade it later.
+    assert data_migrations.HomeMigrator(home).migrate().state == FAILED
+
+    assert _snapshot(home) == before
+    assert not (home / "backups").exists()

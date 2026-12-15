@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import time
 from collections.abc import Callable, Iterator
@@ -51,6 +52,10 @@ class DataMigrationError(RuntimeError):
 
 class DaemonHoldsHome(DataMigrationError):
     """A running daemon has the stores open, so nothing may migrate them."""
+
+
+class GraphServerRunning(DataMigrationError):
+    """Another process's FalkorDB Lite server has the graph open; stop it first."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,14 +93,18 @@ def _falkordb_record_ids(home: Path) -> str:
         EnvContextEngineSettings,
     )
 
+    path = _lite_path(home)
+
     class _LiteSettings(EnvContextEngineSettings):
         # The local graph needs the repair even while server mode is selected,
         # or switching back to lite later would find it unrepaired.
         def falkordb_mode(self) -> str:
             return "lite"
 
+        def falkordb_lite_path(self) -> str:
+            return str(path)
+
     settings = _LiteSettings()
-    path = Path(settings.falkordb_lite_path())
     aof = path.parent / "appendonlydir"
     if not path.exists() and not aof.exists():
         return "no local FalkorDB graph"
@@ -149,7 +158,7 @@ def migrate_home(home: Path | None = None) -> MigrationReport:
                 _write_format(home, current, applied=None)
             return MigrationReport(current, current)
         _refuse_if_daemon_holds(home)
-        _refuse_if_graph_server_runs()
+        _refuse_if_graph_server_runs(home)
         backup = _back_up(home, f"f{current}-to-f{CURRENT_FORMAT}")
         applied: list[str] = []
         for migration in pending:
@@ -184,17 +193,28 @@ def _fail_and_restore(
     ) from exc
 
 
-def _refuse_if_graph_server_runs() -> None:
+def _lite_path(home: Path) -> Path:
+    """The FalkorDB Lite file of ``home``: an explicit override, else its default.
+
+    Not the settings' default, which follows CONTEXT_ENGINE_HOME and so may
+    name a different home than the one being migrated.
+    """
+    override = (
+        os.getenv("CONTEXT_ENGINE_FALKORDB_LITE_PATH")
+        or os.getenv("FALKORDB_LITE_PATH")
+        or ""
+    ).strip()
+    return Path(override) if override else home / "context_graph" / "falkordb.db"
+
+
+def _refuse_if_graph_server_runs(home: Path) -> None:
     """Another process's graph server would write over a restored backup."""
     from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
         embedded_server_is_running,
     )
-    from potpie_context_engine.adapters.outbound.settings_env import (
-        context_engine_falkordb_lite_path,
-    )
 
-    if embedded_server_is_running(context_engine_falkordb_lite_path()):
-        raise DaemonHoldsHome(
+    if embedded_server_is_running(str(_lite_path(home))):
+        raise GraphServerRunning(
             "a FalkorDB Lite server another Potpie process started has the graph "
             "open; stop that process (or run 'potpie daemon stop'), then retry"
         )
@@ -358,7 +378,7 @@ def _restore(home: Path, backup: Path) -> None:
     # first, so only something outside it, such as an older release sharing the
     # home, can attach after the check in migrate_home. Its next save would
     # overwrite the restored files, so leave the home and the backup alone.
-    _refuse_if_graph_server_runs()
+    _refuse_if_graph_server_runs(home)
     for entry in _stateful(home):
         if entry.is_dir() and not entry.is_symlink():
             shutil.rmtree(entry)
@@ -385,6 +405,7 @@ __all__ = [
     "CURRENT_FORMAT",
     "DaemonHoldsHome",
     "DataMigrationError",
+    "GraphServerRunning",
     "HomeMigrator",
     "MigrationReport",
     "migrate_home",
