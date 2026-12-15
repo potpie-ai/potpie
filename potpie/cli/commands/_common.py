@@ -35,8 +35,8 @@ from potpie_context_engine.core.errors import (
     PotNotFound,
 )
 from potpie_context_engine.core.repository_identity import (
-    normalize_repo_ref,
     repo_identity_key,
+    repo_ref_matches,
     repo_ref_spellings,
 )
 
@@ -1806,7 +1806,7 @@ def _pots_matching_current_repo(
 def _pots_matching_repo_keys(host: Any, keys: tuple[str, ...]) -> list[tuple[str, str]]:
     if not keys:
         return []
-    return _pots_matching_repo_source(host, lambda ref: repo_identity_key(ref) in keys)
+    return _pots_matching_repo_source(host, lambda ref: repo_ref_matches(ref, keys))
 
 
 def _pots_matching_repo_source(
@@ -1945,8 +1945,7 @@ def _repo_source_matches_cwd(
         ):
             return True
 
-    normalized_source = normalize_repo_ref(source_name)
-    return bool(normalized_source and normalized_source in remotes)
+    return repo_ref_matches(source_name, remotes)
 
 
 def _current_git_remote(cwd: Path) -> str | None:

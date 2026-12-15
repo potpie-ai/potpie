@@ -1034,6 +1034,37 @@ def test_https_and_ssh_defaults_on_port_443_stay_separate(monkeypatch) -> None:
     assert _common.resolve_pot_scope(None) == ("pot_ssh", "repo_default")
 
 
+def test_an_ssh_source_on_port_443_never_links_an_https_clone(monkeypatch) -> None:
+    """Both HTTPS spellings of one endpoint route alike; the SSH clone links."""
+    from types import SimpleNamespace
+
+    from potpie.cli import repo_location
+
+    ssh = "ssh://git.example.com:443/o/r.git"
+    directory = SimpleNamespace(
+        active_pot=lambda: SimpleNamespace(pot_id="pot_active"),
+        list_pots=lambda: [
+            SimpleNamespace(pot_id=pid, name=pid, archived=False)
+            for pid in ("pot_ssh", "pot_active")
+        ],
+        repo_default=lambda repo: None,
+        list_repo_sources=lambda: [
+            SimpleNamespace(pot_id="pot_ssh", pot_name="ssh", name=ssh, location=ssh)
+        ],
+    )
+    monkeypatch.setattr(_common, "_directory", lambda host=None: directory)
+
+    for origin, expected in (
+        ("https://git.example.com/o/r.git", ("pot_active", "active_pot")),
+        ("https://git.example.com:443/o/r.git", ("pot_active", "active_pot")),
+        (ssh, ("pot_ssh", "linked_repo")),
+    ):
+        monkeypatch.setattr(
+            repo_location, "run_git_probe", lambda *_a, _o=origin, **_k: _o
+        )
+        assert _common.resolve_pot_scope(None) == expected, origin
+
+
 def test_the_daemon_selector_keeps_the_scheme_when_an_older_spelling_exists(
     monkeypatch,
 ) -> None:

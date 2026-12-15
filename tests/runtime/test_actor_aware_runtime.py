@@ -244,6 +244,36 @@ async def test_a_url_selector_never_reads_a_default_under_the_older_spelling() -
     assert await _resolve(catalog, ssh, ALICE) == Success(ContextIdentity("pot_b"))
 
 
+@pytest.mark.anyio
+async def test_an_ssh_source_on_port_443_never_matches_an_https_origin() -> None:
+    """An ``ssh://`` source states its scheme; only a bare older key is unsure."""
+    ssh = "ssh://git.example.com:443/o/r.git"
+    catalog = _catalog()
+    catalog.sources = [
+        PotRepoSource(pot_id="pot_b", pot_name="shop-fork", name=ssh, location=ssh)
+    ]
+    https_443 = ContextSelector("repository", "https://git.example.com:443/o/r")
+    https = ContextSelector("repository", "git.example.com/o/r")
+    ssh_key = ContextSelector("repository", "git.example.com:443/o/r")
+
+    assert await _resolve(catalog, https_443, ALICE) == Success(
+        ContextIdentity("pot_a")
+    )
+    assert await _resolve(catalog, https, ALICE) == Success(ContextIdentity("pot_a"))
+    assert await _resolve(catalog, ssh_key, ALICE) == Success(ContextIdentity("pot_b"))
+
+    # A bare ``host:443/o/r`` an older version stored may be the HTTPS repo.
+    legacy = "git.example.com:443/o/r"
+    catalog.sources = [
+        PotRepoSource(
+            pot_id="pot_b", pot_name="shop-fork", name=legacy, location=legacy
+        )
+    ]
+    assert await _resolve(catalog, https_443, ALICE) == Success(
+        ContextIdentity("pot_b")
+    )
+
+
 # --- the Resource Manager authenticates before it selects ----------------------
 
 

@@ -30,7 +30,7 @@ from potpie.runtime.resource_manager import (
 )
 from potpie_context_engine import ContextIdentity, Failure, Success
 from potpie_context_engine.core.repository_identity import (
-    repo_identity_key,
+    repo_ref_matches,
     repo_ref_spellings,
 )
 
@@ -133,9 +133,7 @@ class CatalogSelectorResolver:
             if row.pot_id in matches or row.pot_id not in live_ids:
                 continue
             if any(
-                repo_identity_key(ref) in keys
-                for ref in (row.name, row.location)
-                if ref
+                repo_ref_matches(ref, keys) for ref in (row.name, row.location) if ref
             ):
                 matches[row.pot_id] = row.pot_name
 

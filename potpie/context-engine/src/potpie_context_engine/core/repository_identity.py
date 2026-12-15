@@ -61,6 +61,21 @@ def repo_ref_spellings(value: str) -> tuple[str, ...]:
     )
 
 
+def repo_ref_matches(ref: str, spellings: tuple[str, ...]) -> bool:
+    """Whether a stored repo ``ref`` names the repo with these ``spellings``.
+
+    ``spellings`` comes from :func:`repo_ref_spellings`, current key first. A
+    URL ref states its scheme, so only its current key counts: the older
+    spelling of ``https://host:443/o/r`` is the current key of
+    ``ssh://host:443/o/r``. A bare ref may be that older spelling, so it
+    matches any of them.
+    """
+    key = normalize_repo_ref(ref)
+    if not key or not spellings:
+        return False
+    return key == spellings[0] if "://" in ref else key in spellings
+
+
 def _normalize(value: str, *, keep_default_port: bool) -> str | None:
     raw = (value or "").strip()
     if not raw:
@@ -99,4 +114,9 @@ def repo_identity_key(value: str) -> str | None:
     return normalize_repo_ref(raw)
 
 
-__all__ = ["normalize_repo_ref", "repo_identity_key", "repo_ref_spellings"]
+__all__ = [
+    "normalize_repo_ref",
+    "repo_identity_key",
+    "repo_ref_matches",
+    "repo_ref_spellings",
+]
