@@ -50,9 +50,10 @@ from potpie_context_engine.core.reconciliation_flags import (
     reconciliation_config_from_env,
 )
 from potpie_context_engine.core.repository_visibility import (
-    allowed_for_read,
     NoteAuthor,
+    allowed_for_read,
     allowed_lookup,
+    documents_hidden,
     is_hidden,
 )
 from potpie_context_engine.core.workbench_service import GraphWorkbenchService
@@ -632,6 +633,24 @@ class _InboxStoreBridge(_StoreBridge):
         return await self._bridge.call_async("compare_and_set", *args, **kwargs)
 
 
+class _ResourceIndexBridge:
+    """The resource index, answering a read that may not see documents as
+    one that found none. The search still runs, so the answer takes as long."""
+
+    def __init__(self, index, allowed: Callable[[str], AllowedSources | None]) -> None:
+        self._index = index
+        self._allowed = allowed
+
+    def search(self, *, pot_id: str, **kwargs):
+        result = self._index.search(pot_id=pot_id, **kwargs)
+        if not documents_hidden(allowed_for_read(self._allowed, pot_id)):
+            return result
+        return replace(result, hits=(), lexical_candidates=0, semantic_candidates=0)
+
+    def __getattr__(self, name: str):
+        return getattr(self._index, name)
+
+
 class _BackendBridge:
     """Protocol-visible facade for a backend with async-capable nested ports."""
 
@@ -1187,6 +1206,7 @@ def build_graph_runtime_with_sources(
     hidden_repositories: AllowedRepositories | None = None,
     note_author: Callable[[str], NoteAuthor | None] | None = None,
     viewer: Callable[[str], str | None] | None = None,
+    whole_pot: Callable[[str], bool] | None = None,
 ) -> GraphRuntime:
     """``build_graph_runtime`` for a host that limits reads to sources.
 
@@ -1227,6 +1247,10 @@ def build_graph_runtime_with_sources(
       to no source, is then shown only to a verified author it records; what
       has no verified author (stored before authors were recorded) is shown
       to no one.
+    * ``whole_pot``: a callable taking a pot id and answering whether the
+      reader may read every source the pot's imports can have come from.
+      Documents record no source, so a read that filters finds no document
+      passages unless it answers ``True``.
 
     A read filters when either allow callback answers something other than
     ``None``; a kind answered ``None`` then allows nothing, and an empty
@@ -1315,6 +1339,7 @@ def build_graph_runtime_with_sources(
         ("hidden_repositories", hidden_repositories),
         ("note_author", note_author),
         ("viewer", viewer),
+        ("whole_pot", whole_pot),
     ):
         if value is not None and not callable(value):
             raise RuntimeCompositionError(f"{name} must be callable")
@@ -1343,8 +1368,10 @@ def build_graph_runtime_with_sources(
         if hasattr(backend.mutation, "resource_exists"):
             backend.mutation.resource_exists = resource_exists
     allowed_sources = allowed_lookup(
-        allowed_repositories, allowed_source_ids, hidden_repositories, viewer
+        allowed_repositories, allowed_source_ids, hidden_repositories, viewer, whole_pot
     )
+    if resource_index is not None and allowed_sources is not None:
+        resource_index = _ResourceIndexBridge(resource_index, allowed_sources)
     runtime_backend = _BackendBridge(backend, allowed_sources)
     runtime_plan_store = _PlanStoreBridge(plan_store)
     runtime_inbox_store = (
