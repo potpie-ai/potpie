@@ -279,9 +279,10 @@ class FalkorDBInspection:
                     ),
                     params,
                     allowed,
+                    # A claim shows when its own sources are allowed. An end
+                    # known also to a source the reader may not read is left
+                    # out of the nodes, so it appears by its key alone.
                     "r",
-                    "a",
-                    "b",
                 )
                 for rec in recs:
                     src, tgt, pred = rec["source"], rec["target"], rec["predicate"]
@@ -348,7 +349,7 @@ class FalkorDBInspection:
                 self._per_pot,
                 predicates=bool(preds),
                 include_invalid=bool(filter_.include_invalidated),
-                visible=("r", "a", "b") if visible else (),
+                visible=("r",) if visible else (),
             ),
             edge_params,
             allowed,
@@ -393,15 +394,9 @@ class FalkorDBInspection:
         if truncated and requested_limit is not None:
             rows = rows[:requested_limit]
         node_keys = {k for row in rows for k in (row.subject_key, row.object_key)}
+        # A claim shows when its own sources are allowed; an end hidden from
+        # the reader is left out of the nodes and appears by its key alone.
         nodes = self._hydrate_nodes(pot_id, sorted(node_keys), filter_.allowed)
-        if filter_.allowed is not None:
-            # A claim between hidden entities is no edge the caller may see.
-            shown = {node.key for node in nodes}
-            rows = [
-                row
-                for row in rows
-                if row.subject_key in shown and row.object_key in shown
-            ]
         return GraphSlice(
             pot_id=pot_id,
             nodes=nodes,

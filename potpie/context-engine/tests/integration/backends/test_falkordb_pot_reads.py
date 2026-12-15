@@ -270,7 +270,8 @@ def test_a_slice_leaves_out_what_the_reader_may_not_see(backend) -> None:
         expected_pot_id=pot,
     )
     # The claim a -> b and the entity d are known only from a repository the
-    # reader is denied; c -> d goes with its hidden endpoint.
+    # reader is denied. c -> d is known from an allowed one, so it shows; d
+    # itself stays out of the nodes, named by the claim's key alone.
     backend.graph_provider(pot).query(
         "MATCH (:Entity {entity_key:'service:a'})-[r:RELATES_TO]->() "
         "MATCH (d:Entity {entity_key:'service:d'}) "
@@ -287,8 +288,20 @@ def test_a_slice_leaves_out_what_the_reader_may_not_see(backend) -> None:
 
     assert {node.key for node in seen.nodes} == {"service:a", "service:b", "service:c"}
     assert {(edge.from_key, edge.to_key) for edge in seen.edges} == {
-        ("service:b", "service:c")
+        ("service:b", "service:c"),
+        ("service:c", "service:d"),
     }
+    # Nothing the denied repository wrote about d comes with it.
+    assert "service:d" not in {node.key for node in seen.nodes}
+    # The same around d's neighbour: c's claims show, d by its key alone.
+    near = backend.inspection.neighborhood(
+        pot_id=pot, entity_key="service:c", allowed=allowed
+    )
+    assert {(edge.from_key, edge.to_key) for edge in near.edges} == {
+        ("service:b", "service:c"),
+        ("service:c", "service:d"),
+    }
+    assert {node.key for node in near.nodes} == {"service:b", "service:c"}
     everything = backend.inspection.slice(
         pot_id=pot, filter_=ClaimQueryFilter(pot_id=pot)
     )
