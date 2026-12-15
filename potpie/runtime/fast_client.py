@@ -104,6 +104,12 @@ class FastDaemonClient:
     in :class:`~potpie.runtime.transport.HttpDaemonTransport`: a write keeps
     running in the daemon after a client stops waiting, so giving up would
     only turn a long write into an unknown outcome.
+
+    ``handshake_timeout_s`` bounds the handshake alone. A caller that gets no
+    handshake hands the command to the full client, which waits ``timeout_s``
+    for its own. A daemon that never answers would otherwise cost the user
+    both waits. Nothing but the handshake is sent by then, so giving up early
+    loses only speed.
     """
 
     def __init__(
@@ -114,12 +120,14 @@ class FastDaemonClient:
         expected_instance_id: str,
         snapshot: CatalogSnapshot,
         timeout_s: float = 30.0,
+        handshake_timeout_s: float = 5.0,
     ) -> None:
         self._endpoint = endpoint
         self._bearer_token = bearer_token
         self._expected_instance_id = expected_instance_id
         self._snapshot = snapshot
-        self._connection = _connection(endpoint, timeout_s)
+        self._timeout_s = timeout_s
+        self._connection = _connection(endpoint, min(handshake_timeout_s, timeout_s))
         self._handshake_request: dict[str, Any] | None = None
         self._handshake_response: dict[str, Any] | None = None
         self._ticket: str | None = None
@@ -173,6 +181,10 @@ class FastDaemonClient:
         self._handshake_request = request
         self._handshake_response = response
         self._ticket = ticket
+        # The daemon answers, so the operation gets the full bound.
+        self._connection.timeout = self._timeout_s
+        if self._connection.sock is not None:
+            self._connection.sock.settimeout(self._timeout_s)
         return True
 
     def prepare(

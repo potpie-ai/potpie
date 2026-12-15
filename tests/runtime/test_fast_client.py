@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import socket
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -23,6 +24,7 @@ from potpie.runtime.recorded_transport import (
     RECORDED_REQUEST_MISMATCH,
     recorded_engine_client,
 )
+from potpie.runtime.runtime_endpoint import RuntimeEndpoint
 from tests.support.scripted_daemon import DROP, ScriptedDaemon, scripted_daemon
 
 pytestmark = pytest.mark.unit
@@ -226,6 +228,61 @@ async def test_an_operation_no_connection_could_carry_is_recorded_as_not_sent(
     assert isinstance(outcome, Failure)
     assert outcome.error.code == "daemon_unavailable"
     assert outcome.error.details == {"dispatched": False, "outcome_unknown": False}
+
+
+def test_the_handshake_bound_does_not_apply_to_the_operation(
+    daemon: ScriptedDaemon, tmp_path: Path
+) -> None:
+    def slow(request: dict[str, Any]) -> object:
+        time.sleep(0.6)
+        return _answer(request)
+
+    daemon.answer = slow
+    assert catalog_snapshot.store(tmp_path)
+    snapshot = catalog_snapshot.load_verified(tmp_path)
+    assert snapshot is not None
+    connection = load_daemon_connection(tmp_path)
+    client = FastDaemonClient(
+        endpoint=connection.discovery.endpoint,
+        bearer_token=connection.bearer_token,
+        expected_instance_id=connection.discovery.instance_id,
+        snapshot=snapshot,
+        handshake_timeout_s=0.2,
+    )
+    assert client.handshake()
+    prepared = client.prepare("search", selector=("active", None), payload=PAYLOAD)
+    exchange = client.dispatch(prepared)
+    client.close()
+
+    assert success_value(exchange) is not None
+
+
+def test_a_daemon_that_never_answers_the_handshake_is_given_up_on_early(
+    tmp_path: Path,
+) -> None:
+    assert catalog_snapshot.store(tmp_path)
+    snapshot = catalog_snapshot.load_verified(tmp_path)
+    assert snapshot is not None
+    # Connections are accepted by the system and never read.
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        client = FastDaemonClient(
+            endpoint=RuntimeEndpoint(
+                kind="tcp", address="127.0.0.1", port=silent.getsockname()[1]
+            ),
+            bearer_token="token",  # noqa: S106 - no daemon reads it
+            expected_instance_id="instance",
+            snapshot=snapshot,
+            timeout_s=60.0,
+            handshake_timeout_s=0.2,
+        )
+        started = time.monotonic()
+        compatible = client.handshake()
+        waited = time.monotonic() - started
+        client.close()
+
+    assert not compatible
+    # Far below ``timeout_s``, which is what the full client then waits.
+    assert waited < 20.0
 
 
 @pytest.mark.parametrize(
