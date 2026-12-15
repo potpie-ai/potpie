@@ -22,6 +22,7 @@ import sys
 import time
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import cache
 from pathlib import Path
 from typing import Any, Callable, Final, Iterator, Literal, Mapping, NoReturn, Sequence
 
@@ -34,6 +35,7 @@ from potpie_context_engine.core.errors import (
     PotNameConflict,
     PotNotFound,
 )
+from potpie_context_engine.domain.git_probe import run_git_probe
 
 from potpie.auth.ports.credentials import CredentialStore
 from potpie.cli.repo_location import (
@@ -1740,9 +1742,31 @@ def _pots_matching_current_repo(host: Any) -> list[tuple[str, str]]:
     except OSError:
         return []
     remote = _current_git_remote(cwd)
-    return _pots_matching_repo_source(
-        host, lambda ref: _repo_source_matches_cwd(ref, cwd=cwd, remote=remote)
-    )
+
+    @cache
+    def worktree_root() -> Path | None:
+        if current_origin() == MANAGED_ORIGIN:
+            return None
+        root = run_git_probe(["rev-parse", "--show-toplevel"], cwd=cwd)
+        return Path(root).resolve() if root else None
+
+    def matches(ref: str) -> bool:
+        if remote and _normalize_repo_ref(ref) == remote:
+            return True
+        path = Path(ref).expanduser()
+        # Relative source labels, such as '.', don't identify a checkout.
+        if not path.is_absolute():
+            return False
+        try:
+            path = path.resolve()
+        except OSError:
+            path = path.absolute()
+        if not cwd.is_relative_to(path):
+            return False
+        root = worktree_root()
+        return root is None or path.is_relative_to(root)
+
+    return _pots_matching_repo_source(host, matches)
 
 
 def _pots_matching_repo_identity(
@@ -1831,28 +1855,6 @@ def _safe_call(fn, default):
         return fn()
     except Exception:  # noqa: BLE001
         return default
-
-
-def _repo_source_matches_cwd(
-    source_name: str, *, cwd: Path, remote: str | None
-) -> bool:
-    if not source_name:
-        return False
-    source_path = Path(source_name).expanduser()
-    if source_path.is_absolute() or source_name.startswith((".", "~")):
-        try:
-            resolved = source_path.resolve(strict=False)
-        except OSError:
-            resolved = source_path.absolute()
-        if (
-            cwd == resolved
-            or cwd.is_relative_to(resolved)
-            or resolved.is_relative_to(cwd)
-        ):
-            return True
-
-    normalized_source = _normalize_repo_ref(source_name)
-    return bool(remote and normalized_source and normalized_source == remote)
 
 
 def _current_git_remote(cwd: Path) -> str | None:

@@ -29,6 +29,8 @@ Context commands such as `potpie resolve`, `potpie search`, and `potpie record` 
 
 If several pots are linked to the repository and none of them is the active pot, the command fails with an `ambiguous_pot` error. It does not choose a pot for you.
 
+For local graph commands, a repository registered by path matches from inside that directory, including its subdirectories. It does not match from a parent directory or from a separate Git checkout nested inside it.
+
 The table below shows the result when `default` is the active pot and you work in the payments repository:
 
 | Configuration | Pot that the lookup uses |

@@ -1,12 +1,14 @@
 """Graph CLI workflows persist plans and inbox changes through a real workbench."""
 
 import json
+import os
 
 import pytest
 from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter
+from potpie_context_engine.domain.git_probe import run_git_probe
 from typer.testing import CliRunner
 
-from potpie.cli.commands import graph
+from potpie.cli.commands import _common, graph
 from tests.graph_cli_support import (
     _assert_graph_envelope,
     _bulk_mutation_payload,
@@ -71,6 +73,58 @@ def test_propose_commit_and_history_share_the_persisted_plan(
     entry = next(row for row in history["entries"] if row["plan_id"] == plan_id)
     assert entry["status"] == "committed"
     assert entry["mutation_id"] == committed["mutation_id"]
+
+
+@pytest.mark.parametrize("command", ["commit", "bulk"])
+def test_graph_writes_from_subdirectory_use_repo_pot(tmp_path, monkeypatch, command):
+    monkeypatch.setenv("CONTEXT_ENGINE_BACKEND", "embedded")
+    monkeypatch.setenv("CONTEXT_ENGINE_EMBEDDER", "none")
+    monkeypatch.setenv("CONTEXT_ENGINE_RESOURCE_INDEX", "sqlite_fts")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
+    _common.set_json(True)
+    runtime = _common.get_root_runtime()
+    pots = runtime.pots
+
+    outer = tmp_path / "outer"
+    repo = outer / "repo"
+    subdirectory = repo / "src"
+    subdirectory.mkdir(parents=True)
+    for checkout in (outer, repo):
+        assert (
+            run_git_probe(["init", "-q", "--template="], cwd=checkout, timeout=15)
+            is not None
+        )
+    monkeypatch.chdir(subdirectory)
+    linked = pots.create_pot(name="repo-linked")
+    active = pots.create_pot(name="global-active", use=True)
+    pots.add_source(pot_id=linked.pot_id, kind="repo", location=str(repo))
+    pots.add_source(pot_id=active.pot_id, kind="repo", location=str(outer))
+    pots.add_source(
+        pot_id=active.pot_id, kind="repo", name=".", location="github.com/acme/other"
+    )
+
+    payload_file = tmp_path / "mutation.json"
+    payload_file.write_text(json.dumps(_valid_mutation_payload()), encoding="utf-8")
+    if command == "commit":
+        runtime.backend.journal.activate(pot_id=linked.pot_id)
+        proposal = _run("propose", "--file", str(payload_file))
+        applied = _run("commit", proposal["result"]["plan_id"], "--verify")
+        assert applied["result"]["verification"]["pot_id"] == linked.pot_id
+        latest = _run("commits")["result"]["headers"][0]
+        assert latest["commit_id"] == applied["result"]["mutation_id"]
+    else:
+        applied = _run("bulk", "apply", "--file", str(payload_file))
+        assert applied["result"]["chunks_committed"] == 1
+    assert applied["pot_id"] == linked.pot_id
+
+    status = _run("status")["result"]
+    assert status["pot"]["id"] == linked.pot_id
+    assert status["backend"]["counts"]["claims"] == 1
+    unrelated = _run("status", "--pot", active.pot_id)["result"]
+    assert unrelated["backend"]["counts"]["claims"] == 0
 
 
 @pytest.mark.parametrize("dry_run", [False, True])

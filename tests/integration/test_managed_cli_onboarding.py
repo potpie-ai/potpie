@@ -24,6 +24,7 @@ from typer.testing import CliRunner
 from potpie.cli.commands import _common
 from potpie.cli.main import app
 from potpie.config import host_registry
+from potpie.pots.contracts import SourceInfo
 from potpie.runtime import remote
 from tests.support.reference_host import ALICE_KEY, BOB_KEY, CAROL_KEY
 from tests.support.reference_host_server import ServedReferenceHost
@@ -200,6 +201,31 @@ def test_engine_commands_reach_the_managed_host(served, clone) -> None:
     # remote, never a local path.
     operations = [request["operation"] for request in served.requests]
     assert "resolve" in operations and "record" in operations
+
+
+def test_managed_graph_commands_use_host_repo_selection(
+    served, clone, monkeypatch
+) -> None:
+    _as(served, ALICE_KEY)
+    served.state.active["alice"] = "pot_lab"
+    served.state.sources["pot_shop"] = [
+        SourceInfo(
+            source_id="repo-source", kind="repo", name="shop", location=REMOTE_URL
+        )
+    ]
+    served.host.graph_runtime.backend.journal.activate(
+        pot_id="pot_shop", rollback_enabled=True
+    )
+    monkeypatch.setattr(
+        remote.ManagedPotDirectory, "list_repo_sources", lambda self: []
+    )
+
+    code, added = _run("graph", "inbox", "add", "--summary", "Managed routing marker")
+    assert code == 0, added
+    assert added["result"]["item"]["pot_id"] == "pot_shop"
+    code, journal = _run("graph", "journal-status")
+    assert code == 0, journal
+    assert journal["result"]["state"]["rollback_enabled"] is True
 
 
 def test_a_reader_reads_but_cannot_write(served, clone) -> None:

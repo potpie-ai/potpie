@@ -49,6 +49,7 @@ def _run(
     from potpie.cli.commands.graph import (
         _emit_graph_result,
         _graph_command,
+        _graph_pot_ref,
         get_engine_client,
         get_root_runtime,
         resolve_pot_id,
@@ -59,7 +60,9 @@ def _run(
         pot_id = resolve_pot_id(get_root_runtime(), pot)
         ctx.set_pot_id(pot_id)
         if destructive is None:
-            result = run_engine_operation(call(get_engine_client(pot)))
+            result = run_engine_operation(
+                call(get_engine_client(_graph_pot_ref(pot, pot_id)))
+            )
         else:
             # Destructive intent binds the exact context, so name it by id.
             confirmation = destructive(pot_id)
