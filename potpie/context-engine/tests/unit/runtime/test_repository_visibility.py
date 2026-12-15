@@ -489,6 +489,10 @@ def test_host_allow_lists_must_be_well_formed():
         host.allowed = bad
         with pytest.raises(ValueError):
             host.runtime.backend.claim_query.find_claims(ClaimQueryFilter(pot_id=POT))
+    # A malformed list refuses a write too, which judges by it.
+    with pytest.raises(ValueError):
+        host.write(None, "service:c", source_id=2)
+    host.allowed = None
     for bad in (0, True, 2**63):
         with pytest.raises(ValueError):
             host.write(None, "service:c", source_id=bad)
@@ -1310,3 +1314,89 @@ def test_documents_show_in_a_filtered_read_only_to_a_reader_of_the_whole_pot(
     assert passages() > 0
     counts, versions = numbers()
     assert counts and versions
+
+
+def test_a_write_ends_only_what_its_writer_can_see():
+    host = _Host()
+
+    def owner(team: str, source_id: int) -> None:
+        host.source, host.source_id = None, source_id
+        proposal = host.runtime.propose(
+            {
+                "operations": [
+                    {
+                        "op": "link_entities",
+                        "subgraph": "owners",
+                        "subject": {"key": "service:payments-api", "type": "Service"},
+                        "predicate": "OWNED_BY",
+                        "object": {"key": team, "type": "Team"},
+                        "truth": "source_observation",
+                        "evidence": [{"source_ref": "repo:owners"}],
+                        "description": f"payments-api is owned by {team}",
+                    }
+                ]
+            },
+            pot_id=POT,
+        )
+        assert proposal.ok, proposal
+        assert host.runtime.commit(proposal.plan_id, pot_id=POT, verify=True).ok
+
+    def current(ids: list[int]) -> set[str]:
+        host.allowed, host.allowed_ids = None, ids
+        return {
+            row.object_key
+            for row in host.runtime.backend.claim_query.find_claims(
+                ClaimQueryFilter(pot_id=POT, predicate_in=("OWNED_BY",))
+            )
+        }
+
+    def refused(proposal) -> bool:
+        return not proposal.ok and "hidden_from_writer" in str(proposal.to_dict())
+
+    # Source 1 names team:a the owner. Source 2, which cannot see that, may
+    # not replace it by naming team:b; a writer who can see it may.
+    host.allowed_ids = [1]
+    owner("team:a", 1)
+    host.allowed_ids, host.source_id = [2], 2
+    assert refused(
+        host.runtime.propose(
+            {
+                "operations": [
+                    {
+                        "op": "link_entities",
+                        "subgraph": "owners",
+                        "subject": {"key": "service:payments-api", "type": "Service"},
+                        "predicate": "OWNED_BY",
+                        "object": {"key": "team:b", "type": "Team"},
+                        "truth": "source_observation",
+                        "evidence": [{"source_ref": "repo:owners"}],
+                        "description": "payments-api is owned by team:b",
+                    }
+                ]
+            },
+            pot_id=POT,
+        )
+    )
+    assert current([1, 2]) == {"team:a"}
+    host.allowed_ids = [1, 2]
+    owner("team:c", 2)
+    assert current([1, 2]) == {"team:c"}
+    # Retracting a fact the writer cannot see is refused.
+    host.allowed_ids, host.source_id = [1], 1
+    retract = host.runtime.propose(
+        {
+            "operations": [
+                {
+                    "op": "retract_claim",
+                    "subgraph": "owners",
+                    "subject": {"key": "service:payments-api", "type": "Service"},
+                    "predicate": "OWNED_BY",
+                    "object": {"key": "team:c", "type": "Team"},
+                    "reason": "moved",
+                }
+            ]
+        },
+        pot_id=POT,
+    )
+    assert refused(retract)
+    assert current([1, 2]) == {"team:c"}

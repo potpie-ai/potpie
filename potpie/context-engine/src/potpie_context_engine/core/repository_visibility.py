@@ -314,6 +314,66 @@ def record_sources(
         )
 
 
+class HiddenFromWriter(ValueError):
+    """A write would end what its writer may not see."""
+
+
+def guard_writes(
+    batch: MutationBatch,
+    *,
+    pot_id: str,
+    allowed: AllowedSources | None,
+    query: ClaimQueryPort,
+) -> None:
+    """Keep a write to what its writer may see, judged by the writer's own
+    allow list: it may not delete, invalidate or (by naming a new current
+    value) replace a fact, nor invalidate an entity, that the writer cannot
+    see (:class:`HiddenFromWriter`). ``None`` allows everything.
+
+    Keeping both current, so a write never ends what other sources hold,
+    needs each reader's current value computed when they read; until then a
+    write that would replace a hidden fact is refused.
+    """
+    if allowed is None:
+        return
+    ended = {
+        closure.target.record_id
+        for op in (*batch.edge_deletes, *batch.invalidations)
+        for closure in (op.closures or ())
+    }
+    for op in batch.invalidations:
+        ended.update(op.target_claim_record_ids or ())
+    for edge in batch.edge_upserts:
+        if edge.resolution is not None:
+            ended.update(edge.resolution.superseded_record_ids)
+    wanted = tuple(sorted(ended))
+    rows = (
+        query.find_claims(
+            ClaimQueryFilter(
+                pot_id=pot_id,
+                record_id_in=wanted,
+                include_invalidated=True,
+                include_retired=True,
+            )
+        )
+        if wanted
+        else []
+    )
+    if any(is_hidden(row.properties, allowed) for row in rows):
+        raise HiddenFromWriter(
+            "a write can end or replace only facts its writer can see"
+        )
+    entities = entity_properties_many(
+        query,
+        pot_id=pot_id,
+        entity_keys=[
+            op.target_entity_key for op in batch.invalidations if op.target_entity_key
+        ],
+    )
+    if any(is_hidden(props, allowed) for props in entities.values() if props):
+        raise HiddenFromWriter("a write can end only entities its writer can see")
+
+
 def _extended(
     stored: Mapping[str, Any] | None,
     name: str | None,
