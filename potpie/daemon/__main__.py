@@ -12,6 +12,7 @@ from pathlib import Path
 import uvicorn
 
 from potpie import build_info
+from potpie.data_migrations import DataMigrationError, migrate_home
 from potpie.daemon.discovery import (
     remove_daemon_runtime_records,
     write_daemon_credential,
@@ -76,6 +77,14 @@ async def _run() -> None:
     # checkout may move on while this process keeps serving the code it
     # started with.
     stamp = build_info.build_stamp()
+
+    # Before anything opens a store. A failure has restored the home and is
+    # logged; the daemon then exits instead of serving data it cannot read.
+    try:
+        await asyncio.to_thread(migrate_home, home)
+    except DataMigrationError as exc:
+        logger.error("cannot start: %s", exc)
+        raise SystemExit(1) from exc
 
     composition = build_local_runtime()
     # The daemon serves engine operations for its whole life, so it owns the

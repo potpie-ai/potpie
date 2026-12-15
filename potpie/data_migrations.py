@@ -1,0 +1,329 @@
+"""Upgrade the data in a Potpie home to the format this release writes.
+
+``<home>/format.json`` records which format the home's data is in. A home with
+data but no format file was written by a release up to 2.0.2 and counts as
+format 1; a home with no data starts at the current format.
+
+Before the first pending migration, every stateful file in the home is copied
+to ``<home>/backups/<time>-f<from>-to-f<to>``. If a migration fails, that copy
+is put back, so the home is exactly as the previous release left it. A home in
+a newer format than this release knows is refused untouched.
+
+The daemon runs this before it opens any store, and ``potpie setup`` runs it
+before it provisions the graph. Nothing else may have the stores open, so it
+refuses to run while a daemon holds the home.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import shutil
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+from potpie import build_info
+from potpie.config.local_paths import default_home
+from potpie.config.local_state import local_json_transaction
+from potpie.runtime.ownership import RuntimeOwnershipLock
+from potpie_context_engine import Failure
+from potpie_context_engine.core.lifecycle import DONE, FAILED, SKIPPED, StepResult
+
+logger = logging.getLogger(__name__)
+
+FORMAT_FILE = "format.json"
+CURRENT_FORMAT = 2
+_BACKUPS = "backups"
+_KEEP_BACKUPS = 2
+_LOCK_WAIT_S = 120.0
+# Derived, rebuildable, or owned by a running process: never backed up.
+_NOT_BACKED_UP = frozenset({_BACKUPS, "models", "logs", "index", "discovery.json"})
+
+
+class DataMigrationError(RuntimeError):
+    """The home could not be brought to the current format; it is unchanged."""
+
+
+class DaemonHoldsHome(DataMigrationError):
+    """A running daemon has the stores open, so nothing may migrate them."""
+
+
+@dataclass(frozen=True, slots=True)
+class Migration:
+    target: int
+    id: str
+    apply: Callable[[Path], str]
+
+
+@dataclass(frozen=True, slots=True)
+class MigrationReport:
+    from_format: int
+    to_format: int
+    applied: tuple[str, ...] = ()
+    backup: Path | None = None
+
+    def summary(self) -> str:
+        if not self.applied:
+            return f"data is current (format {self.to_format})"
+        return (
+            f"upgraded data from format {self.from_format} to {self.to_format}: "
+            f"{'; '.join(self.applied)}. Backup: {self.backup}"
+        )
+
+
+def _falkordb_record_ids(home: Path) -> str:
+    """Records from releases up to 2.0.1 have a ``uuid`` but no ``record_id``."""
+    from potpie_context_engine.adapters.outbound.graph.falkordb_record_ids import (
+        backfill_record_ids,
+    )
+    from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
+        build_falkordb_database,
+    )
+    from potpie_context_engine.adapters.outbound.settings_env import (
+        EnvContextEngineSettings,
+    )
+
+    settings = EnvContextEngineSettings()
+    if settings.falkordb_mode() == "server":
+        return "no local FalkorDB graph"
+    path = Path(settings.falkordb_lite_path())
+    if not path.exists() and not (path.parent / "appendonlydir").exists():
+        return "no local FalkorDB graph"
+    database = build_falkordb_database(settings)
+    done = backfill_record_ids(database, settings.falkordb_graph_name())
+    if done.unidentified:
+        logger.warning(
+            "%d FalkorDB entities have neither record_id nor uuid; "
+            "writes that touch them will still fail",
+            done.unidentified,
+        )
+    return (
+        f"gave {done.entities} entities and {done.claims} claims "
+        "the record_id this release requires"
+    )
+
+
+MIGRATIONS: tuple[Migration, ...] = (
+    Migration(2, "0002-falkordb-record-ids", _falkordb_record_ids),
+)
+
+
+def migrate_home(home: Path | None = None) -> MigrationReport:
+    """Bring ``home`` to :data:`CURRENT_FORMAT`, backing it up first."""
+    home = (home or default_home()).resolve()
+    home.mkdir(parents=True, exist_ok=True)
+    with _migration_lock(home):
+        found = read_format(home)
+        current = (
+            found if found is not None else (1 if _has_data(home) else CURRENT_FORMAT)
+        )
+        if current > CURRENT_FORMAT:
+            raise DataMigrationError(
+                f"the data in {home} is in format {current}, written by "
+                f"{_written_by(home)}; this release reads up to format "
+                f"{CURRENT_FORMAT}. Upgrade Potpie, or restore a backup from "
+                f"{home / _BACKUPS} that this release wrote"
+            )
+        pending = [m for m in MIGRATIONS if m.target > current]
+        if not pending:
+            if found is None:
+                _write_format(home, current, applied=None)
+            return MigrationReport(current, current)
+        _refuse_if_daemon_holds(home)
+        backup = _back_up(home, f"f{current}-to-f{CURRENT_FORMAT}")
+        applied: list[str] = []
+        for migration in pending:
+            logger.info("upgrading Potpie data: %s", migration.id)
+            try:
+                detail = migration.apply(home)
+            except Exception as exc:
+                _restore(home, backup)
+                raise DataMigrationError(
+                    f"upgrading the data in {home} failed at {migration.id}: "
+                    f"{exc}. It was restored from {backup}, unchanged. Reinstall "
+                    "the previous Potpie release to keep working, and report this"
+                ) from exc
+            logger.info("upgraded Potpie data: %s: %s", migration.id, detail)
+            applied.append(detail)
+            _write_format(home, migration.target, applied=(migration.id, backup))
+        _prune_backups(home)
+        return MigrationReport(current, CURRENT_FORMAT, tuple(applied), backup)
+
+
+def read_format(home: Path) -> int | None:
+    """The home's format, or ``None`` when it has no format file."""
+    path = home / FORMAT_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise DataMigrationError(f"{path} is unreadable: {exc}") from exc
+    value = data.get("format") if isinstance(data, dict) else None
+    if type(value) is not int or value < 1:
+        raise DataMigrationError(f"{path} has no valid format number")
+    return value
+
+
+@dataclass(slots=True)
+class HomeMigrator:
+    """Setup's ``migrator.migrate`` step."""
+
+    home: Path = field(default_factory=default_home)
+
+    def migrate(self) -> StepResult:
+        step = "migrator.migrate"
+        try:
+            report = migrate_home(self.home)
+        except DaemonHoldsHome as exc:
+            return StepResult(step=step, state=SKIPPED, detail=str(exc))
+        except DataMigrationError as exc:
+            return StepResult(step=step, state=FAILED, detail=str(exc))
+        state = DONE if report.applied else SKIPPED
+        return StepResult(step=step, state=state, detail=report.summary())
+
+
+def _has_data(home: Path) -> bool:
+    return any(
+        (home / name).exists() for name in ("pots.json", "context_graph", "graph.json")
+    )
+
+
+def _written_by(home: Path) -> str:
+    try:
+        data = json.loads((home / FORMAT_FILE).read_text(encoding="utf-8"))
+        return str(data.get("written_by") or "a newer release")
+    except (OSError, ValueError, AttributeError):
+        return "a newer release"
+
+
+def _write_format(home: Path, value: int, *, applied: tuple[str, Path] | None) -> None:
+    stamp = build_info.build_stamp()
+    rev = build_info.short_rev(stamp.get("rev"))
+    version = build_info.distribution_version() or "unknown"
+    with local_json_transaction(home / FORMAT_FILE, default_factory=dict) as data:
+        data["format"] = value
+        data["written_by"] = f"potpie {version}" + (f" ({rev})" if rev else "")
+        if applied is not None:
+            migration_id, backup = applied
+            data.setdefault("applied", []).append(
+                {
+                    "id": migration_id,
+                    "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "backup": str(backup),
+                }
+            )
+
+
+@contextmanager
+def _migration_lock(home: Path) -> Iterator[None]:
+    lock = RuntimeOwnershipLock(home / "migration.lock")
+    deadline = time.monotonic() + _LOCK_WAIT_S
+    while isinstance(lock.acquire(), Failure):
+        if time.monotonic() > deadline:
+            raise DataMigrationError(
+                f"another Potpie process has been upgrading the data in {home} "
+                f"for over {int(_LOCK_WAIT_S)} seconds"
+            )
+        time.sleep(0.1)
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def _refuse_if_daemon_holds(home: Path) -> None:
+    probe = RuntimeOwnershipLock(home / "daemon.runtime.lock")
+    if isinstance(probe.acquire(), Failure):
+        raise DaemonHoldsHome(
+            "a running Potpie daemon has the data open; it is upgraded when "
+            "the daemon starts with this release (run 'potpie daemon restart')"
+        )
+    probe.release()
+
+
+def _stateful(home: Path) -> list[Path]:
+    return sorted(
+        path
+        for path in home.iterdir()
+        if path.name not in _NOT_BACKED_UP
+        and not path.name.startswith(("daemon.", "."))
+        and not path.name.endswith((".lock", ".sock", ".tmp"))
+    )
+
+
+def _size(path: Path) -> int:
+    if path.is_file():
+        return path.stat().st_size
+    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+
+
+def _back_up(home: Path, label: str) -> Path:
+    entries = _stateful(home)
+    needed = sum(_size(entry) for entry in entries)
+    free = shutil.disk_usage(home).free
+    if needed * 1.2 + 10_000_000 > free:
+        raise DataMigrationError(
+            f"backing up {home} before upgrading it needs {needed // 1_000_000 + 1} MB, "
+            f"and only {free // 1_000_000} MB is free; free some disk space and retry"
+        )
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backup = home / _BACKUPS / f"{stamp}-{label}"
+    partial = backup.with_name(backup.name + ".partial")
+    shutil.rmtree(partial, ignore_errors=True)
+    partial.mkdir(parents=True, mode=0o700)
+    for entry in entries:
+        target = partial / entry.name
+        if entry.is_dir():
+            shutil.copytree(
+                entry, target, symlinks=True, ignore=shutil.ignore_patterns("*.sock")
+            )
+        else:
+            shutil.copy2(entry, target)
+    partial.rename(backup)
+    logger.info("backed up %s (%d bytes) to %s", home, needed, backup)
+    return backup
+
+
+def _restore(home: Path, backup: Path) -> None:
+    """Put the backup back; stop this process's graph servers first."""
+    from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
+        shutdown_embedded_servers,
+    )
+
+    shutdown_embedded_servers()
+    for entry in _stateful(home):
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+    for entry in backup.iterdir():
+        target = home / entry.name
+        if entry.is_dir():
+            shutil.copytree(entry, target, symlinks=True)
+        else:
+            shutil.copy2(entry, target)
+    logger.error("restored %s from %s after a failed upgrade", home, backup)
+
+
+def _prune_backups(home: Path) -> None:
+    backups = sorted(
+        p for p in (home / _BACKUPS).iterdir() if p.is_dir() and "partial" not in p.name
+    )
+    for old in backups[:-_KEEP_BACKUPS]:
+        shutil.rmtree(old, ignore_errors=True)
+
+
+__all__ = [
+    "CURRENT_FORMAT",
+    "DaemonHoldsHome",
+    "DataMigrationError",
+    "HomeMigrator",
+    "MigrationReport",
+    "migrate_home",
+    "read_format",
+]

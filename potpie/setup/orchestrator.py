@@ -78,6 +78,7 @@ _SEAM_PLAN: tuple[tuple[str, str, str], ...] = (
         "intelligence / embeddings",
         "prepare {embeddings} model '{embedding_model}'",
     ),
+    ("migrator.migrate", "migrations", "upgrade the data in the home"),
     ("backend.provision", "graph backend", "provision '{backend}' store"),
     ("pot.init", "pot management", "init control-plane state store (mode={mode})"),
     (
@@ -85,7 +86,6 @@ _SEAM_PLAN: tuple[tuple[str, str, str], ...] = (
         "relational state store",
         "provision relational state store",
     ),
-    ("migrator.migrate", "migrations", "run schema migrations"),
     ("pot.default", "pot management", "create + activate pot '{pot}'"),
     ("daemon", "daemon / host", "ensure host running"),
     ("auth", "auth", "init local auth"),
@@ -193,6 +193,10 @@ class DefaultSetupOrchestrator:
                 hard("embeddings.model"),
                 lambda: self._embedding_model(plan),
             ),
+            # Before anything opens the stores, so the backup is consistent.
+            self._step(
+                "migrator.migrate", hard("migrator.migrate"), self.migrator.migrate
+            ),
             self._step(
                 "backend.provision",
                 hard("backend.provision"),
@@ -207,9 +211,6 @@ class DefaultSetupOrchestrator:
                 "state_store.provision",
                 hard("state_store.provision"),
                 self.state_store.provision,
-            ),
-            self._step(
-                "migrator.migrate", hard("migrator.migrate"), self.migrator.migrate
             ),
             *(
                 [

@@ -1,11 +1,8 @@
-"""Flat-file ``StateStorePort`` + ``MigrationPort`` — the local-profile no-ops.
+"""Flat-file ``StateStorePort`` — the local-profile no-op.
 
 The local profile keeps control-plane state as flat JSON (see
-``local_pot_store.py``), so there is no relational store to provision and no
-schema to migrate: both report ``skipped`` cleanly. This is the seam the
-SQLite/Postgres owner replaces — wire a ``SqliteStateStore`` / ``Migrator`` into
-the root runtime composition behind the same interfaces and the orchestrator is
-unchanged.
+``local_pot_store.py``), so there is no relational store to provision: the step
+reports ``skipped``. Data migrations live in ``potpie.data_migrations``.
 """
 
 from __future__ import annotations
@@ -27,16 +24,4 @@ class FlatFileStateStore:
         )
 
 
-@dataclass(slots=True)
-class FlatFileMigrator:
-    """No schema on the flat-file profile → ``migrator.migrate`` is skipped."""
-
-    def migrate(self) -> StepResult:
-        return StepResult(
-            step="migrator.migrate",
-            state=SKIPPED,
-            detail="flat-file profile: no migrations to run",
-        )
-
-
-__all__ = ["FlatFileMigrator", "FlatFileStateStore"]
+__all__ = ["FlatFileStateStore"]
