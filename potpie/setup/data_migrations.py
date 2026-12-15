@@ -335,6 +335,8 @@ def _backed_up(home: Path, path: Path) -> bool:
 
 
 def _size(path: Path) -> int:
+    if path.is_symlink():
+        return 0  # copied as the link, not its target
     if path.is_file():
         return path.stat().st_size
     return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
@@ -349,22 +351,29 @@ def _back_up(home: Path, label: str) -> Path:
             f"backing up {home} before upgrading it needs {needed // 1_000_000 + 1} MB, "
             f"and only {free // 1_000_000} MB is free; free some disk space and retry"
         )
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    # Microseconds, so a retry right after a failed attempt gets its own name.
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     backup = home / _BACKUPS / f"{stamp}-{label}"
     partial = backup.with_name(backup.name + ".partial")
     shutil.rmtree(partial, ignore_errors=True)
     partial.mkdir(parents=True, mode=0o700)
     for entry in entries:
-        target = partial / entry.name
-        if entry.is_dir():
-            shutil.copytree(
-                entry, target, symlinks=True, ignore=shutil.ignore_patterns("*.sock")
-            )
-        else:
-            shutil.copy2(entry, target)
+        _copy(entry, partial / entry.name)
     partial.rename(backup)
     logger.info("backed up %s (%d bytes) to %s", home, needed, backup)
     return backup
+
+
+def _copy(entry: Path, target: Path) -> None:
+    """Copy one home entry, keeping a symlink a symlink, even at the top level."""
+    if entry.is_symlink():
+        target.symlink_to(entry.readlink(), target_is_directory=entry.is_dir())
+    elif entry.is_dir():
+        shutil.copytree(
+            entry, target, symlinks=True, ignore=shutil.ignore_patterns("*.sock")
+        )
+    else:
+        shutil.copy2(entry, target)
 
 
 def _restore(home: Path, backup: Path) -> None:
@@ -385,11 +394,7 @@ def _restore(home: Path, backup: Path) -> None:
         else:
             entry.unlink()
     for entry in backup.iterdir():
-        target = home / entry.name
-        if entry.is_dir():
-            shutil.copytree(entry, target, symlinks=True)
-        else:
-            shutil.copy2(entry, target)
+        _copy(entry, home / entry.name)
     logger.error("restored %s from %s after a failed upgrade", home, backup)
 
 

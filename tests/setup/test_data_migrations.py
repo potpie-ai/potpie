@@ -248,3 +248,47 @@ def test_a_graph_server_another_process_runs_stops_the_upgrade(tmp_path, monkeyp
 
     assert _snapshot(home) == before
     assert not (home / "backups").exists()
+
+
+def test_a_symlinked_store_is_still_a_link_after_a_failed_upgrade(
+    tmp_path, monkeypatch
+):
+    home = _old_home(tmp_path)
+    real = tmp_path / "elsewhere" / "pots.json"
+    real.parent.mkdir()
+    real.write_text('{"pots": {"a": {}}}')
+    (home / "pots.json").unlink()
+    (home / "pots.json").symlink_to(real)
+
+    def broken(path):
+        raise RuntimeError("migration broke")
+
+    monkeypatch.setattr(
+        data_migrations, "MIGRATIONS", (Migration(CURRENT_FORMAT, "x", broken),)
+    )
+    with pytest.raises(DataMigrationError, match="restored"):
+        migrate_home(home)
+
+    assert (home / "pots.json").is_symlink()
+    assert (home / "pots.json").resolve() == real.resolve()
+
+
+def test_a_retry_in_the_same_second_gets_its_own_backup(tmp_path, monkeypatch):
+    home = _old_home(tmp_path)
+    attempts = []
+
+    def fails_once(path):
+        attempts.append(True)
+        if len(attempts) == 1:
+            raise RuntimeError("first attempt broke")
+        return "done"
+
+    monkeypatch.setattr(
+        data_migrations, "MIGRATIONS", (Migration(CURRENT_FORMAT, "x", fails_once),)
+    )
+    with pytest.raises(DataMigrationError):
+        migrate_home(home)
+    report = migrate_home(home)
+
+    assert report.applied == ("done",)
+    assert len(list((home / "backups").iterdir())) == 2
