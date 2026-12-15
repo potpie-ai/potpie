@@ -1,11 +1,12 @@
 # Pot graph write models
 
-Two small [TLA+](https://lamport.azurewebsites.net/tla/tla.html) models cover how a write reaches a pot's graph. [TLC](https://lamport.azurewebsites.net/tla/tools.html) checks every interleaving inside the bounds below. You can read a failure as a sequence of calls. You do not need to write TLA+ to act on one.
+Three small [TLA+](https://lamport.azurewebsites.net/tla/tla.html) models cover how a write reaches a pot's graph. [TLC](https://lamport.azurewebsites.net/tla/tools.html) checks every interleaving inside the bounds below. You can read a failure as a sequence of calls. You do not need to write TLA+ to act on one.
 
 - `GraphWrite.tla` models the backend write door: a write either lands as a whole at the revision it was prepared on, or it does not land.
 - `PlanCommit.tla` models the plan bookkeeping above the door: the stored plan row tells the truth about whether the plan's write is in the graph.
+- `IdempotencyKey.tla` models the idempotency key above both: a request that is retried under its key is written to the graph at most once.
 
-`GraphWrite.tla` describes the code at commit `ee4a246fe89a05cf57cdaddf242670a6247f38b5`. `PlanCommit.tla` describes the code at commit `8391eff0fae63faff58947aa9f672b54182b683d`. The models are not a second design. Paths below are under `potpie/context-engine/src/potpie_context_engine/`.
+`GraphWrite.tla` describes the code at commit `ee4a246fe89a05cf57cdaddf242670a6247f38b5`. `PlanCommit.tla` describes the code at commit `8391eff0fae63faff58947aa9f672b54182b683d`. `IdempotencyKey.tla` describes the code at commit `155cb375af004944efd5f117b9e278c4bc335aa6`. The models are not a second design. Paths below are under `potpie/context-engine/src/potpie_context_engine/`.
 
 ## How to run the checks
 
@@ -19,14 +20,19 @@ That is `scripts/check-graph-write.sh`. It needs Java. It uses `$JAVA` if you se
 
 The pin is `v1.7.4` because the `v1.8.0` release is rebuilt from `master`, and its jar changes without notice. To move the pin, pick a release that is not rebuilt, and update the URL and the checksum in the script together.
 
-The script runs two checks and takes about 30 seconds:
+The script runs five checks and takes about 45 seconds:
 
 | Check | Config | Must |
 | --- | --- | --- |
 | graph write contract | `GraphWrite.cfg` | pass |
 | plan commit contract | `PlanCommit.cfg` | pass |
+| idempotency key contract | `IdempotencyKey.cfg` | pass |
+| idempotency key finding: a failed request stays failed | `IdempotencyKeyRetry.cfg` | fail on `FailedRequestCanBeRetried` |
+| idempotency key finding: one write reported twice | `IdempotencyKeyAnswers.cfg` | fail on `RecordedOnce` |
 
-A failure means that the code breaks a property or that the model and the code have diverged. The script exits non-zero.
+A failure of a check that must pass means that the code breaks a property or that the model and the code have diverged. The script exits non-zero.
+
+The last two checks record open findings: behavior of the code today that breaks a property somebody may want. Each must fail on the property named in the table, and the script prints the shortest path to the violation. If one of them passes, or fails on another property, the code or the model changed and the script exits non-zero. See "Open findings" in the idempotency key section.
 
 `-deadlock` is set because a state at the revision bound has no next step. That state is the bound, not a stuck protocol.
 
@@ -200,14 +206,113 @@ The comparison in `compare_and_set` has no constant. In a scratch copy of the mo
 - A plan whose batch has no work. The door stores a receipt and does not move the revision.
 - A plan without a current `PreparedMutation`, and the `invalid` and `abandoned` statuses. `commit_mutation` refuses them before any write.
 - Approval, `verify`, the quality snapshot, and the verification that follows `_complete_execution`.
-- `propose`, `reserve_idempotency`, and plans that share an idempotency key.
+- `propose`, `reserve_idempotency`, and plans that share an idempotency key. The idempotency key model covers them.
 - An `in_flight` lookup result, from the first or the second lookup. `commit_mutation` then returns without a write, which is the same as a caller that stops.
 - Whether a plan that expired after a commit attempt started, and that never wrote, reaches `expired`. Its row stays `error` until another write moves the revision and somebody asks about the plan again.
 - A receipt that is lost. In-memory receipts do not survive the process (`durable_receipts` is false there).
 - Anything past two callers, three commit attempts, or revision 2. A pass covers this model inside those bounds.
 
+## Idempotency key model
+
+### What the model represents
+
+One pot and one idempotency key. Three callers use the key at once. Callers `a` and `b` send the same request (content `A`). Caller `c` sends different content (`B`) under the same key. A caller is a thread, a process, or a retry of an earlier call, and it keeps nothing between two calls.
+
+Each caller runs the keyed write path: `propose_mutation` in `core/mutation_preparation.py`, then `commit_status` and `commit`. That is what `record_once` in `application/services/record_capture.py` does for `potpie record`. `mutate_prepared` in `application/services/semantic_execution.py` does the same without `commit_status`. Anybody can also commit a stored plan by its id (`potpie graph commit`).
+
+The plan store holds up to three plan rows for the key. A row has its content, whether it reserves the key (`reserves_idempotency`), its status, the revision it was prepared on, and whether it has a `PreparedMutation`. The plan that reserves the key is the key's owner. Every plan has its own `mutation_id`, so each plan has its own backend receipt. The pot has a revision.
+
+A step is one plan-store call or one backend call. `reserve_idempotency` is one step: `InMemoryGraphPlanStore` looks for an owner and inserts under one lock, and `LocalSqliteGraphPlanStore` does both in one `BEGIN IMMEDIATE` transaction, behind the unique index `plans_reservation` on `(pot, idempotency_key)`.
+
+`commit` is one step here. The plan commit model checks the calls inside it for one plan, and the graph write model checks the door below it. This model takes from them that a plan's batch lands at most once, that a receipt is answered before the row's status, and that a row stored as `conflict` or `expired` wrote nothing.
+
+### How each action maps to code
+
+| Action | Code |
+| --- | --- |
+| `Begin` | `propose_mutation` reads the pot revision with `_subgraph_versions`. |
+| `LookupKey` | `_plan_for_idempotency_key` in `core/mutation_state.py`: `get_reservation` on a store that has it, or a scan of `plan_store.list`. An owner with the same `request_fingerprint` is returned as the proposal. An owner with a different fingerprint sends the caller to `SaveRefused`. `ChecksContent = FALSE` deletes the comparison. |
+| `SaveRefused` | The `idempotency_key_reused` branch: `plan_store.save` of an `invalid` plan with no `PreparedMutation`. That issue code makes `reserves_idempotency` false, so the plan is audit history and not an owner. `RefusedPlanReserves = TRUE` makes it reserve. |
+| `Lower` | The validator, the lowerer, `prepare_claim_assertions`, then the second `_subgraph_versions`. A moved revision makes the row `conflict`, with a `PreparedMutation`. A request that fails parsing or validation makes the row `invalid`, without one. |
+| `Reserve` | `_persist_preparation`, which calls `plan_store.reserve_idempotency`. Without an owner the caller's row is inserted as the owner, whatever its status. With an owner of the same content the owner is returned. With an owner of different content the store raises `ValueError`, nothing is stored, and the caller is refused. `AtomicReserve = FALSE` splits the step into `ReserveCheck` and `ReserveInsert`. |
+| `CommitStatus` | `commit_status` in `core/mutation_execution_service.py`, as `record_once` calls it. A receipt makes the call a replay: the row becomes `committed` and the caller is told `duplicate`. |
+| `Commit` | `GraphWorkbenchService.commit` for the caller's plan. `record_once` reports a committed result as `recorded`. |
+| `OperatorCommit` | `commit` for any stored plan, by plan id: `potpie graph commit`, the commit in `mutate_prepared`, or a retry that kept the plan id. |
+| `Crash` | The process stops between two calls. A retry starts at `Begin`. |
+| `OtherWrite` | Any other write to the pot: another key, a write without a key, a reset. |
+| `PlanTtlPasses` | `GraphMutationPlanRecord.is_expired` becomes true for a stored plan. |
+| `Prune` | Not in the code. Enabled only by `StoreKeepsPlans = FALSE`: a retention job that deletes a finished plan. |
+
+`CommitPlan` is the body of `Commit` and `OperatorCommit`. Its branches, in the order of `commit_mutation`: a receipt answers `committed`. A row without a `PreparedMutation`, or with a status in `TERMINAL_PLAN_STATUSES`, is refused. An expired plan is stored as `expired`, or refused as `plan_expired_unresolved` when an earlier attempt failed and the revision has not moved. Otherwise the call returns without a write (approval is missing, another caller holds a live claim), stores `error` after a backend call that raised before it wrote, stores `conflict` for a moved revision, or writes. A write can return `committed`, or lose its answer and leave the row as it was or as `error`.
+
+### Properties
+
+`IdempotencyKey.cfg` must pass. It checks seven properties:
+
+- `OneOwnerPerKey`. At most one stored plan reserves the key.
+- `OwnerIsPermanent`. The owner's row is never deleted, never stops reserving, and never changes its content.
+- `KeyAppliedAtMostOnce`. Whatever is retried under the key, at most one batch is written to the graph, and it is written once.
+- `OnlyOwnerLands`. A plan that does not reserve the key writes nothing.
+- `ReplayGetsOwner`. A caller that goes on to commit holds the plan that reserves the key, and that plan has the caller's own content.
+- `AcceptedMeansLanded`. A caller that is told `recorded` or `duplicate` sent the content that is in the graph under the key.
+- `FailedKeyStaysFailed`. Once the owner is `conflict`, `expired`, or `invalid` without a write, it stays that way and nothing is written under the key afterwards. `docs/context-graph/writing.md` and the result text say so: "conflict or expiry requires a new idempotency_key".
+
+Bounds: three callers, one key, two contents, three plan rows, revision `0..2`. The search visits 504264 distinct states and finishes in about 16 seconds.
+
+### Open findings
+
+The code breaks two more properties. Both were replayed on the real code at this commit and at `origin/main` `3bab146e`. Neither writes anything twice.
+
+**A request that failed once can never be applied under its key.** `FailedRequestCanBeRetried` says that when a request's plan failed without writing, `propose` does not answer an identical request with that failed plan. The property looks at the step where `propose` answers, so the first failure does not break it. The retry does. TLC's shortest path: a caller reads the revision, finds no owner, another write lands, lowering sees the moved revision, and `reserve_idempotency` stores the `conflict` row as the key's permanent owner. A second caller with the same request then looks the key up and gets that plan back. `commit` refuses it: "plan is conflict and cannot be committed". Every later identical request ends the same way. The same happens when the other write lands between `propose` and `commit`, and when the plan expires.
+
+For a caller that picks its own key this is the documented contract, and `FailedKeyStaysFailed` and `test_conflicted_idempotent_request_requires_new_identity_after_restart` pin it. The harm is to callers that derive the key from the content, because they have no other key to send:
+
+- `potpie record` without `idempotency_key`. `record_to_semantic_request` uses `source_id` as the key, and `build_context_record_source_id` makes `source_id` a hash of the record's type, summary, scope, and source refs. A record that loses one race with any other write to the pot is rejected on every retry of the same content. With `LocalSqliteGraphPlanStore` that lasts for the life of the plan store.
+- An ingestion event. The reconciliation agent (`adapters/outbound/reconciliation/pydantic_deep_agent.py`) uses `ingestion:<event_id>:<request fingerprint>` as the key. This caller was read and not replayed.
+- A resource import. `resource_import_to_semantic_request` uses `resource-import:<doc>:<revision>` as the key. After one conflict the resource store holds the new revision, the graph holds the sections of the old one, and importing the same source again changes nothing. `test_terminal_preparation_conflict_never_rebases_on_an_identical_retry` in `tests/unit/resources/test_resource_mutation_recovery.py` asserts this state, so this is a decision to revisit and not an accident.
+
+`RetiresFailedOwner = TRUE` sketches one change: an identical retry prepares the request again and replaces an owner that is `conflict` or `expired`. In the model that change keeps `OneOwnerPerKey`, `KeyAppliedAtMostOnce`, `OnlyOwnerLands`, and `AcceptedMeansLanded`, and breaks `FailedKeyStaysFailed`, `OwnerIsPermanent`, and `ReplayGetsOwner`, as it must. Nobody has decided to make it.
+
+The same constant shows that the finding check can tell the two behaviors apart. With `RetiresFailedOwner = TRUE` in `IdempotencyKeyRetry.cfg`, `FailedRequestCanBeRetried` holds in every reachable state, so the check passes and the script exits non-zero. That run visits the whole state space and takes a few minutes. The retried request also lands: list `RetriedRequestNeverLands` as the only `INVARIANT` with the constant `TRUE`, and TLC violates it by a path that ends with the second plan's write. With the constant `FALSE` that invariant holds. It is a witness, not a property of the code, and no config lists it.
+
+**Two overlapping calls of one keyed record are both told `recorded`.** `RecordedOnce` says that one write is reported as `recorded` to one caller and as `duplicate` to every other. TLC's path: both callers get the same plan from `propose`, both run `commit_status` before the write and find no receipt, and both run `commit`. The first writes. The second gets the receipt from `commit`, which answers `committed`, and `record_once` reports `recorded` with a non-zero `mutations_applied`. The write is in the graph once. The second answer and its count are wrong.
+
+### How to show that a property can fail
+
+Change one constant in `IdempotencyKey.cfg`, run the check, and put the constant back:
+
+- `AtomicReserve = FALSE` mirrors a `reserve_idempotency` that looks for an owner and inserts in two store calls. `OneOwnerPerKey` fails: two callers with the same request both insert.
+- `RefusedPlanReserves = TRUE` mirrors a `reserves_idempotency` that is true for the refused audit plan. `OneOwnerPerKey` fails.
+- `ChecksContent = FALSE` mirrors a `propose_mutation` that returns the key's plan without comparing fingerprints. TLC stops at `ReplayGetsOwner`. `AcceptedMeansLanded` also fails when a config lists it alone: a caller is told that content it never sent was recorded.
+- `StoreKeepsPlans = FALSE` mirrors a plan store that deletes finished plans. TLC stops at `OnlyOwnerLands`. `OwnerIsPermanent` and `KeyAppliedAtMostOnce` also fail when a config lists one of them alone: after the owner is deleted, the same request is prepared and written again.
+- `RetiresFailedOwner = TRUE` mirrors a `propose_mutation` that prepares an identical request again when the owner is `conflict` or `expired`. TLC stops at `ReplayGetsOwner`. `FailedKeyStaysFailed` and `OwnerIsPermanent` also fail when a config lists one of them alone.
+
+`DoorChecksRevision = FALSE` alone breaks nothing: with one owner per key, the receipt is enough. Together with `AtomicReserve = FALSE` it breaks `KeyAppliedAtMostOnce`: two owners of the same request both write. With the revision check in place, the second owner ends as `conflict`. So a store that loses the atomic reservation still writes once today, and the door is what saves it.
+
+The same breaks on the real code, each checked and reverted:
+
+- `reserves_idempotency` returning `True` always: `test_idempotency_key_binding_survives_plan_store_restart` fails on the unique index.
+- `propose_mutation` without the fingerprint comparison: `test_idempotency_key_replay_reuses_plan_and_changed_body_is_rejected` fails.
+- `InMemoryGraphPlanStore.reserve_idempotency` inserting without looking for an owner: no test in `test_graph_workbench_plans.py` or `test_record_retry_capture.py` fails. A replay that lets a second caller propose between the first caller's key lookup and its reservation stores two owners. One commits and the other ends as `conflict`. Only the model catches this break.
+
+### What the idempotency key model does not cover
+
+- More than one key or more than one pot. Other keys appear only as `OtherWrite`.
+- The fingerprint itself: which requests count as the same. `request_fingerprint` hashes the payload without `expected_subgraph_versions`. The model has two contents.
+- A caller that passes `expected_subgraph_versions`. A mismatch on entry makes a `conflict` row without a `PreparedMutation`.
+- What `mutate_prepared` answers. Its commit is `OperatorCommit`.
+- A malformed keyed request that loses the reservation to different content. The model says that it is refused and stores nothing, which is true. The code raises `ValueError` out of `propose_mutation`, because the parse-error branch calls `_persist_preparation` outside the `try`. Without the race the same request returns an `invalid` proposal.
+- A plan store without `reserve_idempotency`. `_PlanStoreBridge` and `_persist_preparation` refuse a keyed request there.
+- A plan store that was emptied or restored from a backup. `LocalSqliteGraphPlanStore._open` refuses a store that lost its contents.
+- The steps inside `commit`, the `committing` status, approval, and `verify`. The plan commit model covers the first two.
+- The `abandoned` status. No code sets it.
+- The `idempotency_key` and `dedup_key` of an ingestion event in the event store and the reconciliation ledger. They deduplicate events, not graph plans.
+- Anything past three callers, three plan rows, or revision 2. A pass covers this model inside those bounds.
+
 ## How to add a property
 
 Add the formula next to the others in the model. In `GraphWrite.tla` the properties are action properties: `[][P]_vars` means that every real step satisfies `P`, and primed variables are the values after the step. In `PlanCommit.tla` the safety properties are state predicates, listed under `INVARIANT`.
+
+In `IdempotencyKey.tla` both kinds occur: state predicates go under `INVARIANT` and action properties under `PROPERTY`.
 
 List the property in the model's config. Then run `make check-graph-write`. Show that the new property can fail before you trust it. If the code breaks the property, report the trace as a finding. Do not weaken the property to make the check pass.
