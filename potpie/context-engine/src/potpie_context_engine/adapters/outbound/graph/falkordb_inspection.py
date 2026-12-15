@@ -209,13 +209,16 @@ def _is_embedding(key: str, value: Any) -> bool:
     return False
 
 
-def _clean_props(props: Any) -> dict[str, Any]:
+def _clean_props(props: Any, *, claim: bool = False) -> dict[str, Any]:
+    """``props`` without what the engine stores for itself: a claim's
+    exact-text tokens are left out, an entity's property of that name is not."""
     if not isinstance(props, Mapping):
         return {}
+    hidden = ("group_id", TEXT_TOKENS) if claim else ("group_id",)
     return {
         k: v
         for k, v in props.items()
-        if k not in ("group_id", TEXT_TOKENS) and not _is_embedding(str(k), v)
+        if k not in hidden and not _is_embedding(str(k), v)
     }
 
 
@@ -334,7 +337,7 @@ class FalkorDBInspection:
                 )
                 for rec in recs:
                     src, tgt, pred = rec["source"], rec["target"], rec["predicate"]
-                    props = _clean_props(rec.get("props"))
+                    props = _clean_props(rec.get("props"), claim=True)
                     # A traversal can encounter the same edge twice; distinct
                     # claims on the same endpoints must still be visible
                     # independently.
@@ -424,7 +427,7 @@ class FalkorDBInspection:
                 predicate=rec["predicate"],
                 from_key=rec["source"],
                 to_key=rec["target"],
-                properties=_clean_props(rec.get("props")),
+                properties=_clean_props(rec.get("props"), claim=True),
             )
             for rec in edge_recs
         )

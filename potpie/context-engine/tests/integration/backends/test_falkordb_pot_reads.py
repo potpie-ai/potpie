@@ -30,6 +30,7 @@ from potpie_context_engine.adapters.outbound.graph.falkordb_text_tokens import (
 from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
     shutdown_embedded_servers,
 )
+from potpie_context_engine.application.use_cases.hard_reset_pot import hard_reset_pot
 from potpie_context_engine.core.context_events import EventRef
 from potpie_context_engine.core.graph_mutations import (
     EdgeUpsert,
@@ -487,13 +488,16 @@ def _stored_tokens_are_current(graph) -> bool:
     )
 
 
-@pytest.mark.parametrize("journal", (False, True))
+# The journal is offered on the FalkorDB server only.
+@pytest.mark.parametrize(
+    ("backend", "journal"),
+    (("falkordb_lite", False), ("falkordb", False), ("falkordb", True)),
+    indirect=["backend"],
+)
 def test_a_token_index_answers_exact_text_as_reading_every_claim_does(
     backend, journal, monkeypatch
 ) -> None:
     pot = "pot-tokens"
-    if journal and backend.journal.profile != "falkordb":
-        pytest.skip("the journal is not offered on this profile")
     _text_pot(backend, pot)  # written before the index: backfilled
     if journal:
         backend.journal.activate(pot_id=pot, rollback_enabled=True)
@@ -503,7 +507,9 @@ def test_a_token_index_answers_exact_text_as_reading_every_claim_does(
         "MATCH (:Entity {entity_key:'service:t09'})-[r:RELATES_TO]->() "
         f"SET r.{TEXT_TOKENS} = ['pr 73']"
     )
+    assert not backend.text_tokens_enabled(pot)
     enable_text_tokens(graph, pot, page=4)
+    assert backend.text_tokens_enabled(pot)
     queries: list[str] = []
     lookup = f" IN r.{TEXT_TOKENS}"
     run = FalkorDBClaimQueryStore._query
@@ -606,9 +612,22 @@ def test_a_token_index_answers_exact_text_as_reading_every_claim_does(
     assert "service:t02" in everywhere(_PR_42)
     assert _stored_tokens_are_current(graph)
 
-    # A reset would leave the index describing claims that are gone.
+    # A reset would leave the index describing claims that are gone. A hard
+    # reset is refused before it clears anything else.
     with pytest.raises(Exception, match="exact-text token index"):
         backend.mutation.apply(MutationBatch(reset_pot=True), expected_pot_id=pot)
+    refused = "journal_capture_active" if journal else "text_tokens_enabled"
+    assert hard_reset_pot(backend, pot)["error"] == refused
+
+    # Inspection hides a claim's tokens, not an entity's property of that name.
+    graph.query(
+        f"MATCH (e:Entity {{entity_key:'service:t02'}}) SET e.{TEXT_TOKENS} = ['mine']"
+    )
+    seen = backend.inspection.neighborhood(pot_id=pot, entity_key="service:t02")
+    (entity,) = [node for node in seen.nodes if node.key == "service:t02"]
+    assert dict(entity.properties)[TEXT_TOKENS] == ["mine"]
+    assert seen.edges
+    assert not any(TEXT_TOKENS in dict(edge.properties) for edge in seen.edges)
 
 
 def test_a_token_index_is_refused_for_claims_that_share_an_identity(backend) -> None:
