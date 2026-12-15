@@ -498,26 +498,48 @@ class _InspectionPortBridge:
 
 
 class _AnalyticsPortBridge:
-    def __init__(self, target: Any) -> None:
+    """Pot-wide numbers: counts, freshness and quality move when any source
+    writes, so a read that may not see the whole pot gets none."""
+
+    def __init__(self, target: Any, allowed: AllowedLookup | None = None) -> None:
         self._bridge = _SyncAsyncBridge(target)
+        self._allowed = allowed
+
+    def _withheld(self, args: tuple, kwargs: dict) -> bool:
+        pot_id = kwargs.get("pot_id", args[0] if args else None)
+        return isinstance(pot_id, str) and documents_hidden(
+            allowed_for_read(self._allowed, pot_id)
+        )
+
+    def _pot_wide(self, name: str, args: tuple, kwargs: dict) -> Any:
+        return (
+            {}
+            if self._withheld(args, kwargs)
+            else self._bridge.call(name, *args, **kwargs)
+        )
+
+    async def _pot_wide_async(self, name: str, args: tuple, kwargs: dict) -> Any:
+        if self._withheld(args, kwargs):
+            return {}
+        return await self._bridge.call_async(name, *args, **kwargs)
 
     def counts(self, *args: Any, **kwargs: Any) -> Any:
-        return self._bridge.call("counts", *args, **kwargs)
+        return self._pot_wide("counts", args, kwargs)
 
     async def counts_async(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._bridge.call_async("counts", *args, **kwargs)
+        return await self._pot_wide_async("counts", args, kwargs)
 
     def freshness(self, *args: Any, **kwargs: Any) -> Any:
-        return self._bridge.call("freshness", *args, **kwargs)
+        return self._pot_wide("freshness", args, kwargs)
 
     async def freshness_async(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._bridge.call_async("freshness", *args, **kwargs)
+        return await self._pot_wide_async("freshness", args, kwargs)
 
     def quality(self, *args: Any, **kwargs: Any) -> Any:
-        return self._bridge.call("quality", *args, **kwargs)
+        return self._pot_wide("quality", args, kwargs)
 
     async def quality_async(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._bridge.call_async("quality", *args, **kwargs)
+        return await self._pot_wide_async("quality", args, kwargs)
 
     def repair(self, *args: Any, **kwargs: Any) -> Any:
         return self._bridge.call("repair", *args, **kwargs)
@@ -663,7 +685,7 @@ class _BackendBridge:
         self._inspection = _InspectionPortBridge(
             backend.inspection, allowed, self._claim_query
         )
-        self._analytics = _AnalyticsPortBridge(backend.analytics)
+        self._analytics = _AnalyticsPortBridge(backend.analytics, allowed)
         self._snapshot = _SnapshotPortBridge(backend.snapshot)
 
     @property

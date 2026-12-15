@@ -535,8 +535,10 @@ def writing() -> Iterator[None]:
 
 
 def documents_hidden(allowed: AllowedSources | None) -> bool:
-    """Whether a read must leave documents out: they record no source, so a
-    read that filters shows them only to a reader of the whole pot."""
+    """Whether a read must leave out what records no source and speaks for
+    the whole pot: documents, and pot-wide numbers (counts, freshness,
+    versions) that move when any source writes. A read that filters shows
+    them only to a reader of the whole pot."""
     return allowed is not None and not allowed.whole_pot
 
 

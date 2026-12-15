@@ -94,7 +94,12 @@ from .mutation_execution_service import (
 )
 from .mutation_preparation import propose_mutation
 from .ports.claim_query import AllowedSources
-from .repository_visibility import NoteAuthor, allowed_for_read, plan_hidden
+from .repository_visibility import (
+    NoteAuthor,
+    allowed_for_read,
+    documents_hidden,
+    plan_hidden,
+)
 from .mutation_state import (
     _claim_keys_from_record,
     _dedupe_claim_rows,
@@ -413,7 +418,12 @@ class GraphWorkbenchService(GraphCommitSurface):
             unsupported=unsupported,
             detail=detail,
             recommended_next_action=recommended,
-            subgraph_versions=_subgraph_versions(self.backend, pot_id),
+            # The pot's revision moves when any source writes.
+            subgraph_versions=(
+                {}
+                if documents_hidden(allowed)
+                else _subgraph_versions(self.backend, pot_id)
+            ),
             next_until=next_until,
             next_until_plan_id=last.plan_id if last else None,
         )
