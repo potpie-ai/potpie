@@ -340,7 +340,9 @@ def test_runtime_starts_no_thread_until_asked_and_closes_cleanly(
             embedder=embedder,
             transport=SimpleNamespace(ensure_collection=offline),
         )
-    monkeypatch.setattr("potpie.runtime.composition._resource_index", lambda: index)
+    monkeypatch.setattr(
+        "potpie.runtime.composition._resource_index", lambda _home: index
+    )
     runtime = build_local_runtime(backend=InMemoryGraphBackend())
     drain = runtime.engine.resources.drain
     try:

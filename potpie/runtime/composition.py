@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from potpie.auth.adapters.local_identity import LocalAuthService
@@ -167,7 +169,7 @@ def default_host_mode() -> str:
     return mode
 
 
-def _resource_index() -> Any:
+def _resource_index(home: Path) -> Any:
     """The configured retrieval index, or a labelled ``none`` index on a typo.
 
     An unknown profile still never answers as the default: the ``none`` index
@@ -183,7 +185,7 @@ def _resource_index() -> Any:
     from potpie_context_engine.core.ports.resource_index import ResourceIndexError
 
     try:
-        return build_resource_index(default_resource_index_profile())
+        return build_resource_index(default_resource_index_profile(home), home=home)
     except ResourceIndexError as exc:
         repair = (
             f" {exc.recommended_next_action}" if exc.recommended_next_action else ""
@@ -297,7 +299,10 @@ def build_local_runtime(
         from potpie_context_engine.core.coherence import assert_runtime_coherence
         from potpie_context_engine.core.runtime import build_graph_runtime
 
-        with correlation_scope(source="local_runtime"):
+        with (
+            correlation_scope(source="local_runtime"),
+            contextlib.ExitStack() as on_failure,
+        ):
             graph_definition = definition
             if graph_definition is None:
                 graph_definition = (
@@ -307,13 +312,20 @@ def build_local_runtime(
             # index over them is built before the runtime because the read trunk
             # answers the ``resources`` include family from it; one instance, so
             # an import is visible to the very next search.
-            resource_store = LocalResourceStore()
-            resource_index = _resource_index()
+            # Every store uses the home captured above, even if
+            # CONTEXT_ENGINE_HOME has changed since the runtime was built.
+            resource_store = LocalResourceStore(home=home)
+            resource_index = _resource_index(home)
+            # The next use composes again after a failure, so a failed attempt
+            # closes the index it opened instead of leaving it to leak.
+            close_index = getattr(resource_index, "close", None)
+            if callable(close_index):
+                on_failure.callback(close_index)
             resource_drain = ResourceIndexDrain(index=resource_index)
             graph_runtime = build_graph_runtime(
                 selected_backend,
-                LocalSqliteGraphPlanStore(),
-                LocalJsonGraphInboxStore(),
+                LocalSqliteGraphPlanStore(home=home),
+                LocalJsonGraphInboxStore(home=home),
                 graph_definition,
                 reconciliation_config=reconciliation,
                 resource_index=resource_index,
@@ -349,8 +361,10 @@ def build_local_runtime(
                 profile=profile,
                 workbench=graph_workbench,
             )
-            nudge = NudgeService(graph=graph, ledger=LocalInjectionLedger())
-            return LocalEngineServices(
+            nudge = NudgeService(
+                graph=graph, ledger=LocalInjectionLedger(home / "nudge_sessions.json")
+            )
+            services = LocalEngineServices(
                 pots=pots,
                 agent_context=agent_context,
                 graph=graph,
@@ -359,6 +373,8 @@ def build_local_runtime(
                 nudge=nudge,
                 resources=resources,
             )
+            on_failure.pop_all()
+            return services
 
     return LocalRuntimeComposition(
         root=RootRuntimeServices(

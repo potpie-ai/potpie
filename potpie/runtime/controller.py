@@ -327,7 +327,12 @@ class DaemonController:
                     process,
                     timeout_s=self._readiness_timeout_s,
                 )
-            except Exception as exc:
+            except BaseException as exc:
+                if not isinstance(exc, Exception):
+                    # Cancellation or Ctrl+C. The child runs in its own session
+                    # and is not yet recorded, so nothing else would stop it.
+                    await self._abandon_start(process, boot.observer)
+                    raise
                 ready = Failure(
                     ResourceLifecycleError(
                         code="daemon_observer_failed",
@@ -336,9 +341,7 @@ class DaemonController:
                     )
                 )
             if isinstance(ready, Failure):
-                await self._bounded_terminate(process)
-                await self._close_observer(boot.observer)
-                await self._close_log_target()
+                await self._abandon_start(process, boot.observer)
                 return Failure(
                     ResourceLifecycleError(
                         code="daemon_readiness_failed",
@@ -532,6 +535,27 @@ class DaemonController:
                 return path.read_text(encoding="utf-8", errors="replace").splitlines()
         return []
 
+    async def _abandon_start(
+        self, process: DaemonProcessHandle, observer: DaemonProcessObserver
+    ) -> None:
+        """Stop the child of a start that did not succeed, then release the rest.
+
+        Nothing else knows this child yet, so a cancellation that lands while
+        it is being stopped kills and reaps it instead of leaving it running.
+        """
+        try:
+            await self._bounded_terminate(process)
+        except BaseException:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            # SIGKILL ends the child at once, so this wait is short; a second
+            # cancellation still propagates.
+            await process.wait()
+            raise
+        finally:
+            await self._close_observer(observer)
+            await self._close_log_target()
+
     async def _bounded_terminate(self, process: DaemonProcessHandle) -> StopResult:
         if process.returncode is not None:
             return StopResult(mode="already_stopped", exit_code=process.returncode)
@@ -590,9 +614,10 @@ class DaemonController:
 
 
 class _DetachedChild:
-    """A child this process created and whose lifetime it does not own.
+    """A child that outlives the process that started it.
 
-    The daemon outlives the CLI invocation that starts it. An
+    The daemon outlives the CLI invocation that starts it, unless the start
+    fails or is cancelled, in which case the controller stops it. An
     ``asyncio.subprocess`` child cannot: its transport kills a child that is
     still running when the transport is closed or garbage-collected, so a
     daemon started that way died whenever the starting interpreter happened to

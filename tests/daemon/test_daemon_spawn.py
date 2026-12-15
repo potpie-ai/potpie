@@ -149,6 +149,9 @@ async def test_a_real_child_starts_detached_on_this_platform() -> None:
 def test_a_daemon_child_outlives_the_handle_and_loop_that_started_it() -> None:
     # A CLI invocation starts the daemon and exits. Whatever it drops on the
     # way out (the handle, its event loop) must not take the daemon with it.
+    # The old asyncio spawn only lost its child this way on Linux with pidfd
+    # support; elsewhere a watcher thread kept the transport alive. So this
+    # test catches that regression only on such hosts.
     launch = DaemonLaunchSpec(
         command=(sys.executable, "-c", "import time; time.sleep(120)")
     )
