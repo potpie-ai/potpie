@@ -263,12 +263,16 @@ def _lite_path(home: Path) -> Path:
 
 
 def _refuse_if_graph_server_runs(home: Path) -> None:
-    """Another process's graph server would write over a restored backup."""
+    """Another process's graph server would write over a restored backup.
+
+    One nobody is connected to, such as the server a 2.0.0 daemon leaves
+    behind when it exits, is stopped instead.
+    """
     from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
-        embedded_server_is_running,
+        stop_orphaned_embedded_server,
     )
 
-    if embedded_server_is_running(str(_lite_path(home))):
+    if not stop_orphaned_embedded_server(str(_lite_path(home))):
         raise GraphServerRunning(
             "a FalkorDB Lite server another Potpie process started has the graph "
             "open; stop that process (or run 'potpie daemon stop'), then retry"

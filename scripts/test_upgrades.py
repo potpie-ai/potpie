@@ -57,8 +57,12 @@ def published_releases() -> dict[str, str]:
     return dict(sorted(found.items(), key=lambda item: _version(item[0])))
 
 
-def install(version: str, frozen_at: str, venvs: Path) -> Path:
-    venv = venvs / version
+def install(version: str, frozen_at: str, venvs: Path, backend: str | None) -> Path:
+    # Linux installs leave Ladybug out; a user picking it adds the engine's
+    # extra, which pins the Ladybug storage version that release reads.
+    ladybug = backend == "ladybug"
+    extras = ["potpie-context-engine[ladybug]"] if ladybug else []
+    venv = venvs / (f"{version}-ladybug" if ladybug else version)
     potpie = venv / ("Scripts/potpie.exe" if os.name == "nt" else "bin/potpie")
     if potpie.exists():
         return potpie
@@ -79,6 +83,7 @@ def install(version: str, frozen_at: str, venvs: Path) -> Path:
             "--torch-backend",
             "cpu",
             f"potpie=={version}",
+            *extras,
         ],
         check=True,
     )
@@ -338,7 +343,7 @@ def main() -> int:
             print(f"[{version}] skipped: no {args.backend} backend", flush=True)
             continue
         ran += 1
-        old = install(version, releases[version], args.work / "venvs")
+        old = install(version, releases[version], args.work / "venvs", args.backend)
         label = f"{version}-{args.backend or 'default'}"
         failures = upgrade(old, new, Upgrade(label, args.work, args.backend))
         if failures:

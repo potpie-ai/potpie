@@ -405,3 +405,55 @@ def test_a_configured_graph_alone_makes_a_home_old(tmp_path, monkeypatch):
     report = migrate_home(home)
 
     assert report.from_format == 1 and ran == [1]
+
+
+_LEAK_SERVER = """
+import os, sys
+from redislite.falkordb_client import FalkorDB
+FalkorDB(sys.argv[1]).select_graph("g").query("CREATE (:N {v: 1})")
+os._exit(0)  # skip the exit hook, as a 2.0.0 daemon leaks its server
+"""
+
+
+def test_a_server_an_old_daemon_left_behind_is_stopped_then_upgraded(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("redislite")
+    import subprocess
+    import sys
+
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    home = _old_home(tmp_path)
+    graph = home / "context_graph" / "falkordb.db"
+    graph.unlink()
+    subprocess.run([sys.executable, "-c", _LEAK_SERVER, str(graph)], check=True)
+    assert falkordb_writer.embedded_server_is_running(str(graph))
+    monkeypatch.setattr(
+        data_migrations,
+        "MIGRATIONS",
+        (Migration(CURRENT_FORMAT, "x", lambda _home: "ran"),),
+    )
+
+    try:
+        assert migrate_home(home).applied == ("ran",)
+        assert not falkordb_writer.embedded_server_is_running(str(graph))
+        assert graph.exists()  # saved on the way down
+    finally:
+        falkordb_writer.stop_orphaned_embedded_server(str(graph))
+
+
+def test_a_server_a_process_is_still_using_is_refused(tmp_path):
+    pytest.importorskip("redislite")
+    from redislite.falkordb_client import FalkorDB
+
+    home = _old_home(tmp_path)
+    graph = home / "context_graph" / "falkordb.db"
+    graph.unlink()
+    client = FalkorDB(str(graph))
+    try:
+        with pytest.raises(GraphServerRunning):
+            migrate_home(home)
+        client.select_graph("g").query("RETURN 1")  # still serving
+    finally:
+        client.connection.shutdown(save=False, now=True, force=True)

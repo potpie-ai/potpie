@@ -391,6 +391,40 @@ def shutdown_embedded_servers() -> int:
     return stopped
 
 
+def stop_orphaned_embedded_server(path: str) -> bool:
+    """Stop the embedded server for this db if no process is connected to it.
+
+    Releases up to 2.0.0 leave the server running after their daemon exits,
+    with nobody attached; it then holds the db until the machine reboots.
+    Stopping it saves first, as ``potpie daemon stop`` does today. A server
+    some process is still connected to is left alone.
+
+    Returns whether no live server serves the db afterwards.
+    """
+    if not embedded_server_is_running(path):
+        return True
+    socket = _active_socket(path)
+    if not socket:
+        return False
+    import redis
+
+    conn = redis.Redis(unix_socket_path=socket)
+    _without_retries(conn)
+    try:
+        if len(conn.client_list()) > 1:
+            return False
+        conn.shutdown(save=True, now=True, force=True)
+    except redis.RedisError as exc:
+        logger.debug(
+            "falkordb_lite: orphaned server at %s did not stop (%s)", path, exc
+        )
+        return False
+    finally:
+        conn.connection_pool.disconnect()
+    _forget_stopped_server(path, socket)
+    return not embedded_server_is_running(path)
+
+
 def _stop_if_unused(path: str, clients: list[Any]) -> bool:
     """Close this process's connections, then stop the server if none remain.
 
