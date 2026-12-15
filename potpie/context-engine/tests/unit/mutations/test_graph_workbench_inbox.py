@@ -463,3 +463,88 @@ def test_inbox_items_survive_the_store_so_compare_and_set_matches(
         assert store.compare_and_set(expected=held, replacement=replacement)
         held = replacement
     assert store.get(pot_id=POT, item_id=item.item_id) == held
+
+
+def test_closing_an_item_another_agent_holds_is_refused(tmp_path) -> None:
+    # Closing used to ignore the claim, so a second agent could mark an item
+    # applied while the claim holder was still working on it.
+    workbench, _backend = _service(tmp_path)
+    added = workbench.inbox_add(pot_id=POT, summary="Held item")
+    assert added.item is not None
+    workbench.inbox_claim(
+        pot_id=POT,
+        item_id=added.item.item_id,
+        claimed_by="agent:alice",
+    )
+
+    stolen = workbench.inbox_mark_rejected(
+        pot_id=POT,
+        item_id=added.item.item_id,
+        closed_by="agent:bob",
+        rejection_reason="looks done",
+    )
+    own = workbench.inbox_mark_applied(
+        pot_id=POT,
+        item_id=added.item.item_id,
+        closed_by="agent:alice",
+        linked_plan_id="mutation-plan:test",
+    )
+
+    assert stolen.ok is False
+    assert stolen.action == "mark-rejected"
+    assert "already claimed by 'agent:alice'" in (stolen.detail or "")
+    assert own.ok is True
+    stored = LocalJsonGraphInboxStore(home=tmp_path).get(
+        pot_id=POT,
+        item_id=added.item.item_id,
+    )
+    assert stored is not None
+    assert stored.status == "applied"
+    assert stored.closed_by == "agent:alice"
+
+
+def test_concurrent_closes_produce_exactly_one_winner(tmp_path) -> None:
+    workbench, _backend = _service(tmp_path)
+    added = workbench.inbox_add(pot_id=POT, summary="Contended close")
+    assert added.item is not None
+    barrier = threading.Barrier(4)
+    store = workbench.inbox_store
+    first_read = threading.local()
+
+    class _ReadTogether:
+        # Every worker reads the pending item before any of them writes, so
+        # only an atomic swap keeps the losers from overwriting the winner.
+        def __getattr__(self, name):
+            return getattr(store, name)
+
+        def get(self, **kwargs):
+            item = store.get(**kwargs)
+            if not getattr(first_read, "done", False):
+                first_read.done = True
+                barrier.wait(timeout=5)
+            return item
+
+    workbench.inbox_store = _ReadTogether()
+
+    def close(actor: str):
+        return workbench.inbox_close(
+            pot_id=POT,
+            item_id=added.item.item_id,
+            closed_by=actor,
+            rejection_reason=f"closed by {actor}",
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(close, [f"agent:{i}" for i in range(4)]))
+
+    winners = [result for result in results if result.ok]
+    assert len(winners) == 1
+    for loser in (result for result in results if not result.ok):
+        assert loser.detail == "inbox item changed while it was being closed"
+        assert "graph inbox show" in (loser.recommended_next_action or "")
+    stored = LocalJsonGraphInboxStore(home=tmp_path).get(
+        pot_id=POT,
+        item_id=added.item.item_id,
+    )
+    assert stored is not None
+    assert stored.closed_by == winners[0].item.closed_by
