@@ -665,6 +665,18 @@ def test_default_show_and_clear_cover_the_older_spelling(monkeypatch) -> None:
     assert json.loads(result.output)["cleared"] is True
     assert defaults == {}
 
+    # ``github.com:443/acme/shop`` is also the current key of the SSH origin
+    # ``ssh://github.com:443/acme/shop``: a different pot bound there stays.
+    defaults.update(
+        {"github.com/acme/shop": "pot_shop", "github.com:443/acme/shop": "pot_ssh"}
+    )
+    result = CliRunner().invoke(
+        app, ["--json", "pot", "default", "clear", "--repo", url]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["cleared"] is True
+    assert defaults == {"github.com:443/acme/shop": "pot_ssh"}
+
 
 def test_the_daemon_selector_keeps_the_scheme_when_an_older_spelling_exists(
     monkeypatch,

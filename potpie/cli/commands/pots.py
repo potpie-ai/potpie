@@ -573,10 +573,17 @@ def pot_default_clear(repo: str = typer.Option("current", "--repo")) -> None:
         host = get_root_runtime()
         repo_key = _repo_key_from_option(repo)
         directory = pot_directory(runtime=host)
-        # Every spelling, so a binding stored as ``host:443/o/r`` by an older
-        # version is cleared too, not left routing behind a "not set".
-        cleared = False
-        for key in repo_keys_from_option(repo) or (repo_key,):
+        # A binding an older version stored as ``host:443/o/r`` is cleared
+        # too, not left routing behind a "not set". That spelling is also the
+        # current key of ``ssh://host:443/o/r``, so when the canonical key had
+        # its own binding, only an older spelling bound to the same pot goes.
+        primary, *older = repo_keys_from_option(repo) or (repo_key,)
+        primary_pot = directory.repo_default(repo=primary)
+        cleared = directory.clear_repo_default(repo=primary)
+        primary_was_set = cleared
+        for key in older:
+            if primary_was_set and directory.repo_default(repo=key) != primary_pot:
+                continue
             cleared = directory.clear_repo_default(repo=key) or cleared
         emit(
             {"repo": repo_key, "cleared": cleared},
