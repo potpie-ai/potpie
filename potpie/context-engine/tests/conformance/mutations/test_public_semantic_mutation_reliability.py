@@ -140,9 +140,16 @@ def test_public_direct_semantic_retry_retains_execution_and_rejects_changed_body
                 ],
             }
         )
-        rejected = await mutate(changed)
-        assert not rejected.ok
-        assert "idempotency" in (rejected.detail or "").lower()
+        # Built in process, its JSON form no longer describes what would run.
+        op = request.operations[0]
+        retargeted = replace(
+            request,
+            operations=(replace(op, object=replace(op.object, key="widget:c")),),
+        )
+        for item in (changed, retargeted):
+            rejected = await mutate(item)
+            assert not rejected.ok
+            assert "idempotency" in (rejected.detail or "").lower()
         assert mutation.current_version(request.pot_id) == 1
         assert (
             sum(item.reserves_idempotency for item in plans.list(pot_id=request.pot_id))
