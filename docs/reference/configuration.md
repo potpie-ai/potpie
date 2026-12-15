@@ -76,7 +76,6 @@ that starts the daemon, then restart the daemon.
 | `falkordb_lite` | Embedded FalkorDB at `context_graph/falkordb.db` in the Potpie home directory. Set `CONTEXT_ENGINE_FALKORDB_LITE_PATH` to use another file. Default on Linux and Apple Silicon macOS. |
 | `ladybug` | Embedded file-backed graph at `context_graph/ladybug.db` in the Potpie home directory. Set `CONTEXT_ENGINE_LADYBUG_PATH` to use another file. Default on Windows and Intel macOS. |
 | `falkordb` | A FalkorDB server that you run. |
-| `neo4j` | A Neo4j server that you run. |
 | `embedded` | A single JSON file, `graph.json` in the Potpie home directory, for small graphs. |
 | `in_memory` | In-memory store for tests. Data doesn't persist. |
 | `postgres`, `chroma`, `hosted` | Listed but not implemented. Commands against them return a not-implemented error. |
@@ -87,13 +86,9 @@ To choose a backend for a setup run, pass `--backend <profile>` to
 not read the `backend` key from `config.json`. To check the backend, run
 `potpie backend status` and `potpie backend doctor`.
 
-Server backends read their connection settings from the environment:
-
-- Neo4j: `CONTEXT_ENGINE_NEO4J_URI`, `CONTEXT_ENGINE_NEO4J_USERNAME`, and
-  `CONTEXT_ENGINE_NEO4J_PASSWORD`.
-- FalkorDB: `CONTEXT_ENGINE_FALKORDB_MODE=server` and
-  `CONTEXT_ENGINE_FALKORDB_URL`. Without `server` mode, the `falkordb` profile
-  uses the embedded store.
+The FalkorDB server backend reads `CONTEXT_ENGINE_FALKORDB_MODE=server` and
+`CONTEXT_ENGINE_FALKORDB_URL` from the environment. Without `server` mode, the
+`falkordb` profile uses the embedded store.
 
 ## Document search index
 
