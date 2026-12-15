@@ -225,7 +225,9 @@ def remove_daemon_runtime_records(
             path.unlink()
         except FileNotFoundError:
             pass
-    if endpoint_path is not None:
+    # Only a socket: a failed boot publishes discovery before it binds, so the
+    # path may still be a regular file the boot refused to replace.
+    if endpoint_path is not None and endpoint_path.is_socket():
         try:
             endpoint_path.unlink()
         except FileNotFoundError:

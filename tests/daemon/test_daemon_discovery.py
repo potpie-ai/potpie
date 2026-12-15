@@ -125,3 +125,22 @@ def test_cleanup_does_not_remove_a_different_daemon_instance(
     assert (tmp_path / "discovery.json").exists()
     assert (tmp_path / "daemon.credential").exists()
     assert (tmp_path / "daemon.pid").exists()
+
+
+def test_cleanup_leaves_a_regular_file_at_the_socket_path(tmp_path: Path) -> None:
+    """A boot that refused a non-socket path must not delete it on the way out."""
+    endpoint = select_runtime_endpoint(tmp_path, instance_id="instance-1")
+    socket_path = Path(endpoint.address)
+    socket_path.write_text("not a socket")
+    write_daemon_credential(tmp_path, "x" * 43)
+    write_daemon_discovery(
+        tmp_path,
+        canonical_discovery(
+            home=tmp_path, instance_id="instance-1", pid=42, endpoint=endpoint
+        ),
+    )
+
+    remove_daemon_runtime_records(tmp_path, expected_instance_id="instance-1")
+
+    assert socket_path.read_text() == "not a socket"
+    assert not (tmp_path / "discovery.json").exists()
