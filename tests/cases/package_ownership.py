@@ -80,13 +80,6 @@ EXPECTED_CAPABILITY_SYMBOLS = {
     "potpie/skills/targets.py": {"AgentTarget"},
 }
 
-DOCUMENTATION_ONLY_INITIALIZERS = (
-    "potpie/config/__init__.py",
-    "potpie/pots/__init__.py",
-    "potpie/setup/__init__.py",
-    "potpie/skills/__init__.py",
-)
-
 FORBIDDEN_SOURCE_UMBRELLAS = (
     "app",
     "application",

@@ -1,4 +1,4 @@
-"""Direct Neo4j Cypher for the Potpie canonical graph.
+"""Cypher that the FalkorDB writer runs for the Potpie canonical graph.
 
 Rebuild plan P0 (Position B): every claim is one ``:RELATES_TO`` edge
 between entities keyed by deterministic ``(group_id, entity_key)``. The
@@ -27,6 +27,7 @@ import json
 import logging
 import re
 from datetime import date, datetime, time, timezone
+from collections.abc import Iterable
 from typing import Any
 
 from potpie_context_engine.core.definition import (
@@ -118,17 +119,6 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc).replace(microsecond=0)
 
 
-def _iso(value: Any) -> str | None:
-    """Coerce datetime-ish things to ISO strings; pass-through strings."""
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        return value.isoformat()
-    if isinstance(value, str):
-        return value
-    return str(value)
-
-
 def _is_valid_predicate(
     name: str, *, definition: GraphDefinition = DEFAULT_GRAPH_DEFINITION
 ) -> bool:
@@ -167,18 +157,38 @@ def _render_fact(
     return f"{from_key} {predicate} {to_key}"
 
 
-def _embedding_props(
-    *,
-    embedder: Any | None,
-    predicate: str,
-    from_key: str,
-    to_key: str,
-    edge_props: dict[str, Any],
+def embed_claim_cards(
+    embedder: Any | None, cards: Iterable[str | None], cache: dict[str, Any]
 ) -> dict[str, Any]:
-    """Build embedding properties for a claim edge, if an embedder is wired."""
-    if embedder is None:
-        return {}
-    card = build_retrieval_card(
+    """Embed the cards ``cache`` lacks in one model call, and return ``cache``.
+
+    Best-effort like every claim embedding: a card whose embedding fails stays
+    out of the cache and its claim is written without a vector.
+    """
+    missing = [card for card in dict.fromkeys(cards) if card and card not in cache]
+    if embedder is None or not missing:
+        return cache
+    try:
+        vectors = list(embedder.embed_many(missing))
+        if len(vectors) != len(missing):
+            raise ValueError(f"{len(vectors)} vectors for {len(missing)} cards")
+        # Cached only once the whole batch is known to line up.
+        cache.update(zip(missing, vectors))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("batched claim embedding failed, embedding singly: %s", exc)
+        for card in missing:
+            try:
+                cache[card] = embedder.embed(card)
+            except Exception as single:  # noqa: BLE001
+                logger.warning("claim embedding skipped: %s", single)
+    return cache
+
+
+def claim_embedding_card(
+    *, predicate: str, from_key: str, to_key: str, edge_props: dict[str, Any]
+) -> str | None:
+    """The text a claim is embedded from."""
+    return build_retrieval_card(
         description=edge_props.get("description")
         if isinstance(edge_props.get("description"), str)
         else None,
@@ -192,15 +202,42 @@ def _embedding_props(
         if isinstance(edge_props.get("code_scope"), dict)
         else None,
     )
+
+
+def _embedding_props(
+    *,
+    embedder: Any | None,
+    predicate: str,
+    from_key: str,
+    to_key: str,
+    edge_props: dict[str, Any],
+    vectors: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build embedding properties for a claim edge, if an embedder is wired.
+
+    ``vectors`` holds embeddings already computed by :func:`embed_claim_cards`;
+    a card missing from it gets no embedding.
+    """
+    if embedder is None:
+        return {}
+    card = claim_embedding_card(
+        predicate=predicate, from_key=from_key, to_key=to_key, edge_props=edge_props
+    )
     if not card:
         return {}
-    # Embeddings are best-effort enrichment: a model/runtime error must not abort
-    # the structural edge write. Degrade to no embedding props and persist anyway.
-    try:
-        embedding = embedder.embed(card)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("claim embedding skipped: %s", exc)
-        return {}
+    if vectors is not None:
+        embedding = vectors.get(card)
+        if embedding is None:
+            return {}
+    else:
+        # Embeddings are best-effort enrichment: a model/runtime error must not
+        # abort the structural edge write. Degrade to no embedding props and
+        # persist anyway.
+        try:
+            embedding = embedder.embed(card)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("claim embedding skipped: %s", exc)
+            return {}
     return {
         "fact_embedding": [float(x) for x in embedding],
         "embedding_model": getattr(embedder, "name", "unknown"),
@@ -208,33 +245,28 @@ def _embedding_props(
     }
 
 
-# Temporal types the Neo4j driver maps to native temporal properties — pass
-# these through untouched rather than JSON-encoding them.
-_NEO4J_TEMPORAL_TYPES = (datetime, date, time)
+# Temporal values pass through for the driver to encode.
+_TEMPORAL_TYPES = (datetime, date, time)
 
 
-def _neo4j_safe_value(value: Any) -> Any:
-    """Coerce one property value to a Neo4j-storable type.
+def _graph_safe_value(value: Any) -> Any:
+    """Coerce one property value to a type a graph property can hold.
 
-    Neo4j node/edge properties accept only primitives (``bool``/``int``/
-    ``float``/``str``), native temporals, and *homogeneous arrays of
-    primitives* — never maps or arrays-of-maps. The V1.5 claim metadata stamps
-    structured values (``evidence`` as a list of dicts, ``created_by`` /
-    ``code_scope`` as dicts) that the in-memory/embedded backends store
-    natively; on Neo4j they are JSON-encoded so the data survives the write
-    losslessly (readers that need the structure parse the JSON back). Flat
+    Node and edge properties take primitives (``bool``/``int``/``float``/
+    ``str``), temporals, and homogeneous arrays of primitives, but not maps or
+    arrays of maps. Claim metadata carries structured values (``evidence`` as a
+    list of dicts, ``created_by`` and ``code_scope`` as dicts), so those are
+    JSON-encoded and readers that need the structure parse them back. Flat
     arrays (``source_refs``, ``identity_key``) stay native arrays.
     """
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
-    if isinstance(value, _NEO4J_TEMPORAL_TYPES):
+    if isinstance(value, _TEMPORAL_TYPES):
         return value
     if isinstance(value, (list, tuple)):
-        # Neo4j 5.x property arrays must be *homogeneous* arrays of primitives —
-        # no nulls, no maps, and no mixed element types ([1, "x"] / [True, 1] are
-        # rejected at write time). Only a single-primitive-type list survives as a
-        # native array; anything else is JSON-encoded so the write does not fail.
-        # (bool is a subclass of int, so classify it separately.)
+        # Only a list of one primitive type stays a native array; nulls, maps,
+        # and mixed types ([1, "x"], [True, 1]) are JSON-encoded instead. bool
+        # is a subclass of int, so it is classified separately.
         if all(isinstance(v, (bool, int, float, str)) for v in value):
             kinds = {bool if isinstance(v, bool) else type(v) for v in value}
             if len(kinds) <= 1:  # empty or single-type
@@ -246,9 +278,9 @@ def _neo4j_safe_value(value: Any) -> Any:
     return str(value)
 
 
-def _coerce_props_for_neo4j(props: dict[str, Any]) -> dict[str, Any]:
-    """Make every value in a property bag Neo4j-storable (see :func:`_neo4j_safe_value`)."""
-    return {k: _neo4j_safe_value(v) for k, v in props.items()}
+def _coerce_props(props: dict[str, Any]) -> dict[str, Any]:
+    """Make every value in a property bag storable (see :func:`_graph_safe_value`)."""
+    return {k: _graph_safe_value(v) for k, v in props.items()}
 
 
 def _split_edge_properties(
@@ -326,7 +358,7 @@ async def upsert_entities_async(
                     "MATCH (e:Entity {group_id:$gid,entity_key:$key}) SET e += $props RETURN count(e) AS cnt",
                     gid=pot_id,
                     key=item.entity_key,
-                    props=_coerce_props_for_neo4j(
+                    props=_coerce_props(
                         {
                             **item.properties,
                             **prov_props,
@@ -382,7 +414,7 @@ async def upsert_entities_async(
                 "WHEN coalesce(e.description, '') = '' THEN $key ELSE e.description END",
                 gid=pot_id,
                 key=item.entity_key,
-                props=_coerce_props_for_neo4j(props),
+                props=_coerce_props(props),
                 a_name=authored_name,
                 a_summary=authored_summary,
                 a_description=authored_description,
@@ -506,65 +538,3 @@ async def apply_invalidations_async(
                 },
             )
     return count
-
-
-# ----------------------------------------------------------------------
-# Index management (idempotent; called from bootstrap)
-# ----------------------------------------------------------------------
-
-
-async def ensure_canonical_indexes(driver: Any, *, embedding_dim: int = 1536) -> None:
-    """Create the indexes the Position B traversal patterns rely on.
-
-    - ``entity_group_key``: pot-scoped entity lookup by deterministic key.
-    - ``claim_group_name``: ``(group_id, name)`` for predicate-filtered
-      traversal (the hot path for blast-radius queries).
-    - ``claim_temporal``: ``(group_id, invalid_at)`` so live-set
-      filtering is index-backed.
-    - ``claim_fact_embeddings``: native Neo4j 5.x relationship vector
-      index on ``r.fact_embedding``. Idempotent — re-runs are no-ops.
-
-    Embedding dimension defaults to 1536 (OpenAI text-embedding-3-small);
-    callers may pass an alternative via ``embedding_dim``.
-    """
-    async with driver.session() as session:
-        await session.run(
-            "CREATE INDEX entity_group_key IF NOT EXISTS "
-            "FOR (n:Entity) ON (n.group_id, n.entity_key)"
-        )
-        await session.run(
-            "CREATE INDEX claim_group_name IF NOT EXISTS "
-            "FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.name)"
-        )
-        await session.run(
-            "CREATE INDEX claim_temporal IF NOT EXISTS "
-            "FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.invalid_at)"
-        )
-        # Event-time index for timeline window/recency scans
-        # (``r.valid_at >= $va_after`` is the hot path for activity readers).
-        await session.run(
-            "CREATE INDEX claim_valid_at IF NOT EXISTS "
-            "FOR ()-[r:RELATES_TO]-() ON (r.group_id, r.name, r.valid_at)"
-        )
-        # Vector index for semantic search over claim facts (UC4).
-        # Wrapped because some Neo4j editions / community versions don't
-        # support relationship vector indexes; the rest of the system
-        # still works without it (read paths fall back to non-vector).
-        try:
-            await session.run(
-                """
-                CREATE VECTOR INDEX claim_fact_embeddings IF NOT EXISTS
-                FOR ()-[r:RELATES_TO]-() ON (r.fact_embedding)
-                OPTIONS { indexConfig: {
-                    `vector.dimensions`: $embedding_dim,
-                    `vector.similarity_function`: 'cosine'
-                }}
-                """,
-                embedding_dim=int(embedding_dim),
-            )
-        except Exception as exc:
-            logger.warning(
-                "claim_fact_embeddings vector index unavailable: %s "
-                "(semantic search will degrade to exact-text fallback)",
-                exc,
-            )

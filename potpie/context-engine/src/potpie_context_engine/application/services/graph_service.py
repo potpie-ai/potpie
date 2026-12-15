@@ -261,13 +261,38 @@ class DefaultGraphService:
             raise ValueError(
                 f"unsupported context record type {record_type!r}; use one of: {allowed}"
             )
-        source_id = build_context_record_source_id(
+        identity = dict(
             record_type=record_type,
             summary=request.summary,
             scope=dict(request.scope),
             source_refs=list(request.source_refs),
-            idempotency_key=request.idempotency_key,
         )
+        details = dict(request.details)
+        source_id = build_context_record_source_id(
+            **identity, idempotency_key=request.idempotency_key, details=details
+        )
+        legacy = None
+        # Automatic keys used to omit details. When this record carries the
+        # automatic key (directly or passed through by ingestion), an identical
+        # record saved under the older key is the same record.
+        if details and source_id == build_context_record_source_id(
+            **identity, idempotency_key=None, details=details
+        ):
+            legacy_id = build_context_record_source_id(**identity, idempotency_key=None)
+            legacy = (
+                legacy_id,
+                record_to_semantic_request(
+                    # Ingestion forwarded the automatic key as the request
+                    # key, and the lowering hashes that key into the claims.
+                    dataclasses.replace(
+                        request,
+                        idempotency_key=legacy_id if request.idempotency_key else None,
+                    ),
+                    record_type=record_type,
+                    source_id=legacy_id,
+                    definition=self.definition,
+                ),
+            )
         sem_request = record_to_semantic_request(
             request,
             record_type=record_type,
@@ -285,6 +310,7 @@ class DefaultGraphService:
             workbench=self.record_workbench
             if request.idempotency_key
             else self._mutation_workbench,
+            legacy=legacy,
         )
 
     # --- Graph Surface Lite -------------------------------------------------

@@ -5,7 +5,7 @@ The pipeline suite only exercises a single (N=1) submit→process path. This
 module covers the production reliability path that was previously untested
 end-to-end: debounce/coalescing, idempotent re-submission, windowed flush
 eligibility, and stale-batch reaping (crash/OOM recovery). Deterministic — no
-LLM. Skips when Postgres (or Neo4j, via the shared container) is unavailable.
+LLM. Skips when Postgres is unavailable.
 """
 
 from __future__ import annotations

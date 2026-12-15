@@ -37,6 +37,12 @@ from potpie.runtime.commit_access import (
     commit_access_for,
     current_commit_actor,
 )
+from potpie.runtime._source_scope import (
+    scoped_allowed_repositories,
+    scoped_allowed_source_ids,
+    scoped_source_id,
+    scoped_source_repository,
+)
 from potpie.runtime.request_policy import RemoteRequestPolicy
 from potpie.runtime.resource_manager import PassThroughAuthenticator
 from potpie.runtime.selection import CatalogSelectorResolver
@@ -665,3 +671,69 @@ def test_a_version_two_snapshot_moves_as_data() -> None:
 
     assert RemoteRequestPolicy().apply(export, actor=ALICE) == Success(export)
     assert RemoteRequestPolicy().apply(load, actor=ALICE) == Success(load)
+
+
+def test_scope_names_source_and_allowed_sources_for_its_own_pot_only():
+    scope = AuthorizationScope(
+        actor_id="alice",
+        operation="graph.read",
+        context=ContextIdentity("pot_a"),
+        attributes={
+            "source_repository": "github.com/acme/a",
+            "allowed_repositories": ["https://github.com/Acme/B.git"],
+            "source_id": 7,
+            "allowed_source_ids": [8, 9],
+        },
+    )
+    # No scope, or a scope for another pot, filters nothing.
+    assert scoped_source_repository("pot_a") is None
+    assert scoped_allowed_repositories("pot_a") is None
+    assert scoped_source_id("pot_a") is None
+    assert scoped_allowed_source_ids("pot_a") is None
+    with authorization_scope(scope):
+        assert scoped_source_repository("pot_a") == "github.com/acme/a"
+        assert scoped_allowed_repositories("pot_a") == {"github.com/acme/b"}
+        assert scoped_source_id("pot_a") == 7
+        assert scoped_allowed_source_ids("pot_a") == {8, 9}
+        assert scoped_source_repository("pot_b") is None
+        assert scoped_allowed_repositories("pot_b") is None
+        assert scoped_source_id("pot_b") is None
+        assert scoped_allowed_source_ids("pot_b") is None
+    # An empty list allows nothing; an absent attribute is no answer.
+    with authorization_scope(
+        AuthorizationScope(
+            actor_id="alice",
+            operation="graph.read",
+            context=ContextIdentity("pot_a"),
+            attributes={"allowed_source_ids": []},
+        )
+    ):
+        assert scoped_allowed_source_ids("pot_a") == frozenset()
+        assert scoped_allowed_repositories("pot_a") is None
+
+
+def test_scope_refuses_malformed_sources_rather_than_dropping_them():
+    def scoped(**attributes):
+        return authorization_scope(
+            AuthorizationScope(
+                actor_id="alice",
+                operation="graph.read",
+                context=ContextIdentity("pot_a"),
+                attributes=attributes,
+            )
+        )
+
+    # A write source that is present but malformed refuses the write.
+    for bad in ("7", True, 0, 2**63):
+        with scoped(source_id=bad), pytest.raises(ValueError):
+            scoped_source_id("pot_a")
+    # A malformed allow list fails the read instead of allowing nothing.
+    for bad in (8, "8", [True, 1], [1, True], [2**63], list(range(1, 10_002))):
+        with scoped(allowed_source_ids=bad), pytest.raises(ValueError):
+            scoped_allowed_source_ids("pot_a")
+    for bad in ("github.com/acme/b", ["github.com/acme/b", 7], [""], ["/"]):
+        with scoped(allowed_repositories=bad), pytest.raises(ValueError):
+            scoped_allowed_repositories("pot_a")
+    with scoped(source_id=2**63 - 1, allowed_source_ids=[2**63 - 1]):
+        assert scoped_source_id("pot_a") == 2**63 - 1
+        assert scoped_allowed_source_ids("pot_a") == {2**63 - 1}

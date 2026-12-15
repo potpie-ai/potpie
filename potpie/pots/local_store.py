@@ -6,21 +6,20 @@ process). State lives at ``<home>/pots.json`` where ``<home>`` is
 ``$CONTEXT_ENGINE_HOME`` or ``~/.potpie``.
 
 This is intentionally a flat-file POC. The real control plane is the local
-state DB (SQLite + migrations) per ``cli-flow.md``.
+state DB (SQLite + migrations).
 
     TODO(stage-N): replace with the local state DB + migrations.
 """
 
 from __future__ import annotations
 
-import json
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from potpie.config.local_paths import default_home
-from potpie.config.local_state import local_json_transaction
+from potpie.config.local_state import local_json_transaction, read_local_json
 from potpie_context_engine.core.repository_identity import repo_identity_key
 
 
@@ -40,11 +39,9 @@ class LocalPotStore:
 
     # --- raw state ----------------------------------------------------------
     def _load(self) -> dict[str, Any]:
-        try:
-            with open(self._path, encoding="utf-8") as fh:
-                return json.load(fh)
-        except (FileNotFoundError, json.JSONDecodeError):
-            return _empty_state()
+        # An unreadable catalog raises: reading it as empty would hide every
+        # pot and let the archived-pot guard admit writes.
+        return read_local_json(self._path, default_factory=_empty_state)
 
     # --- pots ---------------------------------------------------------------
     def list_pots(self) -> list[dict[str, Any]]:

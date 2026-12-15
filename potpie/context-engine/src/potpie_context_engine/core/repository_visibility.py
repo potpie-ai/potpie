@@ -1,0 +1,718 @@
+"""Which sources an element came from, and showing only the ones a host allows.
+
+A host that fills a pot from repositories, or other sources, may let a reader
+see only some of them. It names the sources allowed for a request, and the
+read surface leaves out everything else. The engine stores no visibility
+decision: it records, on every node and claim, the sources that contributed
+to it, and applies the host's answer on read.
+
+A source is recorded two ways: as an opaque integer id the host assigns
+(``prov_sources``) and as a normalized repository name (``prov_repositories``).
+When a read filters, an element is shown only when every source it records,
+of both kinds, is allowed: a source nobody allowed, such as one added after
+the host built its answer, hides what it knows. What a write tied to no
+source touched stays visible, and so does what was stored before sources were
+recorded. A read for which the host allows nothing of either kind (``None``
+from both callbacks) is not filtered at all.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import replace
+from typing import Any
+
+from .graph_journal import CommitReceipt, FieldValue, JournalRecord, RecordChange
+from .ports.claim_query import (
+    ClaimQueryFilter,
+    ClaimQueryPort,
+    AllowedSources,
+    entity_properties_many,
+)
+from .reconciliation import MutationBatch
+from .repository_identity import normalize_repo_ref
+
+#: The stored list of contributing repositories, each ``host/owner/repo``.
+REPOSITORIES_PROPERTY = "prov_repositories"
+
+#: The stored list of contributing source ids, as the host assigned them.
+SOURCES_PROPERTY = "prov_sources"
+
+#: Recorded for a write the host ties to no source (a person's own note,
+#: say). What carries it is known outside sources, so it is never hidden.
+#: Upper case, so no normalized repository can equal it.
+NO_REPOSITORY = "NONE"
+
+#: The largest source id: graph stores keep ids as signed 64-bit integers.
+MAX_SOURCE_ID = 2**63 - 1
+
+#: The most source ids, and the most repositories, a host may allow for one read.
+MAX_ALLOWED_SOURCES = 10_000
+
+#: Stands in for a previous value a reader may not see.
+WITHHELD = FieldValue(True, "[redacted]")
+
+_PROVENANCE_PATHS = (
+    ("properties", REPOSITORIES_PROPERTY),
+    ("properties", SOURCES_PROPERTY),
+)
+
+#: What a name kept as JSON text may not hold for graph queries to read it.
+_SPLIT = frozenset(',[]"')
+
+_WRITING: ContextVar[bool] = ContextVar("potpie_repository_write", default=False)
+
+
+def _stored_list(properties: Mapping[str, Any] | None, name: str) -> list:
+    value = (properties or {}).get(name)
+    if isinstance(value, str):
+        # Some backends keep a list property as its JSON text.
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return []
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
+def _unreadable(properties: Mapping[str, Any] | None) -> bool:
+    """Whether an element keeps its sources as text graph queries misread.
+
+    Graph queries read a list kept as JSON text by splitting it, so they read
+    alike only a list of integer ids, or of names with no escape and none of
+    ``,[]"``. Other text leaves the sources unknown, and the element is
+    hidden whenever a read filters.
+    """
+    for name, plain in (
+        (SOURCES_PROPERTY, lambda i: isinstance(i, int) and not isinstance(i, bool)),
+        (REPOSITORIES_PROPERTY, lambda i: isinstance(i, str) and not set(i) & _SPLIT),
+    ):
+        value = (properties or {}).get(name)
+        if not isinstance(value, str):
+            continue
+        try:
+            items = json.loads(value)
+        except ValueError:
+            return True
+        if "\\" in value or not isinstance(items, list) or not all(map(plain, items)):
+            return True
+    return False
+
+
+def repositories_of(properties: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """The repositories stored on one element's properties."""
+    return tuple(
+        item
+        for item in _stored_list(properties, REPOSITORIES_PROPERTY)
+        if isinstance(item, str) and item
+    )
+
+
+def sources_of(properties: Mapping[str, Any] | None) -> tuple[int, ...]:
+    """The source ids stored on one element's properties."""
+    return tuple(
+        item
+        for item in _stored_list(properties, SOURCES_PROPERTY)
+        if isinstance(item, int) and not isinstance(item, bool)
+    )
+
+
+def checked_source_id(value: Any) -> int | None:
+    """A host's source id: ``None`` or a positive integer the stores can hold,
+    else an error."""
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not 0 < value <= MAX_SOURCE_ID
+    ):
+        raise ValueError(
+            f"a source id must be a positive integer up to {MAX_SOURCE_ID}, "
+            f"not {value!r}"
+        )
+    return value
+
+
+def merge_repositories(*groups: Iterable[str | None]) -> list[str]:
+    """Every repository of the groups, normalized, once each, in a stable order."""
+    merged = {
+        normalized
+        for group in groups
+        for item in group
+        if item
+        and (normalized := item if item == NO_REPOSITORY else normalize_repo_ref(item))
+    }
+    return sorted(merged)
+
+
+def record_sources(
+    batch: MutationBatch,
+    *,
+    pot_id: str,
+    repository: Callable[[str], str | None] | None,
+    source_id: Callable[[str], int | None] | None,
+    query: ClaimQueryPort,
+) -> None:
+    """Set each written element's sources: those it has plus this write's.
+
+    Runs inside the preparation's revision-checked read, after claim
+    assertions are resolved, so a concurrent write cannot drop a source.
+    The stored lists always replace whatever the payload carried under the
+    same properties: only the host's callbacks can add to them. A host that
+    names neither callback records nothing.
+    """
+    for item in (*batch.entity_upserts, *batch.edge_upserts):
+        item.properties.pop(REPOSITORIES_PROPERTY, None)
+        item.properties.pop(SOURCES_PROPERTY, None)
+    if repository is None and source_id is None:
+        return
+    name = normalize_repo_ref(repository(pot_id) or "") if repository else None
+    ident = checked_source_id(source_id(pot_id)) if source_id else None
+    entities = entity_properties_many(
+        query,
+        pot_id=pot_id,
+        entity_keys=[item.entity_key for item in batch.entity_upserts],
+    )
+    for item in batch.entity_upserts:
+        item.properties.update(_extended(entities.get(item.entity_key), name, ident))
+    kept = [
+        edge.resolution.record_id
+        for edge in batch.edge_upserts
+        if edge.resolution is not None and edge.resolution.existing
+    ]
+    stored = (
+        {
+            row.record_id: row
+            for row in query.find_claims(
+                ClaimQueryFilter(
+                    pot_id=pot_id,
+                    record_id_in=tuple(kept),
+                    include_invalidated=True,
+                    include_retired=True,
+                )
+            )
+        }
+        if kept
+        else {}
+    )
+    for edge in batch.edge_upserts:
+        row = stored.get(edge.resolution.record_id) if edge.resolution else None
+        edge.properties.update(_extended(row.properties if row else None, name, ident))
+
+
+def _extended(
+    stored: Mapping[str, Any] | None, name: str | None, ident: int | None
+) -> dict[str, list]:
+    """What a stored element already records, plus this write.
+
+    An element stored without either list predates recording, so it counts
+    as known outside any source rather than as known only from this write.
+    A write with neither an id nor a name is tied to no source.
+    """
+    ids = set(sources_of(stored))
+    names = set(repositories_of(stored))
+    if stored and not ids and not names:
+        names.add(NO_REPOSITORY)
+    if ident is not None:
+        ids.add(ident)
+    if name:
+        names.add(name)
+    if ident is None and not name:
+        names.add(NO_REPOSITORY)
+    out: dict[str, list] = {}
+    if ids:
+        out[SOURCES_PROPERTY] = sorted(ids)
+    if names:
+        out[REPOSITORIES_PROPERTY] = merge_repositories(names)
+    return out
+
+
+def is_hidden(
+    properties: Mapping[str, Any] | None, allowed: AllowedSources | None
+) -> bool:
+    """Whether a read that allows only ``allowed`` must leave an element out.
+
+    The one rule for every read: with ``allowed`` set, an element is shown
+    when it is marked known outside sources, or when every source id and
+    every repository it records is allowed. One that records no source at
+    all, stored before sources were recorded, is shown too; one whose
+    sources are kept as text graph queries misread is not. ``None`` filters
+    nothing. Backends that filter in their own query apply the same rule.
+    """
+    if allowed is None:
+        return False
+    if _unreadable(properties):
+        return True
+    names = repositories_of(properties)
+    if NO_REPOSITORY in names:
+        return False
+    return not (
+        all(allowed.allows_id(item) for item in sources_of(properties))
+        and all(allowed.allows_repository(name) for name in names)
+    )
+
+
+def knows_disallowed(
+    properties: Mapping[str, Any] | None, allowed: AllowedSources | None
+) -> bool:
+    """Whether a source the read does not allow may have known an element.
+
+    True when it records such a source, by id or by name, even if it is also
+    marked known outside sources, or keeps its sources as text graph queries
+    misread.
+    """
+    if allowed is None:
+        return False
+    return (
+        _unreadable(properties)
+        or any(not allowed.allows_id(item) for item in sources_of(properties))
+        or any(
+            name != NO_REPOSITORY and not allowed.allows_repository(name)
+            for name in repositories_of(properties)
+        )
+    )
+
+
+def plan_hidden(
+    allowed: AllowedSources | None, source_id: int | None, repository: str | None
+) -> bool:
+    """Whether a plan, and the commit applying it, came from a source not allowed.
+
+    Its source id, when it has one, must be allowed, and so must its
+    repository, when it has one. A plan tied to no source stays visible.
+    """
+    if allowed is None:
+        return False
+    return (source_id is not None and not allowed.allows_id(source_id)) or (
+        repository is not None and not allowed.allows_repository(repository)
+    )
+
+
+def allowed_lookup(
+    repositories: Callable[[str], Collection[str] | None] | None,
+    source_ids: Callable[[str], Collection[int] | None] | None,
+    hidden_repositories: Callable[[str], Collection[str] | None] | None = None,
+) -> Callable[[str], AllowedSources | None] | None:
+    """One lookup over a host's allowed repositories and allowed source ids.
+
+    A read filters when either callback answers something other than
+    ``None``; the kind answered ``None`` then allows nothing. An answer that
+    is not a collection, holds an id that is not a positive integer or a
+    name that is not a repository, or names more than
+    ``MAX_ALLOWED_SOURCES`` of a kind, fails the read rather than show
+    anything.
+    """
+    if repositories is None and source_ids is None and hidden_repositories is None:
+        return None
+
+    def answer(
+        callback: Callable[[str], Collection | None] | None, pot_id: str
+    ) -> list | None:
+        found = callback(pot_id) if callback else None
+        if found is None:
+            return None
+        if isinstance(found, (str, bytes)) or not isinstance(found, Collection):
+            raise ValueError("allowed sources must be a collection, not one value")
+        found = list(found)
+        if len(found) > MAX_ALLOWED_SOURCES:
+            raise ValueError(
+                f"a read may allow at most {MAX_ALLOWED_SOURCES} sources of a kind"
+            )
+        return found
+
+    def repository(item: Any) -> str:
+        name = normalize_repo_ref(item) if isinstance(item, str) else None
+        if not name:
+            raise ValueError(f"an allowed repository must be a name, not {item!r}")
+        return name
+
+    def lookup(pot_id: str) -> AllowedSources | None:
+        ids = answer(source_ids, pot_id)
+        names = answer(repositories, pot_id)
+        hidden = frozenset(
+            repository(item) for item in answer(hidden_repositories, pot_id) or ()
+        )
+        if ids is None and names is None:
+            # No allow list: everything is shown but what was removed.
+            return (
+                AllowedSources(any_source=True, hidden_repositories=hidden)
+                if hidden
+                else None
+            )
+        # Checked before the set is built, which would merge True into 1.
+        for item in ids or ():
+            if checked_source_id(item) is None:
+                raise ValueError("an allowed source id must be a positive integer")
+        return AllowedSources(
+            ids=frozenset(ids or ()),
+            repositories=frozenset(repository(item) for item in names or ()),
+            hidden_repositories=hidden,
+        )
+
+    return lookup
+
+
+@contextmanager
+def writing() -> Iterator[None]:
+    """Run a write: it reads every element, allowed or not.
+
+    A write must see what is stored to extend it rather than duplicate it, so
+    ingestion of a source the reader is not allowed can resume. Its answer
+    carries only the caller's own content.
+    """
+    token = _WRITING.set(True)
+    try:
+        yield
+    finally:
+        _WRITING.reset(token)
+
+
+def allowed_for_read(
+    lookup: Callable[[str], AllowedSources | None] | None, pot_id: str
+) -> AllowedSources | None:
+    """The sources allowed for this read of ``pot_id``, or ``None`` when it
+    filters nothing, as inside a write."""
+    if lookup is None or _WRITING.get():
+        return None
+    return lookup(pot_id)
+
+
+def visible_receipt(
+    receipt: CommitReceipt,
+    *,
+    allowed: AllowedSources | None,
+    query: ClaimQueryPort,
+    planned: bool = False,
+) -> CommitReceipt | None:
+    """A commit without its changes to hidden elements; ``None`` if none is left.
+
+    An element is judged as it is stored now, like every other read, so a
+    commit shows again once its sources are allowed. One that no longer
+    exists is judged by the last state the commit recorded for it, and is
+    left out when the commit recorded none.
+
+    The state a commit produced is judged too, by the sources the element
+    had then: a state hidden by the rule is left out even when an allowed
+    source touched the element later. The journal keeps those sources only
+    where the commit changed them, so where it did not, the element is shown
+    only if every source it records now is allowed.
+    """
+    changes = (*receipt.semantic_changes, *receipt.audit_changes)
+    if allowed is None:
+        return receipt
+    if not changes:
+        # Nothing in it shows, like any commit whose changes are all hidden.
+        return None
+    records = [(c.record_id, c.kind, c.logical_key) for c in changes] + [
+        (c["record_id"], c["kind"], c["logical_key"]) for c in receipt.display_context
+    ]
+    claim_ids = tuple(id_ for id_, kind, _ in records if kind != "entity")
+    # An empty id filter would read every claim of the pot.
+    rows = (
+        query.find_claims(
+            ClaimQueryFilter(
+                pot_id=receipt.pot_id,
+                record_id_in=claim_ids,
+                include_invalidated=True,
+                include_retired=True,
+            )
+        )
+        if claim_ids
+        else []
+    )
+    claims = {row.record_id: row.properties for row in rows}
+    # Commit context shortens keys, so endpoints are found by their claims'
+    # full keys and matched by record id.
+    endpoint_keys = [key for row in rows for key in (row.subject_key, row.object_key)]
+    endpoint_keys += [
+        record.fields[name]
+        for change in changes
+        for record in (change.before_record, change.after_record)
+        if record is not None
+        for name in ("subject_key", "object_key")
+        if isinstance(record.fields.get(name), str)
+    ]
+    entities = entity_properties_many(
+        query,
+        pot_id=receipt.pot_id,
+        entity_keys=[key for _, kind, key in records if kind == "entity"]
+        + endpoint_keys,
+    )
+    entity_keys = {
+        props["record_id"]: key
+        for key, props in entities.items()
+        if props and isinstance(props.get("record_id"), str)
+    }
+    # Each element's sources in the states this commit recorded, and those it
+    # left: what a commit wrote is judged by the state it produced, while an
+    # earlier state only decides whether previous values are withheld.
+    recorded: dict[str, list[Mapping[str, Any]]] = {}
+    produced: dict[str, list[Mapping[str, Any]]] = {}
+    for change in changes:
+        states = recorded.setdefault(change.record_id, [])
+        results = produced.setdefault(change.record_id, [])
+        # A deletion leaves no state, so it is judged by the one it removed.
+        # A patch records only its changed fields, on both sides.
+        deleted = change.after_record is None and change.before_record is not None
+        result_side = "before" if deleted else "after"
+        for side, record in (
+            ("before", change.before_record),
+            ("after", change.after_record),
+        ):
+            if record is not None:
+                state = record.fields.get("properties") or {}
+                states.append(state)
+                if side == result_side:
+                    results.append(state)
+        for side in ("before", "after"):
+            # The source lists this side of a change set, as one state.
+            state = {
+                field.path[1]: getattr(field, side).value
+                for field in change.fields
+                if field.path in _PROVENANCE_PATHS and getattr(field, side).present
+            }
+            if state:
+                states.append(state)
+                if side == result_side:
+                    results.append(state)
+
+    def stored_of(record_id: str, kind: str, logical_key: str, last: Any) -> Any:
+        # A missing entity reads as empty on some backends.
+        stored = (
+            entities.get(logical_key) or None
+            if kind == "entity"
+            else claims.get(record_id)
+        )
+        if stored is None and last is not None:
+            stored = last.fields.get("properties")
+        return stored
+
+    def shown(record_id: str, kind: str, logical_key: str, last: Any) -> bool:
+        stored = stored_of(record_id, kind, logical_key, last)
+        if stored is None:
+            return False
+        if not recorded.get(record_id):
+            return not knows_disallowed(stored, allowed)
+        # A visible commit on an element a source not allowed knew earlier
+        # stays listed; its previous values are withheld below.
+        return not is_hidden(stored, allowed) and not any(
+            is_hidden(state, allowed) for state in produced.get(record_id, ())
+        )
+
+    def change_shown(change: RecordChange) -> bool:
+        last = change.after_record or change.before_record
+        return shown(change.record_id, change.kind, change.logical_key, last)
+
+    semantic = tuple(c for c in receipt.semantic_changes if change_shown(c))
+    audit = tuple(c for c in receipt.audit_changes if change_shown(c))
+    if not semantic and not audit:
+        return None
+    kept = {c.record_id for c in (*semantic, *audit)}
+    contexts = {c["record_id"]: c for c in receipt.display_context}
+    # An endpoint's name and labels are shown only if the endpoint is.
+    kept.update(
+        endpoint
+        for context in receipt.display_context
+        if context["record_id"] in kept
+        for endpoint in context.get("endpoint_record_ids", ())
+        if endpoint in contexts
+        and shown(
+            endpoint,
+            contexts[endpoint]["kind"],
+            entity_keys.get(endpoint, contexts[endpoint]["logical_key"]),
+            None,
+        )
+    )
+    # A previous value came from whoever last wrote it, which the journal
+    # does not record. It is withheld if a source not allowed knew the
+    # element before or after the commit, or knows it now.
+    withheld = {
+        c.record_id
+        for c in (*semantic, *audit)
+        if disallowed_knew(
+            (
+                *recorded.get(c.record_id, ()),
+                stored_of(
+                    c.record_id,
+                    c.kind,
+                    c.logical_key,
+                    c.after_record or c.before_record,
+                ),
+            ),
+            allowed,
+        )
+    }
+    renamed = {
+        c.record_id
+        for c in semantic
+        for field in c.fields
+        if field.path == ("properties", "name")
+    } | {c.record_id for c in semantic if c.action == "create"}
+
+    # A commit that applied no plan (a revert, rollback or repair) writes
+    # values whose source is unknown, often earlier ones it restores; its new
+    # values are withheld the same way. A plan's own values came from it.
+    def withhold(change: RecordChange) -> RecordChange:
+        if change.record_id not in withheld:
+            return change
+        return withhold_values(change, keep_after=planned)
+
+    def context(item: Mapping[str, Any]) -> Mapping[str, Any]:
+        # A name this commit did not write may be an earlier one.
+        if item["record_id"] in withheld and (
+            not planned or item["record_id"] not in renamed
+        ):
+            return {**item, "name": WITHHELD.value}
+        return item
+
+    return replace(
+        receipt,
+        semantic_changes=tuple(
+            only_allowed_sources(withhold(c), allowed) for c in semantic
+        ),
+        audit_changes=tuple(only_allowed_sources(withhold(c), allowed) for c in audit),
+        display_context=tuple(
+            context(c) for c in receipt.display_context if c["record_id"] in kept
+        ),
+    )
+
+
+def disallowed_knew(
+    states: Iterable[Mapping[str, Any] | None], allowed: AllowedSources | None
+) -> bool:
+    """Whether any of an element's recorded states names a source not allowed.
+
+    The one test for withholding values in commits and restore previews.
+    """
+    return any(knows_disallowed(state, allowed) for state in states)
+
+
+def only_allowed_sources(change: RecordChange, allowed: AllowedSources) -> RecordChange:
+    """``change`` with only allowed sources left in the source lists it shows.
+
+    A shown change may record an element known from a source not allowed
+    too; its lists name only the allowed ones.
+    """
+
+    def kept(path: tuple[str, ...], value: Any) -> Any:
+        if not isinstance(value, (list, tuple)):
+            return value
+        if path[-1] == SOURCES_PROPERTY:
+            return [item for item in value if allowed.allows_id(item)]
+        return [
+            item
+            for item in value
+            if item == NO_REPOSITORY or allowed.allows_repository(item)
+        ]
+
+    def record(item: JournalRecord | None) -> JournalRecord | None:
+        properties = item.fields.get("properties") if item else None
+        if not isinstance(properties, Mapping):
+            return item
+        cleaned = {
+            name: kept(("properties", name), value)
+            if ("properties", name) in _PROVENANCE_PATHS
+            else value
+            for name, value in properties.items()
+        }
+        return replace(item, fields={**item.fields, "properties": cleaned})
+
+    return replace(
+        change,
+        fields=tuple(
+            replace(
+                field,
+                before=FieldValue(True, kept(field.path, field.before.value))
+                if field.before.present
+                else field.before,
+                after=FieldValue(True, kept(field.path, field.after.value))
+                if field.after.present
+                else field.after,
+            )
+            if field.path in _PROVENANCE_PATHS
+            else field
+            for field in change.fields
+        ),
+        before_record=record(change.before_record),
+        after_record=record(change.after_record),
+    )
+
+
+def withhold_values(change: RecordChange, *, keep_after: bool) -> RecordChange:
+    """``change`` with its previous values, and new ones unless kept, withheld."""
+    return replace(
+        change,
+        fields=tuple(
+            replace(
+                field,
+                before=WITHHELD if field.before.present else field.before,
+                after=field.after
+                if keep_after or not field.after.present
+                else WITHHELD,
+            )
+            for field in change.fields
+        ),
+        before_record=None,
+        after_record=change.after_record if keep_after else None,
+    )
+
+
+def visible_restore(
+    changes: Iterable[RecordChange],
+    records: Iterable[Any],
+    *,
+    allowed: AllowedSources | None,
+) -> tuple[RecordChange, ...]:
+    """A restore's changes as a reader may see them before it is applied.
+
+    A restore writes values whose source is unknown, so for an element a
+    source not allowed knows, now or in the state restored, both its current
+    and its restored values are withheld. ``records`` are the restore's
+    ``before``/``after`` record pairs.
+    """
+    if allowed is None:
+        return tuple(changes)
+    knew = {
+        (pair.after or pair.before).record_id
+        for pair in records
+        if disallowed_knew(
+            (
+                record.fields.get("properties")
+                for record in (pair.before, pair.after)
+                if record is not None
+            ),
+            allowed,
+        )
+    }
+    return tuple(
+        withhold_values(c, keep_after=False) if c.record_id in knew else c
+        for c in changes
+    )
+
+
+__all__ = [
+    "MAX_ALLOWED_SOURCES",
+    "MAX_SOURCE_ID",
+    "NO_REPOSITORY",
+    "REPOSITORIES_PROPERTY",
+    "SOURCES_PROPERTY",
+    "AllowedSources",
+    "allowed_for_read",
+    "allowed_lookup",
+    "checked_source_id",
+    "disallowed_knew",
+    "is_hidden",
+    "knows_disallowed",
+    "merge_repositories",
+    "plan_hidden",
+    "record_sources",
+    "visible_receipt",
+    "visible_restore",
+    "withhold_values",
+    "repositories_of",
+    "sources_of",
+    "writing",
+]

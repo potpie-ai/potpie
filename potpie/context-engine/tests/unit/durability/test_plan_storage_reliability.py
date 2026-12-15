@@ -2,14 +2,18 @@ from __future__ import annotations
 
 from contextlib import closing
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 import os
+from pathlib import Path
+import random
 import sqlite3
 import stat
 import subprocess
 import sys
 import time
+import uuid
 
 import pytest
 
@@ -19,6 +23,10 @@ from potpie_context_engine.adapters.outbound.graph.backends.in_memory_backend im
 )
 from potpie_context_engine.adapters.outbound.graph.plan_stores.local_sqlite import (
     LocalSqliteGraphPlanStore,
+)
+from potpie_context_engine.core.graph_plans import (
+    GraphMutationApproval,
+    GraphMutationPlanRecord,
 )
 from potpie_context_engine.core.mutation_execution import MutationPersistenceError
 from potpie_context_engine.core.mutation_plan_store import InMemoryGraphPlanStore
@@ -168,6 +176,25 @@ def test_unreadable_store_is_not_absence(tmp_path, monkeypatch):
         store.save(record)
 
 
+def test_plan_reads_are_detached_and_see_writes_by_other_processes(tmp_path):
+    record = _proposal(LocalSqliteGraphPlanStore(tmp_path))
+    store = LocalSqliteGraphPlanStore(tmp_path)
+    assert store.list(pot_id="p", mutation_id=record.mutation_id) == (record,)
+
+    # A caller cannot change what later reads return.
+    store.list(pot_id="p")[0].original_payload["operations"].clear()
+    store.get(pot_id="p", plan_id=record.plan_id).original_payload.clear()
+    assert store.get(pot_id="p", plan_id=record.plan_id) == record
+
+    # A write through the store, and one by another process, are both seen.
+    renamed = replace(record, detail="saved here")
+    store.save(renamed)
+    assert store.get(pot_id="p", plan_id=record.plan_id) == renamed
+    LocalSqliteGraphPlanStore(tmp_path).save(replace(record, detail="elsewhere"))
+    assert store.get(pot_id="p", plan_id=record.plan_id).detail == "elsewhere"
+    assert store.list(pot_id="p")[0].detail == "elsewhere"
+
+
 def test_memory_store_detaches_inputs_outputs_and_cas_state():
     store = InMemoryGraphPlanStore()
     record = _proposal(store)
@@ -286,10 +313,35 @@ def test_json_plan_store_is_imported_once_and_kept_aside(tmp_path):
     assert LocalSqliteGraphPlanStore(tmp_path).list(pot_id="q") == (other_pot,)
 
 
+@pytest.mark.parametrize("release", ["2.0.0", "2.0.1"])
+def test_json_plan_store_from_a_release_is_imported(tmp_path, release):
+    # Written by `potpie graph propose` on that release, which named no schema.
+    fixture = (
+        Path(__file__).parents[2]
+        / "fixtures"
+        / "released_homes"
+        / f"graph_plans-{release}.json"
+    )
+    legacy = json.loads(fixture.read_text())
+    (tmp_path / "graph_plans.json").write_text(fixture.read_text())
+
+    store = LocalSqliteGraphPlanStore(tmp_path)
+    for pot_id, plans in legacy["plans"].items():
+        assert {record.plan_id for record in store.list(pot_id=pot_id)} == set(plans)
+        for plan_id, payload in plans.items():
+            record = store.get(pot_id=pot_id, plan_id=plan_id)
+            assert record is not None
+            assert record.status == payload["status"]
+            assert record.original_payload == payload["original_payload"]
+            assert record.mutation_id == payload["mutation_id"]
+    assert json.loads((tmp_path / "graph_plans.json.migrated").read_text()) == legacy
+
+
 @pytest.mark.parametrize(
     "payload",
     [
         "{",
+        '{"schema_version":"1","plans":{}}',
         "[]",
         "null",
         '{"schema_version":1,"plans":null}',
@@ -424,3 +476,81 @@ def test_emptied_native_store_is_refused(tmp_path):
             pot_id="p", idempotency_key="reserved"
         )
     assert database.read_bytes() == b""
+
+
+def _random_json(rng, depth=0):
+    kinds = ("text", "int", "float", "atom", "list", "object")
+    kind = rng.choice(kinds if depth < 2 else kinds[:4])
+    if kind == "text":
+        return rng.choice(["", "x", "café ☕", " padded "])
+    if kind == "int":
+        return rng.randrange(-3, 4)
+    if kind == "float":
+        return rng.choice([0.5, 1.0, -2.25, 1e20])
+    if kind == "atom":
+        return rng.choice([True, False, None])
+    if kind == "list":
+        return [_random_json(rng, depth + 1) for _ in range(rng.randrange(3))]
+    return {f"k{i}": _random_json(rng, depth + 1) for i in range(rng.randrange(3))}
+
+
+def _random_instant(rng):
+    zone = timezone(timedelta(minutes=rng.choice([0, 330, -480])))
+    start = datetime(2026, 1, 1, tzinfo=zone)
+    return start + timedelta(microseconds=rng.randrange(10**13))
+
+
+@pytest.mark.parametrize("seed", range(25))
+def test_plan_records_survive_the_store_so_compare_and_set_matches(tmp_path, seed):
+    # Every workflow transition swaps a plan only when the stored record equals
+    # the one the workflow holds. A field that comes back different after the
+    # round trip would make each later transition lose.
+    rng = random.Random(seed)
+    store = LocalSqliteGraphPlanStore(tmp_path)
+    workbench = GraphWorkbenchService(backend=InMemoryGraphBackend(), plan_store=store)
+    proposal = workbench.propose(
+        {
+            "operations": [
+                {
+                    "op": "link_entities",
+                    "subgraph": "infra_topology",
+                    "subject": {
+                        "key": "service:a",
+                        "type": "Service",
+                        "properties": {"weight": 1.5, "tags": ["x", "y"]},
+                    },
+                    "predicate": "DEPENDS_ON",
+                    "object": {"key": "service:b", "type": "Service"},
+                    "truth": "source_observation",
+                    "evidence": [{"source_ref": "test:round-trip"}],
+                    "valid_from": _random_instant(rng),
+                }
+            ],
+        },
+        pot_id="p",
+    )
+    held = store.get(pot_id="p", plan_id=proposal.plan_id)
+    for status in ("committing", "error", "committing", "committed"):
+        replacement = replace(
+            held,
+            status=status,
+            approval=GraphMutationApproval(
+                approved_by=rng.choice(["alice", "local:owner"]),
+                approved_at=_random_instant(rng),
+                reason=rng.choice([None, "looks right"]),
+            ),
+            commit_attempt_id=rng.choice([None, uuid.uuid4().hex]),
+            commit_attempt_started_at=rng.choice([None, _random_instant(rng)]),
+            committed_at=rng.choice([None, _random_instant(rng)]),
+            verification_quality_before=rng.choice(
+                [None, {"status": "ok", "extra": _random_json(rng)}]
+            ),
+            current_subgraph_versions={"_global": rng.randrange(5)},
+            final_subgraph_versions=rng.choice([{}, {"_global": rng.randrange(5)}]),
+            warnings=tuple(rng.choice(["w", "x"]) for _ in range(rng.randrange(3))),
+            detail=rng.choice([None, "backend_exception: café"]),
+        )
+        assert GraphMutationPlanRecord.from_dict(replacement.to_dict()) == replacement
+        assert store.compare_and_set(expected=held, replacement=replacement)
+        held = replacement
+    assert store.get(pot_id="p", plan_id=proposal.plan_id) == held

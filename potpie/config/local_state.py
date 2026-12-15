@@ -41,7 +41,7 @@ def local_json_transaction(
         with lock_path.open("a+b") as lock_file:
             _acquire_process_lock(lock_file)
             try:
-                state = _load_json(resolved, default_factory=default_factory)
+                state = read_local_json(resolved, default_factory=default_factory)
                 yield state
                 _atomic_write_json(resolved, state)
             finally:
@@ -53,14 +53,38 @@ def _thread_lock(path: Path) -> threading.RLock:
         return _PATH_LOCKS.setdefault(path, threading.RLock())
 
 
-def _load_json(
+class LocalStateUnreadableError(RuntimeError):
+    """A local state file exists but does not read as one JSON object.
+
+    Only a missing file reads as empty state. Anything else stops the caller,
+    so no write ever replaces state it could not read.
+    """
+
+    def __init__(self, path: Path, reason: str) -> None:
+        super().__init__(
+            f"Potpie could not read {path} ({reason}). The file was left "
+            "unchanged; repair it or move it aside, then retry."
+        )
+        self.path = path
+
+
+def read_local_json(
     path: Path, *, default_factory: Callable[[], dict[str, Any]]
 ) -> dict[str, Any]:
+    """Load one JSON object; a missing file is the default, anything else raises."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return default_factory()
-    return data if isinstance(data, dict) else default_factory()
+    except (OSError, UnicodeError) as exc:
+        raise LocalStateUnreadableError(path, str(exc)) from exc
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise LocalStateUnreadableError(path, f"invalid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise LocalStateUnreadableError(path, "the top level is not a JSON object")
+    return data
 
 
 def _atomic_write_json(path: Path, state: dict[str, Any]) -> None:
@@ -106,4 +130,8 @@ def _release_process_lock(lock_file: Any) -> None:
         _msvcrt.locking(lock_file.fileno(), _msvcrt.LK_UNLCK, 1)
 
 
-__all__ = ["local_json_transaction"]
+__all__ = [
+    "LocalStateUnreadableError",
+    "local_json_transaction",
+    "read_local_json",
+]

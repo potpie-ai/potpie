@@ -101,6 +101,11 @@ class GraphHistoryResult:
     detail: str | None = None
     recommended_next_action: str | None = None
     subgraph_versions: Mapping[str, int] = field(default_factory=dict)
+    #: Set when the plan scan stopped before older plans: pass it as
+    #: ``until``, and ``next_until_plan_id`` as ``until_plan_id``, to continue
+    #: after the last plan read. ``until`` alone lists plans at that time again.
+    next_until: datetime | None = None
+    next_until_plan_id: str | None = None
     graph_contract_version: str = GRAPH_WORKBENCH_CONTRACT_VERSION
     ontology_version: str = GRAPH_WORKBENCH_ONTOLOGY_VERSION
 
@@ -121,6 +126,10 @@ class GraphHistoryResult:
             out["detail"] = self.detail
         if self.recommended_next_action:
             out["recommended_next_action"] = self.recommended_next_action
+        if self.next_until:
+            out["next_until"] = self.next_until.isoformat()
+        if self.next_until_plan_id:
+            out["next_until_plan_id"] = self.next_until_plan_id
         return out
 
 
