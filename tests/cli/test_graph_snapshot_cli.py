@@ -487,6 +487,31 @@ def test_overwrite_keeps_a_file_that_appears_while_the_export_is_staged(
     assert sorted(p.name for p in tmp_path.iterdir()) == ["backup"]
 
 
+def test_overwrite_puts_the_old_export_back_when_the_recheck_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from potpie.cli import snapshot_io
+
+    folder = tmp_path / "backup"
+    write_snapshot(str(folder), _payload())
+    check = snapshot_io._folder_replace_refusal
+    calls = []
+
+    def fail_on_the_recheck(path: Path) -> str | None:
+        calls.append(path)
+        if len(calls) > 1:
+            raise OSError("listing failed")
+        return check(path)
+
+    monkeypatch.setattr(snapshot_io, "_folder_replace_refusal", fail_on_the_recheck)
+
+    with pytest.raises(OSError, match="listing failed"):
+        write_snapshot(str(folder), _payload(), overwrite=True)
+
+    assert (folder / "manifest.json").is_file()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["backup"]
+
+
 def test_write_snapshot_refuses_the_filesystem_root() -> None:
     with pytest.raises(ValueError, match="refusing to replace"):
         write_snapshot("/", _payload(), overwrite=True)
