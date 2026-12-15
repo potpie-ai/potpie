@@ -40,7 +40,7 @@ from potpie_context_engine.adapters.outbound.graph.apply_plan import _build_prov
 from potpie_context_engine.adapters.outbound.graph.cypher import (
     _LABEL_RE,
     _clean_entity_text,
-    _coerce_props_for_neo4j,
+    _coerce_props,
     coherent_entity_labels,
     compact_entity_summary,
 )
@@ -175,7 +175,7 @@ def _entity_groups(plan, *, pot_id, provenance, definition):
             shape = None
             row = {
                 "key": item.entity_key,
-                "props": _coerce_props_for_neo4j({**item.properties, **prov}),
+                "props": _coerce_props({**item.properties, **prov}),
             }
         else:
             labels = coherent_entity_labels(
@@ -202,7 +202,7 @@ def _entity_groups(plan, *, pot_id, provenance, definition):
             description = _clean_entity_text(raw.pop("description", None)) or summary
             row = {
                 "key": item.entity_key,
-                "props": _coerce_props_for_neo4j(raw),
+                "props": _coerce_props(raw),
                 "name": authored_name,
                 "summary": summary,
                 "description": description,

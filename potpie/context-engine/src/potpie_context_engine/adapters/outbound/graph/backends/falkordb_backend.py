@@ -1,7 +1,7 @@
 """FalkorDB ``GraphBackend`` profile.
 
 This backend wraps the existing FalkorDB reader/writer adapters behind the same
-capability bundle used by Neo4j. Application services see only
+capability bundle as the other backends. Application services see only
 ``GraphBackend``; Falkor-specific graph handles, Lite/server mode, and Cypher
 shim details stay in outbound adapters.
 """

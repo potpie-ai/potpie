@@ -20,6 +20,7 @@ import pytest
 from typer.testing import CliRunner
 
 from potpie.cli.commands import _common, resource
+from potpie.cli.commands._common import EXIT_DEGRADED
 from potpie.runtime import (
     PROTOCOL_VERSION,
     ContextSelector,
@@ -485,10 +486,56 @@ def test_import_says_so_when_no_graph_is_wired(tmp_path):
 
     result = _run(["import", str(_import_dir(tmp_path / "in")), "--doc", DOC])
 
+    assert result.exit_code == EXIT_DEGRADED, result.stdout
     payload = json.loads(result.stdout)
+    assert payload["ok"] is False
     assert payload["graph"]["written"] is False
     assert payload["graph"]["status"] == "skipped"
     assert any("search cannot find it" in w for w in payload["warnings"])
+
+
+class _FailingIndex:
+    def capabilities(self):
+        return SimpleNamespace(profile="sqlite_fts")
+
+    def index_document(self, **_kwargs):
+        raise RuntimeError("disk full")
+
+
+class _DisabledIndex(_FailingIndex):
+    def capabilities(self):
+        return SimpleNamespace(profile="none")
+
+    def index_document(self, *, manifest, **_kwargs):
+        return IndexReport(doc=manifest.doc, profile="none", detail="index is off")
+
+
+def test_import_is_degraded_when_the_configured_index_fails(tmp_path):
+    """A failed index write leaves the text unsearchable, so ``ok`` cannot be
+    true and a script must see a non-zero exit."""
+    host = _host()
+    host.resources.index = _FailingIndex()
+
+    result = _run(["import", str(_import_dir(tmp_path / "in")), "--doc", DOC])
+
+    assert result.exit_code == EXIT_DEGRADED, result.stdout
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is False
+    assert payload["graph"]["written"] is True
+    assert payload["index"]["indexed"] is False
+    assert "disk full" in payload["index"]["detail"]
+
+
+def test_import_with_the_index_switched_off_still_succeeds(tmp_path):
+    host = _host()
+    host.resources.index = _DisabledIndex()
+
+    result = _run(["import", str(_import_dir(tmp_path / "in")), "--doc", DOC])
+
+    assert result.exit_code == 0, result.stdout
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is True
+    assert payload["index"]["indexed"] is False
 
 
 def test_import_reports_written_false_when_claims_do_not_read_back(tmp_path):
