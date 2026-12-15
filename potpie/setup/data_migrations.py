@@ -37,7 +37,7 @@ from potpie_context_engine.core.lifecycle import DONE, FAILED, SKIPPED, StepResu
 logger = logging.getLogger(__name__)
 
 FORMAT_FILE = "format.json"
-CURRENT_FORMAT = 2
+CURRENT_FORMAT = 3
 _BACKUPS = "backups"
 _KEEP_BACKUPS = 2
 _LOCK_WAIT_S = 120.0
@@ -119,8 +119,22 @@ def _falkordb_record_ids(home: Path) -> str:
     )
 
 
+def _embedded_record_ids(home: Path) -> str:
+    """``embedded`` records from releases up to 2.0.1 have no id at all."""
+    from potpie_context_engine.adapters.outbound.graph.embedded_record_ids import (
+        backfill_embedded_record_ids,
+    )
+
+    path = home / "graph.json"
+    if not path.exists():
+        return "no embedded graph"
+    entities, claims = backfill_embedded_record_ids(path)
+    return f"gave {entities} embedded entities and {claims} claims a record_id"
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(2, "0002-falkordb-record-ids", _falkordb_record_ids),
+    Migration(3, "0003-embedded-record-ids", _embedded_record_ids),
 )
 
 
