@@ -1,6 +1,6 @@
 """FalkorDB implementation of :class:`ClaimQueryPort`.
 
-Parity with :class:`Neo4jClaimQueryStore`: same canonical ``:RELATES_TO``
+Parity with :class:`InMemoryClaimQueryStore`: same canonical ``:RELATES_TO``
 claim shape, filters and ``ClaimRow`` output. The adapter shares its scan query,
 row decoding and hydrated predicates with the other native readers. Temporal
 comparisons use parsed instants before ranking and limiting, so legacy ISO
