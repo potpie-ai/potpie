@@ -426,7 +426,9 @@ class ServiceEngineOperations:
             lambda: self._services.graph.read(
                 GraphReadRequest(
                     pot_id=context.value,
-                    subgraph=_required_value(request.subgraph, "subgraph"),
+                    # The service resolves the subgraph from a qualified view
+                    # (``knowledge.document_context``) and rejects a conflict.
+                    subgraph=request.subgraph or "",
                     view=_required_value(request.view, "view"),
                     query=request.query,
                     scope=request.scope,
@@ -454,7 +456,9 @@ class ServiceEngineOperations:
             lambda: self._services.graph.search_entities(
                 GraphEntitySearchRequest(
                     pot_id=context.value,
-                    query=_required_value(request.query, "query"),
+                    # An empty query is a filter-only search, as in the
+                    # service; the CLI requires one before it gets here.
+                    query=request.query or "",
                     type=request.type,
                     predicate=request.predicate,
                     subgraph=request.subgraph,
