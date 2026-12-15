@@ -294,15 +294,27 @@ def test_a_retry_in_the_same_second_gets_its_own_backup(tmp_path, monkeypatch):
     assert len(list((home / "backups").iterdir())) == 2
 
 
-@pytest.mark.parametrize("target", ["elsewhere/format.json", ".potpie/data/x.sock"])
+@pytest.mark.parametrize(
+    ("target", "via"),
+    [
+        ("elsewhere/format.json", None),
+        (".potpie/data/x.sock", None),
+        # A covered target reached through a link the backup skips.
+        (".potpie/data/format.json", ".potpie/data/x.sock"),
+    ],
+)
 def test_a_format_file_linked_where_the_backup_misses_is_refused(
-    tmp_path, monkeypatch, target
+    tmp_path, monkeypatch, target, via
 ):
     home = _old_home(tmp_path)
     real = tmp_path / target
     real.parent.mkdir(parents=True)
     real.write_text(json.dumps({"format": 1}))
-    (home / "format.json").symlink_to(real)
+    link = real
+    if via:
+        link = tmp_path / via
+        link.symlink_to(real)
+    (home / "format.json").symlink_to(link)
     applied = []
     monkeypatch.setattr(
         data_migrations,

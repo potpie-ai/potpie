@@ -348,13 +348,22 @@ def _stateful(home: Path) -> list[Path]:
 
 
 def _backed_up(home: Path, path: Path) -> bool:
-    """Does the backup hold ``path``, following symlinks, which it copies as links?"""
-    real = path.resolve()
-    if real == home or not real.is_relative_to(home):
-        return False
-    parts = real.relative_to(home).parts
-    # Match _copy: the top-level filter, and the socket files skipped at any depth.
-    return _is_stateful(parts[0]) and not any(p.endswith(".sock") for p in parts)
+    """Does the backup hold ``path`` and every link on the way to its data?
+
+    The backup copies links as links, so each hop must sit where it copies.
+    """
+    for _ in range(40):  # the OS's own limit on a chain of links
+        where = path.parent.resolve() / path.name
+        if where == home or not where.is_relative_to(home):
+            return False
+        parts = where.relative_to(home).parts
+        # Match _copy: the top-level filter, and sockets skipped at any depth.
+        if not _is_stateful(parts[0]) or any(p.endswith(".sock") for p in parts):
+            return False
+        if not where.is_symlink():
+            return True
+        path = where.parent / where.readlink()
+    return False
 
 
 def _size(path: Path) -> int:
