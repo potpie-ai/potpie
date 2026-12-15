@@ -344,12 +344,9 @@ def _consented_telemetry() -> tuple[Any, Any] | None:
     from potpie.runtime.settings import load_runtime_settings
 
     runtime = load_runtime_settings()
-    crash_reports = runtime.sentry_dsn is not None and runtime.sentry_enabled
-    analytics = (
-        runtime.posthog_api_key is not None and runtime.product_analytics_enabled
-    )
-    if runtime.telemetry_disabled or not (crash_reports or analytics):
-        # No sink can be enabled, whatever the user's preference says.
+    if not (runtime.crash_reports_on or runtime.product_analytics_on):
+        # No sink can be enabled, whatever the user's preference says. The
+        # preference is not read, which saves loading what reads it.
         return None
 
     from potpie.cli.telemetry import settings

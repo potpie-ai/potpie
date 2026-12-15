@@ -562,9 +562,9 @@ def get_engine_client(explicit_pot: str | None = None, *, runtime: Any | None = 
             _state["engine_daemon_key"] = key
             # This process loaded the catalog and the daemon accepted it. If
             # the fast path wanted a snapshot and had none, record one now.
-            snapshot = sys.modules.get("potpie.runtime.catalog_snapshot")
-            if snapshot is not None:
-                snapshot.store_if_requested(home)
+            from potpie.runtime import catalog_snapshot
+
+            catalog_snapshot.store_if_requested(home)
         return client
 
     # Only a process that serves the engine itself needs the local engine; a
