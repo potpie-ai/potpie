@@ -457,3 +457,27 @@ def test_a_server_a_process_is_still_using_is_refused(tmp_path):
         client.select_graph("g").query("RETURN 1")  # still serving
     finally:
         client.connection.shutdown(save=False, now=True, force=True)
+
+
+def test_a_refused_upgrade_leaves_an_orphaned_server_running(tmp_path, monkeypatch):
+    pytest.importorskip("redislite")
+    import subprocess
+    import sys
+
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    home = _old_home(tmp_path)
+    graph = tmp_path / "elsewhere" / "falkordb.db"
+    graph.parent.mkdir()
+    subprocess.run([sys.executable, "-c", _LEAK_SERVER, str(graph)], check=True)
+    before = sorted(p.name for p in graph.parent.iterdir())
+    monkeypatch.setenv("CONTEXT_ENGINE_FALKORDB_LITE_PATH", str(graph))
+
+    try:
+        with pytest.raises(DataMigrationError, match="does not cover"):
+            migrate_home(home)
+        assert falkordb_writer.embedded_server_is_running(str(graph))
+        assert sorted(p.name for p in graph.parent.iterdir()) == before
+        assert not (home / "backups").exists()
+    finally:
+        falkordb_writer.stop_orphaned_embedded_server(str(graph))

@@ -134,7 +134,9 @@ def _falkordb_graph_is_backed_up(home: Path) -> None:
     """Refuse, before the backup, a graph file a rollback could not put back."""
     path = _lite_path(home)
     aof = path.parent / "appendonlydir"
-    for file in (path, aof, *(aof.iterdir() if aof.is_dir() else ())):
+    # A live server's settings file stands for data it has not saved yet.
+    settings = path.with_name(path.name + ".settings")
+    for file in (path, settings, aof, *(aof.iterdir() if aof.is_dir() else ())):
         if (file.exists() or file.is_symlink()) and not _backed_up(home, file):
             raise DataMigrationError(
                 f"the FalkorDB graph file {file} is stored at {file.resolve()}, "
@@ -196,7 +198,6 @@ def migrate_home(home: Path | None = None) -> MigrationReport:
                 _write_format(home, current, applied=None)
             return MigrationReport(current, current)
         _refuse_if_daemon_holds(home)
-        _refuse_if_graph_server_runs(home)
         marker = home / FORMAT_FILE
         if marker.is_symlink():
             # Each step records its format through the link, but a rollback
@@ -208,6 +209,9 @@ def migrate_home(home: Path | None = None) -> MigrationReport:
             )
         for migration in pending:
             migration.check(home)
+        # Last: it may stop and save an orphaned server, which a refusal
+        # above must not have done.
+        _refuse_if_graph_server_runs(home)
         backup = _back_up(home, f"f{current}-to-f{CURRENT_FORMAT}")
         applied: list[str] = []
         for migration in pending:
