@@ -108,6 +108,7 @@ from .mutation_state import (
 from .mutation_execution import MutationPersistenceError
 from .mutation_execution import request_fingerprint as _request_fingerprint  # noqa: F401
 from .mutation_verification import _verify_ingestion_commit as _verify_prepared_commit
+from .mutation_verification import inconclusive_verification
 
 
 def _verify_ingestion_commit(backend, *, pot_id, record, before_quality, definition):
@@ -252,13 +253,35 @@ class GraphWorkbenchService(GraphCommitSurface):
             quality_snapshot=_verification_quality_snapshot,
         )
 
+    def _plan_hidden(self, plan_id: str, pot_id: str) -> bool:
+        """Whether this read may not see the plan: from a source it does not allow."""
+        allowed = allowed_for_read(self.allowed_sources, pot_id)
+        if allowed is None:
+            return False
+        record = self.plan_store.get(pot_id=pot_id, plan_id=plan_id)
+        return record is not None and plan_hidden(
+            allowed, record.source_id, record.source_repository, record.note_author
+        )
+
     def commit_status(self, plan_id: str, *, pot_id: str) -> GraphMutationCommitResult:
+        if self._plan_hidden(plan_id, pot_id):
+            # Answered as for a plan that does not exist.
+            return GraphMutationCommitResult(
+                ok=False, plan_id=plan_id, pot_id=pot_id, risk="low", status="not_found"
+            )
         return mutation_commit_status(self, plan_id, pot_id=pot_id)
 
     def verify_commit(
         self, plan_id: str, *, pot_id: str
     ) -> GraphIngestionVerificationResult:
         """Verify a committed plan without applying its mutations again."""
+        if self._plan_hidden(plan_id, pot_id):
+            return inconclusive_verification(
+                plan_id=plan_id,
+                pot_id=pot_id,
+                status="not_committed",
+                detail="No authoritative execution receipt was found for this plan.",
+            )
         return verify_committed_mutation(
             self,
             plan_id,
@@ -320,7 +343,12 @@ class GraphWorkbenchService(GraphCommitSurface):
                 record
                 for record in found
                 if _record_matches_history_filter(record, request)
-                and not plan_hidden(allowed, record.source_id, record.source_repository)
+                and not plan_hidden(
+                    allowed,
+                    record.source_id,
+                    record.source_repository,
+                    record.note_author,
+                )
             )
             # Hidden plans do not count toward the limit: read further back,
             # up to a bound past which the page comes back short.
@@ -333,10 +361,13 @@ class GraphWorkbenchService(GraphCommitSurface):
                 break
             fetch = min(fetch * 4, _MAX_HISTORY_PLAN_SCAN)
         # A short page that stopped at the bound may have more plans behind it:
-        # continue from the last plan read, past others that share its time.
+        # continue from the last plan it shows, past others that share its
+        # time. A plan it hides never names the cursor, so its id and time stay
+        # unseen; a scan that showed nothing ends the history for this reader.
         last = (
-            found[-1]
+            records[-1]
             if allowed is not None
+            and records
             and len(records) < request.limit
             and len(found) >= fetch
             else None

@@ -128,6 +128,8 @@ def test_the_in_query_rule_matches_the_shared_one(graph):
             repositories=frozenset({"a/b/c"}),
             require_source_ids=True,
         ),
+        # Notes their authors' own: only u1's, and nothing without an author.
+        AllowedSources(ids=frozenset({1, 2}), viewer="u1"),
     ]
     cases = [
         {},
@@ -196,6 +198,12 @@ def test_the_in_query_rule_matches_the_shared_one(graph):
     assert [
         index for index, props in enumerate(cases) if not is_hidden(props, readers[3])
     ] == [0, 9, 14, 15, 28]
+    # With notes their authors' own, u1 sees its own note (28) and the imports
+    # every source of which is allowed (1); records with no verified author
+    # (0, 9, 14, 15) show to no one.
+    assert [
+        index for index, props in enumerate(cases) if not is_hidden(props, readers[7])
+    ] == [1, 28]
     # Naming sources by id hides the untagged imports among those (3, 10, 16, 30).
     assert [
         index for index, props in enumerate(cases) if not is_hidden(props, readers[6])

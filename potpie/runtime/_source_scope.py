@@ -90,6 +90,24 @@ def scoped_note_author(pot_id: str) -> NoteAuthor | None:
     )
 
 
+def scoped_viewer(pot_id: str) -> str | None:
+    """Who is reading ``pot_id``, when notes are their authors' own.
+
+    The ``viewer`` callback for an embedding host's graph runtime, read from
+    the scope's ``viewer`` attribute; absent, notes are shown as before.
+    """
+
+    scope = _SCOPE.get()
+    if scope is None or scope.context.value != pot_id:
+        return None
+    viewer = scope.attributes.get("viewer")
+    if viewer is None:
+        return None
+    if not isinstance(viewer, str) or not viewer:
+        raise ValueError("the scope's viewer must be an actor id")
+    return viewer
+
+
 def scoped_allowed_source_ids(pot_id: str) -> frozenset[int] | None:
     """The source ids the running operation's scope may read in ``pot_id``.
 

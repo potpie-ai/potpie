@@ -343,9 +343,13 @@ def visible_cypher(element: str) -> str:
         _unreadable_cypher(f"{element}.{name}", ids=name == "prov_sources")
         for name in ("prov_sources", "prov_repositories")
     )
+    authors = _stored_list_cypher(f"{element}.prov_authors", ids=False)
     return (
-        f"(NOT ({unreadable}) AND ((size({ids}) = 0 AND size({names}) = 0)"
-        f" OR (NOT ($require_ids AND size({ids}) = 0)"
+        f"(NOT ({unreadable}) AND ((size({ids}) = 0 AND size({names}) = 0"
+        f" AND ($viewer IS NULL OR ($viewer IN {authors}"
+        f" AND NOT '{NO_REPOSITORY}' IN {stored_names})))"
+        f" OR ((size({ids}) > 0 OR size({names}) > 0)"
+        f" AND NOT ($require_ids AND size({ids}) = 0)"
         f" AND all(prov_id IN {ids} WHERE $any_source OR prov_id IN $allowed_ids)"
         f" AND all(prov_repo IN {names} WHERE NOT prov_repo IN $hidden_repos"
         f" AND ($any_source OR prov_repo IN $allowed_repos)))))"
@@ -359,6 +363,7 @@ def allowed_params(allowed: AllowedSources) -> dict[str, object]:
         "any_source": allowed.any_source,
         "hidden_repos": sorted(allowed.hidden_repositories),
         "require_ids": allowed.require_source_ids,
+        "viewer": allowed.viewer,
     }
 
 

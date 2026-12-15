@@ -154,7 +154,7 @@ class GraphCommitService:
             for plan in found:
                 if plan.mutation_id:
                     sources.setdefault(plan.mutation_id, set()).add(
-                        (plan.source_id, plan.source_repository)
+                        (plan.source_id, plan.source_repository, plan.note_author)
                     )
 
         def redact(receipt: CommitReceipt) -> CommitReceipt | None:

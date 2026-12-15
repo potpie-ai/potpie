@@ -86,6 +86,10 @@ class AllowedSources:
     #: The host names sources by id: what records a repository but no source
     #: id is an untagged import, hidden until it is written again with one.
     require_source_ids: bool = False
+    #: Who is reading, when notes are their authors' own: a note, or a plan
+    #: tied to no source, is shown only to an author it records, and one
+    #: with no verified author to no one.
+    viewer: str | None = None
 
     def allows_id(self, source_id: int) -> bool:
         return self.any_source or source_id in self.ids
