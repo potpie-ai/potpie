@@ -8,8 +8,8 @@ import json
 
 import pytest
 
-from potpie import data_migrations
-from potpie.data_migrations import (
+from potpie.setup import data_migrations
+from potpie.setup.data_migrations import (
     CURRENT_FORMAT,
     DataMigrationError,
     Migration,

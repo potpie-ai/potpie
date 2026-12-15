@@ -12,7 +12,7 @@ from pathlib import Path
 import uvicorn
 
 from potpie import build_info
-from potpie.data_migrations import DataMigrationError, migrate_home
+from potpie.setup.data_migrations import DataMigrationError, migrate_home
 from potpie.daemon.discovery import (
     remove_daemon_runtime_records,
     write_daemon_credential,

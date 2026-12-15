@@ -2,7 +2,7 @@
 
 The local profile keeps control-plane state as flat JSON (see
 ``local_pot_store.py``), so there is no relational store to provision: the step
-reports ``skipped``. Data migrations live in ``potpie.data_migrations``.
+reports ``skipped``. Data migrations live in ``potpie.setup.data_migrations``.
 """
 
 from __future__ import annotations

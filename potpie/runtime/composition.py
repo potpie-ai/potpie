@@ -49,7 +49,7 @@ from potpie_context_engine.adapters.outbound.ledger.cursor_store import (
 from potpie_context_engine.adapters.outbound.ledger.managed_client import (
     ManagedEventLedgerClient,
 )
-from potpie.data_migrations import HomeMigrator
+from potpie.setup.data_migrations import HomeMigrator
 from potpie.setup.flat_file_state import FlatFileStateStore
 from potpie.pots.local_store import LocalPotStore
 from potpie_context_engine.adapters.outbound.session.injection_ledger import (
