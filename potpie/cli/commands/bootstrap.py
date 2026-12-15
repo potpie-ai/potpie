@@ -849,7 +849,11 @@ def _require_backend_profile(value: str) -> str:
         KNOWN_PROFILES,
     )
 
-    normalized = value.strip().lower()
+    # The registry's own spelling rules (``build_backend``), so every name it
+    # accepts is accepted here and saved in its canonical form.
+    normalized = value.strip().lower().replace("-", "_")
+    if normalized == "falkordblite":
+        normalized = "falkordb_lite"
     if normalized not in KNOWN_PROFILES:
         fail(
             code="validation_error",

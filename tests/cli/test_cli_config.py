@@ -503,10 +503,15 @@ def test_a_saved_backend_typo_is_refused_and_still_repairable(
 
     refused = runner.invoke(cli_main.app, ["config", "set", "backend", "falkordb_x"])
     repaired = runner.invoke(cli_main.app, ["config", "set", "backend", " Embedded "])
+    saved = LocalConfigService(home=tmp_path).get("backend")
+    alias = runner.invoke(cli_main.app, ["config", "set", "backend", "FalkorDB-Lite"])
 
     assert refused.exit_code == 1
     assert repaired.exit_code == 0, repaired.output
-    assert LocalConfigService(home=tmp_path).get("backend") == "embedded"
+    assert saved == "embedded"
+    # Aliases the backend registry accepts are saved in canonical form.
+    assert alias.exit_code == 0, alias.output
+    assert LocalConfigService(home=tmp_path).get("backend") == "falkordb_lite"
 
 
 def test_config_set_accepts_every_known_key(
