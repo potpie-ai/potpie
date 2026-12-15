@@ -62,6 +62,8 @@ class _Host:
         self.hidden: list[str] | None = None
         # Who wrote a note: a write tied to no source.
         self.author: NoteAuthor | None = None
+        # Who reads, when notes are their authors' own.
+        self.viewer: str | None = None
         self.stores = stores = (
             build_test_backend(),
             plan_store or InMemoryGraphPlanStore(),
@@ -75,6 +77,7 @@ class _Host:
             allowed_source_ids=lambda pot_id: self.allowed_ids,
             hidden_repositories=lambda pot_id: self.hidden,
             note_author=lambda pot_id: self.author,
+            viewer=lambda pot_id: self.viewer,
             commit_mirror=commit_mirror,
             commit_authorize=_allow,
         )
@@ -249,6 +252,47 @@ def test_each_kind_of_provenance_survives_storage_and_retrieval():
         host.author = bad
         with pytest.raises(ValueError):
             host.write(None, "service:c")
+
+
+def test_notes_their_authors_own_show_only_to_them_in_graph_and_history():
+    host = _Host()
+    host.write(None, "service:old", runtime=host.before, subject="service:x")
+    host.author = NoteAuthor("alice")
+    host.write(None, "service:alices", subject="service:x")
+    host.author = NoteAuthor("bob")
+    host.write(None, "service:bobs", subject="service:y")
+    host.author = None
+    host.write(None, "service:imported", source_id=5, subject="service:z")
+    plans = {
+        plan.note_author or plan.source_id or "legacy": plan.plan_id
+        for plan in host.runtime.plan_store.list(pot_id=POT)
+    }
+
+    def history(viewer):
+        host.viewer = viewer
+        return {
+            entry.id
+            for entry in host.runtime.history(pot_id=POT, include_claims=False).entries
+        }
+
+    everyone = {"service:old", "service:alices", "service:bobs", "service:imported"}
+    # Off (no viewer), every note shows as before.
+    assert host.seen(ids=[5])[0] == everyone
+    # On, a note shows to its verified author alone; one stored before authors
+    # were recorded shows to no one. Imports are judged by their sources.
+    host.viewer = "alice"
+    assert host.seen(ids=[5])[0] == {"service:alices", "service:imported"}
+    host.viewer = "carol"
+    assert host.seen(ids=[5])[0] == {"service:imported"}
+    assert history("alice") == {plans["alice"], plans[5]}
+    assert history("bob") == {plans["bob"], plans[5]}
+    # Another author's plan answers as one that does not exist.
+    host.viewer = "alice"
+    assert host.runtime.commit_status(plans["bob"], pot_id=POT).status == "not_found"
+    assert (
+        host.runtime.verify_commit(plans["bob"], pot_id=POT).status == "not_committed"
+    )
+    assert host.runtime.commit_status(plans["alice"], pot_id=POT).status != "not_found"
 
 
 def test_a_repository_removed_from_the_pot_is_hidden_until_it_is_added_back():
@@ -954,49 +998,8 @@ def test_plan_history_counts_and_scopes_only_visible_plans():
     assert scoped.entries == ()
 
 
-def test_plan_history_says_when_its_scan_stops_and_where_to_continue():
-    host = _Host()
-    host.write(REPO_B, "service:b")
-    visible = host.runtime.plan_store.list(pot_id=POT)[0]
-    host.allowed = [REPO_B]
-
-    def hide_newer(start: int, stop: int) -> None:
-        for n in range(start, stop):
-            host.runtime.plan_store.save(
-                replace(
-                    visible,
-                    plan_id=f"mutation-plan:hidden-{n}",
-                    mutation_id=f"hidden-{n}",
-                    source_repository=REPO_A,
-                    created_at=visible.created_at + timedelta(milliseconds=n + 1),
-                )
-            )
-
-    def history(**filters):
-        return host.runtime.history(
-            pot_id=POT, limit=1, include_claims=False, **filters
-        )
-
-    # The visible plan is the last the scan reads.
-    hide_newer(0, 999)
-    last = history()
-    # One more hidden plan moves it past the scan.
-    hide_newer(999, 1000)
-    stopped = history()
-    resumed = history(
-        until=stopped.next_until, until_plan_id=stopped.next_until_plan_id
-    )
-
-    assert [entry.plan_id for entry in last.entries] == [visible.plan_id]
-    assert last.next_until is None and last.warnings == ()
-    assert stopped.entries == () and stopped.next_until is not None
-    assert stopped.warnings and "no graph history matched" not in str(stopped.to_dict())
-    assert stopped.to_dict()["next_until"] == stopped.next_until.isoformat()
-    assert [entry.plan_id for entry in resumed.entries] == [visible.plan_id]
-
-
 @pytest.mark.parametrize("store", ["memory", "sqlite"])
-def test_plan_history_continues_past_hidden_plans_that_share_a_time(tmp_path, store):
+def test_plan_history_never_names_a_hidden_plan_to_continue_from(tmp_path, store):
     plans = (
         LocalSqliteGraphPlanStore(tmp_path)
         if store == "sqlite"
@@ -1006,36 +1009,36 @@ def test_plan_history_continues_past_hidden_plans_that_share_a_time(tmp_path, st
     host.write(REPO_B, "service:b")
     visible = plans.list(pot_id=POT)[0]
     host.allowed = [REPO_B]
-    # More hidden plans than one scan reads, all newer than the visible plan
-    # and all at the same time.
-    tied = visible.committed_at + timedelta(seconds=1)
-    for n in range(1200):
-        plans.save(
-            replace(
-                visible,
-                plan_id=f"mutation-plan:hidden-{n:04d}",
-                source_repository=REPO_A,
-                created_at=tied,
-                committed_at=tied,
+
+    def hide_newer(start: int, stop: int) -> None:
+        for n in range(start, stop):
+            plans.save(
+                replace(
+                    visible,
+                    plan_id=f"mutation-plan:hidden-{n:04d}",
+                    source_repository=REPO_A,
+                    created_at=visible.created_at + timedelta(milliseconds=n + 1),
+                    committed_at=visible.created_at + timedelta(milliseconds=n + 1),
+                )
             )
-        )
 
-    pages, cursor = [], {}
-    for _ in range(3):
-        page = host.runtime.history(pot_id=POT, limit=1, include_claims=False, **cursor)
-        pages.append(page)
-        if page.next_until is None:
-            break
-        assert page.entries == () and page.next_until == tied
-        cursor = {
-            "until": page.next_until,
-            "until_plan_id": page.next_until_plan_id,
-        }
+    def history():
+        return host.runtime.history(pot_id=POT, limit=1, include_claims=False)
 
-    # The first page stops inside the tie; the next one reads past it.
-    assert len(pages) == 2
-    assert pages[0].to_dict()["next_until_plan_id"] == "mutation-plan:hidden-0200"
-    assert [entry.plan_id for entry in pages[1].entries] == [visible.plan_id]
+    # Within one scan the visible plan is found behind the hidden ones.
+    hide_newer(0, 999)
+    found = history()
+    assert [entry.plan_id for entry in found.entries] == [visible.plan_id]
+    # Past the scan, the page reads as the end of history: no cursor, no
+    # warning, nothing naming or timing a hidden plan.
+    hide_newer(999, 1200)
+    stopped = history()
+    assert stopped.entries == () and stopped.next_until is None
+    assert stopped.next_until_plan_id is None and stopped.warnings == ()
+    assert "hidden" not in str(stopped.to_dict())
+    # A reader allowed both sees the hidden plans.
+    host.allowed = [REPO_A, REPO_B]
+    assert [entry.id for entry in history().entries] == ["mutation-plan:hidden-1199"]
 
 
 def test_a_commit_with_no_changes_is_left_out_when_a_read_filters():

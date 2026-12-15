@@ -43,6 +43,7 @@ from potpie.runtime._source_scope import (
     scoped_note_author,
     scoped_source_id,
     scoped_source_repository,
+    scoped_viewer,
 )
 from potpie.runtime.request_policy import RemoteRequestPolicy
 from potpie.runtime.resource_manager import PassThroughAuthenticator
@@ -738,6 +739,14 @@ def test_scope_refuses_malformed_sources_rather_than_dropping_them():
             scoped_note_author("pot_a")
     with scoped(note_author="alice", note_complete=True):
         assert scoped_note_author("pot_a") == NoteAuthor("alice", complete=True)
+    # Notes are their authors' own only when the host names the viewer.
+    assert scoped_viewer("pot_a") is None
+    with scoped(viewer="alice"):
+        assert scoped_viewer("pot_a") == "alice"
+        assert scoped_viewer("pot_b") is None
+    for bad in (7, ""):
+        with scoped(viewer=bad), pytest.raises(ValueError):
+            scoped_viewer("pot_a")
     # A malformed allow list fails the read instead of allowing nothing.
     for bad in (8, "8", [True, 1], [1, True], [2**63], list(range(1, 10_002))):
         with scoped(allowed_source_ids=bad), pytest.raises(ValueError):

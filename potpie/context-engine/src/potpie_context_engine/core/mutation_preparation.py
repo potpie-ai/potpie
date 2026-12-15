@@ -29,7 +29,12 @@ from potpie_context_engine.core.semantic_mutations import (
 from .graph_mutations import ProvenanceContext
 from .claim_preparation import prepare_claim_assertions
 from .repository_identity import normalize_repo_ref
-from .repository_visibility import checked_source_id, record_sources, writing
+from .repository_visibility import (
+    checked_author,
+    checked_source_id,
+    record_sources,
+    writing,
+)
 from .reconciliation_validation import validate_mutation_batch
 from .errors import MutationBatchValidationError
 from .claim_lifecycle import ClaimLifecycleConflict
@@ -369,6 +374,13 @@ def _persist_preparation(
         record = replace(
             record, source_id=checked_source_id(self.source_id(record.pot_id))
         )
+    if (
+        self.note_author is not None
+        and record.source_id is None
+        and record.source_repository is None
+    ):
+        author = checked_author(self.note_author(record.pot_id))
+        record = replace(record, note_author=author.actor if author else None)
     if not key:
         self.plan_store.save(record)
         return record, True

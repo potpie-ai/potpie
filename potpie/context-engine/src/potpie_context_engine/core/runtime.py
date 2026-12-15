@@ -1186,6 +1186,7 @@ def build_graph_runtime_with_sources(
     allowed_source_ids: AllowedSourceIds | None = None,
     hidden_repositories: AllowedRepositories | None = None,
     note_author: Callable[[str], NoteAuthor | None] | None = None,
+    viewer: Callable[[str], str | None] | None = None,
 ) -> GraphRuntime:
     """``build_graph_runtime`` for a host that limits reads to sources.
 
@@ -1221,6 +1222,11 @@ def build_graph_runtime_with_sources(
       actor to its ``prov_authors`` list, and is marked ``prov_partial``
       unless the run's record is complete. ``None``, or omitted, records the
       write as known outside sources. A payload cannot set either.
+    * ``viewer``: a callable taking a pot id and returning the actor reading,
+      when notes are their authors' own, or ``None``. A note, and a plan tied
+      to no source, is then shown only to a verified author it records; what
+      has no verified author (stored before authors were recorded) is shown
+      to no one.
 
     A read filters when either allow callback answers something other than
     ``None``; a kind answered ``None`` then allows nothing, and an empty
@@ -1308,6 +1314,7 @@ def build_graph_runtime_with_sources(
         ("allowed_source_ids", allowed_source_ids),
         ("hidden_repositories", hidden_repositories),
         ("note_author", note_author),
+        ("viewer", viewer),
     ):
         if value is not None and not callable(value):
             raise RuntimeCompositionError(f"{name} must be callable")
@@ -1336,7 +1343,7 @@ def build_graph_runtime_with_sources(
         if hasattr(backend.mutation, "resource_exists"):
             backend.mutation.resource_exists = resource_exists
     allowed_sources = allowed_lookup(
-        allowed_repositories, allowed_source_ids, hidden_repositories
+        allowed_repositories, allowed_source_ids, hidden_repositories, viewer
     )
     runtime_backend = _BackendBridge(backend, allowed_sources)
     runtime_plan_store = _PlanStoreBridge(plan_store)

@@ -376,7 +376,12 @@ def is_hidden(
     ids = sources_of(properties)
     names = [name for name in repositories_of(properties) if name != NO_REPOSITORY]
     if not ids and not names:
-        return False
+        # A note, or what predates recording: with notes their authors' own,
+        # shown only to a verified author it records.
+        return allowed.viewer is not None and not (
+            allowed.viewer in authors_of(properties)
+            and NO_REPOSITORY not in repositories_of(properties)
+        )
     if allowed.require_source_ids and not ids:
         return True
     return not (
@@ -407,17 +412,23 @@ def knows_disallowed(
 
 
 def plan_hidden(
-    allowed: AllowedSources | None, source_id: int | None, repository: str | None
+    allowed: AllowedSources | None,
+    source_id: int | None,
+    repository: str | None,
+    author: str | None = None,
 ) -> bool:
     """Whether a plan, and the commit applying it, came from a source not allowed.
 
     Its source id, when it has one, must be allowed, and so must its
     repository, when it has one. A plan from a repository with no source id
     is an untagged import when the host names sources by id. A plan tied to
-    no source stays visible.
+    no source stays visible, unless notes are their authors' own: then only
+    its verified author sees it.
     """
     if allowed is None:
         return False
+    if source_id is None and repository is None:
+        return allowed.viewer is not None and author != allowed.viewer
     if allowed.require_source_ids and source_id is None and repository is not None:
         return True
     return (source_id is not None and not allowed.allows_id(source_id)) or (
@@ -429,6 +440,7 @@ def allowed_lookup(
     repositories: Callable[[str], Collection[str] | None] | None,
     source_ids: Callable[[str], Collection[int] | None] | None,
     hidden_repositories: Callable[[str], Collection[str] | None] | None = None,
+    viewer: Callable[[str], str | None] | None = None,
 ) -> Callable[[str], AllowedSources | None] | None:
     """One lookup over a host's allowed repositories and allowed source ids.
 
@@ -439,7 +451,12 @@ def allowed_lookup(
     ``MAX_ALLOWED_SOURCES`` of a kind, fails the read rather than show
     anything.
     """
-    if repositories is None and source_ids is None and hidden_repositories is None:
+    if (
+        repositories is None
+        and source_ids is None
+        and hidden_repositories is None
+        and viewer is None
+    ):
         return None
 
     def answer(
@@ -469,11 +486,17 @@ def allowed_lookup(
         hidden = frozenset(
             repository(item) for item in answer(hidden_repositories, pot_id) or ()
         )
+        reader = viewer(pot_id) if viewer else None
+        if reader is not None and (not isinstance(reader, str) or not reader):
+            raise ValueError("a viewer must be an actor id")
         if ids is None and names is None:
-            # No allow list: everything is shown but what was removed.
+            # No allow list: everything is shown but what was removed, and
+            # notes their authors do not hold.
             return (
-                AllowedSources(any_source=True, hidden_repositories=hidden)
-                if hidden
+                AllowedSources(
+                    any_source=True, hidden_repositories=hidden, viewer=reader
+                )
+                if hidden or reader is not None
                 else None
             )
         # Checked before the set is built, which would merge True into 1.
@@ -485,6 +508,7 @@ def allowed_lookup(
             repositories=frozenset(repository(item) for item in names or ()),
             hidden_repositories=hidden,
             require_source_ids=ids is not None,
+            viewer=reader,
         )
 
     return lookup
