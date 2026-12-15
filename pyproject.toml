@@ -7,7 +7,7 @@ path = "scripts/distribution_defaults_hook.py"
 
 [project]
 name = "potpie"
-version = "2.0.2"
+version = "2.1.0"
 description = "Potpie product distribution"
 readme = "README.md"
 requires-python = ">=3.12,<3.15"
