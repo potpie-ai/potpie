@@ -130,6 +130,8 @@ def test_the_in_query_rule_matches_the_shared_one(graph):
         ),
         # Notes their authors' own: only u1's, and nothing without an author.
         AllowedSources(ids=frozenset({1, 2}), viewer="u1"),
+        # Read for new work: u1's note from a partially tracked run is left out.
+        AllowedSources(ids=frozenset({1, 2}), viewer="u1", complete_notes_only=True),
     ]
     cases = [
         {},
@@ -204,6 +206,9 @@ def test_the_in_query_rule_matches_the_shared_one(graph):
     assert [
         index for index, props in enumerate(cases) if not is_hidden(props, readers[7])
     ] == [1, 28]
+    assert [
+        index for index, props in enumerate(cases) if not is_hidden(props, readers[8])
+    ] == [1]
     # Naming sources by id hides the untagged imports among those (3, 10, 16, 30).
     assert [
         index for index, props in enumerate(cases) if not is_hidden(props, readers[6])

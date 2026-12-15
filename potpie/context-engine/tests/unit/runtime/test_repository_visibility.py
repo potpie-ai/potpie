@@ -62,8 +62,10 @@ class _Host:
         self.hidden: list[str] | None = None
         # Who wrote a note: a write tied to no source.
         self.author: NoteAuthor | None = None
-        # Who reads, when notes are their authors' own.
+        # Who reads, when notes are their authors' own, and whether the read
+        # feeds new work.
         self.viewer: str | None = None
+        self.reuse = False
         self.stores = stores = (
             build_test_backend(),
             plan_store or InMemoryGraphPlanStore(),
@@ -78,6 +80,7 @@ class _Host:
             hidden_repositories=lambda pot_id: self.hidden,
             note_author=lambda pot_id: self.author,
             viewer=lambda pot_id: self.viewer,
+            reuse=lambda pot_id: self.reuse,
             commit_mirror=commit_mirror,
             commit_authorize=_allow,
         )
@@ -293,6 +296,18 @@ def test_notes_their_authors_own_show_only_to_them_in_graph_and_history():
         host.runtime.verify_commit(plans["bob"], pot_id=POT).status == "not_committed"
     )
     assert host.runtime.commit_status(plans["alice"], pot_id=POT).status != "not_found"
+    # Read to feed a new turn, a note from a partially tracked run stays in
+    # its author's archive; one from a run that recorded everything is reused.
+    host.author = NoteAuthor("alice", complete=True)
+    host.write(None, "service:complete", subject="service:w")
+    host.viewer, host.reuse = "alice", True
+    assert host.seen(ids=[5])[0] == {"service:complete", "service:imported"}
+    host.reuse = False
+    assert host.seen(ids=[5])[0] == {
+        "service:alices",
+        "service:complete",
+        "service:imported",
+    }
 
 
 def test_a_repository_removed_from_the_pot_is_hidden_until_it_is_added_back():

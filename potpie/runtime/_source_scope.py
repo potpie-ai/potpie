@@ -123,6 +123,21 @@ def scoped_whole_pot(pot_id: str) -> bool:
     )
 
 
+def scoped_reuse(pot_id: str) -> bool:
+    """Whether the running operation's read of ``pot_id`` feeds new work.
+
+    The ``reuse`` callback for an embedding host's graph runtime, read from
+    the scope's ``reuse`` attribute; only ``True`` counts.
+    """
+
+    scope = _SCOPE.get()
+    return (
+        scope is not None
+        and scope.context.value == pot_id
+        and scope.attributes.get("reuse") is True
+    )
+
+
 def scoped_allowed_source_ids(pot_id: str) -> frozenset[int] | None:
     """The source ids the running operation's scope may read in ``pot_id``.
 

@@ -94,6 +94,9 @@ class AllowedSources:
     #: from. Documents record no source, so a filtered read shows them only
     #: then.
     whole_pot: bool = False
+    #: The read feeds new work (an agent's turn), not the author's archive:
+    #: a note shows only when its run recorded every source it used.
+    complete_notes_only: bool = False
 
     def allows_id(self, source_id: int) -> bool:
         return self.any_source or source_id in self.ids
