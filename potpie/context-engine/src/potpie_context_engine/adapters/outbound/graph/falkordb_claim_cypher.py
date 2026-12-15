@@ -22,6 +22,9 @@ Exact text is looked for inside the query too, when ``text_prefilter`` can say
 which claims might hold it. The reader still checks every returned row, so the
 query only has to keep each claim the reader would: a named-record lookup then
 returns its few candidates instead of every claim of the scan.
+
+A pot whose claims carry indexed exact-text tokens (``text_index``) is not
+scanned for such a lookup at all: the read starts from the token index.
 """
 
 from __future__ import annotations
@@ -33,9 +36,11 @@ from typing import Any
 from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter
 
 from .canonical_claim_query import allowed_params, visible_cypher
+from .claim_text_tokens import TEXT_TOKENS, indexed_needles
 from .falkordb_pots import FalkorDBGraphProvider
 
-_PROPS = "r{.*, fact_embedding: NULL} AS props"
+# Neither the vector nor the exact-text tokens are read from a returned claim.
+_PROPS = f"r{{.*, fact_embedding: NULL, {TEXT_TOKENS}: NULL}} AS props"
 
 #: A read naming predicates and at most this many claim keys starts from the
 #: ``claim_key`` index instead of the predicate index. Measured on a pot of
@@ -48,8 +53,9 @@ _PROPS = "r{.*, fact_embedding: NULL} AS props"
 _CLAIM_KEY_LEAD_MAX = 1024
 
 #: A claim as lowercase JSON text. Exact text is read from most of a claim's
-#: properties, and naming the others here does not make the scan cheaper.
-_TEXT = "toLower(toJSON(r{.*, fact_embedding: NULL}))"
+#: properties, and naming the others here does not make the scan cheaper. Its
+#: exact-text tokens only repeat text the other properties hold.
+_TEXT = f"toLower(toJSON(r{{.*, fact_embedding: NULL, {TEXT_TOKENS}: NULL}}))"
 
 _NEEDLE = re.compile(r"[a-z0-9#/-][a-z0-9 #:/-]*")
 _NUMBER_TEXT = re.compile(r"[0-9.e+-]+")
@@ -197,12 +203,22 @@ def _text_stage(filter_: ClaimQueryFilter, params: dict[str, Any], carried: str)
     return f" WITH {carried}, {_TEXT} AS text WHERE {' OR '.join(clauses)}"
 
 
+def _token_clause(tokens: tuple[str, ...], params: dict[str, Any]) -> str:
+    """Claims that hold one of ``tokens``: one index lookup for each."""
+    clauses = []
+    for index, token in enumerate(tokens):
+        params[f"token{index}"] = token
+        clauses.append(f"$token{index} IN r.{TEXT_TOKENS}")
+    return f"({' OR '.join(clauses)})"
+
+
 def build_claims_query(
     filter_: ClaimQueryFilter,
     *,
     per_pot: bool,
     limit: int | None = None,
     embedding: list[float] | None = None,
+    text_index: bool = False,
 ) -> ClaimsQuery:
     """The query for ``filter_``'s structural filters.
 
@@ -210,7 +226,8 @@ def build_claims_query(
     on hydrated rows, as it does exact text: the query only leaves out claims
     that cannot hold it. ``limit`` is therefore how many rows to fetch, not
     how many the read returns. With ``embedding`` the rows come nearest first
-    with their cosine distance as ``score``.
+    with their cosine distance as ``score``. ``text_index`` says every claim
+    of the pot's own graph carries its indexed exact-text tokens.
     """
     params: dict[str, Any] = {}
     subjects = list(filter_.subject_key_in)
@@ -218,7 +235,14 @@ def build_claims_query(
     predicates = list(filter_.predicate_in)
     where: list[str] = []
     edge = _edge_filters(filter_, params)
-    by_text = text_prefilter(filter_.exact_text_in) is not None
+    tokens = indexed_needles(filter_.exact_text_in) if text_index and per_pot else None
+    by_text = tokens is not None or text_prefilter(filter_.exact_text_in) is not None
+
+    def narrowed(carried: str) -> str:
+        """A stage that leaves out claims that cannot hold the exact text."""
+        if tokens is not None:
+            return f" WITH {carried} WHERE {_token_clause(tokens, params)}"
+        return _text_stage(filter_, params, carried)
 
     def scoped(alias: str) -> str:
         if per_pot:
@@ -235,7 +259,7 @@ def build_claims_query(
             "MATCH (a:Entity)-[r:RELATES_TO]->(b:Entity) "
             f"WHERE {scoped(anchor)}{anchor}.entity_key IN "
             f"${'subjects' if subjects else 'objects'}"
-            + _text_stage(filter_, params, "a, r, b")
+            + narrowed("a, r, b")
             + " WITH a, r, b"
         )
         if subjects and objects:
@@ -259,19 +283,24 @@ def build_claims_query(
             and bool(filter_.claim_key_in)
             and (not predicates or len(filter_.claim_key_in) <= _CLAIM_KEY_LEAD_MAX)
         )
+        # Exact-text tokens lead when no claim keys do: a named record is in
+        # far fewer claims than any predicate.
+        by_tokens = tokens is not None and not by_claim_key
         if predicates:
             params["preds"] = predicates
-            (where if by_claim_key else index).append("r.name IN $preds")
+            (where if by_claim_key or by_tokens else index).append("r.name IN $preds")
         if by_claim_key:
             lead = "r.claim_key IN $claim_keys"
             index.append(lead)
             edge.remove(lead)
+        if by_tokens:
+            index.append(_token_clause(tokens, params))
         # Anonymous endpoints: naming them here makes FalkorDB run the edge
         # index scan once per node of the graph.
         match = (
             "MATCH ()-[r:RELATES_TO]->()"
             + (f" WHERE {' AND '.join(index)}" if index else "")
-            + _text_stage(filter_, params, "r")
+            + ("" if by_tokens else narrowed("r"))
             + " WITH r, startNode(r) AS a, endNode(r) AS b"
         )
         where.append("'Entity' IN labels(a) AND 'Entity' IN labels(b)")

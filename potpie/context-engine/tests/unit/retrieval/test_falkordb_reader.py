@@ -395,6 +395,43 @@ def test_exact_text_narrows_the_scan_only_when_the_stored_json_shows_it(
             assert not any(needle in query.cypher for needle in needles)
 
 
+def test_a_claims_tokens_hold_exactly_the_record_needles_its_text_holds() -> None:
+    import random
+
+    from potpie_context_engine.adapters.outbound.graph.claim_text_tokens import (
+        indexed_needles,
+        text_tokens,
+    )
+    from potpie_context_engine.application.search_identity import (
+        ExactIdentity,
+        exact_text_needles,
+    )
+
+    assert text_tokens("xpr-420, expr 42 and /pull//pull/9") == [
+        "/pull/9",
+        "pr 4",
+        "pr 42",
+        "pr-4",
+        "pr-42",
+        "pr-420",
+    ]
+    rng = random.Random(7)
+    pieces = ("pr", "issue", "/pull/", "/issues/", " ", "#", ":", "-", "/", "x")
+    pieces += ("4", "2", "42", "420", "0", "1234567890123", "\uff14", "', '")
+    needles = [
+        needle
+        for kind in ("pull_request", "issue")
+        for value in ("4", "42", "420", "042", "123456789012")
+        for needle in indexed_needles(
+            exact_text_needles(ExactIdentity(kind, value, value))
+        )
+    ]
+    for _ in range(3000):
+        text = "".join(rng.choice(pieces) for _ in range(rng.randrange(1, 12)))
+        tokens = set(text_tokens(text))
+        assert all((needle in tokens) == (needle in text) for needle in needles), text
+
+
 class _DispatchGraph:
     """Fake graph with a vector index, whose answers depend on the query."""
 
