@@ -72,6 +72,8 @@ class Migration:
     owns: Callable[[Path], tuple[str, ...]] = lambda _home: ()
     # Raises before the backup is taken when a failure could not be undone.
     check: Callable[[Path], None] = lambda _home: None
+    # ``apply`` opens the FalkorDB Lite graph, so no other server may hold it.
+    graph_server: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +168,7 @@ MIGRATIONS: tuple[Migration, ...] = (
         _falkordb_record_ids,
         owns=lambda home: _top_level(home, _lite_path(home)),
         check=_falkordb_graph_is_backed_up,
+        graph_server=True,
     ),
     Migration(
         3,
@@ -209,9 +212,12 @@ def migrate_home(home: Path | None = None) -> MigrationReport:
             )
         for migration in pending:
             migration.check(home)
-        # Last: it may stop and save an orphaned server, which a refusal
-        # above must not have done.
-        _refuse_if_graph_server_runs(home)
+        # Only when a step opens that graph, whose files the backup then
+        # covers; and last: it may stop and save an orphaned server, which a
+        # refusal above must not have done.
+        graph_server = any(m.graph_server for m in pending)
+        if graph_server:
+            _refuse_if_graph_server_runs(home)
         backup = _back_up(home, f"f{current}-to-f{CURRENT_FORMAT}")
         applied: list[str] = []
         for migration in pending:
@@ -226,7 +232,9 @@ def migrate_home(home: Path | None = None) -> MigrationReport:
                     for name in {FORMAT_FILE}.union(*(m.owns(home) for m in pending))
                     if _is_stateful(name)
                 }
-                _fail_and_restore(home, backup, sorted(owned), migration.id, exc)
+                _fail_and_restore(
+                    home, backup, sorted(owned), migration.id, exc, graph_server
+                )
             logger.info("upgraded Potpie data: %s: %s", migration.id, detail)
             applied.append(detail)
         _prune_backups(home)
@@ -234,10 +242,15 @@ def migrate_home(home: Path | None = None) -> MigrationReport:
 
 
 def _fail_and_restore(
-    home: Path, backup: Path, owned: list[str], migration_id: str, exc: Exception
+    home: Path,
+    backup: Path,
+    owned: list[str],
+    migration_id: str,
+    exc: Exception,
+    graph_server: bool,
 ) -> NoReturn:
     try:
-        _restore(home, backup, owned)
+        _restore(home, backup, owned, graph_server)
     except Exception as restore_exc:
         raise DataMigrationError(
             f"upgrading the data in {home} failed at {migration_id}: {exc}. "
@@ -485,22 +498,24 @@ def _copy(entry: Path, target: Path) -> None:
         shutil.copy2(entry, target)
 
 
-def _restore(home: Path, backup: Path, owned: list[str]) -> None:
-    """Put the ``owned`` entries back; stop this process's graph servers first.
+def _restore(home: Path, backup: Path, owned: list[str], graph_server: bool) -> None:
+    """Put the ``owned`` entries back, after stopping graph servers if a step used one.
 
     Only those: a pot created by another process during the upgrade must
     survive the rollback.
     """
-    from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
-        shutdown_embedded_servers,
-    )
+    if graph_server:
+        from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
+            shutdown_embedded_servers,
+        )
 
-    shutdown_embedded_servers()
-    # Every Potpie process that opens the graph queues on the migration lock
-    # first, so only something outside it, such as an older release sharing the
-    # home, can attach after the check in migrate_home. Its next save would
-    # overwrite the restored files, so leave the home and the backup alone.
-    _refuse_if_graph_server_runs(home)
+        shutdown_embedded_servers()
+        # Every Potpie process that opens the graph queues on the migration
+        # lock first, so only something outside it, such as an older release
+        # sharing the home, can attach after the check in migrate_home. Its
+        # next save would overwrite the restored files, so leave the home and
+        # the backup alone.
+        _refuse_if_graph_server_runs(home)
     for name in owned:
         entry = home / name
         if entry.is_dir() and not entry.is_symlink():

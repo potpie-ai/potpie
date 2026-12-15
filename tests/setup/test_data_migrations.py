@@ -116,7 +116,7 @@ def test_a_failed_restore_reports_both_errors_and_the_backup(tmp_path, monkeypat
     def broken(path):
         raise RuntimeError("migration broke")
 
-    def restore_fails(home, backup, owned):
+    def restore_fails(*_args):
         raise OSError("restore broke")
 
     monkeypatch.setattr(
@@ -192,7 +192,7 @@ def test_a_graph_server_that_attaches_mid_upgrade_blocks_the_restore(
     monkeypatch.setattr(
         data_migrations,
         "MIGRATIONS",
-        (Migration(CURRENT_FORMAT, "x", attach_then_fail),),
+        (Migration(CURRENT_FORMAT, "x", attach_then_fail, graph_server=True),),
     )
     with pytest.raises(DataMigrationError) as raised:
         migrate_home(home)
@@ -432,7 +432,7 @@ def test_a_server_an_old_daemon_left_behind_is_stopped_then_upgraded(
     monkeypatch.setattr(
         data_migrations,
         "MIGRATIONS",
-        (Migration(CURRENT_FORMAT, "x", lambda _home: "ran"),),
+        (Migration(CURRENT_FORMAT, "x", lambda _home: "ran", graph_server=True),),
     )
 
     try:
@@ -479,5 +479,35 @@ def test_a_refused_upgrade_leaves_an_orphaned_server_running(tmp_path, monkeypat
         assert falkordb_writer.embedded_server_is_running(str(graph))
         assert sorted(p.name for p in graph.parent.iterdir()) == before
         assert not (home / "backups").exists()
+    finally:
+        falkordb_writer.stop_orphaned_embedded_server(str(graph))
+
+
+def test_an_embedded_only_upgrade_leaves_an_unrelated_falkordb_server_alone(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("redislite")
+    import subprocess
+    import sys
+
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    home = tmp_path / ".potpie"
+    home.mkdir()
+    (home / "format.json").write_text('{"format": 2}')
+    (home / "graph.json").write_text("not json")  # so 0003 fails and restores
+    graph = tmp_path / "elsewhere" / "falkordb.db"
+    graph.parent.mkdir()
+    subprocess.run([sys.executable, "-c", _LEAK_SERVER, str(graph)], check=True)
+    before = {p.name: p.read_bytes() for p in graph.parent.iterdir() if p.is_file()}
+    monkeypatch.setenv("CONTEXT_ENGINE_FALKORDB_LITE_PATH", str(graph))
+
+    try:
+        with pytest.raises(DataMigrationError, match="0003-embedded-record-ids"):
+            migrate_home(home)
+        assert falkordb_writer.embedded_server_is_running(str(graph))
+        after = {p.name: p.read_bytes() for p in graph.parent.iterdir() if p.is_file()}
+        assert after == before
+        assert (home / "graph.json").read_text() == "not json"
     finally:
         falkordb_writer.stop_orphaned_embedded_server(str(graph))
