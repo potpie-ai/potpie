@@ -124,20 +124,75 @@ def test_a_failed_restore_reports_both_errors_and_the_backup(tmp_path, monkeypat
     assert "unchanged" not in message
 
 
-def test_a_graph_outside_the_home_is_refused_before_it_is_opened(tmp_path, monkeypatch):
+def _graph_outside(home, tmp_path, where):
+    """Point the graph somewhere the backup does not copy; return that file."""
+    if where == "outside":
+        graph = tmp_path / "elsewhere" / "falkordb.db"
+        graph.parent.mkdir()
+        graph.write_bytes(b"graph")
+        return graph, graph
+    if where == "logs":
+        graph = home / "logs" / "falkordb.db"
+        graph.write_bytes(b"graph")
+        return graph, graph
+    # The backup copies a symlinked appendonlydir as the link, not its files.
+    real = tmp_path / "elsewhere" / "appendonlydir"
+    real.mkdir(parents=True)
+    (real / "falkordb.aof.1.incr.aof").write_bytes(b"graph")
+    (home / "context_graph" / "appendonlydir").symlink_to(real)
+    return home / "context_graph" / "falkordb.db", real / "falkordb.aof.1.incr.aof"
+
+
+@pytest.mark.parametrize("where", ["outside", "logs", "symlinked_aof"])
+def test_a_graph_the_backup_misses_is_refused_before_it_is_opened(
+    tmp_path, monkeypatch, where
+):
     home = _old_home(tmp_path)
-    outside = tmp_path / "elsewhere" / "falkordb.db"
-    outside.parent.mkdir()
-    outside.write_bytes(b"graph")
-    monkeypatch.setenv("CONTEXT_ENGINE_FALKORDB_LITE_PATH", str(outside))
+    graph, data = _graph_outside(home, tmp_path, where)
+    monkeypatch.setenv("CONTEXT_ENGINE_FALKORDB_LITE_PATH", str(graph))
     monkeypatch.setattr(
         data_migrations,
         "MIGRATIONS",
         (Migration(CURRENT_FORMAT, "x", data_migrations._falkordb_record_ids),),
     )
 
-    with pytest.raises(DataMigrationError, match="outside"):
+    with pytest.raises(DataMigrationError, match="does not cover"):
         migrate_home(home)
 
-    assert outside.read_bytes() == b"graph"
+    assert data.read_bytes() == b"graph"
     assert read_format(home) is None
+
+
+def test_a_graph_server_that_attaches_mid_upgrade_blocks_the_restore(
+    tmp_path, monkeypatch
+):
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    home = _old_home(tmp_path)
+    monkeypatch.setenv(
+        "CONTEXT_ENGINE_FALKORDB_LITE_PATH", str(home / "context_graph" / "falkordb.db")
+    )
+    attached = []
+    monkeypatch.setattr(
+        falkordb_writer, "embedded_server_is_running", lambda _path: bool(attached)
+    )
+
+    def attach_then_fail(path):
+        (path / "pots.json").write_text("{}")
+        attached.append(True)  # another process's server opens the graph now
+        raise RuntimeError("migration broke")
+
+    monkeypatch.setattr(
+        data_migrations,
+        "MIGRATIONS",
+        (Migration(CURRENT_FORMAT, "x", attach_then_fail),),
+    )
+    with pytest.raises(DataMigrationError) as raised:
+        migrate_home(home)
+
+    message = str(raised.value)
+    assert "FalkorDB Lite server" in message and "by hand" in message
+    # Nothing was replaced under the live server, and the backup is whole.
+    assert (home / "pots.json").read_text() == "{}"
+    (backup,) = (home / "backups").iterdir()
+    assert (backup / "pots.json").read_text() == '{"pots": {}}'
