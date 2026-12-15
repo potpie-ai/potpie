@@ -301,6 +301,8 @@ def test_a_retry_in_the_same_second_gets_its_own_backup(tmp_path, monkeypatch):
         (".potpie/data/x.sock", None),
         # A covered target reached through a link the backup skips.
         (".potpie/data/format.json", ".potpie/data/x.sock"),
+        # ...or through a skipped link to the directory that holds it.
+        (".potpie/data/real/format.json", ".potpie/data/x.sock/"),
     ],
 )
 def test_a_format_file_linked_where_the_backup_misses_is_refused(
@@ -311,7 +313,10 @@ def test_a_format_file_linked_where_the_backup_misses_is_refused(
     real.parent.mkdir(parents=True)
     real.write_text(json.dumps({"format": 1}))
     link = real
-    if via:
+    if via and via.endswith("/"):
+        (tmp_path / via).symlink_to(real.parent, target_is_directory=True)
+        link = tmp_path / via / real.name
+    elif via:
         link = tmp_path / via
         link.symlink_to(real)
     (home / "format.json").symlink_to(link)

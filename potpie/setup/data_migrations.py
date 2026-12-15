@@ -348,22 +348,42 @@ def _stateful(home: Path) -> list[Path]:
 
 
 def _backed_up(home: Path, path: Path) -> bool:
-    """Does the backup hold ``path`` and every link on the way to its data?
+    """Does the backup hold ``path`` and every link in the home on the way to it?
 
-    The backup copies links as links, so each hop must sit where it copies.
+    The backup copies links as links, so a link it skips, whether to a file or
+    to a directory, would come back from a restore dangling. Walks the path one
+    part at a time, as the OS resolves it; links outside the home are left
+    alone by a restore, so only where they lead matters.
     """
-    for _ in range(40):  # the OS's own limit on a chain of links
-        where = path.parent.resolve() / path.name
-        if where == home or not where.is_relative_to(home):
+    pending = list(Path(os.path.abspath(path)).parts)
+    current = Path(pending.pop(0))
+    hops = 0
+    while pending:
+        name = pending.pop(0)
+        if name == "..":
+            current = current.parent
+            continue
+        step = current / name
+        if not step.is_symlink():
+            current = step
+            continue
+        hops += 1
+        if hops > 40 or (step.is_relative_to(home) and not _copied(home, step)):
             return False
-        parts = where.relative_to(home).parts
-        # Match _copy: the top-level filter, and sockets skipped at any depth.
-        if not _is_stateful(parts[0]) or any(p.endswith(".sock") for p in parts):
-            return False
-        if not where.is_symlink():
-            return True
-        path = where.parent / where.readlink()
-    return False
+        target = step.readlink()
+        if target.is_absolute():
+            current, pending = Path(target.anchor), [*target.parts[1:], *pending]
+        else:
+            pending = [*target.parts, *pending]
+    return _copied(home, current)
+
+
+def _copied(home: Path, path: Path) -> bool:
+    """Does the backup copy this entry? Matches _copy's filters."""
+    if path == home or not path.is_relative_to(home):
+        return False
+    parts = path.relative_to(home).parts
+    return _is_stateful(parts[0]) and not any(p.endswith(".sock") for p in parts)
 
 
 def _size(path: Path) -> int:
