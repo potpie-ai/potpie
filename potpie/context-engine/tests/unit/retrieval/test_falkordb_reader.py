@@ -367,6 +367,7 @@ def test_exact_identity_filters_hydrated_rows_before_limit(field, vector) -> Non
         # claims hold these, so every claim is fetched and checked.
         (("42",), False),
         (("true",), False),
+        (("-inf",), False),
         (("a0",), False),
         (("x8",), False),
         (("u20",), False),

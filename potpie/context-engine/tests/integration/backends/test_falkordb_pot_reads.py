@@ -381,6 +381,8 @@ _TEXTS = {
     "service:t19": "r.note = '[\"ZQ\\\\u0130\"]'",
     "service:t20": "r.note = '[\"\\\\u212a9-68\"]'",
     "service:t21": "r.note = '[\"re\\\\u0076-21\"]'",
+    # Decoded, this JSON text holds a number Python prints as "-inf".
+    "service:t22": "r.note = '[-1e999]'",
     # Decoded, this JSON text holds None, which JSON spells "null".
     "service:t13": "r.note = '{\"reviewer\": null}'",
 }
@@ -423,6 +425,7 @@ def _text_pot(backend, pot: str) -> None:
         # The stored JSON does not spell a missing value as Python prints
         # it: every claim is fetched and checked.
         (("none",), {"t13"}),
+        (("-inf",), {"t22"}),
     ),
 )
 def test_exact_text_finds_every_claim_whose_hydrated_text_holds_it(

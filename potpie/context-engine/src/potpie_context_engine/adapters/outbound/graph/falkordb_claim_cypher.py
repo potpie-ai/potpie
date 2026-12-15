@@ -54,7 +54,9 @@ _TEXT = "toLower(toJSON(r{.*, fact_embedding: NULL}))"
 _NEEDLE = re.compile(r"[a-z0-9#/-][a-z0-9 #:/-]*")
 _NUMBER_TEXT = re.compile(r"[0-9.e+-]+")
 _HEX = re.compile(r"[0-9a-f]+")
-_WORD_VALUES = ("true", "false", "none", "nan", "inf")
+#: How Python prints these values. JSON text spells them otherwise: ``-inf``
+#: is decoded from ``-1e999`` as well as from ``-Infinity``.
+_WORD_VALUES = ("true", "false", "none", "nan", "inf", "-inf")
 #: The letters of ``\t``, ``\n`` and ``\r``, as Python prints those characters.
 _CONTROL_ESCAPES = "tnr"
 #: How every ``\uXXXX`` that spells an ASCII character begins, U+0000 to U+007F.
