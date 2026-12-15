@@ -10,7 +10,6 @@ downstream step. The real config layer may add schema/validation behind the same
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import stat
@@ -20,7 +19,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from potpie.config.local_paths import default_home
-from potpie.config.local_state import local_json_transaction
+from potpie.config.local_state import local_json_transaction, read_local_json
 from potpie_context_engine.adapters.outbound.intelligence.local_embedder import (
     embedding_cache_override,
 )
@@ -255,11 +254,7 @@ class LocalConfigService:
 
     # --- raw state ----------------------------------------------------------
     def _load(self) -> dict[str, Any]:
-        try:
-            with open(self._path, encoding="utf-8") as fh:
-                return json.load(fh)
-        except (FileNotFoundError, json.JSONDecodeError):
-            return {}
+        return read_local_json(self._path, default_factory=dict)
 
 
 def _owner_only(path: Path) -> None:
