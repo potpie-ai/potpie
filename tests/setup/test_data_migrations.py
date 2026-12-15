@@ -30,6 +30,10 @@ def _old_home(tmp_path):
     return home
 
 
+def _OWNS_ALL(_home):
+    return ("pots.json", "context_graph")
+
+
 def _snapshot(home):
     return {
         str(path.relative_to(home)): path.read_bytes()
@@ -74,7 +78,9 @@ def test_a_failed_upgrade_leaves_the_home_as_it_was(tmp_path, monkeypatch):
         raise RuntimeError("disk said no")
 
     monkeypatch.setattr(
-        data_migrations, "MIGRATIONS", (Migration(CURRENT_FORMAT, "x", half_done),)
+        data_migrations,
+        "MIGRATIONS",
+        (Migration(CURRENT_FORMAT, "x", half_done, owns=_OWNS_ALL),),
     )
     with pytest.raises(DataMigrationError, match="disk said no.*restored"):
         migrate_home(home)
@@ -110,7 +116,7 @@ def test_a_failed_restore_reports_both_errors_and_the_backup(tmp_path, monkeypat
     def broken(path):
         raise RuntimeError("migration broke")
 
-    def restore_fails(home, backup):
+    def restore_fails(home, backup, owned):
         raise OSError("restore broke")
 
     monkeypatch.setattr(
@@ -264,7 +270,9 @@ def test_a_symlinked_store_is_still_a_link_after_a_failed_upgrade(
         raise RuntimeError("migration broke")
 
     monkeypatch.setattr(
-        data_migrations, "MIGRATIONS", (Migration(CURRENT_FORMAT, "x", broken),)
+        data_migrations,
+        "MIGRATIONS",
+        (Migration(CURRENT_FORMAT, "x", broken, owns=_OWNS_ALL),),
     )
     with pytest.raises(DataMigrationError, match="restored"):
         migrate_home(home)
@@ -333,3 +341,68 @@ def test_a_format_file_linked_where_the_backup_misses_is_refused(
     assert applied == []
     assert json.loads(real.read_text()) == {"format": 1}
     assert not (home / "backups").exists()
+
+
+def test_a_rollback_keeps_what_another_process_wrote_to_other_stores(
+    tmp_path, monkeypatch
+):
+    from potpie.pots.local_store import LocalPotStore
+
+    home = _old_home(tmp_path)
+    (home / "pots.json").unlink()
+
+    def graph_breaks(path):
+        LocalPotStore(home=path).create(name="made-meanwhile")  # another process
+        (path / "context_graph" / "falkordb.db").write_bytes(b"half migrated")
+        raise RuntimeError("graph broke")
+
+    monkeypatch.setattr(
+        data_migrations,
+        "MIGRATIONS",
+        (
+            Migration(
+                CURRENT_FORMAT, "x", graph_breaks, owns=lambda _h: ("context_graph",)
+            ),
+        ),
+    )
+    with pytest.raises(DataMigrationError, match="restored"):
+        migrate_home(home)
+
+    assert (home / "context_graph" / "falkordb.db").read_bytes() == b"graph"
+    names = [pot["name"] for pot in LocalPotStore(home=home).list_pots()]
+    assert names == ["made-meanwhile"]
+
+
+def test_backups_the_user_saved_are_never_pruned(tmp_path, monkeypatch):
+    home = _old_home(tmp_path)
+    for name in ("before-trip", "zz-keep-me"):
+        (home / "backups" / name).mkdir(parents=True)
+    monkeypatch.setattr(
+        data_migrations,
+        "MIGRATIONS",
+        (Migration(CURRENT_FORMAT, "x", lambda _home: "ran"),),
+    )
+
+    report = migrate_home(home)
+
+    assert report.backup.is_dir()
+    assert (home / "backups" / "before-trip").is_dir()
+    assert (home / "backups" / "zz-keep-me").is_dir()
+
+
+def test_a_configured_graph_alone_makes_a_home_old(tmp_path, monkeypatch):
+    home = tmp_path / ".potpie"
+    graph = home / "custom" / "falkordb.db"
+    graph.parent.mkdir(parents=True)
+    graph.write_bytes(b"graph")
+    monkeypatch.setenv("CONTEXT_ENGINE_FALKORDB_LITE_PATH", str(graph))
+    ran = []
+    monkeypatch.setattr(
+        data_migrations,
+        "MIGRATIONS",
+        (Migration(CURRENT_FORMAT, "x", lambda _home: ran.append(1) or "ran"),),
+    )
+
+    report = migrate_home(home)
+
+    assert report.from_format == 1 and ran == [1]

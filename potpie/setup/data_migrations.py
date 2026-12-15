@@ -5,9 +5,12 @@ data but no format file was written by a release up to 2.0.2 and counts as
 format 1; a home with no data starts at the current format.
 
 Before the first pending migration, every stateful file in the home is copied
-to ``<home>/backups/<time>-f<from>-to-f<to>``. If a migration fails, that copy
-is put back, so the home is exactly as the previous release left it. A home in
-a newer format than this release knows is refused untouched.
+to ``<home>/backups/<time>-f<from>-to-f<to>``. If a migration fails, the
+entries the pending migrations own, and the format file, are put back from that
+copy, so the stores they touch are exactly as the previous release left them.
+Other stores, such as the pot catalog, stay as they are: another process may
+have written to them since. A home in a newer format than this release knows
+is refused untouched.
 
 The daemon runs this before it opens any store, and ``potpie setup`` runs it
 before it provisions the graph. Nothing else may have the stores open, so it
@@ -19,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import time
 from collections.abc import Callable, Iterator
@@ -41,6 +45,7 @@ FORMAT_FILE = "format.json"
 CURRENT_FORMAT = 3
 _BACKUPS = "backups"
 _KEEP_BACKUPS = 2
+_BACKUP_NAME = re.compile(r"\d{8}T\d{6}(\d{6})?Z-f\d+-to-f\d+")
 _LOCK_WAIT_S = 120.0
 # Derived, rebuildable, or owned by a running process: never backed up.
 _NOT_BACKED_UP = frozenset({_BACKUPS, "models", "logs", "index", "discovery.json"})
@@ -63,6 +68,8 @@ class Migration:
     target: int
     id: str
     apply: Callable[[Path], str]
+    # The top-level home entries ``apply`` may change, put back if it fails.
+    owns: Callable[[Path], tuple[str, ...]] = lambda _home: ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,8 +152,18 @@ def _embedded_record_ids(home: Path) -> str:
 
 
 MIGRATIONS: tuple[Migration, ...] = (
-    Migration(2, "0002-falkordb-record-ids", _falkordb_record_ids),
-    Migration(3, "0003-embedded-record-ids", _embedded_record_ids),
+    Migration(
+        2,
+        "0002-falkordb-record-ids",
+        _falkordb_record_ids,
+        owns=lambda home: _top_level(home, _lite_path(home)),
+    ),
+    Migration(
+        3,
+        "0003-embedded-record-ids",
+        _embedded_record_ids,
+        owns=lambda _home: ("graph.json",),
+    ),
 )
 
 
@@ -190,7 +207,8 @@ def migrate_home(home: Path | None = None) -> MigrationReport:
                 detail = migration.apply(home)
                 _write_format(home, migration.target, applied=(migration.id, backup))
             except Exception as exc:
-                _fail_and_restore(home, backup, migration.id, exc)
+                owned = {FORMAT_FILE}.union(*(m.owns(home) for m in pending))
+                _fail_and_restore(home, backup, sorted(owned), migration.id, exc)
             logger.info("upgraded Potpie data: %s: %s", migration.id, detail)
             applied.append(detail)
         _prune_backups(home)
@@ -198,16 +216,16 @@ def migrate_home(home: Path | None = None) -> MigrationReport:
 
 
 def _fail_and_restore(
-    home: Path, backup: Path, migration_id: str, exc: Exception
+    home: Path, backup: Path, owned: list[str], migration_id: str, exc: Exception
 ) -> NoReturn:
     try:
-        _restore(home, backup)
+        _restore(home, backup, owned)
     except Exception as restore_exc:
         raise DataMigrationError(
             f"upgrading the data in {home} failed at {migration_id}: {exc}. "
             f"Putting the backup back also failed: {restore_exc}. The backup is "
-            f"intact at {backup}; copy its contents over {home} by hand before "
-            "running any Potpie release"
+            f"intact at {backup}; copy {', '.join(owned)} from it into {home} "
+            "by hand before running any Potpie release"
         ) from exc
     raise DataMigrationError(
         f"upgrading the data in {home} failed at {migration_id}: {exc}. It was "
@@ -277,9 +295,26 @@ class HomeMigrator:
 
 
 def _has_data(home: Path) -> bool:
+    graph = _lite_path(home)
     return any(
-        (home / name).exists() for name in ("pots.json", "context_graph", "graph.json")
+        path.exists()
+        for path in (
+            home / "pots.json",
+            home / "context_graph",
+            home / "graph.json",
+            # A configured graph may sit anywhere, with no pot catalog yet.
+            graph,
+            graph.parent / "appendonlydir",
+        )
     )
+
+
+def _top_level(home: Path, path: Path) -> tuple[str, ...]:
+    """The home entry that holds ``path``, if it is in the home."""
+    path = Path(os.path.abspath(path))
+    if path == home or not path.is_relative_to(home):
+        return ()
+    return (path.relative_to(home).parts[0],)
 
 
 def _written_by(home: Path) -> str:
@@ -428,8 +463,12 @@ def _copy(entry: Path, target: Path) -> None:
         shutil.copy2(entry, target)
 
 
-def _restore(home: Path, backup: Path) -> None:
-    """Put the backup back; stop this process's graph servers first."""
+def _restore(home: Path, backup: Path, owned: list[str]) -> None:
+    """Put the ``owned`` entries back; stop this process's graph servers first.
+
+    Only those: a pot created by another process during the upgrade must
+    survive the rollback.
+    """
     from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
         shutdown_embedded_servers,
     )
@@ -440,19 +479,23 @@ def _restore(home: Path, backup: Path) -> None:
     # home, can attach after the check in migrate_home. Its next save would
     # overwrite the restored files, so leave the home and the backup alone.
     _refuse_if_graph_server_runs(home)
-    for entry in _stateful(home):
+    for name in owned:
+        entry = home / name
         if entry.is_dir() and not entry.is_symlink():
             shutil.rmtree(entry)
-        else:
+        elif entry.exists() or entry.is_symlink():
             entry.unlink()
-    for entry in backup.iterdir():
-        _copy(entry, home / entry.name)
+        if (backup / name).exists() or (backup / name).is_symlink():
+            _copy(backup / name, entry)
     logger.error("restored %s from %s after a failed upgrade", home, backup)
 
 
 def _prune_backups(home: Path) -> None:
+    # Only backups this runner named: a folder the user saved here stays.
     backups = sorted(
-        p for p in (home / _BACKUPS).iterdir() if p.is_dir() and "partial" not in p.name
+        p
+        for p in (home / _BACKUPS).iterdir()
+        if p.is_dir() and _BACKUP_NAME.fullmatch(p.name)
     )
     for old in backups[:-_KEEP_BACKUPS]:
         shutil.rmtree(old, ignore_errors=True)
