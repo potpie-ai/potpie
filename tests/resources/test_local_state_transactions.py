@@ -3,6 +3,7 @@ from __future__ import annotations
 # ruff: noqa: S101 - pytest unit tests use assertions intentionally.
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -87,7 +88,7 @@ def test_a_corrupt_state_file_is_refused_not_overwritten(
         read, write = config.list_public, lambda: config.set("backend", "embedded")
 
     for call in (read, write):
-        with pytest.raises(CorruptLocalState, match=str(path)):
+        with pytest.raises(CorruptLocalState, match=re.escape(str(path))):
             call()
 
     assert path.read_text(encoding="utf-8") == content
