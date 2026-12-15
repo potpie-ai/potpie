@@ -61,9 +61,6 @@ def configure_cli_logging(verbose: bool) -> None:
         "yes",
     )
     noisy = verbose or env_verbose
-    level = logging.DEBUG if noisy else logging.ERROR
-    for name in ("neo4j", "neo4j.io", "neo4j.notifications"):
-        logging.getLogger(name).setLevel(level)
     # httpx logs every request at INFO; keep CLI auth/read output clean.
     http_level = logging.DEBUG if noisy else logging.WARNING
     for name in ("httpx", "httpcore"):
@@ -88,7 +85,6 @@ class DoctorSnapshot:
     """Structured data for `doctor` command."""
 
     context_graph_enabled: bool
-    neo4j_effective_set: bool
     pot_maps_set: bool
     active_pot_id: str | None
     potpie_api_key_env: bool
@@ -156,7 +152,6 @@ def print_doctor_report(data: DoctorSnapshot, *, as_json: bool) -> None:
     if as_json:
         payload = {
             "context_graph_enabled": data.context_graph_enabled,
-            "neo4j_effective_set": data.neo4j_effective_set,
             "pot_maps_set": data.pot_maps_set,
             "active_pot_id": data.active_pot_id,
             "potpie_api_key_env": data.potpie_api_key_env,
@@ -176,10 +171,6 @@ def print_doctor_report(data: DoctorSnapshot, *, as_json: bool) -> None:
 
     ctx_rows: list[tuple[str, str]] = [
         ("CONTEXT_GRAPH_ENABLED", str(data.context_graph_enabled)),
-        (
-            "Neo4j URI (local)",
-            "set" if data.neo4j_effective_set else "(missing)",
-        ),
     ]
     if data.potpie_health_ok is not None:
         ctx_rows.append(
@@ -199,7 +190,7 @@ def print_doctor_report(data: DoctorSnapshot, *, as_json: bool) -> None:
         )
     _out.print(
         key_value_panel(
-            "Context graph (CLI uses Potpie /api/v2/context; Neo4j local optional)",
+            "Context graph (CLI uses Potpie /api/v2/context)",
             ctx_rows,
         )
     )
@@ -247,7 +238,6 @@ def print_unified_status_report(
         payload: dict[str, Any] = {
             "doctor": {
                 "context_graph_enabled": data.context_graph_enabled,
-                "neo4j_effective_set": data.neo4j_effective_set,
                 "pot_maps_set": data.pot_maps_set,
                 "active_pot_id": data.active_pot_id,
                 "potpie_api_key_env": data.potpie_api_key_env,

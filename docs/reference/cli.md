@@ -65,7 +65,7 @@ Python rather than in the database. The trace includes retrieval modes and
 fallback reasons, not bound values, embeddings or result text. The **rest of
 the search response still contains evidence**.
 
-The statement count covers instrumented retrieval calls (FalkorDB, Neo4j,
+The statement count covers instrumented retrieval calls (FalkorDB,
 Ladybug snapshot reads, SQLite passage reads and Qdrant search pages), not
 connection setup, health checks, or transactions. In-memory lookups aren't DB
 statements; custom adapters that don't instrument their calls won't report
@@ -100,7 +100,7 @@ statement count.
   `EXPLAIN QUERY PLAN` shows access paths such as a virtual-table scan, primary-key
   lookup or temporary sort (`kind: estimated`). It does not execute the read
   again and has no actual operator row counts or timings.
-- **Other reads:** no native plan is collected for Neo4j, Ladybug or a Qdrant
+- **Other reads:** no native plan is collected for Ladybug or a Qdrant
   search page. The standard managed-host policy refuses `--profile-plan`:
   DB operators can count rows before a pot filter. Use ordinary `--profile` there.
 
