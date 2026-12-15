@@ -116,8 +116,6 @@ def entity_row(
 def claim_row(props: Mapping[str, Any]) -> dict[str, Any]:
     raw = dict(props)
     raw.pop("group_id", None)
-    # Derived from the other properties; an importing pot computes its own.
-    raw.pop("exact_text_tokens", None)
     predicate = raw.pop("name", None)
     subject = raw.pop("subject_key", None)
     object_ = raw.pop("object_key", None)

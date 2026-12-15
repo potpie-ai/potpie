@@ -32,8 +32,6 @@ CONTRACT_EDGE_KEYS = frozenset(
         "environment",
         "evidence",
         "evidence_strength",
-        # Derived by the FalkorDB profile from the claim's other properties.
-        "exact_text_tokens",
         "expired_at",
         "fact",
         "fact_embedding",

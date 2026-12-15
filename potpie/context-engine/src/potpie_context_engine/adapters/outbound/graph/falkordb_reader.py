@@ -64,18 +64,11 @@ from potpie_context_engine.adapters.outbound.graph.falkordb_claim_cypher import 
     one_pot_per_graph,
     scoped_entity_cypher,
 )
-from potpie_context_engine.adapters.outbound.graph.claim_text_tokens import (
-    indexed_needles,
-)
 from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
     NO_GRAPH,
     FalkorDBGraphProvider,
     existing_indexes,
     read_query,
-)
-from potpie_context_engine.adapters.outbound.graph.falkordb_text_tokens import (
-    READY,
-    text_tokens_state,
 )
 from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
     _records_from_result,
@@ -247,7 +240,6 @@ class FalkorDBClaimQueryStore:
         self._claim_counts: OrderedDict[str, tuple[dict[str, int], float]] = (
             OrderedDict()
         )
-        self._text_indexed: OrderedDict[str, tuple[bool, float]] = OrderedDict()
 
     @property
     def match_mode(self) -> str:
@@ -398,18 +390,9 @@ class FalkorDBClaimQueryStore:
             fetch = limit
             if _checks_hydrated_rows(filter_):
                 fetch += max(limit // 4, _FETCH_MARGIN_MIN)
-        text_index = (
-            self._per_pot
-            and indexed_needles(filter_.exact_text_in) is not None
-            and self._has_text_index(filter_.pot_id)
-        )
         while True:
             query = build_claims_query(
-                filter_,
-                per_pot=self._per_pot,
-                limit=fetch,
-                embedding=embedding,
-                text_index=text_index,
+                filter_, per_pot=self._per_pot, limit=fetch, embedding=embedding
             )
             records = _records_from_result(
                 self._query(
@@ -473,24 +456,6 @@ class FalkorDBClaimQueryStore:
         self._remember_vector_index(
             name, False, time.monotonic() + _VECTOR_INDEX_RETRY_S
         )
-
-    def _has_text_index(self, pot_id: str) -> bool:
-        """Whether every claim of the pot carries indexed exact-text tokens."""
-        now = time.monotonic()
-        with self._lock:
-            known = self._text_indexed.get(pot_id)
-        if known is not None and known[1] > now:
-            return known[0]
-        try:
-            ready = text_tokens_state(self._get_graph(pot_id), pot_id) == READY
-        except Exception:  # noqa: BLE001 - the read looks at claim text instead
-            ready = False
-        with self._lock:
-            self._text_indexed[pot_id] = (ready, now + _VECTOR_INDEX_TTL_S)
-            self._text_indexed.move_to_end(pot_id)
-            while len(self._text_indexed) > _CLAIM_COUNT_CACHE:
-                self._text_indexed.popitem(last=False)
-        return ready
 
     def _predicate_counts(self, pot_id: str) -> Mapping[str, int] | None:
         """Claims per predicate in ``pot_id``'s own graph; None when unknown."""

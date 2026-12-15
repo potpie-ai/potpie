@@ -25,8 +25,6 @@ uv run python potpie/context-engine/scripts/bench_write_path.py \
 | `--preload N` | Entities written to each pot before the measured window |
 | `--no-journal` | Leave the mutation journal off |
 | `--embedder hash` | Embed claims with a deterministic embedder, to exercise the vector write |
-| `--text-tokens` | Prototype: give each pot the exact-text token index before the measured window |
-| `--records` | Each claim names a pull request in its fact, a URL and its source ref, so it has tokens to index |
 | `--engine-src DIR` | Benchmark another checkout's `src` directory against the same server |
 | `--profile FILE` | Write cProfile stats of one writer |
 | `--json FILE` | Append the result as one JSON line |

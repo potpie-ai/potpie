@@ -102,24 +102,6 @@ def claim_matches_time_filter(
     )
 
 
-def claim_search_text(row: ClaimRow) -> str:
-    """The lowercase text an exact-text filter looks for its needles in."""
-    return " ".join(
-        str(value)
-        for value in (
-            row.subject_key,
-            row.object_key,
-            row.claim_key,
-            row.fact,
-            row.description,
-            row.source_ref,
-            row.source_refs,
-            row.properties,
-        )
-        if value is not None
-    ).lower()
-
-
 def claim_matches_post_filter(
     row: ClaimRow, filter_: ClaimQueryFilter, *, query_time: datetime
 ) -> bool:
@@ -133,7 +115,20 @@ def claim_matches_post_filter(
         if values and (actual or "").lower() not in {value.lower() for value in values}:
             return False
     if filter_.exact_text_in or filter_.exact_text_pattern:
-        haystack = claim_search_text(row)
+        haystack = " ".join(
+            str(value)
+            for value in (
+                row.subject_key,
+                row.object_key,
+                row.claim_key,
+                row.fact,
+                row.description,
+                row.source_ref,
+                row.source_refs,
+                row.properties,
+            )
+            if value is not None
+        ).lower()
         if filter_.exact_text_in and not any(
             needle.lower() in haystack for needle in filter_.exact_text_in
         ):
