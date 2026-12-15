@@ -109,6 +109,8 @@ def scripted_daemon(
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        # A connection that a client left open must not hold up the close.
+        timeout = 5
 
         def do_POST(self) -> None:  # noqa: N802 - http.server's name
             length = int(self.headers.get("Content-Length", "0"))
@@ -151,7 +153,10 @@ def scripted_daemon(
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.daemon_threads = True
+    # Closing the server waits for every request it is still handling. A
+    # handler that outlived the daemon reported its client's hang-up on the
+    # stderr of whichever test ran next in the same process.
+    server.daemon_threads = False
     thread = threading.Thread(
         target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
     )
