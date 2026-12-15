@@ -72,6 +72,7 @@ The report ends with FalkorDB's memory and the peak resident memory of the bench
 | `--pots 30000,3000` | Limits the run to pots of these sizes, which must exist in the `--size` dataset. |
 | `--only <text>` | Runs the operations whose name contains the text. |
 | `--skip '<name>@<facts>'` | Leaves out one operation on pots of at least that many facts. Use the flag for reads that exhaust memory on an unpatched checkout. |
+| `--text-tokens` | Prototype. Gives each measured pot the exact-text token index first (`falkordb_text_tokens.enable_text_tokens`) and adds what the build took and the pot's memory before and after to the report. The index stays on the pot, so reseed before you time reads without it. |
 | `--budget`, `--max-runs` | Seconds and repetitions spent on each operation. |
 
 ## Time an older revision
