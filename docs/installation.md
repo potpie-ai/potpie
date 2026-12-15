@@ -102,7 +102,7 @@ If you installed with `pip`, run this command instead:
 python3 -m pip install --user --upgrade potpie
 ```
 
-A daemon from the earlier version keeps running after the upgrade, and the CLI reports it as `stale`. Restart the daemon to replace it:
+A daemon from the earlier version keeps running after the upgrade. The next command that needs it stops it and starts one from the new version with the same backend, which adds a few seconds to that command. To do this yourself instead, run:
 
 ```bash
 potpie daemon restart

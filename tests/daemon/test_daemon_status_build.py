@@ -16,6 +16,7 @@ from typer.testing import CliRunner
 from potpie import build_info
 from potpie.cli import main as host_cli
 from potpie.cli.commands import daemon as daemon_commands
+from potpie.daemon import lifecycle
 from potpie.daemon.lifecycle import Daemon
 from potpie.runtime import (
     PROTOCOL_VERSION,
@@ -53,6 +54,7 @@ class _Observer:
     ) -> None:
         self._result = result
         self.catalog_compatible = catalog_compatible
+        self.protocol_max = 3
 
     async def status(self) -> Success[DaemonStatusResult]:
         return Success(self._result)
@@ -79,13 +81,15 @@ def _attached_daemon(
 ) -> Daemon:
     """A detached daemon whose live status answer is ``served``.
 
-    The recorded PID is this test process, so liveness is genuinely true.
+    The recorded PID is this test process, so liveness is genuinely true; the
+    runtime lock a real daemon holds is reported held.
     """
     daemon = Daemon(home=tmp_path, in_process=False)
     discovery = SimpleNamespace(
         endpoint=SimpleNamespace(kind="uds", display=str(tmp_path / "runtime.sock"))
     )
     monkeypatch.setattr(daemon, "_recorded_pid", os.getpid)
+    monkeypatch.setattr(lifecycle, "_runtime_lock_held", lambda _home: True)
     observer = _Observer(served, catalog_compatible=catalog_compatible)
     monkeypatch.setattr(
         daemon, "_connection_for_pid", lambda _pid: (discovery, observer)

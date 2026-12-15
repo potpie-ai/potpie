@@ -50,6 +50,7 @@ def test_detached_ensure_starts_when_not_running(tmp_path: pathlib.Path, monkeyp
     )
     d._pending_instance_id = "test-instance"
     monkeypatch.setattr("potpie.daemon.lifecycle._pid_alive", lambda pid: True)
+    monkeypatch.setattr("potpie.daemon.lifecycle._runtime_lock_held", lambda home: True)
     res = d.ensure()
     assert res.state == DONE
     assert res.metadata["pid"] == 4242
@@ -59,8 +60,9 @@ def test_detached_ensure_starts_when_not_running(tmp_path: pathlib.Path, monkeyp
 def test_detached_ensure_reuses_running_daemon(tmp_path: pathlib.Path, monkeypatch):
     # Pretend a live daemon is already recorded.
     write_daemon_pid(tmp_path, 999999)
-    (tmp_path / "discovery.json").write_text('{"bind": "unix:/x/daemon.sock"}')
+    (tmp_path / "discovery.json").write_text('{"schema_version": 1}')
     monkeypatch.setattr("potpie.daemon.lifecycle._pid_alive", lambda pid: True)
+    monkeypatch.setattr("potpie.daemon.lifecycle._runtime_lock_held", lambda home: True)
 
     d = Daemon(home=tmp_path, in_process=False)
     res = d.ensure()

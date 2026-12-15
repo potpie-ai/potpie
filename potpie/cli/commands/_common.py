@@ -497,63 +497,22 @@ def get_engine_client(explicit_pot: str | None = None, *, runtime: Any | None = 
     if current_origin() == MANAGED_ORIGIN:
         return _managed_connection().engine(_managed_selector(explicit_pot))
 
-    from potpie.runtime import (
-        DaemonEngineClient,
-        HttpDaemonTransport,
-        LocalEngineClient,
-        ProtocolTransportError,
-    )
+    from potpie.runtime import LocalEngineClient
     from potpie.runtime.local_engine import build_local_resource_manager
 
     selector = _context_selector(explicit_pot)
     mode = os.getenv("CONTEXT_ENGINE_HOST_MODE", "daemon").strip().lower()
     if mode != "in_process":
-        from potpie.config.local_paths import (
-            default_home,
-        )
-        from potpie.daemon.discovery import (
-            DaemonDiscoveryError,
-            load_daemon_connection,
-        )
+        from potpie.config.local_paths import default_home
 
         home = Path(os.getenv("CONTEXT_ENGINE_HOME") or default_home()).resolve()
         try:
-            connection = load_daemon_connection(home)
-        except DaemonDiscoveryError as exc:
-            raise EngineClientError(
-                ProtocolTransportError(
-                    code="daemon_discovery_unavailable",
-                    message="canonical daemon discovery is unavailable",
-                    recommended_next_action="run 'potpie daemon restart'",
-                    retry_posture="safe",
-                )
-            ) from exc
-        key = (
-            str(home),
-            connection.discovery.instance_id,
-            selector.kind,
-            selector.value,
-        )
-        client = _state.get("engine_daemon_client")
-        if client is None or _state.get("engine_daemon_key") != key:
-            client = DaemonEngineClient(
-                selector=selector,
-                transport=HttpDaemonTransport(
-                    endpoint=connection.discovery.endpoint,
-                    bearer_token=connection.bearer_token,
-                ),
-                expected_instance_id=connection.discovery.instance_id,
-            )
-            handshake = _run_engine_awaitable(client.handshake())
-            if not getattr(handshake, "ok", False):
-                raise EngineClientError(
-                    _actionable_handshake_error(
-                        handshake.error, pid=connection.discovery.pid
-                    )
-                )
-            _state["engine_daemon_client"] = client
-            _state["engine_daemon_key"] = key
-        return client
+            return _daemon_engine_client(home, selector)
+        except EngineClientError as exc:
+            if getattr(exc.error, "code", None) not in _DAEMON_START_CURES:
+                raise
+            _start_daemon_on_demand(home, exc)
+        return _daemon_engine_client(home, selector)
 
     runtime = runtime if runtime is not None else get_runtime()
     from potpie.runtime.composition import LocalRuntimeComposition
@@ -593,6 +552,130 @@ def get_engine_client(explicit_pot: str | None = None, *, runtime: Any | None = 
         coordinator=coordinator,
         context_free_handler=context_free_handler,
     )
+
+
+#: Connection failures that starting the daemon, or replacing one from an
+#: older Potpie, can cure. Each happens before any operation is sent, so
+#: connecting again afterwards cannot repeat an operation.
+_DAEMON_START_CURES: Final[frozenset[str]] = frozenset(
+    {
+        "daemon_discovery_unavailable",
+        "daemon_unavailable",
+        "daemon_connection_lost",
+        "daemon_transport_failed",
+        "daemon_instance_mismatch",
+        "operation_catalog_mismatch",
+        "protocol_version_incompatible",
+    }
+)
+
+
+def _daemon_engine_client(home: Path, selector: Any):
+    """A handshaken client for the daemon recorded in ``home``, or raise."""
+    from potpie.daemon.discovery import DaemonDiscoveryError, load_daemon_connection
+    from potpie.runtime import (
+        DaemonEngineClient,
+        HttpDaemonTransport,
+        ProtocolTransportError,
+    )
+
+    try:
+        connection = load_daemon_connection(home)
+    except DaemonDiscoveryError as exc:
+        raise EngineClientError(
+            ProtocolTransportError(
+                code="daemon_discovery_unavailable",
+                message="canonical daemon discovery is unavailable",
+                recommended_next_action="run 'potpie daemon restart'",
+                retry_posture="safe",
+            )
+        ) from exc
+    key = (
+        str(home),
+        connection.discovery.instance_id,
+        selector.kind,
+        selector.value,
+    )
+    client = _state.get("engine_daemon_client")
+    if client is None or _state.get("engine_daemon_key") != key:
+        client = DaemonEngineClient(
+            selector=selector,
+            transport=HttpDaemonTransport(
+                endpoint=connection.discovery.endpoint,
+                bearer_token=connection.bearer_token,
+            ),
+            expected_instance_id=connection.discovery.instance_id,
+        )
+        handshake = _run_engine_awaitable(client.handshake())
+        if not getattr(handshake, "ok", False):
+            raise EngineClientError(
+                _actionable_handshake_error(
+                    handshake.error, pid=connection.discovery.pid
+                )
+            )
+        _state["engine_daemon_client"] = client
+        _state["engine_daemon_key"] = key
+    return client
+
+
+def _start_daemon_on_demand(home: Path, failure: EngineClientError) -> None:
+    """Start the daemon, or replace an older one, so the caller can reconnect.
+
+    Raises a plain account of what is wrong when no daemon this command could
+    start or replace will serve it: one from a newer or locally built Potpie,
+    or a process that holds the daemon's place but does not answer.
+    """
+    from potpie.daemon.lifecycle import Daemon, DaemonStartError, DaemonStopError
+    from potpie.runtime import ProtocolTransportError
+
+    if not is_json() and failure.error.code not in {
+        "operation_catalog_mismatch",
+        "protocol_version_incompatible",
+    }:
+        typer.echo("Potpie daemon is not answering; starting it…", err=True)
+    try:
+        status = Daemon(home=home, in_process=False).ensure_running()
+    except DaemonStartError as exc:
+        raise EngineClientError(
+            ProtocolTransportError(
+                code="daemon_start_failed",
+                message=f"Potpie could not start its daemon: {exc}",
+                details={"log": str(exc.log_path)} if exc.log_path else {},
+                recommended_next_action=(
+                    "see why in 'potpie daemon logs', then run 'potpie daemon start'"
+                ),
+                retry_posture="safe",
+            )
+        ) from exc
+    except DaemonStopError as exc:
+        raise EngineClientError(exc.error) from exc
+    if status["action"] == "replaced" and not is_json():
+        old = status.get("replaced_version")
+        typer.echo(
+            "Replaced the Potpie daemon from "
+            + (f"potpie {old}" if old else "an older Potpie")
+            + " with this version.",
+            err=True,
+        )
+    if status["action"] != "none" or status.get("ready"):
+        return
+    if status.get("compatible") is False:
+        # From a newer Potpie, or from this release built differently: which
+        # one should serve is the person's call, so say how, unchanged.
+        raise failure
+    pid = status.get("pid")
+    raise EngineClientError(
+        ProtocolTransportError(
+            code="daemon_not_answering",
+            message=f"The Potpie daemon (process {pid}) is running but not answering.",
+            details={"pid": pid},
+            recommended_next_action=(
+                "run 'potpie daemon restart'; if the daemon cannot be stopped, "
+                f"end process {pid} yourself and run 'potpie daemon start'"
+            ),
+            retry_posture="safe",
+        )
+    ) from failure
 
 
 def _actionable_handshake_error(error: object, *, pid: int) -> object:

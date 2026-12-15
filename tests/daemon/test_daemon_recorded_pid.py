@@ -54,6 +54,7 @@ def _started_daemon(
     owned = _OwnedController()
     monkeypatch.setattr(Daemon, "_new_controller", lambda *_a, **_k: owned)
     monkeypatch.setattr("potpie.daemon.lifecycle._pid_alive", lambda pid: True)
+    monkeypatch.setattr("potpie.daemon.lifecycle._runtime_lock_held", lambda home: True)
     daemon = Daemon(home=tmp_path, in_process=False)
     daemon._pending_endpoint = RuntimeEndpoint(
         kind="uds", address=str(tmp_path / "daemon.sock")
