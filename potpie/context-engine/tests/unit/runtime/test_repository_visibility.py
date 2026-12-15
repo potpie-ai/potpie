@@ -1318,10 +1318,19 @@ def test_documents_show_in_a_filtered_read_only_to_a_reader_of_the_whole_pot(
         )
         return len(runtime.graph.search(request).items)
 
-    # Not filtered: documents show. Filtered, they show only to a reader of
-    # the whole pot; to anyone else the search finds nothing.
+    def numbers() -> tuple:
+        return (
+            runtime.backend.analytics.counts(POT),
+            runtime.history(pot_id=POT, include_claims=False).subgraph_versions,
+        )
+
+    # Not filtered: documents and pot-wide numbers show. Filtered, only to a
+    # reader of the whole pot; anyone else finds no passage and no number.
     assert passages() > 0
     host["ids"] = [1]
     assert passages() == 0
+    assert numbers() == ({}, {})
     host["whole"] = True
     assert passages() > 0
+    counts, versions = numbers()
+    assert counts and versions
