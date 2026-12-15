@@ -237,6 +237,13 @@ def get_auth_service(runtime: Any | None = None):
 
 
 def get_config_service(runtime: Any | None = None):
+    # Before any runtime exists, read config.json directly: building one
+    # selects the graph backend from that same file, so a bad saved value
+    # would otherwise lock out the `config` commands that repair it.
+    if runtime is None and _state["runtime"] is None:
+        from potpie.runtime.composition import local_config_service
+
+        return local_config_service()
     from potpie.runtime.root_services import build_config_service
 
     return _get_root_product_service("config", build_config_service, runtime)

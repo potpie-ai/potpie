@@ -148,6 +148,11 @@ def default_backend_profile() -> str:
     return configured or default_setup_backend()
 
 
+def local_config_service() -> LocalConfigService:
+    """The ``config.json`` service alone, without building a runtime."""
+    return LocalConfigService()
+
+
 def default_host_mode() -> str:
     mode = (os.getenv("CONTEXT_ENGINE_HOST_MODE") or "daemon").strip().lower()
     if mode not in {"daemon", "in_process"}:
@@ -322,5 +327,6 @@ __all__ = [
     "LocalRuntimeComposition",
     "build_local_runtime",
     "default_backend_profile",
+    "local_config_service",
     "default_host_mode",
 ]
