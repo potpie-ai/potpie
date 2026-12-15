@@ -109,14 +109,16 @@ class CatalogSelectorResolver:
         # A lookup that fails is "cannot say": falling back to the active pot
         # would answer, and write, against a pot the repo may not belong to.
         # A URL selector (sent when the origin spells out its default port)
-        # also names the ``host:443/o/r`` key older versions stored.
+        # also matches sources stored under the older ``host:443/o/r`` key.
         keys = repo_ref_spellings(repo) if "://" in repo else (repo,)
         live_ids = {pot.pot_id for pot in pots if not is_archived(pot)}
         try:
-            for key in keys:
-                default_pot_id = await self._catalog.repo_default_for(actor, key)
-                if default_pot_id and default_pot_id in live_ids:
-                    return Success(ContextIdentity(str(default_pot_id)))
+            # Defaults only under the current key: ``host:443/o/r`` is also the
+            # current key of ``ssh://host:443/o/r``, so it cannot say whose
+            # default it holds. Source matching below uses every spelling.
+            default_pot_id = await self._catalog.repo_default_for(actor, keys[0])
+            if default_pot_id and default_pot_id in live_ids:
+                return Success(ContextIdentity(str(default_pot_id)))
         except Exception:  # noqa: BLE001
             return Failure(_catalog_unavailable())
         try:

@@ -1185,9 +1185,10 @@ def resolve_pot_scope(
     pots = _directory(host)
     # The answer names the pot every later call uses, so a lookup that fails
     # is refused rather than read as "no match" and sent to the active pot.
-    # The origin's older spelling (``host:443/o/r``) finds a default stored
-    # before default ports were dropped.
-    for repo_key in _current_repo_keys() if infer_from_repo else ():
+    # Only the current key: the older ``host:443/o/r`` spelling is also the
+    # current key of ``ssh://host:443/o/r``, so it cannot say whose default
+    # it holds.
+    for repo_key in _current_repo_keys()[:1] if infer_from_repo else ():
         default_pot = repo_default_pot_id(host, repo_key, strict=True)
         if default_pot:
             return default_pot, "repo_default"
@@ -1753,11 +1754,9 @@ def repo_keys_from_option(repo: str | None) -> tuple[str, ...]:
 
 
 def _repo_default_for_keys(host: Any, keys: tuple[str, ...]) -> str | None:
-    for key in keys:
-        pot_id = _repo_default_pot_id(host, key)
-        if pot_id:
-            return pot_id
-    return None
+    # Defaults are read under the current key only; an older spelling may
+    # be another scheme's current key (see ``resolve_pot_scope``).
+    return _repo_default_pot_id(host, keys[0]) if keys else None
 
 
 def _repo_identity_from_option(repo: str | None) -> str | None:

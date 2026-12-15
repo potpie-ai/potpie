@@ -968,47 +968,32 @@ def test_a_failed_pot_listing_does_not_mark_the_repo_default_stale(
     assert raised.value.error_code == "context_selection_unavailable"
 
 
-def test_a_default_stored_under_the_origins_older_spelling_still_routes(
-    monkeypatch,
-) -> None:
-    """An ``https://host:443`` origin was stored as ``host:443/o/r`` before."""
+def test_https_and_ssh_defaults_on_port_443_stay_separate(monkeypatch) -> None:
+    """``host:443/o/r`` is the SSH origin's key, never an HTTPS fallback.
+
+    Older versions stored ``https://host:443/o/r`` under that key too, so it
+    cannot say whose default it holds; reading or clearing it for the HTTPS
+    origin would act on the SSH default.
+    """
     from types import SimpleNamespace
 
     from potpie.cli import repo_location
-
-    defaults = {"github.com:443/acme/shop": "pot_shop", "github.com/acme/shop": None}
-    directory = SimpleNamespace(
-        active_pot=lambda: SimpleNamespace(pot_id="pot_active"),
-        list_pots=lambda: [SimpleNamespace(pot_id="pot_shop", archived=False)],
-        repo_default=lambda repo: defaults.get(repo),
-        list_repo_sources=lambda: [],
-    )
-    monkeypatch.setattr(_common, "_directory", lambda host=None: directory)
-    monkeypatch.setattr(
-        repo_location,
-        "run_git_probe",
-        lambda *_a, **_k: "https://github.com:443/acme/shop.git",
-    )
-
-    assert _common.resolve_pot_scope(None) == ("pot_shop", "repo_default")
-
-
-def test_default_show_and_clear_cover_the_older_spelling(monkeypatch) -> None:
-    """A binding stored as ``host:443/o/r`` is shown and cleared, not hidden."""
-    from types import SimpleNamespace
-
     from potpie.cli.commands import pots
     from potpie.cli.main import app
 
-    defaults = {"github.com:443/acme/shop": "pot_shop"}
+    defaults = {
+        "git.example.com/o/r": "pot_https",
+        "git.example.com:443/o/r": "pot_ssh",
+    }
 
     def _clear(*, repo):
         return defaults.pop(repo, None) is not None
 
     directory = SimpleNamespace(
-        active_pot=lambda: None,
+        active_pot=lambda: SimpleNamespace(pot_id="pot_active"),
         list_pots=lambda: [
-            SimpleNamespace(pot_id="pot_shop", name="shop", archived=False)
+            SimpleNamespace(pot_id=pid, name=pid, archived=False)
+            for pid in ("pot_https", "pot_ssh", "pot_active")
         ],
         repo_default=lambda repo: defaults.get(repo),
         clear_repo_default=_clear,
@@ -1018,29 +1003,35 @@ def test_default_show_and_clear_cover_the_older_spelling(monkeypatch) -> None:
     monkeypatch.setattr(_common, "_directory", lambda host=None: directory)
     monkeypatch.setattr(pots, "pot_directory", lambda **_k: directory)
     monkeypatch.setattr(pots, "get_root_runtime", lambda: None)
-    url = "https://github.com:443/acme/shop.git"
+    https = "https://git.example.com:443/o/r"
+    ssh = "ssh://git.example.com:443/o/r"
 
-    linked = _common.repo_pot_candidates(None, url, include_counts=False)
-    assert linked["default_pot_id"] == "pot_shop"
+    def _clear_https():
+        result = CliRunner().invoke(
+            app, ["--json", "pot", "default", "clear", "--repo", https]
+        )
+        assert result.exit_code == 0, result.output
+        return json.loads(result.output)["cleared"]
 
-    result = CliRunner().invoke(
-        app, ["--json", "pot", "default", "clear", "--repo", url]
+    assert _clear_https() is True
+    assert _clear_https() is False
+    assert defaults == {"git.example.com:443/o/r": "pot_ssh"}
+    assert (
+        _common.repo_pot_candidates(None, https, include_counts=False)["default_pot_id"]
+        is None
     )
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.output)["cleared"] is True
-    assert defaults == {}
+    assert (
+        _common.repo_pot_candidates(None, ssh, include_counts=False)["default_pot_id"]
+        == "pot_ssh"
+    )
 
-    # ``github.com:443/acme/shop`` is also the current key of the SSH origin
-    # ``ssh://github.com:443/acme/shop``: a different pot bound there stays.
-    defaults.update(
-        {"github.com/acme/shop": "pot_shop", "github.com:443/acme/shop": "pot_ssh"}
+    # Routing from an HTTPS clone does not pick up the SSH default either.
+    monkeypatch.setattr(
+        repo_location, "run_git_probe", lambda *_a, **_k: https + ".git"
     )
-    result = CliRunner().invoke(
-        app, ["--json", "pot", "default", "clear", "--repo", url]
-    )
-    assert result.exit_code == 0, result.output
-    assert json.loads(result.output)["cleared"] is True
-    assert defaults == {"github.com:443/acme/shop": "pot_ssh"}
+    assert _common.resolve_pot_scope(None) == ("pot_active", "active_pot")
+    monkeypatch.setattr(repo_location, "run_git_probe", lambda *_a, **_k: ssh)
+    assert _common.resolve_pot_scope(None) == ("pot_ssh", "repo_default")
 
 
 def test_the_daemon_selector_keeps_the_scheme_when_an_older_spelling_exists(

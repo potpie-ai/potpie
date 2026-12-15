@@ -8,7 +8,6 @@ import typer
 
 from potpie.cli.commands._common import (
     EXIT_UNAVAILABLE,
-    repo_keys_from_option,
     confirm_destructive_operation,
     contract,
     current_repo_identity_for_cli,
@@ -572,19 +571,10 @@ def pot_default_clear(repo: str = typer.Option("current", "--repo")) -> None:
     with contract():
         host = get_root_runtime()
         repo_key = _repo_key_from_option(repo)
-        directory = pot_directory(runtime=host)
-        # A binding an older version stored as ``host:443/o/r`` is cleared
-        # too, not left routing behind a "not set". That spelling is also the
-        # current key of ``ssh://host:443/o/r``, so when the canonical key had
-        # its own binding, only an older spelling bound to the same pot goes.
-        primary, *older = repo_keys_from_option(repo) or (repo_key,)
-        primary_pot = directory.repo_default(repo=primary)
-        cleared = directory.clear_repo_default(repo=primary)
-        primary_was_set = cleared
-        for key in older:
-            if primary_was_set and directory.repo_default(repo=key) != primary_pot:
-                continue
-            cleared = directory.clear_repo_default(repo=key) or cleared
+        # Only the current key: ``host:443/o/r``, which older versions stored
+        # for ``https://host:443/o/r``, is also the current key of
+        # ``ssh://host:443/o/r``, so clearing it could drop the SSH default.
+        cleared = pot_directory(runtime=host).clear_repo_default(repo=repo_key)
         emit(
             {"repo": repo_key, "cleared": cleared},
             human=(
