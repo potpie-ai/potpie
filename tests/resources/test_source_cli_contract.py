@@ -401,8 +401,10 @@ def test_source_status_names_a_missing_source_not_a_missing_pot(tmp_path) -> Non
     assert payload["recommended_next_action"] == (
         f"list the pot's sources with 'potpie source list --pot local:{pot.pot_id}'"
     )
-    with pytest.raises(PotNotFound):
+    with pytest.raises(PotNotFound) as missing_pot:
         service.source_status(pot_id="no-such-pot", source_id="src-typo")
+    # SourceNotFound subclasses PotNotFound, so check the exact type.
+    assert type(missing_pot.value) is PotNotFound
 
 
 def test_source_status_no_id_human_output_contains_kind_and_location() -> None:
