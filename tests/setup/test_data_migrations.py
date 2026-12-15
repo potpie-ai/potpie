@@ -294,10 +294,13 @@ def test_a_retry_in_the_same_second_gets_its_own_backup(tmp_path, monkeypatch):
     assert len(list((home / "backups").iterdir())) == 2
 
 
-def test_a_format_file_linked_outside_the_home_is_refused(tmp_path, monkeypatch):
+@pytest.mark.parametrize("target", ["elsewhere/format.json", ".potpie/data/x.sock"])
+def test_a_format_file_linked_where_the_backup_misses_is_refused(
+    tmp_path, monkeypatch, target
+):
     home = _old_home(tmp_path)
-    real = tmp_path / "elsewhere" / "format.json"
-    real.parent.mkdir()
+    real = tmp_path / target
+    real.parent.mkdir(parents=True)
     real.write_text(json.dumps({"format": 1}))
     (home / "format.json").symlink_to(real)
     applied = []
