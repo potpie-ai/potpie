@@ -181,6 +181,12 @@ def _folder_replace_refusal(path: Path) -> str | None:
         return (
             f"it holds files that are not part of a snapshot: {', '.join(foreign[:5])}"
         )
+    try:
+        # A manifest next to unrelated files is not enough: the graph files
+        # and every declared resource must be there and readable.
+        _read_folder(path)
+    except SnapshotIOError as exc:
+        return f"it is not a complete Potpie snapshot ({exc})"
     return None
 
 
@@ -377,6 +383,15 @@ def _replace_staged(stage: Path, destination: Path, *, overwrite: bool) -> None:
         f"{_backup_prefix(destination)}{secrets.token_hex(6)}"
     )
     os.replace(destination, backup)
+    if backup.is_dir() and not backup.is_symlink():
+        # Files may have appeared since the destination was checked, so check
+        # the folder actually moved aside before it is deleted.
+        refusal = _folder_replace_refusal(backup)
+        if refusal:
+            os.replace(backup, destination)
+            raise SnapshotIOError(
+                f"refusing to replace export destination {destination}: {refusal}"
+            )
     try:
         os.replace(stage, destination)
     except BaseException:

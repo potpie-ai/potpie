@@ -359,7 +359,12 @@ def _snapshot_folder_plus(tmp_path: Path, extra: str) -> Path:
 
 @pytest.mark.parametrize(
     "layout",
-    ["unrelated-files", "non-snapshot-manifest", "snapshot-plus-foreign-file"],
+    [
+        "unrelated-files",
+        "non-snapshot-manifest",
+        "manifest-without-graph-files",
+        "snapshot-plus-foreign-file",
+    ],
 )
 def test_overwrite_refuses_a_folder_that_is_not_a_snapshot(
     tmp_path: Path, layout: str
@@ -367,6 +372,14 @@ def test_overwrite_refuses_a_folder_that_is_not_a_snapshot(
     if layout == "snapshot-plus-foreign-file":
         destination = _snapshot_folder_plus(tmp_path, "notes.txt")
         keep = destination / "notes.txt"
+    elif layout == "manifest-without-graph-files":
+        destination = tmp_path / "backups"
+        destination.mkdir()
+        (destination / "manifest.json").write_text(
+            '{"format_version": "2"}', encoding="utf-8"
+        )
+        keep = destination / "README.md"
+        keep.write_text("my notes", encoding="utf-8")
     else:
         destination = tmp_path / "backups"
         destination.mkdir()
@@ -446,6 +459,32 @@ def test_overwrite_checks_snapshot_contents_and_manifest_fields(tmp_path: Path) 
         with pytest.raises(ValueError, match="not a valid Potpie snapshot manifest"):
             write_snapshot(str(folder), payload, overwrite=True)
         assert (folder / "resources" / "guide" / "intro" / "0000.txt").is_file()
+
+
+def test_overwrite_keeps_a_file_that_appears_while_the_export_is_staged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from potpie.cli import snapshot_io
+
+    folder = tmp_path / "backup"
+    write_snapshot(str(folder), _payload())
+    late = folder / "notes.txt"
+    recover = snapshot_io.recover_interrupted_replace
+
+    def add_file_after_the_checks(destination: Path) -> None:
+        recover(destination)
+        late.write_text("keep", encoding="utf-8")
+
+    monkeypatch.setattr(
+        snapshot_io, "recover_interrupted_replace", add_file_after_the_checks
+    )
+
+    with pytest.raises(ValueError, match="notes.txt"):
+        write_snapshot(str(folder), _payload(), overwrite=True)
+
+    assert late.read_text(encoding="utf-8") == "keep"
+    assert (folder / "manifest.json").is_file()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["backup"]
 
 
 def test_write_snapshot_refuses_the_filesystem_root() -> None:
