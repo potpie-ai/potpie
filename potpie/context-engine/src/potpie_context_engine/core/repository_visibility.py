@@ -412,10 +412,14 @@ def plan_hidden(
     """Whether a plan, and the commit applying it, came from a source not allowed.
 
     Its source id, when it has one, must be allowed, and so must its
-    repository, when it has one. A plan tied to no source stays visible.
+    repository, when it has one. A plan from a repository with no source id
+    is an untagged import when the host names sources by id. A plan tied to
+    no source stays visible.
     """
     if allowed is None:
         return False
+    if allowed.require_source_ids and source_id is None and repository is not None:
+        return True
     return (source_id is not None and not allowed.allows_id(source_id)) or (
         repository is not None and not allowed.allows_repository(repository)
     )

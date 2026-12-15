@@ -369,6 +369,16 @@ def test_a_kind_the_host_did_not_answer_allows_nothing():
         plan_hidden(ids_only, None, None),
         plan_hidden(None, 7, REPO_A),
     ] == [True, False, False, True, False, False]
+    # Naming sources by id, a plan from a repository with no id is an
+    # untagged import: hidden, as what it wrote is.
+    by_id = AllowedSources(
+        ids=frozenset({7}), repositories=frozenset({REPO_A}), require_source_ids=True
+    )
+    assert [
+        plan_hidden(by_id, None, REPO_A),
+        plan_hidden(by_id, 7, REPO_A),
+        plan_hidden(by_id, None, None),
+    ] == [True, False, False]
 
 
 def test_a_reader_allowing_only_names_hides_what_was_written_with_an_id_too():
