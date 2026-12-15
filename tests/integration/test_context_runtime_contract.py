@@ -19,6 +19,7 @@ from typer.testing import CliRunner
 
 from potpie.cli import main as cli_main
 from potpie.cli.commands import _common
+from potpie.config.local import LocalConfigService
 from potpie.daemon.discovery import write_daemon_pid
 from potpie.daemon.http.ui import frontend_dist_dir
 from potpie.daemon.lifecycle import Daemon
@@ -164,6 +165,26 @@ def test_daemon_restart_preserves_running_backend(
         assert daemon.status()["backend"] == "embedded"
     finally:
         _stop_daemon(runtime_home, pid=restarted_pid)
+
+
+def test_a_daemon_started_without_the_env_uses_the_backend_setup_saved(
+    isolated_daemon_runtime: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a reboot no shell sets CONTEXT_ENGINE_BACKEND; config.json does."""
+    runtime_home = isolated_daemon_runtime
+    LocalConfigService(home=runtime_home).write_defaults(
+        SetupPlan(backend="embedded", embeddings="none")
+    )
+    monkeypatch.delenv("CONTEXT_ENGINE_BACKEND")
+    monkeypatch.delenv("GRAPH_DB_BACKEND", raising=False)
+    daemon = Daemon(home=runtime_home, in_process=False, startup_timeout_s=15)
+    pid: int | None = None
+    try:
+        pid = int(daemon.start()["pid"])
+
+        assert daemon.status()["backend"] == "embedded"
+    finally:
+        _stop_daemon(runtime_home, pid=pid)
 
 
 def test_fresh_controller_can_status_then_typed_stop_existing_daemon(
