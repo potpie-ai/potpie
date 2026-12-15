@@ -18,7 +18,7 @@ potpie doctor
 
 ## Fix the daemon
 
-Commands that need the daemon start it when it is not running, for example after a reboot, and remove the files a stopped daemon left in `~/.potpie`. They also replace a daemon left running by an older Potpie version. They leave alone a daemon that runs but does not answer, and one from a newer or locally built Potpie, and report the command that fixes it. With `CONTEXT_ENGINE_HOST_MODE=in_process`, no daemon is used or started. Later versions cannot stop a daemon started by Potpie 2.0.0. Commands report its process ID instead; end that process yourself, then run the command again.
+Commands that need the daemon start it when it is not running, for example after a reboot, and remove the files a stopped daemon left in `~/.potpie`. They also replace a daemon left running by an older Potpie version when this version cannot use it. They leave alone a daemon that runs but does not answer, and one from a newer or locally built Potpie, and report the command that fixes it. With `CONTEXT_ENGINE_HOST_MODE=in_process`, no daemon is used or started. Later versions cannot stop a daemon started by Potpie 2.0.0. Commands report its process ID instead; end that process yourself, then run the command again.
 
 Use these commands to check, read, and restart the daemon:
 
@@ -31,7 +31,7 @@ potpie daemon restart
 
 `daemon status` exits with `0` when the daemon is ready and compatible with this CLI's protocol and operation catalog, and `2` otherwise (when the daemon is down, does not answer, or is incompatible). In a script, check `potpie --json daemon status` before calling `potpie daemon start`, because `daemon start` fails if an unresponsive or incompatible daemon is still running.
 
-If a different Potpie version started the daemon, `daemon status` reports `stale: true` (exiting `0` if compatible, or `2` with `daemon_incompatible` if not). The next command replaces a daemon from an older version by itself; run `potpie daemon restart` to replace any other. If a live daemon does not answer, `daemon restart` refuses because it cannot read the running backend; run `potpie daemon stop`, or inspect the `pid` from `potpie --json daemon status` and stop the stuck `potpie-daemon` process manually before running `potpie daemon start`.
+If a different Potpie version started the daemon, `daemon status` reports `stale: true` (exiting `0` if compatible, or `2` with `daemon_incompatible` if not). The next command replaces an incompatible daemon from an older version by itself. Run `potpie daemon restart` to replace any other, including a compatible daemon that still runs older code. If a live daemon does not answer, `daemon restart` refuses because it cannot read the running backend; run `potpie daemon stop`, or inspect the `pid` from `potpie --json daemon status` and stop the stuck `potpie-daemon` process manually before running `potpie daemon start`.
 
 The daemon writes its log to `logs/potpied.log` in the Potpie home directory (`~/.potpie`). `daemon logs` shows the last 200 lines by default.
 

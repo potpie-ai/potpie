@@ -102,7 +102,7 @@ If you installed with `pip`, run this command instead:
 python3 -m pip install --user --upgrade potpie
 ```
 
-A daemon from the earlier version keeps running after the upgrade. The next command that needs it stops it and starts one from the new version with the same backend, which adds a few seconds to that command. To do this yourself instead, run:
+A daemon from the earlier version keeps running after the upgrade. If the new version cannot use it, the next command that needs it stops it and starts one from the new version with the same backend, which adds a few seconds to that command. If the old daemon still works with the new version, commands keep using it, and it keeps running the old code until you restart it. Run this command after every upgrade:
 
 ```bash
 potpie daemon restart

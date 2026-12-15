@@ -66,14 +66,33 @@ def _crashed_daemon(home: Path) -> int:
     return pid
 
 
-def _resolve(*, json_output: bool) -> subprocess.Popen[str]:
-    args = (sys.executable, *_CLI, *(("--json",) if json_output else ()))
-    return subprocess.Popen(
-        (*args, "resolve", "how do we deploy"),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+@pytest.fixture
+def resolve(runtime_home: Path):
+    """Start ``potpie resolve`` processes; kill any still running at teardown.
+
+    Torn down before ``runtime_home``, so a command that timed out cannot
+    outlive the test or race the daemon's cleanup.
+    """
+    started: list[subprocess.Popen[str]] = []
+
+    def run(*, json_output: bool) -> subprocess.Popen[str]:
+        args = (sys.executable, *_CLI, *(("--json",) if json_output else ()))
+        command = subprocess.Popen(
+            (*args, "resolve", "how do we deploy"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        started.append(command)
+        return command
+
+    try:
+        yield run
+    finally:
+        for command in started:
+            if command.poll() is None:
+                command.kill()
+            command.communicate()
 
 
 def _boots(home: Path) -> int:
@@ -82,12 +101,12 @@ def _boots(home: Path) -> int:
 
 
 def test_a_command_after_a_crash_starts_the_daemon_and_is_served(
-    runtime_home: Path,
+    runtime_home: Path, resolve
 ) -> None:
     crashed = _crashed_daemon(runtime_home)
     assert read_daemon_pid(runtime_home) == crashed
 
-    command = _resolve(json_output=False)
+    command = resolve(json_output=False)
     stdout, stderr = command.communicate(timeout=90)
 
     # No pot exists, so the daemon's own selection answers: it was reached.
@@ -99,11 +118,11 @@ def test_a_command_after_a_crash_starts_the_daemon_and_is_served(
     assert Daemon(home=runtime_home, in_process=False).status()["ready"] is True
 
 
-def test_commands_started_together_boot_one_daemon(runtime_home: Path) -> None:
+def test_commands_started_together_boot_one_daemon(runtime_home: Path, resolve) -> None:
     _crashed_daemon(runtime_home)
     boots_before = _boots(runtime_home)
 
-    commands = [_resolve(json_output=True) for _ in range(4)]
+    commands = [resolve(json_output=True) for _ in range(4)]
     outputs = [command.communicate(timeout=120) for command in commands]
 
     for command, (stdout, stderr) in zip(commands, outputs, strict=True):
@@ -115,11 +134,11 @@ def test_commands_started_together_boot_one_daemon(runtime_home: Path) -> None:
 
 
 def test_in_process_mode_never_starts_a_daemon(
-    runtime_home: Path, monkeypatch: pytest.MonkeyPatch
+    runtime_home: Path, resolve, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("CONTEXT_ENGINE_HOST_MODE", "in_process")
 
-    command = _resolve(json_output=True)
+    command = resolve(json_output=True)
     stdout, stderr = command.communicate(timeout=90)
 
     assert command.returncode == 1, stdout + stderr

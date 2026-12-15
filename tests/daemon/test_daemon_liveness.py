@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -211,6 +212,29 @@ def test_status_keeps_records_while_the_runtime_lock_is_held(tmp_path: Path) -> 
 
     assert status["up"] is True
     assert read_daemon_pid(tmp_path) == os.getpid()
+
+
+def test_status_waits_for_a_start_in_progress_before_probing(tmp_path: Path) -> None:
+    """Probing the runtime lock takes it, which would refuse a daemon booting."""
+    write_daemon_pid(tmp_path, os.getpid())
+    start = RuntimeOwnershipLock((tmp_path / "daemon.start.lock").resolve())
+    assert start.acquire().ok
+    seen: list[dict[str, Any]] = []
+    probe = threading.Thread(
+        target=lambda: seen.append(Daemon(home=tmp_path, in_process=False).status())
+    )
+    try:
+        probe.start()
+        probe.join(timeout=0.5)
+        waited = probe.is_alive()
+        records_kept = read_daemon_pid(tmp_path) == os.getpid()
+    finally:
+        start.release()
+    probe.join(timeout=10)
+
+    assert waited and records_kept
+    assert seen[0]["up"] is False
+    assert read_daemon_pid(tmp_path) is None
 
 
 def test_a_recorded_daemon_process_is_never_signalled() -> None:

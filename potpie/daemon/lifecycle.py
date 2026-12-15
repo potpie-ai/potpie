@@ -139,6 +139,7 @@ class Daemon:
     #: this invocation started it is the PID the daemon reported for itself,
     #: which differs from the launched PID under a Windows venv redirector.
     _controller_daemon_pid: int | None = field(default=None, init=False, repr=False)
+    _holds_start_lock: bool = field(default=False, init=False, repr=False)
 
     def discovery(self) -> dict[str, object] | None:
         """Return the single canonical daemon discovery document."""
@@ -169,13 +170,29 @@ class Daemon:
                 "detail": _legacy_daemon_message(legacy_pid),
             }
         pid = self._recorded_pid()
-        # A live daemon holds the runtime lock until it exits, and the OS drops
-        # the lock with the process. A live PID alone can be any process that
-        # reused the number after a reboot; then the records are stale too.
-        up = bool(pid and _pid_alive(pid) and _runtime_lock_held(self.home))
-        if pid is not None and not up:
-            self._cleanup_runtime_records()
-            pid = None
+        up = False
+        if pid is not None:
+            # A live daemon holds the runtime lock until it exits, and the OS
+            # drops the lock with the process. A live PID alone can be any
+            # process that reused the number after a reboot; then the records
+            # are stale too. Probing that lock takes it for a moment, so wait
+            # out any start in progress: a probe must never hold the lock just
+            # when a new daemon tries to take it.
+            try:
+                with self._start_lock():
+                    up = _pid_alive(pid) and _runtime_lock_held(self.home)
+                    if not up:
+                        self._cleanup_runtime_records()
+                        pid = None
+            except DaemonStartError as exc:
+                return {
+                    "up": False,
+                    "ready": False,
+                    "mode": "detached",
+                    "home": str(self.home),
+                    "pid": None,
+                    "detail": str(exc),
+                }
         result: dict[str, Any] = {
             "up": up,
             "ready": False,
@@ -315,16 +332,16 @@ class Daemon:
             if status.get("legacy"):
                 raise DaemonStopError(_legacy_daemon_error(status["pid"]))
             if not status["up"]:
-                info = self._start_unlocked(backend=backend)
-                return {**status, **info, "up": True, "action": "started"}
+                self._start_unlocked(backend=backend)
+                return {**self.status(), "action": "started"}
             if status.get("compatible") is False and status.get("older"):
                 old_backend = status.get("backend")
                 self.stop()
-                info = self._start_unlocked(
+                self._start_unlocked(
                     backend=old_backend if isinstance(old_backend, str) else None
                 )
                 return {
-                    **info,
+                    **self.status(),
                     "action": "replaced",
                     "replaced_pid": status.get("pid"),
                     "replaced_version": status.get("version"),
@@ -478,9 +495,12 @@ class Daemon:
         Separate from the runtime lock the daemon holds while it lives: this
         one covers the moments before a new daemon takes that lock. Waiting
         callers poll, and give up only after the holder could have finished a
-        stop and a full start.
+        stop and a full start. Reentrant within one ``Daemon``.
         """
 
+        if self._holds_start_lock:
+            yield
+            return
         lock = RuntimeOwnershipLock((self.home / START_LOCK_FILENAME).resolve())
         deadline = time.monotonic() + self.startup_timeout_s + _START_LOCK_MARGIN_S
         while isinstance(lock.acquire(), Failure):
@@ -489,9 +509,11 @@ class Daemon:
                     "another Potpie command is still starting the daemon"
                 )
             time.sleep(_START_LOCK_POLL_S)
+        self._holds_start_lock = True
         try:
             yield
         finally:
+            self._holds_start_lock = False
             lock.release()
 
     def _new_controller(self, *, backend: str | None) -> DaemonController:

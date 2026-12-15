@@ -168,6 +168,7 @@ def test_a_command_replaces_a_daemon_from_an_older_release(
         sys.modules[__name__], "_OLDER_BUILD_DAEMON", older_release, raising=True
     )
     launcher, old_pid = _start_older_build_daemon(isolated_home, monkeypatch)
+    replacement_pid: int | None = None
     try:
         _common.set_json(True)
         try:
@@ -178,6 +179,7 @@ def test_a_command_replaces_a_daemon_from_an_older_release(
         while _alive(old_pid) and time.monotonic() < deadline:
             time.sleep(0.05)
         current = Daemon(home=isolated_home, in_process=False).status()
+        replacement_pid = current["pid"]
 
         # No pot exists, so the new daemon's selection answers: it was reached.
         assert json.loads(result.stdout)["code"] == "no_active_pot", result.stdout
@@ -188,9 +190,11 @@ def test_a_command_replaces_a_daemon_from_an_older_release(
     finally:
         with contextlib.suppress(Exception):
             Daemon(home=isolated_home, in_process=False).stop()
-        if _alive(old_pid):
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(old_pid, signal.SIGKILL)
+        # Test cleanup of the processes this test started, if a stop failed.
+        for pid in (old_pid, replacement_pid):
+            if pid is not None and _alive(pid):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
         del launcher
 
 
