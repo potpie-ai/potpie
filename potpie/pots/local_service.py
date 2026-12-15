@@ -161,13 +161,15 @@ class LocalPotManagementService:
         return [_repo_source(r) for r in self.store.list_repo_sources()]
 
     def source_status(self, *, pot_id: str, source_id: str) -> SourceInfo:
+        if pot_id not in self.store.pot_ids():
+            raise PotNotFound(f"No pot matching '{pot_id}'.")
         for row in self.store.list_sources(pot_id=pot_id):
             if row.get("source_id") == source_id:
                 return _source(row)
         raise SourceNotFound(
             f"No source '{source_id}' in pot '{pot_id}'.",
             recommended_next_action=(
-                f"list the pot's sources with 'potpie source list --pot {pot_id}'"
+                f"list the pot's sources with 'potpie source list --pot local:{pot_id}'"
             ),
         )
 

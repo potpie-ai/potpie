@@ -384,6 +384,7 @@ def test_source_status_names_a_missing_source_not_a_missing_pot(tmp_path) -> Non
 
     from potpie.pots.local_service import LocalPotManagementService
     from potpie.pots.local_store import LocalPotStore
+    from potpie_context_engine.core.errors import PotNotFound
 
     service = LocalPotManagementService(
         store=LocalPotStore(home=tmp_path / "home"), backend=SimpleNamespace()
@@ -398,8 +399,10 @@ def test_source_status_names_a_missing_source_not_a_missing_pot(tmp_path) -> Non
     payload = json.loads(result.output)
     assert payload["code"] == "source_not_found"
     assert payload["recommended_next_action"] == (
-        f"list the pot's sources with 'potpie source list --pot {pot.pot_id}'"
+        f"list the pot's sources with 'potpie source list --pot local:{pot.pot_id}'"
     )
+    with pytest.raises(PotNotFound):
+        service.source_status(pot_id="no-such-pot", source_id="src-typo")
 
 
 def test_source_status_no_id_human_output_contains_kind_and_location() -> None:
