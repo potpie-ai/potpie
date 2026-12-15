@@ -94,7 +94,7 @@ from .mutation_execution_service import (
 )
 from .mutation_preparation import propose_mutation
 from .ports.claim_query import AllowedSources
-from .repository_visibility import allowed_for_read, plan_hidden
+from .repository_visibility import NoteAuthor, allowed_for_read, plan_hidden
 from .mutation_state import (
     _claim_keys_from_record,
     _dedupe_claim_rows,
@@ -174,10 +174,12 @@ class GraphWorkbenchService(GraphCommitSurface):
         source_repository: Callable[[str], str | None] | None = None,
         source_id: Callable[[str], int | None] | None = None,
         allowed_sources: Callable[[str], AllowedSources | None] | None = None,
+        note_author: Callable[[str], NoteAuthor | None] | None = None,
     ) -> None:
         self.backend = backend
         self.source_repository = source_repository
         self.source_id = source_id
+        self.note_author = note_author
         self.allowed_sources = allowed_sources
         self.plan_store = plan_store
         self.inbox_store = inbox_store

@@ -219,6 +219,7 @@ def propose_mutation(
                 repository=self.source_repository,
                 source_id=self.source_id,
                 query=self.backend.claim_query,
+                author=self.note_author,
             )
         except (ClaimLifecycleConflict, MutationBatchValidationError) as exc:
             status = GraphMutationPlanStatus.invalid.value

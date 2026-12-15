@@ -82,6 +82,9 @@ class AllowedSources:
     any_source: bool = False
     #: Repositories never allowed, whatever the lists say: removed from the pot.
     hidden_repositories: frozenset[str] = frozenset()
+    #: The host names sources by id: what records a repository but no source
+    #: id is an untagged import, hidden until it is written again with one.
+    require_source_ids: bool = False
 
     def allows_id(self, source_id: int) -> bool:
         return self.any_source or source_id in self.ids

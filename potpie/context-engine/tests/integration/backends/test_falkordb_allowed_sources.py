@@ -21,7 +21,11 @@ from potpie_context_engine.core.ports.claim_query import (
     AllowedSources,
     ClaimQueryFilter,
 )
-from potpie_context_engine.core.repository_visibility import is_hidden
+from potpie_context_engine.core.repository_visibility import (
+    NoteAuthor,
+    is_hidden,
+    provenance_of,
+)
 from potpie_context_engine.core.runtime import build_graph_runtime_with_sources
 from potpie_context_engine.testing import (
     InMemoryGraphInboxStore,
@@ -117,6 +121,13 @@ def test_the_in_query_rule_matches_the_shared_one(graph):
             repositories=frozenset({"a/b/c", "a/b/d"}),
             hidden_repositories=frozenset({"a/b/d"}),
         ),
+        # A host that names sources by id: a repository with no id is an
+        # untagged import, hidden.
+        AllowedSources(
+            ids=frozenset({1, 2}),
+            repositories=frozenset({"a/b/c"}),
+            require_source_ids=True,
+        ),
     ]
     cases = [
         {},
@@ -151,6 +162,11 @@ def test_the_in_query_rule_matches_the_shared_one(graph):
         {"prov_sources": "[true]"},
         {"prov_repositories": "[a/b/c]"},
         {"prov_repositories": '["NONE"]', "prov_sources": '[1, "x"]'},
+        # Notes by verified authors, alone and on an import.
+        {"prov_authors": ["u1"], "prov_partial": True},
+        {"prov_authors": ["u1"], "prov_sources": [3], "prov_repositories": ["a/b/c"]},
+        # An untagged import a write tied to no source touched later.
+        {"prov_repositories": ["NONE", "a/b/c"]},
     ]
     for index, props in enumerate(cases):
         graph.query(
@@ -172,13 +188,18 @@ def test_the_in_query_rule_matches_the_shared_one(graph):
     assert [
         index for index, props in enumerate(cases) if is_hidden(props, readers[4])
     ] == [4, 6, 11, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]
-    # Only what records every source allowed, no source, or the NONE marker.
+    # Only what records no source, or every source it records allowed: the
+    # NONE marker no longer shows an element that records a source (8, 30).
     assert [
         index for index, props in enumerate(cases) if not is_hidden(props, readers[0])
-    ] == [0, 1, 3, 5, 8, 9, 10, 12, 14, 15, 16]
+    ] == [0, 1, 3, 5, 9, 10, 12, 14, 15, 16, 28, 30]
     assert [
         index for index, props in enumerate(cases) if not is_hidden(props, readers[3])
-    ] == [0, 8, 9, 14, 15]
+    ] == [0, 9, 14, 15, 28]
+    # Naming sources by id hides the untagged imports among those (3, 10, 16, 30).
+    assert [
+        index for index, props in enumerate(cases) if not is_hidden(props, readers[6])
+    ] == [0, 1, 5, 9, 12, 14, 15, 28]
 
 
 def test_reads_fill_their_page_from_the_one_allowed_source(graph):
@@ -282,3 +303,77 @@ def test_reads_fill_their_page_from_the_one_allowed_source(graph):
         "around": set(),
         "entities": {"service:n", "service:m"},
     }
+
+
+def test_falkordb_keeps_each_kind_of_provenance_and_filters_by_it(graph):
+    backend = FalkorDBGraphBackend(
+        Settings(), graph_provider=lambda _pot: graph, embedder=_Embedder()
+    )
+    ensure_pot_indexes(
+        graph, vector_dimensions=_Embedder.dimensions, vector_min_facts=0
+    )
+    host: dict = {"id": None, "repo": None, "author": None, "ids": None, "repos": None}
+    stores = (backend, InMemoryGraphPlanStore(), InMemoryGraphInboxStore())
+    runtime = build_graph_runtime_with_sources(
+        *stores,
+        source_repository=lambda pot_id: host["repo"],
+        source_id=lambda pot_id: host["id"],
+        allowed_repositories=lambda pot_id: host["repos"],
+        allowed_source_ids=lambda pot_id: host["ids"],
+        note_author=lambda pot_id: host["author"],
+    )
+
+    def write(object_: str, *, id_=None, repo=None, author=None, runtime=runtime):
+        host.update(id=id_, repo=repo, author=author)
+        proposal = runtime.propose(
+            {
+                "operations": [
+                    {
+                        "op": "link_entities",
+                        "subgraph": "infra_topology",
+                        "subject": {"key": f"service:{object_}x", "type": "Service"},
+                        "predicate": "DEPENDS_ON",
+                        "object": {"key": f"service:{object_}", "type": "Service"},
+                        "truth": "source_observation",
+                        "evidence": [{"source_ref": "repo:manifest"}],
+                        "description": f"{object_}x depends on {object_}",
+                    }
+                ]
+            },
+            pot_id=POT,
+        )
+        assert proposal.ok, proposal
+        assert runtime.commit(proposal.plan_id, pot_id=POT, verify=True).ok
+
+    # One fact from two sources; a complete note, then a partial one; an
+    # untagged import; a legacy note.
+    write("b", id_=5, repo="github.com/acme/a")
+    write("b", id_=9, repo="github.com/acme/b")
+    write("c", author=NoteAuthor("alice", complete=True))
+    write("c", author=NoteAuthor("bob"))
+    write("d", repo="github.com/acme/a")
+    write("e", runtime=build_graph_runtime_with_sources(*stores))
+
+    def found() -> dict:
+        rows = runtime.backend.claim_query.find_claims(ClaimQueryFilter(pot_id=POT))
+        return {row.object_key: provenance_of(row.properties) for row in rows}
+
+    stored = found()
+    assert stored["service:b"].kind == "import"
+    assert stored["service:b"].source_ids == (5, 9)
+    assert (stored["service:c"].kind, stored["service:c"].authors) == (
+        "note",
+        ("alice", "bob"),
+    )
+    assert not stored["service:c"].complete
+    assert stored["service:d"].kind == "untagged_import"
+    assert stored["service:e"].kind == "legacy_note"
+    # Filtered inside the query: an id allow list hides the untagged import,
+    # even with its repository allowed, and what is known from a source not
+    # allowed; notes stay.
+    host["ids"], host["repos"] = [5], ["github.com/acme/a", "github.com/acme/b"]
+    assert set(found()) == {"service:c", "service:e"}
+    host["ids"] = [5, 9]
+    assert set(found()) == {"service:b", "service:c", "service:e"}
+    searched = runtime.backend.semantic.search(pot_id=POT, query="depends on", k=10)
+    assert {row.object_key for row in searched} == set(found())
