@@ -173,7 +173,8 @@ def register(root: typer.Typer) -> None:
         """Idempotent first-run: provision config, storage, daemon, default pot, skills."""
         with contract():
             _pin_setup_to_this_machine()
-            _migrate_home_before_setup()
+            if not dry_run:
+                _migrate_home_before_setup()
             json_output = is_json()
             human_output = not json_output
             interactive_onboarding = (
@@ -1246,11 +1247,19 @@ def _migrate_home_before_setup() -> None:
     from potpie.setup.data_migrations import (
         DaemonHoldsHome,
         DataMigrationError,
+        GraphServerRunning,
         migrate_home,
     )
 
     try:
         migrate_home()
+    except GraphServerRunning as exc:
+        fail(
+            code="migration_blocked",
+            message=str(exc),
+            next_action="stop the other Potpie process, then run 'potpie setup' again",
+            exit_code=EXIT_UNAVAILABLE,
+        )
     except DaemonHoldsHome:
         return
     except DataMigrationError as exc:
