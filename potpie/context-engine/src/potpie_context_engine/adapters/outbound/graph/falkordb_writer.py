@@ -310,6 +310,11 @@ def _died_without_saving(path: str) -> bool:
     return not _pid_is_alive(pid)
 
 
+def embedded_server_is_running(path: str) -> bool:
+    """Is a live embedded server, started by any process, serving this db?"""
+    return os.path.isfile(_settings_file(path)) and not _died_without_saving(path)
+
+
 def _refuse_untrustworthy_state(path: str) -> None:
     """Do not open a graph that may silently be missing its most recent writes.
 
@@ -938,5 +943,6 @@ __all__ = [
     "build_falkordb_database",
     "build_falkordb_graph",
     "embedded_server_report",
+    "embedded_server_is_running",
     "shutdown_embedded_servers",
 ]

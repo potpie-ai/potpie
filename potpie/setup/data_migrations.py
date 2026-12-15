@@ -25,6 +25,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NoReturn
 
 from potpie import build_info
 from potpie.config.local_paths import default_home
@@ -87,12 +88,23 @@ def _falkordb_record_ids(home: Path) -> str:
         EnvContextEngineSettings,
     )
 
-    settings = EnvContextEngineSettings()
-    if settings.falkordb_mode() == "server":
-        return "no local FalkorDB graph"
-    path = Path(settings.falkordb_lite_path())
+    class _LiteSettings(EnvContextEngineSettings):
+        # The local graph needs the repair even while server mode is selected,
+        # or switching back to lite later would find it unrepaired.
+        def falkordb_mode(self) -> str:
+            return "lite"
+
+    settings = _LiteSettings()
+    path = Path(settings.falkordb_lite_path()).resolve()
     if not path.exists() and not (path.parent / "appendonlydir").exists():
         return "no local FalkorDB graph"
+    if not path.is_relative_to(home):
+        # The backup covers the home only; a failure here could not be undone.
+        raise DataMigrationError(
+            f"the FalkorDB graph at {path} is outside {home}, so it cannot be "
+            "backed up before upgrading. Copy it somewhere safe, then point "
+            "CONTEXT_ENGINE_FALKORDB_LITE_PATH inside the home, or unset it"
+        )
     database = build_falkordb_database(settings)
     done = backfill_record_ids(database, settings.falkordb_graph_name())
     if done.unidentified:
@@ -134,24 +146,55 @@ def migrate_home(home: Path | None = None) -> MigrationReport:
                 _write_format(home, current, applied=None)
             return MigrationReport(current, current)
         _refuse_if_daemon_holds(home)
+        _refuse_if_graph_server_runs()
         backup = _back_up(home, f"f{current}-to-f{CURRENT_FORMAT}")
         applied: list[str] = []
         for migration in pending:
             logger.info("upgrading Potpie data: %s", migration.id)
             try:
                 detail = migration.apply(home)
+                _write_format(home, migration.target, applied=(migration.id, backup))
             except Exception as exc:
-                _restore(home, backup)
-                raise DataMigrationError(
-                    f"upgrading the data in {home} failed at {migration.id}: "
-                    f"{exc}. It was restored from {backup}, unchanged. Reinstall "
-                    "the previous Potpie release to keep working, and report this"
-                ) from exc
+                _fail_and_restore(home, backup, migration.id, exc)
             logger.info("upgraded Potpie data: %s: %s", migration.id, detail)
             applied.append(detail)
-            _write_format(home, migration.target, applied=(migration.id, backup))
         _prune_backups(home)
         return MigrationReport(current, CURRENT_FORMAT, tuple(applied), backup)
+
+
+def _fail_and_restore(
+    home: Path, backup: Path, migration_id: str, exc: Exception
+) -> NoReturn:
+    try:
+        _restore(home, backup)
+    except Exception as restore_exc:
+        raise DataMigrationError(
+            f"upgrading the data in {home} failed at {migration_id}: {exc}. "
+            f"Putting the backup back also failed: {restore_exc}. The backup is "
+            f"intact at {backup}; copy its contents over {home} by hand before "
+            "running any Potpie release"
+        ) from exc
+    raise DataMigrationError(
+        f"upgrading the data in {home} failed at {migration_id}: {exc}. It was "
+        f"restored from {backup}, unchanged. Reinstall the previous Potpie "
+        "release to keep working, and report this"
+    ) from exc
+
+
+def _refuse_if_graph_server_runs() -> None:
+    """Another process's graph server would write over a restored backup."""
+    from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
+        embedded_server_is_running,
+    )
+    from potpie_context_engine.adapters.outbound.settings_env import (
+        context_engine_falkordb_lite_path,
+    )
+
+    if embedded_server_is_running(context_engine_falkordb_lite_path()):
+        raise DaemonHoldsHome(
+            "a FalkorDB Lite server another Potpie process started has the graph "
+            "open; stop that process (or run 'potpie daemon stop'), then retry"
+        )
 
 
 def read_format(home: Path) -> int | None:

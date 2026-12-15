@@ -277,6 +277,14 @@ class Daemon:
             raise DaemonStartError(f"daemon already running (pid={pid})")
         if not self._cleanup_runtime_records():
             raise DaemonStartError("another daemon boot owns the runtime scope")
+        # Here, not only in the child: the readiness deadline below would kill
+        # a child still busy upgrading a large home.
+        from potpie.setup.data_migrations import DataMigrationError, migrate_home
+
+        try:
+            migrate_home(self.home)
+        except DataMigrationError as exc:
+            raise DaemonStartError(str(exc)) from exc
         controller = self._new_controller(backend=backend)
         outcome = self._run(controller.start())
         if isinstance(outcome, Failure):

@@ -100,3 +100,44 @@ def test_a_new_home_starts_at_the_current_format(tmp_path):
 
     assert migrate_home(home).applied == ()
     assert read_format(home) == CURRENT_FORMAT
+
+
+def test_a_failed_restore_reports_both_errors_and_the_backup(tmp_path, monkeypatch):
+    home = _old_home(tmp_path)
+
+    def broken(path):
+        raise RuntimeError("migration broke")
+
+    def restore_fails(home, backup):
+        raise OSError("restore broke")
+
+    monkeypatch.setattr(
+        data_migrations, "MIGRATIONS", (Migration(CURRENT_FORMAT, "x", broken),)
+    )
+    monkeypatch.setattr(data_migrations, "_restore", restore_fails)
+    with pytest.raises(DataMigrationError) as raised:
+        migrate_home(home)
+
+    message = str(raised.value)
+    assert "migration broke" in message and "restore broke" in message
+    assert str(home / "backups") in message
+    assert "unchanged" not in message
+
+
+def test_a_graph_outside_the_home_is_refused_before_it_is_opened(tmp_path, monkeypatch):
+    home = _old_home(tmp_path)
+    outside = tmp_path / "elsewhere" / "falkordb.db"
+    outside.parent.mkdir()
+    outside.write_bytes(b"graph")
+    monkeypatch.setenv("CONTEXT_ENGINE_FALKORDB_LITE_PATH", str(outside))
+    monkeypatch.setattr(
+        data_migrations,
+        "MIGRATIONS",
+        (Migration(CURRENT_FORMAT, "x", data_migrations._falkordb_record_ids),),
+    )
+
+    with pytest.raises(DataMigrationError, match="outside"):
+        migrate_home(home)
+
+    assert outside.read_bytes() == b"graph"
+    assert read_format(home) is None

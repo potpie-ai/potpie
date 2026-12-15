@@ -119,10 +119,10 @@ def test_setup_preview_executes_nothing(runtime) -> None:
     steps = runtime.root.setup.preview(SetupPlan()).steps
 
     assert [step.step for step in steps] == [
+        "migrator.migrate",
         "config",
         "installer",
         "embeddings.model",
-        "migrator.migrate",
         "backend.provision",
         "pot.init",
         "state_store.provision",

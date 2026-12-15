@@ -63,6 +63,7 @@ from potpie.daemon.lifecycle import Daemon
 # architecture.md "Seam → owner map"; the orchestrator depends only on each
 # owner's method signature.
 _SEAM_PLAN: tuple[tuple[str, str, str], ...] = (
+    ("migrator.migrate", "migrations", "upgrade the data in the home"),
     (
         "config",
         "config / workspace",
@@ -78,7 +79,6 @@ _SEAM_PLAN: tuple[tuple[str, str, str], ...] = (
         "intelligence / embeddings",
         "prepare {embeddings} model '{embedding_model}'",
     ),
-    ("migrator.migrate", "migrations", "upgrade the data in the home"),
     ("backend.provision", "graph backend", "provision '{backend}' store"),
     ("pot.init", "pot management", "init control-plane state store (mode={mode})"),
     (
@@ -185,17 +185,21 @@ class DefaultSetupOrchestrator:
         def hard(step: str) -> bool:
             return _is_hard(step, plan.host_mode)
 
+        # Before anything opens the stores, so the backup is consistent; a
+        # refused or rolled-back upgrade stops setup before it writes anything.
+        migrated = self._step(
+            "migrator.migrate", hard("migrator.migrate"), self.migrator.migrate
+        )
+        if not migrated.ok:
+            return SetupReport(plan=plan, steps=(migrated,))
         steps: list[StepResult] = [
+            migrated,
             self._step("config", hard("config"), lambda: self._config(plan)),
             self._step("installer", hard("installer"), self._installer),
             self._step(
                 "embeddings.model",
                 hard("embeddings.model"),
                 lambda: self._embedding_model(plan),
-            ),
-            # Before anything opens the stores, so the backup is consistent.
-            self._step(
-                "migrator.migrate", hard("migrator.migrate"), self.migrator.migrate
             ),
             self._step(
                 "backend.provision",
