@@ -201,7 +201,7 @@ need the isolated services configured in the [regression workflow](workflows/tes
 
 ### Database recovery tests
 
-Context Engine recovery tests kill and restart disposable FalkorDB and Neo4j
+Context Engine recovery tests kill and restart disposable FalkorDB
 containers. Install Docker and start its daemon before running these tests:
 
 ```bash

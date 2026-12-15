@@ -15,7 +15,7 @@ Everything under ``potpie_context_engine.domain`` / ``.application`` /
 may change without notice.
 
 Importing this package must stay dependency-light: no delivery-surface or
-backend third-party imports (FastAPI, Typer, MCP, FalkorDB, Neo4j,
+backend third-party imports (FastAPI, Typer, MCP, FalkorDB,
 SQLAlchemy, Hatchet, OpenTelemetry, Sentry) at module import time.
 
 The names exported here load from their modules on first use, so importing

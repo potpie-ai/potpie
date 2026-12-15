@@ -8,7 +8,6 @@ from potpie.cli.ui.output import DoctorSnapshot, print_unified_status_report
 def test_unified_status_json(capsys) -> None:
     snap = DoctorSnapshot(
         context_graph_enabled=True,
-        neo4j_effective_set=False,
         pot_maps_set=False,
         active_pot_id=None,
         potpie_api_key_env=True,

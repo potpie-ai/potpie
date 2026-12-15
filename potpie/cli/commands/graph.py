@@ -63,6 +63,7 @@ from potpie.cli.snapshot_io import (
 )
 from potpie.cli.read_presenter import (
     build_presentation_context,
+    engine_fetch_was_full,
     prepare_items,
     render_items_bullets,
     render_items_table,
@@ -3720,7 +3721,9 @@ def _emit_graph_read(
         return
 
     if normalized_format == "jsonl":
-        rows = _timeline_events(result, sort=sort, dedupe=dedupe, limit=event_limit)
+        rows, omitted = _limit_events(
+            _timeline_events(result, sort=sort, dedupe=dedupe), event_limit
+        )
         if not rows:
             rows = _raw_item_rows(result)
         payload = _read_payload(
@@ -3735,6 +3738,8 @@ def _emit_graph_read(
         payload["read_shape"] = "jsonl"
         payload["rows"] = rows
         payload["row_count"] = len(rows)
+        payload["omitted_event_count"] = omitted
+        payload["more_events_may_exist"] = engine_fetch_was_full(result)
     else:
         payload = _read_payload(
             result,
@@ -3781,7 +3786,20 @@ def _emit_read(
             typer.echo(line, err=True)
         for warning in warnings:
             typer.echo(f"! {warning}", err=True)
-        rows = _timeline_events(result, sort=sort, dedupe=dedupe, limit=event_limit)
+        rows, omitted = _limit_events(
+            _timeline_events(result, sort=sort, dedupe=dedupe), event_limit
+        )
+        if omitted:
+            typer.echo(
+                f"! omitted_events={omitted}: rerun with a larger --limit for more",
+                err=True,
+            )
+        if engine_fetch_was_full(result):
+            typer.echo(
+                "! more_events_may_exist: the read returned as many items as it "
+                "fetched",
+                err=True,
+            )
         if not rows:
             rows = _raw_item_rows(result)
         for row in rows:
@@ -4091,12 +4109,18 @@ def _read_payload(
         # `--format` is a rendering choice over the same items, so they stay
         # in the machine body too.
         return payload
-    events = _timeline_events(result, sort=sort, dedupe=dedupe, limit=event_limit)
+    events, omitted = _limit_events(
+        _timeline_events(result, sort=sort, dedupe=dedupe), event_limit
+    )
     if payload.get("detail") != "full":
         payload.pop("items", None)
     payload["read_shape"] = "events"
     payload["events"] = events
     payload["event_count"] = len(events)
+    # Counts only what --limit cut from this fetch; a full fetch can leave
+    # more behind in the graph, which more_events_may_exist reports.
+    payload["omitted_event_count"] = omitted
+    payload["more_events_may_exist"] = engine_fetch_was_full(result)
     payload["freshness"] = _timeline_freshness(events)
     return payload
 
@@ -4166,7 +4190,7 @@ def _read_human_body(
     )
     shaped_items = prepare_items(result)
     if _is_timeline_view(ctx.view):
-        events = _timeline_events(result, sort=sort, dedupe=dedupe, limit=event_limit)
+        events = _timeline_events(result, sort=sort, dedupe=dedupe)
         if format_ == "table":
             return render_timeline_table(result, events, shaped_items, ctx)
         if format_ == "events":
@@ -4217,7 +4241,6 @@ def _timeline_events(
     *,
     sort: str = "auto",
     dedupe: str = "auto",
-    limit: int | None = None,
 ) -> list[dict[str, Any]]:
     payload = result.to_dict()
     if not _is_timeline_view(payload.get("view")):
@@ -4241,8 +4264,20 @@ def _timeline_events(
             ordered.append(event)
             if key is not None:
                 by_key[key] = event
-    events = _sort_events(ordered, sort=sort)
-    return events[:limit] if limit is not None and limit >= 0 else events
+    return _sort_events(ordered, sort=sort)
+
+
+def _limit_events(
+    events: list[dict[str, Any]], limit: int | None
+) -> tuple[list[dict[str, Any]], int]:
+    """The first ``limit`` events, and how many that leaves out.
+
+    Timeline reads ask the engine for several times ``--limit`` so dedupe has
+    enough to work with, so the cut here is where results go missing.
+    """
+    if limit is None or limit < 0:
+        return events, 0
+    return events[:limit], max(0, len(events) - limit)
 
 
 def _events_from_item(item: Mapping[str, Any]) -> list[dict[str, Any]]:

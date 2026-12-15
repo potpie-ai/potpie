@@ -1,6 +1,7 @@
 """Unit tests for the GRAPH_DB_BACKEND + FalkorDB settings accessors.
 
-Covers default (neo4j), backend selection, and the
+Covers the platform default (FalkorDB, or Ladybug where FalkorDB has no graph
+module), backend selection, and the
 ``CONTEXT_ENGINE_*`` → bare-env fallback precedence.
 """
 
@@ -31,13 +32,50 @@ def _clear(monkeypatch: pytest.MonkeyPatch) -> None:
         "FALKORDB_LITE_PATH",
         "CONTEXT_ENGINE_LADYBUG_PATH",
         "LADYBUG_PATH",
+        "CONTEXT_ENGINE_NEO4J_URI",
+        "CONTEXT_ENGINE_NEO4J_URL",
+        "NEO4J_URI",
+        "NEO4J_URL",
     ):
         monkeypatch.delenv(var, raising=False)
 
 
-def test_backend_defaults_to_neo4j(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("platform_name", "machine", "expected"),
+    [
+        ("linux", "x86_64", "falkordb"),
+        ("darwin", "arm64", "falkordb"),
+        ("darwin", "x86_64", "ladybug"),
+        ("win32", "AMD64", "ladybug"),
+    ],
+)
+def test_backend_default_has_a_graph_module_on_the_platform(
+    monkeypatch: pytest.MonkeyPatch, platform_name: str, machine: str, expected: str
+) -> None:
     _clear(monkeypatch)
-    assert EnvContextEngineSettings().graph_db_backend() == "neo4j"
+    monkeypatch.setattr("sys.platform", platform_name)
+    monkeypatch.setattr("platform.machine", lambda: machine)
+    assert EnvContextEngineSettings().graph_db_backend() == expected
+
+
+def test_explicit_backend_overrides_the_platform_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear(monkeypatch)
+    monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setenv("GRAPH_DB_BACKEND", "falkordb")
+    assert EnvContextEngineSettings().graph_db_backend() == "falkordb"
+
+
+def test_leftover_neo4j_url_without_a_backend_refuses_to_pick_a_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear(monkeypatch)
+    monkeypatch.setenv("NEO4J_URI", "bolt://graph:7687")
+    with pytest.raises(ValueError, match="ADR-0013"):
+        EnvContextEngineSettings().graph_db_backend()
+    monkeypatch.setenv("GRAPH_DB_BACKEND", "falkordb")
+    assert EnvContextEngineSettings().graph_db_backend() == "falkordb"
 
 
 def test_backend_falkordb_lowercased(monkeypatch: pytest.MonkeyPatch) -> None:
