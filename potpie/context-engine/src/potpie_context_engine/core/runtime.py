@@ -50,8 +50,10 @@ from potpie_context_engine.core.reconciliation_flags import (
     reconciliation_config_from_env,
 )
 from potpie_context_engine.core.repository_visibility import (
+    NoteAuthor,
     allowed_for_read,
     allowed_lookup,
+    documents_hidden,
     is_hidden,
 )
 from potpie_context_engine.core.workbench_service import GraphWorkbenchService
@@ -496,26 +498,48 @@ class _InspectionPortBridge:
 
 
 class _AnalyticsPortBridge:
-    def __init__(self, target: Any) -> None:
+    """Pot-wide numbers: counts, freshness and quality move when any source
+    writes, so a read that may not see the whole pot gets none."""
+
+    def __init__(self, target: Any, allowed: AllowedLookup | None = None) -> None:
         self._bridge = _SyncAsyncBridge(target)
+        self._allowed = allowed
+
+    def _withheld(self, args: tuple, kwargs: dict) -> bool:
+        pot_id = kwargs.get("pot_id", args[0] if args else None)
+        return isinstance(pot_id, str) and documents_hidden(
+            allowed_for_read(self._allowed, pot_id)
+        )
+
+    def _pot_wide(self, name: str, args: tuple, kwargs: dict) -> Any:
+        return (
+            {}
+            if self._withheld(args, kwargs)
+            else self._bridge.call(name, *args, **kwargs)
+        )
+
+    async def _pot_wide_async(self, name: str, args: tuple, kwargs: dict) -> Any:
+        if self._withheld(args, kwargs):
+            return {}
+        return await self._bridge.call_async(name, *args, **kwargs)
 
     def counts(self, *args: Any, **kwargs: Any) -> Any:
-        return self._bridge.call("counts", *args, **kwargs)
+        return self._pot_wide("counts", args, kwargs)
 
     async def counts_async(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._bridge.call_async("counts", *args, **kwargs)
+        return await self._pot_wide_async("counts", args, kwargs)
 
     def freshness(self, *args: Any, **kwargs: Any) -> Any:
-        return self._bridge.call("freshness", *args, **kwargs)
+        return self._pot_wide("freshness", args, kwargs)
 
     async def freshness_async(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._bridge.call_async("freshness", *args, **kwargs)
+        return await self._pot_wide_async("freshness", args, kwargs)
 
     def quality(self, *args: Any, **kwargs: Any) -> Any:
-        return self._bridge.call("quality", *args, **kwargs)
+        return self._pot_wide("quality", args, kwargs)
 
     async def quality_async(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._bridge.call_async("quality", *args, **kwargs)
+        return await self._pot_wide_async("quality", args, kwargs)
 
     def repair(self, *args: Any, **kwargs: Any) -> Any:
         return self._bridge.call("repair", *args, **kwargs)
@@ -631,6 +655,24 @@ class _InboxStoreBridge(_StoreBridge):
         return await self._bridge.call_async("compare_and_set", *args, **kwargs)
 
 
+class _ResourceIndexBridge:
+    """The resource index, answering a read that may not see documents as
+    one that found none. The search still runs, so the answer takes as long."""
+
+    def __init__(self, index, allowed: Callable[[str], AllowedSources | None]) -> None:
+        self._index = index
+        self._allowed = allowed
+
+    def search(self, *, pot_id: str, **kwargs):
+        result = self._index.search(pot_id=pot_id, **kwargs)
+        if not documents_hidden(allowed_for_read(self._allowed, pot_id)):
+            return result
+        return replace(result, hits=(), lexical_candidates=0, semantic_candidates=0)
+
+    def __getattr__(self, name: str):
+        return getattr(self._index, name)
+
+
 class _BackendBridge:
     """Protocol-visible facade for a backend with async-capable nested ports."""
 
@@ -643,7 +685,7 @@ class _BackendBridge:
         self._inspection = _InspectionPortBridge(
             backend.inspection, allowed, self._claim_query
         )
-        self._analytics = _AnalyticsPortBridge(backend.analytics)
+        self._analytics = _AnalyticsPortBridge(backend.analytics, allowed)
         self._snapshot = _SnapshotPortBridge(backend.snapshot)
 
     @property
@@ -1184,6 +1226,10 @@ def build_graph_runtime_with_sources(
     source_id: Callable[[str], int | None] | None = None,
     allowed_source_ids: AllowedSourceIds | None = None,
     hidden_repositories: AllowedRepositories | None = None,
+    note_author: Callable[[str], NoteAuthor | None] | None = None,
+    viewer: Callable[[str], str | None] | None = None,
+    whole_pot: Callable[[str], bool] | None = None,
+    reuse: Callable[[str], bool] | None = None,
 ) -> GraphRuntime:
     """``build_graph_runtime`` for a host that limits reads to sources.
 
@@ -1212,13 +1258,35 @@ def build_graph_runtime_with_sources(
       repositories removed from it, or ``None``. What they recorded is hidden
       from every read, whatever the allow lists say; with no allow list, the
       rest is shown.
+    * ``note_author``: a callable taking a pot id and returning the
+      ``NoteAuthor`` of a write tied to no source: the actor the host
+      verified wrote it, and whether the run it came from recorded every
+      source it used. Every node and claim such a write touches adds the
+      actor to its ``prov_authors`` list, and is marked ``prov_partial``
+      unless the run's record is complete. ``None``, or omitted, records the
+      write as known outside sources. A payload cannot set either.
+    * ``viewer``: a callable taking a pot id and returning the actor reading,
+      when notes are their authors' own, or ``None``. A note, and a plan tied
+      to no source, is then shown only to a verified author it records; what
+      has no verified author (stored before authors were recorded) is shown
+      to no one.
+    * ``whole_pot``: a callable taking a pot id and answering whether the
+      reader may read every source the pot's imports can have come from.
+      Documents record no source, so a read that filters finds no document
+      passages unless it answers ``True``.
+    * ``reuse``: a callable taking a pot id and answering whether the read
+      feeds new work (an agent's turn) rather than its author's archive.
+      With notes their authors' own, such a read shows a note only when the
+      run that wrote it recorded every source it used.
 
     A read filters when either allow callback answers something other than
     ``None``; a kind answered ``None`` then allows nothing, and an empty
     collection allows nothing of that kind. A read that filters shows a node
-    or claim only when a write tied to no source touched it, it records no
-    source at all, or every source id and every repository it records is
-    allowed: a source nobody allowed hides it. Claims and entities left out
+    or claim that records no source (a note, or one stored before sources
+    were recorded), or one whose every source id and repository is allowed:
+    a source nobody allowed hides it. When ``allowed_source_ids`` answers a
+    list, one that records a repository but no source id (an untagged
+    import) is hidden too. Claims and entities left out
     are missing from what the claim, semantic and inspection ports return,
     from plan and commit history, and from restore previews; writes still see
     them. Omitted, or both answering ``None``, reads return everything.
@@ -1296,6 +1364,10 @@ def build_graph_runtime_with_sources(
         ("source_id", source_id),
         ("allowed_source_ids", allowed_source_ids),
         ("hidden_repositories", hidden_repositories),
+        ("note_author", note_author),
+        ("viewer", viewer),
+        ("whole_pot", whole_pot),
+        ("reuse", reuse),
     ):
         if value is not None and not callable(value):
             raise RuntimeCompositionError(f"{name} must be callable")
@@ -1324,8 +1396,15 @@ def build_graph_runtime_with_sources(
         if hasattr(backend.mutation, "resource_exists"):
             backend.mutation.resource_exists = resource_exists
     allowed_sources = allowed_lookup(
-        allowed_repositories, allowed_source_ids, hidden_repositories
+        allowed_repositories,
+        allowed_source_ids,
+        hidden_repositories,
+        viewer,
+        whole_pot,
+        reuse,
     )
+    if resource_index is not None and allowed_sources is not None:
+        resource_index = _ResourceIndexBridge(resource_index, allowed_sources)
     runtime_backend = _BackendBridge(backend, allowed_sources)
     runtime_plan_store = _PlanStoreBridge(plan_store)
     runtime_inbox_store = (
@@ -1341,6 +1420,7 @@ def build_graph_runtime_with_sources(
         source_repository=source_repository,
         source_id=source_id,
         allowed_sources=allowed_sources,
+        note_author=note_author,
     )
     graph = composition.build_graph_service(
         backend=runtime_backend,

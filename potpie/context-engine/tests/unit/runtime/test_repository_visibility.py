@@ -21,8 +21,10 @@ from potpie_context_engine.core.ports.claim_query import (
     ClaimQueryFilter,
 )
 from potpie_context_engine.core.repository_visibility import (
+    NoteAuthor,
     is_hidden,
     plan_hidden,
+    provenance_of,
     visible_receipt,
 )
 from potpie_context_engine.core.runtime import (
@@ -58,6 +60,12 @@ class _Host:
         self.allowed_ids: list[int] | None = None
         # Repositories removed from the pot.
         self.hidden: list[str] | None = None
+        # Who wrote a note: a write tied to no source.
+        self.author: NoteAuthor | None = None
+        # Who reads, when notes are their authors' own, and whether the read
+        # feeds new work.
+        self.viewer: str | None = None
+        self.reuse = False
         self.stores = stores = (
             build_test_backend(),
             plan_store or InMemoryGraphPlanStore(),
@@ -70,6 +78,9 @@ class _Host:
             source_id=lambda pot_id: self.source_id,
             allowed_source_ids=lambda pot_id: self.allowed_ids,
             hidden_repositories=lambda pot_id: self.hidden,
+            note_author=lambda pot_id: self.author,
+            viewer=lambda pot_id: self.viewer,
+            reuse=lambda pot_id: self.reuse,
             commit_mirror=commit_mirror,
             commit_authorize=_allow,
         )
@@ -84,6 +95,7 @@ class _Host:
         subject: str = "service:a",
         name: str | None = None,
         source_id: int | None = None,
+        subject_properties: dict | None = None,
         **properties,
     ) -> None:
         self.source = source
@@ -101,6 +113,8 @@ class _Host:
         }
         if name:
             operation["object"]["name"] = name
+        if subject_properties:
+            operation["subject"]["properties"] = subject_properties
         if properties:
             operation["properties"] = properties
         proposal = runtime.propose({"operations": [operation]}, pot_id=POT)
@@ -149,20 +163,163 @@ def test_reads_show_only_what_allowed_repositories_alone_know():
     assert host.seen([]) == (set(), set(), set())
 
 
+def test_each_kind_of_provenance_survives_storage_and_retrieval():
+    host = _Host()
+
+    def stored() -> dict:
+        host.allowed = host.allowed_ids = None
+        claims = host.runtime.backend.claim_query.find_claims(
+            ClaimQueryFilter(pot_id=POT)
+        )
+        entities = host.runtime.backend.claim_query.entity_properties_many(
+            pot_id=POT, entity_keys=(*KEYS, "service:e", "service:x")
+        )
+        return {
+            **{row.object_key: provenance_of(row.properties) for row in claims},
+            **{f"entity {k}": provenance_of(v) for k, v in entities.items() if v},
+        }
+
+    # b: one fact from two sources, the second write claiming, in its
+    # payload, a third source, an author and a complete run. c: a note from a run that recorded every
+    # source it used, then one from a partially tracked run. d: an untagged
+    # import. e: stored before anything was recorded, then a write whose
+    # author the host does not name.
+    host.write(None, "service:b", source_id=5)
+    host.write(
+        REPO_A,
+        "service:b",
+        source_id=9,
+        subject_properties={
+            "prov_sources": [7],
+            "prov_authors": ["mallory"],
+            "prov_partial": False,
+        },
+    )
+    host.author = NoteAuthor("alice", complete=True)
+    host.write(None, "service:c")
+    assert stored()["service:c"].complete
+    host.author = NoteAuthor("bob")
+    host.write(
+        None,
+        "service:c",
+        subject_properties={"prov_sources": [5], "prov_partial": False},
+    )
+    host.author = None
+    host.write(REPO_A, "service:d")
+    host.write(None, "service:e", runtime=host.before, subject="service:x")
+    host.write(None, "service:e", subject="service:x")
+    # A complete note does not undo a partial one, and a note on an import
+    # keeps the import's sources.
+    host.author = NoteAuthor("alice", complete=True)
+    host.write(None, "service:c")
+    host.write(None, "service:b")
+
+    found = stored()
+    assert found["service:b"].kind == "import"
+    assert found["service:b"].source_ids == (5, 9)
+    assert found["service:b"].authors == ("alice",)
+    assert (found["service:c"].kind, found["service:c"].authors) == (
+        "note",
+        ("alice", "bob"),
+    )
+    assert not found["service:c"].complete
+    assert found["service:c"].source_ids == ()
+    assert found["service:d"].kind == "untagged_import"
+    assert found["service:e"].kind == "legacy_note"
+    assert found["entity service:x"].kind == "legacy_note"
+    # service:a is the subject of all but e: every source and author that
+    # touched it, none the payloads claimed, and still partial.
+    assert found["entity service:a"].source_ids == (5, 9)
+    assert found["entity service:a"].authors == ("alice", "bob")
+    assert (
+        host.runtime.backend.claim_query.entity_properties_many(
+            pot_id=POT, entity_keys=("service:a",)
+        )["service:a"]["prov_partial"]
+        is True
+    )
+    # A reader allowed 5 alone sees neither b nor a; one allowed both sees b.
+    # Naming sources by id hides the untagged import even with its
+    # repository allowed; notes and legacy notes stay shown.
+    notes = {"service:c", "service:e"}
+    assert host.seen([REPO_A], [5])[0] == notes
+    assert host.seen([REPO_A], [5, 9])[0] == notes | {"service:b"}
+    assert host.seen([REPO_A], [])[0] == notes
+    host.allowed, host.allowed_ids = [REPO_A], None
+    assert "service:d" in {
+        row.object_key
+        for row in host.runtime.backend.claim_query.find_claims(
+            ClaimQueryFilter(pot_id=POT)
+        )
+    }
+    for bad in (NoteAuthor(""), NoteAuthor("a,b"), NoteAuthor('a"'), "alice"):
+        host.author = bad
+        with pytest.raises(ValueError):
+            host.write(None, "service:c")
+
+
+def test_notes_their_authors_own_show_only_to_them_in_graph_and_history():
+    host = _Host()
+    host.write(None, "service:old", runtime=host.before, subject="service:x")
+    host.author = NoteAuthor("alice")
+    host.write(None, "service:alices", subject="service:x")
+    host.author = NoteAuthor("bob")
+    host.write(None, "service:bobs", subject="service:y")
+    host.author = None
+    host.write(None, "service:imported", source_id=5, subject="service:z")
+    plans = {
+        plan.note_author or plan.source_id or "legacy": plan.plan_id
+        for plan in host.runtime.plan_store.list(pot_id=POT)
+    }
+
+    def history(viewer):
+        host.viewer = viewer
+        return {
+            entry.id
+            for entry in host.runtime.history(pot_id=POT, include_claims=False).entries
+        }
+
+    everyone = {"service:old", "service:alices", "service:bobs", "service:imported"}
+    # Off (no viewer), every note shows as before.
+    assert host.seen(ids=[5])[0] == everyone
+    # On, a note shows to its verified author alone; one stored before authors
+    # were recorded shows to no one. Imports are judged by their sources.
+    host.viewer = "alice"
+    assert host.seen(ids=[5])[0] == {"service:alices", "service:imported"}
+    host.viewer = "carol"
+    assert host.seen(ids=[5])[0] == {"service:imported"}
+    assert history("alice") == {plans["alice"], plans[5]}
+    assert history("bob") == {plans["bob"], plans[5]}
+    # Another author's plan answers as one that does not exist.
+    host.viewer = "alice"
+    assert host.runtime.commit_status(plans["bob"], pot_id=POT).status == "not_found"
+    assert (
+        host.runtime.verify_commit(plans["bob"], pot_id=POT).status == "not_committed"
+    )
+    assert host.runtime.commit_status(plans["alice"], pot_id=POT).status != "not_found"
+    # Read to feed a new turn, a note from a partially tracked run stays in
+    # its author's archive; one from a run that recorded everything is reused.
+    host.author = NoteAuthor("alice", complete=True)
+    host.write(None, "service:complete", subject="service:w")
+    host.viewer, host.reuse = "alice", True
+    assert host.seen(ids=[5])[0] == {"service:complete", "service:imported"}
+    host.reuse = False
+    assert host.seen(ids=[5])[0] == {
+        "service:alices",
+        "service:complete",
+        "service:imported",
+    }
+
+
 def test_a_repository_removed_from_the_pot_is_hidden_until_it_is_added_back():
     host = _Host()
     host.write(REPO_A, "service:b")
     host.write(REPO_B, "service:c")
     host.write(None, "service:d")
-    known = {"service:a", "service:b", "service:c", "service:d"}
 
     # Removed, with no allow list: everything else is shown; with one, the
-    # removal wins over it.
+    # removal wins over it. service:a is known from A too.
     host.hidden = [REPO_A]
-    assert host.seen() == (
-        {"service:c", "service:d"},
-        known - {"service:b"},
-    ) + (known - {"service:b"},)
+    assert host.seen() == ({"service:c", "service:d"},) * 3
     assert host.seen([REPO_A, REPO_B])[0] == {"service:c", "service:d"}
     # Added back: shown again, nothing was deleted.
     host.hidden = None
@@ -186,24 +343,23 @@ def test_a_write_extends_knowledge_a_reader_may_not_see_instead_of_duplicating_i
     assert claims[0].properties["prov_repositories"] == [REPO_A, REPO_B]
 
 
-def test_knowledge_also_known_outside_repositories_is_never_hidden():
+def test_knowledge_known_outside_sources_is_hidden_once_a_source_knows_it():
     host = _Host()
     # b: from a repository, then again by a write tied to none (a person's
-    # note). c: stored before repositories were recorded, then from the
-    # repository. d: only ever written with no repository. A later write from
-    # the repository must not make any of them hideable.
+    # note). c: stored before repositories were recorded. d: only ever
+    # written with no repository. What records no source is shown to a
+    # reader allowed nothing.
     host.write(REPO_A, "service:b")
     host.write(None, "service:b")
     host.write(REPO_A, "service:c", runtime=host.before)
     host.write(None, "service:d")
-    for known in ("service:b", "service:c", "service:d"):
+    assert host.seen([]) == ({"service:c", "service:d"},) * 3
+    # Once the repository writes them too, they record it, and the note or
+    # the older record no longer shows what it supplied.
+    for known in ("service:c", "service:d"):
         host.write(REPO_A, known)
-
-    assert host.seen([]) == (
-        {"service:b", "service:c", "service:d"},
-        set(KEYS),
-        set(KEYS),
-    )
+    assert host.seen([]) == (set(), set(), set())
+    assert host.seen([REPO_A])[0] == {"service:b", "service:c", "service:d"}
 
 
 def test_an_element_is_shown_only_when_every_source_it_records_is_allowed():
@@ -218,8 +374,9 @@ def test_an_element_is_shown_only_when_every_source_it_records_is_allowed():
         ({"prov_sources": [1], "prov_repositories": [REPO_A]}, False),
         ({"prov_sources": [1], "prov_repositories": [REPO_B]}, True),
         ({"prov_sources": [3], "prov_repositories": [REPO_A]}, True),
-        # Known outside sources: a write tied to none touched it.
-        ({"prov_sources": [3], "prov_repositories": ["NONE"]}, False),
+        # A write tied to no source touched it too: its source still counts.
+        ({"prov_sources": [3], "prov_repositories": ["NONE"]}, True),
+        ({"prov_sources": [1], "prov_repositories": ["NONE"]}, False),
         # No source recorded, as before recording began.
         ({"name": "x"}, False),
         ({"prov_sources": [], "prov_repositories": []}, False),
@@ -231,11 +388,15 @@ def test_an_element_is_shown_only_when_every_source_it_records_is_allowed():
     assert [is_hidden(props, allowed) for props, _ in cases] == [
         expected for _, expected in cases
     ]
-    # A read that allows nothing still shows what no source, or no source
-    # alone, knows; one that does not filter shows everything.
+    # A read that allows nothing still shows what records no source; one that
+    # does not filter shows everything.
     assert [
         is_hidden(props, AllowedSources())
-        for props in ({"prov_sources": [1]}, {"name": "x"}, cases[8][0])
+        for props in (
+            {"prov_sources": [1]},
+            {"name": "x"},
+            {"prov_repositories": ["NONE"]},
+        )
     ] == [True, False, False]
     assert not is_hidden({"prov_sources": [3]}, None)
 
@@ -248,8 +409,9 @@ def test_a_kind_the_host_did_not_answer_allows_nothing():
         ({"prov_sources": [7], "prov_repositories": [REPO_A]}, True, True),
         ({"prov_repositories": [REPO_A]}, False, True),
         ({"prov_sources": [7]}, True, False),
-        # Known outside sources, or no source recorded: never hidden.
-        ({"prov_sources": [7], "prov_repositories": ["NONE"]}, False, False),
+        # Known outside sources too: judged by the source it records.
+        ({"prov_sources": [7], "prov_repositories": ["NONE"]}, True, False),
+        # No source recorded: never hidden.
         ({"name": "x"}, False, False),
     ]
 
@@ -266,6 +428,16 @@ def test_a_kind_the_host_did_not_answer_allows_nothing():
         plan_hidden(ids_only, None, None),
         plan_hidden(None, 7, REPO_A),
     ] == [True, False, False, True, False, False]
+    # Naming sources by id, a plan from a repository with no id is an
+    # untagged import: hidden, as what it wrote is.
+    by_id = AllowedSources(
+        ids=frozenset({7}), repositories=frozenset({REPO_A}), require_source_ids=True
+    )
+    assert [
+        plan_hidden(by_id, None, REPO_A),
+        plan_hidden(by_id, 7, REPO_A),
+        plan_hidden(by_id, None, None),
+    ] == [True, False, False]
 
 
 def test_a_reader_allowing_only_names_hides_what_was_written_with_an_id_too():
@@ -332,6 +504,10 @@ def test_host_allow_lists_must_be_well_formed():
         host.allowed = bad
         with pytest.raises(ValueError):
             host.runtime.backend.claim_query.find_claims(ClaimQueryFilter(pot_id=POT))
+    # A malformed list refuses a write too, which judges by it.
+    with pytest.raises(ValueError):
+        host.write(None, "service:c", source_id=2)
+    host.allowed = None
     for bad in (0, True, 2**63):
         with pytest.raises(ValueError):
             host.write(None, "service:c", source_id=bad)
@@ -344,13 +520,11 @@ async def test_history_commits_and_previews_judge_by_source_ids(tmp_path):
     host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
     commits = host.runtime.commit_service
     commits.previews = LocalRollbackPreviews(tmp_path / "previews.sqlite")
-    # Source 2 names b, 1 renames it and adds c, then a note tied to no
-    # source renames b again, so b is known outside sources.
+    # Source 2 names b, 1 names c, then a note tied to no source names d.
     host.write(None, "service:b", source_id=2, name="first from 2")
     first = host.runtime.plan_store.list(pot_id=POT)[0]
-    host.write(None, "service:b", source_id=1, name="secret from 1")
-    host.write(None, "service:c", source_id=1)
-    host.write(None, "service:b", name="public note")
+    host.write(None, "service:c", source_id=1, name="secret from 1")
+    host.write(None, "service:d", name="public note")
     host.allowed_ids = [2]
 
     page = await commits.commits_async(pot_id=POT)
@@ -364,13 +538,11 @@ async def test_history_commits_and_previews_judge_by_source_ids(tmp_path):
 
     assert first.source_id == 2
     assert GraphMutationPlanRecord.from_dict(first.to_dict()).source_id == 2
-    # Both commits from source 1 are left out, with its plans.
+    # The commit from source 1 is left out, with its plan.
     assert page["ok"] and len(page["headers"]) == 2
     assert len(plans) == 2
     shown = journal_json([page, details])
     assert "secret from 1" not in shown and "public note" in shown
-    # Reverting the note's rename would restore 1's name: the preview
-    # withholds it.
     assert preview["ok"], preview
     assert "secret from 1" not in journal_json(preview["changes"])
 
@@ -439,8 +611,8 @@ async def test_commit_details_withhold_values_a_source_not_allowed_supplied(
     host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
     host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
     # A names b. B then also states a->b and links b->c while b still has A's
-    # name, and a note tied to no source renames b. Only the note's name is
-    # current; A's must not show.
+    # name, and a note tied to no source renames b. b stays known from A, so
+    # neither name shows.
     host.write(REPO_A, "service:b", name="secret from a")
     host.write(REPO_B, "service:b")
     host.write(REPO_B, "service:c", subject="service:b")
@@ -459,20 +631,29 @@ async def test_commit_details_withhold_values_a_source_not_allowed_supplied(
     # Not as an earlier value, an endpoint's name, or A's own name.
     assert "secret from a" not in shown
     assert REPO_A not in shown
-    assert "service:c" in shown and "public note" in shown
+    assert "service:c" in shown and "public note" not in shown
 
 
-async def test_a_commit_from_a_source_not_allowed_on_a_visible_record_is_left_out(
-    tmp_path,
+@pytest.mark.parametrize("by_id", [False, True])
+async def test_a_note_on_what_a_hidden_source_knows_shows_nothing_of_it(
+    tmp_path, by_id
 ):
     host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
     host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
-    # A note tied to no source creates a->b and names b; A later restates it
-    # and renames b.
+    # A note tied to no source names b, A renames it, another note renames it
+    # again; B alone links a->c. b, and a, stay known from A, so no commit on
+    # them shows, the notes' included.
     host.write(None, "service:b", name="public note")
-    host.write(REPO_A, "service:b", name="secret from a")
-    host.write(REPO_B, "service:c")
-    host.allowed = [REPO_B]
+    if by_id:
+        host.write(None, "service:b", name="secret from a", source_id=17)
+    else:
+        host.write(REPO_A, "service:b", name="secret from a")
+    host.write(None, "service:b", name="public again")
+    if by_id:
+        host.write(None, "service:c", source_id=42)
+    else:
+        host.write(REPO_B, "service:c")
+    host.allowed, host.allowed_ids = ([], [42]) if by_id else ([REPO_B], None)
     commits = host.runtime.commit_service
 
     page = await commits.commits_async(pot_id=POT)
@@ -480,72 +661,18 @@ async def test_a_commit_from_a_source_not_allowed_on_a_visible_record_is_left_ou
         await commits.commit_show_async(header["commit_id"], pot_id=POT)
         for header in page["headers"]
     ]
-    assert page["ok"] and len(page["headers"]) == 2
-    assert "secret from a" not in journal_json([page, details])
 
-
-async def test_a_visible_commit_withholds_a_previous_value_from_a_hidden_one(
-    tmp_path,
-):
-    host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
-    host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
-    # B names b, A renames it, then a note tied to no source renames it
-    # again: that last commit records A's name as the previous value.
-    host.write(REPO_B, "service:b", name="first from b")
-    host.write(REPO_A, "service:b", name="secret from a")
-    host.write(None, "service:b", name="public note")
-    commits = host.runtime.commit_service
-
-    async def shown(allowed: list[str] | None = None) -> str:
-        host.allowed = allowed
-        page = await commits.commits_async(pot_id=POT)
-        details = [
-            await commits.commit_show_async(header["commit_id"], pot_id=POT)
-            for header in page["headers"]
-        ]
-        assert page["ok"] and all(detail["ok"] for detail in details)
-        return journal_json(details)
-
-    with_b_only = await shown([REPO_B])
-    assert "secret from a" not in with_b_only
-    assert "public note" in with_b_only and "[redacted]" in with_b_only
-    # Every source that wrote b is allowed, or nothing is filtered: previous
-    # values stay.
-    assert "secret from a" in await shown([REPO_A, REPO_B])
-    assert "secret from a" in await shown()
-
-
-@pytest.mark.parametrize("by_id", [False, True])
-async def test_a_visible_commit_on_what_a_hidden_source_wrote_first_stays_listed(
-    tmp_path, by_id
-):
-    host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
-    host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
-    # A creates b; a note tied to no source later renames it, so b is known
-    # from A and outside sources.
-    if by_id:
-        host.write(None, "service:b", name="secret from a", source_id=17)
-        host.allowed_ids = [42]
-    else:
-        host.write(REPO_A, "service:b", name="secret from a")
-        host.allowed = [REPO_B]
-    host.write(None, "service:b", name="public from b")
-    commits = host.runtime.commit_service
-
-    page = await commits.commits_async(pot_id=POT)
     assert page["ok"] and len(page["headers"]) == 1, page
-    detail = await commits.commit_show_async(
-        page["headers"][0]["commit_id"], pot_id=POT
-    )
-    # The note's commit is listed and opens, with A's earlier value withheld.
-    assert detail["ok"], detail
-    shown = journal_json([detail])
-    assert "public from b" in shown and "[redacted]" in shown
-    assert "secret from a" not in shown and REPO_A not in shown
-    for change in detail["changes"]:
-        for field in change.fields:
-            if field.path[-1] == "prov_sources" and field.after.present:
-                assert 17 not in field.after.value
+    assert all(detail["ok"] for detail in details)
+    shown = journal_json([page, details])
+    assert "service:c" in shown
+    for hidden in ("secret from a", "public note", "public again", REPO_A):
+        assert hidden not in shown
+    for detail in details:
+        for change in detail["changes"]:
+            for field in change.fields:
+                if field.path[-1] == "prov_sources" and field.after.present:
+                    assert 17 not in field.after.value
 
 
 async def test_a_revert_withholds_the_hidden_value_it_restores(tmp_path):
@@ -890,49 +1017,8 @@ def test_plan_history_counts_and_scopes_only_visible_plans():
     assert scoped.entries == ()
 
 
-def test_plan_history_says_when_its_scan_stops_and_where_to_continue():
-    host = _Host()
-    host.write(REPO_B, "service:b")
-    visible = host.runtime.plan_store.list(pot_id=POT)[0]
-    host.allowed = [REPO_B]
-
-    def hide_newer(start: int, stop: int) -> None:
-        for n in range(start, stop):
-            host.runtime.plan_store.save(
-                replace(
-                    visible,
-                    plan_id=f"mutation-plan:hidden-{n}",
-                    mutation_id=f"hidden-{n}",
-                    source_repository=REPO_A,
-                    created_at=visible.created_at + timedelta(milliseconds=n + 1),
-                )
-            )
-
-    def history(**filters):
-        return host.runtime.history(
-            pot_id=POT, limit=1, include_claims=False, **filters
-        )
-
-    # The visible plan is the last the scan reads.
-    hide_newer(0, 999)
-    last = history()
-    # One more hidden plan moves it past the scan.
-    hide_newer(999, 1000)
-    stopped = history()
-    resumed = history(
-        until=stopped.next_until, until_plan_id=stopped.next_until_plan_id
-    )
-
-    assert [entry.plan_id for entry in last.entries] == [visible.plan_id]
-    assert last.next_until is None and last.warnings == ()
-    assert stopped.entries == () and stopped.next_until is not None
-    assert stopped.warnings and "no graph history matched" not in str(stopped.to_dict())
-    assert stopped.to_dict()["next_until"] == stopped.next_until.isoformat()
-    assert [entry.plan_id for entry in resumed.entries] == [visible.plan_id]
-
-
 @pytest.mark.parametrize("store", ["memory", "sqlite"])
-def test_plan_history_continues_past_hidden_plans_that_share_a_time(tmp_path, store):
+def test_plan_history_never_names_a_hidden_plan_to_continue_from(tmp_path, store):
     plans = (
         LocalSqliteGraphPlanStore(tmp_path)
         if store == "sqlite"
@@ -942,36 +1028,36 @@ def test_plan_history_continues_past_hidden_plans_that_share_a_time(tmp_path, st
     host.write(REPO_B, "service:b")
     visible = plans.list(pot_id=POT)[0]
     host.allowed = [REPO_B]
-    # More hidden plans than one scan reads, all newer than the visible plan
-    # and all at the same time.
-    tied = visible.committed_at + timedelta(seconds=1)
-    for n in range(1200):
-        plans.save(
-            replace(
-                visible,
-                plan_id=f"mutation-plan:hidden-{n:04d}",
-                source_repository=REPO_A,
-                created_at=tied,
-                committed_at=tied,
+
+    def hide_newer(start: int, stop: int) -> None:
+        for n in range(start, stop):
+            plans.save(
+                replace(
+                    visible,
+                    plan_id=f"mutation-plan:hidden-{n:04d}",
+                    source_repository=REPO_A,
+                    created_at=visible.created_at + timedelta(milliseconds=n + 1),
+                    committed_at=visible.created_at + timedelta(milliseconds=n + 1),
+                )
             )
-        )
 
-    pages, cursor = [], {}
-    for _ in range(3):
-        page = host.runtime.history(pot_id=POT, limit=1, include_claims=False, **cursor)
-        pages.append(page)
-        if page.next_until is None:
-            break
-        assert page.entries == () and page.next_until == tied
-        cursor = {
-            "until": page.next_until,
-            "until_plan_id": page.next_until_plan_id,
-        }
+    def history():
+        return host.runtime.history(pot_id=POT, limit=1, include_claims=False)
 
-    # The first page stops inside the tie; the next one reads past it.
-    assert len(pages) == 2
-    assert pages[0].to_dict()["next_until_plan_id"] == "mutation-plan:hidden-0200"
-    assert [entry.plan_id for entry in pages[1].entries] == [visible.plan_id]
+    # Within one scan the visible plan is found behind the hidden ones.
+    hide_newer(0, 999)
+    found = history()
+    assert [entry.plan_id for entry in found.entries] == [visible.plan_id]
+    # Past the scan, the page reads as the end of history: no cursor, no
+    # warning, nothing naming or timing a hidden plan.
+    hide_newer(999, 1200)
+    stopped = history()
+    assert stopped.entries == () and stopped.next_until is None
+    assert stopped.next_until_plan_id is None and stopped.warnings == ()
+    assert "hidden" not in str(stopped.to_dict())
+    # A reader allowed both sees the hidden plans.
+    host.allowed = [REPO_A, REPO_B]
+    assert [entry.id for entry in history().entries] == ["mutation-plan:hidden-1199"]
 
 
 def test_a_commit_with_no_changes_is_left_out_when_a_read_filters():
@@ -1197,3 +1283,135 @@ def test_the_stable_builder_takes_no_source_settings() -> None:
     ):
         with pytest.raises(TypeError, match=name):
             build_graph_runtime(*stores, **{name: lambda pot_id: None})
+
+
+def test_documents_show_in_a_filtered_read_only_to_a_reader_of_the_whole_pot(
+    tmp_path,
+):
+    from potpie_context_engine.adapters.outbound.resources.index.sqlite_fts import (
+        SqliteFtsResourceIndex,
+    )
+    from potpie_context_engine.core.ports.agent_context import SearchRequest
+    from potpie_context_engine.testing.conformance import build_conformance_document
+
+    index = SqliteFtsResourceIndex(home=tmp_path)
+    manifest, chunks = build_conformance_document(pot_id=POT, doc="runbook")
+    index.index_document(pot_id=POT, manifest=manifest, chunks=chunks)
+    host: dict = {"ids": None, "whole": False}
+    runtime = build_graph_runtime_with_sources(
+        build_test_backend(),
+        InMemoryGraphPlanStore(),
+        InMemoryGraphInboxStore(),
+        resource_index=index,
+        allowed_source_ids=lambda pot_id: host["ids"],
+        whole_pot=lambda pot_id: host["whole"],
+    )
+
+    def passages() -> int:
+        request = SearchRequest(
+            pot_id=POT, query="ERR_QUOTA_EXCEEDED", include=("resources",)
+        )
+        return len(runtime.graph.search(request).items)
+
+    def numbers() -> tuple:
+        return (
+            runtime.backend.analytics.counts(POT),
+            runtime.history(pot_id=POT, include_claims=False).subgraph_versions,
+        )
+
+    # Not filtered: documents and pot-wide numbers show. Filtered, only to a
+    # reader of the whole pot; anyone else finds no passage and no number.
+    assert passages() > 0
+    host["ids"] = [1]
+    assert passages() == 0
+    assert numbers() == ({}, {})
+    host["whole"] = True
+    assert passages() > 0
+    counts, versions = numbers()
+    assert counts and versions
+
+
+def test_a_write_ends_only_what_its_writer_can_see():
+    host = _Host()
+
+    def owner(team: str, source_id: int) -> None:
+        host.source, host.source_id = None, source_id
+        proposal = host.runtime.propose(
+            {
+                "operations": [
+                    {
+                        "op": "link_entities",
+                        "subgraph": "owners",
+                        "subject": {"key": "service:payments-api", "type": "Service"},
+                        "predicate": "OWNED_BY",
+                        "object": {"key": team, "type": "Team"},
+                        "truth": "source_observation",
+                        "evidence": [{"source_ref": "repo:owners"}],
+                        "description": f"payments-api is owned by {team}",
+                    }
+                ]
+            },
+            pot_id=POT,
+        )
+        assert proposal.ok, proposal
+        assert host.runtime.commit(proposal.plan_id, pot_id=POT, verify=True).ok
+
+    def current(ids: list[int]) -> set[str]:
+        host.allowed, host.allowed_ids = None, ids
+        return {
+            row.object_key
+            for row in host.runtime.backend.claim_query.find_claims(
+                ClaimQueryFilter(pot_id=POT, predicate_in=("OWNED_BY",))
+            )
+        }
+
+    def refused(proposal) -> bool:
+        return not proposal.ok and "hidden_from_writer" in str(proposal.to_dict())
+
+    # Source 1 names team:a the owner. Source 2, which cannot see that, may
+    # not replace it by naming team:b; a writer who can see it may.
+    host.allowed_ids = [1]
+    owner("team:a", 1)
+    host.allowed_ids, host.source_id = [2], 2
+    assert refused(
+        host.runtime.propose(
+            {
+                "operations": [
+                    {
+                        "op": "link_entities",
+                        "subgraph": "owners",
+                        "subject": {"key": "service:payments-api", "type": "Service"},
+                        "predicate": "OWNED_BY",
+                        "object": {"key": "team:b", "type": "Team"},
+                        "truth": "source_observation",
+                        "evidence": [{"source_ref": "repo:owners"}],
+                        "description": "payments-api is owned by team:b",
+                    }
+                ]
+            },
+            pot_id=POT,
+        )
+    )
+    assert current([1, 2]) == {"team:a"}
+    host.allowed_ids = [1, 2]
+    owner("team:c", 2)
+    assert current([1, 2]) == {"team:c"}
+    # Retracting a fact the writer cannot see is refused.
+    host.allowed_ids, host.source_id = [1], 1
+    retract = host.runtime.propose(
+        {
+            "operations": [
+                {
+                    "op": "retract_claim",
+                    "subgraph": "owners",
+                    "subject": {"key": "service:payments-api", "type": "Service"},
+                    "predicate": "OWNED_BY",
+                    "object": {"key": "team:c", "type": "Team"},
+                    "reason": "moved",
+                }
+            ]
+        },
+        pot_id=POT,
+    )
+    assert refused(retract)
+    assert current([1, 2]) == {"team:c"}

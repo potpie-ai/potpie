@@ -82,6 +82,20 @@ class AllowedSources:
     any_source: bool = False
     #: Repositories never allowed, whatever the lists say: removed from the pot.
     hidden_repositories: frozenset[str] = frozenset()
+    #: The host names sources by id: what records a repository but no source
+    #: id is an untagged import, hidden until it is written again with one.
+    require_source_ids: bool = False
+    #: Who is reading, when notes are their authors' own: a note, or a plan
+    #: tied to no source, is shown only to an author it records, and one
+    #: with no verified author to no one.
+    viewer: str | None = None
+    #: The reader may read every source the pot's imports can have come
+    #: from. Documents record no source, so a filtered read shows them only
+    #: then.
+    whole_pot: bool = False
+    #: The read feeds new work (an agent's turn), not the author's archive:
+    #: a note shows only when its run recorded every source it used.
+    complete_notes_only: bool = False
 
     def allows_id(self, source_id: int) -> bool:
         return self.any_source or source_id in self.ids
