@@ -1229,6 +1229,7 @@ def build_graph_runtime_with_sources(
     note_author: Callable[[str], NoteAuthor | None] | None = None,
     viewer: Callable[[str], str | None] | None = None,
     whole_pot: Callable[[str], bool] | None = None,
+    reuse: Callable[[str], bool] | None = None,
 ) -> GraphRuntime:
     """``build_graph_runtime`` for a host that limits reads to sources.
 
@@ -1273,6 +1274,10 @@ def build_graph_runtime_with_sources(
       reader may read every source the pot's imports can have come from.
       Documents record no source, so a read that filters finds no document
       passages unless it answers ``True``.
+    * ``reuse``: a callable taking a pot id and answering whether the read
+      feeds new work (an agent's turn) rather than its author's archive.
+      With notes their authors' own, such a read shows a note only when the
+      run that wrote it recorded every source it used.
 
     A read filters when either allow callback answers something other than
     ``None``; a kind answered ``None`` then allows nothing, and an empty
@@ -1362,6 +1367,7 @@ def build_graph_runtime_with_sources(
         ("note_author", note_author),
         ("viewer", viewer),
         ("whole_pot", whole_pot),
+        ("reuse", reuse),
     ):
         if value is not None and not callable(value):
             raise RuntimeCompositionError(f"{name} must be callable")
@@ -1390,7 +1396,12 @@ def build_graph_runtime_with_sources(
         if hasattr(backend.mutation, "resource_exists"):
             backend.mutation.resource_exists = resource_exists
     allowed_sources = allowed_lookup(
-        allowed_repositories, allowed_source_ids, hidden_repositories, viewer, whole_pot
+        allowed_repositories,
+        allowed_source_ids,
+        hidden_repositories,
+        viewer,
+        whole_pot,
+        reuse,
     )
     if resource_index is not None and allowed_sources is not None:
         resource_index = _ResourceIndexBridge(resource_index, allowed_sources)

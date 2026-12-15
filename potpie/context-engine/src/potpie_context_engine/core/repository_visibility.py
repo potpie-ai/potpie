@@ -441,6 +441,10 @@ def is_hidden(
         return allowed.viewer is not None and not (
             allowed.viewer in authors_of(properties)
             and NO_REPOSITORY not in repositories_of(properties)
+            and not (
+                allowed.complete_notes_only
+                and (properties or {}).get(PARTIAL_PROPERTY) is True
+            )
         )
     if allowed.require_source_ids and not ids:
         return True
@@ -502,6 +506,7 @@ def allowed_lookup(
     hidden_repositories: Callable[[str], Collection[str] | None] | None = None,
     viewer: Callable[[str], str | None] | None = None,
     whole_pot: Callable[[str], bool] | None = None,
+    reuse: Callable[[str], bool] | None = None,
 ) -> Callable[[str], AllowedSources | None] | None:
     """One lookup over a host's allowed repositories and allowed source ids.
 
@@ -559,6 +564,7 @@ def allowed_lookup(
                     hidden_repositories=hidden,
                     viewer=reader,
                     whole_pot=not hidden,
+                    complete_notes_only=bool(reuse and reuse(pot_id) is True),
                 )
                 if hidden or reader is not None
                 else None
@@ -569,6 +575,7 @@ def allowed_lookup(
                 raise ValueError("an allowed source id must be a positive integer")
         return AllowedSources(
             whole_pot=bool(whole_pot and whole_pot(pot_id) is True),
+            complete_notes_only=bool(reuse and reuse(pot_id) is True),
             ids=frozenset(ids or ()),
             repositories=frozenset(repository(item) for item in names or ()),
             hidden_repositories=hidden,

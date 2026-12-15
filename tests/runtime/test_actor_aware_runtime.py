@@ -41,6 +41,7 @@ from potpie.runtime._source_scope import (
     scoped_allowed_repositories,
     scoped_allowed_source_ids,
     scoped_note_author,
+    scoped_reuse,
     scoped_source_id,
     scoped_source_repository,
     scoped_viewer,
@@ -754,6 +755,9 @@ def test_scope_refuses_malformed_sources_rather_than_dropping_them():
         assert scoped_whole_pot("pot_a") and not scoped_whole_pot("pot_b")
     with scoped(whole_pot="true"):
         assert not scoped_whole_pot("pot_a")
+    with scoped(reuse=True):
+        assert scoped_reuse("pot_a") and not scoped_reuse("pot_b")
+    assert not scoped_reuse("pot_a")
     # A malformed allow list fails the read instead of allowing nothing.
     for bad in (8, "8", [True, 1], [1, True], [2**63], list(range(1, 10_002))):
         with scoped(allowed_source_ids=bad), pytest.raises(ValueError):

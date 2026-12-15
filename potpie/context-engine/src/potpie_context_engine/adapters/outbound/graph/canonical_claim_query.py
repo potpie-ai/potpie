@@ -297,7 +297,8 @@ def visible_cypher(element: str) -> str:
     return (
         f"(NOT ({unreadable}) AND ((size({ids}) = 0 AND size({names}) = 0"
         f" AND ($viewer IS NULL OR ($viewer IN {authors}"
-        f" AND NOT '{NO_REPOSITORY}' IN {stored_names})))"
+        f" AND NOT '{NO_REPOSITORY}' IN {stored_names}"
+        f" AND NOT ($complete_notes_only AND coalesce({element}.prov_partial, false)))))"
         f" OR ((size({ids}) > 0 OR size({names}) > 0)"
         f" AND NOT ($require_ids AND size({ids}) = 0)"
         f" AND all(prov_id IN {ids} WHERE $any_source OR prov_id IN $allowed_ids)"
@@ -314,6 +315,7 @@ def allowed_params(allowed: AllowedSources) -> dict[str, object]:
         "hidden_repos": sorted(allowed.hidden_repositories),
         "require_ids": allowed.require_source_ids,
         "viewer": allowed.viewer,
+        "complete_notes_only": allowed.complete_notes_only,
     }
 
 
