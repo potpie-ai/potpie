@@ -173,6 +173,15 @@ def migrate_home(home: Path | None = None) -> MigrationReport:
             return MigrationReport(current, current)
         _refuse_if_daemon_holds(home)
         _refuse_if_graph_server_runs(home)
+        marker = home / FORMAT_FILE
+        if marker.is_symlink() and not _backed_up(home, marker):
+            # The backup keeps only the link, so a rollback could not undo the
+            # format recorded after each step, and a retry would skip one.
+            raise DataMigrationError(
+                f"{marker} links to {marker.resolve()}, which the backup of "
+                f"{home} does not cover. Replace the link with a copy of that "
+                "file, then retry"
+            )
         backup = _back_up(home, f"f{current}-to-f{CURRENT_FORMAT}")
         applied: list[str] = []
         for migration in pending:

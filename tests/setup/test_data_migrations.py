@@ -292,3 +292,24 @@ def test_a_retry_in_the_same_second_gets_its_own_backup(tmp_path, monkeypatch):
 
     assert report.applied == ("done",)
     assert len(list((home / "backups").iterdir())) == 2
+
+
+def test_a_format_file_linked_outside_the_home_is_refused(tmp_path, monkeypatch):
+    home = _old_home(tmp_path)
+    real = tmp_path / "elsewhere" / "format.json"
+    real.parent.mkdir()
+    real.write_text(json.dumps({"format": 1}))
+    (home / "format.json").symlink_to(real)
+    applied = []
+    monkeypatch.setattr(
+        data_migrations,
+        "MIGRATIONS",
+        (Migration(CURRENT_FORMAT, "x", lambda _home: applied.append(1) or "ran"),),
+    )
+
+    with pytest.raises(DataMigrationError, match="does not cover"):
+        migrate_home(home)
+
+    assert applied == []
+    assert json.loads(real.read_text()) == {"format": 1}
+    assert not (home / "backups").exists()
