@@ -143,7 +143,6 @@ def test_all_required_sections_present() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.source_contract
 def test_apply_graph_mutations_signature_matches_real_tool() -> None:
     """Skill documents apply_graph_mutations(plan, event_id, summary)."""
     _, body = _read_skill()
