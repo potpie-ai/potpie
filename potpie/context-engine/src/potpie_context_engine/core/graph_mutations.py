@@ -47,7 +47,7 @@ class ProvenanceRef:
     actor_auth_method: str | None = None
 
     def to_properties(self) -> dict[str, Any]:
-        """Render provenance as ``prov_*`` Neo4j property keys.
+        """Render provenance as ``prov_*`` graph property keys.
 
         Only fields that are set are emitted so we don't overwrite
         existing properties with ``None`` during partial updates.

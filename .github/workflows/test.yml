@@ -5,6 +5,8 @@ on:
     branches: [main, master]
   push:
     branches: [main, master]
+  schedule:
+    - cron: "30 21 * * *"
 
 permissions:
   contents: read
@@ -19,6 +21,33 @@ env:
   UV_HTTP_TIMEOUT: "300"
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      python: ${{ steps.select.outputs.python }}
+      engine: ${{ steps.select.outputs.engine }}
+      parsing: ${{ steps.select.outputs.parsing }}
+      targets: ${{ steps.select.outputs.targets }}
+      smoke: ${{ steps.select.outputs.smoke }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the jobs the changed files can affect
+        id: select
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            git diff --name-only --no-renames "$BASE_SHA...$HEAD_SHA" | tee /dev/stderr \
+              | python3 scripts/ci_changes.py >> "$GITHUB_OUTPUT"
+          else
+            python3 scripts/ci_changes.py --full < /dev/null >> "$GITHUB_OUTPUT"
+          fi
+          cat "$GITHUB_OUTPUT"
+
   pre-commit:
     runs-on: ubuntu-latest
 
@@ -49,7 +78,7 @@ jobs:
           python-version: "3.14"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v4
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.10.7"
 
@@ -58,8 +87,14 @@ jobs:
         with:
           toolchain: stable
 
+      - name: Cache pre-commit environments
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
+
       - name: Install pre-commit
-        run: python -m pip install pre-commit==4.5.1
+        run: uv tool install pre-commit==4.5.1
 
       - name: Run pre-commit
         run: pre-commit run --all-files --show-diff-on-failure
@@ -67,6 +102,8 @@ jobs:
 
   build-distributions:
     name: Build product and workspace distributions
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -78,11 +115,14 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: potpie/daemon/http/ui/frontend/package-lock.json
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.10.7"
       - name: Build the graph explorer once
         run: make ui-build-ci
       - name: Build wheels and source distributions
         run: |
-          python -m pip install --requirement .github/requirements/python-release.txt
+          uv pip install --system --requirement .github/requirements/python-release.txt
           python -m build --outdir dist/root .
           python -m build --outdir dist/engine potpie/context-engine
           python -m build --outdir dist/integrations potpie/integrations
@@ -95,25 +135,25 @@ jobs:
           if-no-files-found: error
 
   build-parsing:
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
     uses: ./.github/workflows/build_potpie_parsing.yml
     with:
-      # No PR job installs the Intel macOS wheel; main and releases still build it.
-      skip-intel-macos: ${{ github.event_name == 'pull_request' }}
+      targets: ${{ needs.changes.outputs.targets }}
+      # No test job installs the Intel macOS wheel, so only the nightly run
+      # and releases build it.
+      skip-intel-macos: ${{ github.event_name != 'schedule' }}
+      use-cache: true
 
   artifact-smoke:
     name: Artifact smoke (${{ matrix.target }}, Python ${{ matrix.python }}, ${{ matrix.profile }})
-    needs: [build-distributions, build-parsing]
+    needs: [changes, build-distributions, build-parsing]
+    if: needs.changes.outputs.python == 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {runner: ubuntu-latest, target: linux-x86_64, python: "3.12", profile: base}
-          - {runner: ubuntu-latest, target: linux-x86_64, python: "3.13", profile: base}
-          - {runner: ubuntu-latest, target: linux-x86_64, python: "3.14", profile: base}
-          - {runner: windows-latest, target: windows-amd64, python: "3.13", profile: base}
-          - {runner: macos-latest, target: macos-arm64, python: "3.13", profile: base}
-          - {runner: ubuntu-latest, target: linux-x86_64, python: "3.13", profile: engine}
+        include: ${{ fromJSON(needs.changes.outputs.smoke) }}
     defaults:
       run:
         shell: bash
@@ -122,6 +162,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.10.7"
+          enable-cache: true
+          prune-cache: false
+          cache-dependency-glob: |
+            **/uv.lock
+            **/pyproject.toml
+          cache-suffix: artifact-smoke-${{ matrix.python }}-${{ matrix.profile }}
       - uses: actions/download-artifact@v4
         with:
           name: dist-distributions
@@ -153,7 +202,8 @@ jobs:
 
   test-root:
     name: Root suite (installed artifacts, Python 3.13)
-    needs: [build-distributions, build-parsing]
+    needs: [changes, build-distributions, build-parsing]
+    if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     services:
       ledger-sqs:
@@ -182,9 +232,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - uses: astral-sh/setup-uv@v4
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.10.7"
+          enable-cache: true
+          prune-cache: false
+          cache-dependency-glob: |
+            **/uv.lock
+            **/pyproject.toml
+          cache-suffix: test-root
       - uses: actions/download-artifact@v4
         with:
           name: dist-distributions
@@ -199,7 +255,8 @@ jobs:
           "$RUNNER_TEMP/root-tests/bin/python" scripts/test_distributions.py \
             --artifacts artifacts --commit "$GITHUB_SHA" --target linux-x86_64 --profile full --install-only
           engine_wheels=(artifacts/distributions/engine/*.whl)
-          "$RUNNER_TEMP/root-tests/bin/python" -m pip install pytest pytest-asyncio build hatchling packaging "${engine_wheels[0]}[postgres]" ./services/event-ledger
+          uv pip install --no-config --python "$RUNNER_TEMP/root-tests/bin/python" pytest pytest-asyncio pytest-xdist \
+            build hatchling packaging "${engine_wheels[0]}[postgres]" ./services/event-ledger
       - name: Enable certificate-verified connections to the test ledger
         env:
           POSTGRES_CONTAINER: ${{ job.services.ledger-postgres.id }}
@@ -220,27 +277,33 @@ jobs:
           POTPIE_TEST_SQS_ENDPOINT: http://127.0.0.1:5000
           POTPIE_TEST_LEDGER_DSN: postgresql://postgres:postgres@localhost:5432/ledger_test?sslmode=verify-full
         run: |
-          "$RUNNER_TEMP/root-tests/bin/python" scripts/test_suites.py root --profile installed
+          "$RUNNER_TEMP/root-tests/bin/python" scripts/test_suites.py root --profile installed --skip-docs
           "$RUNNER_TEMP/root-tests/bin/python" scripts/test_suites.py root --profile source --checks python
       - name: Verify the independent integrations wheel
         run: |
           python -m venv "$RUNNER_TEMP/integrations-tests"
           "$RUNNER_TEMP/integrations-tests/bin/python" scripts/test_distributions.py \
             --artifacts artifacts --commit "$GITHUB_SHA" --target linux-x86_64 --profile integrations --install-only
-          "$RUNNER_TEMP/integrations-tests/bin/python" -m pip install pytest
+          uv pip install --no-config --python "$RUNNER_TEMP/integrations-tests/bin/python" pytest
           "$RUNNER_TEMP/integrations-tests/bin/python" scripts/test_suites.py integrations --profile installed
 
-  test-context-engine:
-    name: Engine suite (installed artifact, Python 3.13)
-    needs: [build-distributions, build-parsing]
+  engine:
+    name: ${{ matrix.name }} (installed artifact, Python 3.13)
+    needs: [changes, build-distributions, build-parsing]
+    if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tier: general
+            name: Engine general tier and source contracts
+          - tier: graph
+            name: Engine graph and restart tiers
     env:
-      POTPIE_RELIABILITY_PROFILES: in_memory,embedded,falkordb_lite,falkordb,neo4j
+      POTPIE_RELIABILITY_PROFILES: in_memory,embedded,falkordb_lite,falkordb
       PROTOCOL_TEST_FALKORDB_URL: redis://127.0.0.1:6380
       POTPIE_JOURNAL_FALKOR_PORT: "6380"
-      PROTOCOL_TEST_NEO4J_URI: bolt://127.0.0.1:7687
-      PROTOCOL_TEST_NEO4J_USERNAME: neo4j
-      PROTOCOL_TEST_NEO4J_PASSWORD: protocol-test
       POSTGRES_SERVER: postgresql://postgres:postgres@localhost:5432/postgres
       ENV: development
     services:
@@ -254,12 +317,6 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres" --health-interval 5s
           --health-timeout 5s --health-retries 5
-      redis:
-        image: redis:7
-        ports: ["6379:6379"]
-        options: >-
-          --health-cmd "redis-cli ping" --health-interval 5s
-          --health-timeout 5s --health-retries 5
       protocol-falkordb:
         image: falkordb/falkordb:v4.16.0
         env:
@@ -269,14 +326,6 @@ jobs:
         options: >-
           --health-cmd "redis-cli ping" --health-interval 5s
           --health-timeout 5s --health-retries 10
-      protocol-neo4j:
-        image: neo4j:5.26-community
-        env:
-          NEO4J_AUTH: neo4j/protocol-test
-        ports: ["7687:7687"]
-        options: >-
-          --health-cmd "cypher-shell -u neo4j -p protocol-test 'RETURN 1'"
-          --health-interval 10s --health-timeout 10s --health-retries 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -284,9 +333,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - uses: astral-sh/setup-uv@v4
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.10.7"
+          enable-cache: true
+          prune-cache: false
+          cache-dependency-glob: |
+            **/uv.lock
+            **/pyproject.toml
+          cache-suffix: engine-${{ matrix.tier }}
       - uses: actions/download-artifact@v4
         with:
           name: dist-distributions
@@ -300,8 +355,15 @@ jobs:
           python -m venv "$RUNNER_TEMP/engine-tests"
           "$RUNNER_TEMP/engine-tests/bin/python" scripts/test_distributions.py \
             --artifacts artifacts --commit "$GITHUB_SHA" --target linux-x86_64 --profile engine-full --install-only
-          "$RUNNER_TEMP/engine-tests/bin/python" -m pip install pytest pytest-asyncio build hatchling packaging
+          uv pip install --no-config --python "$RUNNER_TEMP/engine-tests/bin/python" pytest pytest-asyncio pytest-xdist \
+            build hatchling packaging
+      - name: Run general behavior and source contracts
+        if: matrix.tier == 'general'
+        run: |
+          "$RUNNER_TEMP/engine-tests/bin/python" scripts/test_suites.py engine --profile installed --tier general
+          "$RUNNER_TEMP/engine-tests/bin/python" scripts/test_suites.py engine --profile source --checks python
       - name: Start the isolated graph crash fixture
+        if: matrix.tier == 'graph'
         run: |
           docker run -d --name pie-journal-crash-ci -p 127.0.0.1:6381:6379 \
             -e BROWSER=0 -e 'REDIS_ARGS=--appendonly yes --appendfsync always' falkordb/falkordb:v4.16.0
@@ -311,39 +373,47 @@ jobs:
           done
           docker logs pie-journal-crash-ci
           exit 1
-      - name: Run general behavior and source contracts
-        env:
-          POTPIE_JOURNAL_CRASH_CONTAINER: pie-journal-crash-ci
-          POTPIE_JOURNAL_CRASH_PORT: "6381"
-        run: |
-          "$RUNNER_TEMP/engine-tests/bin/python" scripts/test_suites.py engine --profile installed --tier general
-          "$RUNNER_TEMP/engine-tests/bin/python" scripts/test_suites.py engine --profile source --checks python
       - name: Require graph acceptance without skips
+        if: matrix.tier == 'graph'
         run: >-
           "$RUNNER_TEMP/engine-tests/bin/python" scripts/test_suites.py engine
           --profile installed --tier graph
       - name: Require serial native restart recovery without skips
+        if: matrix.tier == 'graph'
         env:
           POTPIE_TEST_FALKORDB_RESTART_CONTAINER: ${{ job.services.protocol-falkordb.id }}
-          PROTOCOL_TEST_NEO4J_CONTAINER: ${{ job.services.protocol-neo4j.id }}
           POTPIE_JOURNAL_CRASH_CONTAINER: pie-journal-crash-ci
           POTPIE_JOURNAL_CRASH_PORT: "6381"
         run: >-
           "$RUNNER_TEMP/engine-tests/bin/python" scripts/test_suites.py engine
           --profile installed --tier restart
 
+
   test-parsing:
     name: Parsing Python and Rust suite (Python 3.13)
-    needs: [build-distributions, build-parsing]
+    needs: [changes, build-distributions, build-parsing]
+    if: needs.changes.outputs.parsing == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.10.7"
+          enable-cache: true
+          prune-cache: false
+          cache-dependency-glob: |
+            **/uv.lock
+            **/pyproject.toml
+          cache-suffix: test-parsing
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: potpie/parsing
       - uses: actions/download-artifact@v4
         with:
           name: dist-parsing-linux-x86_64
@@ -353,12 +423,13 @@ jobs:
           python -m venv "$RUNNER_TEMP/parsing-tests"
           "$RUNNER_TEMP/parsing-tests/bin/python" scripts/test_distributions.py \
             --artifacts artifacts --commit "$GITHUB_SHA" --target linux-x86_64 --profile parsing --install-only
-          "$RUNNER_TEMP/parsing-tests/bin/python" -m pip install pytest pytest-asyncio
+          uv pip install --no-config --python "$RUNNER_TEMP/parsing-tests/bin/python" pytest pytest-asyncio
           "$RUNNER_TEMP/parsing-tests/bin/python" scripts/test_suites.py parsing --profile installed
 
   test-windows:
-    name: Windows product contracts (installed artifacts, Python 3.13)
-    needs: [build-distributions, build-parsing]
+    name: Windows smoke and product contracts (installed artifacts, Python 3.13)
+    needs: [changes, build-distributions, build-parsing]
+    if: needs.changes.outputs.python == 'true'
     runs-on: windows-latest
     defaults:
       run:
@@ -368,6 +439,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.10.7"
+          enable-cache: true
+          prune-cache: false
+          cache-dependency-glob: |
+            **/uv.lock
+            **/pyproject.toml
+          cache-suffix: test-windows
       - uses: actions/download-artifact@v4
         with:
           name: dist-distributions
@@ -376,19 +456,25 @@ jobs:
         with:
           name: dist-parsing-windows-amd64
           path: artifacts/parsing
+      - name: Install the exact local artifacts and exercise the product
+        run: |
+          python -m venv "$RUNNER_TEMP/artifact-smoke"
+          "$RUNNER_TEMP/artifact-smoke/Scripts/python.exe" scripts/test_distributions.py \
+            --artifacts artifacts --commit "$GITHUB_SHA" --target windows-amd64 --profile base
       - name: Install and exercise Windows runtime, persistence and Ladybug
         run: |
           python -m venv "$RUNNER_TEMP/windows-tests"
           artifact_python="$RUNNER_TEMP/windows-tests/Scripts/python.exe"
           "$artifact_python" scripts/test_distributions.py --artifacts artifacts \
             --commit "$GITHUB_SHA" --target windows-amd64 --profile native --install-only
-          "$artifact_python" -m pip install pytest pytest-asyncio
+          uv pip install --no-config --python "$artifact_python" pytest pytest-asyncio
           "$artifact_python" scripts/test_suites.py root --profile windows --checks python
           "$artifact_python" scripts/test_suites.py engine --profile windows --checks python
 
   test-native-arm-linux:
     name: Linux ARM64 acceptance (Python ${{ matrix.python }})
-    needs: [build-distributions, build-parsing]
+    needs: [changes, build-distributions, build-parsing]
+    if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-24.04-arm
     container:
       image: python:${{ matrix.python }}-bookworm
@@ -406,6 +492,17 @@ jobs:
         python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12"]' || '["3.12", "3.13", "3.14"]') }}
     steps:
       - uses: actions/checkout@v4
+      - name: Trust the container workspace
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.10.7"
+          enable-cache: true
+          prune-cache: false
+          cache-dependency-glob: |
+            **/uv.lock
+            **/pyproject.toml
+          cache-suffix: test-native-arm-linux-${{ matrix.python }}
       - uses: actions/download-artifact@v4
         with:
           name: dist-distributions
@@ -440,7 +537,7 @@ jobs:
           artifact_python="$RUNNER_TEMP/arm-tests/bin/python"
           "$artifact_python" scripts/test_distributions.py --artifacts artifacts \
             --commit "$GITHUB_SHA" --target linux-aarch64 --profile native --install-only
-          "$artifact_python" -m pip install pytest pytest-asyncio
+          uv pip install --no-config --python "$artifact_python" pytest pytest-asyncio
           "$artifact_python" -I scripts/test_arm_wheels.py --repo "$GITHUB_WORKSPACE" \
             --target linux --reports "$GITHUB_WORKSPACE/reports"
       - uses: actions/upload-artifact@v4
@@ -451,7 +548,8 @@ jobs:
 
   test-native-arm-windows:
     name: Windows ARM64 acceptance (Python ${{ matrix.python }})
-    needs: [build-distributions, build-parsing]
+    needs: [changes, build-distributions, build-parsing]
+    if: needs.changes.outputs.engine == 'true'
     runs-on: windows-11-arm
     timeout-minutes: 30
     strategy:
@@ -469,6 +567,15 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           architecture: arm64
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.10.7"
+          enable-cache: true
+          prune-cache: false
+          cache-dependency-glob: |
+            **/uv.lock
+            **/pyproject.toml
+          cache-suffix: test-native-arm-windows-${{ matrix.python }}
       - uses: actions/download-artifact@v4
         with:
           name: dist-distributions
@@ -483,7 +590,7 @@ jobs:
           artifact_python="$RUNNER_TEMP/arm-tests/Scripts/python.exe"
           "$artifact_python" scripts/test_distributions.py --artifacts artifacts \
             --commit "$GITHUB_SHA" --target windows-arm64 --profile native --install-only
-          "$artifact_python" -m pip install pytest pytest-asyncio
+          uv pip install --no-config --python "$artifact_python" pytest pytest-asyncio
           "$artifact_python" -I scripts/test_arm_wheels.py --repo "$GITHUB_WORKSPACE" \
             --target windows --reports "$GITHUB_WORKSPACE/reports"
       - uses: actions/upload-artifact@v4
@@ -491,3 +598,38 @@ jobs:
         with:
           name: windows-arm64-results-${{ matrix.python }}
           path: reports/*.xml
+
+  ci-ok:
+    if: always()
+    needs: [changes, pre-commit, build-distributions, build-parsing, artifact-smoke,
+      test-root, engine, test-parsing, test-windows,
+      test-native-arm-linux, test-native-arm-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail when a needed job failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
+
+  report-branch-failure:
+    needs: ci-ok
+    if: always() && github.event_name != 'pull_request' && needs.ci-ok.result == 'failure'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      EVENT: ${{ github.event_name }}
+      BRANCH: ${{ github.ref_name }}
+    steps:
+      - name: Open or update the branch failure issue
+        run: |
+          set -euo pipefail
+          title="CI failed on $BRANCH"
+          issue=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --body "The $EVENT run failed again: $RUN_URL"
+          else
+            gh issue create --title "$title" --assignee Dsantra92 --body "The full $EVENT run on $BRANCH failed: $RUN_URL"
+          fi

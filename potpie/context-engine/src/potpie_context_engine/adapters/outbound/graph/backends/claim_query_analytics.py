@@ -1,13 +1,13 @@
 """Analytics computed from the canonical ``ClaimQueryPort`` alone.
 
 ``counts``/``freshness``/``quality`` are derivable from the claim rows, so any
-backend with a real ``claim_query`` (in_memory, embedded, neo4j) gets a working
+backend with a real ``claim_query`` (such as in_memory and embedded) gets a working
 analytics projection without a backend-specific rebuild. ``repair`` rebuilds
 little because these projections are computed on read: writable backends inject
 narrow entity-summary / entity-label repair callbacks, and the document-key
 audit is detect-only and needs nothing beyond the claim scan.
 
-This keeps ``graph status`` / ``data_plane_status`` honest on the neo4j profile
+This keeps ``graph status`` / ``data_plane_status`` honest on those profiles
 while the richer native projections (vector semantic, cypher inspection,
 portable snapshot) remain backend-specific TODOs.
 """
