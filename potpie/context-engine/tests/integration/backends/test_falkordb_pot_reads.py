@@ -701,13 +701,19 @@ def test_a_whole_pot_slice_is_the_same_page_from_its_first_subjects(
         "MATCH (a:Entity {entity_key:'service:a'}) "
         "CREATE (twin:Entity {entity_key: 'service:b'}) "
         "CREATE (x:Entity {entity_key: 'docsection:x'}) "
+        "CREATE (:Entity {entity_key: 'docsection:y'}) "
         "CREATE (a)-[:RELATES_TO {name: 'DOCUMENTS', record_id: 'out'}]->(x) "
         "CREATE (x)-[:RELATES_TO {name: 'DOCUMENTS', record_id: 'in'}]->(a) "
         "WITH twin UNWIND ['service:d', 'service:f', 'service:h'] AS key "
         "MATCH (target:Entity {entity_key: key}) "
         "CREATE (twin)-[:RELATES_TO {name: 'DEPENDS_ON', record_id: key}]->(target)"
     )
-    monkeypatch.setattr(falkordb_inspection, "_MAX_NODES", 3)
+    # One node more than the page holds starts the slice from its first
+    # subjects. The page leaves out only docsection:y, which has no claim, so
+    # every claim has both its ends on the page.
+    monkeypatch.setattr(falkordb_inspection, "_MAX_NODES", 10)
+    # Pages as small as the slice asks for, so this pot can fill one.
+    monkeypatch.setattr(falkordb_inspection, "_MIN_PAGE", 1)
 
     def page(edges: int, subjects: int):
         monkeypatch.setattr(falkordb_inspection, "_MAX_EDGES", edges)
@@ -748,9 +754,14 @@ def test_a_whole_pot_slice_is_the_same_page_from_its_first_subjects(
     ]
 
     # With four subjects the page is theirs: the whole pot is never sorted.
-    def unused(*args, **kwargs):
-        raise AssertionError("sorted the whole pot")
+    sent: list[str] = []
+    run = falkordb_inspection.FalkorDBInspection._query
 
-    monkeypatch.setattr(falkordb_inspection, "_edges_cypher", unused)
+    def spy(self, cypher, *args, **kwargs):
+        sent.append(cypher)
+        return run(self, cypher, *args, **kwargs)
+
+    monkeypatch.setattr(falkordb_inspection.FalkorDBInspection, "_query", spy)
     assert page(4, 4) == whole
     assert page(2, 2) == whole[:2]
+    assert not any("SKIP $skip" in cypher for cypher in sent)

@@ -102,6 +102,16 @@ def publish_query(
             + f"RETURN count(r) AS count{count} }}"
         )
         count += 1
+    if count:
+        # A claim whose endpoint record is gone matches nothing. Like the
+        # direct write's guard, a runtime error here rolls back every record,
+        # the revision bump and the receipt; a WHERE filter would keep them.
+        names = [f"count{i}" for i in range(count)]
+        written = " AND ".join(f"count{i}=size($records{i})" for i in range(count))
+        clauses.append(
+            f"CALL {{ WITH {', '.join(names)} RETURN 1/CASE WHEN {written} "
+            "THEN 1 ELSE 0 END AS record_count_guard }"
+        )
     next_state = state
     if receipt:
         clauses[0] += (

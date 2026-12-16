@@ -484,6 +484,15 @@ class FalkorJournal:
             raise JournalError(
                 "native journal publication guard changed", code="preview_stale"
             ) from exc
+        except ResponseError as exc:
+            from .falkordb_claims import CLAIM_COUNT_MISMATCH
+
+            if CLAIM_COUNT_MISMATCH not in str(exc):
+                raise
+            raise JournalError(
+                "native journal records did not match the planned records",
+                code="record_count_mismatch",
+            ) from exc
         if not rows:
             raise JournalError("native journal publication guard changed")
 
@@ -691,6 +700,14 @@ class FalkorJournal:
             # Public restore/resource operations retain their stale-preview error.
             if isinstance(exc.__cause__, WatchError):
                 raise exc.__cause__
+            if exc.code == "record_count_mismatch":
+                from potpie_context_engine.core.mutation_execution import (
+                    MutationPersistenceError,
+                )
+
+                raise MutationPersistenceError(
+                    "native claim writes did not match the planned claims"
+                ) from exc
             raise
         return result
 
