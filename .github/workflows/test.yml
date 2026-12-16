@@ -588,11 +588,49 @@ jobs:
           name: windows-arm64-results-${{ matrix.python }}
           path: reports/*.xml
 
+  upgrades:
+    name: Upgrade from published releases (${{ matrix.backend }})
+    needs: [changes, build-distributions, build-parsing]
+    if: needs.changes.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [falkordb, embedded, ladybug]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.10.7"
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-distributions
+          path: artifacts/distributions
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-parsing-linux-x86_64
+          path: artifacts/parsing
+      - name: Install this commit's artifacts
+        run: |
+          python -m venv "$RUNNER_TEMP/new"
+          "$RUNNER_TEMP/new/bin/python" scripts/test_distributions.py --artifacts artifacts \
+            --commit "$GITHUB_SHA" --target linux-x86_64 --profile base --install-only
+          if [ '${{ matrix.backend }}' = ladybug ]; then
+            uv pip install --no-config --python "$RUNNER_TEMP/new/bin/python" 'ladybug>=0.20.4,<0.21'
+          fi
+      - name: Write data with each release, then upgrade it to this commit
+        run: >-
+          python -I scripts/test_upgrades.py --new "$RUNNER_TEMP/new/bin/python"
+          --work "$RUNNER_TEMP/upgrades" --backend '${{ matrix.backend }}'
+
   ci-ok:
     if: always()
     needs: [changes, pre-commit, build-distributions, build-parsing, artifact-smoke,
       test-root, engine, test-parsing, test-windows,
-      test-native-arm-linux, test-native-arm-windows]
+      test-native-arm-linux, test-native-arm-windows, upgrades]
     runs-on: ubuntu-latest
     steps:
       - name: Fail when a needed job failed or was cancelled

@@ -382,6 +382,14 @@ class Daemon:
             if time.monotonic() >= deadline:
                 raise DaemonStartError("another daemon boot owns the runtime scope")
             time.sleep(0.05)
+        # Here, not only in the child: the readiness deadline below would kill
+        # a child still busy upgrading a large home.
+        from potpie.setup.data_migrations import DataMigrationError, migrate_home
+
+        try:
+            migrate_home(self.home)
+        except DataMigrationError as exc:
+            raise DaemonStartError(str(exc)) from exc
         controller = self._new_controller(backend=backend)
         outcome = self._run(controller.start())
         if isinstance(outcome, Failure):

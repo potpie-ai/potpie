@@ -49,10 +49,8 @@ from potpie_context_engine.adapters.outbound.ledger.cursor_store import (
 from potpie_context_engine.adapters.outbound.ledger.managed_client import (
     ManagedEventLedgerClient,
 )
-from potpie.setup.flat_file_state import (
-    FlatFileMigrator,
-    FlatFileStateStore,
-)
+from potpie.setup.data_migrations import HomeMigrator
+from potpie.setup.flat_file_state import FlatFileStateStore
 from potpie.pots.local_store import LocalPotStore
 from potpie_context_engine.adapters.outbound.session.injection_ledger import (
     LocalInjectionLedger,
@@ -290,7 +288,7 @@ def build_local_runtime(
             backend=selected_backend,
             pots=pots,
             state_store=FlatFileStateStore(),
-            migrator=FlatFileMigrator(),
+            migrator=HomeMigrator(home=home),
             daemon=daemon,
             auth=auth,
             skills=skills,

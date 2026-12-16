@@ -21,6 +21,7 @@ from potpie.cli.cli_install_status import (
 )
 from potpie.cli.commands._common import (
     EXIT_DEGRADED,
+    EXIT_UNAVAILABLE,
     EXIT_VALIDATION,
     activation_command_outcome,
     contract,
@@ -177,6 +178,8 @@ def register(root: typer.Typer) -> None:
         """Idempotent first-run: provision config, storage, daemon, default pot, skills."""
         with contract():
             _pin_setup_to_this_machine()
+            if not dry_run:
+                _migrate_home_before_setup()
             json_output = is_json()
             human_output = not json_output
             interactive_onboarding = (
@@ -1473,6 +1476,39 @@ def _managed_doctor(host) -> None:
             + f"\n{_document_parser_human(parser)}"
         ),
     )
+
+
+def _migrate_home_before_setup() -> None:
+    """Upgrade or refuse the home before setup builds anything that writes to it.
+
+    A running daemon holds the stores and upgrades them when it restarts, so
+    setup goes on; any other refusal stops setup before it changes the home.
+    """
+    from potpie.setup.data_migrations import (
+        DaemonHoldsHome,
+        DataMigrationError,
+        GraphServerRunning,
+        migrate_home,
+    )
+
+    try:
+        migrate_home()
+    except GraphServerRunning as exc:
+        fail(
+            code="migration_blocked",
+            message=str(exc),
+            next_action="stop the other Potpie process, then run 'potpie setup' again",
+            exit_code=EXIT_UNAVAILABLE,
+        )
+    except DaemonHoldsHome:
+        return
+    except DataMigrationError as exc:
+        fail(
+            code="migration_failed",
+            message=str(exc),
+            next_action="reinstall the previous Potpie release, or upgrade Potpie",
+            exit_code=EXIT_UNAVAILABLE,
+        )
 
 
 def _pin_setup_to_this_machine() -> None:
