@@ -152,6 +152,9 @@ class DefaultGraphService:
     trunk is one orchestrator and ``resources`` is one of its include families
     — routing it anywhere else would mean a second read path and a second
     envelope shape for the same ``--include`` flag."""
+    code_index: Any = None
+    """Backs the ``code`` include family (a ``CodeIndexPort``); ``None`` degrades
+    it, labeled. Which checkouts it may read comes with each request."""
 
     _orchestrator: ReadOrchestrator = field(init=False)
     _mutation_workbench: GraphWorkbenchService = field(init=False)
@@ -164,6 +167,7 @@ class DefaultGraphService:
             reader_registry=self.definition.readers,
             resource_index=self.resource_index,
             resource_store=self.resource_store,
+            code_index=self.code_index,
         )
         self._orchestrator.builder.view_by_include = self.definition.view_by_include
         if self.validator is None:
@@ -213,6 +217,7 @@ class DefaultGraphService:
             max_items=request.max_items,
             freshness_preference=request.freshness_preference,
             include_invalidated=request.include_invalidated,
+            code_roots=tuple(request.code_roots),
             metadata={
                 "mode": request.mode,
                 "source_policy": request.source_policy,
@@ -234,6 +239,7 @@ class DefaultGraphService:
                 scope=dict(request.scope),
                 include=list(request.include) or None,
                 max_items=request.max_items,
+                code_roots=tuple(request.code_roots),
                 metadata={
                     "mode": request.mode,
                     "search": True,
@@ -681,7 +687,8 @@ class DefaultGraphService:
             rows = cq.find_claims(ClaimQueryFilter(**common_filter))
         rows = [row for row in rows if _matches_search_filters(row, request)]
         if request.environment:
-            rows = [r for r in rows if _row_env(r) == request.environment.lower()]
+            wanted = request.environment.strip().lower()
+            rows = [r for r in rows if _row_env(r) == wanted]
 
         # Aggregate per entity: best score + supporting claims.
         agg: dict[str, dict] = {}
@@ -917,7 +924,6 @@ def _quality_from_counts(counts: Mapping[str, Any]) -> dict[str, Any]:
     claim_count = int(counts.get("claims", 0))
     return {
         "status": "ok" if claim_count else "empty",
-        "open_conflicts": 0,
         "claim_count": claim_count,
     }
 
@@ -1639,7 +1645,11 @@ def _canonical_search_filters(
 def _matches_search_filters(row: ClaimRow, request: GraphEntitySearchRequest) -> bool:
     if request.subgraph and row.subgraph != request.subgraph:
         return False
-    if request.truth and row.truth != request.truth:
+    # Stored values may carry stray whitespace or case, as the store's
+    # filter allows.
+    if request.truth and (row.truth or "").strip().lower() != (
+        request.truth.strip().lower()
+    ):
         return False
     if request.source_family and _row_source_family(row) != request.source_family:
         return False
@@ -1771,7 +1781,8 @@ def _row_matches_source_ref(row: ClaimRow, source_ref: str) -> bool:
 
 def _row_env(row: ClaimRow) -> str | None:
     env = row.environment
-    return env.lower() if isinstance(env, str) else None
+    # Stored values may carry stray whitespace, as the store's filter allows.
+    return env.strip().lower() if isinstance(env, str) else None
 
 
 def _row_source_family(row: ClaimRow) -> str | None:

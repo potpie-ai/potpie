@@ -58,11 +58,11 @@ git remote add upstream https://github.com/potpie-ai/potpie.git
 ### Set up your environment
 
 Install the workspace packages and development dependencies using the same sync
-command as the regression workflow. This includes optional features and their ML
-dependencies.
+command as the regression workflow. This includes every optional feature except
+`embeddings-gpu`, which conflicts with the CPU `embeddings` extra.
 
 ```bash
-uv sync --frozen --all-packages --all-extras
+uv sync --frozen --all-packages --all-extras --no-extra embeddings-gpu
 uv run pre-commit install
 ```
 
@@ -150,8 +150,7 @@ The hooks run Ruff linting and formatting, validate the lockfile and configurati
 files, and check workflows. Rust changes also trigger `cargo fmt`. If a hook edits
 a file, review the edit and rerun the checks.
 
-Update the lockfile when changing dependency manifests. For changes to specified
-behavior, follow the [specification change process](../spec/process.md).
+Update the lockfile when changing dependency manifests.
 
 ## Testing
 

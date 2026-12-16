@@ -11,6 +11,7 @@ from potpie_context_engine.core.claim_lifecycle import (
     apply_claim_to_rows,
     close_claim_at,
     resolve_claim_assertion,
+    validate_incarnation_history,
 )
 from potpie_context_engine.core.ports.claim_query import ClaimRow
 
@@ -199,3 +200,32 @@ def test_closure_preserves_first_endpoint_and_rejects_negative_interval():
         close_claim_at(old, instant(1, 15), anchor=instant(4))
     with pytest.raises(ClaimLifecycleConflict, match="after"):
         close_claim_at(claim(), instant(1), anchor=instant(4))
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "conflicts"),
+    [
+        ("deterministic", "deterministic", True),
+        ("deterministic", "stated", True),
+        ("stated", "deterministic", True),
+        ("stated", "stated", False),
+    ],
+)
+def test_history_check_rejects_overlap_with_any_confirmed_singleton(
+    first, second, conflicts
+):
+    rows = [
+        claim(evidence_strength=first),
+        claim(
+            record_id="b",
+            object_key="team:b",
+            claim_key="claim:b",
+            valid_at=instant(3),
+            evidence_strength=second,
+        ),
+    ]
+    if conflicts:
+        with pytest.raises(ClaimLifecycleConflict, match="singleton"):
+            validate_incarnation_history(rows, singleton_predicates=("OWNED_BY",))
+    else:
+        validate_incarnation_history(rows, singleton_predicates=("OWNED_BY",))

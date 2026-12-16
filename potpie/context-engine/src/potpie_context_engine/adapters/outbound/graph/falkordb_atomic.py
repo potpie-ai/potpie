@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import json
-import random
 import re
 import threading
-import time
 import weakref
 from copy import deepcopy
 from datetime import datetime, timezone
 
 from falkordb import QueryResult
 from potpie_context_engine.core.definition import DEFAULT_GRAPH_DEFINITION
-from potpie_context_engine.core.errors import GraphMutationVersionConflict
+from potpie_context_engine.core.errors import (
+    GraphMutationVersionConflict,
+    GraphWriteContention,
+)
 from potpie_context_engine.core.mutation_execution import (
     MutationPersistenceError,
     batch_has_work,
@@ -38,24 +39,27 @@ from potpie_context_engine.adapters.outbound.graph._mutation_execution import (
 )
 from potpie_context_engine.adapters.outbound.graph.apply_plan import _build_provenance
 from potpie_context_engine.adapters.outbound.graph.cypher import (
+    _LABEL_RE,
     _clean_entity_text,
     _coerce_props,
     coherent_entity_labels,
     compact_entity_summary,
 )
 
-from .falkordb_connection import WatchedReads, transaction_client
+from .falkordb_connection import (
+    WATCH_ATTEMPTS,
+    WatchedReads,
+    transaction_client,
+    watch_attempts,
+    watch_backoff,
+    watch_contention,
+)
 from .falkordb_receipts import RECEIPT_COLUMNS, decode_receipt
 from .falkordb_revision import read_revision, revision_request
 
 _STATE = "PotpieRevision"
 _RECEIPT = "PotpieMutationReceipt"
 _PARAMETER = re.compile(r"\$(\w+)")
-
-# How often one write is attempted when other writers keep changing its pot,
-# or FalkorDB keeps refusing queries because its queue is full.
-_MAX_ATTEMPTS = 32
-_MAX_BACKOFF_S = 0.25
 
 
 class _PotLock:
@@ -95,7 +99,7 @@ def _ensure_state(graph, pot_id: str) -> None:
     # FalkorDB's MERGE lookup can run before the write lock is acquired.
     # Guard even bootstrap; otherwise two fresh-pot writers can create two
     # revision nodes before either begins its mutation transaction.
-    while True:
+    for _ in watch_attempts("revision bootstrap"):
         with transaction_client(graph).pipeline() as pipe:
             try:
                 pipe.watch(graph.name)
@@ -170,11 +174,13 @@ def _entity_groups(plan, *, pot_id, provenance, definition):
     ordered = len(keys) != len(set(keys))
     by_shape: dict = {}
     for item in plan.entity_upserts:
+        # SET e+=props must never move the node it matched by (pot, key).
+        identity = {"group_id": pot_id, "entity_key": item.entity_key}
         if item.preserve_labels:
             shape = None
             row = {
                 "key": item.entity_key,
-                "props": _coerce_props({**item.properties, **prov}),
+                "props": _coerce_props({**item.properties, **prov, **identity}),
             }
         else:
             labels = coherent_entity_labels(
@@ -182,13 +188,15 @@ def _entity_groups(plan, *, pot_id, provenance, definition):
                 item.labels,
                 entity_types=definition.entity_types,
             )
+            if not all(_LABEL_RE.fullmatch(label) for label in labels):
+                raise MutationPersistenceError(f"unsafe entity label in {labels!r}")
             label_text = ":".join(sorted(set(labels)))
             stale = sorted(set(definition.entity_types) - set(labels))
             shape = (label_text, f"REMOVE e:{':'.join(stale)} " if stale else "")
             raw = dict(item.properties)
             authored_name = _clean_entity_text(raw.pop("name", None))
             raw.update(prov)
-            raw["group_id"] = pot_id
+            raw.update(identity)
             raw["provenance_source_event"] = provenance.source_event_id
             summary = compact_entity_summary(
                 raw.pop("summary", None),
@@ -345,7 +353,7 @@ def apply_atomic(
     held = _pot_lock(graph, expected_pot_id)
     with held.lock:
         queue_full: ResponseError | None = None
-        for attempt in range(_MAX_ATTEMPTS):
+        for attempt in range(WATCH_ATTEMPTS):
             queue_full = None
             try:
                 return _apply_watched(
@@ -370,15 +378,12 @@ def apply_atomic(
                 queue_full = exc
             # Writers in other processes back off for a random, growing time
             # so they stop colliding with each other.
-            time.sleep(random.uniform(0, min(_MAX_BACKOFF_S, 0.001 * 2**attempt)))
+            watch_backoff(attempt)
     if queue_full is not None:
         # The server was too busy every time; no other writer won.
         raise queue_full
-    current = current_version(graph, expected_pot_id)
-    raise GraphMutationVersionConflict(
-        expected=current if expected_version is None else expected_version,
-        current=current,
-    )
+    # A moved revision fails inside the bracket, so every attempt lost a race.
+    raise watch_contention("graph mutation")
 
 
 def _plan_reads(plan, pot_id):
@@ -580,7 +585,16 @@ def _apply_watched(
             graph._build_params_header(params) + query,
             "--compact",
         )
-        responses = pipe.execute()
+        try:
+            responses = pipe.execute()
+        except ResponseError as exc:
+            from .falkordb_claims import CLAIM_COUNT_MISMATCH
+
+            if CLAIM_COUNT_MISMATCH not in str(exc):
+                raise
+            raise MutationPersistenceError(
+                "native claim writes did not match the planned claims"
+            ) from exc
         rows = _rows(graph, responses[0])
         if len(rows) != 1:
             raise MutationPersistenceError(
@@ -592,6 +606,10 @@ def _apply_watched(
             mutation_id=mutation_id,
             fingerprint=fingerprint,
         )
+    except GraphWriteContention:
+        # Bootstrap spent its own retry budget; another bracket would only
+        # start a fresh one.
+        raise
     except Exception:
         if pipe.watching:
             # A policy failure can precede EXEC after a concurrent writer

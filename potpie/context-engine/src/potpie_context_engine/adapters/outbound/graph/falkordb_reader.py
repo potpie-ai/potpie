@@ -297,14 +297,21 @@ class FalkorDBClaimQueryStore:
         if filter_.fact_query and self._embedder is not None:
             rows = self._find_claims_vector(filter_, query_time=query_time)
             wanted = (
-                filter_.limit if filter_.limit is not None and filter_.limit > 0 else 10
+                filter_.limit
+                if filter_.limit is not None and filter_.limit > 0
+                else None
             )
-            if len(rows) >= wanted:
+            if rows and wanted is not None and len(rows) >= wanted:
                 return rows
             if rows:
+                # Claims stored without a vector are never ranked; without a
+                # limit every text match among them joins the answer.
                 try:
                     extra = self._text_matches(
-                        filter_, query_time, wanted - len(rows), rows
+                        filter_,
+                        query_time,
+                        None if wanted is None else wanted - len(rows),
+                        rows,
                     )
                 except Exception:  # noqa: BLE001 - the vector hits still stand
                     annotate(fallback_reason="text_match_error")
@@ -341,10 +348,12 @@ class FalkorDBClaimQueryStore:
         self,
         filter_: ClaimQueryFilter,
         query_time: datetime,
-        slots: int,
+        slots: int | None,
         ranked: list[ClaimRow],
     ) -> list[ClaimRow]:
         """Claims whose text matches, for a ranked page that came back short.
+
+        ``slots`` None asks for every match.
 
         Claims stored without a vector, such as those written before claims
         were embedded, are never ranked. One whose text matches the query
@@ -359,12 +368,11 @@ class FalkorDBClaimQueryStore:
             for _, row in self._fetch(filter_, query_time=query_time, limit=None)
             if (row.record_id or row.claim_key) not in seen
         )
+        positive = (pair for pair in scored if pair[0] > 0)
         matches = stamp_scored_rows(
-            heapq.nlargest(
-                slots,
-                (pair for pair in scored if pair[0] > 0),
-                key=lambda pair: pair[0],
-            )
+            sorted(positive, key=lambda pair: pair[0], reverse=True)
+            if slots is None
+            else heapq.nlargest(slots, positive, key=lambda pair: pair[0])
         )
         annotate(text_matches=len(matches))
         return matches
@@ -524,13 +532,17 @@ class FalkorDBClaimQueryStore:
         query_time: datetime,
     ) -> list[ClaimRow]:
         assert filter_.fact_query is not None
-        limit = filter_.limit if filter_.limit is not None and filter_.limit > 0 else 10
+        # ``None`` (or a negative limit) asks for every match, as the lexical
+        # read returns; only exact ranking can promise all of them.
+        limit = (
+            filter_.limit if filter_.limit is not None and filter_.limit > 0 else None
+        )
         reason = "embedding_error"
         try:
             embedding = self._embed_query(filter_.fact_query)
             reason = "vector_query_error"
             scored: list[tuple[float, ClaimRow]] = []
-            k = self._index_k(filter_, limit)
+            k = self._index_k(filter_, limit) if limit is not None else None
             if k is not None:
                 from redis.exceptions import ResponseError
 
@@ -543,7 +555,7 @@ class FalkorDBClaimQueryStore:
                     # needs no index, so the read stays a semantic one.
                     annotate(vector_index="unavailable")
                     self._skip_vector_index(filter_.pot_id)
-            if len(scored) < limit:
+            if limit is None or len(scored) < limit:
                 # The index cuts its top k before the read's filters run, and
                 # in a shared graph before the pot filter too, so a short page
                 # says nothing about the pot. Rank its matching claims exactly.
