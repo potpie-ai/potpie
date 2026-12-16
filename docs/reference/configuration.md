@@ -21,11 +21,25 @@ potpie config list
 potpie config get backend
 potpie config set resource_index sqlite_fts
 potpie config unset resource_index
+potpie config explain resource_index
 ```
 
-`set` accepts only the keys in the following table and refuses any other key.
-`unset` accepts any key. `list` and `get` redact values whose key names a
-token, secret, password, API key, or credential.
+`set` accepts only the keys in the following table and refuses any other key,
+an empty value, and a value the key does not allow. `unset` accepts any key.
+`list`, `get` and `explain` redact values whose key names a token, secret,
+password, API key, or credential.
+
+A setting resolves through layers, and the first one that sets it wins: the
+pot's own value, the setting's environment variable, `config.json`, then its
+built-in default. `potpie config explain <key>` shows the value in effect, the
+layer that supplied it, and every layer's value. A stored value the key does
+not allow is an error that names its layer, never a silent fallback to the
+default.
+
+Keys that allow a per-pot value take `--pot <pot>` on `set`, `get`, `unset`,
+`list` and `explain`. Without `--pot`, `explain` uses the pot a search in the
+current directory would use. A host without per-pot settings, such as a
+managed host, refuses `--pot` as not implemented.
 
 | Key | Purpose |
 | --- | --- |

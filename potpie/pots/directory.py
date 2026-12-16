@@ -226,6 +226,10 @@ class LocalPotDirectory:
     def list_repo_defaults(self) -> dict[str, str]:
         return dict(self._pots.list_repo_defaults())
 
+    @property
+    def supports_pot_settings(self) -> bool:
+        return callable(getattr(self._pots, "pot_settings", None))
+
     def pot_settings(self, *, pot_id: str) -> dict[str, str]:
         return dict(self._pots.pot_settings(pot_id=pot_id))
 

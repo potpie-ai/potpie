@@ -178,3 +178,87 @@ def test_cli_refuses_a_pot_value_for_a_global_only_key_or_a_bad_value(home) -> N
         )
         == {}
     )
+
+
+def test_explain_refuses_a_bad_pot_and_names_a_bad_stored_value(home) -> None:
+    store = LocalPotStore(home=home)
+    pot_id = store.create(name="shop", use=True)["pot_id"]
+
+    # --pot is checked for every key, so a typo is never silently ignored.
+    assert _cli("explain", "demo.global_only", "--pot", "shop", code=1)[
+        "message"
+    ].endswith("only be set globally, not per pot")
+    assert _cli("explain", "demo.mode", "--pot", "nope", code=1)["code"]
+    assert _cli("explain", "demo.mode", "--pot", "  ", code=1)["message"] == (
+        "The pot ref is empty."
+    )
+
+    store.set_pot_setting(pot_id=pot_id, key="demo.mode", value="sometimes")
+    bad = _cli("explain", "demo.mode", code=1)
+    assert "[from the pot setting]" in bad["message"]
+    assert _cli("get", "demo.mode", "--pot", "shop")["demo.mode"] == "sometimes"
+
+
+def test_explain_without_any_pot_uses_the_global_layers(home) -> None:
+    _cli("set", "demo.mode", "auto")
+
+    explained = _cli("explain", "demo.mode")
+
+    assert (explained["source"], explained["pot_id"]) == ("global", None)
+
+
+def test_a_host_without_pot_settings_refuses_as_not_implemented(
+    home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from potpie.cli.commands import bootstrap
+
+    LocalPotStore(home=home).create(name="shop", use=True)
+
+    class _Managed:
+        def active_pot(self):
+            return None
+
+    monkeypatch.setattr(bootstrap, "pot_directory", lambda runtime=None: _Managed())
+
+    refused = _cli("set", "demo.mode", "on", "--pot", "shop", code=2)
+    assert refused["code"] == "not_implemented"
+    # explain has no pot layer there, and claims no pot.
+    assert _cli("explain", "demo.mode")["pot_id"] is None
+
+
+def test_a_blank_value_is_refused_not_stored(home) -> None:
+    _cli("set", "demo.share", "   ", code=1)
+    assert LocalConfigService(home=home).get("demo.share") is None
+
+
+def test_pot_settings_are_text_and_a_corrupt_entry_stops_writes(home) -> None:
+    from potpie.config.local_state import LocalStateUnreadableError
+    from potpie.pots.local_service import LocalPotManagementService
+
+    store = LocalPotStore(home=home)
+    pot_id = store.create(name="shop")["pot_id"]
+    service = LocalPotManagementService(store=store, backend=None)
+
+    # A pot ref by name reaches the store by id.
+    service.set_pot_setting(pot_id="shop", key="demo.mode", value="on")
+    assert store.pot_settings(pot_id=pot_id) == {"demo.mode": "on"}
+
+    state = json.loads((home / "pots.json").read_text())
+    state["pots"][pot_id]["settings"] = {"demo.mode": True}
+    (home / "pots.json").write_text(json.dumps(state))
+    assert store.pot_settings(pot_id=pot_id) == {"demo.mode": "True"}
+
+    state["pots"][pot_id]["settings"] = ["on"]
+    (home / "pots.json").write_text(json.dumps(state))
+    with pytest.raises(LocalStateUnreadableError):
+        service.set_pot_setting(pot_id=pot_id, key="demo.mode", value="off")
+    assert json.loads((home / "pots.json").read_text())["pots"][pot_id]["settings"] == [
+        "on"
+    ]
+
+
+def test_registry_rejects_aliases_without_choices_and_unknown_scopes() -> None:
+    with pytest.raises(ValueError, match="aliases"):
+        SettingsRegistry().register(Setting("x", "d", aliases={"true": "on"}))
+    with pytest.raises(ValueError, match="scopes"):
+        SettingsRegistry().register(Setting("x", "d", scopes=frozenset({"team"})))

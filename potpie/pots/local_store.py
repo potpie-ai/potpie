@@ -19,7 +19,11 @@ from pathlib import Path
 from typing import Any
 
 from potpie.config.local_paths import default_home
-from potpie.config.local_state import local_json_transaction, read_local_json
+from potpie.config.local_state import (
+    LocalStateUnreadableError,
+    local_json_transaction,
+    read_local_json,
+)
 from potpie_context_engine.core.repository_identity import repo_identity_key
 
 
@@ -172,22 +176,39 @@ class LocalPotStore:
 
     # --- per-pot settings ---------------------------------------------------
     def pot_settings(self, *, pot_id: str) -> dict[str, str]:
+        """The pot's values as text, the same shape ``config.json`` reads as."""
         row = self._load().get("pots", {}).get(pot_id) or {}
-        return dict(row.get("settings") or {})
+        settings = self._settings_of(row)
+        return {key: str(value) for key, value in settings.items() if value is not None}
 
     def set_pot_setting(self, *, pot_id: str, key: str, value: str) -> None:
         with local_json_transaction(self._path, default_factory=_empty_state) as state:
             row = state.get("pots", {}).get(pot_id)
             if row is None:
                 raise KeyError(pot_id)
-            row.setdefault("settings", {})[key] = value
+            row["settings"] = {**self._settings_of(row), key: value}
 
     def unset_pot_setting(self, *, pot_id: str, key: str) -> bool:
         if key not in self.pot_settings(pot_id=pot_id):
             return False
         with local_json_transaction(self._path, default_factory=_empty_state) as state:
-            settings = (state.get("pots", {}).get(pot_id) or {}).get("settings") or {}
-            return settings.pop(key, None) is not None
+            row = state.get("pots", {}).get(pot_id) or {}
+            return self._settings_of(row).pop(key, None) is not None
+
+    def _settings_of(self, row: dict[str, Any]) -> dict[str, Any]:
+        """A pot row's settings; a hand-edited non-object stops the caller.
+
+        Refused like an unreadable file, so a write never replaces settings
+        it could not read.
+        """
+        settings = row.setdefault("settings", {}) if row else {}
+        if settings is None:
+            settings = row["settings"] = {}
+        if not isinstance(settings, dict):
+            raise LocalStateUnreadableError(
+                self._path, f"pot {row.get('pot_id')!r} settings is not a JSON object"
+            )
+        return settings
 
     def list_repo_sources(self) -> list[dict[str, Any]]:
         """Repo sources of every live pot, joined to their pot, from one load.
