@@ -13,6 +13,7 @@ from potpie.config import settings as settings_module
 from potpie.config.local import LocalConfigService
 from potpie.config.settings import (
     GLOBAL_AND_POT,
+    SETTINGS,
     Setting,
     SettingError,
     SettingsRegistry,
@@ -112,6 +113,36 @@ def test_a_registered_default_must_itself_be_valid() -> None:
         )
 
 
+def test_the_catalog_reads_older_key_names_and_computes_defaults(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
+
+    def resolve(key: str, config: dict[str, str]):
+        return SettingsResolver(config=config, environ={}).resolve(key)
+
+    # The runtime reads the older name when the current one is not set.
+    legacy = resolve("embedding_model", {"sentence_transformer_model": "custom/m"})
+    assert (legacy.value, legacy.source) == ("custom/m", "global")
+    both = {"embedding_model": "new/m", "sentence_transformer_model": "custom/m"}
+    assert resolve("embedding_model", both).value == "new/m"
+    assert resolve("embedder", {"embedding_backend": "SBERT"}).value == "sbert"
+    with pytest.raises(SettingError, match="embedder must be one of"):
+        resolve("embedder", {"embedder": "bogus"})
+
+    assert resolve("embedder", {}).to_dict() == {
+        "key": "embedder",
+        "value": "local",
+        "source": "default",
+    }
+    # The cache default follows the home at the time of the call.
+    assert resolve("embedding_cache", {}).value == str(
+        tmp_path / "models" / "sentence-transformers"
+    )
+    monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path / "other"))
+    assert resolve("embedding_cache", {}).value.startswith(str(tmp_path / "other"))
+
+
 @pytest.fixture
 def home(tmp_path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
@@ -197,6 +228,76 @@ def test_explain_refuses_a_bad_pot_and_names_a_bad_stored_value(home) -> None:
     bad = _cli("explain", "demo.mode", code=1)
     assert "[from the pot setting]" in bad["message"]
     assert _cli("get", "demo.mode", "--pot", "shop")["demo.mode"] == "sometimes"
+
+    # The rejected value is quoted as `get` shows it, without its credential.
+    store.set_pot_setting(
+        pot_id=pot_id, key="demo.mode", value="https://bob:hunter2@example.com"
+    )
+    bad = _cli("explain", "demo.mode", code=1)["message"]
+    assert "hunter2" not in bad
+    assert "<redacted>@example.com" in bad
+
+
+def test_explain_uses_the_one_pot_linked_to_this_repo(
+    home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = LocalPotStore(home=home)
+    pot_id = store.create(name="shop")["pot_id"]
+    # Archiving the active pot leaves no active pot and no repo default.
+    store.archive(ref=store.create(name="old", use=True)["pot_id"])
+    assert store.active() is None
+    repo = home / "repo"
+    repo.mkdir()
+    store.add_source(pot_id=pot_id, kind="repo", location=str(repo))
+    store.set_pot_setting(pot_id=pot_id, key="demo.mode", value="auto")
+    monkeypatch.chdir(repo)
+
+    explained = _cli("explain", "demo.mode")
+
+    assert (explained["pot_id"], explained["source"]) == (pot_id, "pot")
+
+
+def test_older_key_names_follow_their_settings_rules(
+    home, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from potpie.cli.commands import bootstrap
+
+    monkeypatch.setattr(bootstrap, "SETTINGS", SETTINGS)
+    LocalPotStore(home=home).create(name="shop", use=True)
+
+    refused = _cli(
+        "set", "embedding_provider", "sentence-transformers", "--pot", "shop", code=1
+    )
+    assert "only be set globally" in refused["message"]
+    assert (
+        "embedder must be one of" in _cli("set", "embedder", "bogus", code=1)["message"]
+    )
+    assert _cli("set", "embedding_backend", "auto")["value"] == "auto"
+    assert LocalConfigService(home=home).get("embedding_backend") == "auto"
+
+
+def test_pot_unset_removes_a_null_value_and_archived_pots_refuse_writes(
+    home,
+) -> None:
+    store = LocalPotStore(home=home)
+    pot_id = store.create(name="shop")["pot_id"]
+    state = json.loads((home / "pots.json").read_text())
+    state["pots"][pot_id]["settings"] = {"demo.mode": None}
+    (home / "pots.json").write_text(json.dumps(state))
+
+    assert store.unset_pot_setting(pot_id=pot_id, key="demo.mode") is True
+    assert (
+        json.loads((home / "pots.json").read_text())["pots"][pot_id]["settings"] == {}
+    )
+    assert store.unset_pot_setting(pot_id=pot_id, key="demo.mode") is False
+
+    # The store checks liveness under its own lock, so a write that passed
+    # the service's check just before an archive still stops.
+    store.archive(ref=pot_id)
+    with pytest.raises(KeyError):
+        store.set_pot_setting(pot_id=pot_id, key="demo.mode", value="on")
+    with pytest.raises(KeyError):
+        store.unset_pot_setting(pot_id=pot_id, key="demo.mode")
 
 
 def test_explain_without_any_pot_uses_the_global_layers(home) -> None:

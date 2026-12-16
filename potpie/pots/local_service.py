@@ -174,11 +174,20 @@ class LocalPotManagementService:
 
     def set_pot_setting(self, *, pot_id: str, key: str, value: str) -> None:
         target = self._require_live(pot_id, verb="take settings")
-        self.store.set_pot_setting(pot_id=target.pot_id, key=key, value=value)
+        try:
+            self.store.set_pot_setting(pot_id=target.pot_id, key=key, value=value)
+        except KeyError:
+            # Archived between the check above and the store's write lock.
+            self._require_live(pot_id, verb="take settings")
+            raise
 
     def unset_pot_setting(self, *, pot_id: str, key: str) -> bool:
         target = self._require_live(pot_id, verb="change settings")
-        return self.store.unset_pot_setting(pot_id=target.pot_id, key=key)
+        try:
+            return self.store.unset_pot_setting(pot_id=target.pot_id, key=key)
+        except KeyError:
+            self._require_live(pot_id, verb="change settings")
+            raise
 
     # --- repo-local routing defaults ----------------------------------------
     def repo_default(self, *, repo: str) -> str | None:

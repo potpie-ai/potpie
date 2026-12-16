@@ -67,13 +67,9 @@ def normalize_switch(value: object) -> str | None:
 # older spellings after the catalog names, so a writer that only accepted
 # ``KNOWN_CONFIG_KEYS`` would refuse a key the reader demonstrably obeys. They stay
 # out of the advertised catalog because ``config list``'s ``known_keys`` and the
-# sub-app help are how a user learns the *current* names; drop an entry here only
-# once nothing reads it.
-_ACCEPTED_ALIAS_KEYS: tuple[str, ...] = (
-    "embedding_provider",
-    "embedding_backend",
-    "sentence_transformer_model",
-)
+# sub-app help are how a user learns the *current* names. Each is a setting's
+# ``fallback_keys``; drop one there only once nothing reads it.
+_ACCEPTED_ALIAS_KEYS: tuple[str, ...] = SETTINGS.fallback_keys()
 
 _SECRET_KEY_MARKERS: tuple[str, ...] = (
     "token",

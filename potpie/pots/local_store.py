@@ -182,18 +182,31 @@ class LocalPotStore:
         return {key: str(value) for key, value in settings.items() if value is not None}
 
     def set_pot_setting(self, *, pot_id: str, key: str, value: str) -> None:
+        """Raises ``KeyError`` for a pot that is missing or archived."""
         with local_json_transaction(self._path, default_factory=_empty_state) as state:
-            row = state.get("pots", {}).get(pot_id)
-            if row is None:
-                raise KeyError(pot_id)
+            row = self._live_row(state, pot_id)
             row["settings"] = {**self._settings_of(row), key: value}
 
     def unset_pot_setting(self, *, pot_id: str, key: str) -> bool:
-        if key not in self.pot_settings(pot_id=pot_id):
-            return False
+        """Whether ``key`` was stored, even as null; ``KeyError`` as for set."""
         with local_json_transaction(self._path, default_factory=_empty_state) as state:
-            row = state.get("pots", {}).get(pot_id) or {}
-            return self._settings_of(row).pop(key, None) is not None
+            row = self._live_row(state, pot_id)
+            if not row.get("settings"):
+                return False
+            settings = self._settings_of(row)
+            if key not in settings:
+                return False
+            del settings[key]
+            return True
+
+    @staticmethod
+    def _live_row(state: dict[str, Any], pot_id: str) -> dict[str, Any]:
+        # Checked under the write lock, so an archive that commits after the
+        # caller's own check still stops the write.
+        row = state.get("pots", {}).get(pot_id)
+        if row is None or row.get("archived"):
+            raise KeyError(pot_id)
+        return row
 
     def _settings_of(self, row: dict[str, Any]) -> dict[str, Any]:
         """A pot row's settings; a hand-edited non-object stops the caller.
