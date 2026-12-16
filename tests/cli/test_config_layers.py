@@ -255,7 +255,10 @@ def test_explain_refuses_a_bad_pot_and_names_a_bad_stored_value(home) -> None:
     )
     bad = _cli("explain", "demo.mode", code=1)["message"]
     assert "hunter2" not in bad
-    assert "<redacted>@example.com" in bad
+    assert "[from the pot setting]" in bad
+    # Not even a malformed URL, which redaction cannot parse, is quoted.
+    store.set_pot_setting(pot_id=pot_id, key="demo.mode", value="https://bob:pw@[bad")
+    assert "pw@" not in _cli("explain", "demo.mode", code=1)["message"]
 
 
 def test_explain_uses_the_one_pot_linked_to_this_repo(
