@@ -107,10 +107,6 @@ class Upgrade:
             "CONTEXT_ENGINE_EMBEDDER": "local",
         }
         self.backend = backend
-        if backend:
-            # Every daemon start, not only setup's, must get the backend: a
-            # later start reads it from the environment, not from config.json.
-            self.env["CONTEXT_ENGINE_BACKEND"] = backend
         self.failures: list[str] = []
         git = ["git", "-C", str(self.repo)]
         subprocess.run([*git, "init", "-q"], check=True)
