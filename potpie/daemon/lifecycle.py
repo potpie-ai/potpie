@@ -776,7 +776,9 @@ def _legacy_daemon_pid(home: Path) -> int | None:
     stopped through today's protocol. Its records are kept and the process
     left alone: only a directly owned child may be signalled (DAEMON-052).
     Where the command line is readable it must name that daemon, so a PID
-    reused after a reboot still reads as stale.
+    reused after a reboot still reads as stale. The daemon answering at this
+    home's recorded address must also report that PID, so a 2.0.0 daemon of
+    another home that the OS gave the same PID is not taken for this one.
     """
 
     try:
@@ -789,7 +791,41 @@ def _legacy_daemon_pid(home: Path) -> int | None:
     if not _pid_alive(pid):
         return None
     command = _command_line(pid)
-    return pid if command is None or "host.daemon_main" in command else None
+    if command is not None and "host.daemon_main" not in command:
+        return None
+    return pid if _legacy_daemon_serves(document.get("base_url"), pid) else None
+
+
+def _legacy_daemon_serves(base_url: object, pid: int) -> bool:
+    """Whether the 2.0.0 daemon at ``base_url`` is process ``pid``.
+
+    Its ``/health`` reports its PID without authentication. Nothing listening,
+    or another PID answering, means the record is stale. A daemon that accepts
+    the connection but does not answer in time still counts, so a busy one is
+    named rather than started beside.
+    """
+
+    import urllib.error
+    import urllib.request
+    from urllib.parse import urlsplit
+
+    if not isinstance(base_url, str):
+        return False
+    url = urlsplit(base_url)
+    if url.scheme != "http" or url.hostname not in {"127.0.0.1", "localhost"}:
+        return False
+    try:
+        # No proxy: the address is this machine's loopback.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"http://{url.netloc}/health", timeout=2) as response:
+            answered = json.loads(response.read())
+    except TimeoutError:
+        return True
+    except urllib.error.URLError as exc:
+        return isinstance(exc.reason, TimeoutError)
+    except (OSError, ValueError):
+        return False
+    return isinstance(answered, dict) and answered.get("pid") == pid
 
 
 def _command_line(pid: int) -> str | None:

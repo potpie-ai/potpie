@@ -280,14 +280,24 @@ def replace_running_daemon(old: Path, new: Path, case: Upgrade) -> None:
     )
     if case.label.startswith("2.0.0"):
         said = first.stdout + first.stderr
-        case.check(
-            "new: names the 2.0.0 daemon",
+        named = (
             first.returncode != 0
             and "2.0.0" in said
             and str(old_pid) in said
-            and _recorded_pid(case.home) == old_pid,
+            and _recorded_pid(case.home) == old_pid
+        )
+        case.check(
+            "new: names the 2.0.0 daemon",
+            named,
             f"(exit {first.returncode}: {said.strip()[-300:]})",
         )
+        # Only the daemon this case started, and only once it was named: a
+        # PID read earlier may belong to another process by now.
+        if not named:
+            return
+        if not _is_old_daemon(old_pid):
+            case.failures.append(f"new: 2.0.0 daemon {old_pid} gone before ending it")
+            return
         _end_process(old_pid)
         case.run(new, "new: command after ending it", "search", "Upgrade marker")
     elif first.returncode:
@@ -332,6 +342,32 @@ def _alive(pid: int | None) -> bool:
         return True
     # A zombie of ours would read as alive; the daemon is not our child.
     return True
+
+
+def _is_old_daemon(pid: int | None) -> bool:
+    """Whether ``pid`` is still a 2.0.0 daemon, by its command line."""
+    if pid is None or not _alive(pid):
+        return False
+    if os.name == "nt":
+        found = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    else:
+        found = subprocess.run(
+            ["ps", "-o", "command=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    return "host.daemon_main" in found.stdout
 
 
 def _end_process(pid: int | None) -> None:
