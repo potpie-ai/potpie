@@ -1,4 +1,4 @@
-"""Check filter translation at both native graph driver boundaries."""
+"""Check filter translation at the native FalkorDB driver boundary."""
 
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -8,9 +8,6 @@ import pytest
 from potpie_context_engine.adapters.outbound.graph.falkordb_reader import (
     FalkorDBClaimQueryStore,
 )
-from potpie_context_engine.adapters.outbound.graph.neo4j_reader import (
-    Neo4jClaimQueryStore,
-)
 from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter
 
 
@@ -18,35 +15,18 @@ class _Driver:
     def __init__(self):
         self.calls = []
 
-    def query(self, cypher, params):
+    def ro_query(self, cypher, params):
         self.calls.append(params)
         return SimpleNamespace(header=[], result_set=[])
 
-    def session(self):
-        return self
 
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_args):
-        return False
-
-    def run(self, cypher, **params):
-        self.calls.append(params)
-        return []
-
-
-@pytest.mark.parametrize("backend", ["neo4j", "falkordb"])
 @pytest.mark.parametrize("include_invalidated", [False, True])
 @pytest.mark.parametrize("include_retired", [False, True])
-def test_native_readers_preserve_scopes_and_backend_filtering(
-    backend, include_invalidated, include_retired
+def test_native_reader_preserves_scopes_and_backend_filtering(
+    include_invalidated, include_retired
 ):
     driver = _Driver()
-    if backend == "neo4j":
-        store = Neo4jClaimQueryStore(settings=object(), driver=driver)
-    else:
-        store = FalkorDBClaimQueryStore(settings=object(), graph=driver)
+    store = FalkorDBClaimQueryStore(settings=object(), graph=driver)
     point = datetime(2026, 3, 1, tzinfo=timezone.utc)
     filter_ = ClaimQueryFilter(
         pot_id="p1",
@@ -75,6 +55,8 @@ def test_native_readers_preserve_scopes_and_backend_filtering(
     )
 
     assert store.find_claims(filter_) == []
+    # FalkorDB binds only the scopes its query tests. Text, environment, truth
+    # and validity are checked on the hydrated rows.
     assert driver.calls == [
         {
             "gid": "p1",
@@ -88,18 +70,8 @@ def test_native_readers_preserve_scopes_and_backend_filtering(
             "mutation_ids": ["mutation:1"],
             "source_refs": ["repo:config"],
             "sources": ["github"],
-            "exact_text": ["web"] if backend == "neo4j" else None,
-            "exact_pattern": ".*web.*",
-            "environments": ["prod"],
-            "truths": ["source_observation"],
             "subject_label": "Service",
             "object_label": "Database",
             "endpoint_label": "Entity",
-            "as_of": point.isoformat(),
-            "query_time": point.isoformat(),
-            "va_after": point.isoformat() if backend == "neo4j" else None,
-            "va_before": point.isoformat() if backend == "neo4j" else None,
-            "include_invalid": include_invalidated if backend == "neo4j" else True,
-            "include_retired": include_retired,
         }
     ]
