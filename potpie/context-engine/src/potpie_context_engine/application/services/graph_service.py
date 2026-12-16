@@ -918,7 +918,6 @@ def _quality_from_counts(counts: Mapping[str, Any]) -> dict[str, Any]:
     claim_count = int(counts.get("claims", 0))
     return {
         "status": "ok" if claim_count else "empty",
-        "open_conflicts": 0,
         "claim_count": claim_count,
     }
 

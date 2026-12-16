@@ -15,13 +15,13 @@ import pytest
 from potpie_context_engine.adapters.outbound.intelligence import local_embedder
 from potpie_context_engine.adapters.outbound.intelligence.local_embedder import (
     HashingEmbedder,
-    SentenceTransformerEmbedder,
+    OnnxEmbedder,
 )
 from potpie.config.local import LocalConfigService
 from potpie.setup.orchestrator import (
     DefaultSetupOrchestrator,
 )
-from potpie_context_engine.core.lifecycle import DONE, FAILED, SetupPlan
+from potpie_context_engine.core.lifecycle import DONE, FAILED, SKIPPED, SetupPlan
 
 pytestmark = pytest.mark.unit
 
@@ -32,6 +32,7 @@ def _clear_embedding_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "CONTEXT_ENGINE_EMBEDDING_MODEL",
         "CONTEXT_ENGINE_EMBEDDING_CACHE",
         "CONTEXT_ENGINE_EMBEDDING_DIMENSIONS",
+        "CONTEXT_ENGINE_EMBEDDING_DEVICE",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -48,9 +49,10 @@ def test_no_config_defaults_to_bundled_hashing_embedder(
     assert embedder.name == "local-hashing-v1"
 
 
-def test_build_embedder_reads_setup_sentence_transformer_config(
+def test_build_embedder_reads_setup_config(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A 2.0.x config says `sentence-transformers`; it now selects the ONNX model."""
     cache = tmp_path / "models" / "sentence-transformers"
     (tmp_path / "config.json").write_text(
         json.dumps(
@@ -58,21 +60,33 @@ def test_build_embedder_reads_setup_sentence_transformer_config(
                 "embedder": "sentence-transformers",
                 "embedding_model": "all-MiniLM-L6-v2",
                 "embedding_cache": str(cache),
+                "embedding_device": "cpu",
             }
         ),
         encoding="utf-8",
     )
     monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
     _clear_embedding_env(monkeypatch)
-    monkeypatch.setattr(
-        local_embedder, "_sentence_transformers_installed", lambda: True
-    )
+    monkeypatch.setattr(local_embedder, "_fastembed_installed", lambda: True)
 
     embedder = local_embedder.build_embedder()
 
-    assert isinstance(embedder, SentenceTransformerEmbedder)
+    assert isinstance(embedder, OnnxEmbedder)
     assert embedder.model_name == "all-MiniLM-L6-v2"
     assert embedder.cache_folder == str(cache)
+    assert embedder.device == "cpu"
+
+
+def test_onnx_embedder_keeps_the_torch_embedders_index_identity() -> None:
+    """The resource index re-embeds every vector when the name or dimensions
+    change. ONNX MiniLM gives the same vectors, so an index built by 2.0.x
+    with sentence-transformers must keep them."""
+    embedder = OnnxEmbedder(model_name="all-MiniLM-L6-v2")
+
+    assert embedder.name == "sentence-transformers/all-MiniLM-L6-v2"
+    assert embedder.dimensions == 384
+    assert embedder.calibrated is True
+    assert embedder.fastembed_model == "sentence-transformers/all-MiniLM-L6-v2"
 
 
 @pytest.mark.parametrize(
@@ -94,85 +108,177 @@ def test_semantic_embedder_aliases_fall_back_to_hashing_when_unavailable(
     monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
     _clear_embedding_env(monkeypatch)
     monkeypatch.setenv("CONTEXT_ENGINE_EMBEDDER", choice)
-    monkeypatch.setattr(
-        local_embedder, "_sentence_transformers_installed", lambda: False
-    )
+    monkeypatch.setattr(local_embedder, "_fastembed_installed", lambda: False)
 
     embedder = local_embedder.build_embedder()
 
     assert isinstance(embedder, HashingEmbedder)
 
 
-def test_known_sentence_transformer_dimension_does_not_load_model(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def fail_load(_self):
-        raise AssertionError("dimensions should not load the model")
-
-    monkeypatch.setattr(SentenceTransformerEmbedder, "_get_model", fail_load)
-
-    embedder = SentenceTransformerEmbedder(model_name="all-MiniLM-L6-v2")
-
-    assert embedder.dimensions == 384
-
-
-def test_sentence_transformer_prepare_suppresses_nested_progress(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _fake_fastembed(
+    monkeypatch: pytest.MonkeyPatch, *, providers: list[str], warn: str | None = None
+) -> dict[str, object]:
+    """Install a fake ``fastembed`` that records how the model was built."""
     calls: dict[str, object] = {}
 
-    class _FakeEmbedding:
-        def tolist(self) -> list[float]:
-            return [0.1, 0.2, 0.3]
+    class _Session:
+        def get_providers(self) -> list[str]:
+            return providers
 
-    class _FakeSentenceTransformer:
+    class _Vector:
+        def tolist(self) -> list[float]:
+            return [0.6, 0.8]
+
+    class _FakeTextEmbedding:
         def __init__(self, model_name: str, **kwargs: object) -> None:
             calls["model_name"] = model_name
             calls["kwargs"] = kwargs
-            calls["init_progress_env"] = os.getenv("HF_HUB_DISABLE_PROGRESS_BARS")
+            calls["progress_env"] = os.getenv("HF_HUB_DISABLE_PROGRESS_BARS")
+            self.model = types.SimpleNamespace(model=_Session())
+            if warn:
+                warnings.warn(warn, RuntimeWarning, stacklevel=1)
 
-        def encode(self, text: str, **kwargs: object) -> _FakeEmbedding:
-            calls["encode_text"] = text
-            calls["encode_kwargs"] = kwargs
-            calls["encode_progress_env"] = os.getenv("HF_HUB_DISABLE_PROGRESS_BARS")
-            return _FakeEmbedding()
+        def embed(self, texts, batch_size: int = 256):
+            calls["texts"] = list(texts)
+            return [_Vector() for _ in texts]
 
-    fake_module = types.ModuleType("sentence_transformers")
-    fake_module.SentenceTransformer = _FakeSentenceTransformer
-    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_module)
+    class _Device:
+        CPU, CUDA, AUTO = "cpu", "cuda", "auto"
+
+    fastembed = types.ModuleType("fastembed")
+    fastembed.TextEmbedding = _FakeTextEmbedding
+    common = types.ModuleType("fastembed.common")
+    common_types = types.ModuleType("fastembed.common.types")
+    common_types.Device = _Device
+    loguru = types.ModuleType("loguru")
+    loguru.logger = types.SimpleNamespace(
+        disable=lambda name: calls.setdefault("loguru_disabled", name)
+    )
+    for name, module in (
+        ("fastembed", fastembed),
+        ("fastembed.common", common),
+        ("fastembed.common.types", common_types),
+        ("loguru", loguru),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.delenv("HF_HUB_DISABLE_PROGRESS_BARS", raising=False)
+    return calls
 
-    embedder = SentenceTransformerEmbedder(
-        model_name="test-model",
-        cache_folder=str(tmp_path),
+
+def test_onnx_prepare_loads_quietly_and_reports_the_cpu(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _fake_fastembed(monkeypatch, providers=["CPUExecutionProvider"])
+
+    embedder = OnnxEmbedder(
+        model_name="all-MiniLM-L6-v2", device="cpu", cache_folder=str(tmp_path)
     )
     metadata = embedder.prepare()
 
-    assert calls["model_name"] == "test-model"
-    assert calls["init_progress_env"] == "1"
-    assert calls["encode_progress_env"] == "1"
-    assert calls["encode_kwargs"] == {"show_progress_bar": False}
-    assert metadata["dimensions"] == 3
+    assert calls["model_name"] == "sentence-transformers/all-MiniLM-L6-v2"
+    assert calls["kwargs"] == {"cuda": "cpu", "cache_dir": str(tmp_path)}
+    assert calls["progress_env"] == "1"
+    assert calls["loguru_disabled"] == "fastembed"
+    assert metadata["device"] == "cpu"
+    assert metadata["dimensions"] == 2
+    assert "cuda_unavailable" not in metadata
     assert os.getenv("HF_HUB_DISABLE_PROGRESS_BARS") is None
 
 
-def test_quiet_transformer_progress_suppresses_loader_noise(
+def test_onnx_reports_the_gpu_it_runs_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _fake_fastembed(
+        monkeypatch, providers=["CUDAExecutionProvider", "CPUExecutionProvider"]
+    )
+
+    metadata = OnnxEmbedder(device="auto").prepare()
+
+    assert calls["kwargs"] == {"cuda": "auto"}
+    assert metadata["device"] == "cuda"
+
+
+def test_onnx_cuda_fallback_names_the_reason(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    reason = (
+        "Attempt to set CUDAExecutionProvider failed. Current providers: "
+        "['CPUExecutionProvider']."
+    )
+    _fake_fastembed(monkeypatch, providers=["CPUExecutionProvider"], warn=reason)
+
+    with caplog.at_level(logging.WARNING, logger=local_embedder.logger.name):
+        metadata = OnnxEmbedder(device="cuda").prepare()
+
+    assert metadata["device"] == "cpu"
+    assert metadata["cuda_unavailable"] == reason
+    assert reason in caplog.text
+
+
+def test_concurrent_first_loads_build_one_model_and_keep_logging_on(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import threading
+    import time
+
+    calls = _fake_fastembed(monkeypatch, providers=["CPUExecutionProvider"])
+    fastembed = sys.modules["fastembed"]
+    real = fastembed.TextEmbedding
+    builds: list[int] = []
+
+    class _SlowTextEmbedding(real):
+        def __init__(self, model_name: str, **kwargs: object) -> None:
+            builds.append(1)
+            time.sleep(0.05)
+            super().__init__(model_name, **kwargs)
+
+    monkeypatch.setattr(fastembed, "TextEmbedding", _SlowTextEmbedding)
+    embedder = OnnxEmbedder(device="cpu")
+    threads = [threading.Thread(target=embedder.embed, args=("x",)) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert builds == [1]
+    assert calls["texts"] == ["x"]
+    with caplog.at_level(logging.WARNING, logger="potpie.unrelated"):
+        logging.getLogger("potpie.unrelated").warning("still heard")
+    assert "still heard" in caplog.text
+
+
+def test_embedding_device_comes_from_env_then_config(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
+    _clear_embedding_env(monkeypatch)
+    assert local_embedder.configured_embedding_device() == "auto"
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"embedding_device": "cpu"}), encoding="utf-8"
+    )
+    assert local_embedder.configured_embedding_device() == "cpu"
+
+    monkeypatch.setenv(local_embedder.EMBEDDING_DEVICE_ENV, "cuda")
+    assert local_embedder.configured_embedding_device() == "cuda"
+
+
+def test_quiet_model_loading_suppresses_loader_noise(
     recwarn: pytest.WarningsRecorder,
 ) -> None:
     records: list[logging.LogRecord] = []
-    noisy_logger = logging.getLogger("sentence_transformers.base.model")
+    noisy_logger = logging.getLogger("huggingface_hub.file_download")
 
     class _ListHandler(logging.Handler):
         def emit(self, record: logging.LogRecord) -> None:
             records.append(record)
 
     handler = _ListHandler()
+    # Like huggingface_hub's own loggers: no level of their own, so they inherit.
     old_level = noisy_logger.level
-    noisy_logger.setLevel(logging.INFO)
+    noisy_logger.setLevel(logging.NOTSET)
     noisy_logger.addHandler(handler)
     try:
-        with local_embedder._quiet_transformer_progress():
-            noisy_logger.warning("Loading SentenceTransformer model")
+        with local_embedder._quiet_model_loading():
+            noisy_logger.warning("Downloading model files")
             warnings.warn(
                 "Warning: You are sending unauthenticated requests to the HF Hub.",
                 UserWarning,
@@ -202,7 +308,7 @@ def test_setup_config_persists_embedding_defaults(
     data = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
     assert data["embedder"] == "sentence-transformers"
     assert data["embedding_model"] == "all-MiniLM-L6-v2"
-    assert data["embedding_cache"] == str(tmp_path / "models" / "sentence-transformers")
+    assert data["embedding_cache"] == str(tmp_path / "models" / "onnx")
 
 
 @pytest.mark.parametrize("mode", ["none", "off", "local", "hashing", "default"])
@@ -233,20 +339,56 @@ def test_the_recorded_cache_is_the_one_the_runtime_resolves(
 
     data = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
     assert data["embedding_cache"] == str(override)
-    assert local_embedder.default_sentence_transformer_cache() == str(override)
+    assert local_embedder.default_embedding_cache() == str(override)
 
 
-def test_setup_reports_semantic_alias_hashing_fallback() -> None:
+def test_base_install_reports_the_builtin_embedder_as_information() -> None:
+    """`auto` is the default and the base install leaves the extra out on
+    purpose, so setup must not mark the step failed."""
     orchestrator = _setup_orchestrator_with_embedder(HashingEmbedder())
 
     step = orchestrator._embedding_model(SetupPlan(embeddings="auto"))  # noqa: SLF001
 
-    assert step.state == FAILED
-    assert step.detail.startswith(
-        "sentence-transformers is unavailable; using local-hashing-v1"
-    )
+    assert step.state == SKIPPED
+    assert step.detail.startswith("using the built-in local-hashing-v1 embedder")
     assert "potpie[embeddings]" in step.detail
     assert step.metadata["fallback"] == "local-hashing-v1"
+
+
+def test_an_explicit_semantic_choice_without_the_extra_fails_the_step() -> None:
+    orchestrator = _setup_orchestrator_with_embedder(HashingEmbedder())
+
+    step = orchestrator._embedding_model(  # noqa: SLF001
+        SetupPlan(embeddings="sentence-transformers")
+    )
+
+    assert step.state == FAILED
+    assert "potpie[embeddings]" in step.detail
+
+
+@pytest.mark.parametrize(
+    ("device", "gpu_present", "hint_shown"),
+    [("cpu", True, True), ("cpu", False, False), ("cuda", True, False)],
+)
+def test_setup_suggests_the_gpu_extra_only_on_cpu_with_an_nvidia_gpu(
+    monkeypatch: pytest.MonkeyPatch, device: str, gpu_present: bool, hint_shown: bool
+) -> None:
+    from potpie.setup import orchestrator as orchestrator_module
+
+    class _Prepared:
+        name = "sentence-transformers/all-MiniLM-L6-v2"
+
+        def prepare(self) -> dict[str, object]:
+            return {"model": "all-MiniLM-L6-v2", "device": device}
+
+    monkeypatch.setattr(orchestrator_module, "_nvidia_gpu_present", lambda: gpu_present)
+    orchestrator = _setup_orchestrator_with_embedder(_Prepared())
+
+    step = orchestrator._embedding_model(SetupPlan(embeddings="auto"))  # noqa: SLF001
+
+    assert step.state == DONE
+    assert step.detail.startswith(f"all-MiniLM-L6-v2 ready on {device.upper()}")
+    assert ("potpie[embeddings-gpu]" in step.detail) is hint_shown
 
 
 def test_explicit_sentence_transformers_without_the_extra_names_it(
@@ -255,15 +397,54 @@ def test_explicit_sentence_transformers_without_the_extra_names_it(
     monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
     _clear_embedding_env(monkeypatch)
     monkeypatch.setenv("CONTEXT_ENGINE_EMBEDDER", "sentence-transformers")
-    monkeypatch.setattr(
-        local_embedder, "_sentence_transformers_installed", lambda: False
-    )
+    monkeypatch.setattr(local_embedder, "_fastembed_installed", lambda: False)
 
     with caplog.at_level(logging.WARNING, logger=local_embedder.logger.name):
         embedder = local_embedder.build_embedder()
 
     assert isinstance(embedder, HashingEmbedder)
     assert "potpie[embeddings]" in caplog.text
+
+
+def test_an_unsupported_custom_model_turns_semantic_search_off(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Not hashing: another encoder would invalidate every stored vector and be
+    compared against claim vectors from the configured model."""
+    pytest.importorskip("fastembed")
+    monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
+    _clear_embedding_env(monkeypatch)
+    monkeypatch.setenv("CONTEXT_ENGINE_EMBEDDER", "sentence-transformers")
+    monkeypatch.setenv("CONTEXT_ENGINE_EMBEDDING_MODEL", "acme/internal-encoder")
+
+    with caplog.at_level(logging.WARNING, logger=local_embedder.logger.name):
+        embedder = local_embedder.build_embedder()
+
+    assert embedder is None
+    assert "acme/internal-encoder" in caplog.text
+
+
+@pytest.mark.parametrize("choice", ["auto", "sentence-transformers"])
+def test_an_upgrade_without_the_extra_keeps_stored_vectors(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, choice: str
+) -> None:
+    """A plain `pip install -U potpie` leaves 2.0.x's sentence-transformers and
+    no fastembed. Hashing would change the index identity and clear every
+    MiniLM vector, so semantic search turns off instead."""
+    monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
+    _clear_embedding_env(monkeypatch)
+    monkeypatch.setenv("CONTEXT_ENGINE_EMBEDDER", choice)
+    monkeypatch.setattr(local_embedder, "_fastembed_installed", lambda: False)
+    real_find_spec = local_embedder.importlib.util.find_spec
+    monkeypatch.setattr(
+        local_embedder.importlib.util,
+        "find_spec",
+        lambda name, *a: object()
+        if name == "sentence_transformers"
+        else real_find_spec(name, *a),
+    )
+
+    assert local_embedder.build_embedder() is None
 
 
 def test_auto_without_the_extra_falls_back_quietly(
@@ -273,9 +454,7 @@ def test_auto_without_the_extra_falls_back_quietly(
     monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
     _clear_embedding_env(monkeypatch)
     monkeypatch.setenv("CONTEXT_ENGINE_EMBEDDER", "auto")
-    monkeypatch.setattr(
-        local_embedder, "_sentence_transformers_installed", lambda: False
-    )
+    monkeypatch.setattr(local_embedder, "_fastembed_installed", lambda: False)
 
     with caplog.at_level(logging.WARNING, logger=local_embedder.logger.name):
         embedder = local_embedder.build_embedder()
@@ -294,6 +473,54 @@ def test_setup_defaults_to_auto_embeddings(
 
     assert _setup_embeddings_choice(None) == "auto"
     assert _setup_embeddings_choice("sbert") == "sentence-transformers"
+
+
+@pytest.mark.parametrize("saved", ["acme/internal-encoder", "all-MiniLM-L6-v2"])
+def test_setup_fails_an_unsupported_model_and_says_where_to_fix_it(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, saved: str
+) -> None:
+    """config set fixes a saved model; an override from the environment or the
+    flag wins over config.json, so the fix there is to unset it."""
+    pytest.importorskip("fastembed")
+    monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
+    _clear_embedding_env(monkeypatch)
+    (tmp_path / "config.json").write_text(
+        json.dumps({"embedding_model": saved}), encoding="utf-8"
+    )
+    monkeypatch.setenv("CONTEXT_ENGINE_EMBEDDING_MODEL", "acme/internal-encoder")
+    orchestrator = _setup_orchestrator_with_embedder(None)
+
+    step = orchestrator._embedding_model(  # noqa: SLF001
+        SetupPlan(
+            embeddings="sentence-transformers", embedding_model="acme/internal-encoder"
+        )
+    )
+
+    assert step.state == FAILED
+    assert "semantic search is off" in step.detail
+    saved_fix = "potpie config set embedding_model all-MiniLM-L6-v2" in step.detail
+    override_fix = "CONTEXT_ENGINE_EMBEDDING_MODEL" in step.detail
+    assert (saved_fix, override_fix) == (
+        (True, False) if saved == "acme/internal-encoder" else (False, True)
+    )
+
+
+@pytest.mark.parametrize(("mode", "state"), [("auto", SKIPPED), ("sbert", FAILED)])
+def test_setup_reports_an_upgrade_without_the_extra(
+    monkeypatch: pytest.MonkeyPatch, mode: str, state: str
+) -> None:
+    from potpie.setup import orchestrator as orchestrator_module
+
+    monkeypatch.setattr(
+        orchestrator_module, "upgraded_without_embeddings_extra", lambda: True
+    )
+    orchestrator = _setup_orchestrator_with_embedder(None)
+
+    step = orchestrator._embedding_model(SetupPlan(embeddings=mode))  # noqa: SLF001
+
+    assert step.state == state
+    assert "potpie[embeddings]" in step.detail
+    assert "stored vectors stay" in step.detail
 
 
 def test_setup_embedding_model_metadata_preserves_resolved_model() -> None:

@@ -46,6 +46,8 @@ daemon = ["potpie-context-engine[http]"]
 local = ["potpie-context-engine[local]"]
 auth = ["keyring>=25.0.0"]
 embeddings = ["potpie-context-engine[embeddings]"]
+# Pick one of embeddings and embeddings-gpu; they conflict (see [tool.uv]).
+embeddings-gpu = ["potpie-context-engine[embeddings-gpu]"]
 ingest = [
     "potpie-context-engine[github,reconciliation-agent]",
     "pydantic-ai-slim>=2.53.0",
@@ -119,6 +121,10 @@ exclude = [
 ]
 
 [tool.uv]
+conflicts = [
+    [{ extra = "embeddings" }, { extra = "embeddings-gpu" }],
+    [{ extra = "all" }, { extra = "embeddings-gpu" }],
+]
 override-dependencies = [
     "python-dotenv>=1.2.2",
     "openai>=2.7.1",
@@ -132,7 +138,6 @@ override-dependencies = [
     "virtualenv>=21.7.13",
     "pydantic-settings>=2.14.2",
     "pydantic-ai-slim>=2.53.0",
-    "torch>=2.13.0",
     "httpx2>=2.12.0",
     "httpcore2>=2.10.0",
     "anyio>=4.14.2",

@@ -1,8 +1,41 @@
 """Select the transaction client for both FalkorDB driver shapes, and batch reads."""
 
+import random
+import time
 from typing import Any
 
+from potpie_context_engine.core.errors import GraphWriteContention
+
 _MISSING = object()
+
+# How often a WATCH bracket is retried while other writers keep changing its
+# pot, and the longest random pause between two attempts.
+WATCH_ATTEMPTS = 32
+WATCH_BACKOFF_CAP_SECONDS = 0.25
+
+
+def watch_backoff(attempt: int) -> None:
+    """Sleep a random, growing time so competing writers stop colliding."""
+    time.sleep(random.uniform(0, min(WATCH_BACKOFF_CAP_SECONDS, 0.001 * 2**attempt)))
+
+
+def watch_contention(operation: str) -> GraphWriteContention:
+    return GraphWriteContention(
+        f"{operation} lost {WATCH_ATTEMPTS} consecutive races with concurrent "
+        "writes to its pot"
+    )
+
+
+def watch_attempts(operation: str):
+    """Yield one turn per WATCH bracket; raise once every turn lost its race.
+
+    Callers ``continue`` on ``WatchError`` and ``return`` on success.
+    """
+    for attempt in range(WATCH_ATTEMPTS):
+        if attempt:
+            watch_backoff(attempt - 1)
+        yield attempt
+    raise watch_contention(operation)
 
 
 def transaction_client(graph):
