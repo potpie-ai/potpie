@@ -519,15 +519,15 @@ def test_config_set_accepts_every_known_key(
 
 
 @pytest.mark.parametrize(
-    ("key", "reader"),
+    ("key", "reader", "value"),
     [
-        ("embedding_provider", "embedder"),
-        ("embedding_backend", "embedder"),
-        ("sentence_transformer_model", "model"),
+        ("embedding_provider", "embedder", "sbert"),
+        ("embedding_backend", "embedder", "sbert"),
+        ("sentence_transformer_model", "model", "hashing-x"),
     ],
 )
 def test_config_set_accepts_keys_the_embedder_still_reads(
-    key: str, reader: str, tmp_path, monkeypatch: pytest.MonkeyPatch
+    key: str, reader: str, value: str, tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Unadvertised aliases the runtime obeys stay settable; asserted through
     the real reader so the alias list and its fallbacks cannot drift apart."""
@@ -535,17 +535,13 @@ def test_config_set_accepts_keys_the_embedder_still_reads(
     monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
     from potpie_context_engine.adapters.outbound.intelligence import local_embedder
 
-    result = runner.invoke(cli_main.app, ["config", "set", key, "hashing-x"])
+    result = runner.invoke(cli_main.app, ["config", "set", key, value])
 
     assert result.exit_code == 0, result.output
     if reader == "embedder":
-        assert (
-            local_embedder.configured_embedder_choice(include_env=False) == "hashing-x"
-        )
+        assert local_embedder.configured_embedder_choice(include_env=False) == value
     else:
-        assert (
-            local_embedder.configured_embedding_model(include_env=False) == "hashing-x"
-        )
+        assert local_embedder.configured_embedding_model(include_env=False) == value
 
 
 def test_local_config_service_set_get_roundtrip_is_unredacted(tmp_path) -> None:
