@@ -110,9 +110,7 @@ class ResourcesReader:
             ),
             doc=_requested_doc(req),
         )
-        result, stale = _current_hits(
-            result, self.resource_store, self.index, pot_id=req.pot_id
-        )
+        result, stale = _current_hits(result, self.resource_store, pot_id=req.pot_id)
         stale_warnings = _stale_warnings(stale, pot_id=req.pot_id)
         annotate(
             match_mode=result.match_mode,
@@ -187,24 +185,20 @@ class ResourcesReader:
 
 
 def _current_hits(
-    result: IndexSearchResult, store: Any, index: Any, *, pot_id: str
+    result: IndexSearchResult, store: Any, *, pot_id: str
 ) -> tuple[IndexSearchResult, int]:
     """Drop hits whose document was deleted or replaced after it was indexed.
 
     The index is derived and can miss a delete or a re-import, while ``resource
     get`` reads the store. A hit the store no longer holds at that revision
     and content would fail to open or show other text, so the store decides.
-    The content fingerprint catches text restored under a revision number the
-    index already holds. One manifest read per document in the result. A
+    The content fingerprint, read in the same snapshot as the hit, catches text
+    restored under a revision number the index already holds. One manifest read per document in the result. A
     document whose manifest cannot be read keeps its hits: a diagnostic
     failure must not empty the read.
     """
     if store is None or not result.hits:
         return result, 0
-    try:
-        indexed = getattr(index, "document_versions")(pot_id=pot_id)
-    except Exception:  # noqa: BLE001 - fall back to revisions alone
-        indexed = {}
     stale: set[str] = set()
     for doc in dict.fromkeys(hit.doc for hit in result.hits):
         try:
@@ -215,9 +209,13 @@ def _current_hits(
             continue
         except Exception:  # noqa: BLE001 - see the docstring
             continue
-        fingerprint = indexed.get(doc, (None, current.fingerprint))[1]
-        if fingerprint != current.fingerprint or any(
-            hit.doc == doc and hit.revision != current.revision for hit in result.hits
+        if any(
+            hit.doc == doc
+            and (
+                hit.revision != current.revision
+                or hit.fingerprint != current.fingerprint
+            )
+            for hit in result.hits
         ):
             stale.add(doc)
     hits = tuple(hit for hit in result.hits if hit.doc not in stale)

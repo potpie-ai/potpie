@@ -567,7 +567,20 @@ def test_restored_text_at_the_same_revision_is_stale(tmp_path, monkeypatch):
         assert response.meta["stale_hits_dropped"] == 1
         assert facade.index_status(pot_id="p").stale_documents == 1
 
-        facade.index_rebuild(pot_id="p")
+        # A rebuild that lands between the search and the store check must not
+        # vouch for the old hit with the new text's fingerprint.
+        search = SqliteFtsResourceIndex.search
+
+        def rebuilt_after_search(self, **kwargs):
+            result = search(self, **kwargs)
+            facade.index_rebuild(pot_id="p")
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(SqliteFtsResourceIndex, "search", rebuilt_after_search)
+            response = reader.read(ReadRequest(pot_id="p", query="oldtext"))
+        assert response.items == ()
+        assert response.meta["stale_hits_dropped"] == 1
         assert facade.index_status(pot_id="p").stale_documents == 0
         assert not index.search(pot_id="p", query="oldtext").hits
         response = reader.read(ReadRequest(pot_id="p", query="newtext"))

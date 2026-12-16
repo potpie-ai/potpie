@@ -1155,9 +1155,16 @@ class SqliteFtsResourceIndex:
             return ()
         ids = [row_id for row_id, _ in ordered]
         placeholders = ",".join("?" * len(ids))
+        # The document's fingerprint comes from this snapshot too, so a reader
+        # compares the text the hit quotes, not whatever a rebuild wrote since.
         template = (
-            "SELECT id, doc, section, seq, resource_id, section_title, label, "
-            "text, chars, revision, source_ref FROM chunks WHERE id IN ({ids})"
+            "SELECT c.id AS id, c.doc AS doc, c.section AS section, c.seq AS seq, "
+            "c.resource_id AS resource_id, c.section_title AS section_title, "
+            "c.label AS label, c.text AS text, c.chars AS chars, "
+            "c.revision AS revision, c.source_ref AS source_ref, "
+            "d.fingerprint AS fingerprint FROM chunks c "
+            "LEFT JOIN documents d ON d.pot_id = c.pot_id AND d.doc = c.doc "
+            "WHERE c.id IN ({ids})"
         )
         with self._lock:
             rows = {
@@ -1211,6 +1218,7 @@ class SqliteFtsResourceIndex:
                     # snippet is one window chosen around the best match, so
                     # scoring coverage on it would report every hit as perfect.
                     term_coverage=term_coverage(str(row["text"] or ""), terms),
+                    fingerprint=row["fingerprint"],
                 )
             )
         return tuple(hits)

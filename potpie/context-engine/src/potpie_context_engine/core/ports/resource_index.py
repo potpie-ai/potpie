@@ -290,6 +290,13 @@ class ChunkHit:
     ``None`` when no arm measured it (a semantic-only hit, or an index with no
     lexical arm), which readers must treat as "unknown", never as zero."""
 
+    fingerprint: str | None = None
+    """The document content fingerprint indexed with this chunk's text.
+
+    Read in the same snapshot as the hit, so a reader can compare it with the
+    store even when a rebuild replaces the document after the search. ``None``
+    when the index does not record one."""
+
 
 @dataclass(frozen=True, slots=True)
 class IndexSearchResult:
