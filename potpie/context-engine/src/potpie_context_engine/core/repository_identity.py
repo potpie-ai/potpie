@@ -76,6 +76,45 @@ def repo_ref_matches(ref: str, spellings: tuple[str, ...]) -> bool:
     return key == spellings[0] if "://" in ref else key in spellings
 
 
+def repo_url_locator(value: str | None) -> str | None:
+    """``scheme://host:port/path`` without credentials, for a URL with a port.
+
+    A port makes the bare key ambiguous (``host:443/o/r`` is both the current
+    key of ``ssh://host:443/o/r`` and the older spelling of
+    ``https://host:443/o/r``), so such a remote is stored with its scheme.
+    """
+    raw = (value or "").strip()
+    if "://" not in raw or not normalize_repo_ref(raw):
+        return None
+    parsed = urlparse(raw)
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if not port:
+        return None
+    path = parsed.path.strip("/").removesuffix(".git")
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"  # IPv6: unbracketed, the port would read as part of it
+    return f"{parsed.scheme.lower()}://{host}:{port}/{path}"
+
+
+def repo_ref_is_ambiguous(ref: str) -> bool:
+    """Whether a stored bare ref cannot say which scheme it belonged to.
+
+    Older versions stored ``https://host:443/o/r`` as ``host:443/o/r``, which
+    is also the current key of ``ssh://host:443/o/r``; any bare ref carrying a
+    scheme's default port has that problem.
+    """
+    if "://" in (ref or ""):
+        return False
+    key = normalize_repo_ref(ref)
+    host = key.split("/", 1)[0] if key else ""
+    _, sep, port = host.rpartition(":")
+    return bool(sep) and port.isdigit() and int(port) in _DEFAULT_PORTS.values()
+
+
 def _normalize(value: str, *, keep_default_port: bool) -> str | None:
     raw = (value or "").strip()
     if not raw:
@@ -117,6 +156,8 @@ def repo_identity_key(value: str) -> str | None:
 __all__ = [
     "normalize_repo_ref",
     "repo_identity_key",
+    "repo_ref_is_ambiguous",
     "repo_ref_matches",
     "repo_ref_spellings",
+    "repo_url_locator",
 ]
