@@ -94,6 +94,11 @@ _AOF_IDLE_S = 1.0
 # when the owning process exits cleanly. Left behind, it is a record of a server
 # that died without saving — see ``_died_without_saving``.
 _SETTINGS_SUFFIX = ".settings"
+# A clean exit stops the server, then deletes its pidfile, then the settings
+# file, so for a moment a server that saved looks like one that died. A crash
+# leaves the file for good; a clean exit removes it well within this.
+_CLEAN_EXIT_WAIT_S = 10.0
+_CLEAN_EXIT_POLL_S = 0.1
 
 # Clients this process holds on embedded servers, by db path, whether it spawned
 # the server or attached to one another process started. Kept because
@@ -343,7 +348,17 @@ def _refuse_untrustworthy_state(path: str) -> None:
     acknowledgement — it is the record of the crash, and removing it says the
     operator accepts continuing from the last snapshot.
     """
-    if not _died_without_saving(path) or _aof_is_ready(path):
+    if _aof_is_ready(path):
+        return
+    # The process that owned the server may still be finishing a clean exit:
+    # an older daemon stops its server at interpreter exit, after it has
+    # released the daemon lock, so the next start can get here mid-cleanup.
+    deadline = time.monotonic() + _CLEAN_EXIT_WAIT_S
+    while _died_without_saving(path):
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(_CLEAN_EXIT_POLL_S)
+    else:
         return
     raise GraphSubstrateUnavailable(
         f"the embedded graph server for {path} shut down without saving, and no "
