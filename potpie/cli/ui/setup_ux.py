@@ -43,8 +43,10 @@ STEP_LABELS: dict[str, tuple[str, str]] = {
     "config": ("Creating config files…", "Config files ready"),
     "installer": ("Installing CLI / service…", "CLI ready"),
     "embeddings.model": (
-        "Setting up embedding model…",
-        "Embedding model ready",
+        "Setting up search model…",
+        # Neutral, because the detail says the outcome: ready on a device, or
+        # the built-in embedder with the extra to install.
+        "Search model",
     ),
     "backend.provision": ("Provisioning graph backend…", "Backend ready"),
     "pot.init": ("Initializing control plane…", "Control plane ready"),

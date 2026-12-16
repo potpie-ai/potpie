@@ -490,6 +490,30 @@ def test_config_set_rejects_empty_key(
     assert not (tmp_path / "config.json").exists()
 
 
+def test_a_saved_backend_typo_is_refused_and_still_repairable(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Daemons build the saved backend, so a typo must neither get in nor lock
+    out the ``config`` commands that fix it."""
+    monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
+    monkeypatch.delenv("CONTEXT_ENGINE_BACKEND", raising=False)
+    monkeypatch.delenv("GRAPH_DB_BACKEND", raising=False)
+    _common.set_runtime(None)
+    LocalConfigService(home=tmp_path).set("backend", "embeddde")
+
+    refused = runner.invoke(cli_main.app, ["config", "set", "backend", "falkordb_x"])
+    repaired = runner.invoke(cli_main.app, ["config", "set", "backend", " Embedded "])
+    saved = LocalConfigService(home=tmp_path).get("backend")
+    alias = runner.invoke(cli_main.app, ["config", "set", "backend", "FalkorDB-Lite"])
+
+    assert refused.exit_code == 1
+    assert repaired.exit_code == 0, repaired.output
+    assert saved == "embedded"
+    # Aliases the backend registry accepts are saved in canonical form.
+    assert alias.exit_code == 0, alias.output
+    assert LocalConfigService(home=tmp_path).get("backend") == "falkordb_lite"
+
+
 def test_config_set_accepts_every_known_key(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -498,9 +522,13 @@ def test_config_set_accepts_every_known_key(
 
     _real_config(tmp_path, monkeypatch)
 
-    # ``resource_index`` only takes an index profile and ``graph.protocols``
-    # only on/off; their validation is covered by their own tests.
-    values = {"resource_index": "sqlite_fts", "graph.protocols": "on"}
+    # ``resource_index``, ``backend`` and ``graph.protocols`` take only their
+    # own values; their validation is covered by their own tests.
+    values = {
+        "resource_index": "sqlite_fts",
+        "backend": "embedded",
+        "graph.protocols": "on",
+    }
     for key in KNOWN_CONFIG_KEYS:
         value = values.get(key, "x")
         result = runner.invoke(cli_main.app, ["config", "set", key, value])

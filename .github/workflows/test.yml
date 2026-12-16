@@ -128,6 +128,10 @@ jobs:
           python -m build --outdir dist/integrations potpie/integrations
           python -m twine check dist/*/*
           python scripts/distribution_manifest.py create dist --commit "$GITHUB_SHA"
+      - name: Check what each install downloads on every platform
+        run: |
+          python scripts/check_install_footprint.py \
+            --root dist/root/potpie-*.whl --engine dist/engine/potpie_context_engine-*.whl
       - uses: actions/upload-artifact@v4
         with:
           name: dist-distributions

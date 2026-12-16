@@ -57,6 +57,7 @@ from potpie.config.host_registry import MANAGED, persisted_origin, qualify
 from potpie.cli.commands.graph_commits import register_commit_commands
 from potpie.cli.catalog_presenter import render_catalog
 from potpie.cli.snapshot_io import (
+    check_export_destination,
     local_path,
     read_snapshot,
     recover_interrupted_replace,
@@ -2457,15 +2458,11 @@ def graph_export(
         host = get_root_runtime()
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
-        # The snapshot comes back as data and this process writes it, so an
-        # existing destination is refused before the engine reads anything.
-        path = local_path(file)
-        recover_interrupted_replace(path)
-        if path.exists() and not overwrite:
-            raise ValueError(
-                f"export destination already exists: {path}; pass --overwrite to "
-                "replace it"
-            )
+        # The snapshot comes back as data and this process writes it, so a
+        # destination it must not replace is refused before the engine reads
+        # anything.
+        recover_interrupted_replace(local_path(file))
+        check_export_destination(file, overwrite=overwrite)
         exported = run_engine_operation(
             get_engine_client(pot_id).export_snapshot(
                 EngineExportSnapshotRequest(version=2, include_resources=not graph_only)
