@@ -72,8 +72,9 @@ _KNOWN_MODEL_DIMS = {
 _DEFAULT_MODEL_ORG = "sentence-transformers"
 _CUDA_PROVIDER = "CUDAExecutionProvider"
 _MODEL_LOAD_LOCK = threading.Lock()
-#: Loggers that print download chatter while a model loads.
-_LOADER_LOGGERS = ("huggingface_hub",)
+#: Loggers that print download chatter while a model loads. Newer huggingface_hub
+#: downloads through httpx2, which logs every request at INFO.
+_LOADER_LOGGERS = ("huggingface_hub", "httpx2")
 logger = logging.getLogger(__name__)
 
 
@@ -302,19 +303,14 @@ def _quiet_model_loading() -> Iterator[None]:
     """Let Potpie's setup UI own progress instead of nested third-party bars."""
     previous_hf_progress = os.environ.get("HF_HUB_DISABLE_PROGRESS_BARS")
     previous_tokenizers_parallelism = os.environ.get("TOKENIZERS_PARALLELISM")
-    # Only the loader's own loggers: logging.disable would also silence every
-    # other thread's warnings while a model downloads.
-    loader_loggers = [logging.getLogger(name) for name in _LOADER_LOGGERS]
-    previous_levels = [item.level for item in loader_loggers]
     os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-    for item in loader_loggers:
-        item.setLevel(logging.ERROR)
 
     hf_utils = None
     hf_was_disabled: bool | None = None
     try:
         import huggingface_hub.utils as hf_utils_module
+        import huggingface_hub.utils.logging  # noqa: F401 - see the level note below.
 
         hf_utils = hf_utils_module
         are_disabled = getattr(hf_utils, "are_progress_bars_disabled", None)
@@ -322,6 +318,15 @@ def _quiet_model_loading() -> Iterator[None]:
             hf_was_disabled = bool(are_disabled())
     except Exception:  # noqa: BLE001 - optional dependency may not be installed yet.
         hf_utils = None
+
+    # After importing huggingface_hub.utils.logging, which resets the library
+    # logger to WARNING when first loaded (lazily, mid-download, on newer
+    # releases). Only the loader's own loggers: logging.disable would also
+    # silence every other thread's warnings while a model downloads.
+    loader_loggers = [logging.getLogger(name) for name in _LOADER_LOGGERS]
+    previous_levels = [item.level for item in loader_loggers]
+    for item in loader_loggers:
+        item.setLevel(logging.ERROR)
 
     try:
         with warnings.catch_warnings():
