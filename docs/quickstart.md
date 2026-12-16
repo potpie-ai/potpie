@@ -110,6 +110,8 @@ potpie daemon restart
 potpie ui
 ```
 
+`uv tool install` replaces the extras of an existing install, so list every extra you use, such as `"potpie[ui,embeddings]"`. With `pip`, run `python3 -m pip install --user "potpie[ui]"` instead. See [Explore the graph](/products/potpie/guides/graph-explorer/) for details.
+
 The CLI prints the explorer URL and opens it in your browser. The daemon serves the explorer. To print the URL without opening a browser, run `potpie ui --no-open`.
 
 ![The Potpie graph explorer showing project entities and the links between them](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/web_ui.png)

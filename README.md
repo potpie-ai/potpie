@@ -48,6 +48,8 @@ potpie daemon restart
 potpie ui
 ```
 
+`uv tool install` replaces the extras of an existing install, so list every extra you use, such as `"potpie[ui,embeddings]"`. With `pip`, run `python3 -m pip install --user "potpie[ui]"` instead.
+
 ![The Potpie graph explorer showing project entities and the links between them](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/web_ui.png)
 
 The quickstart in the [Potpie documentation](https://docs.potpie.ai) walks through each step and shows the expected output.
