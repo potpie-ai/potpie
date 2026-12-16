@@ -373,6 +373,24 @@ def test_explicit_sentence_transformers_without_the_extra_names_it(
     assert "potpie[embeddings]" in caplog.text
 
 
+def test_an_unsupported_custom_model_turns_semantic_search_off(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Not hashing: another encoder would invalidate every stored vector and be
+    compared against claim vectors from the configured model."""
+    pytest.importorskip("fastembed")
+    monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
+    _clear_embedding_env(monkeypatch)
+    monkeypatch.setenv("CONTEXT_ENGINE_EMBEDDER", "sentence-transformers")
+    monkeypatch.setenv("CONTEXT_ENGINE_EMBEDDING_MODEL", "acme/internal-encoder")
+
+    with caplog.at_level(logging.WARNING, logger=local_embedder.logger.name):
+        embedder = local_embedder.build_embedder()
+
+    assert embedder is None
+    assert "acme/internal-encoder" in caplog.text
+
+
 def test_auto_without_the_extra_falls_back_quietly(
     tmp_path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

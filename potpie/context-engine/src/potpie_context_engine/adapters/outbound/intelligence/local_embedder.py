@@ -424,7 +424,7 @@ def default_embedding_cache(*, include_env: bool = True) -> str:
     return str(_default_home() / "models" / "onnx")
 
 
-def _onnx_embedder() -> EmbedderPort:
+def _onnx_embedder() -> EmbedderPort | None:
     embedder = OnnxEmbedder(
         model_name=configured_embedding_model(),
         device=configured_embedding_device(),
@@ -440,12 +440,16 @@ def _onnx_embedder() -> EmbedderPort:
     }
     if embedder.fastembed_model.lower() in supported:
         return embedder
+    # Not hashing: a different encoder would invalidate every stored vector and
+    # be compared against claim vectors from the configured model. Without an
+    # embedder, search is the labeled lexical match and stored vectors stay.
     logger.warning(
-        "embedding model %s is not one fastembed supports; using local hashing "
-        "embedder. Supported models: TextEmbedding.list_supported_models()",
+        "embedding model %s is not one fastembed supports; semantic search is "
+        "off until it is changed. Supported models: "
+        "TextEmbedding.list_supported_models()",
         embedder.model_name,
     )
-    return HashingEmbedder()
+    return None
 
 
 def _fastembed_installed() -> bool:

@@ -25,20 +25,21 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 
 PYTHON = "3.13"
-#: Target -> (uv platform, substrings of the wheel tags an installer picks there).
+#: Target -> (uv platform, wheel platform tag prefix, architectures it accepts).
 TARGETS = {
-    "linux-x86_64": ("x86_64-manylinux_2_34", ("manylinux", "x86_64")),
-    "linux-aarch64": ("aarch64-manylinux_2_34", ("manylinux", "aarch64")),
-    "macos-arm64": ("aarch64-apple-darwin", ("macosx", "arm64")),
-    "windows-amd64": ("x86_64-pc-windows-msvc", ("win_amd64",)),
-    "windows-arm64": ("aarch64-pc-windows-msvc", ("win_arm64",)),
+    "linux-x86_64": ("x86_64-manylinux_2_34", "manylinux", ("x86_64",)),
+    "linux-aarch64": ("aarch64-manylinux_2_34", "manylinux", ("aarch64",)),
+    "macos-arm64": ("aarch64-apple-darwin", "macosx", ("arm64", "universal2")),
+    "windows-amd64": ("x86_64-pc-windows-msvc", "win", ("amd64",)),
+    "windows-arm64": ("aarch64-pc-windows-msvc", "win", ("arm64",)),
 }
 #: The NVIDIA targets where embeddings-gpu installs CUDA.
 GPU_TARGETS = {"linux-x86_64", "linux-aarch64", "windows-amd64"}
 
 #: Wheel download budget in MB on the largest target, Python 3.13. Measured
-#: against built wheels when set: 82, 144 and 1,872 MB. The headroom allows normal dependency growth,
-#: not another runtime such as PyTorch (over 500 MB on Linux by itself).
+#: against built wheels when set: 82, 144 and 1,872 MB. The headroom allows
+#: normal dependency growth, not another runtime such as PyTorch (over 500 MB
+#: on Linux by itself).
 BUDGET_MB = {"": 150, "embeddings": 200, "embeddings-gpu": 2200}
 
 #: Reachable from no install: the old embedding stack and its CUDA runtime.
@@ -74,13 +75,15 @@ def resolve(requirements: list[str], platform: str) -> list[dict] | None:
         return tomllib.loads(lock.read_text(encoding="utf-8"))["packages"]
 
 
-def wheel_size(package: dict, tags: tuple[str, ...]) -> int:
+def wheel_size(package: dict, system: str, arches: tuple[str, ...]) -> int:
     """Bytes of the wheel an installer picks here; 0 for local or unsized files."""
     for wheel in package.get("wheels", []):
         name = wheel.get("url", wheel.get("path", "")).rsplit("/", 1)[-1]
         if "cp313t" in name or "cp314" in name:
             continue
-        if "none-any" in name or all(tag in name for tag in tags):
+        if "none-any" in name or (
+            system in name and any(arch in name for arch in arches)
+        ):
             return int(wheel.get("size") or 0)
     return 0
 
@@ -100,7 +103,8 @@ def check(extra: str, target: str, packages: list[dict]) -> tuple[list[str], int
         problems.append("no fastembed")
     if not extra and names & {"fastembed", "onnxruntime"}:
         problems.append("the base install reaches the embedding stack")
-    size = sum(wheel_size(package, TARGETS[target][1]) for package in packages)
+    _platform, system, arches = TARGETS[target]
+    size = sum(wheel_size(package, system, arches) for package in packages)
     return problems, size
 
 
@@ -114,7 +118,7 @@ def main() -> int:
     failed = False
     for extra, budget in BUDGET_MB.items():
         largest = 0
-        for target, (platform, _tags) in TARGETS.items():
+        for target, (platform, _system, _arches) in TARGETS.items():
             root = f"potpie{f'[{extra}]' if extra else ''} @ {args.root.resolve().as_uri()}"
             packages = resolve([root, engine], platform)
             if packages is None:
