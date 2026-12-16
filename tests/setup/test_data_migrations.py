@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import json
+import time
+from types import SimpleNamespace
 
 import pytest
 from potpie_context_engine.core.lifecycle import FAILED
@@ -87,6 +89,39 @@ def test_a_failed_upgrade_leaves_the_home_as_it_was(tmp_path, monkeypatch):
 
     assert _snapshot(home) == before
     assert read_format(home) is None
+
+
+def test_a_rollback_does_not_bring_back_a_clean_exit_in_progress(tmp_path, monkeypatch):
+    # An older daemon stops its graph server at interpreter exit, removing the
+    # server's settings file last. A backup taken before that would put the
+    # file back on a rollback, where it reads as a crash nothing clears.
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    home = _old_home(tmp_path)
+    settings = home / "context_graph" / "falkordb.db.settings"
+    settings.write_text(json.dumps({"pidfile": str(tmp_path / "gone.pid")}))
+
+    def exit_finishes(_seconds):
+        settings.unlink(missing_ok=True)
+
+    monkeypatch.setattr(
+        falkordb_writer,
+        "time",
+        SimpleNamespace(monotonic=time.monotonic, sleep=exit_finishes),
+    )
+
+    def fails(_home):
+        raise RuntimeError("repair failed")
+
+    monkeypatch.setattr(
+        data_migrations,
+        "MIGRATIONS",
+        (Migration(CURRENT_FORMAT, "x", fails, owns=_OWNS_ALL, graph_server=True),),
+    )
+    with pytest.raises(DataMigrationError, match="repair failed.*restored"):
+        migrate_home(home)
+
+    assert not settings.exists()
 
 
 def test_data_from_a_newer_release_is_refused_untouched(tmp_path):
