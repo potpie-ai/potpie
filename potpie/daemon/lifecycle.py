@@ -789,7 +789,7 @@ def _legacy_daemon_pid(home: Path) -> int | None:
     if not _pid_alive(pid):
         return None
     command = _command_line(pid)
-    return pid if command is None or "daemon_runtime" in command else None
+    return pid if command is None or "host.daemon_main" in command else None
 
 
 def _command_line(pid: int) -> str | None:
