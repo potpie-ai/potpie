@@ -355,11 +355,7 @@ def build_embedder() -> EmbedderPort | None:
         return None
     if choice in HASHING_EMBEDDER_ALIASES:
         return HashingEmbedder()
-    if (
-        choice in SEMANTIC_EMBEDDER_ALIASES
-        and not _fastembed_installed()
-        and importlib.util.find_spec("sentence_transformers") is not None
-    ):
+    if choice in SEMANTIC_EMBEDDER_ALIASES and upgraded_without_embeddings_extra():
         # An upgrade from 2.0.x without the extra: the stored vectors came from
         # MiniLM, and hashing would clear them. Keep them until fastembed is in.
         logger.warning(
@@ -473,6 +469,18 @@ def _onnx_embedder() -> EmbedderPort | None:
     return None
 
 
+def upgraded_without_embeddings_extra() -> bool:
+    """2.0.x's sentence-transformers is installed, but this release's fastembed isn't.
+
+    What a plain ``pip install -U potpie`` leaves behind an install that had
+    ``[embeddings]``: its stored vectors are MiniLM's, so it must not hash.
+    """
+    return (
+        not _fastembed_installed()
+        and importlib.util.find_spec("sentence_transformers") is not None
+    )
+
+
 def unsupported_embedding_model(model_name: str) -> bool:
     """Whether fastembed is installed and cannot run ``model_name``.
 
@@ -537,4 +545,5 @@ __all__ = [
     "default_embedding_cache",
     "embedding_cache_override",
     "unsupported_embedding_model",
+    "upgraded_without_embeddings_extra",
 ]

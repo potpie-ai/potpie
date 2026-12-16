@@ -475,10 +475,19 @@ def test_setup_defaults_to_auto_embeddings(
     assert _setup_embeddings_choice("sbert") == "sentence-transformers"
 
 
-def test_setup_fails_an_unsupported_model_and_names_a_replacement(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("saved", ["acme/internal-encoder", "all-MiniLM-L6-v2"])
+def test_setup_fails_an_unsupported_model_and_says_where_to_fix_it(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, saved: str
 ) -> None:
+    """config set fixes a saved model; an override from the environment or the
+    flag wins over config.json, so the fix there is to unset it."""
     pytest.importorskip("fastembed")
+    monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
+    _clear_embedding_env(monkeypatch)
+    (tmp_path / "config.json").write_text(
+        json.dumps({"embedding_model": saved}), encoding="utf-8"
+    )
+    monkeypatch.setenv("CONTEXT_ENGINE_EMBEDDING_MODEL", "acme/internal-encoder")
     orchestrator = _setup_orchestrator_with_embedder(None)
 
     step = orchestrator._embedding_model(  # noqa: SLF001
@@ -488,10 +497,30 @@ def test_setup_fails_an_unsupported_model_and_names_a_replacement(
     )
 
     assert step.state == FAILED
-    assert "acme/internal-encoder" in step.detail
     assert "semantic search is off" in step.detail
-    # config set, not --embedding-model: setup keeps the model config.json has.
-    assert "potpie config set embedding_model all-MiniLM-L6-v2" in step.detail
+    saved_fix = "potpie config set embedding_model all-MiniLM-L6-v2" in step.detail
+    override_fix = "CONTEXT_ENGINE_EMBEDDING_MODEL" in step.detail
+    assert (saved_fix, override_fix) == (
+        (True, False) if saved == "acme/internal-encoder" else (False, True)
+    )
+
+
+@pytest.mark.parametrize(("mode", "state"), [("auto", SKIPPED), ("sbert", FAILED)])
+def test_setup_reports_an_upgrade_without_the_extra(
+    monkeypatch: pytest.MonkeyPatch, mode: str, state: str
+) -> None:
+    from potpie.setup import orchestrator as orchestrator_module
+
+    monkeypatch.setattr(
+        orchestrator_module, "upgraded_without_embeddings_extra", lambda: True
+    )
+    orchestrator = _setup_orchestrator_with_embedder(None)
+
+    step = orchestrator._embedding_model(SetupPlan(embeddings=mode))  # noqa: SLF001
+
+    assert step.state == state
+    assert "potpie[embeddings]" in step.detail
+    assert "stored vectors stay" in step.detail
 
 
 def test_setup_embedding_model_metadata_preserves_resolved_model() -> None:

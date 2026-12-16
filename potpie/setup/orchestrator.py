@@ -33,7 +33,9 @@ from potpie_context_engine.domain.embedding_modes import (
 )
 from potpie_context_engine.adapters.outbound.intelligence.local_embedder import (
     DEFAULT_EMBEDDING_MODEL,
+    configured_embedding_model,
     unsupported_embedding_model,
+    upgraded_without_embeddings_extra,
 )
 from potpie_context_engine.domain.git_probe import current_git_remote
 from potpie_context_engine.core.repository_identity import repo_identity_key
@@ -320,6 +322,19 @@ class DefaultSetupOrchestrator:
             if (
                 embedder is None
                 and mode in SEMANTIC_EMBEDDER_ALIASES
+                and upgraded_without_embeddings_extra()
+            ):
+                return StepResult(
+                    "embeddings.model",
+                    SKIPPED if mode in AUTO_SENTENCE_TRANSFORMER_ALIASES else FAILED,
+                    "semantic search is off until the embeddings extra is "
+                    "installed again, so the stored vectors stay; "
+                    f"{SEMANTIC_EMBEDDINGS_INSTALL_HINT}",
+                    metadata={"mode": plan.embeddings, "extra_missing": True},
+                )
+            if (
+                embedder is None
+                and mode in SEMANTIC_EMBEDDER_ALIASES
                 and unsupported_embedding_model(plan.embedding_model)
             ):
                 # The runtime turned semantic search off rather than switch
@@ -328,9 +343,7 @@ class DefaultSetupOrchestrator:
                     "embeddings.model",
                     FAILED,
                     f"{plan.embedding_model} is not a model fastembed supports, so "
-                    "semantic search is off; save a supported model with "
-                    f"`potpie config set embedding_model {DEFAULT_EMBEDDING_MODEL}`, "
-                    "then run `potpie setup` again",
+                    "semantic search is off; " + _model_fix(plan.embedding_model),
                     metadata={
                         "mode": plan.embeddings,
                         "model": plan.embedding_model,
@@ -460,6 +473,23 @@ class DefaultSetupOrchestrator:
             )
         result = self.skills.install(agent=plan.agent)
         return f"installed {list(result.changed)} for {plan.agent}"
+
+
+def _model_fix(model: str) -> str:
+    """How to replace ``model``, from wherever it was set."""
+    saved = configured_embedding_model(include_env=False)
+    if saved != model:
+        # config.json holds another model, so this one is an override.
+        return (
+            f"{model} comes from CONTEXT_ENGINE_EMBEDDING_MODEL or "
+            "--embedding-model, which override the saved model; unset or change "
+            f"it, for example to {DEFAULT_EMBEDDING_MODEL}"
+        )
+    return (
+        "save a supported model with "
+        f"`potpie config set embedding_model {DEFAULT_EMBEDDING_MODEL}`, "
+        "then run `potpie setup` again"
+    )
 
 
 def _nvidia_gpu_present() -> bool:
