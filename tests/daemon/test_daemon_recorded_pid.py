@@ -1,15 +1,13 @@
-"""The runtime records name the process that serves, not the one launched."""
+"""``start`` reports the process that serves, not the one launched."""
 
 # ruff: noqa: S101 - pytest assertions are intentional.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
 
-from potpie.daemon.discovery import discovery_path, read_daemon_pid
 from potpie.daemon.lifecycle import Daemon
 from potpie.runtime import ControllerStatus, RuntimeEndpoint
 from potpie.runtime.protocol import DaemonStatusResult, ProtocolError
@@ -54,7 +52,6 @@ def _started_daemon(
     owned = _OwnedController()
     monkeypatch.setattr(Daemon, "_new_controller", lambda *_a, **_k: owned)
     monkeypatch.setattr("potpie.daemon.lifecycle._pid_alive", lambda pid: True)
-    monkeypatch.setattr("potpie.daemon.lifecycle._runtime_lock_held", lambda home: True)
     daemon = Daemon(home=tmp_path, in_process=False)
     daemon._pending_endpoint = RuntimeEndpoint(
         kind="uds", address=str(tmp_path / "daemon.sock")
@@ -84,9 +81,6 @@ def test_records_carry_the_pid_the_daemon_reports_for_itself(
     daemon, info = _started_daemon(tmp_path, monkeypatch, _Observer(_status()))
 
     assert info["pid"] == _SERVING_PID
-    assert read_daemon_pid(tmp_path) == _SERVING_PID
-    discovery = json.loads(discovery_path(tmp_path).read_text(encoding="utf-8"))
-    assert discovery["pid"] == _SERVING_PID
     # The owned controller still drives the daemon it launched.
     assert daemon._controller_for_existing(_SERVING_PID, observer=None) is (
         daemon._controller
@@ -107,4 +101,3 @@ def test_the_launched_pid_is_the_fallback_when_the_report_is_unusable(
     _daemon, info = _started_daemon(tmp_path, monkeypatch, _Observer(outcome))
 
     assert info["pid"] == _LAUNCHED_PID
-    assert read_daemon_pid(tmp_path) == _LAUNCHED_PID

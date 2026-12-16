@@ -237,6 +237,44 @@ def test_status_waits_for_a_start_in_progress_before_probing(tmp_path: Path) -> 
     assert read_daemon_pid(tmp_path) is None
 
 
+@pytest.mark.parametrize("old_record", ["exited", "none"])
+def test_status_reports_the_daemon_a_start_in_progress_put_in_place(
+    tmp_path: Path, old_record: str
+) -> None:
+    """Status reads the PID only after the start it waited for has finished.
+
+    Reading it first would report the replaced daemon (or none at all, when the
+    start had not yet written one) as the daemon status found.
+    """
+    if old_record == "exited":
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        child.wait(timeout=10)
+        write_daemon_pid(tmp_path, child.pid)
+    start = RuntimeOwnershipLock((tmp_path / "daemon.start.lock").resolve())
+    runtime = RuntimeOwnershipLock((tmp_path / "daemon.runtime.lock").resolve())
+    assert start.acquire().ok
+    seen: list[dict[str, Any]] = []
+    probe = threading.Thread(
+        target=lambda: seen.append(Daemon(home=tmp_path, in_process=False).status())
+    )
+    try:
+        probe.start()
+        probe.join(timeout=0.5)
+        waited = probe.is_alive()
+        # The start this status waits for boots a daemon in this process.
+        assert runtime.acquire().ok
+        write_daemon_pid(tmp_path, os.getpid())
+        start.release()
+        probe.join(timeout=10)
+    finally:
+        runtime.release()
+        start.release()
+
+    assert waited
+    assert seen[0]["up"] is True
+    assert seen[0]["pid"] == os.getpid()
+
+
 def test_a_recorded_daemon_process_is_never_signalled() -> None:
     """Only a directly owned child may be terminated (DAEMON-052)."""
     recorded = _RecordedDaemonProcess(4242)

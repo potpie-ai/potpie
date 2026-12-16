@@ -805,3 +805,27 @@ def test_entity_properties_returns_node_props() -> None:
     cypher, params = graph.captured[0]
     assert "RETURN properties(e) AS props" in cypher
     assert params == {"gid": "p1", "key": "service:web"}
+
+
+def test_environment_filter_ignores_stray_whitespace() -> None:
+    graph = _props_graph(
+        {
+            "group_id": "p1",
+            "name": "X",
+            "subject_key": "a",
+            "object_key": "b",
+            "environment": " Prod ",
+        },
+        {
+            "group_id": "p1",
+            "name": "X",
+            "subject_key": "a",
+            "object_key": "c",
+            "environment": "staging",
+        },
+    )
+    store = FalkorDBClaimQueryStore(settings=object(), graph=graph)  # type: ignore[arg-type]
+
+    rows = store.find_claims(ClaimQueryFilter(pot_id="p1", environment_in=("prod",)))
+
+    assert [row.object_key for row in rows] == ["b"]

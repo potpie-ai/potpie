@@ -16,7 +16,6 @@ from typer.testing import CliRunner
 from potpie import build_info
 from potpie.cli import main as host_cli
 from potpie.cli.commands import daemon as daemon_commands
-from potpie.daemon import lifecycle
 from potpie.daemon.lifecycle import Daemon
 from potpie.runtime import (
     PROTOCOL_VERSION,
@@ -89,7 +88,8 @@ def _attached_daemon(
         endpoint=SimpleNamespace(kind="uds", display=str(tmp_path / "runtime.sock"))
     )
     monkeypatch.setattr(daemon, "_recorded_pid", os.getpid)
-    monkeypatch.setattr(lifecycle, "_runtime_lock_held", lambda _home: True)
+    # A live daemon holds the ownership lock, so its records are not stale.
+    monkeypatch.setattr(daemon, "_cleanup_runtime_records", lambda **_kw: False)
     observer = _Observer(served, catalog_compatible=catalog_compatible)
     monkeypatch.setattr(
         daemon, "_connection_for_pid", lambda _pid: (discovery, observer)
