@@ -156,9 +156,7 @@ def test_the_catalog_reads_older_key_names_and_computes_defaults(
         "source": "default",
     }
     # The cache default follows the home at the time of the call.
-    assert resolve("embedding_cache", {}).value == str(
-        tmp_path / "models" / "sentence-transformers"
-    )
+    assert resolve("embedding_cache", {}).value == str(tmp_path / "models" / "onnx")
     monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path / "other"))
     assert resolve("embedding_cache", {}).value.startswith(str(tmp_path / "other"))
 

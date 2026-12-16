@@ -45,11 +45,12 @@ The base install includes the CLI, the daemon, the embedded graph database, embe
 
 | Extra | Adds |
 | --- | --- |
-| `embeddings` | The `sentence-transformers` package for semantic search. It installs PyTorch. |
+| `embeddings` | Semantic search with the `all-MiniLM-L6-v2` model on ONNX Runtime, on the CPU. About 60 MB, plus an 87 MB model that setup downloads once. |
+| `embeddings-gpu` | The same model on an NVIDIA GPU, on Linux or Windows x64, with CUDA 13 and cuDNN 9 included. About 1.5 GB, and it needs NVIDIA driver 580 or newer. Install it instead of `embeddings`, never on top of it. |
 | `ingest` | The GitHub client library and the reconciliation agent dependencies. |
 | `telemetry` | Sentry error reporting and OpenTelemetry export. |
 | `ui` | Pillow, which renders the animated logo in the setup wizard. |
-| `all` | Every extra in this table, plus the Postgres backend and the observability packages of the context engine. |
+| `all` | Every extra in this table except `embeddings-gpu`, plus the Postgres backend and the observability packages of the context engine. |
 
 The `daemon` and `local` extras add nothing to a standard install, because the base install already includes their packages. The `auth` extra installs `keyring`, which only the end-to-end auth tests use.
 

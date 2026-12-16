@@ -687,7 +687,8 @@ class DefaultGraphService:
             rows = cq.find_claims(ClaimQueryFilter(**common_filter))
         rows = [row for row in rows if _matches_search_filters(row, request)]
         if request.environment:
-            rows = [r for r in rows if _row_env(r) == request.environment.lower()]
+            wanted = request.environment.strip().lower()
+            rows = [r for r in rows if _row_env(r) == wanted]
 
         # Aggregate per entity: best score + supporting claims.
         agg: dict[str, dict] = {}
@@ -923,7 +924,6 @@ def _quality_from_counts(counts: Mapping[str, Any]) -> dict[str, Any]:
     claim_count = int(counts.get("claims", 0))
     return {
         "status": "ok" if claim_count else "empty",
-        "open_conflicts": 0,
         "claim_count": claim_count,
     }
 
@@ -1645,7 +1645,11 @@ def _canonical_search_filters(
 def _matches_search_filters(row: ClaimRow, request: GraphEntitySearchRequest) -> bool:
     if request.subgraph and row.subgraph != request.subgraph:
         return False
-    if request.truth and row.truth != request.truth:
+    # Stored values may carry stray whitespace or case, as the store's
+    # filter allows.
+    if request.truth and (row.truth or "").strip().lower() != (
+        request.truth.strip().lower()
+    ):
         return False
     if request.source_family and _row_source_family(row) != request.source_family:
         return False
@@ -1777,7 +1781,8 @@ def _row_matches_source_ref(row: ClaimRow, source_ref: str) -> bool:
 
 def _row_env(row: ClaimRow) -> str | None:
     env = row.environment
-    return env.lower() if isinstance(env, str) else None
+    # Stored values may carry stray whitespace, as the store's filter allows.
+    return env.strip().lower() if isinstance(env, str) else None
 
 
 def _row_source_family(row: ClaimRow) -> str | None:

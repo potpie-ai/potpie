@@ -58,11 +58,11 @@ git remote add upstream https://github.com/potpie-ai/potpie.git
 ### Set up your environment
 
 Install the workspace packages and development dependencies using the same sync
-command as the regression workflow. This includes optional features and their ML
-dependencies.
+command as the regression workflow. This includes every optional feature except
+`embeddings-gpu`, which conflicts with the CPU `embeddings` extra.
 
 ```bash
-uv sync --frozen --all-packages --all-extras
+uv sync --frozen --all-packages --all-extras --no-extra embeddings-gpu
 uv run pre-commit install
 ```
 

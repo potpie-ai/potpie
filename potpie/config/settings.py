@@ -250,7 +250,7 @@ def _embedding_cache_default() -> str:
     # The embedder's own default, read from the home at the time of the call.
     from potpie.config.local_paths import default_home
 
-    return str(default_home() / "models" / "sentence-transformers")
+    return str(default_home() / "models" / "onnx")
 
 
 def switch_setting(key: str, description: str, **kwargs: Any) -> Setting:
@@ -286,7 +286,7 @@ for _setting in (
     ),
     Setting(
         "embedding_model",
-        "Sentence-transformer model name.",
+        "Embedding model name, from the models fastembed supports.",
         default="all-MiniLM-L6-v2",
         fallback_keys=("sentence_transformer_model",),
         env="CONTEXT_ENGINE_EMBEDDING_MODEL",
@@ -296,6 +296,13 @@ for _setting in (
         "Where embedding model weights are cached.",
         default_factory=_embedding_cache_default,
         env="CONTEXT_ENGINE_EMBEDDING_CACHE",
+    ),
+    Setting(
+        "embedding_device",
+        "Where the embedding model runs: auto, cpu, or cuda.",
+        default="auto",
+        choices=("auto", "cpu", "cuda"),
+        env="CONTEXT_ENGINE_EMBEDDING_DEVICE",
     ),
     Setting("ledger.binding", "Event ledger binding."),
     Setting("ledger.org", "Event ledger organization."),

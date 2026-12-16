@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 import re
 from typing import Any
 
 from potpie_context_engine.core.repository_identity import github_scope_name
 from potpie_context_engine.core.ports.claim_query import ClaimRow
+from potpie_context_engine.core.ports.resource_store import RESOURCE_URI_PREFIX
 from potpie_context_engine.core.search_profile import search_span
 from potpie_context_engine.core.source_references import evidence_review_fields
 from potpie_context_engine.domain.ranking import (
@@ -122,6 +123,23 @@ def dedupe_claim_rows(rows: Iterable[ClaimRow]) -> list[ClaimRow]:
     return out
 
 
+def _source_identity(ref: str) -> str:
+    ref = ref.strip()
+    if ref.startswith(RESOURCE_URI_PREFIX):
+        return RESOURCE_URI_PREFIX + ref[len(RESOURCE_URI_PREFIX) :].split("/", 1)[0]
+    return ref
+
+
+def claim_ended_at(row: ClaimRow) -> datetime | None:
+    """When the claim stopped being current: invalidated or expired, earliest."""
+    ends = [end for end in (row.invalid_at, row.valid_until) if end is not None]
+    if not ends:
+        return None
+    return min(
+        ends, key=lambda end: end if end.tzinfo else end.replace(tzinfo=timezone.utc)
+    )
+
+
 def _claim_row_dedupe_key(row: ClaimRow) -> tuple[Any, ...]:
     if row.claim_key:
         return ("claim", row.claim_key)
@@ -138,10 +156,19 @@ def _claim_row_dedupe_key(row: ClaimRow) -> tuple[Any, ...]:
 
 
 def claim_corroboration(row: ClaimRow) -> int:
+    """How many distinct sources back this claim (at least one).
+
+    Chunks of one imported document (``potpie://res/<doc>/...``) count as one
+    source: they are parts of the same document, not independent witnesses.
+    """
+    refs = {
+        _source_identity(ref)
+        for ref in (*row.source_refs, row.source_ref)
+        if isinstance(ref, str) and ref.strip()
+    }
     count = row.properties.get("corroboration_count")
-    if isinstance(count, int) and count > 0:
-        return count
-    return 1
+    stored = count if isinstance(count, int) and not isinstance(count, bool) else 0
+    return max(len(refs), stored, 1)
 
 
 def claim_semantic_similarity(row: ClaimRow) -> float | None:
@@ -535,6 +562,7 @@ __all__ = [
     "ReadResponse",
     "claim_candidate_key",
     "claim_corroboration",
+    "claim_ended_at",
     "claim_environment",
     "claim_payload",
     "claim_semantic_similarity",
