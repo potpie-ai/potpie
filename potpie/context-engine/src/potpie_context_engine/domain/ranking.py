@@ -39,8 +39,11 @@ from typing import Any, Iterable, Mapping, Sequence
 # ``_RECENCY_STRENGTH_FLOOR``). Strength is the evidence tier times the
 # writer's confidence, then age: confidence can move a claim across tiers (a
 # doubtful deterministic claim is weaker evidence than a sure attested one),
-# while age only reorders claims whose discounted strength lies within 15% of
-# each other. At full confidence that keeps every tier above the one beneath.
+# while age takes at most 15% off that discounted strength. Among candidates
+# equal on every other factor, age therefore only reorders claims whose
+# discounted strength lies within 15% of each other, and at full confidence
+# every tier stays above the one beneath. Strength is one factor of a weighted
+# mean: relevance, scope and corroboration can still outweigh it.
 # A caller who asks for fresh results (``freshness_preference="fresh"``) gets
 # recency back as a factor; see ``_FRESH_RECENCY_WEIGHT``.
 _DEFAULT_WEIGHTS: Mapping[str, float] = {
