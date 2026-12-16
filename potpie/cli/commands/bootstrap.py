@@ -659,6 +659,8 @@ def register(root: typer.Typer) -> None:
                 )
             if key == "resource_index":
                 value = _require_resource_index_profile(value)
+            if key == "backend":
+                value = _require_backend_profile(value)
             if key == GRAPH_PROTOCOLS_KEY:
                 value = _require_switch(key, value)
             get_config_service().set(key, value)
@@ -835,6 +837,32 @@ def _require_switch(key: str, value: str) -> str:
             message=f"{key} must be one of: {', '.join(SWITCH_VALUES)} (got {value!r})",
             detail={"key": key, "values": list(SWITCH_VALUES)},
             next_action=f"potpie config set {key} on",
+            exit_code=EXIT_VALIDATION,
+        )
+    return normalized
+
+
+def _require_backend_profile(value: str) -> str:
+    """A ``backend`` value the graph registry will accept, normalized.
+
+    Daemons started without ``CONTEXT_ENGINE_BACKEND`` build this backend, so
+    a typo here would stop every later start.
+    """
+    from potpie_context_engine.adapters.outbound.graph.backends import (
+        KNOWN_PROFILES,
+    )
+
+    # The registry's own spelling rules (``build_backend``), so every name it
+    # accepts is accepted here and saved in its canonical form.
+    normalized = value.strip().lower().replace("-", "_")
+    if normalized == "falkordblite":
+        normalized = "falkordb_lite"
+    if normalized not in KNOWN_PROFILES:
+        fail(
+            code="validation_error",
+            message=f"unknown graph backend profile {value!r}",
+            detail={"key": "backend", "profiles": list(KNOWN_PROFILES)},
+            next_action=f"use one of: {', '.join(KNOWN_PROFILES)}",
             exit_code=EXIT_VALIDATION,
         )
     return normalized
