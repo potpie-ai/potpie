@@ -59,15 +59,6 @@ def ui_command(
         from potpie.config import host_registry
         from potpie.daemon.http import UI_INSTALL_HINT, ui_installed
 
-        # The daemon serves the explorer from this same installation, so
-        # without the ``ui`` extra there is nothing to start it for.
-        if not ui_installed():
-            fail(
-                code="ui_not_installed",
-                message="The graph explorer is not installed.",
-                next_action=UI_INSTALL_HINT,
-            )
-            return
         host = get_root_runtime()
         # Resolve the pot before the daemon: a qualified ref like 'managed:api'
         # moves the target origin, and the URL has to name the host the pot id
@@ -89,9 +80,17 @@ def ui_command(
                 next_action="run 'potpie setup' (or 'potpie daemon restart'), then 'potpie ui'",
             )
             return
+        # The daemon decides: it may serve the explorer from packages this
+        # process lacks. Only when it serves none does this installation say
+        # whether the extra is missing or the daemon booted before it arrived.
         if daemon_status["url"] == "none":
-            # Started before the ``ui`` extra was installed: a running daemon
-            # keeps the packages it booted with.
+            if not ui_installed():
+                fail(
+                    code="ui_not_installed",
+                    message="The graph explorer is not installed.",
+                    next_action=UI_INSTALL_HINT,
+                )
+                return
             fail(
                 code="ui_not_served",
                 message="The running daemon started without the graph explorer.",

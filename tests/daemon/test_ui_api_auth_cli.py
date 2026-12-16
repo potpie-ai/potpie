@@ -267,24 +267,29 @@ def _run_failing_json(*args: str) -> dict[str, Any]:
     return json.loads(result.output)
 
 
-def test_without_the_ui_extra_it_says_how_to_install_it(monkeypatch) -> None:
-    """A base install has no explorer server, so starting a daemon for it
-    would only end in a page that never loads."""
+def test_without_the_ui_extra_it_says_how_to_install_it(daemon, monkeypatch) -> None:
+    """A base install's daemon serves no explorer, and the fix is the extra."""
     import sys
 
     monkeypatch.setitem(sys.modules, "fastapi", None)
-    monkeypatch.setattr(ui_cmd, "get_root_runtime", lambda: object())
-    monkeypatch.setattr(
-        ui_cmd,
-        "get_daemon_service",
-        lambda runtime: pytest.fail("no daemon is needed to report this"),
-    )
+    monkeypatch.setattr(daemon, "status", lambda: {"ready": True, "url": "none"})
 
     payload = _run_failing_json("--no-open")
 
     assert payload["code"] == "ui_not_installed"
     assert '"potpie[ui]"' in payload["recommended_next_action"]
     assert "potpie daemon restart" in payload["recommended_next_action"]
+
+
+def test_a_serving_daemon_is_used_without_the_extra_here(calls, monkeypatch) -> None:
+    """The daemon, not this process, serves the explorer."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "fastapi", None)
+
+    payload = _run_json("--no-open")
+
+    assert payload["url"] == f"{BASE}/ui?host=local&k=handoff-code"
 
 
 def test_a_daemon_started_without_the_explorer_is_restarted(
