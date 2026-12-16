@@ -120,12 +120,23 @@ def main() -> int:
     parser.add_argument("--size", choices=sorted(dataset.SIZES), default="100k")
     parser.add_argument("--layout", choices=("shared", "per-pot"), default="per-pot")
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument(
+        "--pots",
+        default=None,
+        help="comma-separated fact counts: load only the first pot of each "
+        "size, which is the pot bench.py measures",
+    )
     args = parser.parse_args()
 
     from falkordb import FalkorDB
 
     db = FalkorDB.from_url(args.url, socket_timeout=dataset.SOCKET_TIMEOUT_S)
     pots = dataset.pots(args.size)
+    if args.pots:
+        wanted = {f"pot-{int(value)}-0000" for value in args.pots.split(",")}
+        pots = [pot for pot in pots if pot.pot_id in wanted]
+        if len(pots) != len(wanted):
+            raise SystemExit(f"--size {args.size} has no pot for some of --pots")
     # A second load would duplicate every entity and multiply the claims, while
     # the report would still count one load.
     present = [

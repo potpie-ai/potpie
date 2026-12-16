@@ -11,7 +11,10 @@ from potpie_context_engine.core.mutation_plan_store import InMemoryGraphPlanStor
 from potpie_context_engine.core.semantic_mutation_validator import (
     validate_semantic_request,
 )
-from potpie_context_engine.core.semantic_mutations import SemanticMutationRequest
+from potpie_context_engine.core.semantic_mutations import (
+    SemanticMutation,
+    SemanticMutationRequest,
+)
 from potpie_context_engine.adapters.outbound.graph.backends.in_memory_backend import (
     InMemoryGraphBackend,
 )
@@ -169,21 +172,23 @@ def test_duplicate_exact_claim_key_rejects_preservation_marker() -> None:
 
 
 @pytest.mark.parametrize(
-    ("preserve_key", "subject_key", "object_key"),
+    ("preserve_key", "subject_key", "object_key", "conflict"),
     [
-        ("claim:other", "document:guide", "service:api"),
-        ("claim:guide-api", "document:other", "service:api"),
-        ("claim:guide-api", "document:guide", "service:other"),
+        ("claim:guide-api", "document:guide", "service:api", False),
+        ("claim:other", "document:guide", "service:api", True),
+        ("claim:guide-api", "document:other", "service:api", True),
+        ("claim:guide-api", "document:guide", "service:other", True),
     ],
 )
 def test_preservation_guard_rejects_malicious_identity_mismatch(
-    preserve_key: str, subject_key: str, object_key: str
+    preserve_key: str, subject_key: str, object_key: str, conflict: bool
 ) -> None:
     row = _row()
     backend = _backend(row)
     request = SemanticMutationRequest.parse(
-        {
-            "operations": [
+        {},
+        operations=(
+            SemanticMutation.parse(
                 {
                     "op": "assert_claim",
                     "subgraph": "knowledge",
@@ -196,11 +201,13 @@ def test_preservation_guard_rejects_malicious_identity_mismatch(
                     "extra": {
                         "evidence_review_required": True,
                         "_preserve_claim_key": preserve_key,
+                        "_preserve_claim_record_id": row.record_id,
                         "_expected_claim_snapshot": _claim_snapshot(row),
                     },
-                }
-            ]
-        },
+                },
+                trusted=True,
+            ),
+        ),
         pot_id=POT,
         allow_review_required=True,
         approved_by="resource_evidence_lifecycle",
@@ -208,8 +215,9 @@ def test_preservation_guard_rejects_malicious_identity_mismatch(
 
     plan = validate_semantic_request(request, claim_query=backend.claim_query)
 
-    assert plan.decision == "rejected"
-    assert any(issue.code == "claim_preservation_conflict" for issue in plan.issues)
+    codes = [issue.code for issue in plan.issues]
+    assert ("claim_preservation_conflict" in codes) is conflict
+    assert (plan.decision == "rejected") is conflict
 
 
 def test_unchanged_exact_marker_succeeds_and_preserves_claim() -> None:
@@ -259,5 +267,5 @@ def test_review_preparation_preserves_exact_snapshot_without_a_separate_executio
     )
     assert first == repeated
     assert updated != first
-    assert first[0].extra["_preserve_claim_record_id"] == row.record_id
+    assert first[0].internal["_preserve_claim_record_id"] == row.record_id
     assert backend.mutation.current_version(POT) == 0

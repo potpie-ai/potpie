@@ -174,11 +174,13 @@ def _entity_groups(plan, *, pot_id, provenance, definition):
     ordered = len(keys) != len(set(keys))
     by_shape: dict = {}
     for item in plan.entity_upserts:
+        # SET e+=props must never move the node it matched by (pot, key).
+        identity = {"group_id": pot_id, "entity_key": item.entity_key}
         if item.preserve_labels:
             shape = None
             row = {
                 "key": item.entity_key,
-                "props": _coerce_props({**item.properties, **prov}),
+                "props": _coerce_props({**item.properties, **prov, **identity}),
             }
         else:
             labels = coherent_entity_labels(
@@ -194,7 +196,7 @@ def _entity_groups(plan, *, pot_id, provenance, definition):
             raw = dict(item.properties)
             authored_name = _clean_entity_text(raw.pop("name", None))
             raw.update(prov)
-            raw["group_id"] = pot_id
+            raw.update(identity)
             raw["provenance_source_event"] = provenance.source_event_id
             summary = compact_entity_summary(
                 raw.pop("summary", None),
@@ -423,9 +425,12 @@ def _apply_watched(
     try:
         pipe.watch(graph.name)
         # The batch's first reads travel with the revision read.
+        from .falkordb_text_tokens import text_tokens_request, text_tokens_state
+
         reads.prefetch(
             [
                 revision_request(expected_pot_id, mutation_id=mutation_id),
+                text_tokens_request(expected_pot_id),
                 *_plan_reads(plan, expected_pot_id),
             ]
         )
@@ -469,10 +474,18 @@ def _apply_watched(
         state = (
             decode_journal(json.loads(revision.journal)) if revision.journal else None
         )
+        # Read inside the WATCH: a write that saw the switch off cannot
+        # publish after it was turned on.
+        text_tokens = text_tokens_state(graph, expected_pot_id, reads) is not None
         if plan.reset_pot or plan.snapshot_import is not None:
             from potpie_context_engine.core.graph_journal import JournalError
             from .falkordb_admin import compile_administration
 
+            if text_tokens:
+                raise MutationPersistenceError(
+                    "reset/snapshot import is unsupported while the pot's "
+                    "exact-text token index is enabled"
+                )
             if state is not None:
                 raise JournalError(
                     "reset/snapshot import is unsupported while journal capture is active"
@@ -543,6 +556,8 @@ def _apply_watched(
                 )
                 if state is not None
                 else None,
+                # Journal publication derives them from its own after-state.
+                text_tokens=text_tokens and state is None,
             )
             from .falkordb_inventory import touched_claims
 
@@ -572,6 +587,7 @@ def _apply_watched(
                     actor=provenance_context.actor_user_id or "system",
                     provenance_context=provenance_context,
                     receipt_batch=receipt_batch,
+                    text_tokens=text_tokens,
                 )
             # Journal capture read more of ``params`` than the query binds.
             used = set(_PARAMETER.findall(query))
@@ -583,7 +599,16 @@ def _apply_watched(
             graph._build_params_header(params) + query,
             "--compact",
         )
-        responses = pipe.execute()
+        try:
+            responses = pipe.execute()
+        except ResponseError as exc:
+            from .falkordb_claims import CLAIM_COUNT_MISMATCH
+
+            if CLAIM_COUNT_MISMATCH not in str(exc):
+                raise
+            raise MutationPersistenceError(
+                "native claim writes did not match the planned claims"
+            ) from exc
         rows = _rows(graph, responses[0])
         if len(rows) != 1:
             raise MutationPersistenceError(

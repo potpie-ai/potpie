@@ -165,6 +165,12 @@ class DaemonObserver:
         """
         return self._client.catalog_compatible
 
+    @property
+    def protocol_max(self) -> int | None:
+        """The newest protocol the daemon speaks; ``None`` until it answers."""
+        result = self._client.control_result
+        return result.protocol_max if result is not None else None
+
     async def wait_ready(
         self, process: DaemonProcessHandle, *, timeout_s: float
     ) -> Success[None] | Failure[RuntimeBoundaryError]:

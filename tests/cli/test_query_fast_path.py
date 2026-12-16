@@ -80,6 +80,8 @@ AMBIGUOUS = [
     ["--host", "local", "search", "query"],
     ["search", "query", "--profile"],
     ["search", "query", "--profile-plan", "2"],
+    ["search", "query", "--code"],
+    ["resolve", "task", "--no-code"],
     ["search", "query", "--pot", "managed:api"],
     ["search", "query", "--pot", "local:api"],
     ["search", "one", "two"],
@@ -293,7 +295,11 @@ def test_whatever_the_fast_path_takes_it_reads_as_the_command_does(
     assert taken >= 300
 
 
-def test_a_payload_is_what_the_typed_codec_sends_and_the_daemon_decodes() -> None:
+def test_a_payload_is_what_the_typed_codec_sends_and_the_daemon_decodes(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Outside a checkout, so no code root is sent.
+    monkeypatch.chdir(tmp_path)
     from potpie.runtime.codec import decode_request_payload
     from potpie.runtime.operations import EngineOperation
     from potpie_context_engine.requests import SearchRequest

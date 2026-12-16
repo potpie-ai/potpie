@@ -280,6 +280,16 @@ def _item_body(item) -> str | None:
     """One line of substance for an item, or ``None`` when it has none."""
     payload = dict(item.payload)
     score = f"{float(item.score):.2f}"
+    if payload.get("kind") == "code_match":
+        where = payload.get("path") or ""
+        if payload.get("line"):
+            where += f":{payload['line']}"
+            if payload.get("end_line"):
+                where += f"-{payload['end_line']}"
+        symbol = payload.get("symbol")
+        snippet = _collapse_repeats(payload.get("snippet")) or ""
+        label = f"{symbol}  {snippet}" if symbol else snippet
+        return f"{where}  {label.strip()} ({score})".replace("  (", " (")
     if payload.get("kind") == "resource_chunk":
         where = "/".join(p for p in (payload.get("doc"), payload.get("section")) if p)
         label = payload.get("label") or payload.get("section_title") or ""

@@ -8,6 +8,10 @@ from datetime import datetime, timezone
 import re
 from typing import Any
 
+from potpie_context_engine.application.search_identity import (
+    mentioned_identities,
+    payload_identity_matches,
+)
 from potpie_context_engine.core.repository_identity import github_scope_name
 from potpie_context_engine.core.ports.claim_query import ClaimRow
 from potpie_context_engine.core.ports.resource_store import RESOURCE_URI_PREFIX
@@ -49,6 +53,8 @@ class ReadRequest:
     # these; other readers ignore them.
     depth: int | None = None
     direction: str | None = None  # "out" | "in" | "both"
+    # Local checkouts the ``code`` family may read, chosen by the host.
+    code_roots: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +105,20 @@ def rank_candidates(
     ctx = make_task_context(req)
     with search_span("rank"):
         ranked = service.rank(candidates, ctx)
+    named = mentioned_identities(req.query)
+    if named:
+        # Keep records the query names (ENG-123 in a sentence) ahead of the
+        # cut below; sorting is stable, so everything else keeps its order.
+        ranked.sort(
+            key=lambda item: (
+                not any(
+                    payload_identity_matches(
+                        identity, item.candidate.payload, item.candidate.candidate_key
+                    )
+                    for identity in named
+                )
+            )
+        )
     if req.max_items > 0:
         ranked = ranked[: req.max_items]
     return ranked

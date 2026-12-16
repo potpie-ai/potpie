@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from potpie.auth.adapters.local_identity import LocalAuthService
 from potpie.config.local import LocalConfigService
 from potpie.config.local_paths import default_home
+from potpie.config.settings import SettingsResolver
 from potpie.daemon.lifecycle import Daemon
 from potpie.pots.local_service import (
     LocalPotManagementService,
@@ -23,10 +24,8 @@ from potpie.runtime.root_services import (
     PotResourceService,
     RootRuntimeServices,
 )
-from potpie.setup.flat_file_state import (
-    FlatFileMigrator,
-    FlatFileStateStore,
-)
+from potpie.setup.data_migrations import HomeMigrator
+from potpie.setup.flat_file_state import FlatFileStateStore
 from potpie.setup.local_installer import (
     LocalInstaller,
 )
@@ -223,8 +222,9 @@ def build_local_runtime(
 
     The root services are built here. The engine services are built on first
     use (see :class:`LocalRuntimeComposition`), from the backend, home,
-    reconciliation config and ``graph.protocols`` setting read here, so a
-    daemon serves the settings it started with until it restarts.
+    reconciliation config, ``graph.protocols`` setting and code index profile
+    read here, so a daemon serves the settings it started with until it
+    restarts.
     """
 
     configure_logging()
@@ -246,6 +246,8 @@ def build_local_runtime(
         protocols = definition is None and config.graph_protocols_enabled()
 
         pots = LocalPotManagementService(store=pot_store, backend=selected_backend)
+        settings = SettingsResolver(config=config, pots=pots)
+        code_index_profile = settings.resolve("search.code.profile").value
         skills = DefaultSkillManager(
             targets={agent: AgentTarget(agent=agent) for agent in HARNESS_LAYOUTS}
         )
@@ -259,7 +261,7 @@ def build_local_runtime(
             backend=selected_backend,
             pots=pots,
             state_store=FlatFileStateStore(),
-            migrator=FlatFileMigrator(),
+            migrator=HomeMigrator(home=home),
             daemon=daemon,
             auth=auth,
             skills=skills,
@@ -277,6 +279,7 @@ def build_local_runtime(
             local_commit_host,
         )
         from potpie.runtime.local_engine import LocalEngineServices
+        from potpie_context_engine.adapters.outbound.code import build_code_index
         from potpie_context_engine.adapters.outbound.graph.inbox_stores import (
             LocalJsonGraphInboxStore,
         )
@@ -342,6 +345,7 @@ def build_local_runtime(
                 reconciliation_config=reconciliation,
                 resource_index=resource_index,
                 resource_store=resource_store,
+                code_index=build_code_index(code_index_profile),
                 # Commit history: a rebuildable listing index and server-held
                 # rollback previews beside the graph, both under this home. Who
                 # may read or roll back is decided per typed operation
@@ -372,6 +376,7 @@ def build_local_runtime(
                 skills=skills,
                 profile=profile,
                 workbench=graph_workbench,
+                settings=settings,
             )
             nudge = NudgeService(
                 graph=graph, ledger=LocalInjectionLedger(home / "nudge_sessions.json")

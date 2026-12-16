@@ -50,6 +50,7 @@ from potpie.cli.commands._common import (
 )
 from potpie.cli.query_arguments import (
     canonical_choice,
+    code_root_candidates,
     parse_detail_pairs,
     split_includes,
 )
@@ -204,6 +205,7 @@ def run_resolve(
     mode: str,
     limit: int,
     pot: str | None,
+    code: bool | None = None,
     client_for: ClientFor | None = None,
 ) -> None:
     """The whole ``resolve`` command for already-parsed arguments."""
@@ -243,6 +245,8 @@ def run_resolve(
                         include=includes,
                         mode=mode,
                         max_items=limit,
+                        code=code,
+                        code_roots=code_root_candidates(),
                     )
                 )
             )
@@ -265,6 +269,7 @@ def run_search(
     profile: bool,
     profile_plan: int | None,
     pot: str | None,
+    code: bool | None = None,
     client_for: ClientFor | None = None,
 ) -> None:
     """The whole ``search`` command for already-parsed arguments."""
@@ -308,6 +313,8 @@ def run_search(
                         scope=search_scope,
                         profile=profile,
                         profile_plan=profile_plan,
+                        code=code,
+                        code_roots=code_root_candidates(),
                     )
                 )
             )
@@ -383,6 +390,12 @@ def run_record(
             raise typer.Exit(code=EXIT_VALIDATION)
 
 
+_CODE_HELP = (
+    "Also search the pot's code in this checkout (--code), or never (--no-code). "
+    "Unset follows the search.code setting."
+)
+
+
 def register(root: typer.Typer) -> None:
     # ``potpie.cli.fast_path`` parses resolve, search and record itself, with
     # its own copy of their options and defaults. Add or change an option on
@@ -394,11 +407,18 @@ def register(root: typer.Typer) -> None:
         include: str = typer.Option(None, "--include", help=_INCLUDE_HELP),
         mode: str = typer.Option("fast", "--mode", help=_MODE_HELP),
         limit: int = typer.Option(12, "--limit", help=_LIMIT_HELP),
+        code: bool | None = typer.Option(None, "--code/--no-code", help=_CODE_HELP),
         pot: str = typer.Option(None, "--pot"),
     ) -> None:
         """context_resolve — a bounded context wrap for a task."""
         run_resolve(
-            task=task, intent=intent, include=include, mode=mode, limit=limit, pot=pot
+            task=task,
+            intent=intent,
+            include=include,
+            mode=mode,
+            limit=limit,
+            pot=pot,
+            code=code,
         )
 
     @root.command()
@@ -430,6 +450,7 @@ def register(root: typer.Typer) -> None:
             metavar="N",
             help="Get a DB plan for statement #N in this search (implies --profile). Replays one FalkorDB read; SQLite only explains. Local pots only.",
         ),
+        code: bool | None = typer.Option(None, "--code/--no-code", help=_CODE_HELP),
         pot: str = typer.Option(None, "--pot"),
     ) -> None:
         """context_search — narrow follow-up lookup."""
@@ -442,6 +463,7 @@ def register(root: typer.Typer) -> None:
             profile=profile,
             profile_plan=profile_plan,
             pot=pot,
+            code=code,
         )
 
     @root.command()

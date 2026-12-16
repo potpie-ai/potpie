@@ -146,6 +146,7 @@ def operation_payload(
     """
     from potpie.cli.query_arguments import (
         canonical_choice,
+        code_root_candidates,
         parse_detail_pairs,
         parse_scope_pairs,
         split_includes,
@@ -198,6 +199,9 @@ def operation_payload(
                 payload["mode"] = mode
             if limit != _DEFAULT_LIMIT:
                 payload["max_items"] = limit
+            code_roots = code_root_candidates()
+            if code_roots:
+                payload["code_roots"] = list(code_roots)
             return payload
 
         scope = parse_scope_pairs(options.get("--scope"))
@@ -212,6 +216,9 @@ def operation_payload(
             payload["max_items"] = limit
         if intent is not None:
             payload["intent"] = intent
+        code_roots = code_root_candidates()
+        if code_roots:
+            payload["code_roots"] = list(code_roots)
         return payload
     except ValueError:
         return None

@@ -40,6 +40,16 @@ def _parse(argv=None):
     p.add_argument("--update-ratio", type=float, default=0.3)
     p.add_argument("--preload", type=int, default=0, help="entities per pot first")
     p.add_argument("--no-journal", action="store_true")
+    p.add_argument(
+        "--text-tokens",
+        action="store_true",
+        help="give each pot the exact-text token index first (prototype)",
+    )
+    p.add_argument(
+        "--records",
+        action="store_true",
+        help="claims name a pull request in their fact, URL and source ref",
+    )
     p.add_argument("--embedder", choices=("none", "hash"), default="none")
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--timeout", type=float, default=300.0, help="seconds per phase")
@@ -137,21 +147,32 @@ class _Workload:
             )
             for key in keys
         ]
-        edges = [
-            EdgeUpsert(
-                "DEPENDS_ON",
-                keys[i % len(keys)],
-                keys[(i + 1) % len(keys)],
-                {
-                    "claim_key": f"dep:{uuid.uuid4().hex[:16]}",
-                    "source_ref": f"bench:{self.tag}",
-                    "source_system": "bench",
-                    "truth": "authoritative_fact",
-                    "fact": f"{keys[i % len(keys)]} calls {keys[(i + 1) % len(keys)]}",
-                },
+        edges = []
+        for i in range(claims if len(keys) > 1 else 0):
+            source_ref = f"bench:{self.tag}"
+            fact = f"{keys[i % len(keys)]} calls {keys[(i + 1) % len(keys)]}"
+            if self.args.records:
+                # Three mentions of one pull request, as a GitHub event has.
+                number = self.rng.randrange(1, 100_000)
+                source_ref = f"github:acme/app:pr:{number}"
+                fact += (
+                    f", changed in PR #{number} "
+                    f"(https://github.com/acme/app/pull/{number})"
+                )
+            edges.append(
+                EdgeUpsert(
+                    "DEPENDS_ON",
+                    keys[i % len(keys)],
+                    keys[(i + 1) % len(keys)],
+                    {
+                        "claim_key": f"dep:{uuid.uuid4().hex[:16]}",
+                        "source_ref": source_ref,
+                        "source_system": "bench",
+                        "truth": "authoritative_fact",
+                        "fact": fact,
+                    },
+                )
             )
-            for i in range(claims if len(keys) > 1 else 0)
-        ]
         return MutationBatch(entity_upserts=upserts, edge_upserts=edges)
 
     def preload_batch(self, start, count):
@@ -191,6 +212,15 @@ def _prepare(args, namespace):
             )
         if not args.no_journal:
             backend.journal.activate(pot_id=pot, rollback_enabled=True)
+        if args.text_tokens:
+            from potpie_context_engine.adapters.outbound.graph import (
+                falkordb_atomic,
+                falkordb_text_tokens,
+            )
+
+            graph = backend.graph_provider.for_write(pot)
+            falkordb_atomic._ensure_state(graph, pot)
+            falkordb_text_tokens.enable_text_tokens(graph, pot)
     return time.perf_counter() - started
 
 
@@ -353,6 +383,8 @@ def run(args):
         "preload": args.preload,
         "journal": not args.no_journal,
         "embedder": args.embedder,
+        "text_tokens": args.text_tokens,
+        "records": args.records,
         "ok": ok,
         "failed": sum(errors.values()),
         "errors": dict(errors.most_common(3)),

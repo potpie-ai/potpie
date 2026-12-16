@@ -155,6 +155,9 @@ def operations(backend, service, workbench) -> dict[str, Callable[[str], Any]]:
         "search_entities": lambda pot: service.search_entities(
             GraphEntitySearchRequest(pot_id=pot, query=QUERY)
         ),
+        "search_entities named record (PR 42)": lambda pot: service.search_entities(
+            GraphEntitySearchRequest(pot_id=pot, query="PR 42")
+        ),
         "read timeline": lambda pot: service.read(
             GraphReadRequest(pot_id=pot, subgraph="recent_changes", view="timeline")
         ),
@@ -366,6 +369,41 @@ def open_pot(backend, embedder, pot_id: str) -> None:
     for_write(pot_id, vector_dimensions=embedder.dimensions)
 
 
+def graph_memory(connection, name: str) -> dict[str, Any]:
+    """FalkorDB's own account of one graph's memory, and the server's total."""
+    usage = _reply_map(connection.execute_command("GRAPH.MEMORY", "USAGE", name))
+    by_type = _reply_map(usage["amortized_edge_attributes_by_type_sz_mb"])
+    return {
+        "used_memory_mb": round(connection.info("memory")["used_memory"] / 2**20, 1),
+        "graph_mb": usage["total_graph_sz_mb"],
+        "indices_mb": usage["indices_sz_mb"],
+        "edge_attributes_mb": by_type.get("RELATES_TO", 0),
+    }
+
+
+def _reply_map(reply) -> dict[str, Any]:
+    """A reply of names and values: a map from FalkorDB 4.16, a flat list from 6."""
+    pairs = reply.items() if isinstance(reply, dict) else zip(reply[::2], reply[1::2])
+    return {
+        (key.decode() if isinstance(key, bytes) else key): value for key, value in pairs
+    }
+
+
+def enable_token_index(graph, connection, pot_id: str) -> dict[str, Any]:
+    """Enable a pot's exact-text token index; what it took and what it holds."""
+    from potpie_context_engine.adapters.outbound.graph.falkordb_text_tokens import (
+        enable_text_tokens,
+    )
+
+    before = graph_memory(connection, graph.name)
+    started = time.perf_counter()
+    report = enable_text_tokens(graph, pot_id)
+    report["seconds"] = round(time.perf_counter() - started, 2)
+    report["before"] = before
+    report["after"] = graph_memory(connection, graph.name)
+    return report
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", default="redis://127.0.0.1:56379")
@@ -394,6 +432,12 @@ def main() -> int:
         action="store_true",
         help="per-pot layout: open every pot first, so each graph has the "
         "engine's indexes and the FalkorDB memory reported covers the layout",
+    )
+    parser.add_argument(
+        "--text-tokens",
+        action="store_true",
+        help="per-pot layout: give each measured pot the exact-text token "
+        "index first (prototype), and report what building it cost",
     )
     parser.add_argument("--budget", type=float, default=4.0)
     parser.add_argument("--max-runs", type=int, default=40)
@@ -424,6 +468,17 @@ def main() -> int:
         if args.layout == "per-pot":
             name = f"{args.graph}:pot-{facts}-0000"
         wait_for_indexes(db.select_graph(name))
+    token_indexes = {}
+    if args.text_tokens:
+        if args.layout != "per-pot":
+            parser.error("--text-tokens needs the per-pot layout")
+        for facts in sizes:
+            token_indexes[str(facts)] = enable_token_index(
+                db.select_graph(f"{args.graph}:pot-{facts}-0000"),
+                connection,
+                f"pot-{facts}-0000",
+            )
+            print("token index", facts, json.dumps(token_indexes[str(facts)]))
     results: dict[str, dict[str, Any]] = {}
     for name, op in operations(backend, service, workbench).items():
         if args.only and args.only not in name:
@@ -472,6 +527,8 @@ def main() -> int:
         ),
         "operations": results,
     }
+    if token_indexes:
+        report["token_indexes"] = token_indexes
     print(
         f"FalkorDB {report['falkordb_used_memory_mb']} MB, "
         f"client peak RSS {report['client_max_rss_mb']} MB"

@@ -103,6 +103,14 @@ def canonical_choice(value: str, allowed: Collection[str]) -> str | None:
     return cleaned if cleaned in allowed else None
 
 
+def code_root_candidates() -> tuple[str, ...]:
+    """The checkout the caller is in; the host keeps it only if the pot owns it."""
+    from potpie_context_engine.domain.git_probe import run_git_probe
+
+    top = run_git_probe(["rev-parse", "--show-toplevel"], cwd=Path.cwd())
+    return (top,) if top else ()
+
+
 def current_repo_identity() -> str | None:
     """The working directory's normalized ``origin`` remote, or its path."""
     from potpie.cli.repo_location import current_git_remote
@@ -137,6 +145,7 @@ def context_selector_parts(
 
 __all__ = [
     "canonical_choice",
+    "code_root_candidates",
     "context_selector_parts",
     "current_repo_identity",
     "parse_detail_pairs",
