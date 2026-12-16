@@ -367,8 +367,12 @@ class ResourceFacade:
         if callable(sync):
 
             def current_revision() -> int | None:
+                # Other text under the same revision is another version, so a
+                # delayed write of this one must not replace its projection.
                 current = self._current_manifest(pot_id=pot_id, slug=manifest.doc)
-                return current.revision if current is not None else None
+                if current is None or current.fingerprint != manifest.fingerprint:
+                    return None
+                return current.revision
 
             return sync(
                 pot_id=pot_id,

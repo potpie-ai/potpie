@@ -1195,6 +1195,7 @@ class SqliteFtsResourceIndex:
                     conn.rollback()
                     return False
                 self._delete_document_rows(conn, pot_id=pot_id, doc=doc)
+                _release_postings_if_empty(conn, pot_id)
                 conn.commit()
             except BaseException:
                 conn.rollback()

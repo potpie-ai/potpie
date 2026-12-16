@@ -13,6 +13,8 @@ becomes lexical looks identical from the outside until recall is measured.
 
 from __future__ import annotations
 
+import copy
+import json
 import os
 import sqlite3
 from dataclasses import replace
@@ -444,6 +446,8 @@ def test_drift_check_and_cleanup_report_an_unavailable_index(tmp_path, monkeypat
         [report] = facade.index_rebuild(pot_id="p", doc="gone")
         assert report.detail.startswith("removed from the index")
         assert index.documents(pot_id="p") == ()
+        # The emptied pot gives back its postings table, as a delete does.
+        assert not index._connect().execute("SELECT 1 FROM fts_pots").fetchall()
     finally:
         index.close()
 
@@ -552,6 +556,15 @@ def test_restored_text_at_the_same_revision_is_stale(tmp_path, monkeypatch):
     reader = ResourcesReader(index=index, ranker=RankingService(), resource_store=store)
     try:
         facade.import_dir(pot_id="p", slug="guide", files=files("oldtext"))
+        old_manifest = store.current_manifest(pot_id="p", slug="guide")
+        old_chunks = store.get_many(
+            pot_id="p",
+            resource_ids=tuple(
+                format_resource_id("guide", section.slug, ref.seq, revision=1)
+                for section in old_manifest.sections
+                for ref in section.chunks
+            ),
+        )
         with monkeypatch.context() as patch:
             patch.setattr(
                 SqliteFtsResourceIndex, "drop_document", lambda *a, **k: False
@@ -585,5 +598,45 @@ def test_restored_text_at_the_same_revision_is_stale(tmp_path, monkeypatch):
         assert not index.search(pot_id="p", query="oldtext").hits
         response = reader.read(ReadRequest(pot_id="p", query="newtext"))
         assert len(response.items) == 1
+
+        # An import of the old text that was delayed past all of this must not
+        # replace the restored text's projection at the same revision.
+        facade._write_index_document(
+            pot_id="p", manifest=old_manifest, chunks=old_chunks
+        )
+        assert index.search(pot_id="p", query="newtext").hits
+        assert not index.search(pot_id="p", query="oldtext").hits
+
+        # An archive whose fingerprint does not describe its text is refused.
+        forged = copy.deepcopy(snapshot)
+        meta = json.loads(forged["files"]["guide/meta.json"])
+        meta["fingerprint"] = {"not": "a digest"}
+        forged["files"]["guide/meta.json"] = json.dumps(meta)
+        with pytest.raises(ValueError, match="fingerprint"):
+            with LocalResourceStore(home=tmp_path / "forged").restore_snapshot(
+                pot_id="p", payload=forged
+            ):
+                pass
     finally:
         index.close()
+
+
+def test_reimporting_unchanged_text_keeps_a_manifest_without_fingerprint(tmp_path):
+    from potpie_context_engine.adapters.outbound.resources import LocalResourceStore
+
+    store = LocalResourceStore(home=tmp_path)
+    files = {
+        "meta.json": '{"sections":[{"slug":"body","content_hash":"a",'
+        '"chunks":[{"seq":0,"label":"Body"}]}]}',
+        "body/0000.txt": "legacymarker",
+    }
+    store.import_dir(pot_id="p", slug="guide", files=files)
+    meta = store._pot_root("p") / "guide" / "meta.json"
+    legacy = json.loads(meta.read_text(encoding="utf-8"))
+    del legacy["fingerprint"]
+    meta.write_text(json.dumps(legacy), encoding="utf-8")
+    written = meta.read_bytes()
+
+    manifest = store.import_dir(pot_id="p", slug="guide", files=files)
+    assert manifest.revision == 1 and manifest.fingerprint is None
+    assert meta.read_bytes() == written

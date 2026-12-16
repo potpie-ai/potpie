@@ -557,8 +557,12 @@ class LocalResourceStore:
         if (
             prior is not None
             and manifest.revision == prior.revision
-            and _manifest_to_json(manifest) == _manifest_to_json(prior)
+            and _manifest_to_json(replace(manifest, fingerprint=prior.fingerprint))
+            == _manifest_to_json(prior)
         ):
+            # Unchanged text keeps its stored bytes, so a manifest written
+            # before fingerprints existed still matches snapshots taken of it.
+            manifest = replace(manifest, fingerprint=prior.fingerprint)
             # Older imports could publish before persisting the counter. Repair
             # that state so the facade can index the already published revision.
             if counter < manifest.revision:
