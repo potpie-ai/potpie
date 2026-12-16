@@ -693,12 +693,16 @@ def register(root: typer.Typer) -> None:
             value = require_text(
                 value, argument="value", example=f"potpie config unset {key}"
             ).strip()
-            setting = SETTINGS.get(key)
+            # An older spelling follows its setting's rules: the runtime reads
+            # it only where it reads the setting itself.
+            setting = SETTINGS.canonical(key)
             if key == "resource_index":
                 value = _require_resource_index_profile(value)
             elif setting is not None:
                 value = _require_setting_value(setting, value)
-            _require_scope(key, "pot" if pot is not None else "global")
+            _require_scope(
+                setting.key if setting else key, "pot" if pot is not None else "global"
+            )
             pot_id = None
             if pot is not None:
                 directory, pot_id = _pot_settings_target(pot)
@@ -795,9 +799,18 @@ def register(root: typer.Typer) -> None:
             try:
                 resolved = resolver.resolve_layers(key, layers)
             except SettingError as exc:
+                # The rejected value is quoted in the message; show it the way
+                # `get` would, so a credential typed into a URL stays hidden.
+                message = str(exc)
+                for raw in layers.values():
+                    if raw and raw.strip():
+                        message = message.replace(
+                            repr(raw.strip()),
+                            repr(public_config_value(key, raw.strip())),
+                        )
                 fail(
                     code="validation_error",
-                    message=str(exc),
+                    message=message,
                     detail={"key": key},
                     next_action=exc.recommended_next_action,
                     exit_code=EXIT_VALIDATION,
@@ -952,7 +965,7 @@ def _with_restart_note(
     key: str, payload: dict[str, object], human: str
 ) -> tuple[dict[str, object], str]:
     """Add the restart note when the runtime reads ``key`` only at startup."""
-    setting = SETTINGS.get(key)
+    setting = SETTINGS.canonical(key)
     if setting is None or not setting.restart_required:
         return payload, human
     return {**payload, **_STARTUP_CONFIG_NOTE}, (
@@ -1014,10 +1027,14 @@ def _pot_settings_directory(host):
 
 
 def _pot_settings_target(pot: str):
-    """The pot directory that stores per-pot settings, and the named pot's id."""
+    """The pot directory that stores per-pot settings, and the named pot's id.
+
+    The ref is resolved first: a qualified ref such as ``managed:api`` moves
+    the invocation to its origin, and the settings must come from that origin.
+    """
     host = get_root_runtime()
-    directory = _pot_settings_directory(host)
-    return directory, resolve_pot_id(host, pot, infer_from_repo=False)
+    pot_id = resolve_pot_id(host, pot, infer_from_repo=False)
+    return _pot_settings_directory(host), pot_id
 
 
 def _implicit_pot_settings_target():
@@ -1032,10 +1049,10 @@ def _implicit_pot_settings_target():
     directory = pot_directory(runtime=host)
     if not getattr(directory, "supports_pot_settings", False):
         return None, None
-    if directory.active_pot() is None and not repo_default_pot_id(
-        host, current_repo_identity_for_cli()
-    ):
+    routing = repo_effective_pot_info(host)
+    if routing["effective_pot"] is None and routing["status"] != "ambiguous":
         return None, None
+    # Ambiguity is refused here as search refuses it.
     return directory, resolve_pot_id(host)
 
 

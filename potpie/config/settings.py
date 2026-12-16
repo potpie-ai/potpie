@@ -68,9 +68,18 @@ class Setting:
     """Accepted spellings mapped to a choice, such as ``true`` to ``on``."""
     validate: Callable[[str], str] | None = None
     """Normalizes a value or raises ``ValueError``; for values ``choices`` cannot list."""
+    default_factory: Callable[[], str] | None = None
+    """Computes the default when it is read, for one that depends on the home."""
+    fallback_keys: tuple[str, ...] = ()
+    """Older ``config.json`` names the runtime still reads, after ``key``."""
     scopes: frozenset[str] = GLOBAL
     env: str | None = None
     restart_required: bool = False
+
+    def default_value(self) -> str | None:
+        if self.default_factory is not None:
+            return self.default_factory()
+        return self.default
 
     def normalize(self, value: object) -> str:
         if isinstance(value, bool):
@@ -121,6 +130,16 @@ class SettingsRegistry:
     def get(self, key: str) -> Setting | None:
         return self._settings.get(key)
 
+    def canonical(self, key: str) -> Setting | None:
+        """The setting ``key`` names, either as its key or as a fallback key."""
+        setting = self._settings.get(key)
+        if setting is not None:
+            return setting
+        return next((s for s in self if key in s.fallback_keys), None)
+
+    def fallback_keys(self) -> tuple[str, ...]:
+        return tuple(key for setting in self for key in setting.fallback_keys)
+
     def require(self, key: str) -> Setting:
         setting = self._settings.get(key)
         if setting is None:
@@ -168,6 +187,43 @@ def _resource_index_profile(value: str) -> str:
     return name
 
 
+def _embedder_mode(value: str) -> str:
+    """A mode the local embedder recognizes, spelled as it normalizes it.
+
+    The embedder treats an unknown mode as ``local``, so a typo would quietly
+    select hashing instead of the model the operator asked for.
+    """
+    from potpie_context_engine.domain.embedding_modes import (
+        AUTO_SENTENCE_TRANSFORMER_ALIASES,
+        DISABLED_EMBEDDER_ALIASES,
+        EXPLICIT_SENTENCE_TRANSFORMER_ALIASES,
+        HASHING_EMBEDDER_ALIASES,
+        normalize_embedding_mode,
+    )
+
+    mode = normalize_embedding_mode(value)
+    known = (
+        DISABLED_EMBEDDER_ALIASES
+        | HASHING_EMBEDDER_ALIASES
+        | AUTO_SENTENCE_TRANSFORMER_ALIASES
+        | EXPLICIT_SENTENCE_TRANSFORMER_ALIASES
+    )
+    if not mode or mode not in known:
+        raise SettingError(
+            "embedder must be one of: auto, sentence-transformers, local, none "
+            f"(got {value!r})",
+            next_action="potpie config set embedder auto",
+        )
+    return mode
+
+
+def _embedding_cache_default() -> str:
+    # The embedder's own default, read from the home at the time of the call.
+    from potpie.config.local_paths import default_home
+
+    return str(default_home() / "models" / "sentence-transformers")
+
+
 def switch_setting(key: str, description: str, **kwargs: Any) -> Setting:
     return Setting(
         key=key,
@@ -191,17 +247,22 @@ for _setting in (
     Setting(
         "embedder",
         "Embedding mode: auto, sentence-transformers, local, or none.",
+        default="local",
+        validate=_embedder_mode,
+        fallback_keys=("embedding_provider", "embedding_backend"),
         env="CONTEXT_ENGINE_EMBEDDER",
     ),
     Setting(
         "embedding_model",
         "Sentence-transformer model name.",
         default="all-MiniLM-L6-v2",
+        fallback_keys=("sentence_transformer_model",),
         env="CONTEXT_ENGINE_EMBEDDING_MODEL",
     ),
     Setting(
         "embedding_cache",
         "Where embedding model weights are cached.",
+        default_factory=_embedding_cache_default,
         env="CONTEXT_ENGINE_EMBEDDING_CACHE",
     ),
     Setting("ledger.binding", "Event ledger binding."),
@@ -309,8 +370,15 @@ class SettingsResolver:
         if setting.env:
             values["env"] = self.environ.get(setting.env)
         if "global" in setting.scopes:
-            values["global"] = self.config.get(key)
-        values["default"] = setting.default
+            values["global"] = next(
+                (
+                    raw
+                    for name in (key, *setting.fallback_keys)
+                    if (raw := self.config.get(name)) is not None and raw.strip()
+                ),
+                None,
+            )
+        values["default"] = setting.default_value()
         return values
 
     def resolve(
