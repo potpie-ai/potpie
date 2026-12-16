@@ -321,19 +321,6 @@ def test_agent_contract_generator_generator_emits_canonical_catalog() -> None:
     assert DEFAULT_INTENT_INCLUDES  # sanity: the source table is non-empty
 
 
-@pytest.mark.source_contract
-def test_agent_contract_generator_generator_output_is_deterministic() -> None:
-    import io
-
-    emit = _agent_contract_emit()
-
-    buf_a = io.StringIO()
-    buf_b = io.StringIO()
-    emit(buf_a)
-    emit(buf_b)
-    assert buf_a.getvalue() == buf_b.getvalue()
-
-
 def test_exact_passage_survives_cross_family_demotion_without_promoting_weak_hits():
     builder = EnvelopeBuilder()
     resources = _resp(

@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -30,6 +31,9 @@ from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
     _remember_open_server,
     build_falkordb_graph,
     shutdown_embedded_servers,
+)
+from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
+    POT_RANGE_INDEXES,
 )
 from potpie_context_engine.core.errors import GraphSubstrateUnavailable
 from potpie_context_engine.core.claim_lifecycle import ClaimLifecycleConflict
@@ -59,8 +63,12 @@ class _FakeResult:
 class _FakeGraph:
     """Captures queries; answers count() and absorbs DETACH DELETE."""
 
-    def __init__(self, count: int = 0, *, raise_on_index: bool = False):
+    def __init__(
+        self, count: int = 0, *, raise_on_index: bool = False, claims: int = 0
+    ):
         self.queries: list[tuple[str, dict]] = []
+        self.reads: list[str] = []
+        self.claims = claims
         self._count = count
         self._deleted = False
         self._raise_on_index = raise_on_index
@@ -85,6 +93,9 @@ class _FakeGraph:
         return _FakeResult()
 
     def ro_query(self, cypher: str, params=None):
+        self.reads.append(cypher)
+        if "RETURN count(r)" in cypher:
+            return _FakeResult(result_set=[[self.claims]])
         # Journal-state probes: this fake pot never has journal capture on.
         return _FakeResult()
 
@@ -208,7 +219,9 @@ async def test_ensure_indexes_best_effort_swallows_errors() -> None:
     w = FalkorDBGraphWriter(_FakeSettings(), graph=graph)
     # Even though every CREATE INDEX raises, ensure_indexes must not propagate.
     assert await w.ensure_indexes() is True
-    assert sum("CREATE INDEX" in q for q, _ in graph.queries) == 9
+    # A refused statement for a label is retried one attribute at a time.
+    singles = [q for q, _ in graph.queries if "CREATE INDEX" in q and ", " not in q]
+    assert len(singles) == len(POT_RANGE_INDEXES)
 
 
 async def test_ensure_indexes_uses_unnamed_form() -> None:
@@ -223,7 +236,12 @@ async def test_ensure_indexes_uses_unnamed_form() -> None:
 
 
 async def test_ensure_indexes_creates_falkordb_vector_index_with_embedder_dim() -> None:
-    graph = _FakeGraph()
+    small = _FakeGraph(claims=19_999)
+    w = FalkorDBGraphWriter(_FakeSettings(), graph=small, embedder=_FakeEmbedder())
+    await w.ensure_indexes()
+    assert not [q for q, _ in small.queries if "CREATE VECTOR INDEX" in q]
+
+    graph = _FakeGraph(claims=20_000)
     w = FalkorDBGraphWriter(_FakeSettings(), graph=graph, embedder=_FakeEmbedder())
     await w.ensure_indexes()
     vector_qs = [q for q, _ in graph.queries if "CREATE VECTOR INDEX" in q]
@@ -486,7 +504,7 @@ def test_enabled_false_server_mode_no_url_even_with_provider() -> None:
     # never disagrees with what build_falkordb_graph can actually honor.
     w = FalkorDBGraphWriter(
         _FakeSettings(url=None, mode="server"),
-        graph_provider=lambda: _FakeGraph(),
+        graph_provider=lambda _pot: _FakeGraph(),
     )
     assert w.enabled is False
 
@@ -590,6 +608,173 @@ def test_ensure_lite_durability_enables_aof_and_waits_for_the_rewrite(
     assert _aof_is_ready(path), "must not return before the manifest exists"
 
 
+def test_ensure_lite_durability_waits_for_a_rewrite_however_long_it_runs(
+    tmp_path, monkeypatch
+) -> None:
+    # A big graph rewrites for longer than any fixed bound. Returning early
+    # lets the caller acknowledge writes that a crash then loses.
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    clock = {"now": 0.0}
+
+    def _tick() -> float:
+        clock["now"] += 10.0  # every poll looks ten seconds later
+        return clock["now"]
+
+    monkeypatch.setattr(
+        falkordb_writer, "time", SimpleNamespace(monotonic=_tick, sleep=lambda _s: None)
+    )
+    path = _lite_db(tmp_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    polls = {"n": 0}
+
+    def _info(_section: str) -> dict[str, object]:
+        polls["n"] += 1
+        if polls["n"] < 30:  # about five minutes of rewriting, still writing
+            with open(
+                os.path.join(os.path.dirname(path), "temp-rewriteaof-1.aof"), "a"
+            ) as f:
+                f.write("x")
+            return {"aof_rewrite_in_progress": 1, "aof_last_bgrewrite_status": "ok"}
+        aof = _aof_dir(path)
+        os.makedirs(aof, exist_ok=True)
+        open(os.path.join(aof, "appendonly.aof.manifest"), "w").write("x")
+        return {"aof_rewrite_in_progress": 0, "aof_last_bgrewrite_status": "ok"}
+
+    db = SimpleNamespace(
+        connection=SimpleNamespace(config_set=lambda _k, _v: None, info=_info)
+    )
+    _ensure_lite_durability(db, path)
+
+    assert _aof_is_ready(path), "returned before a still-running rewrite finished"
+
+
+def test_ensure_lite_durability_stops_waiting_when_the_rewrite_fails(
+    tmp_path, monkeypatch
+) -> None:
+    # Redis retries a failed rewrite with a growing backoff, so the rewrite
+    # still looks scheduled; the failure status must end the wait.
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    clock = {"now": 0.0}
+
+    def _tick() -> float:
+        clock["now"] += 10.0
+        return clock["now"]
+
+    monkeypatch.setattr(
+        falkordb_writer, "time", SimpleNamespace(monotonic=_tick, sleep=lambda _s: None)
+    )
+    path = _lite_db(tmp_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    db = SimpleNamespace(
+        connection=SimpleNamespace(
+            config_set=lambda _k, _v: None,
+            # What Redis reports between a failed rewrite and its retry.
+            info=lambda _section: {
+                "aof_rewrite_in_progress": 0,
+                "aof_rewrite_scheduled": 1,
+                "aof_last_bgrewrite_status": "err",
+            },
+        )
+    )
+    _ensure_lite_durability(db, path)
+    assert _aof_is_ready(path) is False
+
+
+def test_ensure_lite_durability_waits_for_a_retry_already_running(
+    tmp_path, monkeypatch
+) -> None:
+    # A second open can attach while Redis retries an earlier failure. The
+    # status still says "err" then, but the retry may yet finish the AOF.
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    monkeypatch.setattr(
+        falkordb_writer,
+        "time",
+        SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda _s: None),
+    )
+    path = _lite_db(tmp_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    polls = {"n": 0}
+
+    def _info(_section: str) -> dict[str, object]:
+        polls["n"] += 1
+        if polls["n"] < 5:
+            return {"aof_rewrite_in_progress": 1, "aof_last_bgrewrite_status": "err"}
+        aof = _aof_dir(path)
+        os.makedirs(aof, exist_ok=True)
+        open(os.path.join(aof, "appendonly.aof.manifest"), "w").write("x")
+        return {"aof_rewrite_in_progress": 0, "aof_last_bgrewrite_status": "ok"}
+
+    db = SimpleNamespace(
+        connection=SimpleNamespace(config_set=lambda _k, _v: None, info=_info)
+    )
+    _ensure_lite_durability(db, path)
+    assert _aof_is_ready(path), "stopped waiting while a retry was running"
+
+
+def _durability_clock(monkeypatch, step: float):
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    clock = {"now": 0.0}
+
+    def _tick() -> float:
+        clock["now"] += step
+        return clock["now"]
+
+    monkeypatch.setattr(
+        falkordb_writer, "time", SimpleNamespace(monotonic=_tick, sleep=lambda _s: None)
+    )
+
+
+def test_ensure_lite_durability_stops_waiting_when_the_rewrite_stops_unfinished(
+    tmp_path, monkeypatch
+) -> None:
+    # Nothing running and no manifest: the migration stopped, so waiting on
+    # would hang the open for nothing.
+    _durability_clock(monkeypatch, 0.5)
+    path = _lite_db(tmp_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    db = SimpleNamespace(
+        connection=SimpleNamespace(
+            config_set=lambda _k, _v: None,
+            info=lambda _section: {"aof_rewrite_in_progress": 0},
+        )
+    )
+    _ensure_lite_durability(db, path)
+    assert _aof_is_ready(path) is False
+
+
+def test_ensure_lite_durability_stops_waiting_on_a_rewrite_that_writes_nothing(
+    tmp_path, monkeypatch
+) -> None:
+    # A rewrite stuck on its disk reports itself running forever. Without a
+    # bound the first open, and every request queued behind it, hangs.
+    _durability_clock(monkeypatch, 10.0)
+    path = _lite_db(tmp_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    polls = {"n": 0}
+
+    def _info(_section: str) -> dict[str, object]:
+        polls["n"] += 1
+        # Writes still arrive and grow the incremental AOF; that is not the
+        # rewrite making progress.
+        incr = os.path.join(_aof_dir(path), "temp-appendonly.aof.incr")
+        os.makedirs(os.path.dirname(incr), exist_ok=True)
+        with open(incr, "a") as f:
+            f.write("x")
+        if polls["n"] >= 100:  # end the loop either way; asserted below
+            return {"aof_rewrite_in_progress": 0, "aof_last_bgrewrite_status": "err"}
+        return {"aof_rewrite_in_progress": 1, "aof_last_bgrewrite_status": "ok"}
+
+    db = SimpleNamespace(
+        connection=SimpleNamespace(config_set=lambda _k, _v: None, info=_info)
+    )
+    _ensure_lite_durability(db, path)
+    assert polls["n"] < 100, "kept waiting on a rewrite that wrote nothing"
+
+
 def test_ensure_lite_durability_warns_but_never_blocks_startup(tmp_path) -> None:
     # A store that will not take the setting is exactly as usable as before, so
     # this degrades rather than bricking the CLI.
@@ -668,10 +853,15 @@ def test_a_settings_file_with_no_pidfile_counts_as_unclean(tmp_path) -> None:
     assert _died_without_saving(path) is True
 
 
-def test_unclean_shutdown_without_an_aof_refuses_to_serve(tmp_path) -> None:
+def test_unclean_shutdown_without_an_aof_refuses_to_serve(
+    tmp_path, monkeypatch
+) -> None:
     # The data on disk may predate writes that were reported as committed.
     # Answering from it would be a confident wrong answer, which is worse for a
     # memory product than an error.
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    monkeypatch.setattr(falkordb_writer, "_CLEAN_EXIT_WAIT_S", 0.2)
     path = _lite_db(tmp_path)
     _write_settings(path, pid=_dead_pid())
 
@@ -680,6 +870,34 @@ def test_unclean_shutdown_without_an_aof_refuses_to_serve(tmp_path) -> None:
 
     # The refusal is only useful if it names the way out.
     assert ".settings" in (exc.value.recommended_next_action or "")
+
+
+def test_a_clean_exit_still_removing_its_settings_file_serves_normally(
+    tmp_path, monkeypatch
+) -> None:
+    # A clean exit stops the server and removes the settings file only after
+    # it: an older daemon does this at interpreter exit, after releasing the
+    # daemon lock, so the next start can look in between and must wait.
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    path = _lite_db(tmp_path)
+    _write_settings(path, pid=_dead_pid())
+    waits: list[bool] = []
+
+    def _exit_finishes(_seconds: float) -> None:
+        # Only once the check has seen the stale file and waits on it.
+        waits.append(_died_without_saving(path))
+        os.remove(path + ".settings")
+
+    monkeypatch.setattr(
+        falkordb_writer,
+        "time",
+        SimpleNamespace(monotonic=time.monotonic, sleep=_exit_finishes),
+    )
+
+    _refuse_untrustworthy_state(path)  # must not raise
+
+    assert waits == [True]
 
 
 def test_unclean_shutdown_with_a_complete_aof_serves_normally(tmp_path) -> None:
@@ -769,28 +987,156 @@ def test_shutdown_survives_a_server_that_is_already_gone(tmp_path) -> None:
     assert _OPEN_SERVERS == {}
 
 
-def test_backend_graph_provider_creates_range_indexes_on_open(monkeypatch) -> None:
-    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+class _FakeDatabase:
+    """Hands out one fake graph per name; no shared graph exists."""
 
-    graph = _FakeGraph(raise_on_index=True)
-    monkeypatch.setattr(falkordb_writer, "build_falkordb_graph", lambda _s: graph)
-    provider = falkordb_writer.FalkorDBGraphProvider(
-        _FakeSettings(), ensure_indexes=True
+    def __init__(self) -> None:
+        self.graphs: dict[str, _FakeGraph] = {}
+
+    def select_graph(self, name: str) -> _FakeGraph:
+        graph = self.graphs.setdefault(name, _FakeGraph(raise_on_index=True))
+        graph.client = SimpleNamespace(connection=SimpleNamespace(exists=lambda _: 0))
+        return graph
+
+
+def test_graph_provider_opens_one_indexed_graph_per_pot(monkeypatch) -> None:
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+    from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
+        FalkorDBGraphProvider,
     )
 
-    assert provider() is graph
-    assert provider() is graph
-    index_qs = [q for q, _ in graph.queries if "CREATE" in q and "INDEX" in q]
-    # Once per process, receipts included, and never the vector index.
-    assert len(index_qs) == 9
+    database = _FakeDatabase()
+    monkeypatch.setattr(falkordb_writer, "build_falkordb_database", lambda _s: database)
+    provider = FalkorDBGraphProvider(_FakeSettings(), ensure_indexes=True)
+
+    first = provider.for_write("pot-a")
+    assert provider.for_write("pot-a") is first
+    assert provider("pot-a") is first
+    assert provider.for_write("pot-b") is not first
+    assert set(database.graphs) == {"g", "g:pot-a", "g:pot-b"}
+    index_qs = [q for q, _ in first.queries if "CREATE" in q and "INDEX" in q]
+    # Once per process, receipts included, and no vector index without embeddings.
+    assert index_qs and len(index_qs) == len(set(index_qs))
     assert any("PotpieMutationReceipt" in q for q in index_qs)
+    assert not any("group_id" in q or "pot_id" in q for q in index_qs)
     assert not any("VECTOR" in q for q in index_qs)
+
+    # A pot short of 20,000 claims has no vector index, and its size is not
+    # asked again by the very next write.
+    first.claims = 19_999
+    provider.for_write("pot-a", vector_dimensions=8)
+    provider.for_write("pot-a", vector_dimensions=8)
+    assert not [q for q, _ in first.queries if "VECTOR" in q]
+    assert len([q for q in first.reads if "count(r)" in q]) == 1
+
+    large = provider("pot-c")
+    large.claims = 20_000
+    provider.for_write("pot-c", vector_dimensions=8)
+    provider.for_write("pot-c", vector_dimensions=8)
+    vector_qs = [q for q, _ in large.queries if "VECTOR" in q]
+    assert len(vector_qs) == 1 and "dimension:8" in vector_qs[0]
+
+
+def test_graph_provider_rejects_a_pot_id_that_cannot_name_a_graph(monkeypatch) -> None:
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+    from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
+        FalkorDBGraphProvider,
+    )
+
+    monkeypatch.setattr(
+        falkordb_writer, "build_falkordb_database", lambda _s: _FakeDatabase()
+    )
+    with pytest.raises(ValueError, match="invalid pot_id"):
+        FalkorDBGraphProvider(_FakeSettings())("")
+
+
+class _LiteDatabase(_FakeDatabase):
+    """A lite connection whose embedded server can be killed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.alive = True
+
+    def select_graph(self, name: str) -> _FakeGraph:
+        graph = super().select_graph(name)
+        graph.client = SimpleNamespace(ping=self._ping, exists=lambda _: 0)
+        return graph
+
+    def _ping(self) -> bool:
+        from redis.exceptions import ConnectionError as RedisConnectionError
+
+        if not self.alive:
+            raise RedisConnectionError("Error 2 connecting to unix socket")
+        return True
+
+
+def test_concurrent_first_calls_build_one_connection(monkeypatch) -> None:
+    import threading
+    import time
+
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+    from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
+        FalkorDBGraphProvider,
+    )
+
+    built: list[_LiteDatabase] = []
+
+    def _build(_settings):
+        time.sleep(0.05)  # spawning the embedded server takes a while
+        built.append(_LiteDatabase())
+        return built[-1]
+
+    monkeypatch.setattr(falkordb_writer, "build_falkordb_database", _build)
+    provider = FalkorDBGraphProvider(_FakeSettings(mode="lite"))
+    start = threading.Barrier(8)
+    handles: list[object] = []
+
+    def _first_call(pot_id: str) -> None:
+        start.wait()
+        handles.append(provider(pot_id))
+
+    threads = [
+        threading.Thread(target=_first_call, args=(f"pot-{i % 2}",)) for i in range(8)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(built) == 1
+    assert len({id(handle) for handle in handles}) == 2
+
+
+def test_a_dead_embedded_server_is_replaced_on_the_next_call(monkeypatch) -> None:
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+    from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
+        FalkorDBGraphProvider,
+    )
+
+    built: list[_LiteDatabase] = []
+    monkeypatch.setattr(
+        falkordb_writer,
+        "build_falkordb_database",
+        lambda _s: built.append(_LiteDatabase()) or built[-1],
+    )
+    provider = FalkorDBGraphProvider(_FakeSettings(mode="lite"))
+    first = provider("pot-a")
+    assert provider("pot-a") is first
+
+    built[0].alive = False
+
+    # Every pot's handle is replaced, not only the one asked for first.
+    second = provider("pot-a")
+    assert second is not first
+    assert second is built[1].graphs["g:pot-a"]
+    assert provider("pot-a") is second
+    assert len(built) == 2
 
 
 def test_index_failures_other_than_already_indexed_log_a_warning(caplog) -> None:
     import logging
 
-    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+    from potpie_context_engine.adapters.outbound.graph import falkordb_pots
 
     class _Graph:
         def __init__(self, message: str) -> None:
@@ -799,9 +1145,9 @@ def test_index_failures_other_than_already_indexed_log_a_warning(caplog) -> None
         def query(self, _stmt: str) -> None:
             raise RuntimeError(self.message)
 
-    with caplog.at_level(logging.DEBUG, logger=falkordb_writer.logger.name):
-        falkordb_writer._create_index(_Graph("Attribute 'k' is already indexed"), "A")
-        falkordb_writer._create_index(_Graph("out of memory"), "B")
+    with caplog.at_level(logging.DEBUG, logger=falkordb_pots.logger.name):
+        falkordb_pots.create_index(_Graph("Attribute 'k' is already indexed"), "A")
+        falkordb_pots.create_index(_Graph("out of memory"), "B")
 
     levels = {
         record.message.split(" (")[1][0]: record.levelno for record in caplog.records

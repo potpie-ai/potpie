@@ -92,7 +92,7 @@ def _export_native_times(properties: Mapping[str, Any]) -> dict[str, Any]:
         if isinstance(value, datetime):
             exported[key] = value.isoformat()
         elif callable(getattr(value, "to_native", None)):
-            # Neo4j temporal values provide their exact ISO representation.
+            # Driver temporal values provide their exact ISO representation.
             native = value.to_native()
             if isinstance(native, datetime):
                 exported[key] = value.iso_format()
@@ -116,6 +116,8 @@ def entity_row(
 def claim_row(props: Mapping[str, Any]) -> dict[str, Any]:
     raw = dict(props)
     raw.pop("group_id", None)
+    # Derived from the other properties; an importing pot computes its own.
+    raw.pop("exact_text_tokens", None)
     predicate = raw.pop("name", None)
     subject = raw.pop("subject_key", None)
     object_ = raw.pop("object_key", None)

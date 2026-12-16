@@ -714,16 +714,33 @@ class GraphWorkbenchService(GraphCommitSurface):
         terminal = _terminal_inbox_result(item, action=action)
         if terminal is not None:
             return terminal
+        actor = _required_clean(closed_by, "closed_by")
+        now = datetime.now(timezone.utc)
+        holder = _active_inbox_claim_holder(item, now=now)
+        if holder is not None and holder != actor:
+            return _inbox_claim_conflict_result(item, action=action)
         closed = replace(
             item,
             status=status,
-            closed_by=_required_clean(closed_by, "closed_by"),
-            closed_at=datetime.now(timezone.utc),
+            closed_by=actor,
+            closed_at=now,
             linked_plan_id=linked_plan_id,
             linked_mutation_id=linked_mutation_id,
             rejection_reason=rejection_reason,
         )
-        store.save(closed)
+        # Same atomic swap as a claim: a close that raced another close or a
+        # claim is told it lost instead of overwriting the winner.
+        if not store.compare_and_set(expected=item, replacement=closed):
+            return GraphInboxResult(
+                ok=False,
+                pot_id=pot_id,
+                action=action,
+                item=store.get(pot_id=pot_id, item_id=item.item_id) or item,
+                detail="inbox item changed while it was being closed",
+                recommended_next_action=(
+                    "Re-read the item with graph inbox show --json before closing it."
+                ),
+            )
         return GraphInboxResult(ok=True, pot_id=pot_id, action=action, item=closed)
 
     def _inbox_store(self) -> GraphInboxStorePort:
@@ -1276,9 +1293,12 @@ def _quality_summary_result(
     confidence_threshold = float(
         filters.get("confidence_threshold") or _DEFAULT_LOW_CONFIDENCE_THRESHOLD
     )
+    # The reports read the same claims and the same slice; within one summary
+    # each distinct read runs once.
+    reads = _SharedReads(backend)
     for report in _QUALITY_SUMMARY_REPORTS:
         findings, report_metrics, report_unsupported = _quality_deep_report(
-            backend,
+            reads,
             pot_id=pot_id,
             report=report,
             subgraph=subgraph,
@@ -1335,6 +1355,54 @@ def _quality_summary_result(
         recommended_next_action=recommended,
         subgraph_versions=_subgraph_versions(backend, pot_id),
     )
+
+
+class _MemoizedCalls:
+    """A port whose named reads return their first answer for equal arguments."""
+
+    def __init__(self, target: Any, names: tuple[str, ...]) -> None:
+        self._target = target
+        self._names = names
+        self._answers: dict[Any, Any] = {}
+
+    def __getattr__(self, name: str) -> Any:
+        attribute = getattr(self._target, name)
+        if name not in self._names:
+            return attribute
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            try:
+                key = (name, args, tuple(sorted(kwargs.items())))
+                hash(key)
+            except TypeError:
+                return attribute(*args, **kwargs)
+            if key not in self._answers:
+                self._answers[key] = attribute(*args, **kwargs)
+            return self._answers[key]
+
+        return call
+
+
+class _SharedReads:
+    """A backend for one request: equal claim and slice reads run once.
+
+    Lives no longer than the request that builds it, so it never serves a read
+    made before a write.
+    """
+
+    def __init__(self, backend: GraphBackend) -> None:
+        self._backend = backend
+        self.claim_query = _MemoizedCalls(backend.claim_query, ("find_claims",))
+        self._inspection: Any = None
+
+    @property
+    def inspection(self) -> Any:
+        if self._inspection is None:
+            self._inspection = _MemoizedCalls(self._backend.inspection, ("slice",))
+        return self._inspection
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._backend, name)
 
 
 def _quality_severity_counts(
@@ -1690,8 +1758,19 @@ def _quality_projection_drift(
         projection_edges = {
             (edge.from_key, edge.predicate, edge.to_key) for edge in sl.edges
         }
-        missing = sorted(claim_edges - projection_edges)
+        # A truncated slice leaves edges out for display, not because the
+        # projection lacks them, so only its extra edges are evidence.
+        missing = [] if sl.truncated else sorted(claim_edges - projection_edges)
         extra = sorted(projection_edges - claim_edges)
+        if sl.truncated:
+            unsupported += (
+                {
+                    "name": "inspection.slice",
+                    "reason": "truncated",
+                    "detail": "Missing-edge drift was not checked: the "
+                    "projection reached the backend scan limit.",
+                },
+            )
         if missing or extra:
             findings.append(
                 _quality_finding(
@@ -2422,12 +2501,14 @@ def _active_inbox_claim_holder(item: GraphInboxItem, *, now: datetime) -> str | 
     return item.claimed_by if expires_at > now else None
 
 
-def _inbox_claim_conflict_result(item: GraphInboxItem) -> GraphInboxResult:
+def _inbox_claim_conflict_result(
+    item: GraphInboxItem, *, action: str = "claim"
+) -> GraphInboxResult:
     until = _dt_iso(item.claim_expires_at) or "an unbounded lease"
     return GraphInboxResult(
         ok=False,
         pot_id=item.pot_id,
-        action="claim",
+        action=action,
         item=item,
         detail=(f"inbox item is already claimed by {item.claimed_by!r} until {until}"),
         recommended_next_action=(

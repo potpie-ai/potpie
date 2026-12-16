@@ -101,7 +101,11 @@ def test_caller_metadata_survives_the_stamp() -> None:
         ResolveRequest(pot_id="p", task="add coupons", metadata={"mode": "deep"})
     )
 
-    assert graph.requests[0].metadata == {"mode": "deep", "intent_source": "inferred"}
+    assert graph.requests[0].metadata == {
+        "mode": "deep",
+        "intent_source": "inferred",
+        "sources": {"code": {"enabled": False, "reason": "default"}},
+    }
 
 
 @pytest.mark.parametrize(

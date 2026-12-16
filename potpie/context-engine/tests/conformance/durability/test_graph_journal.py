@@ -62,7 +62,7 @@ def backend(request, tmp_path):
         graph = FalkorDB(host="127.0.0.1", port=int(port)).select_graph(
             uuid.uuid4().hex
         )
-        backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+        backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
         request.addfinalizer(graph.delete)
     backend.journal.activate(pot_id="p", rollback_enabled=True)
     return backend
@@ -810,19 +810,6 @@ def test_native_caps_reject_before_any_canonical_change(backend, limits):
     )
 
 
-def test_neo4j_capability_is_explicitly_unavailable():
-    from potpie_context_engine.adapters.outbound.graph.backends.neo4j_backend import (
-        Neo4jGraphBackend,
-    )
-
-    from types import SimpleNamespace
-
-    backend = Neo4jGraphBackend(SimpleNamespace(is_enabled=lambda: False))
-    assert not backend.journal.journal_capability("p").journal_supported
-    with pytest.raises(JournalError, match="deferred"):
-        backend.journal.activate(pot_id="p")
-
-
 def test_identity_migration_rejects_duplicate_ids_without_activation(backend):
     result = backend.mutation.compare_and_apply(
         MutationBatch(
@@ -837,7 +824,7 @@ def test_identity_migration_rejects_duplicate_ids_without_activation(backend):
     assert result.ok
     if backend.profile == "falkordb":
         # Simulate corrupt pre-upgrade data; current writers assign physical IDs.
-        backend.journal.graph.query(
+        backend.graph_provider("p").query(
             "MATCH (e:Entity {group_id:'legacy'}) SET e.record_id='duplicate', e.uuid='duplicate'"
         )
     elif backend.profile == "embedded":
@@ -920,7 +907,7 @@ def test_restore_invalidates_current_vectors_and_keeps_semantic_source_fields(ba
         )
     current = backend.claim_query.find_claims(ClaimQueryFilter(pot_id="p"))[0]
     if backend.profile == "falkordb":
-        assert backend.journal.graph.query(
+        assert backend.graph_provider("p").query(
             "MATCH ()-[r:RELATES_TO]->() RETURN r.fact_embedding"
         ).result_set == [[[0.0, 1.0]]]
     else:
@@ -931,7 +918,7 @@ def test_restore_invalidates_current_vectors_and_keeps_semantic_source_fields(ba
     assert restored.properties["annotation"] == "before"
     assert restored.source_ref == "source"
     if backend.profile == "falkordb":
-        assert backend.journal.graph.query(
+        assert backend.graph_provider("p").query(
             "MATCH ()-[r:RELATES_TO]->() RETURN r.fact_embedding"
         ).result_set == [[None]]
 

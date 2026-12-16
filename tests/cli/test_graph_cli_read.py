@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
 from potpie_context_engine.core.ports.graph_service import (
@@ -219,6 +220,9 @@ def test_graph_read_timeline_defaults_to_deduped_event_json() -> None:
     assert "unsupported" not in body
     assert body["read_shape"] == "events"
     assert body["event_count"] == 1
+    # The engine returned two events; the one cut by --limit is reported.
+    assert body["omitted_event_count"] == 1
+    assert body["more_events_may_exist"] is False
     assert body["events"][0]["source_refs"] == ["github:pr:2"]
     assert body["freshness"]["local_worktree_included"] is False
     assert "items" not in body
@@ -346,6 +350,16 @@ def test_graph_read_table_format_renders_pipe_table() -> None:
     assert not any(line.lstrip().startswith("•") for line in data_lines)
 
 
+@pytest.mark.parametrize("format_", ["events", "table"])
+def test_graph_read_timeline_text_reports_events_cut_by_limit(format_: str) -> None:
+    cut = _invoke_timeline_read_text("--format", format_, "--limit", "1")
+    whole = _invoke_timeline_read_text("--format", format_, "--limit", "2")
+
+    assert "events=1 " in cut
+    assert "omitted_events=1" in cut
+    assert "omitted_events" not in whole
+
+
 def test_graph_read_events_format_uses_bullets_not_table() -> None:
     output = _invoke_timeline_read_text("--format", "events", "--limit", "2")
     assert "  • " in output
@@ -406,6 +420,22 @@ def test_timeline_recent_table_format() -> None:
     output = _plain_cli_output(result.output)
     assert "occurred_at |" in output
     assert "--- | ---" in output
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+def test_timeline_recent_refused_read_exits_non_zero(as_json) -> None:
+    # `graph read` already failed on a refused read; `timeline recent` printed
+    # it as an empty timeline and exited 0.
+    _common.set_json(as_json)
+    _common.set_runtime(_Host(_Graph(read_result=_unsupported_query_read_result())))
+
+    result = CliRunner().invoke(graph.timeline_app, ["--query", "x", "--limit", "2"])
+
+    assert result.exit_code == _common.EXIT_VALIDATION, result.output
+    if as_json:
+        emitted = json.loads(result.output)
+        assert emitted["code"]
+        assert emitted["detail"]["ok"] is False
 
 
 def test_graph_read_unsupported_filter_result_is_error_envelope() -> None:
@@ -539,3 +569,25 @@ def test_graph_nudge_accepts_dash_event_alias() -> None:
     assert body["event"] == "pre_edit"
     # Harnesses call this command directly; it does not steer them elsewhere.
     assert not any("legacy" in warning for warning in emitted["warnings"])
+
+
+def test_graph_read_timeline_says_when_the_engine_fetch_was_full() -> None:
+    # The count of events cut by --limit is only a floor once the engine
+    # returned as many items as it was asked for.
+    _common.set_json(True)
+    full = _timeline_env()
+    full = replace(full, effective_request={"limit": len(full.items)})
+    _common.set_runtime(_Host(_Graph(read_result=full)))
+    result = CliRunner().invoke(
+        graph.graph_app,
+        ["read", "--subgraph", "recent_changes", "--view", "timeline"],
+    )
+    body = _assert_graph_envelope(json.loads(result.output), "graph.read")
+    assert body["more_events_may_exist"] is True
+
+    _common.set_json(False)
+    text = CliRunner().invoke(
+        graph.graph_app,
+        ["read", "--subgraph", "recent_changes", "--view", "timeline"],
+    )
+    assert "more_events_may_exist" in _plain_cli_output(text.output)

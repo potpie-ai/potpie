@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use rayon::prelude::*;
 
 use crate::code::tag_extract::{definition_tags, filename_to_lang};
 use crate::{documents, workspace};
@@ -65,25 +66,47 @@ pub fn find_symbols(
         let needle = query.to_lowercase();
         let paths = workspace::workspace_files(&root)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
-        Ok(paths
-            .into_iter()
-            .filter_map(|path| {
-                let display = path
-                    .strip_prefix(&root)
-                    .ok()?
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                // The same file size kept in FFF's content index.
-                if path.metadata().ok()?.len() > 1_048_576 {
-                    return None;
+        // Files are parsed a batch at a time across cores, and the batches
+        // are read in workspace order, so the result is the one a serial walk
+        // gives and a query with early matches still stops early.
+        let mut found = Vec::new();
+        if limit == 0 {
+            return Ok(found);
+        }
+        for batch in paths.chunks(FIND_SYMBOLS_BATCH) {
+            let matches: Vec<Vec<Symbol>> = batch
+                .par_iter()
+                .map(|path| matching_symbols(path, &root, &needle))
+                .collect();
+            for symbol in matches.into_iter().flatten() {
+                found.push(symbol);
+                if found.len() == limit {
+                    return Ok(found);
                 }
-                symbols(&path, display).ok()
-            })
-            .flatten()
-            .filter(|symbol| symbol.name.to_lowercase().contains(&needle))
-            .take(limit)
-            .collect())
+            }
+        }
+        Ok(found)
     })
+}
+
+/// Files parsed in parallel before `find_symbols` checks whether it has enough.
+const FIND_SYMBOLS_BATCH: usize = 64;
+
+fn matching_symbols(path: &Path, root: &Path, needle: &str) -> Vec<Symbol> {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return Vec::new();
+    };
+    let display = relative.to_string_lossy().replace('\\', "/");
+    // The same file size kept in FFF's content index.
+    if !path
+        .metadata()
+        .is_ok_and(|metadata| metadata.len() <= 1_048_576)
+    {
+        return Vec::new();
+    }
+    let mut found = symbols(path, display).unwrap_or_default();
+    found.retain(|symbol| symbol.name.to_lowercase().contains(needle));
+    found
 }
 
 #[pyfunction]
