@@ -174,11 +174,13 @@ def _entity_groups(plan, *, pot_id, provenance, definition):
     ordered = len(keys) != len(set(keys))
     by_shape: dict = {}
     for item in plan.entity_upserts:
+        # SET e+=props must never move the node it matched by (pot, key).
+        identity = {"group_id": pot_id, "entity_key": item.entity_key}
         if item.preserve_labels:
             shape = None
             row = {
                 "key": item.entity_key,
-                "props": _coerce_props({**item.properties, **prov}),
+                "props": _coerce_props({**item.properties, **prov, **identity}),
             }
         else:
             labels = coherent_entity_labels(
@@ -194,7 +196,7 @@ def _entity_groups(plan, *, pot_id, provenance, definition):
             raw = dict(item.properties)
             authored_name = _clean_entity_text(raw.pop("name", None))
             raw.update(prov)
-            raw["group_id"] = pot_id
+            raw.update(identity)
             raw["provenance_source_event"] = provenance.source_event_id
             summary = compact_entity_summary(
                 raw.pop("summary", None),
@@ -583,7 +585,16 @@ def _apply_watched(
             graph._build_params_header(params) + query,
             "--compact",
         )
-        responses = pipe.execute()
+        try:
+            responses = pipe.execute()
+        except ResponseError as exc:
+            from .falkordb_claims import CLAIM_COUNT_MISMATCH
+
+            if CLAIM_COUNT_MISMATCH not in str(exc):
+                raise
+            raise MutationPersistenceError(
+                "native claim writes did not match the planned claims"
+            ) from exc
         rows = _rows(graph, responses[0])
         if len(rows) != 1:
             raise MutationPersistenceError(
