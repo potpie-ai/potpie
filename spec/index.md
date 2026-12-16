@@ -24,6 +24,10 @@ binding targets. Daemon revision 2 restricts forceful termination to directly
 owned child processes. Process revision 1, Resource Manager revision 1, and
 Daemon revision 1 remain historically addressable at
 `047cbe067c9c726e7e14f066675453372d8a8406`.
+CLI revision 2, accepted through `SPEC-CHANGE-0013`, permits a fast daemon
+client for `resolve`, `search`, and `record`, and is the binding CLI
+contract. CLI revision 1 remains
+historically addressable at `047cbe067c9c726e7e14f066675453372d8a8406`.
 Existing architecture documents and code remain implementation snapshots and
 can disagree with the target while migration is incomplete.
 
@@ -84,9 +88,9 @@ remain canonical.
 | SPEC-CONTEXT-ENGINE | [modules/context-engine.md](modules/context-engine.md) | 1 | accepted | 34 | Thin importable context-domain library boundary |
 | SPEC-POTPIE-RESOURCE-MANAGER | [modules/potpie-resource-manager.md](modules/potpie-resource-manager.md) | 2 | accepted | 37 | Authorized context lease and resource-lifecycle boundary, including distinct authentication failure |
 | SPEC-DAEMON | [modules/daemon.md](modules/daemon.md) | 2 | accepted | 56 | Controller, typed runtime, discovery, readiness, lifecycle, handlers, and signal authority |
-| SPEC-CLI | [modules/cli.md](modules/cli.md) | 1 | accepted | 33 | Human and machine presentation plus controller/client selection |
+| SPEC-CLI | [modules/cli.md](modules/cli.md) | 2 | accepted | 41 | Human and machine presentation plus controller/client selection, including the fast daemon client |
 
-The catalog contains 240 accepted active behavior nodes.
+The catalog contains 248 accepted active behavior nodes.
 
 ## Exact Contract Dependencies
 
@@ -133,6 +137,7 @@ read order.
 | ADR-0011 | [Capability-oriented Potpie layout](decisions/ADR-0011-capability-oriented-potpie-layout.md) | accepted |
 | ADR-0012 | [Restrict forceful daemon termination](decisions/ADR-0012-restrict-forceful-daemon-termination.md) | accepted |
 | ADR-0013 | [Remove the Neo4j graph backend](decisions/ADR-0013-remove-neo4j-graph-backend.md) | accepted |
+| ADR-0014 | [Fast daemon client for resolve, search, and record](decisions/ADR-0014-fast-daemon-client-for-resolve-search-record.md) | accepted |
 
 ## Open Questions
 
@@ -156,6 +161,7 @@ active behavior depends on a deferred question.
 | [SPEC-CHANGE-0010](changes/SPEC-CHANGE-0010-initialize-potpie-capability-contract.md) | SPEC-POTPIE-CAPABILITIES | 0 → 1 | accepted |
 | [SPEC-CHANGE-0011](changes/SPEC-CHANGE-0011-stabilize-conformance-record-paths.md) | SPEC-PROCESS | 1 → 2 | accepted |
 | [SPEC-CHANGE-0012](changes/SPEC-CHANGE-0012-restrict-daemon-signal-fallback.md) | SPEC-DAEMON | 1 → 2 | accepted |
+| [SPEC-CHANGE-0013](changes/SPEC-CHANGE-0013-permit-fast-daemon-client.md) | SPEC-CLI | 1 → 2 | accepted |
 
 ## Conformance Summary
 
