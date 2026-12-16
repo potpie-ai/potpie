@@ -36,6 +36,7 @@ from potpie_context_engine.core.errors import (
 )
 
 from potpie.auth.ports.credentials import CredentialStore
+from potpie.config.local_state import LocalStateUnreadableError
 from potpie.cli.repo_location import (
     current_git_remote as shared_current_git_remote,
     normalize_repo_ref as shared_normalize_repo_ref,
@@ -48,7 +49,7 @@ from potpie.pots.resolution import (
     match_pot_ref,
 )
 
-# --- exit codes (cli-flow.md output contract) -------------------------------
+# --- exit codes (output contract) ------------------------------------------
 EXIT_OK = 0
 EXIT_VALIDATION = 1
 EXIT_UNAVAILABLE = 2
@@ -237,6 +238,13 @@ def get_auth_service(runtime: Any | None = None):
 
 
 def get_config_service(runtime: Any | None = None):
+    # Before any runtime exists, read config.json directly: building one
+    # selects the graph backend from that same file, so a bad saved value
+    # would otherwise lock out the `config` commands that repair it.
+    if runtime is None and _state["runtime"] is None:
+        from potpie.runtime.composition import local_config_service
+
+        return local_config_service()
     from potpie.runtime.root_services import build_config_service
 
     return _get_root_product_service("config", build_config_service, runtime)
@@ -973,6 +981,16 @@ def contract() -> Iterator[None]:
             next_action="list pots with 'potpie pot list' or create one with 'potpie setup'",
             exit_code=EXIT_VALIDATION,
         )
+    except LocalStateUnreadableError as exc:
+        # The user's own file needs repair; it is not an internal error.
+        result = "local_state_unreadable"
+        error_code = "local_state_unreadable"
+        fail(
+            code="local_state_unreadable",
+            message=str(exc),
+            next_action=f"repair {exc.path} or move it aside",
+            exit_code=EXIT_VALIDATION,
+        )
     except ValueError as exc:
         result = "validation_error"
         error_code = "validation_error"
@@ -1155,8 +1173,18 @@ def resolve_pot_scope(
     command that *establishes* the repo→pot mapping, so inferring its target
     from existing registrations would route the new source to the wrong pot
     (or fail as ambiguous when other pots already track the same repo).
+
+    A blank explicit ref, such as ``--pot "$POT"`` with ``$POT`` unset, is
+    refused rather than treated as absent: falling through to the active pot
+    would let a confirmed destructive command act on a pot nobody named.
     """
-    if explicit:
+    if explicit is not None:
+        if not explicit.strip():
+            fail(
+                code="validation_error",
+                message="The pot ref is empty.",
+                next_action="pass a pot id or name, or omit --pot to use the current pot",
+            )
         return resolve_pot_ref(host, explicit, hint_prefix="--pot").pot_id, "explicit"
     pots = _directory(host)
     repo_identity = _current_repo_identity() if infer_from_repo else None

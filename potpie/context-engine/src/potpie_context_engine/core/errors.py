@@ -14,6 +14,14 @@ class GraphMutationVersionConflict(ContextEngineError):
         self.current = current
 
 
+class StoredRecordIntegrityError(ContextEngineError, ValueError):
+    """A record already in the graph is malformed, so the request cannot apply.
+
+    The caller's input is fine; the stored data needs repair. Still a
+    ``ValueError`` so existing ``except ValueError`` callers keep catching it.
+    """
+
+
 class ContextEngineDisabled(ContextEngineError):
     """Feature flag off or graph clients unavailable."""
 
@@ -57,7 +65,7 @@ class AlreadyIngested(ContextEngineError):
 
 
 class UpstreamError(ContextEngineError):
-    """External dependency failed (GitHub, Neo4j, Postgres)."""
+    """External dependency failed (GitHub, the graph store, Postgres)."""
 
 
 class BridgeError(ContextEngineError):

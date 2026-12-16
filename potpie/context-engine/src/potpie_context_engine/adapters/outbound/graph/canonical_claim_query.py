@@ -40,7 +40,10 @@ def claim_query_params(
         "subgraphs": list(filter_.subgraph_in) or None,
         "excluded_subgraphs": list(filter_.subgraph_not_in) or None,
         "mutation_ids": list(filter_.mutation_id_in) or None,
-        "source_refs": list(filter_.source_ref_in) or None,
+        "source_refs": [
+            ref.strip().lower() for ref in filter_.source_ref_in if ref.strip()
+        ]
+        or None,
         "sources": list(filter_.source_system_in) or None,
         "exact_text": [value.lower() for value in filter_.exact_text_in] or None,
         "exact_pattern": filter_.exact_text_pattern,
@@ -109,7 +112,10 @@ def claim_matches_post_filter(
         (filter_.environment_in, row.environment),
         (filter_.truth_in, row.truth),
     ):
-        if values and (actual or "").lower() not in {value.lower() for value in values}:
+        # Stored values may carry stray whitespace; readers strip it too.
+        if values and (actual or "").strip().lower() not in {
+            value.strip().lower() for value in values
+        }:
             return False
     if filter_.exact_text_in or filter_.exact_text_pattern:
         haystack = " ".join(
@@ -190,7 +196,7 @@ WHERE ($include_retired OR (coalesce(r.retired,false)=false AND coalesce(a.retir
   AND ($subgraphs IS NULL OR r.subgraph IN $subgraphs)
   AND ($excluded_subgraphs IS NULL OR NOT (r.subgraph IN $excluded_subgraphs))
   AND ($mutation_ids IS NULL OR r.mutation_id IN $mutation_ids)
-  AND ($source_refs IS NULL OR r.source_ref IN $source_refs OR any(ref IN [] + coalesce(r.source_refs, []) WHERE ref IN $source_refs))
+  AND ($source_refs IS NULL OR toLower(trim(r.source_ref)) IN $source_refs OR any(ref IN [] + coalesce(r.source_refs, []) WHERE toLower(trim(ref)) IN $source_refs))
   AND ($sources IS NULL OR r.source_system IN $sources)
   AND ($endpoint_label IS NULL OR $endpoint_label IN labels(a) OR $endpoint_label IN labels(b))
   AND ($subject_label IS NULL OR $subject_label IN labels(a))

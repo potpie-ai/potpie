@@ -28,6 +28,7 @@ from potpie_context_engine.application.readers import (
 )
 from potpie_context_engine.application.readers._common import (
     ReadRequest,
+    claim_corroboration,
     claim_semantic_similarity,
     coverage_status_for,
     dedupe_claim_rows,
@@ -649,6 +650,44 @@ def test_infra_topology_reader_environment_filter_excludes_staging() -> None:
     assert envs == {"prod"}
 
 
+def test_infra_topology_reader_environment_filter_runs_before_the_store_limit() -> None:
+    # More staging claims than one read returns must not crowd out prod.
+    store = InMemoryClaimQueryStore()
+    for i in range(60):
+        store.add(
+            _row(
+                predicate="DEPLOYED_TO",
+                subject_key="service:auth-svc",
+                object_key=f"environment:a-staging-{i}",
+                fact=f"service auth-svc deployed to staging {i}",
+                evidence_strength="deterministic",
+                truth="source_observation",
+                environment="staging",
+            )
+        )
+    store.add(
+        _row(
+            predicate="DEPLOYED_TO",
+            subject_key="service:auth-svc",
+            object_key="environment:prod",
+            fact="service auth-svc deployed to prod",
+            evidence_strength="deterministic",
+            truth="source_observation",
+            environment="prod",
+        )
+    )
+    reader = InfraTopologyReader(claim_query=store, ranker=RankingService())
+    response = reader.read(
+        ReadRequest(
+            pot_id="pot-1",
+            scope={"services": ["auth-svc"], "environment": "prod"},
+        )
+    )
+    assert {r.candidate.payload.get("object_key") for r in response.items} == {
+        "environment:prod"
+    }
+
+
 def test_infra_topology_reader_environment_filter_can_include_unqualified_when_explicit() -> (
     None
 ):
@@ -921,28 +960,6 @@ def test_timeline_reader_f4_mentions_link_returns_activity_for_service() -> None
     assert "activity:github:pr:1042" in keys
 
 
-def test_timeline_reader_drops_undated_events_for_either_window_end() -> None:
-    store = InMemoryClaimQueryStore()
-    store.add(
-        replace(
-            _row(
-                predicate="MENTIONS",
-                subject_key="activity:github:pr:7",
-                object_key="service:users-svc",
-                fact="activity:github:pr:7 mentions service:users-svc",
-            ),
-            valid_at=None,
-        )
-    )
-    reader = TimelineReader(claim_query=store, ranker=RankingService())
-    scope = {"services": ["users-svc"]}
-
-    since = reader.read(ReadRequest(pot_id="pot-1", scope=scope, since=_NOW))
-    until = reader.read(ReadRequest(pot_id="pot-1", scope=scope, until=_NOW))
-
-    assert since.items == until.items == ()
-
-
 def test_timeline_reader_old_activities_outside_window_excluded() -> None:
     store = _timeline_reader_setup_store()
     reader = TimelineReader(claim_query=store, ranker=RankingService())
@@ -1086,6 +1103,64 @@ def test_timeline_reader_timeline_dedupes_edges_per_activity() -> None:
     payload = response.items[0].candidate.payload
     assert payload["activity_key"] == "activity:github:pr:dupe"
     assert payload["properties"]["activity_edge_count"] == 2
+
+
+def test_timeline_reader_keeps_an_edge_that_ends_after_as_of_as_representative() -> (
+    None
+):
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="MENTIONS",
+            subject_key="activity:github:pr:future-end",
+            object_key="service:auth-svc",
+            valid_at=_NOW - timedelta(hours=2),
+        )
+    )
+    store.add(
+        _row(
+            predicate="TOUCHED",
+            subject_key="activity:github:pr:future-end",
+            object_key="service:auth-svc",
+            valid_at=_NOW - timedelta(hours=2),
+            invalid_at=_NOW + timedelta(days=1),
+        )
+    )
+    reader = TimelineReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(
+        ReadRequest(
+            pot_id="pot-1", scope={"service": "auth-svc"}, as_of=_NOW, max_items=10
+        )
+    )
+
+    assert [item.candidate.payload["predicate"] for item in response.items] == [
+        "TOUCHED"
+    ]
+
+
+def test_timeline_reader_corroborates_an_activity_from_its_representative_edge() -> (
+    None
+):
+    store = InMemoryClaimQueryStore()
+    for predicate, ref in (("TOUCHED", "pr:7"), ("MENTIONS", "slack:42")):
+        store.add(
+            _row(
+                predicate=predicate,
+                subject_key="activity:github:pr:7",
+                object_key="service:auth-svc",
+                source_ref=ref,
+                valid_at=_NOW - timedelta(hours=2),
+            )
+        )
+    reader = TimelineReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(
+        ReadRequest(pot_id="pot-1", scope={"service": "auth-svc"}, max_items=10)
+    )
+
+    assert len(response.items) == 1
+    assert response.items[0].candidate.corroboration_count == 1
 
 
 def test_timeline_reader_timeline_scope_filters_by_repo_service_and_path() -> None:
@@ -1342,53 +1417,42 @@ def test_new_use_case_readers_decisions_reader_returns_scope_and_affected_claims
     assert {"DECIDED", "AFFECTS"} <= predicates
 
 
-def test_decisions_reader_query_drops_far_rows_and_reports_coverage_by_match() -> None:
+def test_decisions_reader_ranks_claims_backed_by_more_sources_and_confidence() -> None:
     store = InMemoryClaimQueryStore()
+    single = _row(
+        predicate="DECIDED",
+        subject_key="decision:a-single-source",
+        object_key="service:ledger",
+        claim_key="claim:single-source",
+    )
+    store.add(single)
     store.add(
-        _row(
-            predicate="DECIDED",
-            subject_key="decision:postgres",
-            object_key="service:ledger",
-            fact="use postgres for ledger storage",
+        replace(
+            single,
+            subject_key="decision:b-three-sources",
+            claim_key="claim:three",
+            source_refs=("pr:1", "pr:2", "adr:7"),
         )
     )
     store.add(
-        _row(
-            predicate="DECIDED",
-            subject_key="decision:react",
-            object_key="service:ledger",
-            fact="frontend adopts react hooks",
+        replace(
+            single,
+            subject_key="decision:c-doubtful",
+            claim_key="claim:doubtful",
+            confidence=0.2,
         )
     )
     reader = DecisionsReader(claim_query=store, ranker=RankingService())
 
     response = reader.read(
-        ReadRequest(pot_id="pot-1", query="postgres ledger storage", max_items=12)
+        ReadRequest(pot_id="pot-1", scope={"service": "ledger"}, max_items=10)
     )
 
-    keys = [r.candidate.payload["subject_key"] for r in response.items]
-    assert keys == ["decision:postgres"]
-    assert response.coverage_status == "complete"
-    assert response.meta["best_similarity"] > 0.5
-
-
-def test_decisions_reader_does_not_report_a_filler_word_overlap_as_complete() -> None:
-    store = InMemoryClaimQueryStore()
-    store.add(
-        _row(
-            predicate="DECIDED",
-            subject_key="decision:tooltip",
-            object_key="service:web",
-            fact="the tooltip uses blue lettering",
-        )
-    )
-    reader = DecisionsReader(claim_query=store, ranker=RankingService())
-
-    response = reader.read(
-        ReadRequest(pot_id="pot-1", query="does the payment endpoint allow retries")
-    )
-
-    assert response.coverage_status != "complete"
+    assert [r.candidate.payload["subject_key"] for r in response.items] == [
+        "decision:b-three-sources",
+        "decision:a-single-source",
+        "decision:c-doubtful",
+    ]
 
 
 def test_new_use_case_readers_owners_reader_returns_owner_and_team_context() -> None:
@@ -1417,6 +1481,82 @@ def test_new_use_case_readers_owners_reader_returns_owner_and_team_context() -> 
 
     predicates = {r.candidate.payload["predicate"] for r in response.items}
     assert {"OWNED_BY", "MEMBER_OF"} <= predicates
+
+
+def test_owners_reader_person_owner_does_not_pull_in_unrelated_team_memberships() -> (
+    None
+):
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="OWNED_BY",
+            subject_key="service:context-engine",
+            object_key="person:alice",
+        )
+    )
+    store.add(
+        _row(
+            predicate="MEMBER_OF",
+            subject_key="person:alice",
+            object_key="team:platform",
+        )
+    )
+    store.add(
+        _row(
+            predicate="MEMBER_OF",
+            subject_key="person:bob",
+            object_key="team:other",
+        )
+    )
+    reader = OwnersReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(
+        ReadRequest(pot_id="pot-1", scope={"service": "context-engine"}, max_items=10)
+    )
+
+    members = {
+        (r.candidate.payload["subject_key"], r.candidate.payload["object_key"])
+        for r in response.items
+        if r.candidate.payload["predicate"] == "MEMBER_OF"
+    }
+    assert members == {("person:alice", "team:platform")}
+
+
+def test_owners_reader_team_owner_does_not_pull_in_unrelated_memberships() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="OWNED_BY",
+            subject_key="service:context-engine",
+            object_key="team:platform",
+        )
+    )
+    store.add(
+        _row(
+            predicate="MEMBER_OF",
+            subject_key="person:carol",
+            object_key="team:platform",
+        )
+    )
+    store.add(
+        _row(
+            predicate="MEMBER_OF",
+            subject_key="person:bob",
+            object_key="team:other",
+        )
+    )
+    reader = OwnersReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(
+        ReadRequest(pot_id="pot-1", scope={"service": "context-engine"}, max_items=10)
+    )
+
+    members = {
+        (r.candidate.payload["subject_key"], r.candidate.payload["object_key"])
+        for r in response.items
+        if r.candidate.payload["predicate"] == "MEMBER_OF"
+    }
+    assert members == {("person:carol", "team:platform")}
 
 
 def test_new_use_case_readers_docs_reader_returns_document_references_for_scope() -> (
@@ -1832,60 +1972,6 @@ def test_prior_bugs_reader_worked_fix_ranked_above_failed_attempt() -> None:
     assert top["verification_count"] >= 1
 
 
-def test_prior_bugs_reader_keeps_a_matching_fix_whose_symptom_scored_low() -> None:
-    store = InMemoryClaimQueryStore()
-    store.add(
-        _row(
-            predicate="REPRODUCES",
-            subject_key="bug_pattern:queuepool",
-            object_key="service:auth-svc",
-            fact="login hangs under load",
-        )
-    )
-    store.add(
-        _row(
-            predicate="RESOLVED",
-            subject_key="fix:pool-size",
-            object_key="bug_pattern:queuepool",
-            fact="connection pool exhausted: raise pool size",
-        )
-    )
-    # A close match for another service must not raise the floor for this one.
-    store.add(
-        _row(
-            predicate="REPRODUCES",
-            subject_key="bug_pattern:other",
-            object_key="service:billing",
-            fact="connection pool exhausted raise pool size billing",
-        )
-    )
-    reader = PriorBugsReader(claim_query=store, ranker=RankingService())
-
-    response = reader.read(
-        ReadRequest(
-            pot_id="pot-1",
-            scope={"services": ["auth-svc"]},
-            query="connection pool exhausted raise pool size",
-        )
-    )
-
-    keys = [r.candidate.payload["subject_key"] for r in response.items]
-    assert "fix:pool-size" in keys
-    assert "bug_pattern:other" not in keys
-
-
-def test_coverage_honours_the_callers_threshold() -> None:
-    weak_match = RankedItem(
-        candidate=Candidate(candidate_key="c", payload={}, semantic_similarity=0.02),
-        score=0.3,
-        breakdown={},
-    )
-    req = ReadRequest(pot_id="pot-1", query="ledger storage", query_threshold=0.01)
-    assert coverage_status_for(items=[weak_match], req=req) == "complete"
-    default = ReadRequest(pot_id="pot-1", query="ledger storage")
-    assert coverage_status_for(items=[weak_match], req=default) == "sparse"
-
-
 def test_prior_bugs_reader_failed_attempt_labeled() -> None:
     store = _prior_bugs_reader_setup_store()
     reader = PriorBugsReader(claim_query=store, ranker=RankingService())
@@ -2074,3 +2160,198 @@ def test_infra_topology_depth_disclosure_reader_bound_is_the_view_contracts_boun
         2,
         response.meta["effective_depth"],
     )
+
+
+def test_claim_corroboration_counts_one_document_once() -> None:
+    row = replace(
+        _row(predicate="SECTION_OF", subject_key="section:a", object_key="doc:a"),
+        source_ref=None,
+        source_refs=(
+            "potpie://res/runbook/intro/0000",
+            "potpie://res/runbook/intro/0001 ",
+            "potpie://res/runbook/setup/0000",
+            "pr:7",
+            " pr:7",
+        ),
+    )
+    assert claim_corroboration(row) == 2
+
+
+def test_decisions_reader_ranks_an_expired_claim_below_a_current_one() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        replace(
+            _row(
+                predicate="DECIDED",
+                subject_key="decision:a-expired",
+                object_key="service:ledger",
+                evidence_strength="deterministic",
+            ),
+            valid_until=_NOW - timedelta(hours=1),
+        )
+    )
+    store.add(
+        _row(
+            predicate="DECIDED",
+            subject_key="decision:b-current",
+            object_key="service:ledger",
+            evidence_strength="stated",
+        )
+    )
+    reader = DecisionsReader(claim_query=store, ranker=RankingService())
+    response = reader.read(
+        ReadRequest(
+            pot_id="pot-1",
+            scope={"service": "ledger"},
+            include_invalidated=True,
+            max_items=10,
+        )
+    )
+    keys = [r.candidate.payload["subject_key"] for r in response.items]
+    assert keys == ["decision:b-current", "decision:a-expired"]
+
+
+def test_timeline_reader_ranks_a_doubtful_activity_below_a_confident_one() -> None:
+    store = InMemoryClaimQueryStore()
+    for pr, confidence in ((1, 0.1), (2, None)):
+        store.add(
+            replace(
+                _row(
+                    predicate="MENTIONS",
+                    subject_key=f"activity:github:pr:{pr}",
+                    object_key="service:users-svc",
+                    valid_at=_NOW - timedelta(hours=2),
+                ),
+                confidence=confidence,
+            )
+        )
+    reader = TimelineReader(claim_query=store, ranker=RankingService())
+    response = reader.read(
+        ReadRequest(pot_id="pot-1", scope={"services": ["users-svc"]}, max_items=10)
+    )
+    assert response.items[0].candidate.candidate_key.endswith("pr:2")
+
+
+def test_timeline_reader_drops_undated_events_for_either_window_end() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        replace(
+            _row(
+                predicate="MENTIONS",
+                subject_key="activity:github:pr:7",
+                object_key="service:users-svc",
+                fact="activity:github:pr:7 mentions service:users-svc",
+            ),
+            valid_at=None,
+        )
+    )
+    reader = TimelineReader(claim_query=store, ranker=RankingService())
+    scope = {"services": ["users-svc"]}
+
+    since = reader.read(ReadRequest(pot_id="pot-1", scope=scope, since=_NOW))
+    until = reader.read(ReadRequest(pot_id="pot-1", scope=scope, until=_NOW))
+
+    assert since.items == until.items == ()
+
+
+def test_decisions_reader_query_drops_far_rows_and_reports_coverage_by_match() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="DECIDED",
+            subject_key="decision:postgres",
+            object_key="service:ledger",
+            fact="use postgres for ledger storage",
+        )
+    )
+    store.add(
+        _row(
+            predicate="DECIDED",
+            subject_key="decision:react",
+            object_key="service:ledger",
+            fact="frontend adopts react hooks",
+        )
+    )
+    reader = DecisionsReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(
+        ReadRequest(pot_id="pot-1", query="postgres ledger storage", max_items=12)
+    )
+
+    keys = [r.candidate.payload["subject_key"] for r in response.items]
+    assert keys == ["decision:postgres"]
+    assert response.coverage_status == "complete"
+    assert response.meta["best_similarity"] > 0.5
+
+
+def test_decisions_reader_does_not_report_a_filler_word_overlap_as_complete() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="DECIDED",
+            subject_key="decision:tooltip",
+            object_key="service:web",
+            fact="the tooltip uses blue lettering",
+        )
+    )
+    reader = DecisionsReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(
+        ReadRequest(pot_id="pot-1", query="does the payment endpoint allow retries")
+    )
+
+    assert response.coverage_status != "complete"
+
+
+def test_prior_bugs_reader_keeps_a_matching_fix_whose_symptom_scored_low() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="REPRODUCES",
+            subject_key="bug_pattern:queuepool",
+            object_key="service:auth-svc",
+            fact="login hangs under load",
+        )
+    )
+    store.add(
+        _row(
+            predicate="RESOLVED",
+            subject_key="fix:pool-size",
+            object_key="bug_pattern:queuepool",
+            fact="connection pool exhausted: raise pool size",
+        )
+    )
+    # A close match for another service must not raise the floor for this one.
+    store.add(
+        _row(
+            predicate="REPRODUCES",
+            subject_key="bug_pattern:other",
+            object_key="service:billing",
+            fact="connection pool exhausted raise pool size billing",
+        )
+    )
+    reader = PriorBugsReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(
+        ReadRequest(
+            pot_id="pot-1",
+            scope={"services": ["auth-svc"]},
+            query="connection pool exhausted raise pool size",
+        )
+    )
+
+    keys = [r.candidate.payload["subject_key"] for r in response.items]
+    assert "fix:pool-size" in keys
+    assert "bug_pattern:other" not in keys
+
+
+def test_coverage_honours_the_callers_threshold() -> None:
+    weak_match = RankedItem(
+        candidate=Candidate(candidate_key="c", payload={}, semantic_similarity=0.02),
+        score=0.3,
+        breakdown={},
+    )
+    req = ReadRequest(pot_id="pot-1", query="ledger storage", query_threshold=0.01)
+    assert coverage_status_for(items=[weak_match], req=req) == "complete"
+    default = ReadRequest(pot_id="pot-1", query="ledger storage")
+    assert coverage_status_for(items=[weak_match], req=default) == "sparse"

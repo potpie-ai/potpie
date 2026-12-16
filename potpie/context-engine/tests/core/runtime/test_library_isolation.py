@@ -24,7 +24,6 @@ _FORBIDDEN_TOP_LEVEL = (
     "falkordb",
     "falkordblite",
     "redis",
-    "neo4j",
     "sqlalchemy",
     "psycopg",
     "hatchet_sdk",

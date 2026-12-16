@@ -216,8 +216,11 @@ class EnvelopeBuilder:
         )
         if memory_best is not None:
             items = [_cap_lexical_floor(item, memory_best) for item in items]
-        # On a tie, project memory goes ahead of a passage the floor lifted.
-        items.sort(key=lambda i: (-i.score, _floor_lifted(i)))
+        # On a tie, project memory goes ahead of a passage the floor lifted;
+        # remaining ties break on family and key, not reader completion order.
+        items.sort(
+            key=lambda i: (-i.score, _floor_lifted(i), i.include, i.candidate_key)
+        )
 
         return AgentEnvelope(
             pot_id=pot_id,

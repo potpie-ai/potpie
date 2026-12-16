@@ -5,9 +5,8 @@ talks to loopback, so a managed host's key stays in the daemon (read from the
 host registry) and never reaches a page, a URL or browser history.
 
 ``LocalExplorerSource``
-    The daemon's own services, called directly, as the explorer always has.
-    The whole-graph view goes through the typed ``graph_slice`` operation on
-    the daemon's own resource manager.
+    The daemon's own typed operations, on its own resource manager, so reads
+    share the operation locks and shutdown drain of every other caller.
 ``ManagedExplorerSource``
     The managed host's typed operations: ``host.*`` for pots (one
     ``host.pot_list`` with per-pot counts, no budget) and the engine catalog
@@ -20,7 +19,7 @@ so an id from one graph is never read against the other.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Protocol
 
 from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter
@@ -37,6 +36,12 @@ from potpie_context_engine.requests import (
     ReadRequest,
     SearchEntitiesRequest,
 )
+
+#: The explorer expands a node with every edge the backend will return, not
+#: the agent-facing default of 50: a cut-off neighborhood drops neighbors whose
+#: edges are kept, and the explorer cannot draw those edges. Larger than any
+#: backend's own cap, so each applies its own bound, as the direct call did.
+_NEIGHBORHOOD_EDGE_LIMIT = 2**31 - 1
 
 #: Builds the typed engine client for one resolved pot id.
 EngineClientFactory = Callable[[str], Any]
@@ -113,60 +118,94 @@ class LocalExplorerSource:
         return self._engine_client(pot_id) if self._engine_client else None
 
     async def pot_counts(self, pots: list[Any]) -> dict[str, dict[str, Any]]:
-        def count() -> dict[str, dict[str, Any]]:
-            return {
-                pot.pot_id: {
-                    "source_count": _source_count(self._pots, pot.pot_id),
-                    "counts": _counts(self._graph, pot.pot_id),
-                }
-                for pot in pots
+        counts: dict[str, dict[str, Any]] = {}
+        for pot in pots:
+            try:
+                status = await self.data_plane_status(pot.pot_id)
+            except Exception:  # noqa: BLE001 - a pot without counts still lists
+                status = None
+            counts[pot.pot_id] = {
+                "source_count": await asyncio.to_thread(
+                    _source_count, self._pots, pot.pot_id
+                ),
+                "counts": _counts(status),
             }
+        return counts
 
-        return await asyncio.to_thread(count)
+    async def _typed_read(
+        self,
+        pot_id: str,
+        typed: Callable[[Any], Awaitable[Any]],
+        direct: Callable[[], Any],
+    ) -> Any:
+        """Read through the daemon's typed client, as every other caller does.
+
+        The typed client takes the daemon's per-pot operation locks and holds
+        an engine lease, which the daemon's shutdown waits for before it
+        closes the graph, so a read never runs against a closed engine. An
+        explorer assembled without the typed client (tests, embedding) calls
+        the services directly, as the operation does.
+        """
+        client = self.engine_client(pot_id)
+        if client is not None:
+            return _value(await typed(client))
+        return await asyncio.to_thread(direct)
 
     async def catalog(self, pot_id: str) -> Any:
-        return await asyncio.to_thread(
-            self._graph.catalog, GraphCatalogRequest(pot_id=pot_id)
+        return await self._typed_read(
+            pot_id,
+            lambda client: client.catalog(CatalogRequest()),
+            lambda: self._graph.catalog(GraphCatalogRequest(pot_id=pot_id)),
         )
 
     async def data_plane_status(self, pot_id: str) -> Any:
-        return await asyncio.to_thread(self._graph.data_plane_status, pot_id)
+        return await self._typed_read(
+            pot_id,
+            lambda client: client.data_plane_status(DataPlaneStatusRequest()),
+            lambda: self._graph.data_plane_status(pot_id),
+        )
 
     async def search_entities(self, pot_id: str, fields: Mapping[str, Any]) -> Any:
-        return await asyncio.to_thread(
-            self._graph.search_entities,
-            GraphEntitySearchRequest(pot_id=pot_id, **fields),
+        return await self._typed_read(
+            pot_id,
+            lambda client: client.search_entities(SearchEntitiesRequest(**fields)),
+            lambda: self._graph.search_entities(
+                GraphEntitySearchRequest(pot_id=pot_id, **fields)
+            ),
         )
 
     async def graph_slice(self, pot_id: str, *, include_invalidated: bool) -> Any:
-        client = self.engine_client(pot_id)
-        if client is not None:
-            return _value(
-                await client.graph_slice(
-                    GraphSliceRequest(include_invalidated=include_invalidated)
-                )
-            )
-        # An explorer assembled without the typed client (tests, embedding)
-        # reads the backend directly, as the operation itself does.
-        return await asyncio.to_thread(
+        return await self._typed_read(
+            pot_id,
+            lambda client: client.graph_slice(
+                GraphSliceRequest(include_invalidated=include_invalidated)
+            ),
             lambda: self._backend.inspection.slice(
                 pot_id=pot_id,
                 filter_=ClaimQueryFilter(
                     pot_id=pot_id, include_invalidated=include_invalidated
                 ),
-            )
+            ),
         )
 
     async def neighborhood(self, pot_id: str, *, key: str, depth: int) -> Any:
-        return await asyncio.to_thread(
+        return await self._typed_read(
+            pot_id,
+            lambda client: client.neighborhood(
+                NeighborhoodRequest(
+                    entity_key=key, depth=depth, limit=_NEIGHBORHOOD_EDGE_LIMIT
+                )
+            ),
             lambda: self._backend.inspection.neighborhood(
                 pot_id=pot_id, entity_key=key, depth=depth
-            )
+            ),
         )
 
     async def read(self, pot_id: str, fields: Mapping[str, Any]) -> Any:
-        return await asyncio.to_thread(
-            self._graph.read, GraphReadRequest(pot_id=pot_id, **fields)
+        return await self._typed_read(
+            pot_id,
+            lambda client: client.read(ReadRequest(**fields)),
+            lambda: self._graph.read(GraphReadRequest(pot_id=pot_id, **fields)),
         )
 
 
@@ -249,13 +288,9 @@ class ManagedExplorerSource:
         return _value(await self.engine_client(pot_id).read(ReadRequest(**fields)))
 
 
-def _counts(graph: Any, pot_id: str) -> dict[str, int]:
-    try:
-        dp = graph.data_plane_status(pot_id)
-    except Exception:  # noqa: BLE001
-        return {}
+def _counts(status: Any) -> dict[str, int]:
     out: dict[str, int] = {}
-    for key, value in dict(getattr(dp, "counts", {}) or {}).items():
+    for key, value in dict(getattr(status, "counts", {}) or {}).items():
         try:
             out[str(key)] = int(value)
         except (TypeError, ValueError):

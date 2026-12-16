@@ -1,8 +1,7 @@
 """Scenario YAML loader and schema.
 
 Scenarios live under ``use_cases/<USE_CASE>/scenarios/*.yaml`` and conform
-to the schema documented in ``benchmarks/README.md`` and the bench plan
-(``docs/context-graph/bench-plan.md``).
+to the schema documented in ``benchmarks/README.md``.
 
 The schema is intentionally strict — an invalid scenario fails at load
 time so authors get the error before a benchmark run begins. Every new
