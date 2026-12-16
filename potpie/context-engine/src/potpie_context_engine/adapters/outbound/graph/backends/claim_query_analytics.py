@@ -86,7 +86,6 @@ class ClaimQueryAnalytics:
         rows = self._rows(pot_id)
         return {
             "status": "ok" if rows else "empty",
-            "open_conflicts": 0,
             "claim_count": len(rows),
         }
 

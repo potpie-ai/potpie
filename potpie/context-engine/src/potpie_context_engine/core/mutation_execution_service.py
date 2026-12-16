@@ -359,6 +359,10 @@ def commit_mutation(
             reconciliation_config=self.reconciliation_config,
         )
         if result is None:
+            if landed := _landed_execution(
+                self, record, verify, defer_verification, verify_receipt
+            ):
+                return landed
             conflict = _version_conflict(
                 record.expected_subgraph_versions, apply_versions
             )
@@ -397,6 +401,10 @@ def commit_mutation(
             plan_id,
             execution_mutation_id,
         )
+        if landed := _landed_execution(
+            self, record, verify, defer_verification, verify_receipt
+        ):
+            return landed
         detail = "backend_exception: backend mutation failed unexpectedly"
         errored = replace(
             record,
@@ -427,6 +435,10 @@ def commit_mutation(
         )
 
     if not result.ok:
+        if landed := _landed_execution(
+            self, record, verify, defer_verification, verify_receipt
+        ):
+            return landed
         errored = replace(
             record,
             status=GraphMutationPlanStatus.error.value,
@@ -490,6 +502,34 @@ def _answer_unless_absent(
     if lookup.state != MutationExecutionState.absent.value:
         return _fail_unsafe_recovery(self, record, lookup=lookup)
     return None
+
+
+def _landed_execution(
+    self: MutationWorkflow,
+    record: GraphMutationPlanRecord,
+    verify: bool,
+    defer_verification: bool,
+    verify_receipt: Callable[..., GraphIngestionVerificationResult],
+) -> GraphMutationCommitResult | None:
+    """Finish a committing plan whose receipt is already in the graph.
+
+    A failure seen after reservation (an error raised after the write landed,
+    or a stale worker landing it during takeover) must not be recorded over
+    a completed execution.
+    """
+    if record.status != GraphMutationPlanStatus.committing.value:
+        return None
+    lookup = _lookup_mutation_execution(self.backend, record)
+    if lookup.state != MutationExecutionState.completed.value:
+        return None
+    return _complete_execution(
+        self,
+        record,
+        result=lookup.result,
+        verify=verify,
+        defer_verification=defer_verification,
+        verify_receipt=verify_receipt,
+    )
 
 
 def _complete_execution(

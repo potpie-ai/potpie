@@ -39,7 +39,8 @@ _FORBIDDEN_TOP_LEVEL = (
     "hatchet_sdk",
     "opentelemetry",
     "sentry_sdk",
-    "sentence_transformers",
+    "fastembed",
+    "onnxruntime",
 )
 
 _IMPORT_SNIPPET = """
