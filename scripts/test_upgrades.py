@@ -275,6 +275,14 @@ def replace_running_daemon(old: Path, new: Path, case: Upgrade) -> None:
     after the person ends that process the next command must work.
     """
     old_pid = _recorded_pid(case.home)
+    # Without a live old daemon, a fresh one would read as a replacement.
+    case.check(
+        "old: daemon still running",
+        old_pid is not None and _alive(old_pid),
+        f"(recorded pid {old_pid})",
+    )
+    if old_pid is None or not _alive(old_pid):
+        return
     first = case.run_quietly(
         new, "new: first command", "search", "Upgrade marker", stdin=""
     )
