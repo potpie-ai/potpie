@@ -102,8 +102,13 @@ def payload_identity_matches(
     """Whether a reader item's payload is the record ``identity`` names."""
     return record_identity_matches(
         identity,
+        # Timeline items name their Activity in activity_key; for PERFORMED and
+        # AUTHORED edges subject_key is the actor, not the record.
         canonical_key=(
-            payload.get("subject_key") or payload.get("entity_key") or candidate_key
+            payload.get("activity_key")
+            or payload.get("subject_key")
+            or payload.get("entity_key")
+            or candidate_key
         ),
         explicit_identity=(
             payload.get("source_ref"),

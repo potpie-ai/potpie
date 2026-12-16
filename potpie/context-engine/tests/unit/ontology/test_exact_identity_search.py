@@ -367,24 +367,39 @@ def test_ticket_in_prose_ranks_its_record_first_without_dropping_others() -> Non
     "query",
     ["parser ENG-123 decoding error", "UTF-8 decoding error for ENG-123"],
 )
-def test_ticket_in_prose_survives_a_one_item_limit(query: str) -> None:
+@pytest.mark.parametrize("ticket_predicate", ["TOUCHED", "PERFORMED"])
+def test_ticket_in_prose_survives_a_one_item_limit(
+    query: str, ticket_predicate: str
+) -> None:
     # The PR outranks the ticket on evidence strength, so the ticket only
-    # survives if it is promoted before the reader cuts to max_items.
+    # survives if it is promoted before the reader cuts to max_items. On a
+    # PERFORMED edge the actor is the subject and the ticket is the object.
+    ticket = "activity:linear:eng-123"
     store = InMemoryClaimQueryStore()
-    for key, strength in (
-        ("activity:github:pr:7", "deterministic"),
-        ("activity:linear:eng-123", "stated"),
-    ):
-        store.add(
-            ClaimRow(
-                pot_id="p1",
-                predicate="TOUCHED",
-                subject_key=key,
-                object_key="repo:github.com/potpie-ai/potpie",
-                fact=query,
-                evidence_strength=strength,
-            )
+    store.add(
+        ClaimRow(
+            pot_id="p1",
+            predicate="TOUCHED",
+            subject_key="activity:github:pr:7",
+            object_key="repo:github.com/potpie-ai/potpie",
+            fact=query,
+            evidence_strength="deterministic",
         )
+    )
+    store.add(
+        ClaimRow(
+            pot_id="p1",
+            predicate=ticket_predicate,
+            subject_key=ticket if ticket_predicate == "TOUCHED" else "person:alice",
+            object_key=(
+                "repo:github.com/potpie-ai/potpie"
+                if ticket_predicate == "TOUCHED"
+                else ticket
+            ),
+            fact=query,
+            evidence_strength="stated",
+        )
+    )
 
     env = ReadOrchestrator(claim_query=store).resolve(
         pot_id="p1",
