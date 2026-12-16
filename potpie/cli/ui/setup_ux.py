@@ -353,7 +353,7 @@ def _visible_in_preview(step: Any) -> bool:
 
 def _first_hard_failed_step(report: Any) -> str | None:
     for step in report.steps:
-        if step.hard and step.state == "failed":
+        if step.hard and not step.ok:
             return step.step
     return None
 
@@ -589,9 +589,13 @@ def _ask_agents(agents: list[str]) -> list[str]:
     ``unsafe_ask`` raises ``KeyboardInterrupt`` instead of returning ``None``,
     so the caller decides what Ctrl-C means.
     """
+    import sys
+
     import questionary
+    from prompt_toolkit.output import create_output
 
     from potpie.cli.ui.brand import LOGO_COLOR
+    from potpie.cli.ui.setup_wizard_ui import _setup_console_uses_stderr
 
     style = questionary.Style(
         [
@@ -614,6 +618,10 @@ def _ask_agents(agents: list[str]) -> list[str]:
         style=style,
         # The next line names the agents that got skills; no "done (N selections)".
         erase_when_done=True,
+        # Same stream as the rest of setup, so `potpie setup > log` still shows it.
+        output=create_output(
+            stdout=sys.stderr if _setup_console_uses_stderr() else sys.stdout
+        ),
     ).unsafe_ask()
 
 
@@ -646,7 +654,9 @@ def _maybe_prompt_agent_skills(*, setup_agent: str) -> list[str]:
     )
     if not agents:
         print_plain_line(
-            "! No coding agent will use Potpie yet. Add one later: "
+            # Ticking nothing leaves skills from an earlier run in place.
+            ("Skipped installing skills." if detected else "No coding agent found.")
+            + " Add skills later: "
             "potpie skills install --agent <claude|codex|cursor|opencode>",
             as_json=False,
             markup=False,
@@ -683,6 +693,11 @@ def _maybe_prompt_github() -> None:
             duration_ms=elapsed_ms(started_ms),
         )
         if not confirmed:
+            print_plain_line(
+                "GitHub skipped. Connect later: potpie github login",
+                as_json=False,
+                markup=False,
+            )
             return
         print_plain_line("Ctrl+C skips GitHub.", as_json=False, markup=False)
         with onboarding_entrypoint("post_setup_github_prompt"):
@@ -691,6 +706,9 @@ def _maybe_prompt_github() -> None:
         if not _skippable(exc):
             raise
         capture_github_prompt_outcome("aborted", duration_ms=elapsed_ms(started_ms))
+        # Ctrl-C can land after the login saved credentials; say so, not "skipped".
+        if _github_already_authenticated():
+            return
         print_plain_line(
             "GitHub skipped. Connect later: potpie github login",
             as_json=False,

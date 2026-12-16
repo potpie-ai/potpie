@@ -168,9 +168,12 @@ def test_live_setup_prints_outcomes_not_internal_steps(
         assert internal not in err
 
 
+# A hard not_implemented step degrades setup too, so it must not print success.
+@pytest.mark.parametrize("state", [FAILED, NOT_IMPLEMENTED])
 def test_live_setup_names_the_failed_hard_step(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
+    state: str,
 ) -> None:
     monkeypatch.setattr(setup_ux, "capture_wizard_event", lambda *_a, **_k: None)
 
@@ -179,7 +182,7 @@ def test_live_setup_names_the_failed_hard_step(
             return SetupReport(
                 plan=plan,
                 steps=(
-                    StepResult("backend.provision", FAILED, "glibc too old", hard=True),
+                    StepResult("backend.provision", state, "glibc too old", hard=True),
                 ),
             )
 

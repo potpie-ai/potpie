@@ -323,6 +323,7 @@ def test_installed_agents_finds_agents_by_config_dir_or_executable(
 
 def test_agent_picker_offers_only_installed_agents(
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(setup_ux, "installed_agents", lambda: ["cursor", "codex"])
     offered: list[list[str]] = []
@@ -333,6 +334,8 @@ def test_agent_picker_offers_only_installed_agents(
     setup_ux._maybe_prompt_agent_skills(setup_agent="claude")
 
     assert offered == [["cursor", "codex"]]
+    # Ticking nothing skips the install; it does not remove earlier skills.
+    assert "Skipped installing skills" in capsys.readouterr().out
 
 
 def test_agent_picker_is_skipped_when_no_agent_is_installed(
@@ -348,7 +351,7 @@ def test_agent_picker_is_skipped_when_no_agent_is_installed(
 
     setup_ux._maybe_prompt_agent_skills(setup_agent="claude")
 
-    assert "No coding agent will use Potpie yet" in capsys.readouterr().out
+    assert "No coding agent found" in capsys.readouterr().out
 
 
 class _Embeddings:

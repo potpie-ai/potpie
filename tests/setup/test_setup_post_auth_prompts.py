@@ -73,6 +73,24 @@ def test_ctrl_c_during_github_login_skips_github_and_finishes_setup(
     )
 
 
+def test_declining_github_says_how_to_connect_later(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(setup_ux, "is_interactive_tty", lambda: True)
+    _common.set_store(InMemoryCredentialStore())
+    monkeypatch.setattr("typer.confirm", lambda *_a, **_k: False)
+    monkeypatch.setattr(
+        "potpie.cli.auth.github_commands.github_login_impl",
+        lambda: pytest.fail("declined GitHub must not start a login"),
+    )
+    monkeypatch.setattr(setup_ux, "_print_setup_finished", lambda **_k: None)
+
+    setup_ux.maybe_prompt_github_login(repo=None)
+
+    assert "Connect later: potpie github login" in capsys.readouterr().out
+
+
 def test_maybe_prompt_github_login_skips_when_already_authenticated(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
