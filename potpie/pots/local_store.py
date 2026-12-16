@@ -191,8 +191,6 @@ class LocalPotStore:
         """Whether ``key`` was stored, even as null; ``KeyError`` as for set."""
         with local_json_transaction(self._path, default_factory=_empty_state) as state:
             row = self._live_row(state, pot_id)
-            if not row.get("settings"):
-                return False
             settings = self._settings_of(row)
             if key not in settings:
                 return False

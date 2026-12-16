@@ -129,6 +129,24 @@ def test_the_catalog_reads_older_key_names_and_computes_defaults(
     assert resolve("embedder", {"embedding_backend": "SBERT"}).value == "sbert"
     with pytest.raises(SettingError, match="embedder must be one of"):
         resolve("embedder", {"embedder": "bogus"})
+    # The repair names the older key that holds the bad value.
+    with pytest.raises(SettingError) as exc:
+        resolve("embedder", {"embedding_backend": "bogus"})
+    assert exc.value.recommended_next_action == (
+        "potpie config unset embedding_backend"
+    )
+
+    # The legacy backend variable sits between the current one and config.json.
+    saved = {"backend": "ladybug"}
+    legacy_env = SettingsResolver(
+        config=saved, environ={"GRAPH_DB_BACKEND": "embedded"}
+    ).resolve("backend")
+    assert (legacy_env.value, legacy_env.source) == ("embedded", "env")
+    both_env = {"CONTEXT_ENGINE_BACKEND": "ladybug", "GRAPH_DB_BACKEND": "x"}
+    assert (
+        SettingsResolver(config=saved, environ=both_env).resolve("backend").value
+        == "ladybug"
+    )
 
     assert resolve("embedder", {}).to_dict() == {
         "key": "embedder",
@@ -272,6 +290,9 @@ def test_older_key_names_follow_their_settings_rules(
     assert (
         "embedder must be one of" in _cli("set", "embedder", "bogus", code=1)["message"]
     )
+    # A refused value is quoted without a credential typed into it.
+    refused = _cli("set", "embedder", "https://bob:hunter2@example.com", code=1)
+    assert "hunter2" not in refused["message"]
     assert _cli("set", "embedding_backend", "auto")["value"] == "auto"
     assert LocalConfigService(home=home).get("embedding_backend") == "auto"
 
@@ -290,6 +311,18 @@ def test_pot_unset_removes_a_null_value_and_archived_pots_refuse_writes(
         json.loads((home / "pots.json").read_text())["pots"][pot_id]["settings"] == {}
     )
     assert store.unset_pot_setting(pot_id=pot_id, key="demo.mode") is False
+
+    # Settings that are not an object are refused, not read as empty.
+    from potpie.config.local_state import LocalStateUnreadableError
+
+    for malformed in ([], False, 0, ""):
+        state = json.loads((home / "pots.json").read_text())
+        state["pots"][pot_id]["settings"] = malformed
+        (home / "pots.json").write_text(json.dumps(state))
+        with pytest.raises(LocalStateUnreadableError):
+            store.unset_pot_setting(pot_id=pot_id, key="demo.mode")
+    state["pots"][pot_id]["settings"] = {}
+    (home / "pots.json").write_text(json.dumps(state))
 
     # The store checks liveness under its own lock, so a write that passed
     # the service's check just before an archive still stops.
