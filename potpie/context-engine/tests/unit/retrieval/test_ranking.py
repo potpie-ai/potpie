@@ -441,3 +441,25 @@ def test_naive_now_is_treated_as_utc() -> None:
         TaskContext(pot_id="pot-1", now=_NOW.replace(tzinfo=None)),
     )
     assert abs(ranked[0].breakdown["recency"] - 0.5) < 1e-9
+
+
+def test_unscored_neighbour_never_scores_below_zero_similarity() -> None:
+    ranked = RankingService().rank(
+        [
+            _make_candidate(key="neighbour"),
+            _make_candidate(key="opposite", semantic_similarity=-0.2),
+        ],
+        _ctx(query="retry budget"),
+    )
+    assert all(r.breakdown["semantic_similarity"] >= 0.0 for r in ranked)
+
+
+def test_candidate_from_edge_record_forwards_confidence_and_invalid_at() -> None:
+    ended = _NOW - timedelta(days=1)
+    cand = candidate_from_edge_record(
+        candidate_key="x",
+        edge_properties={"evidence_strength": "stated"},
+        confidence=0.4,
+        invalid_at=ended,
+    )
+    assert (cand.confidence, cand.invalid_at) == (0.4, ended)

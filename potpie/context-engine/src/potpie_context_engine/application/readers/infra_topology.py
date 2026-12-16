@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
 from potpie_context_engine.application.readers._common import (
+    claim_ended_at,
     EXCLUDE_KNOWLEDGE_SUBGRAPH,
     ReadRequest,
     ReadResponse,
@@ -126,7 +127,7 @@ class InfraTopologyReader:
                     payload=_payload_from_row(row, entity_details=endpoint_details),
                     strength=row.evidence_strength,
                     valid_at=row.valid_at,
-                    invalid_at=row.invalid_at,
+                    invalid_at=claim_ended_at(row),
                     confidence=row.confidence,
                     scope_overlap=overlap,
                     corroboration_count=claim_corroboration(row),

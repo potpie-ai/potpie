@@ -28,6 +28,7 @@ from potpie_context_engine.application.readers import (
 )
 from potpie_context_engine.application.readers._common import (
     ReadRequest,
+    claim_corroboration,
     claim_semantic_similarity,
     dedupe_claim_rows,
     row_matches_query,
@@ -1986,3 +1987,73 @@ def test_infra_topology_depth_disclosure_reader_bound_is_the_view_contracts_boun
         2,
         response.meta["effective_depth"],
     )
+
+
+def test_claim_corroboration_counts_one_document_once() -> None:
+    row = replace(
+        _row(predicate="SECTION_OF", subject_key="section:a", object_key="doc:a"),
+        source_ref=None,
+        source_refs=(
+            "potpie://res/runbook/intro/0000",
+            "potpie://res/runbook/intro/0001 ",
+            "potpie://res/runbook/setup/0000",
+            "pr:7",
+            " pr:7",
+        ),
+    )
+    assert claim_corroboration(row) == 2
+
+
+def test_decisions_reader_ranks_an_expired_claim_below_a_current_one() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        replace(
+            _row(
+                predicate="DECIDED",
+                subject_key="decision:a-expired",
+                object_key="service:ledger",
+                evidence_strength="deterministic",
+            ),
+            valid_until=_NOW - timedelta(hours=1),
+        )
+    )
+    store.add(
+        _row(
+            predicate="DECIDED",
+            subject_key="decision:b-current",
+            object_key="service:ledger",
+            evidence_strength="stated",
+        )
+    )
+    reader = DecisionsReader(claim_query=store, ranker=RankingService())
+    response = reader.read(
+        ReadRequest(
+            pot_id="pot-1",
+            scope={"service": "ledger"},
+            include_invalidated=True,
+            max_items=10,
+        )
+    )
+    keys = [r.candidate.payload["subject_key"] for r in response.items]
+    assert keys == ["decision:b-current", "decision:a-expired"]
+
+
+def test_timeline_reader_ranks_a_doubtful_activity_below_a_confident_one() -> None:
+    store = InMemoryClaimQueryStore()
+    for pr, confidence in ((1, 0.1), (2, None)):
+        store.add(
+            replace(
+                _row(
+                    predicate="MENTIONS",
+                    subject_key=f"activity:github:pr:{pr}",
+                    object_key="service:users-svc",
+                    valid_at=_NOW - timedelta(hours=2),
+                ),
+                confidence=confidence,
+            )
+        )
+    reader = TimelineReader(claim_query=store, ranker=RankingService())
+    response = reader.read(
+        ReadRequest(pot_id="pot-1", scope={"services": ["users-svc"]}, max_items=10)
+    )
+    assert response.items[0].candidate.candidate_key.endswith("pr:2")

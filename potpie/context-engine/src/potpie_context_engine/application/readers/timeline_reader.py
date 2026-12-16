@@ -24,6 +24,7 @@ from potpie_context_engine.core.repository_identity import (
     github_scope_name,
 )
 from potpie_context_engine.application.readers._common import (
+    claim_ended_at,
     EXCLUDE_KNOWLEDGE_SUBGRAPH,
     ReadRequest,
     ReadResponse,
@@ -98,6 +99,8 @@ class TimelineReader:
                     scope_overlap=overlap,
                     corroboration_count=claim_corroboration(row),
                     semantic_similarity=claim_semantic_similarity(row),
+                    invalid_at=claim_ended_at(row),
+                    confidence=row.confidence,
                 )
             )
 
@@ -528,7 +531,9 @@ def _dedupe_activity_rows(
 def _representative_activity_row(
     rows: list[ClaimRow], *, anchors: set[str]
 ) -> ClaimRow:
-    def sort_key(row: ClaimRow) -> tuple[int, int, float, float]:
+    def sort_key(row: ClaimRow) -> tuple[int, int, int, float, float]:
+        # A current row represents the activity before a superseded one.
+        live = 1 if claim_ended_at(row) is None else 0
         predicate = row.predicate.upper()
         direct_anchor = 1 if (not anchors or row_in_anchor_set(row, anchors)) else 0
         predicate_priority = {
@@ -540,7 +545,7 @@ def _representative_activity_row(
         similarity = claim_semantic_similarity(row) or 0.0
         event_time = _event_datetime(row)
         event_ts = event_time.timestamp() if event_time else 0.0
-        return (direct_anchor, predicate_priority, similarity, event_ts)
+        return (live, direct_anchor, predicate_priority, similarity, event_ts)
 
     representative = max(rows, key=sort_key)
     if len(rows) <= 1:

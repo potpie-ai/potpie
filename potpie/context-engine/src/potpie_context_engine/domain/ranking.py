@@ -53,11 +53,10 @@ _DEFAULT_WEIGHTS: Mapping[str, float] = {
 # scope and answering a phrase are different tasks: the first wants the best
 # claims about a thing, the second wants the claims that answer *this*, and
 # only relevance can tell those apart. Under the default weights relevance is
-# 1.3 of 5.9 ≈ 22% of the score, so the gap between an exact hit and an
-# unrelated row shrinks by ~4x on its way through ``_combine`` — measured on
-# the resource corpus, a 0.34-vs-0.00 similarity gap arrives as 0.07 of final
-# score, which recency and strength then overturn. Relevance leads here and the
-# task-independent factors (recency, corroboration) step back to tie-breakers.
+# 1.3 of 4.9 ≈ 27% of the score, so the gap between an exact hit and an
+# unrelated row shrinks by ~4x on its way through ``_combine``, small enough
+# for strength and scope to overturn. Relevance leads here and the
+# task-independent factor, corroboration, steps back to a tie-breaker.
 #
 # Still a weighted mean over the same factors, so R3's rule holds: no single
 # weak signal can veto a candidate, it can only re-rank it.
@@ -87,9 +86,10 @@ _STRENGTH_TO_SCORE: dict[str, float] = {
 
 _DEFAULT_RECENCY_HALF_LIFE = timedelta(days=30)
 
-# The share of a claim's strength that age can take away. Below 1 - 0.8, the
-# largest ratio between adjacent strength tiers (attested / deterministic), so
-# the oldest claim of a tier still outscores the newest of the tier beneath.
+# The share of a claim's strength that age cannot take away. Age removes at
+# most 1 - 0.85 = 15%, less than the 20% between the closest adjacent strength
+# tiers (attested / deterministic), so the oldest claim of a tier still
+# outscores the newest of the tier beneath.
 _RECENCY_STRENGTH_FLOOR = 0.85
 
 # A claim that has been invalidated (shown because the caller asked for
@@ -194,7 +194,7 @@ class RankingService:
         # They get the weakest measured score, so they never outrank a weak
         # match, capped at the 0.5 midpoint so a pool of strong matches does
         # not lend them a strong score either.
-        unscored_similarity = min(min(measured), 0.5) if measured else 0.5
+        unscored_similarity = max(0.0, min(min(measured), 0.5)) if measured else 0.5
         ranked: list[RankedItem] = []
         for cand in pool:
             breakdown = self._score_one(
@@ -366,6 +366,8 @@ def candidate_from_edge_record(
     semantic_similarity: float | None = None,
     coverage_status: str | None = None,
     corroboration_count: int | None = None,
+    confidence: float | None = None,
+    invalid_at: datetime | None = None,
 ) -> Candidate:
     """Translate one Position-B edge property bag into a :class:`Candidate`.
 
@@ -398,6 +400,8 @@ def candidate_from_edge_record(
         scope_overlap=scope_overlap,
         semantic_similarity=semantic_similarity,
         coverage_status=coverage_status,
+        confidence=confidence,
+        invalid_at=invalid_at,
     )
 
 
