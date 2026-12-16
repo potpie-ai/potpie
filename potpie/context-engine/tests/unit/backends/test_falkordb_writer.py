@@ -13,7 +13,7 @@ import json
 import os
 import subprocess
 import sys
-import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -873,20 +873,31 @@ def test_unclean_shutdown_without_an_aof_refuses_to_serve(
 
 
 def test_a_clean_exit_still_removing_its_settings_file_serves_normally(
-    tmp_path,
+    tmp_path, monkeypatch
 ) -> None:
     # A clean exit stops the server and removes the settings file only after
     # it: an older daemon does this at interpreter exit, after releasing the
     # daemon lock, so the next start can look in between and must wait.
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
     path = _lite_db(tmp_path)
     _write_settings(path, pid=_dead_pid())
-    exiting = threading.Timer(0.3, os.remove, args=(path + ".settings",))
-    exiting.start()
-    try:
-        _refuse_untrustworthy_state(path)  # must not raise
-    finally:
-        exiting.cancel()
-        exiting.join()
+    waits: list[bool] = []
+
+    def _exit_finishes(_seconds: float) -> None:
+        # Only once the check has seen the stale file and waits on it.
+        waits.append(_died_without_saving(path))
+        os.remove(path + ".settings")
+
+    monkeypatch.setattr(
+        falkordb_writer,
+        "time",
+        SimpleNamespace(monotonic=time.monotonic, sleep=_exit_finishes),
+    )
+
+    _refuse_untrustworthy_state(path)  # must not raise
+
+    assert waits == [True]
 
 
 def test_unclean_shutdown_with_a_complete_aof_serves_normally(tmp_path) -> None:
