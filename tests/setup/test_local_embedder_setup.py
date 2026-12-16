@@ -213,6 +213,38 @@ def test_onnx_cuda_fallback_names_the_reason(
     assert reason in caplog.text
 
 
+def test_concurrent_first_loads_build_one_model_and_keep_logging_on(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import threading
+    import time
+
+    calls = _fake_fastembed(monkeypatch, providers=["CPUExecutionProvider"])
+    fastembed = sys.modules["fastembed"]
+    real = fastembed.TextEmbedding
+    builds: list[int] = []
+
+    class _SlowTextEmbedding(real):
+        def __init__(self, model_name: str, **kwargs: object) -> None:
+            builds.append(1)
+            time.sleep(0.05)
+            super().__init__(model_name, **kwargs)
+
+    monkeypatch.setattr(fastembed, "TextEmbedding", _SlowTextEmbedding)
+    embedder = OnnxEmbedder(device="cpu")
+    threads = [threading.Thread(target=embedder.embed, args=("x",)) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert builds == [1]
+    assert calls["texts"] == ["x"]
+    with caplog.at_level(logging.WARNING, logger="potpie.unrelated"):
+        logging.getLogger("potpie.unrelated").warning("still heard")
+    assert "still heard" in caplog.text
+
+
 def test_embedding_device_comes_from_env_then_config(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -240,8 +272,9 @@ def test_quiet_model_loading_suppresses_loader_noise(
             records.append(record)
 
     handler = _ListHandler()
+    # Like huggingface_hub's own loggers: no level of their own, so they inherit.
     old_level = noisy_logger.level
-    noisy_logger.setLevel(logging.INFO)
+    noisy_logger.setLevel(logging.NOTSET)
     noisy_logger.addHandler(handler)
     try:
         with local_embedder._quiet_model_loading():
@@ -417,6 +450,24 @@ def test_setup_defaults_to_auto_embeddings(
 
     assert _setup_embeddings_choice(None) == "auto"
     assert _setup_embeddings_choice("sbert") == "sentence-transformers"
+
+
+def test_setup_fails_an_unsupported_model_and_names_a_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("fastembed")
+    orchestrator = _setup_orchestrator_with_embedder(None)
+
+    step = orchestrator._embedding_model(  # noqa: SLF001
+        SetupPlan(
+            embeddings="sentence-transformers", embedding_model="acme/internal-encoder"
+        )
+    )
+
+    assert step.state == FAILED
+    assert "acme/internal-encoder" in step.detail
+    assert "semantic search is off" in step.detail
+    assert "--embedding-model all-MiniLM-L6-v2" in step.detail
 
 
 def test_setup_embedding_model_metadata_preserves_resolved_model() -> None:

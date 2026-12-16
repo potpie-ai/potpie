@@ -31,6 +31,10 @@ from potpie_context_engine.domain.embedding_modes import (
     SEMANTIC_EMBEDDINGS_INSTALL_HINT,
     normalize_embedding_mode,
 )
+from potpie_context_engine.adapters.outbound.intelligence.local_embedder import (
+    DEFAULT_EMBEDDING_MODEL,
+    unsupported_embedding_model,
+)
 from potpie_context_engine.domain.git_probe import current_git_remote
 from potpie_context_engine.core.repository_identity import repo_identity_key
 from potpie_context_engine.core.lifecycle import (
@@ -313,6 +317,25 @@ class DefaultSetupOrchestrator:
         embedder = getattr(self.backend, "embedder", None)
         prepare = getattr(embedder, "prepare", None)
         if embedder is None or not callable(prepare):
+            if (
+                embedder is None
+                and mode in SEMANTIC_EMBEDDER_ALIASES
+                and unsupported_embedding_model(plan.embedding_model)
+            ):
+                # The runtime turned semantic search off rather than switch
+                # encoders under stored vectors; say why, and what works.
+                return StepResult(
+                    "embeddings.model",
+                    FAILED,
+                    f"{plan.embedding_model} is not a model fastembed supports, so "
+                    "semantic search is off; use a supported model such as "
+                    f"`potpie setup --embedding-model {DEFAULT_EMBEDDING_MODEL}`",
+                    metadata={
+                        "mode": plan.embeddings,
+                        "model": plan.embedding_model,
+                        "unsupported_model": True,
+                    },
+                )
             if mode in SEMANTIC_EMBEDDER_ALIASES and (
                 getattr(embedder, "name", None) == "local-hashing-v1"
             ):

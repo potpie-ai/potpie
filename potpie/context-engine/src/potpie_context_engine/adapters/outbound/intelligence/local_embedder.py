@@ -35,6 +35,7 @@ import logging
 import math
 import os
 import re
+import threading
 import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -67,6 +68,9 @@ _KNOWN_MODEL_DIMS = {
 #: Hub organisation of the models Potpie names without one, such as the default.
 _DEFAULT_MODEL_ORG = "sentence-transformers"
 _CUDA_PROVIDER = "CUDAExecutionProvider"
+_MODEL_LOAD_LOCK = threading.Lock()
+#: Loggers that print download chatter while a model loads.
+_LOADER_LOGGERS = ("huggingface_hub",)
 logger = logging.getLogger(__name__)
 
 
@@ -176,7 +180,13 @@ class OnnxEmbedder:
         ]
 
     def _get_model(self) -> Any:
-        if self._model is None:
+        if self._model is not None:
+            return self._model
+        # One load at a time: the daemon embeds from several threads, and two
+        # first loads would each build the model and race on the quiet block.
+        with _MODEL_LOAD_LOCK:
+            if self._model is not None:
+                return self._model
             with _quiet_model_loading():
                 try:
                     from fastembed import TextEmbedding
@@ -206,7 +216,7 @@ class OnnxEmbedder:
                     ),
                     None,
                 )
-            # After the quiet block, which disables logging while it runs.
+            # After the quiet block, which silences Hugging Face's logger.
             if self._fallback_reason:
                 logger.warning(
                     "embedding model runs on the CPU: %s", self._fallback_reason
@@ -271,10 +281,14 @@ def _quiet_model_loading() -> Iterator[None]:
     """Let Potpie's setup UI own progress instead of nested third-party bars."""
     previous_hf_progress = os.environ.get("HF_HUB_DISABLE_PROGRESS_BARS")
     previous_tokenizers_parallelism = os.environ.get("TOKENIZERS_PARALLELISM")
-    previous_logging_disable = logging.root.manager.disable
+    # Only the loader's own loggers: logging.disable would also silence every
+    # other thread's warnings while a model downloads.
+    loader_loggers = [logging.getLogger(name) for name in _LOADER_LOGGERS]
+    previous_levels = [item.level for item in loader_loggers]
     os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-    logging.disable(max(previous_logging_disable, logging.WARNING))
+    for item in loader_loggers:
+        item.setLevel(logging.ERROR)
 
     hf_utils = None
     hf_was_disabled: bool | None = None
@@ -305,7 +319,8 @@ def _quiet_model_loading() -> Iterator[None]:
                     disable_hf()
             yield
     finally:
-        logging.disable(previous_logging_disable)
+        for item, level in zip(loader_loggers, previous_levels):
+            item.setLevel(level)
         if previous_hf_progress is None:
             os.environ.pop("HF_HUB_DISABLE_PROGRESS_BARS", None)
         else:
@@ -430,15 +445,7 @@ def _onnx_embedder() -> EmbedderPort | None:
         device=configured_embedding_device(),
         cache_folder=default_embedding_cache(),
     )
-    if embedder.model_name.strip().lower() in _KNOWN_MODEL_DIMS:
-        return embedder
-    # Only a custom model pays for importing fastembed here; the default stays lazy.
-    from fastembed import TextEmbedding
-
-    supported = {
-        str(model["model"]).lower() for model in TextEmbedding.list_supported_models()
-    }
-    if embedder.fastembed_model.lower() in supported:
+    if not unsupported_embedding_model(embedder.model_name):
         return embedder
     # Not hashing: a different encoder would invalidate every stored vector and
     # be compared against claim vectors from the configured model. Without an
@@ -450,6 +457,24 @@ def _onnx_embedder() -> EmbedderPort | None:
         embedder.model_name,
     )
     return None
+
+
+def unsupported_embedding_model(model_name: str) -> bool:
+    """Whether fastembed is installed and cannot run ``model_name``.
+
+    False without fastembed: then the missing extra is the problem to report.
+    """
+    if (model_name or "").strip().lower() in _KNOWN_MODEL_DIMS:
+        return False
+    if not _fastembed_installed():
+        return False
+    # Only a custom model pays for importing fastembed here; the default stays lazy.
+    from fastembed import TextEmbedding
+
+    supported = {
+        str(model["model"]).lower() for model in TextEmbedding.list_supported_models()
+    }
+    return OnnxEmbedder(model_name=model_name).fastembed_model.lower() not in supported
 
 
 def _fastembed_installed() -> bool:
@@ -497,4 +522,5 @@ __all__ = [
     "configured_embedding_model",
     "default_embedding_cache",
     "embedding_cache_override",
+    "unsupported_embedding_model",
 ]
