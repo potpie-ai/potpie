@@ -36,10 +36,13 @@ from typing import Any, Iterable, Mapping, Sequence
 # membership) belong in the query, not here — see the readers.
 #
 # Recency has no weight of its own: it scales ``strength`` (see
-# ``_RECENCY_STRENGTH_FLOOR``), so age reorders claims of one evidence tier and
-# never lifts a weaker tier over a stronger one. A caller who asks for fresh
-# results (``freshness_preference="fresh"``) gets it back as a factor; see
-# ``_FRESH_RECENCY_WEIGHT``.
+# ``_RECENCY_STRENGTH_FLOOR``). Strength is the evidence tier times the
+# writer's confidence, then age: confidence can move a claim across tiers (a
+# doubtful deterministic claim is weaker evidence than a sure attested one),
+# while age only reorders claims whose discounted strength lies within 15% of
+# each other. At full confidence that keeps every tier above the one beneath.
+# A caller who asks for fresh results (``freshness_preference="fresh"``) gets
+# recency back as a factor; see ``_FRESH_RECENCY_WEIGHT``.
 _DEFAULT_WEIGHTS: Mapping[str, float] = {
     "semantic_similarity": 1.3,
     "strength": 1.2,
@@ -88,8 +91,8 @@ _DEFAULT_RECENCY_HALF_LIFE = timedelta(days=30)
 
 # The share of a claim's strength that age cannot take away. Age removes at
 # most 1 - 0.85 = 15%, less than the 20% between the closest adjacent strength
-# tiers (attested / deterministic), so the oldest claim of a tier still
-# outscores the newest of the tier beneath.
+# tiers (attested / deterministic), so at equal confidence the oldest claim of
+# a tier still outscores the newest of the tier beneath.
 _RECENCY_STRENGTH_FLOOR = 0.85
 
 # A claim that has been invalidated (shown because the caller asked for
