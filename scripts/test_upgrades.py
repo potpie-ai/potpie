@@ -5,7 +5,9 @@ For every final release since 2.0.0, in a fresh home:
 1. install that release, with its dependencies frozen at its release date;
 2. run ``setup``, record a learning, and leave a graph plan proposed but not
    committed, as a user mid-task would;
-3. stop that release's daemon and start the new one, which upgrades the home;
+3. stop that release's daemon and start the new one, which upgrades the home,
+   or, with ``--old-daemon-running``, leave it running for the new release's
+   first command to replace, as an in-place upgrade does;
 4. check the new release reads the old learning, writes a new one, and stamps
    the home with its format. The plan is not committed: a plan an older release
    proposed may be refused, and proposing it again is the expected recovery.
@@ -14,7 +16,7 @@ Usage::
 
     python -I scripts/test_upgrades.py --new <python of a venv with the new
         potpie> --work <dir> [--backend falkordb|embedded|ladybug]
-        [--from 2.0.1 ...]
+        [--from 2.0.1 ...] [--old-daemon-running]
 
 A release's venv is reused when ``<work>/venvs/<version>`` already exists.
 Exits non-zero when any step of any upgrade fails.
@@ -27,8 +29,10 @@ import datetime as dt
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -91,9 +95,17 @@ def install(version: str, frozen_at: str, venvs: Path, backend: str | None) -> P
 
 
 class Upgrade:
-    def __init__(self, label: str, work: Path, backend: str | None) -> None:
+    def __init__(
+        self,
+        label: str,
+        work: Path,
+        backend: str | None,
+        *,
+        old_daemon_running: bool = False,
+    ) -> None:
         self.label = label
-        root = work / "homes" / label
+        self.old_daemon_running = old_daemon_running
+        root = work / "homes" / (label + ("-running" if old_daemon_running else ""))
         shutil.rmtree(root, ignore_errors=True)
         self.repo = root / "repo"
         self.home = root / "user" / ".potpie"
@@ -220,11 +232,15 @@ def upgrade(old: Path, new: Path, case: Upgrade) -> list[str]:
             if plan_id := _find(proposed, "plan_id"):
                 break
     case.check("old: plan proposed", plan_id is not None, "(no plan id)")
-    # Not fatal: 2.0.1's stop sometimes times out after the daemon is gone. A
-    # daemon still running makes the new release's start fail below instead.
-    case.run_quietly(old, "old: daemon stop", "daemon", "stop", stdin="")
-
-    case.run(new, "new: daemon start", "daemon", "start")
+    if case.old_daemon_running:
+        # As an in-place upgrade leaves it: the new release's first command
+        # finds the old daemon and has to replace it, or say how.
+        replace_running_daemon(old, new, case)
+    else:
+        # Not fatal: 2.0.1's stop sometimes times out after the daemon is gone.
+        # A daemon still running makes the new release's start fail instead.
+        case.run_quietly(old, "old: daemon stop", "daemon", "stop", stdin="")
+        case.run(new, "new: daemon start", "daemon", "start")
     case.check(
         "new: reads old learning",
         "alpha" in case.search(new, "new: search"),
@@ -249,6 +265,133 @@ def upgrade(old: Path, new: Path, case: Upgrade) -> list[str]:
     case.check("new: home stamped", marker.exists(), "(no format.json)")
     case.run(new, "new: daemon stop", "daemon", "stop")
     return case.failures
+
+
+def replace_running_daemon(old: Path, new: Path, case: Upgrade) -> None:
+    """The new release's first command meets the old release's daemon.
+
+    It replaces a daemon it can stop. One from 2.0.0 it cannot stop: it must
+    say so, name the process, and leave that daemon's records alone, and
+    after the person ends that process the next command must work.
+    """
+    old_pid = _recorded_pid(case.home)
+    # Without a live old daemon, a fresh one would read as a replacement.
+    case.check(
+        "old: daemon still running",
+        old_pid is not None and _alive(old_pid),
+        f"(recorded pid {old_pid})",
+    )
+    if old_pid is None or not _alive(old_pid):
+        return
+    first = case.run_quietly(
+        new, "new: first command", "search", "Upgrade marker", stdin=""
+    )
+    if case.label.startswith("2.0.0"):
+        said = first.stdout + first.stderr
+        named = (
+            first.returncode != 0
+            and "2.0.0" in said
+            and str(old_pid) in said
+            and _recorded_pid(case.home) == old_pid
+        )
+        case.check(
+            "new: names the 2.0.0 daemon",
+            named,
+            f"(exit {first.returncode}: {said.strip()[-300:]})",
+        )
+        # Only the daemon this case started, and only once it was named: a
+        # PID read earlier may belong to another process by now.
+        if not named:
+            return
+        if not _is_old_daemon(old_pid):
+            case.failures.append(f"new: 2.0.0 daemon {old_pid} gone before ending it")
+            return
+        _end_process(old_pid)
+        case.run(new, "new: command after ending it", "search", "Upgrade marker")
+    elif first.returncode:
+        case.failures.append(f"new: first command exited {first.returncode}")
+        print("    " + (first.stdout + first.stderr).strip()[-1500:], flush=True)
+    status = case.json_of(
+        case.run(new, "new: daemon status", "--json", "daemon", "status")
+    )
+    status = status.get("result", status)
+    case.check(
+        "new: old daemon replaced",
+        bool(status.get("ready"))
+        and status.get("pid") != old_pid
+        and not _alive(old_pid),
+        f"(status {status}, old pid {old_pid} alive: {_alive(old_pid)})",
+    )
+
+
+def _recorded_pid(home: Path) -> int | None:
+    try:
+        return int((home / "daemon.pid").read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _alive(pid: int | None) -> bool:
+    if pid is None:
+        return False
+    if os.name == "nt":
+        found = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return str(pid) in found.stdout
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # A zombie of ours would read as alive; the daemon is not our child.
+    return True
+
+
+def _is_old_daemon(pid: int | None) -> bool:
+    """Whether ``pid`` is still a 2.0.0 daemon, by its command line."""
+    if pid is None or not _alive(pid):
+        return False
+    if os.name == "nt":
+        found = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    else:
+        found = subprocess.run(
+            ["ps", "-o", "command=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    return "host.daemon_main" in found.stdout
+
+
+def _end_process(pid: int | None) -> None:
+    """End a process as a person would, then wait for it to go."""
+    if pid is None:
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], check=False)
+    else:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+    deadline = time.monotonic() + 60
+    while _alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.2)
 
 
 def _rows(payload: dict) -> list[dict]:
@@ -327,6 +470,14 @@ def main() -> int:
         nargs="*",
         help="releases to upgrade from (default: all since 2.0.0)",
     )
+    parser.add_argument(
+        "--old-daemon-running",
+        action="store_true",
+        help=(
+            "leave the old release's daemon running, as an in-place upgrade "
+            "does, instead of stopping it first"
+        ),
+    )
     args = parser.parse_args()
     new = args.new.parent / ("potpie.exe" if os.name == "nt" else "potpie")
     releases = published_releases()
@@ -341,7 +492,10 @@ def main() -> int:
         ran += 1
         old = install(version, releases[version], args.work / "venvs", args.backend)
         label = f"{version}-{args.backend or 'default'}"
-        failures = upgrade(old, new, Upgrade(label, args.work, args.backend))
+        case = Upgrade(
+            label, args.work, args.backend, old_daemon_running=args.old_daemon_running
+        )
+        failures = upgrade(old, new, case)
         if failures:
             failed[label] = failures
     for label, failures in failed.items():
