@@ -761,6 +761,8 @@ def _index_status_human(payload: dict[str, Any]) -> str:
         lines.append(f"  replica: {payload['replica']}")
     if payload["detail"]:
         lines.append(f"  ! {payload['detail']}")
+    if payload["stale_documents"]:
+        lines.append(f"  next: {payload['recommended_next_action']}")
     return "\n".join(lines)
 
 

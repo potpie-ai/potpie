@@ -704,8 +704,7 @@ class ResourceFacade:
         if stale:
             notes.append(
                 f"{len(stale)} indexed document(s) were deleted or changed in the "
-                "store since indexing; search skips them until "
-                f"'potpie resource index rebuild --confirm --pot {pot_id}' runs"
+                "store since indexing; search skips them until the index is rebuilt"
             )
         if unchecked is None:
             notes.append("indexed documents could not be checked against the store")

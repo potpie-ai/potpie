@@ -169,6 +169,30 @@ def test_status_of_an_unready_index_names_the_config_key():
     assert "potpie config set resource_index" in payload["recommended_next_action"]
 
 
+@pytest.mark.parametrize("json_mode", [True, False])
+def test_stale_status_names_a_managed_pot_with_its_origin(monkeypatch, json_mode):
+    """A suggested command runs without ``--host``, so it must name the host."""
+    monkeypatch.setattr(resource, "current_origin", lambda: "managed")
+    monkeypatch.setattr(resource, "persisted_origin", lambda: "local")
+    resources = FakeResources(
+        ResourceIndexStatus(
+            profile="sqlite_fts",
+            ready=True,
+            documents=1,
+            stale_documents=1,
+            detail="1 indexed document(s) were deleted or changed",
+        )
+    )
+    app = _app(resources)
+    _common.set_json(json_mode)
+
+    result = runner.invoke(app, ["index", "status"])
+
+    assert result.exit_code == 0, result.stdout
+    assert "--pot managed:pot-1" in result.stdout
+    assert "--pot pot-1" not in result.stdout
+
+
 def test_build_drains_one_bounded_batch_per_call():
     resources = FakeResources()
 
