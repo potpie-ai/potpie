@@ -360,6 +360,41 @@ def test_filtered_slice_loads_every_end_when_the_server_cuts_reads() -> None:
         assert sl.truncated is True
 
 
+def test_filtered_slice_without_the_server_limit_flags_ends_that_did_not_load() -> None:
+    class _OneClaim:
+        def find_claims(self, filter_: ClaimQueryFilter) -> list[ClaimRow]:
+            return [
+                ClaimRow(
+                    pot_id=POT,
+                    predicate="LINKS",
+                    subject_key="a",
+                    object_key="b",
+                    claim_key="a",
+                    environment="prod",
+                )
+            ]
+
+    class _OneRowGraph(_FakeGraph):
+        # The server returns one row per read, and its limit is unreadable.
+        def ro_query(self, cypher, params=None):
+            result = super().ro_query(cypher, params)
+            result.result_set = result.result_set[:1]
+            return result
+
+    insp = FalkorDBInspection(
+        settings=object(), graph=_OneRowGraph(), claim_query=_OneClaim()
+    )
+    insp._server_limit = lambda pot_id: (None, False)
+
+    sl = insp.slice(
+        pot_id=POT,
+        filter_=ClaimQueryFilter(pot_id=POT, environment_in=("prod",), limit=1),
+    )
+
+    assert sl.edges == ()
+    assert sl.truncated is True
+
+
 def test_filtered_slice_keeps_within_the_node_cap() -> None:
     class _DisjointClaims:
         def find_claims(self, filter_: ClaimQueryFilter) -> list[ClaimRow]:
@@ -414,6 +449,8 @@ def test_filtered_slice_limit_counts_only_claims_with_shown_ends() -> None:
     insp = FalkorDBInspection(
         settings=object(), graph=_HidesOne(), claim_query=_HiddenFirst()
     )
+    # The server has no row limit, so an end that did not load is hidden.
+    insp._server_limit = lambda pot_id: (None, True)
 
     sl = insp.slice(
         pot_id=POT,

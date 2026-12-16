@@ -551,8 +551,17 @@ class FalkorDBInspection:
 
         rows = shown(found)
         if len(rows) < probe and len(found) >= probe:
-            rows = shown(self._claim_query.find_claims(replace(filter_, limit=None)))
-        truncated = len(rows) > requested_limit
+            found = self._claim_query.find_claims(replace(filter_, limit=None))
+            rows = shown(found)
+        # Without the server's row limit, an end that did not load may only
+        # have been cut from a short read, so the slice may be incomplete.
+        truncated = len(rows) > requested_limit or (
+            not limit_known
+            and any(
+                row.subject_key not in hydrated or row.object_key not in hydrated
+                for row in found
+            )
+        )
         rows = rows[:requested_limit]
         # Keep each claim with both its ends, within the node cap.
         node_keys: set[str] = set()
