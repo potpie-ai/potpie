@@ -40,9 +40,11 @@ Open your coding agent in the same repository and ask it to use Potpie, for exam
 
 ![Codex running Potpie commands for a repository](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/codex_potpie.png)
 
-To browse the graph, open the graph explorer that the daemon serves:
+To browse the graph, install the `ui` extra and open the graph explorer that the daemon serves:
 
 ```bash
+uv tool install "potpie[ui]"
+potpie daemon restart
 potpie ui
 ```
 

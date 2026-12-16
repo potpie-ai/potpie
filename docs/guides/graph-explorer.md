@@ -7,6 +7,15 @@ sidebar:
 
 ## Open the explorer
 
+The explorer comes with the `ui` extra. If you installed Potpie without it, add it and restart the daemon, which serves the explorer:
+
+```bash
+uv tool install "potpie[ui]"
+potpie daemon restart
+```
+
+`uv tool install` replaces the extras of an existing install, so list every extra you use, such as `"potpie[ui,embeddings]"`. With `pip`, run `python3 -m pip install --user "potpie[ui]"`. Without the extra, `potpie ui` exits with these steps.
+
 From your repository, run:
 
 ```bash

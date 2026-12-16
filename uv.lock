@@ -2272,18 +2272,16 @@ source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
     { name = "click" },
-    { name = "fastapi" },
     { name = "httpx" },
-    { name = "potpie-context-engine", extra = ["http", "local"] },
+    { name = "potpie-context-engine", extra = ["local"] },
     { name = "potpie-parsing" },
     { name = "rich" },
-    { name = "starlette" },
     { name = "typer" },
-    { name = "uvicorn", extra = ["standard"] },
 ]
 
 [package.optional-dependencies]
 all = [
+    { name = "fastapi" },
     { name = "keyring" },
     { name = "pillow" },
     { name = "potpie-context-engine", extra = ["all"], marker = "(extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-all') or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-embeddings') or (extra == 'extra-21-potpie-context-engine-all' and extra != 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-all') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-embeddings') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra != 'extra-6-potpie-embeddings-gpu') or (extra != 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all') or (extra != 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings') or (extra != 'extra-21-potpie-context-engine-embeddings-gpu' and extra != 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
@@ -2293,6 +2291,8 @@ all = [
     { name = "pydantic-settings" },
     { name = "pyjwt" },
     { name = "sentry-sdk" },
+    { name = "starlette" },
+    { name = "uvicorn" },
 ]
 auth = [
     { name = "keyring" },
@@ -2319,7 +2319,10 @@ telemetry = [
     { name = "sentry-sdk" },
 ]
 ui = [
+    { name = "fastapi" },
     { name = "pillow" },
+    { name = "starlette" },
+    { name = "uvicorn" },
 ]
 
 [package.dev-dependencies]
@@ -2340,7 +2343,7 @@ dev = [
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.14.3" },
     { name = "click", specifier = ">=8.1.8" },
-    { name = "fastapi", specifier = ">=0.115.0" },
+    { name = "fastapi", marker = "extra == 'ui'", specifier = ">=0.115.0" },
     { name = "httpx", specifier = ">=0.28.0" },
     { name = "keyring", marker = "extra == 'auth'", specifier = ">=25.0.0" },
     { name = "pillow", marker = "extra == 'ui'", specifier = ">=12.3.0" },
@@ -2350,7 +2353,7 @@ requires-dist = [
     { name = "potpie-context-engine", extras = ["embeddings-gpu"], marker = "extra == 'embeddings-gpu'", editable = "potpie/context-engine" },
     { name = "potpie-context-engine", extras = ["github", "reconciliation-agent"], marker = "extra == 'ingest'", editable = "potpie/context-engine" },
     { name = "potpie-context-engine", extras = ["http"], marker = "extra == 'daemon'", editable = "potpie/context-engine" },
-    { name = "potpie-context-engine", extras = ["http", "local"], editable = "potpie/context-engine" },
+    { name = "potpie-context-engine", extras = ["local"], editable = "potpie/context-engine" },
     { name = "potpie-context-engine", extras = ["local"], marker = "extra == 'local'", editable = "potpie/context-engine" },
     { name = "potpie-context-engine", extras = ["observability"], marker = "extra == 'telemetry'", editable = "potpie/context-engine" },
     { name = "potpie-parsing", editable = "potpie/parsing" },
@@ -2359,9 +2362,9 @@ requires-dist = [
     { name = "pyjwt", marker = "extra == 'ingest'", specifier = ">=2.15.0" },
     { name = "rich", specifier = ">=13.0" },
     { name = "sentry-sdk", marker = "extra == 'telemetry'", specifier = ">=2.61.1,<3.0.0" },
-    { name = "starlette", specifier = ">=1.3.1" },
+    { name = "starlette", marker = "extra == 'ui'", specifier = ">=1.3.1" },
     { name = "typer", specifier = ">=0.15.0" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.0" },
+    { name = "uvicorn", marker = "extra == 'ui'", specifier = ">=0.32.0" },
 ]
 provides-extras = ["daemon", "local", "auth", "embeddings", "embeddings-gpu", "ingest", "telemetry", "ui", "all"]
 

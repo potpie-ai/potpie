@@ -2,7 +2,7 @@
 
 A bare ``pip install potpie`` gets the CLI, the daemon and the local FalkorDB
 backend. Embeddings (fastembed, and through it ONNX Runtime), ingestion
-clients, telemetry and the CLI logo are extras. Every CI job and the dev venv
+clients, telemetry, the graph explorer and the CLI logo are extras. Every CI job and the dev venv
 install all extras, so a regression in the base set is invisible everywhere
 else until it reaches a user's first run. PyTorch is reachable from no install:
 the CPU embeddings extra once pulled 3 GB of CUDA wheels on Linux. These tests read the declared metadata and the lockfile, which is what
@@ -111,7 +111,18 @@ def test_lean_installs_resolve_no_ml_stack(extras: tuple[str, ...]) -> None:
     assert closure & ML_STACK == set()
     assert not any(name.startswith("nvidia-") for name in closure)
     # The local product is still there.
-    assert {"potpie-context-engine", "falkordb", "fastapi", "uvicorn"} <= closure
+    assert {"potpie-context-engine", "falkordb"} <= closure
+
+
+def test_the_explorer_server_comes_only_with_the_ui_extra() -> None:
+    """The daemon serves `potpie ui` only when these are installed."""
+    server = {"fastapi", "starlette", "uvicorn"}
+
+    assert _resolved_closure(()) & server == set()
+    ui = _resolved_closure(("ui",))
+    assert server <= ui
+    # uvicorn[standard]'s extras: the daemon runs uvicorn on its own loop.
+    assert ui & {"uvloop", "httptools", "watchfiles", "websockets"} == set()
 
 
 @pytest.mark.parametrize("extras", [("embeddings",), ("all",)], ids=",".join)
@@ -172,7 +183,8 @@ def test_engine_pin_is_the_single_unconditional_exact_pin() -> None:
     (pin,) = pins
     assert pin.marker is None
     assert str(pin.specifier) == f"=={engine_version}"
-    assert {"http", "local"} <= set(pin.extras)
+    # The engine's own HTTP service is not part of the local product.
+    assert set(pin.extras) == {"local"}
     assert not {"all", "embeddings", "embeddings-gpu"} & set(pin.extras)
 
 

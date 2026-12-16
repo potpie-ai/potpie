@@ -253,3 +253,47 @@ def test_a_mint_that_produces_nothing_does_not_open_a_dead_page(
     ui_cmd.ui_command(open_browser=True, pot=None)
 
     assert opened == []
+
+
+# --- installs without the ``ui`` extra ----------------------------------------
+
+
+def _run_failing_json(*args: str) -> dict[str, Any]:
+    _common.set_json(True)
+    app = typer.Typer()
+    ui_cmd.register(app)
+    result = CliRunner().invoke(app, list(args))
+    assert result.exit_code != 0, result.output
+    return json.loads(result.output)
+
+
+def test_without_the_ui_extra_it_says_how_to_install_it(monkeypatch) -> None:
+    """A base install has no explorer server, so starting a daemon for it
+    would only end in a page that never loads."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "fastapi", None)
+    monkeypatch.setattr(ui_cmd, "get_root_runtime", lambda: object())
+    monkeypatch.setattr(
+        ui_cmd,
+        "get_daemon_service",
+        lambda runtime: pytest.fail("no daemon is needed to report this"),
+    )
+
+    payload = _run_failing_json("--no-open")
+
+    assert payload["code"] == "ui_not_installed"
+    assert '"potpie[ui]"' in payload["recommended_next_action"]
+    assert "potpie daemon restart" in payload["recommended_next_action"]
+
+
+def test_a_daemon_started_without_the_explorer_is_restarted(
+    daemon, monkeypatch
+) -> None:
+    """Installing the extra does not reach a daemon that is already running."""
+    monkeypatch.setattr(daemon, "status", lambda: {"ready": True, "url": "none"})
+
+    payload = _run_failing_json("--no-open")
+
+    assert payload["code"] == "ui_not_served"
+    assert payload["recommended_next_action"].startswith("run 'potpie daemon restart'")

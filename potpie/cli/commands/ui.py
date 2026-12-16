@@ -57,7 +57,17 @@ def ui_command(
     """Launch the graph-explorer UI (served by the local daemon)."""
     with contract():
         from potpie.config import host_registry
+        from potpie.daemon.http import UI_INSTALL_HINT, ui_installed
 
+        # The daemon serves the explorer from this same installation, so
+        # without the ``ui`` extra there is nothing to start it for.
+        if not ui_installed():
+            fail(
+                code="ui_not_installed",
+                message="The graph explorer is not installed.",
+                next_action=UI_INSTALL_HINT,
+            )
+            return
         host = get_root_runtime()
         # Resolve the pot before the daemon: a qualified ref like 'managed:api'
         # moves the target origin, and the URL has to name the host the pot id
@@ -77,6 +87,15 @@ def ui_command(
                 code="daemon_unavailable",
                 message="Potpie daemon is not running, so the UI can't be served.",
                 next_action="run 'potpie setup' (or 'potpie daemon restart'), then 'potpie ui'",
+            )
+            return
+        if daemon_status["url"] == "none":
+            # Started before the ``ui`` extra was installed: a running daemon
+            # keeps the packages it booted with.
+            fail(
+                code="ui_not_served",
+                message="The running daemon started without the graph explorer.",
+                next_action="run 'potpie daemon restart', then 'potpie ui'",
             )
             return
         base = str(daemon_status["url"]).rstrip("/")

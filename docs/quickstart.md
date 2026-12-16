@@ -102,9 +102,11 @@ The output has the same format as `potpie resolve`.
 
 ## 5. Explore the graph
 
-Open the graph explorer:
+The graph explorer comes with the `ui` extra. Install it, restart the daemon so it serves the explorer, and open the explorer:
 
 ```bash
+uv tool install "potpie[ui]"
+potpie daemon restart
 potpie ui
 ```
 
