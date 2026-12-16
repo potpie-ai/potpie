@@ -590,8 +590,9 @@ def _query_haystack(row: ClaimRow) -> str:
         row.source_ref or "",
         " ".join(row.source_refs),
     ]
-    for value in row.properties.values():
-        if isinstance(value, str):
+    for key, value in row.properties.items():
+        # Scoring metadata the store stamped, not authored text.
+        if isinstance(value, str) and key != "similarity_mode":
             parts.append(value)
     return " ".join(part for part in parts if part).lower()
 

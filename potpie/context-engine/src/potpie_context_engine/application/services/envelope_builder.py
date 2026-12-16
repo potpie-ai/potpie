@@ -72,7 +72,8 @@ def _lexical_coverage_floor(include: str, payload: Mapping[str, object]) -> floa
         return 0.0
     coverage = retrieval.get("term_coverage")
     terms = retrieval.get("query_terms")
-    if isinstance(terms, int) and not isinstance(terms, bool) and terms < 2:
+    # An index that did not count its terms cannot show the query had two.
+    if not isinstance(terms, int) or isinstance(terms, bool) or terms < 2:
         return 0.0
     if (
         retrieval.get("lexical_rank") is not None

@@ -2319,6 +2319,23 @@ def test_decisions_reader_query_drops_far_rows_and_reports_coverage_by_match() -
     assert response.meta["best_similarity"] > 0.5
 
 
+def test_scoring_metadata_is_not_searchable_claim_text() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:black",
+            object_key="scope:any",
+            fact="prefer black formatting",
+        )
+    )
+    reader = CodingPreferencesReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(ReadRequest(pot_id="pot-1", query="lexical"))
+
+    assert response.items == ()
+
+
 def test_decisions_reader_treats_a_lexical_fallback_as_lexical() -> None:
     class _BrokenEmbedder:
         def embed(self, text: str) -> list[float]:

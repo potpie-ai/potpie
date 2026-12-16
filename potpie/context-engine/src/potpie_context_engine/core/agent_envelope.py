@@ -47,14 +47,6 @@ class CoverageReport:
     graph_view: str | None = None
     """Canonical ``<subgraph>.<view>`` serving this include family — the
     forward pointer that teaches V1 callers the workbench vocabulary."""
-    page_status: str | None = None
-    """Whether the family filled the requested page, on the ``status`` scale.
-
-    ``None`` means the same as ``status``. A query read sets it apart: its
-    ``status`` says whether a kept row matched the query, which one exact hit
-    satisfies, while a caller paging through results still needs to know the
-    page came back short.
-    """
     best_relevance: float | None = None
     """Best *absolute, calibrated* relevance this family found, or ``None``.
 
@@ -64,6 +56,15 @@ class CoverageReport:
     can measure it on a comparable scale sets it — an uncalibrated index (the
     bundled hashing embedder) leaves it ``None`` rather than reporting a number
     whose magnitude means nothing.
+    """
+
+    page_status: str | None = None
+    """Whether the family filled the requested page, on the ``status`` scale.
+
+    ``None`` means the same as ``status``. A query read sets it apart: its
+    ``status`` says whether a kept row matched the query, which one exact hit
+    satisfies, while a caller paging through results still needs to know the
+    page came back short.
     """
 
 

@@ -66,6 +66,13 @@ def test_derive_overall_confidence_one_empty_caps_to_low() -> None:
     assert derive_overall_confidence(coverage=coverage) == "low"
 
 
+def test_coverage_report_keeps_relevance_as_its_fifth_positional_field() -> None:
+    report = CoverageReport("decisions", "complete", 0, None, 0.0)
+    assert report.best_relevance == 0.0
+    assert report.page_status is None
+    assert derive_overall_confidence(coverage=[report]) == "low"
+
+
 def test_derive_overall_confidence_empty_input_returns_unknown() -> None:
     assert derive_overall_confidence(coverage=[]) == "unknown"
 
@@ -330,12 +337,24 @@ def test_exact_passage_survives_cross_family_demotion_without_promoting_weak_hit
             _ranked_item(
                 key="exact-token",
                 score=0.55,
-                payload={"retrieval": {"lexical_rank": 1, "term_coverage": 1.0}},
+                payload={
+                    "retrieval": {
+                        "lexical_rank": 1,
+                        "term_coverage": 1.0,
+                        "query_terms": 3,
+                    }
+                },
             ),
             _ranked_item(
                 key="one-word-overlap",
                 score=0.7,
-                payload={"retrieval": {"lexical_rank": 2, "term_coverage": 0.2}},
+                payload={
+                    "retrieval": {
+                        "lexical_rank": 2,
+                        "term_coverage": 0.2,
+                        "query_terms": 3,
+                    }
+                },
             ),
             _ranked_item(
                 key="no-lexical-match",
@@ -368,7 +387,9 @@ def test_exact_passage_survives_cross_family_demotion_without_promoting_weak_hit
     assert env.items[0].score == env.items[1].score
 
 
-def test_one_word_query_does_not_lift_every_matching_passage():
+@pytest.mark.parametrize("query_terms", (1, None))
+def test_one_word_query_does_not_lift_every_matching_passage(query_terms):
+    # An index that did not count its terms (None) gets no floor either.
     builder = EnvelopeBuilder()
     resources = _resp(
         family="resources",
@@ -381,7 +402,7 @@ def test_one_word_query_does_not_lift_every_matching_passage():
                     "retrieval": {
                         "lexical_rank": 1,
                         "term_coverage": 1.0,
-                        "query_terms": 1,
+                        "query_terms": query_terms,
                     }
                 },
             )

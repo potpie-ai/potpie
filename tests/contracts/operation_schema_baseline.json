@@ -1679,12 +1679,12 @@
     },
     {
      "default": null,
-     "name": "page_status",
+     "name": "best_relevance",
      "schema": {
       "kind": "union",
       "options": [
        {
-        "kind": "string"
+        "kind": "number"
        },
        {
         "kind": "null"
@@ -1694,12 +1694,12 @@
     },
     {
      "default": null,
-     "name": "best_relevance",
+     "name": "page_status",
      "schema": {
       "kind": "union",
       "options": [
        {
-        "kind": "number"
+        "kind": "string"
        },
        {
         "kind": "null"
