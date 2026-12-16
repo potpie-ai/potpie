@@ -424,6 +424,29 @@ def test_an_unsupported_custom_model_turns_semantic_search_off(
     assert "acme/internal-encoder" in caplog.text
 
 
+@pytest.mark.parametrize("choice", ["auto", "sentence-transformers"])
+def test_an_upgrade_without_the_extra_keeps_stored_vectors(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, choice: str
+) -> None:
+    """A plain `pip install -U potpie` leaves 2.0.x's sentence-transformers and
+    no fastembed. Hashing would change the index identity and clear every
+    MiniLM vector, so semantic search turns off instead."""
+    monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
+    _clear_embedding_env(monkeypatch)
+    monkeypatch.setenv("CONTEXT_ENGINE_EMBEDDER", choice)
+    monkeypatch.setattr(local_embedder, "_fastembed_installed", lambda: False)
+    real_find_spec = local_embedder.importlib.util.find_spec
+    monkeypatch.setattr(
+        local_embedder.importlib.util,
+        "find_spec",
+        lambda name, *a: object()
+        if name == "sentence_transformers"
+        else real_find_spec(name, *a),
+    )
+
+    assert local_embedder.build_embedder() is None
+
+
 def test_auto_without_the_extra_falls_back_quietly(
     tmp_path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

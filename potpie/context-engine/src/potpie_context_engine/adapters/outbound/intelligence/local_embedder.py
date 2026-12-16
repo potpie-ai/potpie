@@ -355,6 +355,20 @@ def build_embedder() -> EmbedderPort | None:
         return None
     if choice in HASHING_EMBEDDER_ALIASES:
         return HashingEmbedder()
+    if (
+        choice in SEMANTIC_EMBEDDER_ALIASES
+        and not _fastembed_installed()
+        and importlib.util.find_spec("sentence_transformers") is not None
+    ):
+        # An upgrade from 2.0.x without the extra: the stored vectors came from
+        # MiniLM, and hashing would clear them. Keep them until fastembed is in.
+        logger.warning(
+            "semantic search is off until the embeddings extra is installed "
+            "again; this install still has sentence-transformers from an older "
+            "release — %s",
+            SEMANTIC_EMBEDDINGS_INSTALL_HINT,
+        )
+        return None
     if choice in AUTO_SENTENCE_TRANSFORMER_ALIASES:
         if _fastembed_installed():
             return _onnx_embedder()
