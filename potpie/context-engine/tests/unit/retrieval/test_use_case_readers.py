@@ -1066,6 +1066,64 @@ def test_timeline_reader_timeline_dedupes_edges_per_activity() -> None:
     assert payload["properties"]["activity_edge_count"] == 2
 
 
+def test_timeline_reader_keeps_an_edge_that_ends_after_as_of_as_representative() -> (
+    None
+):
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="MENTIONS",
+            subject_key="activity:github:pr:future-end",
+            object_key="service:auth-svc",
+            valid_at=_NOW - timedelta(hours=2),
+        )
+    )
+    store.add(
+        _row(
+            predicate="TOUCHED",
+            subject_key="activity:github:pr:future-end",
+            object_key="service:auth-svc",
+            valid_at=_NOW - timedelta(hours=2),
+            invalid_at=_NOW + timedelta(days=1),
+        )
+    )
+    reader = TimelineReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(
+        ReadRequest(
+            pot_id="pot-1", scope={"service": "auth-svc"}, as_of=_NOW, max_items=10
+        )
+    )
+
+    assert [item.candidate.payload["predicate"] for item in response.items] == [
+        "TOUCHED"
+    ]
+
+
+def test_timeline_reader_corroborates_an_activity_from_its_representative_edge() -> (
+    None
+):
+    store = InMemoryClaimQueryStore()
+    for predicate, ref in (("TOUCHED", "pr:7"), ("MENTIONS", "slack:42")):
+        store.add(
+            _row(
+                predicate=predicate,
+                subject_key="activity:github:pr:7",
+                object_key="service:auth-svc",
+                source_ref=ref,
+                valid_at=_NOW - timedelta(hours=2),
+            )
+        )
+    reader = TimelineReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(
+        ReadRequest(pot_id="pot-1", scope={"service": "auth-svc"}, max_items=10)
+    )
+
+    assert len(response.items) == 1
+    assert response.items[0].candidate.corroboration_count == 1
+
+
 def test_timeline_reader_timeline_scope_filters_by_repo_service_and_path() -> None:
     store = _timeline_scope_store()
     reader = TimelineReader(claim_query=store, ranker=RankingService())
