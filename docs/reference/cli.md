@@ -120,7 +120,7 @@ unsupported read, failed read, or failed diagnostic reports `unsupported`,
 | `potpie setup` | Provision config, storage, backend, default pot, daemon, repository source, and skills. Safe to run again. Options: `--repo` (default `.`), `--pot` (default `default`), `--agent` (default `claude`), `--backend`, `--embeddings`, `--embedding-model`, `--daemon/--in-process`, `--dry-run`, `--yes`. |
 | `potpie doctor` | Diagnose the daemon, CLI install, backend, Event Ledger, repository default pot, and document index. |
 | `potpie ui` | Open the graph explorer. Options: `--pot`, `--no-open`. |
-| `potpie config list\|get\|set\|unset` | Read and write `config.json`. See [Config keys in the configuration reference](/products/potpie/reference/configuration/#config-keys). |
+| `potpie config list\|get\|set\|unset\|explain` | Read and write `config.json` and per-pot settings (`--pot`), and explain where a value comes from. See [Config keys in the configuration reference](/products/potpie/reference/configuration/#config-keys). |
 | `potpie telemetry status\|enable\|disable` | Show or change the telemetry setting. See [Telemetry and privacy](/products/potpie/reference/telemetry/). |
 
 ## Accounts and integrations

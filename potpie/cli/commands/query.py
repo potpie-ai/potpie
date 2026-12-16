@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import replace
+from pathlib import Path
 from typing import Literal
 
 import typer
@@ -213,6 +214,20 @@ def _parse_detail_pairs(pairs: list[str] | None) -> dict[str, object]:
     return out
 
 
+_CODE_HELP = (
+    "Also search the pot's code in this checkout (--code), or never (--no-code). "
+    "Unset follows the search.code setting."
+)
+
+
+def _code_root_candidates() -> tuple[str, ...]:
+    """The checkout the caller is in; the host keeps it only if the pot owns it."""
+    from potpie_context_engine.domain.git_probe import run_git_probe
+
+    top = run_git_probe(["rev-parse", "--show-toplevel"], cwd=Path.cwd())
+    return (top,) if top else ()
+
+
 def register(root: typer.Typer) -> None:
     @root.command()
     def resolve(
@@ -221,6 +236,7 @@ def register(root: typer.Typer) -> None:
         include: str = typer.Option(None, "--include", help=_INCLUDE_HELP),
         mode: str = typer.Option("fast", "--mode", help=_MODE_HELP),
         limit: int = typer.Option(12, "--limit", help=_LIMIT_HELP),
+        code: bool | None = typer.Option(None, "--code/--no-code", help=_CODE_HELP),
         pot: str = typer.Option(None, "--pot"),
     ) -> None:
         """context_resolve — a bounded context wrap for a task."""
@@ -259,6 +275,8 @@ def register(root: typer.Typer) -> None:
                             include=includes,
                             mode=mode,
                             max_items=limit,
+                            code=code,
+                            code_roots=_code_root_candidates(),
                         )
                     )
                 )
@@ -301,6 +319,7 @@ def register(root: typer.Typer) -> None:
             metavar="N",
             help="Get a DB plan for statement #N in this search (implies --profile). Replays one FalkorDB read; SQLite only explains. Local pots only.",
         ),
+        code: bool | None = typer.Option(None, "--code/--no-code", help=_CODE_HELP),
         pot: str = typer.Option(None, "--pot"),
     ) -> None:
         """context_search — narrow follow-up lookup."""
@@ -345,6 +364,8 @@ def register(root: typer.Typer) -> None:
                             scope=search_scope,
                             profile=profile,
                             profile_plan=profile_plan,
+                            code=code,
+                            code_roots=_code_root_candidates(),
                         )
                     )
                 )
@@ -727,6 +748,16 @@ def _item_body(item) -> str | None:
     """One line of substance for an item, or ``None`` when it has none."""
     payload = dict(item.payload)
     score = f"{float(item.score):.2f}"
+    if payload.get("kind") == "code_match":
+        where = payload.get("path") or ""
+        if payload.get("line"):
+            where += f":{payload['line']}"
+            if payload.get("end_line"):
+                where += f"-{payload['end_line']}"
+        symbol = payload.get("symbol")
+        snippet = _collapse_repeats(payload.get("snippet")) or ""
+        label = f"{symbol}  {snippet}" if symbol else snippet
+        return f"{where}  {label.strip()} ({score})".replace("  (", " (")
     if payload.get("kind") == "resource_chunk":
         where = "/".join(p for p in (payload.get("doc"), payload.get("section")) if p)
         label = payload.get("label") or payload.get("section_title") or ""

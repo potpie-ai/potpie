@@ -439,9 +439,9 @@ def test_an_upgrade_without_the_extra_keeps_stored_vectors(
     monkeypatch.setattr(
         local_embedder.importlib.util,
         "find_spec",
-        lambda name, *a: object()
-        if name == "sentence_transformers"
-        else real_find_spec(name, *a),
+        lambda name, *a: (
+            object() if name == "sentence_transformers" else real_find_spec(name, *a)
+        ),
     )
 
     assert local_embedder.build_embedder() is None
