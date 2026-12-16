@@ -648,6 +648,44 @@ def test_infra_topology_reader_environment_filter_excludes_staging() -> None:
     assert envs == {"prod"}
 
 
+def test_infra_topology_reader_environment_filter_runs_before_the_store_limit() -> None:
+    # More staging claims than one read returns must not crowd out prod.
+    store = InMemoryClaimQueryStore()
+    for i in range(60):
+        store.add(
+            _row(
+                predicate="DEPLOYED_TO",
+                subject_key="service:auth-svc",
+                object_key=f"environment:a-staging-{i}",
+                fact=f"service auth-svc deployed to staging {i}",
+                evidence_strength="deterministic",
+                truth="source_observation",
+                environment="staging",
+            )
+        )
+    store.add(
+        _row(
+            predicate="DEPLOYED_TO",
+            subject_key="service:auth-svc",
+            object_key="environment:prod",
+            fact="service auth-svc deployed to prod",
+            evidence_strength="deterministic",
+            truth="source_observation",
+            environment="prod",
+        )
+    )
+    reader = InfraTopologyReader(claim_query=store, ranker=RankingService())
+    response = reader.read(
+        ReadRequest(
+            pot_id="pot-1",
+            scope={"services": ["auth-svc"], "environment": "prod"},
+        )
+    )
+    assert {r.candidate.payload.get("object_key") for r in response.items} == {
+        "environment:prod"
+    }
+
+
 def test_infra_topology_reader_environment_filter_can_include_unqualified_when_explicit() -> (
     None
 ):
