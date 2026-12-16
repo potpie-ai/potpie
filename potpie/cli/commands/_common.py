@@ -42,11 +42,15 @@ from potpie_context_engine.core.repository_identity import (
 
 from potpie.auth.ports.credentials import CredentialStore
 from potpie.cli.repo_location import current_git_remote as shared_current_git_remote
+from potpie.cli.query_arguments import context_selector_parts, parse_scope_pairs
 from potpie.cli.repo_location import (
     current_git_remote_locator as shared_current_git_remote_locator,
 )
 from potpie.cli.repo_location import (
     current_git_remote_spellings as shared_current_git_remote_spellings,
+)
+from potpie.cli.telemetry.contract_metrics import (
+    record_cli_contract_metrics as _record_cli_contract_metrics,
 )
 from potpie.config.local_state import LocalStateUnreadableError
 from potpie.pots.resolution import (
@@ -124,22 +128,28 @@ def _new_cli_state() -> dict[str, Any]:
         # memo spans the whole command.
         "pot_directory_factory": None,
         "managed_pots": None,
+        # ``time.perf_counter()`` at which a command resumed from a recorded
+        # exchange really began (see ``set_command_started_at``).
+        "command_started_at": None,
     }
 
 
 _state: dict[str, Any] = _new_cli_state()
-_CLI_METRIC_ATTRIBUTE_KEYS: Final[frozenset[str]] = frozenset(
-    {
-        "arch",
-        "cli_version",
-        "command",
-        "error_code",
-        "os",
-        "output_mode",
-        "result",
-        "subcommand",
-    }
-)
+
+
+def set_command_started_at(started_at: float | None) -> None:
+    """Measure command durations from ``started_at`` instead of the body's start.
+
+    A command resumed from a recorded exchange runs its body after the
+    operation was already answered; its reported duration still has to cover
+    the whole invocation. ``None`` restores the default.
+    """
+    _state["command_started_at"] = started_at
+
+
+def _command_started_at() -> float:
+    started_at = _state.get("command_started_at")
+    return time.perf_counter() if started_at is None else started_at
 
 
 def set_json(value: bool) -> None:
@@ -512,63 +522,24 @@ def get_engine_client(explicit_pot: str | None = None, *, runtime: Any | None = 
     if current_origin() == MANAGED_ORIGIN:
         return _managed_connection().engine(_managed_selector(explicit_pot))
 
-    from potpie.runtime import (
-        DaemonEngineClient,
-        HttpDaemonTransport,
-        LocalEngineClient,
-        ProtocolTransportError,
-    )
-    from potpie.runtime.local_engine import build_local_resource_manager
-
     selector = _context_selector(explicit_pot)
     mode = os.getenv("CONTEXT_ENGINE_HOST_MODE", "daemon").strip().lower()
     if mode != "in_process":
-        from potpie.config.local_paths import (
-            default_home,
-        )
-        from potpie.daemon.discovery import (
-            DaemonDiscoveryError,
-            load_daemon_connection,
-        )
+        from potpie.config.local_paths import default_home
 
         home = Path(os.getenv("CONTEXT_ENGINE_HOME") or default_home()).resolve()
         try:
-            connection = load_daemon_connection(home)
-        except DaemonDiscoveryError as exc:
-            raise EngineClientError(
-                ProtocolTransportError(
-                    code="daemon_discovery_unavailable",
-                    message="canonical daemon discovery is unavailable",
-                    recommended_next_action="run 'potpie daemon restart'",
-                    retry_posture="safe",
-                )
-            ) from exc
-        key = (
-            str(home),
-            connection.discovery.instance_id,
-            selector.kind,
-            selector.value,
-        )
-        client = _state.get("engine_daemon_client")
-        if client is None or _state.get("engine_daemon_key") != key:
-            client = DaemonEngineClient(
-                selector=selector,
-                transport=HttpDaemonTransport(
-                    endpoint=connection.discovery.endpoint,
-                    bearer_token=connection.bearer_token,
-                ),
-                expected_instance_id=connection.discovery.instance_id,
-            )
-            handshake = _run_engine_awaitable(client.handshake())
-            if not getattr(handshake, "ok", False):
-                raise EngineClientError(
-                    _actionable_handshake_error(
-                        handshake.error, pid=connection.discovery.pid
-                    )
-                )
-            _state["engine_daemon_client"] = client
-            _state["engine_daemon_key"] = key
-        return client
+            return _daemon_engine_client(home, selector)
+        except EngineClientError as exc:
+            if getattr(exc.error, "code", None) not in _DAEMON_START_CURES:
+                raise
+            _start_daemon_on_demand(home, exc)
+        return _daemon_engine_client(home, selector)
+
+    # Only a process that serves the engine itself needs the local engine; a
+    # daemon client never loads it.
+    from potpie.runtime import LocalEngineClient
+    from potpie.runtime.local_engine import build_local_resource_manager
 
     runtime = runtime if runtime is not None else get_runtime()
     from potpie.runtime.composition import LocalRuntimeComposition
@@ -608,6 +579,135 @@ def get_engine_client(explicit_pot: str | None = None, *, runtime: Any | None = 
         coordinator=coordinator,
         context_free_handler=context_free_handler,
     )
+
+
+#: Connection failures that starting the daemon, or replacing one from an
+#: older Potpie, can cure. Each happens before any operation is sent, so
+#: connecting again afterwards cannot repeat an operation.
+_DAEMON_START_CURES: Final[frozenset[str]] = frozenset(
+    {
+        "daemon_discovery_unavailable",
+        "daemon_unavailable",
+        "daemon_connection_lost",
+        "daemon_transport_failed",
+        "daemon_instance_mismatch",
+        "operation_catalog_mismatch",
+        "protocol_version_incompatible",
+    }
+)
+
+
+def _daemon_engine_client(home: Path, selector: Any):
+    """A handshaken client for the daemon recorded in ``home``, or raise."""
+    from potpie.daemon.discovery import DaemonDiscoveryError, load_daemon_connection
+    from potpie.runtime import (
+        DaemonEngineClient,
+        HttpDaemonTransport,
+        ProtocolTransportError,
+    )
+
+    try:
+        connection = load_daemon_connection(home)
+    except DaemonDiscoveryError as exc:
+        raise EngineClientError(
+            ProtocolTransportError(
+                code="daemon_discovery_unavailable",
+                message="canonical daemon discovery is unavailable",
+                recommended_next_action="run 'potpie daemon restart'",
+                retry_posture="safe",
+            )
+        ) from exc
+    key = (
+        str(home),
+        connection.discovery.instance_id,
+        selector.kind,
+        selector.value,
+    )
+    client = _state.get("engine_daemon_client")
+    if client is None or _state.get("engine_daemon_key") != key:
+        client = DaemonEngineClient(
+            selector=selector,
+            transport=HttpDaemonTransport(
+                endpoint=connection.discovery.endpoint,
+                bearer_token=connection.bearer_token,
+            ),
+            expected_instance_id=connection.discovery.instance_id,
+        )
+        handshake = _run_engine_awaitable(client.handshake())
+        if not getattr(handshake, "ok", False):
+            raise EngineClientError(
+                _actionable_handshake_error(
+                    handshake.error, pid=connection.discovery.pid
+                )
+            )
+        _state["engine_daemon_client"] = client
+        _state["engine_daemon_key"] = key
+        # This process loaded the catalog and the daemon accepted it. If
+        # the fast path wanted a snapshot and had none, record one now.
+        from potpie.runtime import catalog_snapshot
+
+        catalog_snapshot.store_if_requested(home)
+    return client
+
+
+def _start_daemon_on_demand(home: Path, failure: EngineClientError) -> None:
+    """Start the daemon, or replace an older one, so the caller can reconnect.
+
+    Raises a plain account of what is wrong when no daemon this command could
+    start or replace will serve it: one from a newer or locally built Potpie,
+    or a process that holds the daemon's place but does not answer.
+    """
+    from potpie.daemon.lifecycle import Daemon, DaemonStartError, DaemonStopError
+    from potpie.runtime import ProtocolTransportError
+
+    if not is_json() and failure.error.code not in {
+        "operation_catalog_mismatch",
+        "protocol_version_incompatible",
+    }:
+        typer.echo("Potpie daemon is not answering; starting it…", err=True)
+    try:
+        status = Daemon(home=home, in_process=False).ensure_running()
+    except DaemonStartError as exc:
+        raise EngineClientError(
+            ProtocolTransportError(
+                code="daemon_start_failed",
+                message=f"Potpie could not start its daemon: {exc}",
+                details={"log": str(exc.log_path)} if exc.log_path else {},
+                recommended_next_action=(
+                    "see why in 'potpie daemon logs', then run 'potpie daemon start'"
+                ),
+                retry_posture="safe",
+            )
+        ) from exc
+    except DaemonStopError as exc:
+        raise EngineClientError(exc.error) from exc
+    if status["action"] == "replaced" and not is_json():
+        old = status.get("replaced_version")
+        typer.echo(
+            "Replaced the Potpie daemon from "
+            + (f"potpie {old}" if old else "an older Potpie")
+            + " with this version.",
+            err=True,
+        )
+    if status["action"] != "none" or status.get("ready"):
+        return
+    if status.get("compatible") is False:
+        # From a newer Potpie, or from this release built differently: which
+        # one should serve is the person's call, so say how, unchanged.
+        raise failure
+    pid = status.get("pid")
+    raise EngineClientError(
+        ProtocolTransportError(
+            code="daemon_not_answering",
+            message=f"The Potpie daemon (process {pid}) is running but not answering.",
+            details={"pid": pid},
+            recommended_next_action=(
+                "run 'potpie daemon restart'; if the daemon cannot be stopped, "
+                f"end process {pid} yourself and run 'potpie daemon start'"
+            ),
+            retry_posture="safe",
+        )
+    ) from failure
 
 
 def _actionable_handshake_error(error: object, *, pid: int) -> object:
@@ -666,7 +766,7 @@ def activation_command_outcome(
         capture_activation_command_outcome,
     )
 
-    started_at = time.perf_counter()
+    started_at = _command_started_at()
 
     def capture(
         outcome: Literal["succeeded", "expected_failed", "cancelled"],
@@ -795,18 +895,12 @@ def _run_engine_awaitable(awaitable):
 def _context_selector(explicit_pot: str | None):
     from potpie.runtime import ContextSelector
 
-    if explicit_pot:
-        return ContextSelector(kind="explicit", value=explicit_pot)
-    repo = current_repo_identity_for_cli()
-    if repo:
-        # An origin that spells out its default port goes as a credential-free
-        # URL, so the daemon also matches the ``host:443/o/r`` older versions
-        # stored; the bare key alone cannot say which default it dropped.
-        return ContextSelector(
-            kind="repository",
-            value=_current_repo_locator() or repo_identity_key(repo),
-        )
-    return ContextSelector(kind="active")
+    kind, value = context_selector_parts(
+        explicit_pot,
+        repo_identity=current_repo_identity_for_cli,
+        locator=_current_repo_locator,
+    )
+    return ContextSelector(kind=kind, value=value)
 
 
 def get_store() -> CredentialStore:
@@ -922,7 +1016,7 @@ def contract() -> Iterator[None]:
     No command should leak a traceback; an unbuilt capability returns the
     structured not-implemented contract (exit 2) rather than crashing.
     """
-    start = time.perf_counter()
+    start = _command_started_at()
     result = "ok"
     error_code = "none"
     try:
@@ -1126,53 +1220,6 @@ def _fail_with_boundary_error(error: object, *, fallback: str) -> NoReturn:
     )
 
 
-def _record_cli_contract_metrics(
-    *,
-    started_at: float,
-    result: str,
-    error_code: str,
-) -> None:
-    from potpie_context_engine.bootstrap import sentry_metrics_runtime
-
-    attributes = _cli_metric_attributes(result=result, error_code=error_code)
-    duration_ms = max((time.perf_counter() - started_at) * 1000.0, 0.0)
-    # No flush here: the CLI routes these to the telemetry spool, which a
-    # detached flusher ships after the command has already answered.
-    try:
-        sentry_metrics_runtime.count(
-            "ce.cli.invocations_total",
-            attributes=attributes,
-        )
-        sentry_metrics_runtime.distribution(
-            "ce.cli.duration_ms",
-            duration_ms,
-            unit="millisecond",
-            attributes=attributes,
-        )
-    except Exception:  # noqa: BLE001
-        pass
-
-
-def _cli_metric_attributes(
-    *,
-    result: str,
-    error_code: str,
-) -> dict[str, str | int | float | bool]:
-    from potpie.cli.telemetry.context import current_telemetry_context
-
-    telemetry = current_telemetry_context()
-    attributes: dict[str, str | int | float | bool] = {
-        "error_code": error_code,
-        "result": result,
-    }
-    if telemetry is None:
-        return attributes
-    for key, value in telemetry.fields().items():
-        if key in _CLI_METRIC_ATTRIBUTE_KEYS:
-            attributes[key] = value
-    return attributes
-
-
 def resolve_pot_scope(
     host: Any, explicit: str | None = None, *, infer_from_repo: bool = True
 ) -> tuple[str, str]:
@@ -1317,43 +1364,6 @@ def _matches_on_other_origins(origin: str, ref: str) -> list[str]:
         if live is not None:
             found.append(host_registry.qualify(other, live.name))
     return found
-
-
-def parse_scope_pairs(scope: str | None) -> dict[str, str]:
-    """``key:value[,key:value]`` → dict, refusing anything that is not that.
-
-    One parser for every ``--scope`` flag. A lenient copy on the write path
-    dropped a malformed pair and wrote an unscoped claim at exit 0, so the
-    caller's narrowing silently became no narrowing at all. A scope the CLI
-    cannot read is a refusal, never a smaller filter.
-
-    Raised as ``ValueError`` so the shared ``contract()`` renders it as
-    ``validation_error`` in whichever output mode the caller asked for.
-    """
-    if not scope:
-        return {}
-    out: dict[str, str] = {}
-    for pair in scope.split(","):
-        pair = pair.strip()
-        if not pair:
-            continue
-        if ":" not in pair:
-            raise ValueError(
-                f"invalid --scope entry {pair!r}; expected key:value pairs"
-            )
-        key, value = pair.split(":", 1)
-        key = key.strip()
-        if not key:
-            raise ValueError(
-                f"invalid --scope entry {pair!r}; scope keys must not be empty"
-            )
-        value = value.strip()
-        if not value:
-            raise ValueError(
-                f"invalid --scope entry {pair!r}; scope values must not be empty"
-            )
-        out[key] = value
-    return out
 
 
 def require_text(value: str | None, *, argument: str, example: str) -> str:

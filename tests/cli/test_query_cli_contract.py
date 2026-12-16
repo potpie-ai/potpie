@@ -590,7 +590,7 @@ def test_resolve_help_says_the_intent_is_inferred():
 
 
 def test_a_claim_line_carries_the_triple_and_the_fact():
-    text = query._envelope_human(_envelope(_claim("infra_topology", key="claim:1")))
+    text = query.envelope_human(_envelope(_claim("infra_topology", key="claim:1")))
 
     assert text.splitlines()[1] == (
         "  • [infra_topology] service:inventory-svc USES database:postgres"
@@ -605,7 +605,7 @@ def test_every_claim_line_states_a_triple():
         *[_claim("prior_bugs", key=f"claim:{n}", fact=None) for n in range(4)]
     )
 
-    lines = query._envelope_human(env).splitlines()[1:]
+    lines = query.envelope_human(env).splitlines()[1:]
     assert len(lines) == 4
     for line in lines:
         assert " USES " in line, line
@@ -617,7 +617,7 @@ def test_a_claim_two_families_found_is_one_line_naming_both():
         _claim("timeline", key="claim:same", score=0.4),
     )
 
-    lines = query._envelope_human(env).splitlines()
+    lines = query.envelope_human(env).splitlines()
     assert lines[0].endswith("items=2")
     assert len(lines) == 2
     assert lines[1].startswith("  • [prior_bugs, timeline] ")
@@ -626,7 +626,7 @@ def test_a_claim_two_families_found_is_one_line_naming_both():
 def test_the_cut_is_announced_not_silent():
     env = _envelope(*[_claim("decisions", key=f"claim:{n}") for n in range(13)])
 
-    lines = query._envelope_human(env).splitlines()
+    lines = query.envelope_human(env).splitlines()
     assert len([line for line in lines if line.startswith("  • ")]) == 10
     assert lines[-1] == "  … +3 more (use --json)"
 
@@ -651,7 +651,7 @@ def test_human_envelope_renders_bounded_kind_details_and_fetch_guidance():
         coverage_status=claim.coverage_status,
     )
 
-    text = query._envelope_human(_envelope(item))
+    text = query.envelope_human(_envelope(item))
 
     assert "root_cause: Leaked retry sockets" in text
     assert 'fix_steps: ["Close sockets in finally"]' in text
@@ -670,7 +670,7 @@ def test_budget_and_match_notices_are_rendered_in_the_header():
         more_results_available=True,
     )
 
-    text = query._envelope_human(env)
+    text = query.envelope_human(env)
 
     assert "searched=decisions, docs match=no_exact_match" in text
     assert "total limit 1 omitted 2 results (docs 2)" in text
@@ -679,13 +679,13 @@ def test_budget_and_match_notices_are_rendered_in_the_header():
 
 
 def test_an_inferred_intent_is_marked_in_the_header():
-    text = query._envelope_human(_envelope(intent_source="inferred"))
+    text = query.envelope_human(_envelope(intent_source="inferred"))
 
     assert text.startswith("pot=p intent=debugging (inferred) ")
 
 
 def test_an_explicit_intent_is_not_marked():
-    text = query._envelope_human(_envelope(intent_source="explicit"))
+    text = query.envelope_human(_envelope(intent_source="explicit"))
 
     assert text.startswith("pot=p intent=debugging confidence=")
 
@@ -703,7 +703,7 @@ def test_a_repeated_bug_summary_prints_once():
         )
     )
 
-    line = query._envelope_human(env).splitlines()[1]
+    line = query.envelope_human(env).splitlines()[1]
     assert line.count("stock counts stale after deploy") == 1
 
 
@@ -717,7 +717,7 @@ def test_an_item_with_nothing_to_say_is_neither_printed_nor_counted():
     )
     env = _envelope(_claim("decisions", key="claim:1"), empty)
 
-    lines = query._envelope_human(env).splitlines()
+    lines = query.envelope_human(env).splitlines()
     assert len(lines) == 2
     assert "more" not in lines[-1]
 

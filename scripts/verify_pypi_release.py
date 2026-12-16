@@ -11,7 +11,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,7 +22,7 @@ PACKAGE_DIRS = {
     "potpie": "potpie",
 }
 PACKAGE_NAMES_BY_SCOPE = {
-    "all": frozenset({"potpie-context-engine", "potpie"}),
+    "all": frozenset({"potpie-parsing", "potpie-context-engine", "potpie"}),
     "parsing": frozenset({"potpie-parsing"}),
     "context-engine": frozenset({"potpie-context-engine"}),
     "potpie": frozenset({"potpie"}),
@@ -49,7 +49,11 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def release_plan(metadata_path: Path, dist_dir: Path) -> list[PackageRelease]:
+def release_plan(
+    metadata_path: Path,
+    dist_dir: Path,
+    requested_names: Collection[str] | None = None,
+) -> list[PackageRelease]:
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     scope = metadata.get("release_scope")
     if scope not in PACKAGE_NAMES_BY_SCOPE:
@@ -66,8 +70,20 @@ def release_plan(metadata_path: Path, dist_dir: Path) -> list[PackageRelease]:
             f"expected {sorted(expected_names)}, got {sorted(actual_names)}"
         )
 
+    if requested_names:
+        requested = set(requested_names)
+        unknown = requested - expected_names
+        if unknown:
+            raise ValueError(
+                "requested package is not present in release metadata: "
+                + ", ".join(sorted(unknown))
+            )
+        target_names = sorted(expected_names & requested)
+    else:
+        target_names = sorted(expected_names)
+
     plan: list[PackageRelease] = []
-    for name in sorted(expected_names):
+    for name in target_names:
         package = raw_packages[name]
         if not isinstance(package, dict) or not isinstance(package.get("version"), str):
             raise ValueError(f"release metadata has no version for {name}")
@@ -198,10 +214,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     try:
-        plan = select_packages(
-            release_plan(args.metadata, args.dist_dir),
-            args.package,
-        )
+        plan = release_plan(args.metadata, args.dist_dir, args.package)
         verify_release(
             plan,
             attempts=args.attempts,

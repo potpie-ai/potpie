@@ -53,7 +53,7 @@ PACKAGE_SOURCES = {
 }
 PACKAGE_KEYS_BY_SCOPE = {
     "parsing": ("parsing",),
-    "all": ("context-engine", "potpie"),
+    "all": ("parsing", "context-engine", "potpie"),
     "context-engine": ("context-engine",),
     "potpie": ("potpie",),
 }
@@ -223,7 +223,7 @@ def validate_index_availability(
     for package in selected:
         if not package_version_exists(package.name, package.version):
             continue
-        if scope == "all" and package.key == "context-engine":
+        if scope == "all" and package.key in {"parsing", "context-engine"}:
             preexisting_packages.add(package.name)
             continue
         fail(f"{package.name}=={package.version} already exists on pypi")
@@ -424,7 +424,10 @@ def parser_wheel_gaps(version: str, files: list[dict]) -> list[str]:
     return gaps
 
 
-def validate_parser_dependency(selected_keys: set[str]) -> None:
+def validate_parser_dependency(
+    selected_keys: set[str],
+    preexisting_packages: set[str] | None = None,
+) -> None:
     consumers = selected_keys & {"potpie", "context-engine"}
     if not consumers:
         return
@@ -437,6 +440,10 @@ def validate_parser_dependency(selected_keys: set[str]) -> None:
             fail(
                 f"{consumer} must require {PARSER_NAME}=={parser.version} unconditionally"
             )
+    if "parsing" in selected_keys and PARSER_NAME not in (
+        preexisting_packages or set()
+    ):
+        return
     gaps = parser_wheel_gaps(
         parser.version, package_release_files(PARSER_NAME, parser.version)
     )
@@ -554,9 +561,17 @@ def emit_github_outputs(
         f"release_scope={scope}",
         f"metadata_path={metadata_output}",
         f"context_engine_version={context_engine_version}",
+        f"parsing_preexisting={str(PARSER_NAME in preexisting_packages).lower()}",
         "context_engine_preexisting="
         f"{str(CONTEXT_ENGINE_NAME in preexisting_packages).lower()}",
     ]
+    if parsing := packages.get("parsing"):
+        lines.extend(
+            [
+                f"parsing_version={parsing.version}",
+                f"parsing_tag={parsing.name}-v{parsing.version}",
+            ]
+        )
     if engine := packages.get("context-engine"):
         lines.append(f"context_engine_tag={engine.name}-v{engine.version}")
     if potpie := packages.get("potpie"):
@@ -588,7 +603,8 @@ def main() -> int:
     packages = {key: pyproject_package(key) for key in selected_keys}
     selected = [packages[key] for key in selected_keys]
     selected_key_set = set(selected_keys)
-    channel = infer_channel(selected)
+    for package in selected:
+        channel_for_version(package)
     context_engine_version = resolve_context_engine_version(
         selected_key_set,
         packages,
@@ -596,13 +612,16 @@ def main() -> int:
 
     validate_release_source()
     preexisting_packages = validate_index_availability(scope, selected)
+    channel = infer_channel(
+        [package for package in selected if package.name not in preexisting_packages]
+    )
     validate_external_dependencies(
         selected_key_set,
         CONTEXT_ENGINE_NAME,
         context_engine_version,
     )
     validate_native_dependency_availability(selected_key_set, preexisting_packages)
-    validate_parser_dependency(selected_key_set)
+    validate_parser_dependency(selected_key_set, preexisting_packages)
     metadata_path = emit_metadata(
         args.output_dir,
         scope,

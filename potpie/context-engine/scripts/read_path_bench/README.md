@@ -14,6 +14,14 @@ docker run -d --name fdb416 -p 127.0.0.1:56379:6379 --entrypoint redis-server \
 	--appendonly no --save "" --protected-mode no
 ```
 
+Without Docker, run the module that the `local` extra installs with FalkorDBLite.
+`redis-server` and `falkordb.so` are in the `redislite/bin` directory of the environment's site-packages:
+
+```sh
+redis-server --port 56379 --bind 127.0.0.1 --loadmodule <site-packages>/redislite/bin/falkordb.so \
+	--appendonly no --save "" --protected-mode no
+```
+
 Every script takes `--url` when your server listens elsewhere.
 
 ## Load a dataset
@@ -41,6 +49,10 @@ The `1m` size needs about 3 GB of memory before indexes.
 A vector index over all of it adds about as much again.
 Load one layout at a time on a machine with less than 16 GB.
 
+`--pots 200000,30000` loads only the first pot of each of those sizes, which is the pot `bench.py` measures.
+The four sizes of `1m` then need about 1.1 GB before indexes and 1.8 GB with them.
+Use the flag when you compare reads and do not need the memory of the whole layout.
+
 ## Time the reads
 
 ```sh
@@ -60,6 +72,7 @@ The report ends with FalkorDB's memory and the peak resident memory of the bench
 | `--pots 30000,3000` | Limits the run to pots of these sizes, which must exist in the `--size` dataset. |
 | `--only <text>` | Runs the operations whose name contains the text. |
 | `--skip '<name>@<facts>'` | Leaves out one operation on pots of at least that many facts. Use the flag for reads that exhaust memory on an unpatched checkout. |
+| `--text-tokens` | Prototype. Gives each measured pot the exact-text token index first (`falkordb_text_tokens.enable_text_tokens`) and adds what the build took and the pot's memory before and after to the report. The index stays on the pot, so reseed before you time reads without it. |
 | `--budget`, `--max-runs` | Seconds and repetitions spent on each operation. |
 
 ## Time an older revision

@@ -522,30 +522,36 @@ def test_config_set_accepts_every_known_key(
 
     _real_config(tmp_path, monkeypatch)
 
-    # ``resource_index``, ``backend`` and ``graph.protocols`` take only their
-    # own values; their validation is covered by their own tests.
-    values = {
-        "resource_index": "sqlite_fts",
-        "backend": "embedded",
-        "graph.protocols": "on",
-    }
+    from potpie.config.settings import SETTINGS
+
+    # A key with allowed values takes its first one, or its default; their
+    # validation is covered by their own tests.
+    values = {"resource_index": "sqlite_fts", "backend": "embedded"}
     for key in KNOWN_CONFIG_KEYS:
-        value = values.get(key, "x")
+        setting = SETTINGS.require(key)
+        if key in values:
+            value = values[key]
+        elif setting.choices:
+            value = setting.choices[0]
+        elif setting.validate is not None:
+            value = setting.default
+        else:
+            value = "x"
         result = runner.invoke(cli_main.app, ["config", "set", key, value])
         assert result.exit_code == 0, (key, result.output)
         assert LocalConfigService(home=tmp_path).get(key) == value
 
 
 @pytest.mark.parametrize(
-    ("key", "reader"),
+    ("key", "reader", "value"),
     [
-        ("embedding_provider", "embedder"),
-        ("embedding_backend", "embedder"),
-        ("sentence_transformer_model", "model"),
+        ("embedding_provider", "embedder", "sbert"),
+        ("embedding_backend", "embedder", "sbert"),
+        ("sentence_transformer_model", "model", "hashing-x"),
     ],
 )
 def test_config_set_accepts_keys_the_embedder_still_reads(
-    key: str, reader: str, tmp_path, monkeypatch: pytest.MonkeyPatch
+    key: str, reader: str, value: str, tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Unadvertised aliases the runtime obeys stay settable; asserted through
     the real reader so the alias list and its fallbacks cannot drift apart."""
@@ -553,17 +559,13 @@ def test_config_set_accepts_keys_the_embedder_still_reads(
     monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
     from potpie_context_engine.adapters.outbound.intelligence import local_embedder
 
-    result = runner.invoke(cli_main.app, ["config", "set", key, "hashing-x"])
+    result = runner.invoke(cli_main.app, ["config", "set", key, value])
 
     assert result.exit_code == 0, result.output
     if reader == "embedder":
-        assert (
-            local_embedder.configured_embedder_choice(include_env=False) == "hashing-x"
-        )
+        assert local_embedder.configured_embedder_choice(include_env=False) == value
     else:
-        assert (
-            local_embedder.configured_embedding_model(include_env=False) == "hashing-x"
-        )
+        assert local_embedder.configured_embedding_model(include_env=False) == value
 
 
 def test_local_config_service_set_get_roundtrip_is_unredacted(tmp_path) -> None:

@@ -5,12 +5,31 @@ from __future__ import annotations
 from dataclasses import asdict
 
 from potpie_context_engine.core.semantic_mutations import (
+    SemanticMutation,
+    SemanticMutationParseError,
     SemanticMutationRequest,
     SemanticMutationResult,
     SemanticMutationValidationIssue,
     SemanticOperationResolver,
 )
 from potpie_context_engine.core.workbench_service import GraphWorkbenchService
+
+
+def _fingerprint_operation(op: SemanticMutation) -> dict:
+    """What identifies an operation for idempotency.
+
+    Its JSON form, when that parses back to this exact operation, keeps the
+    fingerprints of plans already saved. Operations built or changed in
+    process are identified by the typed fields that will execute.
+    """
+    try:
+        if SemanticMutation.parse(op.raw, trusted=True) == op:
+            return dict(op.raw)
+    except SemanticMutationParseError:
+        pass
+    fields = asdict(op)
+    del fields["raw"]
+    return fields
 
 
 def mutate_prepared(
@@ -25,12 +44,14 @@ def mutate_prepared(
             "graph_contract_version": request.graph_contract_version,
             "idempotency_key": request.idempotency_key,
             "created_by": asdict(request.created_by),
-            "operations": [dict(op.raw) for op in request.operations],
+            "operations": [_fingerprint_operation(op) for op in request.operations],
         },
         pot_id=request.pot_id,
         approved_by=request.approved_by,
         provenance_context=request.provenance_context,
-        resolve_operations=resolve_operations,
+        # Already-parsed operations keep their trusted engine directives,
+        # which their JSON form may not carry.
+        resolve_operations=resolve_operations or (lambda: request.operations),
     )
     record = workbench.plan_store.get(pot_id=request.pot_id, plan_id=proposal.plan_id)
     # A rejected competing reservation may be returned without being persisted.

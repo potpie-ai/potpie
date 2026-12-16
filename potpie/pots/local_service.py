@@ -184,6 +184,27 @@ class LocalPotManagementService:
         pot_id = self._pot_id(pot_id)
         self.store.remove_source(pot_id=pot_id, source_id=source_id)
 
+    # --- per-pot settings ---------------------------------------------------
+    def pot_settings(self, *, pot_id: str) -> dict[str, str]:
+        return self.store.pot_settings(pot_id=pot_id)
+
+    def set_pot_setting(self, *, pot_id: str, key: str, value: str) -> None:
+        target = self._require_live(pot_id, verb="take settings")
+        try:
+            self.store.set_pot_setting(pot_id=target.pot_id, key=key, value=value)
+        except KeyError:
+            # Archived between the check above and the store's write lock.
+            self._require_live(pot_id, verb="take settings")
+            raise
+
+    def unset_pot_setting(self, *, pot_id: str, key: str) -> bool:
+        target = self._require_live(pot_id, verb="change settings")
+        try:
+            return self.store.unset_pot_setting(pot_id=target.pot_id, key=key)
+        except KeyError:
+            self._require_live(pot_id, verb="change settings")
+            raise
+
     # --- repo-local routing defaults ----------------------------------------
     def repo_default(self, *, repo: str) -> str | None:
         """The repo's default pot, unless that pot has since been archived.

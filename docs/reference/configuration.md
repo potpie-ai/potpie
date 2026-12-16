@@ -21,24 +21,46 @@ potpie config list
 potpie config get backend
 potpie config set resource_index sqlite_fts
 potpie config unset resource_index
+potpie config explain resource_index
 ```
 
-`set` accepts only the keys in the following table and refuses any other key.
-`unset` accepts any key. `list` and `get` redact values whose key names a
-token, secret, password, API key, or credential.
+`set` accepts only the keys in the following table and refuses any other key,
+an empty value, and a value the key does not allow. `unset` accepts any key.
+`list`, `get` and `explain` redact values whose key names a token, secret,
+password, API key, or credential.
+
+A setting resolves through layers, and the first one that sets it wins: the
+pot's own value, the setting's environment variable, `config.json`, then its
+built-in default. `potpie config explain <key>` shows the value the
+configuration resolves to, the layer that supplied it, and every layer's
+value. The CLI computes this value from the configuration. A running daemon
+keeps the values it read when it started, and the daemon does not read some
+keys, as described after the table. A stored value the key does not allow is
+an error that names its layer, never a silent fallback to the default.
+
+Keys that allow a per-pot value take `--pot <pot>` on `set`, `get`, `unset`,
+`list` and `explain`. Without `--pot`, `explain` uses the pot a search in the
+current directory would use. A host without per-pot settings, such as a
+managed host, refuses `--pot` as not implemented.
 
 | Key | Purpose |
 | --- | --- |
 | `profile` | Setup profile. `potpie setup` writes `local`. |
-| `backend` | Graph backend profile chosen at setup. |
+| `backend` | Graph backend profile, such as `falkordb_lite`, `ladybug`, or `embedded`. Setup saves the one it used. `set` refuses a profile the graph registry does not know. |
 | `home` | Potpie home directory recorded at setup. |
-| `embedder` | Embedding mode: `auto`, `sentence-transformers`, `local` (hashing embedder), or `none`. |
+| `embedder` | Embedding mode: `auto`, `sentence-transformers`, `local` (hashing embedder, the default), or `none`. |
 | `embedding_model` | Embedding model name, from the models `fastembed` supports. Default `all-MiniLM-L6-v2`. |
-| `embedding_cache` | Directory for downloaded embedding models. Default `~/.potpie/models/onnx`. |
+| `embedding_cache` | Directory for downloaded embedding models. Default `models/onnx` in the Potpie home. |
 | `embedding_device` | Where the embedding model runs: `auto` (an NVIDIA GPU when the `embeddings-gpu` extra can use one, otherwise the CPU), `cpu`, or `cuda`. Default `auto`. |
 | `resource_index` | Document index profile: `qdrant_hybrid` (default), `sqlite_fts`, or `none`. |
 | `graph.protocols` | `on` or `off` (default). Turns on the optional protocol ontology. |
 | `ledger.binding`, `ledger.org`, `ledger.url` | Event Ledger binding. `potpie ledger use` sets these keys. |
+
+`set` also accepts three older key names, which the daemon reads when the
+current name is not set: `embedding_provider` and `embedding_backend` for
+`embedder`, and `sentence_transformer_model` for `embedding_model`. They follow
+the rules of the current key, so they can only be set globally. `explain`
+reports their values under the current key.
 
 The daemon reads the embedding, document index, and `graph.protocols` keys when it starts. After you change one of them, run `potpie daemon restart`. The `profile` and `home` keys record the choices made at setup, and the daemon does not read them. The daemon takes its graph backend from `CONTEXT_ENGINE_BACKEND` (or the legacy `GRAPH_DB_BACKEND` variable if `CONTEXT_ENGINE_BACKEND` is unset), then from the `backend` key that setup saves, then from the platform default. `potpie daemon restart` keeps the backend of the running daemon. To change the backend, run `potpie daemon stop`, then `potpie setup --backend <profile>`, which saves the new backend and starts the daemon on it.
 

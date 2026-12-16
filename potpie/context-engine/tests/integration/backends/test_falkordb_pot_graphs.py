@@ -20,6 +20,9 @@ from potpie_context_engine.adapters.outbound.graph.backends.falkordb_backend imp
 from potpie_context_engine.adapters.outbound.graph.falkordb_adoption import (
     adopted_key,
 )
+from potpie_context_engine.adapters.outbound.graph.falkordb_record_ids import (
+    backfill_record_ids,
+)
 from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
     POT_RANGE_INDEXES,
     FalkorDBGraphProvider,
@@ -394,6 +397,32 @@ def test_provisioning_copies_every_pot_out_of_the_shared_graph(database, base):
     assert backend.provision().ok
     assert backend.graph_provider.pot_ids() == ["pot-a", "pot-b"]
     assert objects(backend, "pot-b") == ["service:cache"]
+
+
+def test_records_from_before_record_id_take_writes_after_the_backfill(database, base):
+    old = shared_backend(database, base)
+    write(old, "pot-a", dependency("service:db"), "a1")
+    shared = database.select_graph(base)
+    # Releases up to 2.0.1 stored only ``uuid``.
+    shared.query("MATCH (n:Entity) REMOVE n.record_id")
+    shared.query("MATCH ()-[r]->() REMOVE r.record_id")
+    with pytest.raises(Exception, match="no record_id"):
+        write(old, "pot-a", dependency("service:db", summary="changed"), "a2")
+
+    done = backfill_record_ids(database, base)
+
+    assert (done.entities, done.claims, done.unidentified) == (2, 1, 0)
+    unmatched = "MATCH (n:Entity) WHERE n.record_id <> n.uuid RETURN count(n)"
+    assert shared.ro_query(unmatched).result_set == [[0]]
+    backend = pots_backend(database, base)
+    write(backend, "pot-a", dependency("service:db", summary="changed"), "a2")
+    assert (
+        backend.claim_query.entity_properties(pot_id="pot-a", entity_key="service:web")[
+            "summary"
+        ]
+        == "changed"
+    )
+    assert backfill_record_ids(database, base) == type(done)()
 
 
 def test_a_delete_sees_the_whole_history_whatever_the_limit_does(tmp_path, monkeypatch):

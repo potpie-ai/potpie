@@ -47,6 +47,9 @@ from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import 
     visible_cypher,
     visible_only,
 )
+from potpie_context_engine.adapters.outbound.graph.claim_text_tokens import (
+    TEXT_TOKENS,
+)
 from potpie_context_engine.adapters.outbound.graph.falkordb_claim_cypher import (
     one_pot_per_graph,
 )
@@ -67,12 +70,16 @@ _HYDRATE_BATCH = 500
 
 # Steps a path search may read per hop before it reports itself incomplete.
 _MAX_PATH_STEPS = 50_000
+# Subjects whose claims a whole-pot slice reads before it sorts every claim.
+# A large pot fills the page from its first subjects; 6,000 is half as many
+# again as the edges of a page, for subjects that have no claim to show.
+_PAGE_SUBJECTS = 6000
 
 _LIVE = (
     "coalesce(r.retired,false)=false AND coalesce(a.retired,false)=false "
     "AND coalesce(b.retired,false)=false"
 )
-_EDGE_PROPS = "r{.*, fact_embedding: NULL} AS props"
+_EDGE_PROPS = f"r{{.*, fact_embedding: NULL, {TEXT_TOKENS}: NULL}} AS props"
 
 
 def _visible(elements: tuple[str, ...]) -> str:
@@ -92,6 +99,12 @@ def _nodes_cypher(per_pot: bool, *, visible: tuple[str, ...] = ()) -> str:
         "THEN 1 ELSE 0 END, e.entity_key LIMIT $limit "
         "RETURN e.entity_key AS key, labels(e) AS labels, properties(e) AS props"
     )
+
+
+_EDGE_ORDER = (
+    "a.entity_key, b.entity_key, r.name, r.claim_key,"
+    " coalesce(r.record_id, r.uuid), id(r)"
+)
 
 
 def _edges_cypher(
@@ -119,11 +132,53 @@ def _edges_cypher(
         + ("" if include_invalid else " AND r.invalid_at IS NULL")
         + (" AND r.name IN $preds" if predicates else "")
         + _visible(visible)
-        # The page is ordered and cut before any property map is built.
+        # The page is ordered and cut before any property map is built. The
+        # claim's id settles claims that tie on every other key, here and in
+        # ``_first_edges_cypher``, so pages read with SKIP neither repeat nor
+        # leave out a claim.
         + "\nWITH a, r, b ORDER BY CASE WHEN a.entity_key STARTS WITH 'docsection:'"
         " OR b.entity_key STARTS WITH 'docsection:' THEN 1 ELSE 0 END,"
-        " a.entity_key, b.entity_key, r.name, r.claim_key,"
-        " coalesce(r.record_id, r.uuid) SKIP $skip LIMIT $limit"
+        f" {_EDGE_ORDER} SKIP $skip LIMIT $limit"
+        "\nRETURN a.entity_key AS source, b.entity_key AS target,"
+        f" r.name AS predicate, {_EDGE_PROPS}"
+    )
+
+
+def _first_edges_cypher(
+    *, predicates: bool, include_invalid: bool, visible: tuple[str, ...] = ()
+) -> str:
+    """The first page of ``_edges_cypher``, read from the pot's first subjects.
+
+    That order puts claims with no ``docsection:`` endpoint first, by subject
+    key. So the claims of the ``$subjects`` smallest such keys, in the same
+    order, are the head of it: every other claim sorts after them. The query
+    returns them only when they fill the page and the last one is
+    ``settled``: its subject is not the last one read, whose key a second
+    entity cut off by the limit may share, unless every subject was read.
+    Otherwise it returns nothing, and the caller sorts every claim.
+
+    For a pot's own graph only: the subjects are not scoped by pot.
+    """
+    return (
+        # ``coalesce``: an entity without a key sorts with these, and last.
+        "MATCH (s:Entity) WHERE"
+        " coalesce(s.entity_key STARTS WITH 'docsection:', false) = false"
+        " AND coalesce(s.retired,false)=false"
+        "\nWITH s ORDER BY s.entity_key LIMIT $subjects"
+        "\nWITH collect(s) AS first UNWIND first AS a"
+        "\nMATCH (a)-[r:RELATES_TO]->(b:Entity)"
+        f" WHERE {_LIVE}"
+        " AND coalesce(b.entity_key STARTS WITH 'docsection:', false) = false"
+        + ("" if include_invalid else " AND r.invalid_at IS NULL")
+        + (" AND r.name IN $preds" if predicates else "")
+        + _visible(visible)
+        + "\nWITH a, r, b, (size(first) < $subjects"
+        " OR a.entity_key <> last(first).entity_key) AS settled"
+        f" ORDER BY {_EDGE_ORDER} LIMIT $limit"
+        # No property map is built for a page that is not used.
+        "\nWITH collect([a, r, b, settled]) AS page"
+        " WHERE size(page) = $limit AND last(page)[3]"
+        "\nUNWIND page AS claim WITH claim[0] AS a, claim[1] AS r, claim[2] AS b"
         "\nRETURN a.entity_key AS source, b.entity_key AS target,"
         f" r.name AS predicate, {_EDGE_PROPS}"
     )
@@ -200,13 +255,16 @@ def _is_embedding(key: str, value: Any) -> bool:
     return False
 
 
-def _clean_props(props: Any) -> dict[str, Any]:
+def _clean_props(props: Any, *, claim: bool = False) -> dict[str, Any]:
+    """``props`` without what the engine stores for itself: a claim's
+    exact-text tokens are left out, an entity's property of that name is not."""
     if not isinstance(props, Mapping):
         return {}
+    hidden = ("group_id", TEXT_TOKENS) if claim else ("group_id",)
     return {
         k: v
         for k, v in props.items()
-        if k not in ("group_id",) and not _is_embedding(str(k), v)
+        if k not in hidden and not _is_embedding(str(k), v)
     }
 
 
@@ -403,21 +461,34 @@ class FalkorDBInspection:
         server_limit: int | None,
         limit_known: bool,
         include_invalid: bool = False,
+        first: str | None = None,
     ) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
         """Edge records with their cleaned properties, read page by page.
 
         Validity compares parsed instants after the query, so a page can hold
         fewer current edges than it read; the next page fills the gap. The
         query carries its own visibility check, before its page is cut.
+        ``first``, when given, is tried for the first page with
+        ``$subjects`` and answers it when it returns rows.
         """
         # Rows rejected after the query still cost a round trip each page,
         # so a small limit never means tiny pages.
         page = max(page, _MIN_PAGE)
         skip = 0
         while True:
-            recs = self._query(cypher, {**params, "skip": skip, "limit": page}, allowed)
+            recs = []
+            if first is not None and skip == 0:
+                recs = self._query(
+                    first,
+                    {**params, "limit": page, "subjects": _PAGE_SUBJECTS},
+                    allowed,
+                )
+            if not recs:
+                recs = self._query(
+                    cypher, {**params, "skip": skip, "limit": page}, allowed
+                )
             for rec in recs:
-                props = _clean_props(rec.get("props"))
+                props = _clean_props(rec.get("props"), claim=True)
                 if include_invalid or claim_is_applicable(
                     row_from_record({"props": props})
                 ):
@@ -473,23 +544,33 @@ class FalkorDBInspection:
         server_limit, limit_known = self._server_limit(pot_id)
         if preds:
             edge_params["preds"] = preds
+        shape: dict[str, Any] = {
+            "predicates": bool(preds),
+            "include_invalid": bool(filter_.include_invalidated),
+            "visible": ("r", "a", "b") if visible else (),
+        }
+        # A pot whose entities fit the node page is cheap to sort whole. A
+        # larger one starts from its first subjects, and one whose first
+        # subjects cannot fill the page, because few of its entities have
+        # claims to show, is read twice.
+        first = (
+            _first_edges_cypher(**shape)
+            if self._per_pot and _PAGE_SUBJECTS and len(node_recs) > _MAX_NODES
+            else None
+        )
         edge_recs = list(
             islice(
                 (
                     (rec, props)
                     for rec, props in self._current_edges(
-                        _edges_cypher(
-                            self._per_pot,
-                            predicates=bool(preds),
-                            include_invalid=bool(filter_.include_invalidated),
-                            visible=("r", "a", "b") if visible else (),
-                        ),
+                        _edges_cypher(self._per_pot, **shape),
                         edge_params,
                         allowed,
                         page=max_edges + 1,
                         server_limit=server_limit,
                         limit_known=limit_known,
                         include_invalid=bool(filter_.include_invalidated),
+                        first=first,
                     )
                     if rec["source"] in kept_nodes and rec["target"] in kept_nodes
                 ),
@@ -586,7 +667,9 @@ class FalkorDBInspection:
                     # and the retired flag out of both.
                     properties={
                         key: value
-                        for key, value in _clean_props(claim_properties(row)).items()
+                        for key, value in _clean_props(
+                            claim_properties(row), claim=True
+                        ).items()
                         if value is not None
                     }
                     | ({"retired": True} if row.retired else {}),

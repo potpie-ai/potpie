@@ -867,13 +867,7 @@ def test_graph_history_plan_returns_envelope() -> None:
 
 @pytest.mark.parametrize(
     ("app_name", "argv"),
-    [
-        ("graph", ["propose", "--file", "{file}"]),
-        (
-            "root",
-            ["record", "--type", "feature_note", "--summary", "retry with backoff"],
-        ),
-    ],
+    [("graph", ["propose", "--file", "{file}"])],
 )
 def test_engine_calls_go_to_the_pot_the_cli_resolved(
     monkeypatch, tmp_path, app_name, argv
@@ -884,7 +878,6 @@ def test_engine_calls_go_to_the_pot_the_cli_resolved(
     matched differently (exact keys only, else the active pot), so a command
     run in a subdirectory of a linked repo reported one pot and wrote another.
     """
-    from potpie.cli.commands import query
     from potpie.cli.main import app as root_app
 
     seen: list[str | None] = []
@@ -897,9 +890,8 @@ def test_engine_calls_go_to_the_pot_the_cli_resolved(
         raise _Stop
 
     monkeypatch.setattr(graph, "get_root_runtime", lambda: None)
-    for module in (graph, query):
-        monkeypatch.setattr(module, "resolve_pot_id", lambda *_a, **_k: "pot_linked")
-        monkeypatch.setattr(module, "get_engine_client", _client)
+    monkeypatch.setattr(graph, "resolve_pot_id", lambda *_a, **_k: "pot_linked")
+    monkeypatch.setattr(graph, "get_engine_client", _client)
     payload_file = tmp_path / "mutation.json"
     payload_file.write_text(json.dumps(_valid_mutation_payload()), encoding="utf-8")
     argv = [arg.format(file=payload_file) for arg in argv]
