@@ -173,11 +173,12 @@ class LocalPotManagementService:
         return self.store.pot_settings(pot_id=pot_id)
 
     def set_pot_setting(self, *, pot_id: str, key: str, value: str) -> None:
-        self._require_live(pot_id, verb="take settings")
-        self.store.set_pot_setting(pot_id=pot_id, key=key, value=value)
+        target = self._require_live(pot_id, verb="take settings")
+        self.store.set_pot_setting(pot_id=target.pot_id, key=key, value=value)
 
     def unset_pot_setting(self, *, pot_id: str, key: str) -> bool:
-        return self.store.unset_pot_setting(pot_id=pot_id, key=key)
+        target = self._require_live(pot_id, verb="change settings")
+        return self.store.unset_pot_setting(pot_id=target.pot_id, key=key)
 
     # --- repo-local routing defaults ----------------------------------------
     def repo_default(self, *, repo: str) -> str | None:

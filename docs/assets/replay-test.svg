@@ -1,0 +1,23 @@
+<svg font-family="'Sulphur Point', sans-serif" font-weight="700" xmlns="http://www.w3.org/2000/svg" width="704" height="280" viewBox="0 0 704 280" role="img">
+<title>Compare two deliveries of the same event with and without a duplicate-event guard</title>
+<rect width="704" height="280" fill="#FFFFFF"/>
+<text x="336" y="59.98" font-size="24" fill="#022D2C" text-anchor="middle">First delivery</text>
+<text x="560" y="59.98" font-size="24" fill="#022D2C" text-anchor="middle">Same event again</text>
+<path d="M184 112 L264 112 M256 120 L264 112 L256 104" fill="none" stroke="#000000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M408 112 L488 112 M480 120 L488 112 L480 104" fill="none" stroke="#000000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="40" y="96" width="144" height="32" rx="8" fill="#022D2C"/>
+<text x="112" y="116.32" font-size="13" fill="#B4D13F" text-anchor="middle">Guard on</text>
+<rect x="264" y="96" width="144" height="32" rx="8" fill="#FFFFFF" stroke="#000000" stroke-width="1"/>
+<text x="336" y="116.32" font-size="13" fill="#022D2C" text-anchor="middle">Process</text>
+<rect x="488" y="96" width="144" height="32" rx="8" fill="#FFFFFF" stroke="#000000" stroke-width="1"/>
+<text x="560" y="116.32" font-size="13" fill="#022D2C" text-anchor="middle">Skip</text>
+<path d="M184 176 L264 176 M256 184 L264 176 L256 168" fill="none" stroke="#000000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M408 176 L488 176 M480 184 L488 176 L480 168" fill="none" stroke="#000000" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="40" y="160" width="144" height="32" rx="8" fill="#022D2C"/>
+<text x="112" y="180.32" font-size="13" fill="#B4D13F" text-anchor="middle">Guard off</text>
+<rect x="264" y="160" width="144" height="32" rx="8" fill="#FFFFFF" stroke="#000000" stroke-width="1"/>
+<text x="336" y="180.32" font-size="13" fill="#022D2C" text-anchor="middle">Process</text>
+<rect x="488" y="160" width="144" height="32" rx="8" fill="#F7FFD9" stroke="#B4D13F" stroke-width="1"/>
+<text x="560" y="180.32" font-size="13" fill="#022D2C" text-anchor="middle">Process twice*</text>
+<text x="40" y="236.32" font-size="13" fill="#022D2C" text-anchor="start">*If nothing else in the handler prevents a second write.</text>
+</svg>

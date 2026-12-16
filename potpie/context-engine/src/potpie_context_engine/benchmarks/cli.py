@@ -117,7 +117,6 @@ def _configure_logging(verbose: bool) -> None:
             "httpcore",
             "openai",
             "urllib3",
-            "neo4j",
             "sqlalchemy",
             "app",
             "adapters",

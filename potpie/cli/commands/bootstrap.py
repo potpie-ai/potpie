@@ -85,6 +85,7 @@ from potpie.config.settings import (
 from potpie_context_engine.bootstrap import sentry_metrics_runtime
 from potpie_context_engine.domain.embedding_modes import normalize_embedding_mode
 from potpie_context_engine.core.lifecycle import SetupPlan, SetupReport
+from potpie_context_engine.core.errors import CapabilityNotImplemented
 from potpie_context_engine.core.ports.agent_context import StatusReport
 from potpie_context_engine.requests import DataPlaneStatusRequest, QualityRequest
 
@@ -627,14 +628,26 @@ def register(root: typer.Typer) -> None:
                 "(same as `potpie config list`)."
             ),
         ),
+        pot: str = typer.Option(
+            None, "--pot", help="Read this pot's own value instead of the global one."
+        ),
     ) -> None:
         with contract():
             if key is None:
-                _emit_config_list()
+                _emit_config_list(pot)
                 return
             # Distinct from the omitted argument above: `config get ''` reads a
             # key that cannot exist and must not answer like an unset one.
             key = require_text(key, argument="key", example="potpie config get backend")
+            if pot is not None:
+                directory, pot_id = _pot_settings_target(pot)
+                value = directory.pot_settings(pot_id=pot_id).get(key)
+                value = public_config_value(key, value)
+                emit(
+                    {key: value, "pot_id": pot_id},
+                    human=f"{key}={value}  (pot {pot_id})",
+                )
+                return
             value = get_config_service().get(key)
             value = public_config_value(key, value)
             emit({key: value}, human=f"{key}={value}")
@@ -675,14 +688,19 @@ def register(root: typer.Typer) -> None:
                     ),
                     exit_code=EXIT_VALIDATION,
                 )
+            # A blank value would persist as "" and be skipped by resolution:
+            # stored, listed, and read by nothing. `unset` is how to clear one.
+            value = require_text(
+                value, argument="value", example=f"potpie config unset {key}"
+            ).strip()
             setting = SETTINGS.get(key)
             if key == "resource_index":
                 value = _require_resource_index_profile(value)
             elif setting is not None:
                 value = _require_setting_value(setting, value)
+            _require_scope(key, "pot" if pot is not None else "global")
             pot_id = None
             if pot is not None:
-                _require_pot_scope(key)
                 directory, pot_id = _pot_settings_target(pot)
                 directory.set_pot_setting(pot_id=pot_id, key=key, value=value)
             else:
@@ -698,9 +716,7 @@ def register(root: typer.Typer) -> None:
             if pot_id is not None:
                 payload["pot_id"] = pot_id
                 human += f" for pot {pot_id}"
-            if key in _STARTUP_CONFIG_KEYS:
-                payload.update(_STARTUP_CONFIG_NOTE)
-                human += f"\n{_STARTUP_CONFIG_NOTE['next_action']}"
+            payload, human = _with_restart_note(key, payload, human)
             emit(payload, human=human)
 
     @config_app.command("unset")
@@ -721,32 +737,35 @@ def register(root: typer.Typer) -> None:
             key = require_text(
                 key, argument="key", example="potpie config unset github_token"
             )
+            payload: dict[str, object] = {"key": key}
             if pot is not None:
                 directory, pot_id = _pot_settings_target(pot)
                 removed = directory.unset_pot_setting(pot_id=pot_id, key=key)
-                payload = {"key": key, "removed": removed, "pot_id": pot_id}
+                payload.update(removed=removed, pot_id=pot_id)
                 human = (
                     f"unset {key} for pot {pot_id}"
                     if removed
                     else f"{key} was not set for pot {pot_id} (nothing removed)"
                 )
-                emit(payload, human=human)
-                return
-            removed = get_config_service().unset(key)
-            payload: dict[str, object] = {"key": key, "removed": removed}
-            human = (
-                f"unset {key}" if removed else f"{key} was not set (nothing removed)"
-            )
-            if removed and key in _STARTUP_CONFIG_KEYS:
-                payload.update(_STARTUP_CONFIG_NOTE)
-                human += f"\n{_STARTUP_CONFIG_NOTE['next_action']}"
+            else:
+                removed = get_config_service().unset(key)
+                payload["removed"] = removed
+                human = (
+                    f"unset {key}"
+                    if removed
+                    else f"{key} was not set (nothing removed)"
+                )
+            if removed:
+                payload, human = _with_restart_note(key, payload, human)
             emit(payload, human=human)
 
     @config_app.command("explain")
     def config_explain(
         key: str,
         pot: str = typer.Option(
-            None, "--pot", help="Pot whose own value to consider (default: active pot)."
+            None,
+            "--pot",
+            help="Pot whose own value to consider (default: the pot search uses here).",
         ),
     ) -> None:
         """Show a setting's effective value, which layer supplied it, and every layer."""
@@ -764,19 +783,17 @@ def register(root: typer.Typer) -> None:
                     exit_code=EXIT_VALIDATION,
                 )
             directory = pot_id = None
-            if "pot" in setting.scopes:
-                if pot is not None:
-                    directory, pot_id = _pot_settings_target(pot)
-                else:
-                    directory = pot_directory(runtime=get_root_runtime())
-                    active = directory.active_pot()
-                    pot_id = active.pot_id if active else None
-                    if not callable(getattr(directory, "pot_settings", None)):
-                        directory = None
+            if pot is not None:
+                # Checked first so a bad or blank --pot is refused for every
+                # key, not only the ones a pot can set.
+                _require_scope(key, "pot")
+                directory, pot_id = _pot_settings_target(pot)
+            elif "pot" in setting.scopes:
+                directory, pot_id = _implicit_pot_settings_target()
             resolver = SettingsResolver(config=get_config_service(), pots=directory)
             layers = resolver.layers(key, pot_id=pot_id)
             try:
-                resolved = resolver.resolve(key, pot_id=pot_id)
+                resolved = resolver.resolve_layers(key, layers)
             except SettingError as exc:
                 fail(
                     code="validation_error",
@@ -922,9 +939,6 @@ def _resource_doctor_human(resources: dict, index: dict) -> str:
 
 #: Keys the local runtime reads once, when it is composed. A daemon that is
 #: already running keeps serving the value it started with.
-_STARTUP_CONFIG_KEYS: frozenset[str] = frozenset(
-    setting.key for setting in SETTINGS if setting.restart_required
-)
 _STARTUP_CONFIG_NOTE: dict[str, object] = {
     "restart_required": True,
     "next_action": (
@@ -932,6 +946,18 @@ _STARTUP_CONFIG_NOTE: dict[str, object] = {
         "run 'potpie daemon restart' if a daemon is running"
     ),
 }
+
+
+def _with_restart_note(
+    key: str, payload: dict[str, object], human: str
+) -> tuple[dict[str, object], str]:
+    """Add the restart note when the runtime reads ``key`` only at startup."""
+    setting = SETTINGS.get(key)
+    if setting is None or not setting.restart_required:
+        return payload, human
+    return {**payload, **_STARTUP_CONFIG_NOTE}, (
+        f"{human}\n{_STARTUP_CONFIG_NOTE['next_action']}"
+    )
 
 
 def _require_setting_value(setting: Setting, value: str) -> str:
@@ -952,9 +978,12 @@ def _require_setting_value(setting: Setting, value: str) -> str:
         )
 
 
-def _require_pot_scope(key: str) -> None:
+def _require_scope(key: str, scope: str) -> None:
+    """Refuse a write or read at a layer the setting does not support."""
     setting = SETTINGS.get(key)
-    if setting is None or "pot" not in setting.scopes:
+    if setting is None or scope in setting.scopes:
+        return
+    if scope == "pot":
         per_pot = [s.key for s in SETTINGS if "pot" in s.scopes]
         fail(
             code="validation_error",
@@ -963,20 +992,51 @@ def _require_pot_scope(key: str) -> None:
             next_action=f"drop --pot: potpie config set {key} <value>",
             exit_code=EXIT_VALIDATION,
         )
+    fail(
+        code="validation_error",
+        message=f"{key} can only be set per pot, not globally",
+        detail={"key": key},
+        next_action=f"potpie config set {key} <value> --pot <pot>",
+        exit_code=EXIT_VALIDATION,
+    )
+
+
+def _pot_settings_directory(host):
+    """The current origin's pot directory, refusing one without pot settings."""
+    directory = pot_directory(runtime=host)
+    if not getattr(directory, "supports_pot_settings", False):
+        raise CapabilityNotImplemented(
+            "host.pot_settings",
+            detail="this host does not store per-pot settings",
+            recommended_next_action="use a local pot, or set the value globally",
+        )
+    return directory
 
 
 def _pot_settings_target(pot: str):
-    """The pot directory that stores per-pot settings, and the pot's id."""
+    """The pot directory that stores per-pot settings, and the named pot's id."""
     host = get_root_runtime()
-    pot_id = resolve_pot_id(host, pot, infer_from_repo=False)
+    directory = _pot_settings_directory(host)
+    return directory, resolve_pot_id(host, pot, infer_from_repo=False)
+
+
+def _implicit_pot_settings_target():
+    """The pot ``search`` would use here, or no pot when there is none.
+
+    Same order as every pot-scoped command (repo default, the one pot linked to
+    this repo, the active pot), so ``explain`` describes the pot a search in
+    this directory actually reads. With no pot at all only the global layers
+    apply. A host without per-pot settings has no pot layer.
+    """
+    host = get_root_runtime()
     directory = pot_directory(runtime=host)
-    if not callable(getattr(directory, "pot_settings", None)):
-        fail(
-            code="capability_not_implemented",
-            message="This host does not store per-pot settings.",
-            next_action="use a local pot, or set the value globally",
-        )
-    return directory, pot_id
+    if not getattr(directory, "supports_pot_settings", False):
+        return None, None
+    if directory.active_pot() is None and not repo_default_pot_id(
+        host, current_repo_identity_for_cli()
+    ):
+        return None, None
+    return directory, resolve_pot_id(host)
 
 
 def _require_resource_index_profile(value: str) -> str:
@@ -990,10 +1050,9 @@ def _require_resource_index_profile(value: str) -> str:
         KNOWN_PROFILES,
     )
 
-    normalized = value.strip().lower().replace("-", "_")
-    if normalized in {"off", "disabled"}:
-        normalized = "none"
-    if normalized not in KNOWN_PROFILES:
+    try:
+        return SETTINGS.require("resource_index").normalize(value)
+    except SettingError:
         fail(
             code="validation_error",
             message=f"unknown resource index profile {value!r}",
@@ -1001,7 +1060,6 @@ def _require_resource_index_profile(value: str) -> str:
             next_action=f"use one of: {', '.join(KNOWN_PROFILES)}",
             exit_code=EXIT_VALIDATION,
         )
-    return normalized
 
 
 def _build_context_status_report(

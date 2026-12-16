@@ -12,7 +12,7 @@ SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
 
 .DEFAULT_GOAL := help
-.PHONY: help ui-build ui-build-ci cli-install cli-update cli-uninstall cli-status test-root test-product test-context-engine test-parsing test-integrations
+.PHONY: help ui-build ui-build-ci cli-install cli-update cli-uninstall cli-status test-root test-product test-context-engine test-parsing test-integrations check-graph-write
 
 ##@ Help
 
@@ -28,7 +28,7 @@ help: ## Show this help
 # the global `potpie` / `potpie-daemon` on your PATH run straight from the repo
 # source, so code changes — including the in-process daemon — are live on the
 # next invocation with no reinstall. The CLI also auto-loads this repo's .env
-# (Neo4j/Postgres creds) regardless of which directory you run it from, so a
+# (graph and Postgres settings) regardless of which directory you run it from, so a
 # global `potpie` reaches your local backends out of the box. Re-run
 # `make cli-install` only when dependencies or entry points change.
 CE_DIR := potpie/context-engine
@@ -103,3 +103,8 @@ cli-status: ## Show the global potpie install + run a quick health check
 	else \
 	  echo "ui:       ✗ not built (run: make ui-build)"; \
 	fi
+
+##@ Verification
+
+check-graph-write: ## Model-check the pot graph write door, plan commit and idempotency keys (needs Java)
+	./scripts/check-graph-write.sh

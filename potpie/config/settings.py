@@ -22,6 +22,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Literal, Protocol
 
 Layer = Literal["request", "pot", "env", "global", "default"]
@@ -30,16 +31,18 @@ LAYERS: tuple[Layer, ...] = ("request", "pot", "env", "global", "default")
 GLOBAL = frozenset({"global"})
 GLOBAL_AND_POT = frozenset({"global", "pot"})
 
-_SWITCH = {
-    "on": "on",
-    "true": "on",
-    "yes": "on",
-    "1": "on",
-    "off": "off",
-    "false": "off",
-    "no": "off",
-    "0": "off",
-}
+_SWITCH: Mapping[str, str] = MappingProxyType(
+    {
+        "on": "on",
+        "true": "on",
+        "yes": "on",
+        "1": "on",
+        "off": "off",
+        "false": "off",
+        "no": "off",
+        "0": "off",
+    }
+)
 
 
 class SettingError(ValueError):
@@ -73,7 +76,7 @@ class Setting:
         if isinstance(value, bool):
             value = "on" if value else "off"
         text = str(value).strip()
-        if self.choices or self.aliases:
+        if self.choices:
             token = text.lower()
             token = self.aliases.get(token, token)
             if token not in self.choices:
@@ -101,6 +104,15 @@ class SettingsRegistry:
     def register(self, setting: Setting) -> Setting:
         if setting.key in self._settings:
             raise ValueError(f"setting {setting.key!r} is already registered")
+        if not setting.scopes or not setting.scopes <= GLOBAL_AND_POT:
+            raise ValueError(
+                f"setting {setting.key!r} scopes must be a non-empty subset of "
+                f"{sorted(GLOBAL_AND_POT)}"
+            )
+        if setting.aliases and not set(setting.aliases.values()) <= set(
+            setting.choices
+        ):
+            raise ValueError(f"setting {setting.key!r} aliases must map to its choices")
         if setting.default is not None and (setting.choices or setting.validate):
             setting.normalize(setting.default)
         self._settings[setting.key] = setting
@@ -141,6 +153,21 @@ def float_between(low: float, high: float) -> Callable[[str], str]:
     return check
 
 
+def _resource_index_profile(value: str) -> str:
+    """A profile the resource index registry accepts, normalized as it reads it."""
+    from potpie_context_engine.adapters.outbound.resources.index import KNOWN_PROFILES
+
+    name = value.strip().lower().replace("-", "_")
+    if name in {"off", "disabled"}:
+        name = "none"
+    if name not in KNOWN_PROFILES:
+        raise SettingError(
+            f"resource_index must be one of: {', '.join(KNOWN_PROFILES)} (got {value!r})",
+            next_action="potpie config set resource_index qdrant_hybrid",
+        )
+    return name
+
+
 def switch_setting(key: str, description: str, **kwargs: Any) -> Setting:
     return Setting(
         key=key,
@@ -154,20 +181,38 @@ def switch_setting(key: str, description: str, **kwargs: Any) -> Setting:
 SETTINGS = SettingsRegistry()
 for _setting in (
     Setting("profile", "Runtime profile written by setup."),
-    Setting("backend", "Graph backend profile."),
-    Setting("home", "Potpie home directory."),
-    Setting("embedder", "Embedding provider for semantic matching."),
-    Setting("embedding_model", "Embedding model name."),
-    Setting("embedding_cache", "Where embedding model weights are cached."),
+    Setting(
+        "backend",
+        "Graph backend profile chosen at setup. The daemon reads only "
+        "CONTEXT_ENGINE_BACKEND, falling back to the platform default.",
+        env="CONTEXT_ENGINE_BACKEND",
+    ),
+    Setting("home", "Potpie home directory.", env="CONTEXT_ENGINE_HOME"),
+    Setting(
+        "embedder",
+        "Embedding mode: auto, sentence-transformers, local, or none.",
+        env="CONTEXT_ENGINE_EMBEDDER",
+    ),
+    Setting(
+        "embedding_model",
+        "Sentence-transformer model name.",
+        default="all-MiniLM-L6-v2",
+        env="CONTEXT_ENGINE_EMBEDDING_MODEL",
+    ),
+    Setting(
+        "embedding_cache",
+        "Where embedding model weights are cached.",
+        env="CONTEXT_ENGINE_EMBEDDING_CACHE",
+    ),
     Setting("ledger.binding", "Event ledger binding."),
     Setting("ledger.org", "Event ledger organization."),
     Setting("ledger.url", "Event ledger URL."),
     Setting(
         "resource_index",
         "Retrieval index over stored document chunks.",
-        # The index registry validates profile names; ``config set`` checks
-        # them against it. Mirrors its ``DEFAULT_PROFILE``.
+        # Mirrors the index registry's ``DEFAULT_PROFILE`` and its spellings.
         default="qdrant_hybrid",
+        validate=_resource_index_profile,
         env="CONTEXT_ENGINE_RESOURCE_INDEX",
     ),
     Setting(
@@ -271,8 +316,16 @@ class SettingsResolver:
     def resolve(
         self, key: str, *, pot_id: str | None = None, request: object = None
     ) -> ResolvedSetting:
+        return self.resolve_layers(
+            key, self.layers(key, pot_id=pot_id, request=request)
+        )
+
+    def resolve_layers(
+        self, key: str, layers: Mapping[Layer, str | None]
+    ) -> ResolvedSetting:
+        """The first set value among ``layers``, as returned by :meth:`layers`."""
         setting = self.registry.require(key)
-        for layer, raw in self.layers(key, pot_id=pot_id, request=request).items():
+        for layer, raw in layers.items():
             if raw is None or not str(raw).strip():
                 continue
             try:

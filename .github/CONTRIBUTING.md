@@ -92,7 +92,7 @@ credentials.
 Potpie defaults to Ladybug on Windows and on macOS with `x86_64` Python
 (including under Rosetta). It defaults to FalkorDBLite on Linux and on macOS
 with `arm64` Python. Neither backend needs Docker. On Linux, the
-[prebuilt FalkorDBLite wheels](../docs/getting-started/installation.md#linux-arm64)
+[prebuilt FalkorDBLite wheels](../docs/installation.md#platform-notes)
 require glibc 2.34 or newer.
 
 If you need a different backend, set `CONTEXT_ENGINE_BACKEND=embedded` for
@@ -200,7 +200,7 @@ need the isolated services configured in the [regression workflow](workflows/tes
 
 ### Database recovery tests
 
-Context Engine recovery tests kill and restart disposable FalkorDB and Neo4j
+Context Engine recovery tests kill and restart disposable FalkorDB
 containers. Install Docker and start its daemon before running these tests:
 
 ```bash
@@ -256,7 +256,8 @@ for a maintainer to approve and merge it.
 
 ## Documentation
 
-User-facing docs live under [`docs/`](../docs/). Update the matching page when a
+User-facing docs live under [`docs/`](../docs/) and are published to
+[docs.potpie.ai](https://docs.potpie.ai). Update the matching page when a
 change affects a command, setup step, or integration. Keep examples consistent
 with the implemented behavior and check any commands you change.
 
