@@ -435,26 +435,45 @@ def test_entity_properties_cannot_move_the_entity_they_update(
     )
 
 
+@pytest.mark.parametrize("journaled", [False, True])
 def test_claim_writes_that_miss_the_plan_roll_back_without_a_receipt(
-    graph, monkeypatch
+    graph, monkeypatch, journaled
 ) -> None:
-    from potpie_context_engine.adapters.outbound.graph import falkordb_claims
+    from potpie_context_engine.adapters.outbound.graph import (
+        falkordb_claims,
+        falkordb_journal,
+    )
     from potpie_context_engine.core.mutation_execution import (
         MutationPersistenceError,
     )
 
-    original = falkordb_claims.encode_native_claims
+    # A claim whose endpoint is gone matches nothing, as a stale or racing
+    # read would. Journaled writes publish through their own query.
+    if journaled:
+        publish = falkordb_journal._publish_query
 
-    def lose_one_claim(graph, pipe, plan, params, *args, **kwargs):
-        original(graph, pipe, plan, params, *args, **kwargs)
-        # A create whose endpoint is gone matches nothing, as a stale or
-        # racing read would.
-        params["claim_creates"].append(
-            {**params["claim_creates"][0], "source": "service:gone"}
-        )
+        def lose_one_claim(*args, **kwargs):
+            query, params = publish(*args, **kwargs)
+            for rows in params.values():
+                for row in rows if isinstance(rows, list) else ():
+                    if isinstance(row, dict) and "src" in row:
+                        row["src"] = "record:gone"
+            return query, params
 
-    monkeypatch.setattr(falkordb_claims, "encode_native_claims", lose_one_claim)
+        monkeypatch.setattr(falkordb_journal, "_publish_query", lose_one_claim)
+    else:
+        encode = falkordb_claims.encode_native_claims
+
+        def lose_one_claim(graph, pipe, plan, params, *args, **kwargs):
+            encode(graph, pipe, plan, params, *args, **kwargs)
+            params["claim_creates"].append(
+                {**params["claim_creates"][0], "source": "service:gone"}
+            )
+
+        monkeypatch.setattr(falkordb_claims, "encode_native_claims", lose_one_claim)
     backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
+    if journaled:
+        backend.journal.activate(pot_id="p", rollback_enabled=True)
     mixed = MutationBatch(
         entity_upserts=[
             EntityUpsert("service:web", ("Entity", "Service")),
