@@ -16,6 +16,7 @@ and skipped for an in-process host.
 
 from __future__ import annotations
 
+import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,10 +24,18 @@ from typing import Callable
 
 from potpie_context_engine.core.errors import CapabilityNotImplemented
 from potpie_context_engine.domain.embedding_modes import (
+    AUTO_SENTENCE_TRANSFORMER_ALIASES,
     EMBEDDING_MODEL_PREP_SKIPPED_ALIASES,
+    GPU_EMBEDDINGS_INSTALL_HINT,
     SEMANTIC_EMBEDDER_ALIASES,
     SEMANTIC_EMBEDDINGS_INSTALL_HINT,
     normalize_embedding_mode,
+)
+from potpie_context_engine.adapters.outbound.intelligence.local_embedder import (
+    DEFAULT_EMBEDDING_MODEL,
+    configured_embedding_model,
+    unsupported_embedding_model,
+    upgraded_without_embeddings_extra,
 )
 from potpie_context_engine.domain.git_probe import current_git_remote
 from potpie_context_engine.core.repository_identity import repo_identity_key
@@ -310,14 +319,47 @@ class DefaultSetupOrchestrator:
         embedder = getattr(self.backend, "embedder", None)
         prepare = getattr(embedder, "prepare", None)
         if embedder is None or not callable(prepare):
-            if mode in SEMANTIC_EMBEDDER_ALIASES and (
-                getattr(embedder, "name", None) == "local-hashing-v1"
+            if (
+                embedder is None
+                and mode in SEMANTIC_EMBEDDER_ALIASES
+                and upgraded_without_embeddings_extra()
             ):
                 return StepResult(
                     "embeddings.model",
+                    SKIPPED if mode in AUTO_SENTENCE_TRANSFORMER_ALIASES else FAILED,
+                    "semantic search is off until the embeddings extra is "
+                    "installed again, so the stored vectors stay; "
+                    f"{SEMANTIC_EMBEDDINGS_INSTALL_HINT}",
+                    metadata={"mode": plan.embeddings, "extra_missing": True},
+                )
+            if (
+                embedder is None
+                and mode in SEMANTIC_EMBEDDER_ALIASES
+                and unsupported_embedding_model(plan.embedding_model)
+            ):
+                # The runtime turned semantic search off rather than switch
+                # encoders under stored vectors; say why, and what works.
+                return StepResult(
+                    "embeddings.model",
                     FAILED,
-                    "sentence-transformers is unavailable; using local-hashing-v1 "
-                    f"— {SEMANTIC_EMBEDDINGS_INSTALL_HINT}",
+                    f"{plan.embedding_model} is not a model fastembed supports, so "
+                    "semantic search is off; " + _model_fix(plan.embedding_model),
+                    metadata={
+                        "mode": plan.embeddings,
+                        "model": plan.embedding_model,
+                        "unsupported_model": True,
+                    },
+                )
+            if mode in SEMANTIC_EMBEDDER_ALIASES and (
+                getattr(embedder, "name", None) == "local-hashing-v1"
+            ):
+                # `auto` is the default, and a base install leaves the extra
+                # out on purpose: that is information, not a failed step.
+                return StepResult(
+                    "embeddings.model",
+                    SKIPPED if mode in AUTO_SENTENCE_TRANSFORMER_ALIASES else FAILED,
+                    "using the built-in local-hashing-v1 embedder; "
+                    f"{SEMANTIC_EMBEDDINGS_INSTALL_HINT}",
                     metadata={
                         "mode": plan.embeddings,
                         "model": plan.embedding_model,
@@ -343,9 +385,16 @@ class DefaultSetupOrchestrator:
             metadata = {}
         model = metadata.get("model") or plan.embedding_model
         cache = metadata.get("cache_folder")
+        device = metadata.get("device")
         detail = f"{model} ready"
+        if device:
+            detail = f"{detail} on {str(device).upper()}"
         if cache:
             detail = f"{detail} in {cache}"
+        if metadata.get("cuda_unavailable"):
+            detail = f"{detail}; CUDA did not start: {metadata['cuda_unavailable']}"
+        elif device == "cpu" and _nvidia_gpu_present():
+            detail = f"{detail}; {GPU_EMBEDDINGS_INSTALL_HINT}"
         return StepResult(
             "embeddings.model",
             DONE,
@@ -424,6 +473,30 @@ class DefaultSetupOrchestrator:
             )
         result = self.skills.install(agent=plan.agent)
         return f"installed {list(result.changed)} for {plan.agent}"
+
+
+def _model_fix(model: str) -> str:
+    """How to replace ``model``, from wherever it was set."""
+    saved = configured_embedding_model(include_env=False)
+    if saved != model:
+        # config.json holds another model, so this one is an override.
+        return (
+            f"{model} comes from CONTEXT_ENGINE_EMBEDDING_MODEL or "
+            "--embedding-model, which override the saved model; unset or change "
+            f"it, for example to {DEFAULT_EMBEDDING_MODEL}"
+        )
+    return (
+        "save a supported model with "
+        f"`potpie config set embedding_model {DEFAULT_EMBEDDING_MODEL}`, "
+        "then run `potpie setup` again"
+    )
+
+
+def _nvidia_gpu_present() -> bool:
+    """An NVIDIA driver is installed: its CLI is on PATH, or Linux exposes it."""
+    return (
+        shutil.which("nvidia-smi") is not None or Path("/proc/driver/nvidia").exists()
+    )
 
 
 def _describe(result: object) -> str | None:

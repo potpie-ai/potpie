@@ -195,6 +195,7 @@ def propose_mutation(
         GraphMutationPlanStatus.invalid.value,
         GraphMutationPlanStatus.conflict.value,
     }:
+        dropped: list[str] = []
         try:
             semantic_plan.prepared_at = now
             self.lowerer(request, semantic_plan)
@@ -205,6 +206,19 @@ def propose_mutation(
                 anchor=now,
                 provenance=semantic_plan.provenance,
             )
+            # Soft ontology repair drops edges whose endpoints don't fit. A plan
+            # that silently writes less than it was asked to would report
+            # claim keys that never land, so it is refused instead.
+            dropped = [
+                f"{item.get('from')} {item.get('entity_uuid')}"
+                for item in semantic_plan.batch.ontology_downgrades
+                if item.get("kind") == "edge_endpoint_mismatch"
+            ]
+            if dropped:
+                raise MutationBatchValidationError(
+                    "ontology would drop edges whose endpoint types do not fit: "
+                    + "; ".join(dropped)
+                )
             prepare_claim_assertions(
                 semantic_plan.batch,
                 pot_id=pot_id,
@@ -225,7 +239,7 @@ def propose_mutation(
             semantic_plan.issues = (
                 *semantic_plan.issues,
                 SemanticMutationValidationIssue(
-                    code="claim_lifecycle_conflict",
+                    code="invalid_endpoints" if dropped else "claim_lifecycle_conflict",
                     message=str(exc),
                 ),
             )

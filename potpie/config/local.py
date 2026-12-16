@@ -37,6 +37,8 @@ KNOWN_CONFIG_KEYS: tuple[str, ...] = (
     "embedder",
     "embedding_model",
     "embedding_cache",
+    # Where the embedding model runs: auto (CUDA when available), cpu or cuda.
+    "embedding_device",
     "ledger.binding",
     "ledger.org",
     "ledger.url",
@@ -198,7 +200,9 @@ class LocalConfigService:
         with local_json_transaction(self._path, default_factory=dict) as data:
             # Only fill values the user has not already set (idempotent re-runs).
             data.setdefault("profile", plan.mode)
-            data.setdefault("backend", plan.backend)
+            # Always the backend this run set up: daemons started later without
+            # CONTEXT_ENGINE_BACKEND read it here (``default_backend_profile``).
+            data["backend"] = plan.backend
             data.setdefault("home", str(self.home))
             data.setdefault("embedder", plan.embeddings)
             data.setdefault("embedding_model", plan.embedding_model)
@@ -289,7 +293,7 @@ def _embedding_cache_location(plan: SetupPlan, *, home: Path) -> str | None:
         in EMBEDDING_MODEL_PREP_SKIPPED_ALIASES
     ):
         return None
-    return embedding_cache_override() or str(home / "models" / "sentence-transformers")
+    return embedding_cache_override() or str(home / "models" / "onnx")
 
 
 __all__ = [

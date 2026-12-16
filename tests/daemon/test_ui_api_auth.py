@@ -3,10 +3,10 @@
 The explorer API binds loopback, but every other process on this machine is on
 loopback too, and so is any web page the user visits. Without a gate any of
 them could read the whole project-memory graph, and one anonymous
-``POST /ui/api/pots/use`` moved the pot the CLI works against.
+``POST /ui/api/pots/use`` once moved the pot the CLI works against.
 
-What is pinned here: every JSON route refuses an anonymous caller, the mutation
-refuses before it reaches the pot service, the browser gets in through a
+What is pinned here: every JSON route refuses an anonymous caller, no route
+moves the CLI's pot at all, the browser gets in through a
 single-use handoff instead of holding the token, a page under another origin or
 another host name (DNS rebinding) is turned away, and the page itself still
 loads without a credential (it has to, in order to run the handoff).
@@ -35,7 +35,6 @@ ORIGIN = "http://127.0.0.1:8765"
 #: later without an entry here fails rather than quietly shipping open.
 API_CALLS: dict[tuple[str, str], dict[str, Any]] = {
     ("GET", "/ui/api/pots"): {},
-    ("POST", "/ui/api/pots/use"): {"json": {"ref": "default"}},
     ("POST", "/ui/api/handoff"): {},
     ("GET", "/ui/api/catalog"): {},
     ("GET", "/ui/api/status"): {},
@@ -174,6 +173,35 @@ class _EngineClient:
 
         return Success(_Backend.inspection.slice(pot_id=self.pot_id, filter_=None))
 
+    async def neighborhood(self, request: Any) -> Any:
+        from potpie_context_engine import Success
+
+        return Success(
+            _Backend.inspection.neighborhood(
+                pot_id=self.pot_id, entity_key=request.entity_key, depth=1
+            )
+        )
+
+    async def data_plane_status(self, request: Any) -> Any:
+        from potpie_context_engine import Success
+
+        return Success(_Graph().data_plane_status(self.pot_id))
+
+    async def catalog(self, request: Any) -> Any:
+        from potpie_context_engine import Success
+
+        return Success(_Graph().catalog(request))
+
+    async def search_entities(self, request: Any) -> Any:
+        from potpie_context_engine import Success
+
+        return Success(_Graph().search_entities(request))
+
+    async def read(self, request: Any) -> Any:
+        from potpie_context_engine import Success
+
+        return Success(_Graph().read(request))
+
 
 @pytest.fixture
 def pots() -> _Pots:
@@ -294,24 +322,19 @@ def test_a_router_mounted_without_a_credential_serves_nothing(pots: _Pots) -> No
     assert response.status_code == 401
 
 
-def test_the_pot_switch_is_refused_before_it_reaches_the_pot_service(
-    anonymous: TestClient, pots: _Pots
+def test_no_credential_lets_the_explorer_move_the_clis_pot(
+    anonymous: TestClient, authorized: TestClient, pots: _Pots
 ) -> None:
-    """The mutation is the sharp end: one anonymous POST moved the active pot,
-    so it has to be refused before anything is written."""
-    response = anonymous.post("/ui/api/pots/use", json={"ref": "default"})
+    """Picking a pot in the page changes only the page: the browser surface has
+    no route that moves the pot (or host) the CLI works against."""
+    _sign_in(anonymous, authorized)
 
-    assert response.status_code == 401
+    for client in (anonymous, authorized):
+        response = client.post(
+            "/ui/api/pots/use", json={"ref": "default"}, headers={"Origin": ORIGIN}
+        )
+        assert response.status_code in (404, 405)
     assert pots.used == []
-
-
-def test_the_daemon_token_still_switches_pots(
-    authorized: TestClient, pots: _Pots
-) -> None:
-    body = authorized.post("/ui/api/pots/use", json={"ref": "default"}).json()
-
-    assert body == {"id": "pot_1", "name": "default", "origin": "local", "active": True}
-    assert pots.used == ["default"]
 
 
 def test_framework_schema_and_docs_pages_are_not_served(
@@ -456,23 +479,6 @@ def test_a_new_daemon_boot_forgets_every_session(
 # --- cross-origin ----------------------------------------------------------
 
 
-def test_a_cross_origin_switch_is_refused_even_with_a_session(
-    anonymous: TestClient, authorized: TestClient, pots: _Pots
-) -> None:
-    """SameSite should already keep the cookie off another site's request; this
-    is the second lock."""
-    _sign_in(anonymous, authorized)
-
-    response = anonymous.post(
-        "/ui/api/pots/use",
-        json={"ref": "default"},
-        headers={"Origin": "http://evil.example"},
-    )
-
-    assert response.status_code == 403
-    assert pots.used == []
-
-
 def test_a_cross_origin_read_is_refused_even_with_a_session(
     anonymous: TestClient, authorized: TestClient
 ) -> None:
@@ -487,20 +493,19 @@ def test_a_cross_origin_read_is_refused_even_with_a_session(
 
 @pytest.mark.parametrize("name", ["127.0.0.1", "localhost"])
 def test_the_pages_own_origin_is_not_cross_origin(
-    anonymous: TestClient, authorized: TestClient, pots: _Pots, name: str
+    anonymous: TestClient, authorized: TestClient, name: str
 ) -> None:
     """Both names reach the same loopback daemon, and the browser echoes back
     whichever the URL used."""
     _sign_in(anonymous, authorized)
 
     response = anonymous.post(
-        "/ui/api/pots/use",
-        json={"ref": "default"},
+        "/ui/api/telemetry/session",
+        json={"had_graph": False},
         headers={"Origin": f"http://{name}:8765", "Referer": f"http://{name}:8765/ui"},
     )
 
     assert response.status_code == 200, response.text
-    assert pots.used == ["default"]
 
 
 def test_the_session_beacon_from_the_page_is_accepted(
@@ -532,18 +537,19 @@ def test_the_session_beacon_from_the_page_is_accepted(
     ],
 )
 def test_an_origin_this_daemon_cannot_be_at_is_refused(
-    anonymous: TestClient, authorized: TestClient, pots: _Pots, origin: str
+    anonymous: TestClient, authorized: TestClient, origin: str
 ) -> None:
     """The expectation is stated (loopback names, the port the socket is bound
     to), not read off the request's own ``Host`` header."""
     _sign_in(anonymous, authorized)
 
     response = anonymous.post(
-        "/ui/api/pots/use", json={"ref": "default"}, headers={"Origin": origin}
+        "/ui/api/telemetry/session",
+        json={"had_graph": False},
+        headers={"Origin": origin},
     )
 
     assert response.status_code == 403, response.text
-    assert pots.used == []
 
 
 # --- DNS rebinding: Host allowlist -----------------------------------------
