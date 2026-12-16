@@ -235,6 +235,17 @@ _VIEW_LIST: tuple[GraphViewSpec, ...] = (
         inline_relations=("OWNED_BY", "MEMBER_OF"),
     ),
     _v(
+        "code_topology",
+        "code_matches",
+        v1_include="code",
+        description="Places in the pot's local checkouts that match a query: "
+        "definitions by name, files by path, and lines by text, each collapsed "
+        "to its enclosing definition with a path, line range and snippet.",
+        inputs=("query", "repo"),
+        inline_relations=(),
+        ranking_inputs=("semantic_similarity",),
+    ),
+    _v(
         "knowledge",
         "document_context",
         v1_include="docs",

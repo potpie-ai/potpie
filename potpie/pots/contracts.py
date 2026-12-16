@@ -134,6 +134,17 @@ class PotManagementService(Protocol):
 
     def remove_source(self, *, pot_id: str, source_id: str) -> None: ...
 
+    # --- per-pot settings ---------------------------------------------------
+    def pot_settings(self, *, pot_id: str) -> dict[str, str]:
+        """The pot's own setting values, keyed by setting name."""
+        ...
+
+    def set_pot_setting(self, *, pot_id: str, key: str, value: str) -> None: ...
+
+    def unset_pot_setting(self, *, pot_id: str, key: str) -> bool:
+        """Remove one pot setting; report whether it was there."""
+        ...
+
     # --- repo-local routing defaults ----------------------------------------
     def repo_default(self, *, repo: str) -> str | None:
         """Return the locally preferred pot id for a repo identity, if set."""
