@@ -9,7 +9,7 @@ import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final, Literal, Protocol, TypeAlias
+from typing import Final, Literal, Protocol, TypeAlias
 
 from potpie.runtime.clients import DaemonControlClient
 from potpie.runtime.protocol import ProtocolTransportError, RuntimeBoundaryError
@@ -326,9 +326,8 @@ class DaemonController:
                     )
                 )
             finally:
-                # The child already holds its own inherited descriptor for the
-                # log file; releasing the parent's copy avoids leaking an fd in
-                # the launching CLI.
+                # The child holds its own copy of the log descriptor, so the
+                # parent's copy is released at once instead of leaking.
                 await self._close_log_target()
             self._process = process
             self._owns_process = True
@@ -337,7 +336,12 @@ class DaemonController:
                     process,
                     timeout_s=self._readiness_timeout_s,
                 )
-            except Exception as exc:
+            except BaseException as exc:
+                if not isinstance(exc, Exception):
+                    # Cancellation or Ctrl+C. The child runs in its own session
+                    # and is not yet recorded, so nothing else would stop it.
+                    await self._abandon_start(process, boot.observer)
+                    raise
                 ready = Failure(
                     ResourceLifecycleError(
                         code="daemon_observer_failed",
@@ -346,9 +350,7 @@ class DaemonController:
                     )
                 )
             if isinstance(ready, Failure):
-                await self._bounded_terminate(process)
-                await self._close_observer(boot.observer)
-                await self._close_log_target()
+                await self._abandon_start(process, boot.observer)
                 return Failure(
                     ResourceLifecycleError(
                         code="daemon_readiness_failed",
@@ -542,6 +544,27 @@ class DaemonController:
                 return path.read_text(encoding="utf-8", errors="replace").splitlines()
         return []
 
+    async def _abandon_start(
+        self, process: DaemonProcessHandle, observer: DaemonProcessObserver
+    ) -> None:
+        """Stop the child of a start that did not succeed, then release the rest.
+
+        Nothing else knows this child yet, so a cancellation that lands while
+        it is being stopped kills and reaps it instead of leaving it running.
+        """
+        try:
+            await self._bounded_terminate(process)
+        except BaseException:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            # SIGKILL ends the child at once, so this wait is short; a second
+            # cancellation still propagates.
+            await process.wait()
+            raise
+        finally:
+            await self._close_observer(observer)
+            await self._close_log_target()
+
     async def _bounded_terminate(self, process: DaemonProcessHandle) -> StopResult:
         if process.returncode is not None:
             return StopResult(mode="already_stopped", exit_code=process.returncode)
@@ -599,39 +622,43 @@ class DaemonController:
             await observer.close()
 
 
-class _DetachedProcess:
-    """``DaemonProcessHandle`` backed directly by ``subprocess.Popen``.
+class _DetachedChild:
+    """A child that outlives the process that started it.
 
-    ``asyncio.create_subprocess_exec`` wraps ``Popen`` in a transport whose
-    ``__del__`` kills any child still running when the transport or its event
-    loop is collected. A detached daemon must outlive the CLI process and event
-    loop that started it, so it is spawned without an asyncio transport.
+    The daemon outlives the CLI invocation that starts it, unless the start
+    fails or is cancelled, in which case the controller stops it. An
+    ``asyncio.subprocess`` child cannot: its transport kills a child that is
+    still running when the transport is closed or garbage-collected, so a
+    daemon started that way died whenever the starting interpreter happened to
+    collect the transport on its way out. ``subprocess.Popen`` never signals a
+    child on its own, so this handle only observes the child unless
+    :meth:`terminate` or :meth:`kill` is called.
     """
 
     def __init__(
-        self, proc: subprocess.Popen[bytes], *, poll_interval_s: float = 0.01
+        self, child: subprocess.Popen[bytes], *, poll_interval_s: float = 0.02
     ) -> None:
-        self._proc = proc
+        self._child = child
         self._poll_interval_s = poll_interval_s
 
     @property
     def pid(self) -> int:
-        return self._proc.pid
+        return self._child.pid
 
     @property
     def returncode(self) -> int | None:
-        return self._proc.poll()
+        return self._child.poll()
 
     async def wait(self) -> int:
-        while (code := self._proc.poll()) is None:
+        while (returncode := self._child.poll()) is None:
             await asyncio.sleep(self._poll_interval_s)
-        return code
+        return returncode
 
     def terminate(self) -> None:
-        self._proc.terminate()
+        self._child.terminate()
 
     def kill(self) -> None:
-        self._proc.kill()
+        self._child.kill()
 
 
 async def spawn_daemon_process(
@@ -642,34 +669,34 @@ async def spawn_daemon_process(
 ) -> DaemonProcessHandle:
     """Create the daemon child detached from the launching terminal.
 
-    Uses ``subprocess.Popen`` rather than ``asyncio.create_subprocess_exec`` so
-    the child is not bound to an asyncio subprocess transport that kills
-    still-running children when the launching loop is collected.
-
     POSIX starts it in a new session. Windows has no sessions; it uses
     ``launch.creationflags`` instead. A job object that forbids breakaway
     refuses the whole ``CreateProcess`` with ``ERROR_ACCESS_DENIED``, which is
     how some IDE and managed-shell launches failed outright. The fallback
     drops only ``CREATE_BREAKAWAY_FROM_JOB``: the daemon then shares the job's
     lifetime, which still serves for as long as the host that started it runs.
+
+    The child is detached from this process too: nothing signals it when the
+    returned handle, the event loop or the interpreter goes away (see
+    :class:`_DetachedChild`).
     """
 
-    common: dict[str, Any] = {
+    common: dict[str, object] = {
         "cwd": launch.cwd,
         "env": dict(environment),
         "stdin": subprocess.DEVNULL,
         "stdout": stdout,
         "stderr": subprocess.STDOUT,
     }
+    command = list(launch.command)
     if not _windows():
-        proc = subprocess.Popen(  # noqa: S603 - explicit argv from DaemonLaunchSpec
-            launch.command, start_new_session=True, **common
+        return _DetachedChild(
+            subprocess.Popen(command, start_new_session=True, **common)  # noqa: S603
         )
-        return _DetachedProcess(proc)
     flags = launch.creationflags
     try:
-        proc = subprocess.Popen(  # noqa: S603 - explicit argv from DaemonLaunchSpec
-            launch.command, creationflags=flags, **common
+        return _DetachedChild(
+            subprocess.Popen(command, creationflags=flags, **common)  # noqa: S603
         )
     except OSError as exc:
         if not (
@@ -677,12 +704,13 @@ async def spawn_daemon_process(
             and getattr(exc, "winerror", None) == _WINDOWS_ERROR_ACCESS_DENIED
         ):
             raise
-        proc = subprocess.Popen(  # noqa: S603 - explicit argv from DaemonLaunchSpec
-            launch.command,
+    return _DetachedChild(
+        subprocess.Popen(  # noqa: S603
+            command,
             creationflags=flags & ~WINDOWS_CREATE_BREAKAWAY_FROM_JOB,
             **common,
         )
-    return _DetachedProcess(proc)
+    )
 
 
 def _windows() -> bool:

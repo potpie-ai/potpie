@@ -19,7 +19,6 @@ import pytest
 
 from potpie.daemon import lifecycle
 from potpie.daemon.lifecycle import Daemon
-from potpie.daemon.process_liveness import pid_alive
 from potpie.runtime import controller
 from potpie.runtime.controller import (
     WINDOWS_DAEMON_CREATIONFLAGS,
@@ -38,8 +37,8 @@ class _Recorder:
         self.calls: list[dict[str, Any]] = []
         self._failures = list(failures or [])
 
-    def __call__(self, command: tuple[str, ...], **kwargs: Any) -> object:
-        self.calls.append({"command": command, **kwargs})
+    def __call__(self, command: list[str], **kwargs: Any) -> object:
+        self.calls.append({"command": tuple(command), **kwargs})
         if self._failures:
             raise self._failures.pop(0)
         return object()
@@ -146,42 +145,34 @@ async def test_a_real_child_starts_detached_on_this_platform() -> None:
     assert await asyncio.wait_for(process.wait(), timeout=30) == 7
 
 
-def test_spawned_child_survives_runner_replacement_and_gc() -> None:
-    """Dropping the launching Runner and starting another must not kill the child.
-
-    ``asyncio.create_subprocess_exec`` binds the child to a subprocess transport
-    whose ``__del__`` kills any still-running child once the launching loop is
-    unpinned and garbage-collected — the exact sequence triggered when a CLI
-    starts the daemon on demand and then connects on its own event loop.
-    """
-    flags = WINDOWS_DAEMON_CREATIONFLAGS if sys.platform == "win32" else 0
+@pytest.mark.skipif(sys.platform == "win32", reason="observes the child with waitpid")
+def test_a_daemon_child_outlives_the_handle_and_loop_that_started_it() -> None:
+    # A CLI invocation starts the daemon and exits. Whatever it drops on the
+    # way out (the handle, its event loop) must not take the daemon with it.
+    # The old asyncio spawn only lost its child this way on Linux with pidfd
+    # support; elsewhere a watcher thread kept the transport alive. So this
+    # test catches that regression only on such hosts.
     launch = DaemonLaunchSpec(
-        command=(sys.executable, "-c", "import time; time.sleep(10)"),
-        creationflags=flags,
+        command=(sys.executable, "-c", "import time; time.sleep(120)")
     )
 
-    def _spawn_in_temporary_runner() -> int:
-        runner = asyncio.Runner()
-        process = runner.run(
-            spawn_daemon_process(launch, environment=dict(os.environ), stdout=None)
+    async def start() -> int:
+        process = await spawn_daemon_process(
+            launch, environment=dict(os.environ), stdout=subprocess.DEVNULL
         )
         return process.pid
 
-    pid = _spawn_in_temporary_runner()
+    pid = asyncio.run(start())
     try:
-        # Unpin the temporary runner's loop from the thread's event loop policy,
-        # just as the CLI's engine runner does right after on-demand start.
-        asyncio.run(asyncio.sleep(0))
         gc.collect()
+        # A signal sent by a finalizer needs a moment to end the child.
         time.sleep(0.2)
-        assert pid_alive(pid) is True
+        assert os.waitpid(pid, os.WNOHANG) == (0, 0)
     finally:
-        sig = getattr(signal, "SIGKILL", signal.SIGTERM)
-        with contextlib.suppress(OSError):
-            os.kill(pid, sig)
-        if sys.platform != "win32":
-            with contextlib.suppress(ChildProcessError):
-                os.waitpid(pid, 0)
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+        with contextlib.suppress(ChildProcessError):
+            os.waitpid(pid, 0)
 
 
 def test_negative_creation_flags_are_rejected() -> None:
