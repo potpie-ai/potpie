@@ -16,7 +16,7 @@ scope queries.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Mapping
 
 from potpie_context_engine.application.readers._common import (
@@ -373,12 +373,17 @@ def _verification_outcomes(
     }
 
 
-def _instant(value: datetime | None) -> float:
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _instant(value: datetime | None) -> int:
+    # Whole microseconds: a float timestamp cannot tell apart instants a
+    # microsecond apart far from 1970.
     if value is None:
-        return 0.0
-    if value.tzinfo is None:
+        return 0
+    if value.tzinfo is None or value.utcoffset() is None:
         value = value.replace(tzinfo=timezone.utc)
-    return value.timestamp()
+    return (value - _EPOCH) // timedelta(microseconds=1)
 
 
 def _bug_scope_overlaps(

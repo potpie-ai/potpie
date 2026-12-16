@@ -2123,6 +2123,22 @@ def test_prior_bugs_reader_lists_verification_outcomes_newest_first() -> None:
     facts = [item["fact"] for item in outcomes["fix:pool-size"]["items"]]
     assert facts == ["check failed", "check passed"]
 
+    # Far from 1970 a float timestamp cannot tell these apart.
+    far = datetime(3000, 1, 1, tzinfo=timezone.utc)
+    rows = [
+        _row(
+            predicate="VERIFIED",
+            subject_key=f"verification:{fact}",
+            object_key="fix:pool-size",
+            fact=fact,
+            valid_at=far + timedelta(microseconds=offset),
+        )
+        for offset, fact in ((0, "earlier"), (1, "later"))
+    ]
+    outcomes = _verification_outcomes(rows, entity_details={})
+    facts = [item["fact"] for item in outcomes["fix:pool-size"]["items"]]
+    assert facts == ["later", "earlier"]
+
 
 def test_newest_first_puts_undated_last_and_compares_offsets_as_instants() -> None:
     from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (

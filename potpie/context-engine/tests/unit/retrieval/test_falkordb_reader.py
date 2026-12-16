@@ -249,7 +249,9 @@ def test_fact_query_uses_native_relationship_vector_index_when_embedder_present(
     assert params["k"] == 50
     # The page is cut inside the query, a little wider than the read's limit
     # for the checks that run on hydrated rows.
-    assert cypher.endswith("LIMIT $limit")
+    assert "LIMIT $limit RETURN" in cypher
+    # Ties are ordered by claim key before the LIMIT can cut them.
+    assert cypher.index("claim_key") < cypher.index("LIMIT $limit")
     assert 1 < params["limit"] < params["k"]
     assert rows[0].subject_key == "a"
     assert rows[0].properties["semantic_similarity"] == pytest.approx(0.88)
@@ -506,7 +508,9 @@ def test_limit_is_filled_when_rows_fail_checks_made_after_hydration(ranked) -> N
     if ranked:
         # No vector index: ranked exactly, nearest first, inside the query.
         cypher = graph.captured[-1][0]
-        assert "ORDER BY score ASC LIMIT $limit" in cypher
+        # Ties are ordered by claim key before the LIMIT can cut them.
+        assert "ORDER BY score ASC, coalesce(r.claim_key, '') ASC" in cypher
+        assert cypher.index("claim_key") < cypher.index("LIMIT $limit")
         assert rows[0].properties["semantic_similarity"] == pytest.approx(0.6)
 
 
