@@ -425,9 +425,12 @@ def _apply_watched(
     try:
         pipe.watch(graph.name)
         # The batch's first reads travel with the revision read.
+        from .falkordb_text_tokens import text_tokens_request, text_tokens_state
+
         reads.prefetch(
             [
                 revision_request(expected_pot_id, mutation_id=mutation_id),
+                text_tokens_request(expected_pot_id),
                 *_plan_reads(plan, expected_pot_id),
             ]
         )
@@ -471,10 +474,18 @@ def _apply_watched(
         state = (
             decode_journal(json.loads(revision.journal)) if revision.journal else None
         )
+        # Read inside the WATCH: a write that saw the switch off cannot
+        # publish after it was turned on.
+        text_tokens = text_tokens_state(graph, expected_pot_id, reads) is not None
         if plan.reset_pot or plan.snapshot_import is not None:
             from potpie_context_engine.core.graph_journal import JournalError
             from .falkordb_admin import compile_administration
 
+            if text_tokens:
+                raise MutationPersistenceError(
+                    "reset/snapshot import is unsupported while the pot's "
+                    "exact-text token index is enabled"
+                )
             if state is not None:
                 raise JournalError(
                     "reset/snapshot import is unsupported while journal capture is active"
@@ -545,6 +556,8 @@ def _apply_watched(
                 )
                 if state is not None
                 else None,
+                # Journal publication derives them from its own after-state.
+                text_tokens=text_tokens and state is None,
             )
             from .falkordb_inventory import touched_claims
 
@@ -574,6 +587,7 @@ def _apply_watched(
                     actor=provenance_context.actor_user_id or "system",
                     provenance_context=provenance_context,
                     receipt_batch=receipt_batch,
+                    text_tokens=text_tokens,
                 )
             # Journal capture read more of ``params`` than the query binds.
             used = set(_PARAMETER.findall(query))

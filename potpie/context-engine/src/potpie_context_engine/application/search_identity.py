@@ -96,6 +96,16 @@ def record_identity_matches(
     return False
 
 
+def canonical_identity_conflicts(identity: ExactIdentity, canonical_key: Any) -> bool:
+    """Whether ``canonical_key`` names other records of this kind, and not this one.
+
+    ``record_identity_matches`` then rejects the record whatever else it
+    carries, so a reader can drop it before hydrating anything for it.
+    """
+    canonical_values = _identities_of_kind(identity.kind, canonical_key)
+    return bool(canonical_values) and identity.value.lower() not in canonical_values
+
+
 def payload_identity_matches(
     identity: ExactIdentity, payload: Mapping[str, Any], candidate_key: Any
 ) -> bool:
@@ -212,6 +222,7 @@ def _strings(values: Iterable[Any]) -> Iterable[str]:
 
 __all__ = [
     "ExactIdentity",
+    "canonical_identity_conflicts",
     "exact_identity",
     "exact_text_needles",
     "exact_text_pattern",
