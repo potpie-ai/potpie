@@ -222,7 +222,7 @@ See [Add documents](/products/potpie/guides/documents/).
 | Command | Purpose |
 | --- | --- |
 | `potpie daemon start\|stop\|restart` | Control the local daemon. |
-| `potpie daemon status` | Exit `0` when the daemon is ready and compatible with this CLI, `2` otherwise. A daemon from another version reports `stale: true` and exits `2` (`daemon_incompatible`) when incompatible. Run `potpie daemon restart` to replace it. |
+| `potpie daemon status` | Exit `0` when the daemon is ready and compatible with this CLI, `2` otherwise. A daemon from another version reports `stale: true` and exits `2` (`daemon_incompatible`) when incompatible. Commands start a missing daemon and replace an incompatible one from an older version. Run `potpie daemon restart` to replace any other. |
 | `potpie daemon logs` | Show the end of the daemon log. Options: `--tail` (default `200`), `--follow`, `--since`. |
 | `potpie backend list` | List graph backend profiles. `*` marks the active profile. |
 | `potpie backend status` | Show the active profile and its capabilities. |

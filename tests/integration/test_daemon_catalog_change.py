@@ -155,6 +155,60 @@ def test_a_daemon_from_another_build_is_reported_and_replaced_by_restart(
                 os.kill(replacement_pid, signal.SIGKILL)
 
 
+def test_a_command_replaces_a_daemon_from_an_older_release(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After an upgrade the next command restarts the old daemon by itself."""
+    older_release = (
+        "import potpie.build_info as build_info\n"
+        "build_info.distribution_version = lambda *_a, **_k: '0.0.1'\n"
+        + _OLDER_BUILD_DAEMON
+    )
+    monkeypatch.setattr(
+        sys.modules[__name__], "_OLDER_BUILD_DAEMON", older_release, raising=True
+    )
+    launcher, old_pid = _start_older_build_daemon(isolated_home, monkeypatch)
+    replacement_pid: int | None = None
+    try:
+        _common.set_json(True)
+        try:
+            result = CliRunner().invoke(cli_main.app, ["--json", "resolve", "q"])
+        finally:
+            _common.set_json(False)
+        deadline = time.monotonic() + 5
+        while _alive(old_pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        current = Daemon(home=isolated_home, in_process=False).status()
+        replacement_pid = current["pid"]
+
+        # No pot exists, so the new daemon's selection answers: it was reached.
+        assert json.loads(result.stdout)["code"] == "no_active_pot", result.stdout
+        assert not _alive(old_pid)
+        assert current["pid"] != old_pid
+        assert current["ready"] is True
+        assert current["backend"] == "embedded"
+    finally:
+        with contextlib.suppress(Exception):
+            Daemon(home=isolated_home, in_process=False).stop()
+        # Test cleanup of the processes this test started, if a stop failed.
+        for pid in (old_pid, replacement_pid):
+            if pid is not None and _alive(pid):
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+        del launcher
+
+
+def test_a_command_leaves_a_same_release_daemon_from_another_build(
+    isolated_home: Path, older_pid: int
+) -> None:
+    """Which of two builds of one release serves is the person's call."""
+    result = CliRunner().invoke(cli_main.app, ["--json", "resolve", "q"])
+
+    assert result.exit_code == 2, result.stdout
+    assert json.loads(result.stdout)["code"] == "operation_catalog_mismatch"
+    assert _alive(older_pid)
+
+
 def test_daemon_stop_reaches_a_daemon_from_another_build(
     isolated_home: Path, older_pid: int
 ) -> None:
