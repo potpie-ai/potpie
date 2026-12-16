@@ -5,8 +5,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gc
 import os
+import signal
+import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +19,7 @@ import pytest
 
 from potpie.daemon import lifecycle
 from potpie.daemon.lifecycle import Daemon
+from potpie.daemon.process_liveness import pid_alive
 from potpie.runtime import controller
 from potpie.runtime.controller import (
     WINDOWS_DAEMON_CREATIONFLAGS,
@@ -32,7 +38,7 @@ class _Recorder:
         self.calls: list[dict[str, Any]] = []
         self._failures = list(failures or [])
 
-    async def __call__(self, *command: str, **kwargs: Any) -> object:
+    def __call__(self, command: tuple[str, ...], **kwargs: Any) -> object:
         self.calls.append({"command": command, **kwargs})
         if self._failures:
             raise self._failures.pop(0)
@@ -64,14 +70,14 @@ async def test_posix_child_starts_a_new_session_without_creation_flags(
 ) -> None:
     recorder = _Recorder()
     monkeypatch.setattr(controller, "_windows", lambda: False)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", recorder)
+    monkeypatch.setattr(subprocess, "Popen", recorder)
 
     await spawn_daemon_process(_launch(), environment={"A": "1"}, stdout=None)
 
     (call,) = recorder.calls
     assert call["start_new_session"] is True
     assert "creationflags" not in call
-    assert call["stdin"] == asyncio.subprocess.DEVNULL
+    assert call["stdin"] == subprocess.DEVNULL
     assert call["env"] == {"A": "1"}
 
 
@@ -80,7 +86,7 @@ async def test_windows_child_uses_creation_flags_instead_of_a_session(
 ) -> None:
     recorder = _Recorder()
     monkeypatch.setattr(controller, "_windows", lambda: True)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", recorder)
+    monkeypatch.setattr(subprocess, "Popen", recorder)
 
     await spawn_daemon_process(_launch(), environment={}, stdout=None)
 
@@ -94,7 +100,7 @@ async def test_windows_job_that_forbids_breakaway_falls_back_to_staying_in_it(
 ) -> None:
     recorder = _Recorder(failures=[_access_denied()])
     monkeypatch.setattr(controller, "_windows", lambda: True)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", recorder)
+    monkeypatch.setattr(subprocess, "Popen", recorder)
 
     await spawn_daemon_process(_launch(), environment={}, stdout=None)
 
@@ -118,7 +124,7 @@ async def test_windows_spawn_failures_other_than_breakaway_are_not_retried(
 ) -> None:
     recorder = _Recorder(failures=[error])
     monkeypatch.setattr(controller, "_windows", lambda: True)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", recorder)
+    monkeypatch.setattr(subprocess, "Popen", recorder)
 
     with pytest.raises(OSError):
         await spawn_daemon_process(_launch(flags), environment={}, stdout=None)
@@ -138,6 +144,44 @@ async def test_a_real_child_starts_detached_on_this_platform() -> None:
     )
 
     assert await asyncio.wait_for(process.wait(), timeout=30) == 7
+
+
+def test_spawned_child_survives_runner_replacement_and_gc() -> None:
+    """Dropping the launching Runner and starting another must not kill the child.
+
+    ``asyncio.create_subprocess_exec`` binds the child to a subprocess transport
+    whose ``__del__`` kills any still-running child once the launching loop is
+    unpinned and garbage-collected — the exact sequence triggered when a CLI
+    starts the daemon on demand and then connects on its own event loop.
+    """
+    flags = WINDOWS_DAEMON_CREATIONFLAGS if sys.platform == "win32" else 0
+    launch = DaemonLaunchSpec(
+        command=(sys.executable, "-c", "import time; time.sleep(10)"),
+        creationflags=flags,
+    )
+
+    def _spawn_in_temporary_runner() -> int:
+        runner = asyncio.Runner()
+        process = runner.run(
+            spawn_daemon_process(launch, environment=dict(os.environ), stdout=None)
+        )
+        return process.pid
+
+    pid = _spawn_in_temporary_runner()
+    try:
+        # Unpin the temporary runner's loop from the thread's event loop policy,
+        # just as the CLI's engine runner does right after on-demand start.
+        asyncio.run(asyncio.sleep(0))
+        gc.collect()
+        time.sleep(0.2)
+        assert pid_alive(pid) is True
+    finally:
+        sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+        with contextlib.suppress(OSError):
+            os.kill(pid, sig)
+        if sys.platform != "win32":
+            with contextlib.suppress(ChildProcessError):
+                os.waitpid(pid, 0)
 
 
 def test_negative_creation_flags_are_rejected() -> None:

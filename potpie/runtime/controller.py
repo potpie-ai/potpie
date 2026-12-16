@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final, Literal, Protocol, TypeAlias
+from typing import Any, Final, Literal, Protocol, TypeAlias
 
 from potpie.runtime.clients import DaemonControlClient
 from potpie.runtime.protocol import ProtocolTransportError, RuntimeBoundaryError
@@ -316,7 +317,6 @@ class DaemonController:
                 )
             except (OSError, ValueError) as exc:
                 await self._close_observer(boot.observer)
-                await self._close_log_target()
                 return Failure(
                     ResourceLifecycleError(
                         code="daemon_process_creation_failed",
@@ -325,6 +325,11 @@ class DaemonController:
                         recommended_next_action="inspect the configured daemon command",
                     )
                 )
+            finally:
+                # The child already holds its own inherited descriptor for the
+                # log file; releasing the parent's copy avoids leaking an fd in
+                # the launching CLI.
+                await self._close_log_target()
             self._process = process
             self._owns_process = True
             try:
@@ -570,7 +575,7 @@ class DaemonController:
     async def _open_log_target(self) -> object:
         launch = self._launch
         if launch is None or launch.log_path is None:
-            return asyncio.subprocess.DEVNULL
+            return subprocess.DEVNULL
         path = launch.log_path
         path.parent.mkdir(parents=True, exist_ok=True)
         descriptor = os.open(  # noqa: PTH123 - explicit owner-only file mode
@@ -594,13 +599,52 @@ class DaemonController:
             await observer.close()
 
 
+class _DetachedProcess:
+    """``DaemonProcessHandle`` backed directly by ``subprocess.Popen``.
+
+    ``asyncio.create_subprocess_exec`` wraps ``Popen`` in a transport whose
+    ``__del__`` kills any child still running when the transport or its event
+    loop is collected. A detached daemon must outlive the CLI process and event
+    loop that started it, so it is spawned without an asyncio transport.
+    """
+
+    def __init__(
+        self, proc: subprocess.Popen[bytes], *, poll_interval_s: float = 0.01
+    ) -> None:
+        self._proc = proc
+        self._poll_interval_s = poll_interval_s
+
+    @property
+    def pid(self) -> int:
+        return self._proc.pid
+
+    @property
+    def returncode(self) -> int | None:
+        return self._proc.poll()
+
+    async def wait(self) -> int:
+        while (code := self._proc.poll()) is None:
+            await asyncio.sleep(self._poll_interval_s)
+        return code
+
+    def terminate(self) -> None:
+        self._proc.terminate()
+
+    def kill(self) -> None:
+        self._proc.kill()
+
+
 async def spawn_daemon_process(
     launch: DaemonLaunchSpec,
     *,
     environment: Mapping[str, str],
     stdout: object,
-) -> asyncio.subprocess.Process:
+) -> DaemonProcessHandle:
     """Create the daemon child detached from the launching terminal.
+
+    Uses ``subprocess.Popen`` rather than ``asyncio.create_subprocess_exec`` so
+    the child is not bound to an asyncio subprocess transport that kills
+    still-running children when the launching loop is collected.
 
     POSIX starts it in a new session. Windows has no sessions; it uses
     ``launch.creationflags`` instead. A job object that forbids breakaway
@@ -610,21 +654,22 @@ async def spawn_daemon_process(
     lifetime, which still serves for as long as the host that started it runs.
     """
 
-    common: dict[str, object] = {
+    common: dict[str, Any] = {
         "cwd": launch.cwd,
         "env": dict(environment),
-        "stdin": asyncio.subprocess.DEVNULL,
+        "stdin": subprocess.DEVNULL,
         "stdout": stdout,
-        "stderr": asyncio.subprocess.STDOUT,
+        "stderr": subprocess.STDOUT,
     }
     if not _windows():
-        return await asyncio.create_subprocess_exec(
-            *launch.command, start_new_session=True, **common
+        proc = subprocess.Popen(  # noqa: S603 - explicit argv from DaemonLaunchSpec
+            launch.command, start_new_session=True, **common
         )
+        return _DetachedProcess(proc)
     flags = launch.creationflags
     try:
-        return await asyncio.create_subprocess_exec(
-            *launch.command, creationflags=flags, **common
+        proc = subprocess.Popen(  # noqa: S603 - explicit argv from DaemonLaunchSpec
+            launch.command, creationflags=flags, **common
         )
     except OSError as exc:
         if not (
@@ -632,11 +677,12 @@ async def spawn_daemon_process(
             and getattr(exc, "winerror", None) == _WINDOWS_ERROR_ACCESS_DENIED
         ):
             raise
-    return await asyncio.create_subprocess_exec(
-        *launch.command,
-        creationflags=flags & ~WINDOWS_CREATE_BREAKAWAY_FROM_JOB,
-        **common,
-    )
+        proc = subprocess.Popen(  # noqa: S603 - explicit argv from DaemonLaunchSpec
+            launch.command,
+            creationflags=flags & ~WINDOWS_CREATE_BREAKAWAY_FROM_JOB,
+            **common,
+        )
+    return _DetachedProcess(proc)
 
 
 def _windows() -> bool:
