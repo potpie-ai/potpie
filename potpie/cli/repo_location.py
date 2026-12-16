@@ -25,8 +25,11 @@ def resolve_repo_location(location: str) -> str:
     raw = (location or "").strip()
     if raw.lower() in (".", "current"):
         cwd = Path.cwd().resolve()
-        remote = current_git_remote(cwd)
-        return remote or str(cwd)
+        # An origin with an explicit port keeps its scheme: the bare
+        # ``host:443/o/r`` key of ``ssh://host:443/o/r`` is also the older
+        # spelling of ``https://host:443/o/r`` and would match that clone.
+        origin = run_git_probe(["remote", "get-url", "origin"], cwd=cwd, timeout=2)
+        return _url_with_port(origin) or current_git_remote(cwd) or str(cwd)
     if raw.startswith((".", "~")):
         return str(Path(raw).expanduser().resolve(strict=False))
     return raw
@@ -69,12 +72,25 @@ def current_git_remote_locator(cwd: Path) -> str | None:
     remote = run_git_probe(["remote", "get-url", "origin"], cwd=cwd, timeout=2)
     if not remote or len(repo_ref_spellings(remote)) < 2:
         return None
+    return _url_with_port(remote)
+
+
+def _url_with_port(remote: str | None) -> str | None:
+    """``scheme://host:port/path`` without credentials, for a URL with a port."""
+    if not remote or "://" not in remote or not normalize_repo_ref(remote):
+        return None
     parsed = urlparse(remote.strip())
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if not port:
+        return None
     path = parsed.path.strip("/").removesuffix(".git")
     host = parsed.hostname or ""
     if ":" in host:
         host = f"[{host}]"  # IPv6: unbracketed, the port would read as part of it
-    return f"{parsed.scheme.lower()}://{host}:{parsed.port}/{path}"
+    return f"{parsed.scheme.lower()}://{host}:{port}/{path}"
 
 
 def document_source_ref(source: Path, parsed_sha256: str | None) -> str | None:
