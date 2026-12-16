@@ -541,6 +541,23 @@ def test_setup_embedding_model_metadata_preserves_resolved_model() -> None:
     assert step.metadata["model"] == "fallback-model"
 
 
+def test_deferred_run_leaves_embeddings_for_prepare_embeddings() -> None:
+    class _PreparedEmbedder:
+        name = "prepared-embedder"
+
+        def prepare(self) -> dict[str, object]:
+            return {"model": "m"}
+
+    orchestrator = _setup_orchestrator_with_embedder(_PreparedEmbedder())
+    plan = SetupPlan(repo=None, embeddings="sentence-transformers")
+
+    report = orchestrator.run(plan, defer_embeddings=True)
+    step = orchestrator.prepare_embeddings(plan)
+
+    assert "embeddings.model" not in [s.step for s in report.steps]
+    assert (step.step, step.state, step.hard) == ("embeddings.model", DONE, False)
+
+
 def _setup_orchestrator_with_embedder(embedder: object) -> DefaultSetupOrchestrator:
     backend = MagicMock()
     backend.embedder = embedder
