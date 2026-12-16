@@ -317,7 +317,6 @@ class DaemonController:
                 )
             except (OSError, ValueError) as exc:
                 await self._close_observer(boot.observer)
-                await self._close_log_target()
                 return Failure(
                     ResourceLifecycleError(
                         code="daemon_process_creation_failed",
@@ -326,6 +325,10 @@ class DaemonController:
                         recommended_next_action="inspect the configured daemon command",
                     )
                 )
+            finally:
+                # The child holds its own copy of the log descriptor, so the
+                # parent's copy is released at once instead of leaking.
+                await self._close_log_target()
             self._process = process
             self._owns_process = True
             try:

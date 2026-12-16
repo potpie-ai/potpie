@@ -22,10 +22,11 @@ import pytest
 from potpie.daemon.discovery import read_daemon_pid
 from potpie.daemon.lifecycle import Daemon
 
-pytestmark = [
-    pytest.mark.integration,
-    pytest.mark.skipif(sys.platform == "win32", reason="SIGKILL simulates a crash"),
-]
+pytestmark = [pytest.mark.integration]
+
+_POSIX_ONLY = pytest.mark.skipif(
+    sys.platform == "win32", reason="SIGKILL simulates a crash"
+)
 
 _CLI = ("-c", "from potpie.cli.main import main; main()")
 
@@ -53,8 +54,9 @@ def runtime_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         pid = read_daemon_pid(home)
         if pid is not None:
             # Test cleanup of a daemon a failed stop left running.
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(pid, signal.SIGKILL)
+            sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+            with contextlib.suppress(OSError):
+                os.kill(pid, sig)
 
 
 def _crashed_daemon(home: Path) -> int:
@@ -64,6 +66,14 @@ def _crashed_daemon(home: Path) -> int:
     with contextlib.suppress(ChildProcessError):
         os.waitpid(pid, 0)
     return pid
+
+
+def _stopped_daemon(home: Path) -> None:
+    """Start and cleanly stop a daemon so discovery and pid records are absent."""
+    daemon = Daemon(home=home, in_process=False, startup_timeout_s=30)
+    daemon.start()
+    daemon.stop()
+    assert read_daemon_pid(home) is None
 
 
 @pytest.fixture
@@ -100,6 +110,7 @@ def _boots(home: Path) -> int:
     return log.count("Application startup complete")
 
 
+@_POSIX_ONLY
 def test_a_command_after_a_crash_starts_the_daemon_and_is_served(
     runtime_home: Path, resolve
 ) -> None:
@@ -118,6 +129,7 @@ def test_a_command_after_a_crash_starts_the_daemon_and_is_served(
     assert Daemon(home=runtime_home, in_process=False).status()["ready"] is True
 
 
+@_POSIX_ONLY
 def test_commands_started_together_boot_one_daemon(runtime_home: Path, resolve) -> None:
     _crashed_daemon(runtime_home)
     boots_before = _boots(runtime_home)
@@ -131,6 +143,50 @@ def test_commands_started_together_boot_one_daemon(runtime_home: Path, resolve) 
         # --json keeps stderr free of the human start notice.
         assert "starting it" not in stderr
     assert _boots(runtime_home) == boots_before + 1
+
+
+def test_on_demand_daemon_survives_after_clean_stop(
+    runtime_home: Path, resolve
+) -> None:
+    """A daemon started on demand after a clean stop must outlive that CLI."""
+    _stopped_daemon(runtime_home)
+    boots_before = _boots(runtime_home)
+
+    first = resolve(json_output=False)
+    stdout, stderr = first.communicate(timeout=90)
+    assert first.returncode == 1, stdout + stderr
+    assert "No active pot" in stdout + stderr
+    assert "starting it" in stderr
+
+    started_pid = read_daemon_pid(runtime_home)
+    assert started_pid is not None
+    assert Daemon(home=runtime_home, in_process=False).status()["ready"] is True
+
+    second = resolve(json_output=False)
+    stdout2, stderr2 = second.communicate(timeout=90)
+    assert second.returncode == 1, stdout2 + stderr2
+    assert "No active pot" in stdout2 + stderr2
+    assert "starting it" not in stderr2
+    assert read_daemon_pid(runtime_home) == started_pid
+    assert _boots(runtime_home) == boots_before + 1
+
+
+def test_concurrent_commands_after_clean_stop_all_succeed_on_one_daemon(
+    runtime_home: Path, resolve
+) -> None:
+    """Concurrent CLI commands after a clean stop share one surviving daemon."""
+    _stopped_daemon(runtime_home)
+    boots_before = _boots(runtime_home)
+
+    commands = [resolve(json_output=True) for _ in range(4)]
+    outputs = [command.communicate(timeout=120) for command in commands]
+
+    for command, (stdout, stderr) in zip(commands, outputs, strict=True):
+        assert command.returncode == 1, stdout + stderr
+        assert json.loads(stdout)["code"] == "no_active_pot", stdout + stderr
+        assert "starting it" not in stderr
+    assert _boots(runtime_home) == boots_before + 1
+    assert Daemon(home=runtime_home, in_process=False).status()["ready"] is True
 
 
 def test_in_process_mode_never_starts_a_daemon(
