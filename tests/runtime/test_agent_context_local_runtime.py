@@ -384,6 +384,21 @@ def test_status_names_the_pot_it_reports_on(runtime) -> None:
     assert report.pot_id == padded.pot_id
 
 
+def test_status_reports_the_active_pot_for_a_blank_ref(runtime) -> None:
+    active = runtime.engine.pots.create_pot(name="shop", use=True)
+    runtime.engine.pots.add_source(
+        pot_id=active.pot_id,
+        kind="repo",
+        location="https://example.com/shop.git",
+        name="shop-repo",
+    )
+
+    report = runtime.engine.agent_context.status(StatusRequest(pot_id="   "))
+
+    assert report.pot_id == active.pot_id
+    assert report.pot_summary["sources"] == ["shop-repo"]
+
+
 def test_status_refuses_a_missing_or_archived_pot(runtime) -> None:
     runtime.engine.pots.create_pot(name="retired")
     runtime.engine.pots.archive_pot(ref="retired")

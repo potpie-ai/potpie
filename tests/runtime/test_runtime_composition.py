@@ -387,7 +387,7 @@ def test_agent_context_delegates_and_composes_status(runtime) -> None:
 
     status = service.status(StatusRequest(pot_id="", intent="feature", harness="codex"))
 
-    pots.aggregate_status.assert_called_once_with(pot_id="")
+    pots.aggregate_status.assert_called_once_with(pot_id=None)
     graph.data_plane_status.assert_called_once_with("pot-1")
     skills.nudge.assert_called_once_with(agent="codex")
     assert status.pot_id == "pot-1"

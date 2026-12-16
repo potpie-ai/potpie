@@ -234,7 +234,7 @@ class AgentContextService:
         # "shop" can be two different pots.
         ref = request.pot_id if (request.pot_id or "").strip() else None
         pot = _live_pot(self.pots, ref) if ref else None
-        agg = self.pots.aggregate_status(pot_id=pot.pot_id if pot else request.pot_id)
+        agg = self.pots.aggregate_status(pot_id=pot.pot_id if pot else None)
         # Name the pot whose sources and counts this reports, which is not
         # the active pot when the request names another one.
         pot = pot or agg.active_pot
