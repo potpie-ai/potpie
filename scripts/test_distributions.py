@@ -73,8 +73,11 @@ for package, row in expected.items():
         print(f'{package}=={actual}: {origin}')
 if profile in ('engine', 'engine-full') and importlib.util.find_spec('potpie') is not None:
     raise RuntimeError('The independent engine installation unexpectedly requires the root package')
+for name in ('torch', 'sentence_transformers', 'transformers'):
+    if importlib.util.find_spec(name) is not None:
+        raise RuntimeError(f'{name} reached an installation; embeddings run on ONNX')
 if profile in ('base', 'engine', 'parsing'):
-    for name in ('torch', 'sentence_transformers', 'transformers'):
+    for name in ('fastembed', 'onnxruntime'):
         if importlib.util.find_spec(name) is not None:
             raise RuntimeError(f'{name} reached a base installation')
 if 'potpie-parsing' in expected:
@@ -497,7 +500,6 @@ def main() -> None:
     subprocess.run(
         pip
         + ["install", "--no-config", "--python", sys.executable]
-        + ["--torch-backend=cpu"]
         + binary_only
         + requirements,
         check=True,

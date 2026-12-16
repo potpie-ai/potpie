@@ -19,7 +19,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import timezone
+from datetime import datetime, timezone
 from typing import Any
 
 from potpie_context_engine.core.ports.graph.analytics import (
@@ -44,18 +44,20 @@ _LIVE = (
     "AND coalesce(b.retired,false)=false"
 )
 
-# ``min``/``max`` compare the stored ISO-8601 strings lexicographically, which
-# matches chronological order because the writers stamp zero-padded UTC
-# timestamps. An empty pot unwinds no key and returns no row.
+# ``valid_at`` is stored as an ISO-8601 string that keeps the caller's offset
+# (``Z``, ``+05:30``, or none), so ``min``/``max`` on the strings would order
+# them as text, not as times. The query returns the distinct stamps and the
+# summary compares them as datetimes. An empty pot unwinds no key and returns
+# no row.
 _SUMMARY_TAIL = """
 WITH count(r) AS claims,
      count(DISTINCT r.name) AS predicates,
      count(CASE WHEN r.invalid_at IS NOT NULL THEN 1 END) AS invalidated,
-     min(r.valid_at) AS oldest, max(r.valid_at) AS newest,
+     collect(DISTINCT r.valid_at) AS stamps,
      count(r.valid_at) AS stamped,
      collect(DISTINCT r.subject_key) + collect(DISTINCT r.object_key) AS keys
 UNWIND keys AS key
-RETURN claims, predicates, invalidated, oldest, newest, stamped,
+RETURN claims, predicates, invalidated, stamps, stamped,
        count(DISTINCT key) AS entities
 """
 
@@ -95,8 +97,8 @@ class _Summary:
     claims: int = 0
     predicates: int = 0
     invalidated: int = 0
-    oldest: Any = None
-    newest: Any = None
+    oldest: datetime | None = None
+    newest: datetime | None = None
     stamped: int = 0
     entities: int = 0
 
@@ -131,13 +133,12 @@ class PotSummaryCache:
                 self._entries.popitem(last=False)
 
 
-def _iso_utc(value: Any) -> str | None:
+def _aware(value: Any) -> datetime | None:
     dt = parse_dt(value)
     if dt is None:
         return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.isoformat()
+    # Naive stamps come from older writers and are UTC.
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
 @dataclass(slots=True)
@@ -180,13 +181,14 @@ class FalkorDBAnalytics:
         )
         summary = _Summary()
         if rows:
-            claims, predicates, invalidated, oldest, newest, stamped, entities = rows[0]
+            claims, predicates, invalidated, raw_stamps, stamped, entities = rows[0]
+            stamps = [dt for dt in map(_aware, raw_stamps or ()) if dt is not None]
             summary = _Summary(
                 claims=int(claims or 0),
                 predicates=int(predicates or 0),
                 invalidated=int(invalidated or 0),
-                oldest=oldest,
-                newest=newest,
+                oldest=min(stamps) if stamps else None,
+                newest=max(stamps) if stamps else None,
                 stamped=int(stamped or 0),
                 entities=int(entities or 0),
             )
@@ -218,8 +220,8 @@ class FalkorDBAnalytics:
             )
             return self.fallback.freshness(pot_id)
         return {
-            "oldest": _iso_utc(summary.oldest),
-            "newest": _iso_utc(summary.newest),
+            "oldest": summary.oldest.isoformat() if summary.oldest else None,
+            "newest": summary.newest.isoformat() if summary.newest else None,
             "stamped_claims": summary.stamped,
         }
 
@@ -227,7 +229,6 @@ class FalkorDBAnalytics:
         claim_count = int(self.counts(pot_id).get("claims", 0))
         return {
             "status": "ok" if claim_count else "empty",
-            "open_conflicts": 0,
             "claim_count": claim_count,
         }
 

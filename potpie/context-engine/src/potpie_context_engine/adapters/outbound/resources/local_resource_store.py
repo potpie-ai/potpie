@@ -1330,17 +1330,36 @@ def _carry_revision_history(
     versions = staging / VERSIONS_DIRNAME
     prior_versions = final / VERSIONS_DIRNAME
     if prior_versions.is_dir():
-        shutil.copytree(prior_versions, versions, dirs_exist_ok=True)
+        shutil.copytree(
+            prior_versions, versions, dirs_exist_ok=True, copy_function=_link_or_copy
+        )
     prior = _load_manifest(final, pot_id=pot_id, doc=doc)
     if prior is None or prior.revision == new_revision:
         return
     snapshot = versions / str(prior.revision)
-    snapshot.mkdir(parents=True, exist_ok=True)
+    # A restored snapshot can already archive the live revision. Its files
+    # were just linked, not copied, so writing over them would change the
+    # published archive too; drop the links and write fresh files.
+    shutil.rmtree(snapshot, ignore_errors=True)
+    snapshot.mkdir(parents=True)
     shutil.copy2(final / META_FILENAME, snapshot / META_FILENAME)
     for section in prior.sections:
         source = final / section.slug
         if source.is_dir():
             shutil.copytree(source, snapshot / section.slug, dirs_exist_ok=True)
+
+
+def _link_or_copy(source: str, target: str) -> None:
+    """Carry an archived file into the next revision without copying its bytes.
+
+    Archived revisions are immutable and every write in this store creates a
+    new file, so two revisions can share one. Copying instead made each import
+    rewrite the whole history. Filesystems without hard links get the copy.
+    """
+    try:
+        os.link(source, target)
+    except OSError:
+        shutil.copy2(source, target)
 
 
 def _counter_path(pot_root: Path, doc: str) -> Path:

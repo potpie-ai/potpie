@@ -56,7 +56,7 @@ def _thread_lock(path: Path) -> threading.RLock:
 class LocalStateUnreadableError(RuntimeError):
     """A local state file exists but does not read as one JSON object.
 
-    Only a missing file reads as empty state. Anything else stops the caller,
+    Only a missing or blank file reads as empty state. Anything else stops the caller,
     so no write ever replaces state it could not read.
     """
 
@@ -71,13 +71,15 @@ class LocalStateUnreadableError(RuntimeError):
 def read_local_json(
     path: Path, *, default_factory: Callable[[], dict[str, Any]]
 ) -> dict[str, Any]:
-    """Load one JSON object; a missing file is the default, anything else raises."""
+    """Load one JSON object; a missing or blank file is the default, anything else raises."""
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return default_factory()
     except (OSError, UnicodeError) as exc:
         raise LocalStateUnreadableError(path, str(exc)) from exc
+    if not raw.strip():
+        return default_factory()
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:

@@ -24,11 +24,15 @@ def test_in_process_status_health_and_ensure_skips(tmp_path: pathlib.Path):
 
 def test_detached_ensure_starts_when_not_running(tmp_path: pathlib.Path, monkeypatch):
     started = {}
+    ownership = RuntimeOwnershipLock((tmp_path / "daemon.runtime.lock").resolve())
 
     class _Controller:
         pid = None
 
         async def start(self):
+            # A real daemon takes the ownership lock and records its own PID.
+            assert isinstance(ownership.acquire(), Success)
+            write_daemon_pid(tmp_path, 4242)
             started["home"] = tmp_path
             return Success(
                 ControllerStatus(
@@ -50,7 +54,10 @@ def test_detached_ensure_starts_when_not_running(tmp_path: pathlib.Path, monkeyp
     )
     d._pending_instance_id = "test-instance"
     monkeypatch.setattr("potpie.daemon.lifecycle._pid_alive", lambda pid: True)
-    res = d.ensure()
+    try:
+        res = d.ensure()
+    finally:
+        ownership.release()
     assert res.state == DONE
     assert res.metadata["pid"] == 4242
     assert started["home"] == tmp_path
@@ -59,7 +66,7 @@ def test_detached_ensure_starts_when_not_running(tmp_path: pathlib.Path, monkeyp
 def test_detached_ensure_reuses_running_daemon(tmp_path: pathlib.Path, monkeypatch):
     # Pretend a live daemon is already recorded and holds the ownership lock.
     write_daemon_pid(tmp_path, 999999)
-    (tmp_path / "discovery.json").write_text('{"bind": "unix:/x/daemon.sock"}')
+    (tmp_path / "discovery.json").write_text('{"schema_version": 1}')
     monkeypatch.setattr("potpie.daemon.lifecycle._pid_alive", lambda pid: True)
     ownership = RuntimeOwnershipLock((tmp_path / "daemon.runtime.lock").resolve())
     assert isinstance(ownership.acquire(), Success)
