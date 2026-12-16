@@ -2300,15 +2300,15 @@ def test_coding_preferences_reader_rejects_a_saved_path_for_another_file() -> No
     )
     reader = CodingPreferencesReader(claim_query=store, ranker=RankingService())
 
-    response = reader.read(
-        ReadRequest(
-            pot_id="pot-1",
-            scope={"repo": "acme/api", "file_path": "src/ledger/client.py"},
-            max_items=10,
+    for path in ("src/ledger/client.py", "src/payments/client.py", "src/payments"):
+        response = reader.read(
+            ReadRequest(
+                pot_id="pot-1",
+                scope={"repo": "acme/api", "file_path": path},
+                max_items=10,
+            )
         )
-    )
-
-    assert response.items == ()
+        assert response.items == (), path
 
 
 def test_coding_preferences_reader_keeps_saved_scopes_consistent() -> None:

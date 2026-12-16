@@ -232,6 +232,13 @@ def _row_applies(
         # A saved scope we cannot read must not pass as global.
         return False
     rule_scope = _rule_scope(row)
+    if rule_scope and any(
+        "\0" in value for value in rule_scope.values() if isinstance(value, str)
+    ):
+        # The saved scope contradicts the rule's own target, so no request
+        # can satisfy both. Reject it outright: a containment check on the
+        # joined value would still let a parent directory match.
+        return False
     if _scope_conflicts(row, hard_scope, rule_scope=rule_scope):
         return False
     if hard_scope and rule_scope is None:
@@ -385,8 +392,8 @@ def _rule_scope(row: ClaimRow) -> dict[str, Any] | None:
             # path agrees with it; the target is the narrower of the two.
             continue
         elif merged[key] != value:
-            # Preserve both facts as an impossible value.  This ensures the
-            # rule cannot match either contradictory scope accidentally.
+            # Preserve both facts as an impossible value; ``_row_applies``
+            # rejects any rule that carries one.
             merged[key] = f"{merged[key]}\0{value!s}"
     return merged
 
