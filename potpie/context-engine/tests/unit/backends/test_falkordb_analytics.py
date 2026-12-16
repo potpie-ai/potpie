@@ -25,28 +25,20 @@ class _FakeResult:
 class _AggregateGraph:
     """Answers the summary query and its stamp with canned rows."""
 
-    def __init__(self):
+    def __init__(
+        self,
+        stamps=("2026-07-21T11:34:40.384594+00:00", "2025-11-24T00:00:00Z"),
+    ):
         self.captured: list[tuple[str, dict]] = []
         self.version = 7
+        self.stamps = list(stamps)
 
     def ro_query(self, cypher, params=None):
         self.captured.append((cypher, params or {}))
         if "PotpieRevision" in cypher:
             return _FakeResult([[[self.version], 2365]])
         if "count(DISTINCT key)" in cypher:
-            return _FakeResult(
-                [
-                    [
-                        2365,
-                        26,
-                        3,
-                        "2025-11-24T00:00:00Z",
-                        "2026-07-21T11:34:40.384594+00:00",
-                        2365,
-                        790,
-                    ]
-                ]
-            )
+            return _FakeResult([[2365, 26, 3, self.stamps, 2365, 790]])
         raise AssertionError(f"unexpected query: {cypher}")
 
     def summaries(self) -> int:
@@ -113,6 +105,26 @@ def test_freshness_normalizes_stamp_formats() -> None:
     assert freshness["stamped_claims"] == 2365
 
 
+def test_freshness_orders_mixed_offsets_by_time_not_text() -> None:
+    # 03:00 at +05:30 is 21:30 UTC the day before, so it is the oldest stamp
+    # even though it sorts last as text.
+    graph = _AggregateGraph(
+        stamps=(
+            "2025-12-31T22:00:00Z",
+            "2026-01-01T03:00:00+05:30",
+            "2025-12-31T23:00:00",
+        )
+    )
+    analytics = FalkorDBAnalytics(
+        graph_provider=lambda _pot: graph, fallback=_fallback()
+    )
+
+    freshness = analytics.freshness("p1")
+
+    assert freshness["oldest"] == "2026-01-01T03:00:00+05:30"
+    assert freshness["newest"] == "2025-12-31T23:00:00+00:00"
+
+
 def test_summary_is_reused_until_the_pot_revision_changes() -> None:
     graph = _AggregateGraph()
     analytics = FalkorDBAnalytics(
@@ -158,7 +170,6 @@ def test_quality_derives_from_counts() -> None:
 
     assert analytics.quality("p1") == {
         "status": "ok",
-        "open_conflicts": 0,
         "claim_count": 2365,
     }
 
