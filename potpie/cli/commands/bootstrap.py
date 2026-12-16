@@ -817,13 +817,13 @@ def register(root: typer.Typer) -> None:
                 "env": setting.env,
                 "pot_id": pot_id,
                 "layers": {
-                    layer: public_config_value(key, raw)
+                    layer: _public_layer_value(setting, raw)
                     for layer, raw in layers.items()
                 },
             }
             lines = [f"{key}={shown}  (from {resolved.source})"]
             lines += [
-                f"  {layer:<8} {public_config_value(key, raw) or '-'}"
+                f"  {layer:<8} {_public_layer_value(setting, raw) or '-'}"
                 for layer, raw in layers.items()
                 if layer != "request"
             ]
@@ -976,6 +976,21 @@ def _public_message(key: str, message: str, *values: str | None) -> str:
                 message = message.replace(f" (got {text!r})", "")
                 message = message.replace(repr(text), "the given value")
     return message
+
+
+def _public_layer_value(setting: Setting, raw: str | None) -> str | None:
+    """A layer's value as ``get`` shows it, or ``<invalid>`` for one not allowed.
+
+    An overridden layer is never validated, and a value it does not allow can
+    hold a credential that redaction cannot parse, such as a malformed URL.
+    """
+    if raw is None or not raw.strip():
+        return raw
+    try:
+        setting.normalize(raw)
+    except SettingError:
+        return "<invalid>"
+    return public_config_value(setting.key, raw)
 
 
 def _require_setting_value(setting: Setting, value: str) -> str:

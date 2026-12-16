@@ -259,6 +259,11 @@ def test_explain_refuses_a_bad_pot_and_names_a_bad_stored_value(home) -> None:
     # Not even a malformed URL, which redaction cannot parse, is quoted.
     store.set_pot_setting(pot_id=pot_id, key="demo.mode", value="https://bob:pw@[bad")
     assert "pw@" not in _cli("explain", "demo.mode", code=1)["message"]
+    # Overridden by a valid pot value, it is still not shown.
+    LocalConfigService(home=home).set("demo.mode", "https://bob:pw@[bad")
+    store.set_pot_setting(pot_id=pot_id, key="demo.mode", value="auto")
+    explained = _cli("explain", "demo.mode")
+    assert (explained["source"], explained["layers"]["global"]) == ("pot", "<invalid>")
 
 
 def test_explain_uses_the_one_pot_linked_to_this_repo(
