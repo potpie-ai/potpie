@@ -39,6 +39,8 @@ class LocalPotStore:
 
     # --- raw state ----------------------------------------------------------
     def _load(self) -> dict[str, Any]:
+        # An unreadable catalog raises: reading it as empty would hide every
+        # pot and let the archived-pot guard admit writes.
         return read_local_json(self._path, default_factory=_empty_state)
 
     # --- pots ---------------------------------------------------------------
