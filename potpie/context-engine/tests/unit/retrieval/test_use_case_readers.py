@@ -2092,3 +2092,74 @@ def test_query_ties_tell_apart_keyless_triples_that_join_to_the_same_text() -> N
         ClaimQueryFilter(pot_id="pot-1", fact_query="postgres ledger", limit=1)
     )
     assert [row.subject_key for row in rows] == ["entity:a"]
+
+
+def test_prior_bugs_reader_lists_verification_outcomes_newest_first() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="RESOLVED",
+            subject_key="fix:pool-size",
+            object_key="bug_pattern:queuepool",
+            fact="raise pool size",
+        )
+    )
+    # Stored oldest first, so storage order and time order disagree.
+    for hours, fact in ((5, "check passed"), (1, "check failed")):
+        store.add(
+            _row(
+                predicate="VERIFIED",
+                subject_key=f"verification:{hours}",
+                object_key="fix:pool-size",
+                fact=fact,
+                valid_at=_NOW - timedelta(hours=hours),
+            )
+        )
+    from potpie_context_engine.application.readers.prior_bugs import (
+        _verification_outcomes,
+    )
+
+    outcomes = _verification_outcomes(store.rows, entity_details={})
+    facts = [item["fact"] for item in outcomes["fix:pool-size"]["items"]]
+    assert facts == ["check failed", "check passed"]
+
+
+def test_newest_first_puts_undated_last_and_compares_offsets_as_instants() -> None:
+    from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
+        newest_first,
+    )
+
+    base = _row(predicate="DECIDED", subject_key="decision:x", object_key="service:y")
+    utc = replace(
+        base,
+        claim_key="claim:utc",
+        valid_at=datetime(2026, 5, 1, 5, tzinfo=timezone.utc),
+    )
+    ist = replace(
+        base,
+        claim_key="claim:ist",
+        valid_at=datetime.fromisoformat("2026-05-01T09:00:00+05:30"),
+    )
+    undated = replace(base, claim_key="claim:none", valid_at=None)
+    # 09:00+05:30 is 03:30Z, older than 05:00Z.
+    assert [r.claim_key for r in newest_first([undated, ist, utc])] == [
+        "claim:utc",
+        "claim:ist",
+        "claim:none",
+    ]
+
+
+def test_query_ties_between_incarnations_of_one_claim_break_on_record_id() -> None:
+    store = InMemoryClaimQueryStore()
+    row = _row(
+        predicate="DECIDED",
+        subject_key="decision:a",
+        object_key="service:ledger",
+        fact="use postgres for ledger storage",
+    )
+    for record_id in ("rec:b", "rec:a"):
+        store.add(replace(row, record_id=record_id))
+    rows = store.find_claims(
+        ClaimQueryFilter(pot_id="pot-1", fact_query="postgres ledger", limit=1)
+    )
+    assert [r.record_id for r in rows] == ["rec:a"]

@@ -608,6 +608,35 @@ def test_vector_page_widens_when_label_checks_leave_it_short() -> None:
     assert not any("vec.cosineDistance" in c for c, _ in graph.captured)
 
 
+@pytest.mark.parametrize("limit", (1, 5))
+def test_tied_vector_hits_break_on_the_claim_key(limit) -> None:
+    def claim(key):
+        return {
+            "group_id": "p1",
+            "name": "X",
+            "subject_key": key,
+            "object_key": "o",
+            "claim_key": f"claim:{key}",
+            "fact": "match",
+        }
+
+    # Same distance, scanned z first. A short page (limit 5) also goes
+    # through the merge with text matches.
+    graph = _DispatchGraph(
+        [[claim("z"), 0.2], [claim("a"), 0.2]],
+        [["z", ["Entity"]], ["a", ["Entity"]], ["o", ["Entity"]]],
+    )
+    store = FalkorDBClaimQueryStore(
+        settings=object(), graph=graph, embedder=_FakeEmbedder()
+    )  # type: ignore[arg-type]
+
+    rows = store.find_claims(
+        ClaimQueryFilter(pot_id="p1", fact_query="match", limit=limit)
+    )
+
+    assert [row.claim_key for row in rows] == ["claim:a", "claim:z"][:limit]
+
+
 @pytest.mark.parametrize(
     "anchor",
     (

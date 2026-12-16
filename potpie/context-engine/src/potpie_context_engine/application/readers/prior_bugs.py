@@ -16,6 +16,7 @@ scope queries.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 
 from potpie_context_engine.application.readers._common import (
@@ -338,9 +339,13 @@ def _verification_outcomes(
     rows: Iterable[ClaimRow], *, entity_details: Mapping[str, Mapping[str, Any]]
 ) -> dict[str, dict[str, Any]]:
     outcomes: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
-        if row.predicate != "VERIFIED":
-            continue
+    # Newest first on every backend: the latest check is the current word on
+    # the fix. Undated checks come last.
+    verified = sorted(
+        (row for row in rows if row.predicate == "VERIFIED"),
+        key=lambda row: (row.valid_at is None, -_instant(row.valid_at)),
+    )
+    for row in verified:
         fix_key = _fix_key_for_row(row)
         if not fix_key:
             continue
@@ -366,6 +371,14 @@ def _verification_outcomes(
         key: {"items": tuple(values[:12]), "omitted": max(0, len(values) - 12)}
         for key, values in outcomes.items()
     }
+
+
+def _instant(value: datetime | None) -> float:
+    if value is None:
+        return 0.0
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.timestamp()
 
 
 def _bug_scope_overlaps(

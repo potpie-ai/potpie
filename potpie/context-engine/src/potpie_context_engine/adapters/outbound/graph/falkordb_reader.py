@@ -313,8 +313,10 @@ class FalkorDBClaimQueryStore:
                 # One page ordered by similarity, as the filter promises.
                 return sorted(
                     rows + extra,
-                    key=lambda row: row.properties["semantic_similarity"],
-                    reverse=True,
+                    key=lambda row: (
+                        -row.properties["semantic_similarity"],
+                        claim_tie_key(row),
+                    ),
                 )
 
         limit = (
@@ -578,6 +580,8 @@ class FalkorDBClaimQueryStore:
             annotate(match_mode="vector", rows_after_filter=len(scored))
         else:
             annotate(fallback_reason="no_vector_hits")
+        # Ties break on the claim key, not on the index's or scan's order.
+        scored.sort(key=lambda pair: (-pair[0], claim_tie_key(pair[1])))
         return stamp_scored_rows(scored[:limit])
 
     def _nearest_by_index(

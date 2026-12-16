@@ -201,13 +201,20 @@ def newest_first(rows: Iterable[ClaimRow]) -> list[ClaimRow]:
     )
 
 
-def claim_tie_key(row: ClaimRow) -> tuple[str, str, str, str]:
+def claim_tie_key(row: ClaimRow) -> tuple[str, str, str, str, str]:
     """A stable order for claims that tie, keyless ones by their triple.
 
     A tuple, not a joined string: keys may contain the separator, so
-    ``("a:b", "c")`` and ``("a", "b:c")`` would otherwise compare equal.
+    ``("a:b", "c")`` and ``("a", "b:c")`` would otherwise compare equal. The
+    record ID last separates incarnations of one claim read with history.
     """
-    return (row.claim_key or "", row.predicate, row.subject_key, row.object_key)
+    return (
+        row.claim_key or "",
+        row.predicate,
+        row.subject_key,
+        row.object_key,
+        row.record_id or "",
+    )
 
 
 # Concatenating with [] preserves native arrays and wraps legacy scalar
