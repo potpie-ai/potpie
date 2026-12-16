@@ -639,6 +639,30 @@ def test_infra_topology_reader_f1_service_to_env_link_returned() -> None:
     assert response.coverage_status != "empty"
 
 
+def test_infra_topology_reader_keeps_a_lexical_fallback_lexical() -> None:
+    class _BrokenEmbedder:
+        def embed(self, text: str) -> list[float]:
+            raise RuntimeError("model unavailable")
+
+    store = InMemoryClaimQueryStore(embedder=_BrokenEmbedder())  # type: ignore[arg-type]
+    store.add(
+        _row(
+            predicate="USES",
+            subject_key="service:web",
+            object_key="datastore:web-pg",
+            fact="the tooltip uses blue lettering",
+        )
+    )
+    reader = InfraTopologyReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(
+        ReadRequest(pot_id="pot-1", scope={"services": ["web"]}, query="the")
+    )
+
+    assert response.items
+    assert response.coverage_status != "complete"
+
+
 def test_infra_topology_reader_environment_filter_excludes_staging() -> None:
     store = _infra_topology_reader_setup_store()
     reader = InfraTopologyReader(claim_query=store, ranker=RankingService())

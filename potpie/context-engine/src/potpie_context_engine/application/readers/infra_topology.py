@@ -321,23 +321,33 @@ class InfraTopologyReader:
                 limit=len(claim_keys),
             )
         )
-        similarity_by_key: dict[str, float] = {}
+        # Score and how it was made: a word-overlap score keeps its marker so
+        # the coverage check still asks for a shared content word.
+        similarity_by_key: dict[str, tuple[float, Any]] = {}
         for row in scored:
             sim = claim_semantic_similarity(row)
             if row.claim_key and sim is not None:
-                similarity_by_key[row.claim_key] = sim
+                similarity_by_key[row.claim_key] = (
+                    sim,
+                    row.properties.get("similarity_mode"),
+                )
 
         out: list[ClaimRow] = []
         for row in rows:
-            sim = similarity_by_key.get(row.claim_key) if row.claim_key else None
-            if sim is None:
+            stamp = similarity_by_key.get(row.claim_key) if row.claim_key else None
+            if stamp is None:
                 # No stamp for this row (e.g. missing claim_key or the vector
                 # top-k skipped it): leave it unset so the ranker uses its
                 # neutral default instead of a fabricated score.
                 out.append(row)
                 continue
+            sim, mode = stamp
             props = dict(row.properties)
             props["semantic_similarity"] = sim
+            if mode is None:
+                props.pop("similarity_mode", None)
+            else:
+                props["similarity_mode"] = mode
             out.append(dataclasses.replace(row, properties=props))
         return out
 
