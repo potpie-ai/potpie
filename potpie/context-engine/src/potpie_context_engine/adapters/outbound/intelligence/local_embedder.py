@@ -37,6 +37,7 @@ import os
 import threading
 import warnings
 from contextlib import contextmanager
+from functools import lru_cache
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Sequence
@@ -60,6 +61,8 @@ _DEFAULT_DIMENSIONS = 256
 DEFAULT_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 _CHAR_NGRAM_MIN = 3
 _CHAR_NGRAM_MAX = 4
+#: Words up to this length share cached contributions; longer ones are rare.
+_CACHED_WORD_CHARS = 24
 _KNOWN_MODEL_DIMS = {
     "all-minilm-l6-v2": 384,
     "sentence-transformers/all-minilm-l6-v2": 384,
@@ -99,9 +102,19 @@ class HashingEmbedder:
 
     def embed(self, text: str) -> tuple[float, ...]:
         vec = [0.0] * self.dimensions
-        for token, weight in _features(text):
-            idx, sign = _bucket(token, self.dimensions)
-            vec[idx] += sign * weight
+        if text:
+            # Letters, digits and combining marks in any script. Underscore
+            # still separates words, as the ASCII-only pattern did.
+            for word in split_words(text, underscore=False):
+                contributions = (
+                    _word_contributions(word, self.dimensions)
+                    if len(word) <= _CACHED_WORD_CHARS
+                    # A long identifier has a feature per character; caching
+                    # thousands of them would hold megabytes for one-off words.
+                    else _word_contributions.__wrapped__(word, self.dimensions)
+                )
+                for idx, value in contributions:
+                    vec[idx] += value
         return _l2_normalize(vec)
 
     def embed_many(self, texts: Sequence[str]) -> list[tuple[float, ...]]:
@@ -241,27 +254,34 @@ class OnnxEmbedder:
         return metadata
 
 
-def _features(text: str):
-    """Yield (token, weight) features: whole words plus char n-grams.
+def _word_features(word: str):
+    """Yield (token, weight) features of one word: the word plus char n-grams.
 
     Words carry full weight; subword n-grams carry a smaller weight so exact
     word matches dominate but morphological variants still contribute.
     """
-    if not text:
-        return
-    # Letters, digits and combining marks in any script. Underscore still
-    # separates words, as the ASCII-only pattern did, so ASCII text hashes
-    # exactly as before.
-    words = split_words(text, underscore=False)
-    for word in words:
-        yield (f"w:{word}", 1.0)
-        # Bound the n-gram cost on very long tokens.
-        padded = f"^{word}$"
-        for n in range(_CHAR_NGRAM_MIN, _CHAR_NGRAM_MAX + 1):
-            if len(padded) < n:
-                continue
-            for i in range(len(padded) - n + 1):
-                yield (f"c{n}:{padded[i : i + n]}", 0.45)
+    yield (f"w:{word}", 1.0)
+    padded = f"^{word}$"
+    for n in range(_CHAR_NGRAM_MIN, _CHAR_NGRAM_MAX + 1):
+        if len(padded) < n:
+            continue
+        for i in range(len(padded) - n + 1):
+            yield (f"c{n}:{padded[i : i + n]}", 0.45)
+
+
+@lru_cache(maxsize=1 << 13)
+def _word_contributions(word: str, dimensions: int) -> tuple[tuple[int, float], ...]:
+    """What one occurrence of ``word`` adds to a vector, in feature order.
+
+    Cached per word because text repeats its words: hashing every feature of
+    every occurrence was nearly all of the time to embed a passage. Applying
+    the cached values in the same order gives the same floats as before.
+    """
+    contributions = []
+    for token, weight in _word_features(word):
+        idx, sign = _bucket(token, dimensions)
+        contributions.append((idx, sign * weight))
+    return tuple(contributions)
 
 
 def _bucket(token: str, dimensions: int) -> tuple[int, float]:
