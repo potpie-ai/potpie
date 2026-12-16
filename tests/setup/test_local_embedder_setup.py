@@ -467,7 +467,8 @@ def test_setup_fails_an_unsupported_model_and_names_a_replacement(
     assert step.state == FAILED
     assert "acme/internal-encoder" in step.detail
     assert "semantic search is off" in step.detail
-    assert "--embedding-model all-MiniLM-L6-v2" in step.detail
+    # config set, not --embedding-model: setup keeps the model config.json has.
+    assert "potpie config set embedding_model all-MiniLM-L6-v2" in step.detail
 
 
 def test_setup_embedding_model_metadata_preserves_resolved_model() -> None:

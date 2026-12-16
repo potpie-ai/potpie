@@ -328,8 +328,9 @@ class DefaultSetupOrchestrator:
                     "embeddings.model",
                     FAILED,
                     f"{plan.embedding_model} is not a model fastembed supports, so "
-                    "semantic search is off; use a supported model such as "
-                    f"`potpie setup --embedding-model {DEFAULT_EMBEDDING_MODEL}`",
+                    "semantic search is off; save a supported model with "
+                    f"`potpie config set embedding_model {DEFAULT_EMBEDDING_MODEL}`, "
+                    "then run `potpie setup` again",
                     metadata={
                         "mode": plan.embeddings,
                         "model": plan.embedding_model,
