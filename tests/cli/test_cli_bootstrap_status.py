@@ -563,12 +563,17 @@ def test_setup_dry_run_preview(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda **_k: False,
     )
     monkeypatch.setattr(bootstrap, "sentry_metrics_runtime", metrics, raising=False)
+    migrated = []
+    monkeypatch.setattr(
+        bootstrap, "_migrate_home_before_setup", lambda: migrated.append(True)
+    )
 
     result = runner.invoke(cli_main.app, ["setup", "--dry-run"])
 
     assert result.exit_code == 0, result.stdout
     mock_host.setup.preview.assert_called_once()
     mock_host.setup.run.assert_not_called()
+    assert migrated == []  # a preview never upgrades or backs up the home
     assert "config" in result.stdout or "steps" in result.stdout
     assert metrics.calls == [
         _MetricCall(

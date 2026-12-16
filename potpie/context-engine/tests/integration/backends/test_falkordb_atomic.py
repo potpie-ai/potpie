@@ -53,7 +53,7 @@ def _context(mid: str) -> ProvenanceContext:
 
 
 def test_stale_parallel_apply_has_one_winner(graph) -> None:
-    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [
             pool.submit(
@@ -76,14 +76,14 @@ def test_stale_parallel_apply_has_one_winner(graph) -> None:
 
 
 def test_entity_update_and_receipt_survive_backend_recreation(graph) -> None:
-    first = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    first = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
     result = first.mutation.compare_and_apply(
         _plan("updated"),
         expected_pot_id="p",
         expected_version=0,
         provenance_context=_context("m1"),
     )
-    second = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    second = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
     replay = second.mutation.compare_and_apply(
         _plan("updated"),
         expected_pot_id="p",
@@ -97,7 +97,7 @@ def test_entity_update_and_receipt_survive_backend_recreation(graph) -> None:
 
 
 def test_same_source_environment_claim_keys_remain_distinct(graph) -> None:
-    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
     plan = MutationBatch(
         entity_upserts=[
             EntityUpsert("service:web", ("Entity", "Service")),
@@ -137,7 +137,7 @@ def test_same_source_environment_claim_keys_remain_distinct(graph) -> None:
 def test_reset_advances_revision_preserves_receipt_and_blocks_stale_write(
     graph,
 ) -> None:
-    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
     plan = _plan("before reset")
     original = backend.mutation.compare_and_apply(
         plan,
@@ -170,7 +170,7 @@ def test_reset_advances_revision_preserves_receipt_and_blocks_stale_write(
 
 
 def test_raw_invalidation_is_atomic_and_advances_revision(graph) -> None:
-    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
     plan = MutationBatch(
         entity_upserts=[
             EntityUpsert("service:web", ("Entity", "Service")),
@@ -209,7 +209,7 @@ def test_raw_invalidation_is_atomic_and_advances_revision(graph) -> None:
 def test_evidence_marker_refresh_preserves_invalidation_and_claim(
     graph, expiry_days
 ) -> None:
-    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
     invalid_at = (datetime.now(timezone.utc) + timedelta(days=expiry_days)).isoformat()
 
     def batch(properties):
@@ -319,7 +319,7 @@ def test_single_query_failure_rolls_back_graph_revision_and_receipt(
         )
 
     monkeypatch.setattr(falkordb_atomic, "_compile", broken)
-    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
     mixed = MutationBatch(
         entity_upserts=[
             EntityUpsert("service:web", ("Entity", "Service")),
@@ -362,7 +362,7 @@ def test_receipt_from_the_earlier_engine_does_not_block_later_writes(graph) -> N
         "entities:1,edges:0,deletes:0,invalidations:0})",
         params={"payload": payload},
     )
-    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
 
     result = backend.mutation.compare_and_apply(
         _plan("after upgrade"),
@@ -383,7 +383,7 @@ def test_replaying_a_reset_recorded_before_execution_metadata_fails_typed(
         MutationPersistenceError,
     )
 
-    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda: graph)
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
     backend.mutation.reset_pot("p", mutation_id="reset-1")
     # Rewrite its receipt as the earlier engine stored receipts.
     graph.query(
@@ -394,3 +394,110 @@ def test_replaying_a_reset_recorded_before_execution_metadata_fails_typed(
 
     with pytest.raises(MutationPersistenceError):
         backend.mutation.reset_pot("p", mutation_id="reset-1")
+
+
+@pytest.mark.parametrize("preserve_labels", [False, True])
+def test_entity_properties_cannot_move_the_entity_they_update(
+    graph, preserve_labels
+) -> None:
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
+    backend.mutation.compare_and_apply(
+        _plan("original"),
+        expected_pot_id="p",
+        expected_version=0,
+        provenance_context=_context("create"),
+    )
+    hostile = {"entity_key": "service:other", "group_id": "q", "description": "new"}
+    backend.mutation.compare_and_apply(
+        MutationBatch(
+            entity_upserts=[
+                EntityUpsert(
+                    "service:web",
+                    () if preserve_labels else ("Entity", "Service"),
+                    hostile,
+                    preserve_labels=preserve_labels,
+                )
+            ]
+        ),
+        expected_pot_id="p",
+        expected_version=1,
+        provenance_context=_context("update"),
+    )
+
+    moved = backend.claim_query.entity_properties(pot_id="p", entity_key="service:web")
+    assert (moved["entity_key"], moved["group_id"]) == ("service:web", "p")
+    assert moved["description"] == "new"
+    assert not backend.claim_query.entity_properties(
+        pot_id="p", entity_key="service:other"
+    )
+    assert not backend.claim_query.entity_properties(
+        pot_id="q", entity_key="service:other"
+    )
+
+
+@pytest.mark.parametrize("journaled", [False, True])
+def test_claim_writes_that_miss_the_plan_roll_back_without_a_receipt(
+    graph, monkeypatch, journaled
+) -> None:
+    from potpie_context_engine.adapters.outbound.graph import (
+        falkordb_claims,
+        falkordb_journal,
+    )
+    from potpie_context_engine.core.mutation_execution import (
+        MutationPersistenceError,
+    )
+
+    # A claim whose endpoint is gone matches nothing, as a stale or racing
+    # read would. Journaled writes publish through their own query.
+    if journaled:
+        publish = falkordb_journal._publish_query
+
+        def lose_one_claim(*args, **kwargs):
+            query, params = publish(*args, **kwargs)
+            for rows in params.values():
+                for row in rows if isinstance(rows, list) else ():
+                    if isinstance(row, dict) and "src" in row:
+                        row["src"] = "record:gone"
+            return query, params
+
+        monkeypatch.setattr(falkordb_journal, "_publish_query", lose_one_claim)
+    else:
+        encode = falkordb_claims.encode_native_claims
+
+        def lose_one_claim(graph, pipe, plan, params, *args, **kwargs):
+            encode(graph, pipe, plan, params, *args, **kwargs)
+            params["claim_creates"].append(
+                {**params["claim_creates"][0], "source": "service:gone"}
+            )
+
+        monkeypatch.setattr(falkordb_claims, "encode_native_claims", lose_one_claim)
+    backend = FalkorDBGraphBackend(Settings(), graph_provider=lambda _pot: graph)
+    if journaled:
+        backend.journal.activate(pot_id="p", rollback_enabled=True)
+    mixed = MutationBatch(
+        entity_upserts=[
+            EntityUpsert("service:web", ("Entity", "Service")),
+            EntityUpsert("service:db", ("Entity", "Service")),
+        ],
+        edge_upserts=[EdgeUpsert("DEPENDS_ON", "service:web", "service:db")],
+    )
+    with pytest.raises(MutationPersistenceError, match="planned claims"):
+        backend.mutation.compare_and_apply(
+            mixed,
+            expected_pot_id="p",
+            expected_version=0,
+            provenance_context=_context("lossy"),
+        )
+
+    assert backend.mutation.current_version("p") == 0
+    assert not backend.claim_query.find_claims(ClaimQueryFilter(pot_id="p"))
+    for upsert in mixed.entity_upserts:
+        assert not backend.claim_query.entity_properties(
+            pot_id="p", entity_key=upsert.entity_key
+        )
+    assert (
+        backend.mutation.lookup_execution(
+            mixed, expected_pot_id="p", mutation_id="lossy"
+        ).state
+        == "absent"
+    )

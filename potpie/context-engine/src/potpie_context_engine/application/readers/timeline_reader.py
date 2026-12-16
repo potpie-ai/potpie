@@ -24,6 +24,7 @@ from potpie_context_engine.core.repository_identity import (
     github_scope_name,
 )
 from potpie_context_engine.application.readers._common import (
+    claim_ended_at,
     EXCLUDE_KNOWLEDGE_SUBGRAPH,
     ReadRequest,
     ReadResponse,
@@ -47,6 +48,7 @@ from potpie_context_engine.core.ports.claim_query import (
 )
 from potpie_context_engine.domain.ranking import Candidate, RankingService
 from potpie_context_engine.application.search_identity import (
+    canonical_identity_conflicts,
     exact_identity,
     exact_text_needles,
     record_identity_matches,
@@ -79,10 +81,14 @@ class TimelineReader:
             window_before=window_before,
         )
 
-        grouped_rows = _dedupe_activity_rows(rows, anchor_keys=anchor_keys)
+        grouped_rows = _dedupe_activity_rows(
+            rows,
+            anchor_keys=anchor_keys,
+            now=req.as_of or datetime.now(timezone.utc),
+        )
 
         candidates: list[Candidate] = []
-        for row in grouped_rows:
+        for row, corroboration in grouped_rows:
             event_time = _event_datetime(row)
             overlap = (
                 1.0
@@ -96,8 +102,10 @@ class TimelineReader:
                     strength=row.evidence_strength,
                     valid_at=event_time,
                     scope_overlap=overlap,
-                    corroboration_count=claim_corroboration(row),
+                    corroboration_count=corroboration,
                     semantic_similarity=claim_semantic_similarity(row),
+                    invalid_at=claim_ended_at(row),
+                    confidence=row.confidence,
                 )
             )
 
@@ -195,6 +203,21 @@ class TimelineReader:
                 req=req,
                 seed_rows=rows,
             )
+
+        if identity:
+            # An Activity whose own key names another record of this kind is
+            # rejected below whatever its edges say. Dropping all of its edges
+            # here saves reading its properties. An Activity with an opaque
+            # key keeps every edge: any of them may carry its event time.
+            conflicts: dict[str, bool] = {}
+            kept = []
+            for row in rows:
+                key = _activity_key(row)
+                if key not in conflicts:
+                    conflicts[key] = canonical_identity_conflicts(identity, key)
+                if not conflicts[key]:
+                    kept.append(row)
+            rows = kept
 
         rows = _stamp_activity_event_times(
             rows, claim_query=self.claim_query, pot_id=req.pot_id
@@ -508,9 +531,14 @@ def _stamp_activity_event_times(
 
 
 def _dedupe_activity_rows(
-    rows: Iterable[ClaimRow], *, anchor_keys: Iterable[str]
-) -> list[ClaimRow]:
-    """Collapse multiple timeline edges for the same Activity to one event row."""
+    rows: Iterable[ClaimRow], *, anchor_keys: Iterable[str], now: datetime
+) -> list[tuple[ClaimRow, int]]:
+    """Collapse multiple timeline edges for the same Activity to one event row.
+
+    Each event row comes with the corroboration of its representative edge:
+    the payload lists every edge's sources, but sources of sibling edges do
+    not independently back the representative's claim.
+    """
     anchors = set(anchor_keys)
     grouped: dict[str, list[ClaimRow]] = {}
     order: list[str] = []
@@ -521,14 +549,21 @@ def _dedupe_activity_rows(
         grouped.setdefault(activity_key, []).append(row)
 
     return [
-        _representative_activity_row(grouped[key], anchors=anchors) for key in order
+        _representative_activity_row(grouped[key], anchors=anchors, now=now)
+        for key in order
     ]
 
 
 def _representative_activity_row(
-    rows: list[ClaimRow], *, anchors: set[str]
-) -> ClaimRow:
-    def sort_key(row: ClaimRow) -> tuple[int, int, float, float]:
+    rows: list[ClaimRow], *, anchors: set[str], now: datetime
+) -> tuple[ClaimRow, int]:
+    reference = _aware(now)
+
+    def sort_key(row: ClaimRow) -> tuple[int, int, int, float, float]:
+        # A row still current at the read's reference time represents the
+        # activity before one that had already ended by then.
+        ended_at = claim_ended_at(row)
+        live = 1 if ended_at is None or _aware(ended_at) > reference else 0
         predicate = row.predicate.upper()
         direct_anchor = 1 if (not anchors or row_in_anchor_set(row, anchors)) else 0
         predicate_priority = {
@@ -540,11 +575,12 @@ def _representative_activity_row(
         similarity = claim_semantic_similarity(row) or 0.0
         event_time = _event_datetime(row)
         event_ts = event_time.timestamp() if event_time else 0.0
-        return (direct_anchor, predicate_priority, similarity, event_ts)
+        return (live, direct_anchor, predicate_priority, similarity, event_ts)
 
     representative = max(rows, key=sort_key)
+    corroboration = claim_corroboration(representative)
     if len(rows) <= 1:
-        return representative
+        return representative, corroboration
 
     related_edges: list[dict[str, Any]] = []
     source_refs: list[str] = []
@@ -569,8 +605,12 @@ def _representative_activity_row(
     if source_refs:
         return dataclasses.replace(
             representative, properties=props, source_refs=tuple(source_refs)
-        )
-    return dataclasses.replace(representative, properties=props)
+        ), corroboration
+    return dataclasses.replace(representative, properties=props), corroboration
+
+
+def _aware(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
 
 
 def _event_datetime(row: ClaimRow) -> datetime | None:

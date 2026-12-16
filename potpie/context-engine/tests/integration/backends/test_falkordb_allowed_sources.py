@@ -10,8 +10,8 @@ from redis.exceptions import ResponseError
 from potpie_context_engine.adapters.outbound.graph.backends.falkordb_backend import (
     FalkorDBGraphBackend,
 )
-from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
-    FalkorDBGraphWriter,
+from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
+    ensure_pot_indexes,
 )
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
     allowed_params,
@@ -68,6 +68,10 @@ class _Recording:
     def query(self, cypher, *args, **kwargs):
         self.queries.append(cypher)
         return self._graph.query(cypher, *args, **kwargs)
+
+    def ro_query(self, cypher, *args, **kwargs):
+        self.queries.append(cypher)
+        return self._graph.ro_query(cypher, *args, **kwargs)
 
     def __getattr__(self, name):
         return getattr(self._graph, name)
@@ -180,9 +184,11 @@ def test_the_in_query_rule_matches_the_shared_one(graph):
 def test_reads_fill_their_page_from_the_one_allowed_source(graph):
     recording = _Recording(graph)
     backend = FalkorDBGraphBackend(
-        Settings(), graph_provider=lambda: recording, embedder=_Embedder()
+        Settings(), graph_provider=lambda _pot: recording, embedder=_Embedder()
     )
-    FalkorDBGraphWriter._ensure_indexes_sync(graph, _Embedder.dimensions)
+    ensure_pot_indexes(
+        graph, vector_dimensions=_Embedder.dimensions, vector_min_facts=0
+    )
     writing: dict[str, int | None] = {"id": None}
     allowed: dict[str, list[int] | None] = {"ids": None}
     stores = (backend, InMemoryGraphPlanStore(), InMemoryGraphInboxStore())

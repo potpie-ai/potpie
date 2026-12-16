@@ -119,13 +119,13 @@ def test_setup_preview_executes_nothing(runtime) -> None:
     steps = runtime.root.setup.preview(SetupPlan()).steps
 
     assert [step.step for step in steps] == [
+        "migrator.migrate",
         "config",
         "installer",
         "embeddings.model",
         "backend.provision",
         "pot.init",
         "state_store.provision",
-        "migrator.migrate",
         "pot.default",
         "daemon",
         "auth",
@@ -316,6 +316,9 @@ def test_agent_context_reports_quality_through_the_composed_workbench(
     assert runtime.engine.agent_context.workbench is runtime.engine.graph_workbench
 
 
+_CODE_OFF = {"code": {"enabled": False, "reason": "default"}}
+
+
 def test_agent_context_delegates_and_composes_status(runtime) -> None:
     graph = MagicMock()
     pots = MagicMock()
@@ -343,20 +346,20 @@ def test_agent_context_delegates_and_composes_status(runtime) -> None:
     assert service.resolve(resolve_request) is resolve_result
     assert service.search(search_request) is search_result
     assert service.record(record_request) is record_result
-    # The agent door fills an unset intent and says it did; everything else
-    # reaches the graph service unchanged.
+    # The agent door fills an unset intent and says it did, and says whether
+    # it searched code; everything else reaches the graph service unchanged.
     graph.resolve.assert_called_once_with(
         replace(
             resolve_request,
             intent="feature",
-            metadata={"intent_source": "inferred"},
+            metadata={"intent_source": "inferred", "sources": _CODE_OFF},
         )
     )
     graph.search.assert_called_once_with(
         replace(
             search_request,
             intent="unknown",
-            metadata={"intent_source": "inferred"},
+            metadata={"intent_source": "inferred", "sources": _CODE_OFF},
         )
     )
     graph.record.assert_called_once_with(record_request)
@@ -486,7 +489,7 @@ def test_default_backend_preserves_primary_env_precedence(
 
     monkeypatch.setattr(lifecycle.sys, "platform", platform)
     monkeypatch.setenv("CONTEXT_ENGINE_BACKEND", " embedded ")
-    monkeypatch.setenv("GRAPH_DB_BACKEND", "neo4j")
+    monkeypatch.setenv("GRAPH_DB_BACKEND", "falkordb")
 
     assert default_backend_profile() == "embedded"
 
@@ -496,6 +499,25 @@ def test_default_backend_ignores_blank_primary_env(monkeypatch) -> None:
     monkeypatch.setenv("GRAPH_DB_BACKEND", " embedded ")
 
     assert default_backend_profile() == "embedded"
+
+
+def test_default_backend_falls_back_to_the_backend_setup_saved(
+    tmp_path, monkeypatch
+) -> None:
+    from potpie.config.local import LocalConfigService
+    from potpie_context_engine.core.lifecycle import SetupPlan
+
+    monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
+    monkeypatch.delenv("CONTEXT_ENGINE_BACKEND", raising=False)
+    monkeypatch.delenv("GRAPH_DB_BACKEND", raising=False)
+    config = LocalConfigService(home=tmp_path)
+    config.write_defaults(SetupPlan(backend="falkordb_lite"))
+    # A rerun with another backend replaces the saved one.
+    config.write_defaults(SetupPlan(backend="embedded"))
+
+    assert default_backend_profile() == "embedded"
+    monkeypatch.setenv("CONTEXT_ENGINE_BACKEND", "in_memory")
+    assert default_backend_profile() == "in_memory"
 
 
 def test_local_runtime_wires_process_observability() -> None:

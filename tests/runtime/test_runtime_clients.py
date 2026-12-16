@@ -2,10 +2,13 @@ from __future__ import annotations
 
 # ruff: noqa: S101 - pytest unit tests use assertions intentionally.
 
+import logging
 from collections.abc import Callable
 from typing import cast
 
 import pytest
+
+from potpie.runtime.clients import serving_request
 
 from potpie.runtime import (
     ENGINE_OPERATION_CATALOG,
@@ -66,7 +69,10 @@ class _RecordingEngine:
     async def record(self, request: RecordRequest):
         self.calls.append(("record", request.to_payload()))
         if self.raise_on_record:
-            raise RuntimeError("sensitive handler detail")
+            raise RuntimeError(
+                "sensitive handler detail token=hunter2 "
+                "headers={'Authorization': 'Bearer sk-quoted-secret'}"
+            )
         return Success({"applied": 1})
 
     async def repair(self, request: RepairRequest):
@@ -126,9 +132,11 @@ class _Transport:
 class _ContextFreeHandler:
     def __init__(self) -> None:
         self.calls = []
+        self.serving = None
 
     async def handle(self, operation, request):
         self.calls.append((operation, request))
+        self.serving = serving_request()
         return Success({"subgraph": {"name": "project"}})
 
 
@@ -236,6 +244,8 @@ async def test_context_free_describe_skips_selection_engine_and_lease() -> None:
     assert manager.requests == []
     assert metadata.calls[0][0] is EngineOperation.DESCRIBE
     assert metadata.calls[0][1] == DescribeRequest(subgraph="project")
+    # A failure logged inside the handler can name the request it served.
+    assert metadata.serving == ("describe", "describe-request")
     assert ENGINE_OPERATION_CATALOG[EngineOperation.DESCRIBE].context_required is False
 
 
@@ -295,7 +305,10 @@ async def test_local_client_binds_reset_confirmation_to_exact_context() -> None:
 
 
 @pytest.mark.anyio
-async def test_local_client_redacts_handler_defect_and_releases_lease() -> None:
+async def test_local_client_redacts_handler_defect_and_releases_lease(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.ERROR, logger="potpie.runtime.clients")
     engine = _RecordingEngine()
     engine.raise_on_record = True
     manager = _ResourceManager(engine)
@@ -313,6 +326,14 @@ async def test_local_client_redacts_handler_defect_and_releases_lease() -> None:
     assert outcome.error.code == "operation_handler_failed"
     assert "sensitive" not in outcome.error.message
     assert manager.leases[0].release_count == 1
+    # Hidden from the caller, but kept for the operator who reads the logs,
+    # with its stack frames and without the credential.
+    (logged,) = [
+        r.getMessage() for r in caplog.records if "Traceback" in r.getMessage()
+    ]
+    assert "record" in logged and "request-1" in logged
+    assert ", in record\n" in logged  # the stack frame that raised
+    assert "hunter2" not in logged and "sk-quoted-secret" not in logged
 
 
 @pytest.mark.anyio

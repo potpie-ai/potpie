@@ -25,8 +25,8 @@ pytestmark = pytest.mark.unit
 
 def test_embedding_model_step_uses_onboarding_label() -> None:
     assert setup_ux.STEP_LABELS["embeddings.model"] == (
-        "Setting up embedding model…",
-        "Embedding model ready",
+        "Setting up search model…",
+        "Search model",
     )
 
 
@@ -351,6 +351,6 @@ def test_plain_setup_streams_embedding_step_before_completion(
     )
 
     err = capsys.readouterr().err
-    start = err.index("› Setting up embedding model…")
-    done = err.index("✓ Embedding model ready all-MiniLM-L6-v2 ready")
+    start = err.index("› Setting up search model…")
+    done = err.index("✓ Search model all-MiniLM-L6-v2 ready")
     assert start < done

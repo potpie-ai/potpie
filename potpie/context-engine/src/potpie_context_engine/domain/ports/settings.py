@@ -7,19 +7,15 @@ class ContextEngineSettingsPort(Protocol):
     def is_enabled(self) -> bool:
         """CONTEXT_GRAPH_ENABLED or equivalent."""
 
-    def neo4j_uri(self) -> str | None: ...
-
-    def neo4j_user(self) -> str | None: ...
-
-    def neo4j_password(self) -> str | None: ...
-
     # -- Graph backend selection -------------------------------------------
     # Concrete defaults (not ``...``) so existing implementers keep working
-    # without change: anything that doesn't override these reports the
-    # default ``neo4j`` backend, leaving production untouched.
+    # without change.
     def graph_db_backend(self) -> str:
-        """Which graph backend to use: ``neo4j`` (default), ``falkordb``, etc."""
-        return "neo4j"
+        """Which graph backend to use, such as ``falkordb`` or ``ladybug``.
+
+        Empty means the platform default the ingestion server picks.
+        """
+        return ""
 
     def falkordb_url(self) -> str | None:
         """Redis-protocol URL for FalkorDB server/container mode."""

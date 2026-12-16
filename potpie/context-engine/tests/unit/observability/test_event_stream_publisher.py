@@ -95,14 +95,6 @@ def test_in_memory_publisher_pot_replay_filters_by_pot_id() -> None:
 # ----- NoOp adapter -----
 
 
-def test_no_op_publisher_publish_is_silent_and_safe() -> None:
-    pub = NoOpEventStreamPublisher()
-    # None of these may raise.
-    pub.publish_status(pot_id="p", event_id="e", status="queued")
-    pub.publish_activity(pot_id="p", event_id="e", run_id=None, kind="plan", sequence=1)
-    pub.publish_end(pot_id="p", event_id="e", status="done")
-
-
 def test_no_op_publisher_subscribe_yields_single_end_marker() -> None:
     pub = NoOpEventStreamPublisher()
     activity = list(pub.replay_and_tail_activity(event_id="e"))
