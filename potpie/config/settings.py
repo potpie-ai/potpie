@@ -72,6 +72,8 @@ class Setting:
     """Computes the default when it is read, for one that depends on the home."""
     fallback_keys: tuple[str, ...] = ()
     """Older ``config.json`` names the runtime still reads, after ``key``."""
+    fallback_env: tuple[str, ...] = ()
+    """Older environment variables the runtime still reads, after ``env``."""
     scopes: frozenset[str] = GLOBAL
     env: str | None = None
     restart_required: bool = False
@@ -271,6 +273,7 @@ for _setting in (
         default_factory=_backend_default,
         validate=_backend_profile,
         env="CONTEXT_ENGINE_BACKEND",
+        fallback_env=("GRAPH_DB_BACKEND",),
     ),
     Setting("home", "Potpie home directory.", env="CONTEXT_ENGINE_HOME"),
     Setting(
@@ -396,19 +399,35 @@ class SettingsResolver:
             values["request"] = str(request)
         if "pot" in setting.scopes and pot_id and self.pots is not None:
             values["pot"] = self.pots.pot_settings(pot_id=pot_id).get(key)
-        if setting.env:
-            values["env"] = self.environ.get(setting.env)
-        if "global" in setting.scopes:
-            values["global"] = next(
-                (
-                    raw
-                    for name in (key, *setting.fallback_keys)
-                    if (raw := self.config.get(name)) is not None and raw.strip()
-                ),
-                None,
-            )
+        env_name = self._env_name(setting)
+        if env_name:
+            values["env"] = self.environ.get(env_name)
+        global_key = self._global_key(setting)
+        if global_key:
+            values["global"] = self.config.get(global_key)
         values["default"] = setting.default_value()
         return values
+
+    def _env_name(self, setting: Setting) -> str | None:
+        """The variable the runtime reads: the first set one, in order."""
+        names = (setting.env, *setting.fallback_env) if setting.env else ()
+        return next(
+            (name for name in names if (self.environ.get(name) or "").strip()),
+            setting.env,
+        )
+
+    def _global_key(self, setting: Setting) -> str | None:
+        """The ``config.json`` name the runtime reads: the first set one."""
+        if "global" not in setting.scopes:
+            return None
+        return next(
+            (
+                name
+                for name in (setting.key, *setting.fallback_keys)
+                if (raw := self.config.get(name)) is not None and raw.strip()
+            ),
+            setting.key,
+        )
 
     def resolve(
         self, key: str, *, pot_id: str | None = None, request: object = None
@@ -430,20 +449,21 @@ class SettingsResolver:
             except SettingError as exc:
                 raise SettingError(
                     f"{exc} [from the {layer} setting]",
-                    next_action=_repair(setting, layer),
+                    next_action=self._repair(setting, layer),
                 ) from exc
             return ResolvedSetting(key=key, value=value, source=layer)
         return ResolvedSetting(key=key, value=None, source="default")
 
-
-def _repair(setting: Setting, layer: Layer) -> str | None:
-    if layer == "pot":
-        return f"potpie config unset {setting.key} --pot <pot>"
-    if layer == "env":
-        return f"unset {setting.env} or set it to an allowed value"
-    if layer == "global":
-        return f"potpie config unset {setting.key}"
-    return None
+    def _repair(self, setting: Setting, layer: Layer) -> str | None:
+        # Names the key or variable that holds the value, which can be an
+        # older name: unsetting the current one would remove nothing.
+        if layer == "pot":
+            return f"potpie config unset {setting.key} --pot <pot>"
+        if layer == "env":
+            return f"unset {self._env_name(setting)} or set it to an allowed value"
+        if layer == "global":
+            return f"potpie config unset {self._global_key(setting)}"
+        return None
 
 
 __all__ = [

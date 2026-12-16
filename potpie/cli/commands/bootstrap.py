@@ -799,18 +799,9 @@ def register(root: typer.Typer) -> None:
             try:
                 resolved = resolver.resolve_layers(key, layers)
             except SettingError as exc:
-                # The rejected value is quoted in the message; show it the way
-                # `get` would, so a credential typed into a URL stays hidden.
-                message = str(exc)
-                for raw in layers.values():
-                    if raw and raw.strip():
-                        message = message.replace(
-                            repr(raw.strip()),
-                            repr(public_config_value(key, raw.strip())),
-                        )
                 fail(
                     code="validation_error",
-                    message=message,
+                    message=_public_message(key, str(exc), *layers.values()),
                     detail={"key": key},
                     next_action=exc.recommended_next_action,
                     exit_code=EXIT_VALIDATION,
@@ -973,6 +964,21 @@ def _with_restart_note(
     )
 
 
+def _public_message(key: str, message: str, *values: str | None) -> str:
+    """``message`` with each rejected value it quotes shown as ``get`` shows it.
+
+    A credential typed into a URL stays hidden in the error, as it does in
+    the success echo.
+    """
+    for raw in values:
+        if raw and raw.strip():
+            for text in dict.fromkeys((raw, raw.strip())):
+                message = message.replace(
+                    repr(text), repr(public_config_value(key, text))
+                )
+    return message
+
+
 def _require_setting_value(setting: Setting, value: str) -> str:
     """The value normalized as the setting allows, refusing anything else.
 
@@ -984,7 +990,7 @@ def _require_setting_value(setting: Setting, value: str) -> str:
     except SettingError as exc:
         fail(
             code="validation_error",
-            message=str(exc),
+            message=_public_message(setting.key, str(exc), value),
             detail={"key": setting.key, "values": list(setting.choices)},
             next_action=exc.recommended_next_action,
             exit_code=EXIT_VALIDATION,
@@ -1072,7 +1078,9 @@ def _require_resource_index_profile(value: str) -> str:
     except SettingError:
         fail(
             code="validation_error",
-            message=f"unknown resource index profile {value!r}",
+            message=_public_message(
+                "resource_index", f"unknown resource index profile {value!r}", value
+            ),
             detail={"key": "resource_index", "profiles": list(KNOWN_PROFILES)},
             next_action=f"use one of: {', '.join(KNOWN_PROFILES)}",
             exit_code=EXIT_VALIDATION,
