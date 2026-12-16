@@ -187,6 +187,33 @@ def _resource_index_profile(value: str) -> str:
     return name
 
 
+def _backend_profile(value: str) -> str:
+    """A graph backend profile the registry accepts, in its canonical form.
+
+    Daemons started without ``CONTEXT_ENGINE_BACKEND`` build this backend, so
+    a typo here would stop every later start.
+    """
+    from potpie_context_engine.adapters.outbound.graph.backends import KNOWN_PROFILES
+
+    # The registry's own spelling rules (``build_backend``).
+    name = value.strip().lower().replace("-", "_")
+    if name == "falkordblite":
+        name = "falkordb_lite"
+    if name not in KNOWN_PROFILES:
+        raise SettingError(
+            f"unknown graph backend profile {value!r}; "
+            f"use one of: {', '.join(KNOWN_PROFILES)}",
+            next_action=f"use one of: {', '.join(KNOWN_PROFILES)}",
+        )
+    return name
+
+
+def _backend_default() -> str:
+    from potpie_context_engine.core.lifecycle import default_setup_backend
+
+    return default_setup_backend()
+
+
 def _embedder_mode(value: str) -> str:
     """A mode the local embedder recognizes, spelled as it normalizes it.
 
@@ -239,8 +266,10 @@ for _setting in (
     Setting("profile", "Runtime profile written by setup."),
     Setting(
         "backend",
-        "Graph backend profile chosen at setup. The daemon reads only "
-        "CONTEXT_ENGINE_BACKEND, falling back to the platform default.",
+        "Graph backend profile setup saved. A daemon starts on "
+        "CONTEXT_ENGINE_BACKEND, then this value, then the platform default.",
+        default_factory=_backend_default,
+        validate=_backend_profile,
         env="CONTEXT_ENGINE_BACKEND",
     ),
     Setting("home", "Potpie home directory.", env="CONTEXT_ENGINE_HOME"),

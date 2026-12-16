@@ -181,7 +181,9 @@ class LocalConfigService:
         with local_json_transaction(self._path, default_factory=dict) as data:
             # Only fill values the user has not already set (idempotent re-runs).
             data.setdefault("profile", plan.mode)
-            data.setdefault("backend", plan.backend)
+            # Always the backend this run set up: daemons started later without
+            # CONTEXT_ENGINE_BACKEND read it here (``default_backend_profile``).
+            data["backend"] = plan.backend
             data.setdefault("home", str(self.home))
             data.setdefault("embedder", plan.embeddings)
             data.setdefault("embedding_model", plan.embedding_model)

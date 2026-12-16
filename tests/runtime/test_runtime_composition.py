@@ -499,6 +499,25 @@ def test_default_backend_ignores_blank_primary_env(monkeypatch) -> None:
     assert default_backend_profile() == "embedded"
 
 
+def test_default_backend_falls_back_to_the_backend_setup_saved(
+    tmp_path, monkeypatch
+) -> None:
+    from potpie.config.local import LocalConfigService
+    from potpie_context_engine.core.lifecycle import SetupPlan
+
+    monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
+    monkeypatch.delenv("CONTEXT_ENGINE_BACKEND", raising=False)
+    monkeypatch.delenv("GRAPH_DB_BACKEND", raising=False)
+    config = LocalConfigService(home=tmp_path)
+    config.write_defaults(SetupPlan(backend="falkordb_lite"))
+    # A rerun with another backend replaces the saved one.
+    config.write_defaults(SetupPlan(backend="embedded"))
+
+    assert default_backend_profile() == "embedded"
+    monkeypatch.setenv("CONTEXT_ENGINE_BACKEND", "in_memory")
+    assert default_backend_profile() == "in_memory"
+
+
 def test_local_runtime_wires_process_observability() -> None:
     observability = NoOpObservability()
     original = get_observability()
