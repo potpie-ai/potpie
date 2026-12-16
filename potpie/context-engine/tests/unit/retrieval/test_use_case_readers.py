@@ -2260,6 +2260,57 @@ def test_infra_topology_depth_disclosure_reader_bound_is_the_view_contracts_boun
     )
 
 
+def test_coding_preferences_reader_skips_a_rule_with_an_unkeyable_service() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:bad",
+            object_key="scope:any",
+            fact="bad rule",
+            properties={"code_scope": {"services": ["payments", "!!!"]}},
+        )
+    )
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:good",
+            object_key="scope:any",
+            fact="good rule",
+        )
+    )
+    reader = CodingPreferencesReader(claim_query=store, ranker=RankingService())
+
+    for scope in ({}, {"service": "payments"}):
+        response = reader.read(ReadRequest(pot_id="pot-1", scope=scope, max_items=10))
+        keys = [r.candidate.payload["subject_key"] for r in response.items]
+        assert keys == ["policy:good"]
+
+
+def test_coding_preferences_reader_rejects_a_saved_path_for_another_file() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:client",
+            object_key="code:repo:acme/api:src/payments/client.py",
+            fact="client rule",
+            properties={"code_scope": {"paths": ["src/ledger/client.py"]}},
+        )
+    )
+    reader = CodingPreferencesReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(
+        ReadRequest(
+            pot_id="pot-1",
+            scope={"repo": "acme/api", "file_path": "src/ledger/client.py"},
+            max_items=10,
+        )
+    )
+
+    assert response.items == ()
+
+
 def test_coding_preferences_reader_keeps_saved_scopes_consistent() -> None:
     store = InMemoryClaimQueryStore()
     store.add(

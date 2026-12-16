@@ -40,7 +40,7 @@ from potpie_context_engine.core.ports.claim_query import (
     ClaimRow,
 )
 from potpie_context_engine.core.repository_identity import normalize_repo_ref
-from potpie_context_engine.core.identity import _slugify
+from potpie_context_engine.core.identity import IdentityError, _slugify
 from potpie_context_engine.domain.ranking import Candidate, RankingService
 from potpie_context_engine.domain.scope_match import (
     hierarchical_scope_overlap,
@@ -263,6 +263,7 @@ def _scope_conflicts(
 
 
 _GLOB_CHARS = frozenset("*?[")
+_PATH_KEYS = ("file_path", "path")
 
 # Plural spellings a saved rule scope may use, read as their singular.
 _PLURAL_SCOPE_KEYS = frozenset(
@@ -282,13 +283,17 @@ _PLURAL_SCOPE_KEYS = frozenset(
 
 
 def _scope_unreadable(row: ClaimRow) -> bool:
-    """Whether the rule's saved scope holds a value that is not text or a list of text."""
+    """Whether the rule's saved scope holds a value it cannot be matched on.
+
+    That is a value that is not text or a list of text, or a service or
+    project name that has no key form, such as ``"!!!"``.
+    """
     raw = row.properties.get("code_scope")
     if raw is None:
         return False
     if not isinstance(raw, Mapping):
         return True
-    return any(
+    if any(
         not (
             value is None
             or isinstance(value, str)
@@ -298,7 +303,13 @@ def _scope_unreadable(row: ClaimRow) -> bool:
             )
         )
         for value in raw.values()
-    )
+    ):
+        return True
+    try:
+        _rule_scope(row)
+    except IdentityError:
+        return True
+    return False
 
 
 def _rule_scope(row: ClaimRow) -> dict[str, Any] | None:
@@ -345,6 +356,10 @@ def _rule_scope(row: ClaimRow) -> dict[str, Any] | None:
 
     merged: dict[str, Any] = dict(target_scope)
     for key, value in explicit.items():
+        # ``path`` and ``file_path`` name one dimension: a saved ``paths``
+        # refinement is checked against the target's file, not added beside it.
+        if key in _PATH_KEYS and key not in merged:
+            key = next((k for k in _PATH_KEYS if k in merged), key)
         if key not in merged:
             merged[key] = value
         elif isinstance(value, tuple) and merged[key] in value:
