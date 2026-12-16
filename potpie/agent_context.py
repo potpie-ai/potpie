@@ -230,7 +230,9 @@ class AgentContextService:
                     "ask the host for pot status ('host.pot_status')"
                 ),
             )
-        ref = (request.pot_id or "").strip()
+        # Strip only to spot a blank ref: names match exactly, so " shop " and
+        # "shop" can be two different pots.
+        ref = request.pot_id if (request.pot_id or "").strip() else None
         pot = _live_pot(self.pots, ref) if ref else None
         agg = self.pots.aggregate_status(pot_id=pot.pot_id if pot else request.pot_id)
         # Name the pot whose sources and counts this reports, which is not

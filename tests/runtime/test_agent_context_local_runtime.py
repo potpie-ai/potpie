@@ -378,6 +378,11 @@ def test_status_names_the_pot_it_reports_on(runtime) -> None:
     # The active pot is still `default`; the report is about `other`.
     assert (report.pot_id, report.active_pot) == (other.pot_id, "other")
 
+    # Names match exactly, so a padded name is its own pot, not `other`.
+    padded = runtime.engine.pots.create_pot(name=" other ")
+    report = runtime.engine.agent_context.status(StatusRequest(pot_id=" other "))
+    assert report.pot_id == padded.pot_id
+
 
 def test_status_refuses_a_missing_or_archived_pot(runtime) -> None:
     runtime.engine.pots.create_pot(name="retired")
