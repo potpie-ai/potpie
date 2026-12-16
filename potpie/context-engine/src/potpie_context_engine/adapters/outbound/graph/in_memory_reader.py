@@ -188,6 +188,7 @@ class InMemoryClaimQueryStore:
     # Semantic ranking
     # ------------------------------------------------------------------
     def _semantic_rank(self, candidates: list[ClaimRow], query: str) -> list[ClaimRow]:
+        lexical = True
         if self.embedder is not None:
             try:
                 qvec = self.embedder.embed(query)
@@ -195,13 +196,14 @@ class InMemoryClaimQueryStore:
                     (row, cosine_similarity(qvec, self._row_vector(row)))
                     for row in candidates
                 ]
+                lexical = False
             except Exception:  # noqa: BLE001 - fall back to labeled lexical search.
                 annotate(match_mode="lexical", fallback_reason="embedding_error")
                 scored = [(row, embedding_score(row.fact, query)) for row in candidates]
         else:
             scored = [(row, embedding_score(row.fact, query)) for row in candidates]
         scored.sort(key=lambda pair: pair[1], reverse=True)
-        return [_stamp_similarity(row, score) for row, score in scored]
+        return [_stamp_similarity(row, score, lexical=lexical) for row, score in scored]
 
     def _row_vector(self, row: ClaimRow) -> tuple[float, ...]:
         if row.fact_embedding:
@@ -227,9 +229,13 @@ def card_for_row(row: ClaimRow) -> str:
     )
 
 
-def _stamp_similarity(row: ClaimRow, score: float) -> ClaimRow:
+def _stamp_similarity(row: ClaimRow, score: float, *, lexical: bool) -> ClaimRow:
     props = dict(row.properties)
     props["semantic_similarity"] = score
+    if lexical:
+        props["similarity_mode"] = "lexical"
+    else:
+        props.pop("similarity_mode", None)
     return dataclasses.replace(row, properties=props)
 
 

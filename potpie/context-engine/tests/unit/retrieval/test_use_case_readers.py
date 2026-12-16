@@ -2319,6 +2319,27 @@ def test_decisions_reader_query_drops_far_rows_and_reports_coverage_by_match() -
     assert response.meta["best_similarity"] > 0.5
 
 
+def test_decisions_reader_treats_a_lexical_fallback_as_lexical() -> None:
+    class _BrokenEmbedder:
+        def embed(self, text: str) -> list[float]:
+            raise RuntimeError("model unavailable")
+
+    store = InMemoryClaimQueryStore(embedder=_BrokenEmbedder())  # type: ignore[arg-type]
+    store.add(
+        _row(
+            predicate="DECIDED",
+            subject_key="decision:tooltip",
+            object_key="service:web",
+            fact="the tooltip uses blue lettering",
+        )
+    )
+    reader = DecisionsReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(ReadRequest(pot_id="pot-1", query="the"))
+
+    assert response.coverage_status != "complete"
+
+
 @pytest.mark.parametrize(
     "query", ("does the payment endpoint allow retries", "the", "how do")
 )

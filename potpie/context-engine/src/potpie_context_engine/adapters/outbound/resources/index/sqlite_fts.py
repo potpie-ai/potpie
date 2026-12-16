@@ -312,10 +312,13 @@ def term_coverage(text: str, terms: Sequence[str]) -> float | None:
     over-confidence, not a recall mechanism, so under-counting costs a hit some
     score and never its place in the result set.
     """
-    if not terms:
+    # Distinct terms, as ``IndexSearchResult.query_terms`` counts them: a word
+    # repeated in the query must not stand in for one the text lacks.
+    distinct = list(dict.fromkeys(term.lower() for term in terms))
+    if not distinct:
         return None
     present = {token.lower() for token in _TOKEN_RE.findall(text or "")}
-    return sum(1 for term in terms if _covers(present, term.lower())) / len(terms)
+    return sum(1 for term in distinct if _covers(present, term)) / len(distinct)
 
 
 def _covers(present: frozenset[str] | set[str], term: str) -> bool:

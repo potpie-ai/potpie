@@ -529,3 +529,18 @@ def test_index_counts_only_the_content_terms_it_searched(tmp_path):
     # A stopword must not turn a one-word query into a two-word one, and a
     # query of stopwords alone has no content terms.
     assert (padded.query_terms, two.query_terms, stopwords.query_terms) == (1, 2, 0)
+
+
+def test_term_coverage_counts_a_repeated_query_word_once() -> None:
+    from potpie_context_engine.adapters.outbound.resources.index.sqlite_fts import (
+        term_coverage,
+    )
+
+    terms = ["auth"] * 5 + ["billing"]
+    assert term_coverage("auth tokens rotate daily", terms) == 0.5
+
+
+def test_index_result_keeps_calibration_as_its_seventh_positional_field() -> None:
+    result = IndexSearchResult("sqlite_fts", "hybrid", (), 0, 0, None, True)
+    assert result.similarity_calibrated is True
+    assert result.query_terms is None

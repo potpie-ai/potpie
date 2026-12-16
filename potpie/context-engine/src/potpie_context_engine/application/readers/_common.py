@@ -220,6 +220,8 @@ def claim_payload(
     if extra:
         payload.update(extra)
     payload.update(evidence_review_fields(row.properties))
+    if row.properties.get("similarity_mode") == "lexical":
+        payload["similarity_mode"] = "lexical"
     return payload
 
 
@@ -485,13 +487,22 @@ def coverage_status_for(
         if req.query_threshold is not None
         else RELEVANCE_FLOOR_MINIMUM
     )
-    lexical = match_mode == "lexical"
-    query_words = _content_words(req.query) if lexical else set()
+    query_words = _content_words(req.query)
+
+    def lexical(item: RankedItem) -> bool:
+        # The store's configured mode, or the row's own scoring: a row scored
+        # by word overlap after an embedder failure, or a text match added to
+        # a vector page, is lexical whatever the store is set up for.
+        return (
+            match_mode == "lexical"
+            or item.candidate.payload.get("similarity_mode") == "lexical"
+        )
+
     matched = any(
         item.candidate.semantic_similarity is not None
         and item.candidate.semantic_similarity >= floor
         and (
-            not lexical
+            not lexical(item)
             or bool(
                 query_words & _content_words(str(item.candidate.payload.get("fact")))
             )

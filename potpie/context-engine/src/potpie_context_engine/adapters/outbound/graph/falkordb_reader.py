@@ -372,7 +372,8 @@ class FalkorDBClaimQueryStore:
         matches = stamp_scored_rows(
             sorted(positive, key=lambda pair: pair[0], reverse=True)
             if slots is None
-            else heapq.nlargest(slots, positive, key=lambda pair: pair[0])
+            else heapq.nlargest(slots, positive, key=lambda pair: pair[0]),
+            lexical=True,
         )
         annotate(text_matches=len(matches))
         return matches

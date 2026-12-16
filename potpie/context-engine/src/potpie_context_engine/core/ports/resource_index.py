@@ -306,11 +306,6 @@ class IndexSearchResult:
     semantic_candidates: int = 0
     detail: str | None = None
 
-    query_terms: int | None = None
-    """How many distinct content terms ``ChunkHit.term_coverage`` is a fraction
-    of, or ``None`` when the index did not say. Full coverage of a one-term
-    query proves far less than full coverage of five."""
-
     similarity_calibrated: bool = False
     """Whether ``ChunkHit.similarity`` means "close in meaning", not just "ranks".
 
@@ -319,6 +314,11 @@ class IndexSearchResult:
     conservative default: a profile that has not said so is read as ordinal, and
     a reader that ignores this field behaves exactly as it did before the field
     existed. See :data:`SIMILARITY_BLEND` for what turns on it."""
+
+    query_terms: int | None = None
+    """How many distinct content terms ``ChunkHit.term_coverage`` is a fraction
+    of, or ``None`` when the index did not say. Full coverage of a one-term
+    query proves far less than full coverage of five."""
 
 
 @dataclass(frozen=True, slots=True)
