@@ -517,9 +517,15 @@ class _Inspection:
         predicate_set = {p.upper() for p in predicates if p}
         walk_out = direction in ("out", "both")
         walk_in = direction in ("in", "both")
+
         # Only current claims are structure: invalidated, expired and
         # not-yet-valid claims are history or plans. Read in a stable order so
         # a capped walk keeps the same edges every time, as on FalkorDB.
+        # A claim touching a retired entity is hidden with it.
+        def retired(key: str) -> bool:
+            props = self.store.entity_property_index.get((pot_id, key), {})
+            return bool(props.get("retired", False))
+
         rows = sorted(
             (
                 row
@@ -529,12 +535,15 @@ class _Inspection:
                 and row.invalid_at is None
                 and claim_is_applicable(row)
                 and (not predicate_set or row.predicate.upper() in predicate_set)
+                and not retired(row.subject_key)
+                and not retired(row.object_key)
             ),
             key=lambda row: (
                 row.subject_key,
                 row.object_key,
                 row.predicate,
                 row.claim_key or "",
+                row.record_id or "",
             ),
         )
         visited: set[str] = {entity_key}
@@ -602,7 +611,12 @@ class _Inspection:
         # Naive BFS over undirected claim edges.
         adjacency: dict[str, list[ClaimRow]] = {}
         for row in self.store.rows:
-            if row.retired or row.invalid_at is not None or row.pot_id != pot_id:
+            if (
+                row.retired
+                or row.invalid_at is not None
+                or row.pot_id != pot_id
+                or not claim_is_applicable(row)
+            ):
                 continue
             adjacency.setdefault(row.subject_key, []).append(row)
             adjacency.setdefault(row.object_key, []).append(row)

@@ -1614,7 +1614,11 @@ def _canonical_search_filters(
 def _matches_search_filters(row: ClaimRow, request: GraphEntitySearchRequest) -> bool:
     if request.subgraph and row.subgraph != request.subgraph:
         return False
-    if request.truth and row.truth != request.truth:
+    # Stored values may carry stray whitespace or case, as the store's
+    # filter allows.
+    if request.truth and (row.truth or "").strip().lower() != (
+        request.truth.strip().lower()
+    ):
         return False
     if request.source_family and _row_source_family(row) != request.source_family:
         return False

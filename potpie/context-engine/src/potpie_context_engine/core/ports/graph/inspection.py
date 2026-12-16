@@ -83,4 +83,12 @@ class GraphInspectionPort(Protocol):
         ...
 
 
-__all__ = ["GraphEdge", "GraphInspectionPort", "GraphNode", "GraphSlice"]
+__all__ = [
+    "MAX_INSPECTION_DEPTH",
+    "MAX_INSPECTION_EDGES",
+    "MAX_INSPECTION_NODES",
+    "GraphEdge",
+    "GraphInspectionPort",
+    "GraphNode",
+    "GraphSlice",
+]

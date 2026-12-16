@@ -165,14 +165,17 @@ def test_slice_uses_claim_query_for_scoped_filters() -> None:
 
 
 def test_slice_honours_a_limit_without_other_filters() -> None:
+    claim_query = _ScopedClaimQuery()
     insp = FalkorDBInspection(
         settings=object(),
         graph=_CapGraph(extra_edge=True),
-        claim_query=_ScopedClaimQuery(),
+        claim_query=claim_query,
     )
 
     sl = insp.slice(pot_id=POT, filter_=ClaimQueryFilter(pot_id=POT, limit=1))
 
+    # A bare limit stays on the full-graph read.
+    assert claim_query.filters == []
     assert len(sl.edges) == 1
     assert sl.truncated is True
 
@@ -262,12 +265,15 @@ def test_in_memory_neighborhood_matches_falkordb_rules() -> None:
                 "ended",
                 {"valid_until": datetime(2000, 1, 1, tzinfo=timezone.utc)},
             ),
+            ("hub", "gone", {}),
             ("n1", "c1", {}),
             ("c1", "c2", {}),
             ("c2", "c3", {}),
             ("c3", "c4", {}),
         ]
     )
+    # A claim touching a retired entity is hidden with it.
+    store.entity_property_index[(POT, "gone")] = {"retired": True}
     inspection = _Inspection(store)
 
     def walk(**kwargs):
@@ -289,6 +295,34 @@ def test_in_memory_neighborhood_matches_falkordb_rules() -> None:
         pot_id=POT, entity_key="n1", depth=9, direction="out"
     )
     assert len(chain.edges) == 4 and chain.truncated is False
+    # A path follows only current claims too.
+    assert inspection.path(pot_id=POT, from_key="hub", to_key="later").edges == ()
+    assert len(inspection.path(pot_id=POT, from_key="hub", to_key="c1").edges) == 2
+
+
+def test_filtered_slice_marks_retired_edges() -> None:
+    class _RetiredClaims:
+        def find_claims(self, filter_: ClaimQueryFilter) -> list[ClaimRow]:
+            return [
+                ClaimRow(
+                    pot_id=POT,
+                    predicate="LINKS",
+                    subject_key="repo:x",
+                    object_key="person:y",
+                    claim_key="old",
+                    retired=True,
+                )
+            ]
+
+    insp = FalkorDBInspection(
+        settings=object(), graph=_FakeGraph(), claim_query=_RetiredClaims()
+    )
+
+    sl = insp.slice(
+        pot_id=POT, filter_=ClaimQueryFilter(pot_id=POT, include_retired=True)
+    )
+
+    assert [edge.properties.get("retired") for edge in sl.edges] == [True]
 
 
 def test_filtered_slice_keeps_within_the_node_cap() -> None:

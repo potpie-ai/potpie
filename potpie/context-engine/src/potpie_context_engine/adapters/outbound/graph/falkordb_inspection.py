@@ -141,7 +141,8 @@ def _incident_cypher(
 
     A paged read returns each claim's properties a page at a time (``$skip``,
     ``$limit``) in a stable order, with source visibility in its ``WHERE``.
-    Otherwise it returns only endpoints and predicate, up to ``$limit``.
+    Otherwise it returns endpoints, predicate and validity times, up to
+    ``$limit``.
     """
     anchor, other = ("a", "b") if axis == "out" else ("b", "a")
     scope = "" if per_pot else f"{anchor}.group_id = $gid AND "
@@ -155,7 +156,8 @@ def _incident_cypher(
     if not paged:
         return (
             match + "\nRETURN a.entity_key AS source, b.entity_key AS target,"
-            " r.name AS predicate LIMIT $limit"
+            " r.name AS predicate, r{.valid_from, .valid_at, .valid_until,"
+            " .invalid_at} AS props LIMIT $limit"
         )
     return (
         match
@@ -307,6 +309,7 @@ class FalkorDBInspection:
         frontier: set[str] = {entity_key}
         edges: dict[tuple[str, ...], GraphEdge] = {}
         truncated = False
+        server_limit, limit_known = self._server_limit(pot_id)
 
         def hop(frontier: set[str]) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
             for axis in axes:
@@ -324,6 +327,8 @@ class FalkorDBInspection:
                     params,
                     allowed,
                     page=max_edges + 1,
+                    server_limit=server_limit,
+                    limit_known=limit_known,
                 )
 
         for _ in range(depth):
@@ -379,6 +384,8 @@ class FalkorDBInspection:
         allowed: AllowedSources | None,
         *,
         page: int,
+        server_limit: int | None,
+        limit_known: bool,
         include_invalid: bool = False,
     ) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
         """Edge records with their cleaned properties, read page by page.
@@ -399,11 +406,26 @@ class FalkorDBInspection:
                     row_from_record({"props": props})
                 ):
                     yield rec, props
-            # The server may cut a page below ``page`` (RESULTSET_SIZE), so
-            # only an empty page means the rows ran out.
-            if not recs:
+            # The server may cut a page below ``page`` (RESULTSET_SIZE). With
+            # that limit known, a page shorter than both is the last one;
+            # without it, only an empty page is.
+            full = page if server_limit is None else min(page, server_limit)
+            if not recs or (limit_known and len(recs) < full):
                 return
             skip += len(recs)
+
+    def _server_limit(self, pot_id: str) -> tuple[int | None, bool]:
+        """FalkorDB's RESULTSET_SIZE (None for none) and whether it was read."""
+        from potpie_context_engine.core.mutation_execution import (
+            MutationPersistenceError,
+        )
+
+        from .falkordb_journal import result_limit
+
+        try:
+            return result_limit(self._get_graph(pot_id)), True
+        except MutationPersistenceError:
+            return None, False
 
     def slice(
         self,
@@ -432,6 +454,7 @@ class FalkorDBInspection:
         # nodes returned, so none dangles past the node cap.
         kept_nodes = {rec["key"] for rec in node_recs[:_MAX_NODES]}
         edge_params: dict[str, Any] = {"gid": pot_id}
+        server_limit, limit_known = self._server_limit(pot_id)
         if preds:
             edge_params["preds"] = preds
         edge_recs = list(
@@ -448,6 +471,8 @@ class FalkorDBInspection:
                         edge_params,
                         allowed,
                         page=max_edges + 1,
+                        server_limit=server_limit,
+                        limit_known=limit_known,
                         include_invalid=bool(filter_.include_invalidated),
                     )
                     if rec["source"] in kept_nodes and rec["target"] in kept_nodes
@@ -493,10 +518,13 @@ class FalkorDBInspection:
         probe = requested_limit + 1
         found = self._claim_query.find_claims(replace(filter_, limit=probe))
         hydrated: dict[str, GraphNode] = {}
-        rows = self._shown_claims(pot_id, filter_, found, hydrated, want=probe)
+        tried: set[str] = set()
+        rows = self._shown_claims(pot_id, filter_, found, hydrated, tried, want=probe)
         if len(rows) < probe and len(found) >= probe:
             found = self._claim_query.find_claims(replace(filter_, limit=None))
-            rows = self._shown_claims(pot_id, filter_, found, hydrated, want=probe)
+            rows = self._shown_claims(
+                pot_id, filter_, found, hydrated, tried, want=probe
+            )
         truncated = len(rows) > requested_limit
         rows = rows[:requested_limit]
         # Keep each claim with both its ends, within the node cap.
@@ -518,12 +546,14 @@ class FalkorDBInspection:
                     predicate=row.predicate,
                     from_key=row.subject_key,
                     to_key=row.object_key,
-                    # The row keeps canonical fields out of ``properties``.
+                    # The row keeps canonical fields out of ``properties``,
+                    # and the retired flag out of both.
                     properties={
                         key: value
                         for key, value in _clean_props(claim_properties(row)).items()
                         if value is not None
-                    },
+                    }
+                    | ({"retired": True} if row.retired else {}),
                 )
                 for row in rows
             ),
@@ -536,14 +566,15 @@ class FalkorDBInspection:
         filter_: ClaimQueryFilter,
         claims: list[ClaimRow],
         hydrated: dict[str, GraphNode],
+        tried: set[str],
         *,
         want: int,
     ) -> list[ClaimRow]:
         """The first ``want`` claims whose ends both load, loading in batches.
 
-        ``hydrated`` collects the loaded nodes, shared across calls.
+        ``hydrated`` collects the loaded nodes and ``tried`` every key asked
+        for, so a call after another loads no key twice.
         """
-        tried: set[str] = set(hydrated)
         shown: list[ClaimRow] = []
         for start in range(0, len(claims), _HYDRATE_BATCH):
             batch = claims[start : start + _HYDRATE_BATCH]
@@ -667,6 +698,9 @@ class FalkorDBInspection:
                 )
                 truncated = truncated or len(recs) > max_steps
                 for rec in recs:
+                    # Expired and not-yet-valid claims are not structure.
+                    if not claim_is_applicable(row_from_record(rec)):
+                        continue
                     src, tgt, pred = rec["source"], rec["target"], rec["predicate"]
                     near, far = (src, tgt) if axis == "out" else (tgt, src)
                     if far in parents[side]:
