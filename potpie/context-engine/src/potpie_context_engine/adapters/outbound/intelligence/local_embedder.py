@@ -18,8 +18,10 @@ Why this beats the old Jaccard stub for V1.5 recall:
 
 It is intentionally swappable: ``build_embedder`` reads ``CONTEXT_ENGINE_EMBEDDER``
 first, then Potpie's local setup config. Before setup, the dependency-free hashing
-embedder remains the no-config fallback. ``potpie setup`` can persist
-``sentence-transformers`` so normal ingestion/search uses the stronger local model.
+embedder remains the no-config fallback. With the ``embeddings`` extra installed,
+``potpie setup`` selects :class:`OnnxEmbedder`, which runs a sentence-transformers
+model (``all-MiniLM-L6-v2`` by default) through ONNX Runtime via ``fastembed``, on
+the CPU, or on an NVIDIA GPU with the ``embeddings-gpu`` extra. No PyTorch.
 ``CONTEXT_ENGINE_EMBEDDER=none`` disables embeddings and the store falls back to a
 *labeled* lexical match.
 """
@@ -54,14 +56,17 @@ from potpie_context_engine.core.ports.resource_index import (
 from potpie_context_engine.domain.ports.embedder import EmbedderPort
 
 _DEFAULT_DIMENSIONS = 256
-DEFAULT_SENTENCE_TRANSFORMER_MODEL = "all-MiniLM-L6-v2"
+DEFAULT_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 _WORD_RE = re.compile(r"[a-z0-9]+")
 _CHAR_NGRAM_MIN = 3
 _CHAR_NGRAM_MAX = 4
-_KNOWN_SENTENCE_TRANSFORMER_DIMS = {
+_KNOWN_MODEL_DIMS = {
     "all-minilm-l6-v2": 384,
     "sentence-transformers/all-minilm-l6-v2": 384,
 }
+#: Hub organisation of the models Potpie names without one, such as the default.
+_DEFAULT_MODEL_ORG = "sentence-transformers"
+_CUDA_PROVIDER = "CUDAExecutionProvider"
 logger = logging.getLogger(__name__)
 
 
@@ -99,13 +104,21 @@ class HashingEmbedder:
 
 
 @dataclass(slots=True)
-class SentenceTransformerEmbedder:
-    """Local embedder backed by ``sentence-transformers``."""
+class OnnxEmbedder:
+    """Local sentence embedder: an ONNX export run by ONNX Runtime via ``fastembed``.
 
-    model_name: str = DEFAULT_SENTENCE_TRANSFORMER_MODEL
-    device: str = "cpu"
+    ``all-MiniLM-L6-v2`` through ONNX gives the same vectors as through
+    sentence-transformers and PyTorch (cosine 1.0 on every text measured), so
+    the identity below deliberately keeps the old ``sentence-transformers/``
+    name: an index built by the PyTorch embedder keeps its vectors.
+    """
+
+    model_name: str = DEFAULT_EMBEDDING_MODEL
+    device: str = "auto"
+    """``auto`` (CUDA when ONNX Runtime offers it), ``cpu``, or ``cuda``."""
     cache_folder: str | None = None
-    _model: object | None = None
+    _model: Any = None
+    _fallback_reason: str | None = None
 
     @property
     def name(self) -> str:
@@ -129,63 +142,92 @@ class SentenceTransformerEmbedder:
             configured = _configured_embedding_dimensions()
             if configured is not None:
                 return configured
-        known = _known_sentence_transformer_dimensions(self.model_name)
+        known = _KNOWN_MODEL_DIMS.get((self.model_name or "").strip().lower())
         if known is not None:
             return known
-        model = self._get_model()
-        get_dim = getattr(model, "get_embedding_dimension", None) or getattr(
-            model, "get_sentence_embedding_dimension", lambda: None
-        )
-        dim = get_dim()
-        return int(dim or 384)
+        from fastembed import TextEmbedding
+
+        return int(TextEmbedding.get_embedding_size(self.fastembed_model))
+
+    @property
+    def fastembed_model(self) -> str:
+        """The model id fastembed knows, such as ``sentence-transformers/all-MiniLM-L6-v2``."""
+        model = (self.model_name or "").strip()
+        return model if "/" in model else f"{_DEFAULT_MODEL_ORG}/{model}"
+
+    @property
+    def active_device(self) -> str:
+        """``cuda`` or ``cpu``: where the loaded model actually runs."""
+        session = getattr(getattr(self._model, "model", None), "model", None)
+        get_providers = getattr(session, "get_providers", None)
+        providers = get_providers() if callable(get_providers) else []
+        return "cuda" if providers and providers[0] == _CUDA_PROVIDER else "cpu"
 
     def embed(self, text: str) -> tuple[float, ...]:
-        embedding = self._encode(text or "")
-        return tuple(float(x) for x in embedding.tolist())
+        return self.embed_many([text or ""])[0]
 
     def embed_many(self, texts: Sequence[str]) -> list[tuple[float, ...]]:
         if not texts:
             return []
-        embeddings = self._encode(list(texts))
-        return [tuple(float(x) for x in emb.tolist()) for emb in embeddings]
+        model = self._get_model()
+        return [
+            tuple(float(x) for x in vector.tolist())
+            for vector in model.embed(list(texts), batch_size=32)
+        ]
 
-    def _get_model(self):
+    def _get_model(self) -> Any:
         if self._model is None:
-            with _quiet_transformer_progress():
+            with _quiet_model_loading():
                 try:
-                    from sentence_transformers import SentenceTransformer
+                    from fastembed import TextEmbedding
+                    from fastembed.common.types import Device
+                    from loguru import logger as fastembed_logger
                 except Exception as exc:  # noqa: BLE001
                     raise RuntimeError(
-                        "CONTEXT_ENGINE_EMBEDDER=sentence-transformers requires sentence-transformers. "
-                        "Install the embeddings extra."
+                        "Semantic embeddings need fastembed: "
+                        f"{SEMANTIC_EMBEDDINGS_INSTALL_HINT}"
                     ) from exc
-                kwargs = {"device": self.device}
+                # fastembed logs through loguru, straight to stderr.
+                fastembed_logger.disable("fastembed")
+                cuda = {"cpu": Device.CPU, "cuda": Device.CUDA}.get(
+                    normalize_embedding_mode(self.device), Device.AUTO
+                )
+                kwargs: dict[str, Any] = {"cuda": cuda}
                 if self.cache_folder:
-                    kwargs["cache_folder"] = str(Path(self.cache_folder).expanduser())
-                self._model = SentenceTransformer(self.model_name, **kwargs)
+                    kwargs["cache_dir"] = str(Path(self.cache_folder).expanduser())
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always", RuntimeWarning)
+                    self._model = TextEmbedding(self.fastembed_model, **kwargs)
+                self._fallback_reason = next(
+                    (
+                        str(item.message)
+                        for item in caught
+                        if _CUDA_PROVIDER in str(item.message)
+                    ),
+                    None,
+                )
+            # After the quiet block, which disables logging while it runs.
+            if self._fallback_reason:
+                logger.warning(
+                    "embedding model runs on the CPU: %s", self._fallback_reason
+                )
         return self._model
-
-    def _encode(self, inputs: str | list[str]) -> Any:
-        with _quiet_transformer_progress():
-            model = self._get_model()
-            try:
-                return model.encode(inputs, show_progress_bar=False)
-            except TypeError as exc:
-                if "show_progress_bar" not in str(exc):
-                    raise
-                return model.encode(inputs)
 
     def prepare(self) -> dict[str, object]:
         """Download/load the model and verify a small embedding end to end."""
         probe = self.embed("potpie context graph semantic search")
-        return {
-            "provider": "sentence-transformers",
+        metadata: dict[str, object] = {
+            "provider": "onnx",
             "model": self.model_name,
             "dimensions": len(probe),
+            "device": self.active_device,
             "cache_folder": str(Path(self.cache_folder).expanduser())
             if self.cache_folder
             else None,
         }
+        if self._fallback_reason:
+            metadata["cuda_unavailable"] = self._fallback_reason
+        return metadata
 
 
 def _features(text: str):
@@ -225,7 +267,7 @@ def _l2_normalize(vec: list[float]) -> tuple[float, ...]:
 
 
 @contextmanager
-def _quiet_transformer_progress() -> Iterator[None]:
+def _quiet_model_loading() -> Iterator[None]:
     """Let Potpie's setup UI own progress instead of nested third-party bars."""
     previous_hf_progress = os.environ.get("HF_HUB_DISABLE_PROGRESS_BARS")
     previous_tokenizers_parallelism = os.environ.get("TOKENIZERS_PARALLELISM")
@@ -246,18 +288,6 @@ def _quiet_transformer_progress() -> Iterator[None]:
     except Exception:  # noqa: BLE001 - optional dependency may not be installed yet.
         hf_utils = None
 
-    transformers_logging = None
-    transformers_progress_enabled: bool | None = None
-    try:
-        from transformers.utils import logging as transformers_logging_module
-
-        transformers_logging = transformers_logging_module
-        is_enabled = getattr(transformers_logging, "is_progress_bar_enabled", None)
-        if callable(is_enabled):
-            transformers_progress_enabled = bool(is_enabled())
-    except Exception:  # noqa: BLE001 - optional dependency may not be installed yet.
-        transformers_logging = None
-
     try:
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", module=r"huggingface_hub(\..*)?")
@@ -273,12 +303,6 @@ def _quiet_transformer_progress() -> Iterator[None]:
                 disable_hf = getattr(hf_utils, "disable_progress_bars", None)
                 if callable(disable_hf):
                     disable_hf()
-            if transformers_logging is not None:
-                disable_transformers = getattr(
-                    transformers_logging, "disable_progress_bar", None
-                )
-                if callable(disable_transformers):
-                    disable_transformers()
             yield
     finally:
         logging.disable(previous_logging_disable)
@@ -295,12 +319,6 @@ def _quiet_transformer_progress() -> Iterator[None]:
             enable_hf = getattr(hf_utils, "enable_progress_bars", None)
             if callable(enable_hf):
                 enable_hf()
-        if transformers_logging is not None and transformers_progress_enabled is True:
-            enable_transformers = getattr(
-                transformers_logging, "enable_progress_bar", None
-            )
-            if callable(enable_transformers):
-                enable_transformers()
 
 
 def build_embedder() -> EmbedderPort | None:
@@ -308,12 +326,14 @@ def build_embedder() -> EmbedderPort | None:
 
     ``CONTEXT_ENGINE_EMBEDDER``:
       - unset with no setup config / ``local`` / ``hashing`` → :class:`HashingEmbedder`
-      - ``sentence-transformers`` → all-MiniLM-L6-v2 by default
-      - ``auto`` → sentence-transformers when installed, otherwise hashing
+      - ``sentence-transformers`` → :class:`OnnxEmbedder`, all-MiniLM-L6-v2 by
+        default; warns and uses hashing when the ``embeddings`` extra is missing
+      - ``auto`` → :class:`OnnxEmbedder` when the extra is installed, otherwise
+        hashing, quietly
       - ``none`` / ``off`` / ``lexical`` → ``None`` (labeled lexical fallback)
 
-    ``CONTEXT_ENGINE_EMBEDDING_MODEL`` overrides the SentenceTransformer model
-    name when the sentence-transformers embedder is selected.
+    ``CONTEXT_ENGINE_EMBEDDING_MODEL`` names another model fastembed supports, and
+    ``CONTEXT_ENGINE_EMBEDDING_DEVICE`` picks ``auto``, ``cpu`` or ``cuda``.
     """
     choice = normalize_embedding_mode(configured_embedder_choice() or "local")
     if choice in DISABLED_EMBEDDER_ALIASES:
@@ -321,18 +341,17 @@ def build_embedder() -> EmbedderPort | None:
     if choice in HASHING_EMBEDDER_ALIASES:
         return HashingEmbedder()
     if choice in AUTO_SENTENCE_TRANSFORMER_ALIASES:
-        if _sentence_transformers_installed():
-            return _sentence_transformer_embedder()
+        if _fastembed_installed():
+            return _onnx_embedder()
         return HashingEmbedder()
     if choice in EXPLICIT_SENTENCE_TRANSFORMER_ALIASES:
-        if not _sentence_transformers_installed():
+        if not _fastembed_installed():
             logger.warning(
-                "sentence-transformers is not installed; using local hashing "
-                "embedder — %s",
+                "fastembed is not installed; using local hashing embedder — %s",
                 SEMANTIC_EMBEDDINGS_INSTALL_HINT,
             )
             return HashingEmbedder()
-        return _sentence_transformer_embedder()
+        return _onnx_embedder()
     # Unknown value: default to the bundled local embedder rather than crashing.
     return HashingEmbedder()
 
@@ -360,10 +379,25 @@ def configured_embedding_model(*, include_env: bool = True) -> str:
         raw = config.get(key)
         if isinstance(raw, str) and raw.strip():
             return raw.strip()
-    return DEFAULT_SENTENCE_TRANSFORMER_MODEL
+    return DEFAULT_EMBEDDING_MODEL
 
 
-#: Env override for where sentence-transformer weights are cached.
+#: Env override for where the embedding model runs: ``auto``, ``cpu`` or ``cuda``.
+EMBEDDING_DEVICE_ENV = "CONTEXT_ENGINE_EMBEDDING_DEVICE"
+
+
+def configured_embedding_device(*, include_env: bool = True) -> str:
+    if include_env:
+        raw = (os.getenv(EMBEDDING_DEVICE_ENV) or "").strip()
+        if raw:
+            return raw
+    raw = _local_config().get("embedding_device")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return "auto"
+
+
+#: Env override for where embedding model weights are cached.
 #:
 #: Named once, here, because two things resolve it: this module at build time,
 #: and ``setup`` when it records the location in ``config.json``. A second copy
@@ -378,7 +412,7 @@ def embedding_cache_override() -> str | None:
     return raw or None
 
 
-def default_sentence_transformer_cache(*, include_env: bool = True) -> str:
+def default_embedding_cache(*, include_env: bool = True) -> str:
     if include_env:
         override = embedding_cache_override()
         if override:
@@ -387,18 +421,35 @@ def default_sentence_transformer_cache(*, include_env: bool = True) -> str:
     raw = config.get("embedding_cache")
     if isinstance(raw, str) and raw.strip():
         return raw.strip()
-    return str(_default_home() / "models" / "sentence-transformers")
+    return str(_default_home() / "models" / "onnx")
 
 
-def _sentence_transformer_embedder() -> SentenceTransformerEmbedder:
-    return SentenceTransformerEmbedder(
+def _onnx_embedder() -> EmbedderPort:
+    embedder = OnnxEmbedder(
         model_name=configured_embedding_model(),
-        cache_folder=default_sentence_transformer_cache(),
+        device=configured_embedding_device(),
+        cache_folder=default_embedding_cache(),
     )
+    if embedder.model_name.strip().lower() in _KNOWN_MODEL_DIMS:
+        return embedder
+    # Only a custom model pays for importing fastembed here; the default stays lazy.
+    from fastembed import TextEmbedding
+
+    supported = {
+        str(model["model"]).lower() for model in TextEmbedding.list_supported_models()
+    }
+    if embedder.fastembed_model.lower() in supported:
+        return embedder
+    logger.warning(
+        "embedding model %s is not one fastembed supports; using local hashing "
+        "embedder. Supported models: TextEmbedding.list_supported_models()",
+        embedder.model_name,
+    )
+    return HashingEmbedder()
 
 
-def _sentence_transformers_installed() -> bool:
-    return importlib.util.find_spec("sentence_transformers") is not None
+def _fastembed_installed() -> bool:
+    return importlib.util.find_spec("fastembed") is not None
 
 
 def _configured_embedding_dimensions() -> int | None:
@@ -413,11 +464,6 @@ def _configured_embedding_dimensions() -> int | None:
     except ValueError:
         return None
     return dim if dim > 0 else None
-
-
-def _known_sentence_transformer_dimensions(model_name: str) -> int | None:
-    normalized = (model_name or "").strip().lower()
-    return _KNOWN_SENTENCE_TRANSFORMER_DIMS.get(normalized)
 
 
 def _local_config() -> dict[str, object]:
@@ -435,14 +481,16 @@ def _default_home() -> Path:
 
 
 __all__ = [
-    "DEFAULT_SENTENCE_TRANSFORMER_MODEL",
+    "DEFAULT_EMBEDDING_MODEL",
     "EMBEDDING_CACHE_ENV",
+    "EMBEDDING_DEVICE_ENV",
     "HashingEmbedder",
+    "OnnxEmbedder",
     "SEMANTIC_EMBEDDER_ALIASES",
-    "SentenceTransformerEmbedder",
     "build_embedder",
     "configured_embedder_choice",
+    "configured_embedding_device",
     "configured_embedding_model",
-    "default_sentence_transformer_cache",
+    "default_embedding_cache",
     "embedding_cache_override",
 ]

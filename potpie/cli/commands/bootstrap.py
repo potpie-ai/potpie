@@ -59,7 +59,7 @@ from potpie.cli.telemetry.onboarding_events import (
 )
 from potpie.cli.ui import setup_ux
 from potpie_context_engine.adapters.outbound.intelligence.local_embedder import (
-    DEFAULT_SENTENCE_TRANSFORMER_MODEL,
+    DEFAULT_EMBEDDING_MODEL,
     configured_embedder_choice,
     configured_embedding_model,
 )
@@ -159,14 +159,15 @@ def register(root: typer.Typer) -> None:
             help=(
                 "Embedding mode for local semantic search "
                 "(auto, sentence-transformers, local, none). Defaults to auto: "
-                "sentence-transformers when the potpie[embeddings] extra is "
-                "installed, otherwise the bundled hashing embedder."
+                "all-MiniLM-L6-v2 on ONNX Runtime when the potpie[embeddings] "
+                "or potpie[embeddings-gpu] extra is installed, otherwise the "
+                "bundled hashing embedder."
             ),
         ),
         embedding_model: str = typer.Option(
             None,
             "--embedding-model",
-            help="SentenceTransformer model to prepare during setup.",
+            help="Embedding model to prepare during setup (one fastembed supports).",
         ),
     ) -> None:
         """Idempotent first-run: provision config, storage, daemon, default pot, skills."""
@@ -1099,7 +1100,7 @@ def _setup_embedding_model(raw: str | None) -> str:
     if raw is not None and raw.strip():
         return raw.strip()
     configured = configured_embedding_model()
-    return configured or DEFAULT_SENTENCE_TRANSFORMER_MODEL
+    return configured or DEFAULT_EMBEDDING_MODEL
 
 
 def _apply_setup_embedding_env(

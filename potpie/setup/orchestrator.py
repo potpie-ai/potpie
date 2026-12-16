@@ -16,6 +16,7 @@ and skipped for an in-process host.
 
 from __future__ import annotations
 
+import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,7 +24,9 @@ from typing import Callable
 
 from potpie_context_engine.core.errors import CapabilityNotImplemented
 from potpie_context_engine.domain.embedding_modes import (
+    AUTO_SENTENCE_TRANSFORMER_ALIASES,
     EMBEDDING_MODEL_PREP_SKIPPED_ALIASES,
+    GPU_EMBEDDINGS_INSTALL_HINT,
     SEMANTIC_EMBEDDER_ALIASES,
     SEMANTIC_EMBEDDINGS_INSTALL_HINT,
     normalize_embedding_mode,
@@ -313,11 +316,13 @@ class DefaultSetupOrchestrator:
             if mode in SEMANTIC_EMBEDDER_ALIASES and (
                 getattr(embedder, "name", None) == "local-hashing-v1"
             ):
+                # `auto` is the default, and a base install leaves the extra
+                # out on purpose: that is information, not a failed step.
                 return StepResult(
                     "embeddings.model",
-                    FAILED,
-                    "sentence-transformers is unavailable; using local-hashing-v1 "
-                    f"— {SEMANTIC_EMBEDDINGS_INSTALL_HINT}",
+                    SKIPPED if mode in AUTO_SENTENCE_TRANSFORMER_ALIASES else FAILED,
+                    "using the built-in local-hashing-v1 embedder; "
+                    f"{SEMANTIC_EMBEDDINGS_INSTALL_HINT}",
                     metadata={
                         "mode": plan.embeddings,
                         "model": plan.embedding_model,
@@ -343,9 +348,16 @@ class DefaultSetupOrchestrator:
             metadata = {}
         model = metadata.get("model") or plan.embedding_model
         cache = metadata.get("cache_folder")
+        device = metadata.get("device")
         detail = f"{model} ready"
+        if device:
+            detail = f"{detail} on {str(device).upper()}"
         if cache:
             detail = f"{detail} in {cache}"
+        if metadata.get("cuda_unavailable"):
+            detail = f"{detail}; CUDA did not start: {metadata['cuda_unavailable']}"
+        elif device == "cpu" and _nvidia_gpu_present():
+            detail = f"{detail}; {GPU_EMBEDDINGS_INSTALL_HINT}"
         return StepResult(
             "embeddings.model",
             DONE,
@@ -424,6 +436,13 @@ class DefaultSetupOrchestrator:
             )
         result = self.skills.install(agent=plan.agent)
         return f"installed {list(result.changed)} for {plan.agent}"
+
+
+def _nvidia_gpu_present() -> bool:
+    """An NVIDIA driver is installed: its CLI is on PATH, or Linux exposes it."""
+    return (
+        shutil.which("nvidia-smi") is not None or Path("/proc/driver/nvidia").exists()
+    )
 
 
 def _describe(result: object) -> str | None:

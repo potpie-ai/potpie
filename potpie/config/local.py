@@ -37,6 +37,8 @@ KNOWN_CONFIG_KEYS: tuple[str, ...] = (
     "embedder",
     "embedding_model",
     "embedding_cache",
+    # Where the embedding model runs: auto (CUDA when available), cpu or cuda.
+    "embedding_device",
     "ledger.binding",
     "ledger.org",
     "ledger.url",
@@ -289,7 +291,7 @@ def _embedding_cache_location(plan: SetupPlan, *, home: Path) -> str | None:
         in EMBEDDING_MODEL_PREP_SKIPPED_ALIASES
     ):
         return None
-    return embedding_cache_override() or str(home / "models" / "sentence-transformers")
+    return embedding_cache_override() or str(home / "models" / "onnx")
 
 
 __all__ = [
