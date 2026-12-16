@@ -202,6 +202,9 @@ def _normalise_scope_value(key: str, value: str) -> str:
         return _slugify(normalized.removeprefix("project:"))
     if key == "service":
         return _slugify(normalized.removeprefix("service:"))
+    if key in _PATH_KEYS:
+        # A path saved with Windows separators names the same file.
+        return normalized.replace("\\", "/")
     return normalized
 
 

@@ -105,6 +105,19 @@ def test_word_overlap_score_ignores_punctuation() -> None:
     )
 
     assert embedding_score("login", "login,") == embedding_score("login", "login")
+    # C++ and C# are names of their own, not the word "c".
+    assert embedding_score("use C for drivers", "C++") == 0.0
+    assert embedding_score("use C# for tools", "c#") > 0.0
+    assert embedding_score("Привет, C++ мир", "c++") > 0.0
+
+
+def test_a_symbol_only_query_matches_facts_that_contain_the_symbol() -> None:
+    from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
+        embedding_score,
+    )
+
+    assert embedding_score("dereference with -> here", "->") > 0.0
+    assert embedding_score("no arrows here", "->") == 0.0
 
 
 def test_nan_vector_distance_is_not_a_perfect_match() -> None:

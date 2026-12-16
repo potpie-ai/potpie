@@ -151,8 +151,16 @@ def embedding_score(fact: str | None, query: str) -> float:
         return 0.0
     # Whole words, so "login," in a query still matches "login" in a fact.
     a = set(split_words(query))
+    if not a:
+        # A query of symbols alone, such as "->" or "::", has no words; it
+        # matches a fact by the share of its symbols the fact contains.
+        symbols = query.casefold().split()
+        if not symbols:
+            return 0.0
+        text = fact.casefold()
+        return math.sqrt(sum(symbol in text for symbol in symbols) / len(symbols))
     b = set(split_words(fact))
-    if not a or not b:
+    if not b:
         return 0.0
     base = len(a & b) / len(a | b)
     if a & b:

@@ -2362,6 +2362,30 @@ def test_coding_preferences_reader_keeps_saved_scopes_consistent() -> None:
     assert not {"policy:bad-project", "policy:bad-service"} & keys({})
 
 
+def test_coding_preferences_reader_reads_a_saved_windows_path_as_the_same_file() -> (
+    None
+):
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:client",
+            object_key="code:repo:acme/api:src/payments/client.py",
+            fact="client rule",
+            properties={
+                "code_scope": {"file_path": "packages\\api\\src\\payments\\client.py"}
+            },
+        )
+    )
+    reader = CodingPreferencesReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(ReadRequest(pot_id="pot-1", max_items=10))
+
+    assert [r.candidate.payload["subject_key"] for r in response.items] == [
+        "policy:client"
+    ]
+
+
 def test_coding_preferences_reader_matches_a_package_relative_path_in_a_list() -> None:
     store = InMemoryClaimQueryStore()
     store.add(

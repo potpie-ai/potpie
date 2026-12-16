@@ -10,12 +10,18 @@ from __future__ import annotations
 import re
 import unicodedata
 
-_ASCII_WORD = re.compile(r"\w+")
-_ASCII_WORD_NO_UNDERSCORE = re.compile(r"[^\W_]+")
+# A name such as ``C++`` or ``C#`` keeps its suffix, so it is not the word
+# ``c``; ``#`` followed by more of a word (``pr#12``) still splits.
+_NAME_SUFFIX = r"(?:\+\+|#)(?![\w+#])"
+_ASCII_WORD = re.compile(rf"\w+(?:{_NAME_SUFFIX})?")
+_ASCII_WORD_NO_UNDERSCORE = re.compile(rf"[^\W_]+(?:{_NAME_SUFFIX})?")
+_SUFFIX_AT = re.compile(_NAME_SUFFIX)
 
 
 def words(text: str, *, underscore: bool = True) -> list[str]:
     """Casefolded words of ``text``: letters, digits and combining marks.
+
+    A word directly followed by ``++`` or ``#`` keeps it, as in ``c++``.
 
     ``underscore`` keeps ``_`` inside words, as ``\\w`` does; without it an
     underscore separates words.
@@ -26,7 +32,10 @@ def words(text: str, *, underscore: bool = True) -> list[str]:
         return pattern.findall(text)
     out: list[str] = []
     current: list[str] = []
-    for ch in text:
+    index = 0
+    while index < len(text):
+        ch = text[index]
+        index += 1
         if (
             ch.isalnum()
             or (underscore and ch == "_")
@@ -36,6 +45,9 @@ def words(text: str, *, underscore: bool = True) -> list[str]:
         ):
             current.append(ch)
         elif current:
+            if suffix := _SUFFIX_AT.match(text, index - 1):
+                current.append(suffix.group())
+                index = suffix.end()
             out.append("".join(current))
             current = []
     if current:
