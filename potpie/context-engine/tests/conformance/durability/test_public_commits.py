@@ -205,3 +205,46 @@ def test_a_runtime_without_host_commit_wiring_refuses_history_and_rollback(tmp_p
     # An unnamed actor is recorded as such, never as the process owner.
     assert runtime.commit_service.actor() == "unnamed"
     assert getpass.getuser() not in runtime.commit_service.actor()
+
+
+async def test_previews_are_purged_a_day_after_they_expire(tmp_path):
+    import sqlite3
+
+    from potpie_context_engine.core.graph_journal import (
+        RollbackPreview,
+        RollbackRequest,
+    )
+
+    path = tmp_path / "previews.sqlite"
+    # A store written before previews recorded their expiry.
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE rollback_previews (id TEXT PRIMARY KEY, pot TEXT NOT NULL, payload TEXT NOT NULL, hash TEXT NOT NULL)"
+        )
+    previews = LocalRollbackPreviews(path)
+    now = datetime.now(timezone.utc)
+
+    def preview(name, expires_at):
+        return RollbackPreview(
+            name,
+            "alice",
+            "host",
+            "p",
+            "g",
+            0,
+            "head",
+            "hash",
+            ("c",),
+            "write",
+            expires_at,
+        )
+
+    request = RollbackRequest("c", "head", "revert")
+    await previews.put_async(preview("stale", now - timedelta(days=2)), request)
+    await previews.put_async(preview("recent", now - timedelta(hours=1)), request)
+    await previews.put_async(preview("fresh", now + timedelta(minutes=10)), request)
+
+    assert await previews.get_async(preview_id="stale", pot_id="p") is None
+    for kept in ("recent", "fresh"):
+        stored, _ = await previews.get_async(preview_id=kept, pot_id="p")
+        assert stored.preview_id == kept
