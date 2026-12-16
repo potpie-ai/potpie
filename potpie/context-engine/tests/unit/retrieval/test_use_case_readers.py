@@ -285,7 +285,8 @@ def test_coding_preferences_reader_query_filters_out_non_matching_preferences() 
         ReadRequest(
             pot_id="pot-1",
             scope={"language": "python"},
-            query="does-not-exist-12345",
+            # Hyphens split words, so the query must share no word with a rule.
+            query="qwzx-vbnm-12345",
             max_items=5,
         )
     )
