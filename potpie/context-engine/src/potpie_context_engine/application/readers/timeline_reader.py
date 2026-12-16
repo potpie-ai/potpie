@@ -447,19 +447,38 @@ def _filter_window(
     window_after: datetime | None,
     window_before: datetime | None,
 ) -> list[ClaimRow]:
+    def in_window(event_time: datetime) -> bool:
+        return not (
+            (window_after is not None and event_time < window_after)
+            or (window_before is not None and event_time > window_before)
+        )
+
+    windowed = window_after is not None or window_before is not None
+    rows = list(rows)
+    # An undated edge cannot be placed in a window on its own. When another
+    # edge of the same activity is dated inside the window, it takes that
+    # time: dropping it could drop the only edge that matches the scope. An
+    # activity with no dated edge stays out of every windowed read.
+    sibling_time: dict[str, datetime] = {}
+    if windowed:
+        for row in rows:
+            event_time = _event_datetime(row)
+            if event_time is not None and in_window(event_time):
+                key = _activity_key(row)
+                known = sibling_time.get(key)
+                sibling_time[key] = (
+                    event_time if known is None else min(known, event_time)
+                )
     out: list[ClaimRow] = []
     for row in rows:
         event_time = _event_datetime(row)
-        # An undated event cannot be placed inside any window, whichever end
-        # of it the caller set.
-        if (window_after is not None or window_before is not None) and (
-            event_time is None
-        ):
-            continue
-        if window_after is not None and event_time < window_after:
-            continue
-        if window_before is not None and event_time > window_before:
-            continue
+        if windowed:
+            if event_time is None:
+                event_time = sibling_time.get(_activity_key(row))
+                if event_time is None:
+                    continue
+            elif not in_window(event_time):
+                continue
         if event_time is not None and event_time != row.valid_at:
             row = dataclasses.replace(row, valid_at=event_time)
         out.append(row)

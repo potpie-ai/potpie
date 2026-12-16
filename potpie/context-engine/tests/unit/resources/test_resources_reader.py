@@ -525,5 +525,7 @@ def test_index_counts_only_the_content_terms_it_searched(tmp_path):
     index.index_document(pot_id=manifest.pot_id, manifest=manifest, chunks=chunks)
     padded = index.search(pot_id="p", query="the ERR_QUOTA_EXCEEDED")
     two = index.search(pot_id="p", query="ERR_QUOTA_EXCEEDED quota")
-    # A stopword must not turn a one-word query into a two-word one.
-    assert (padded.query_terms, two.query_terms) == (1, 2)
+    stopwords = index.search(pot_id="p", query="the in")
+    # A stopword must not turn a one-word query into a two-word one, and a
+    # query of stopwords alone has no content terms.
+    assert (padded.query_terms, two.query_terms, stopwords.query_terms) == (1, 2, 0)

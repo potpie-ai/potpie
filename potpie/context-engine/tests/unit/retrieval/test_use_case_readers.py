@@ -13,6 +13,8 @@ from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from potpie_context_engine.adapters.outbound.graph.in_memory_reader import (
     InMemoryClaimQueryStore,
 )
@@ -2254,6 +2256,39 @@ def test_timeline_reader_drops_undated_events_for_either_window_end() -> None:
     assert since.items == until.items == ()
 
 
+def test_timeline_reader_keeps_an_undated_scope_edge_of_an_activity_in_the_window() -> (
+    None
+):
+    store = InMemoryClaimQueryStore()
+    store.add(
+        replace(
+            _row(
+                predicate="MENTIONS",
+                subject_key="activity:github:pr:7",
+                object_key="service:users-svc",
+            ),
+            valid_at=None,
+        )
+    )
+    store.add(
+        _row(
+            predicate="TOUCHED",
+            subject_key="activity:github:pr:7",
+            object_key="repo:acme/api",
+            valid_at=_NOW - timedelta(hours=2),
+        )
+    )
+    reader = TimelineReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(
+        ReadRequest(pot_id="pot-1", scope={"services": ["users-svc"]}, until=_NOW)
+    )
+
+    assert [r.candidate.payload["activity_key"] for r in response.items] == [
+        "activity:github:pr:7"
+    ]
+
+
 def test_decisions_reader_query_drops_far_rows_and_reports_coverage_by_match() -> None:
     store = InMemoryClaimQueryStore()
     store.add(
@@ -2284,7 +2319,12 @@ def test_decisions_reader_query_drops_far_rows_and_reports_coverage_by_match() -
     assert response.meta["best_similarity"] > 0.5
 
 
-def test_decisions_reader_does_not_report_a_filler_word_overlap_as_complete() -> None:
+@pytest.mark.parametrize(
+    "query", ("does the payment endpoint allow retries", "the", "how do")
+)
+def test_decisions_reader_does_not_report_a_filler_word_overlap_as_complete(
+    query: str,
+) -> None:
     store = InMemoryClaimQueryStore()
     store.add(
         _row(
@@ -2296,9 +2336,7 @@ def test_decisions_reader_does_not_report_a_filler_word_overlap_as_complete() ->
     )
     reader = DecisionsReader(claim_query=store, ranker=RankingService())
 
-    response = reader.read(
-        ReadRequest(pot_id="pot-1", query="does the payment endpoint allow retries")
-    )
+    response = reader.read(ReadRequest(pot_id="pot-1", query=query))
 
     assert response.coverage_status != "complete"
 

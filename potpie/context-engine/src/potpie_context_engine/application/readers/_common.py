@@ -472,7 +472,8 @@ def coverage_status_for(
 
     When the store scored by word overlap (``match_mode == "lexical"``), a
     match must also share a content word with the query: sharing only "the"
-    earns a score but answers nothing.
+    earns a score but answers nothing, and a query of filler words alone
+    never matches.
     """
     found = list(items)
     if not (req.query and req.query.strip()):
@@ -484,13 +485,16 @@ def coverage_status_for(
         if req.query_threshold is not None
         else RELEVANCE_FLOOR_MINIMUM
     )
-    query_words = _content_words(req.query) if match_mode == "lexical" else set()
+    lexical = match_mode == "lexical"
+    query_words = _content_words(req.query) if lexical else set()
     matched = any(
         item.candidate.semantic_similarity is not None
         and item.candidate.semantic_similarity >= floor
         and (
-            not query_words
-            or query_words & _content_words(str(item.candidate.payload.get("fact")))
+            not lexical
+            or bool(
+                query_words & _content_words(str(item.candidate.payload.get("fact")))
+            )
         )
         for item in found
     )

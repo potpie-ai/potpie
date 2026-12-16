@@ -18,7 +18,10 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Mapping
 
-from potpie_context_engine.application.readers._common import ReadRequest
+from potpie_context_engine.application.readers._common import (
+    ReadRequest,
+    coverage_status_from_count,
+)
 from potpie_context_engine.application.readers.coding_preferences import (
     CodingPreferencesReader,
 )
@@ -182,6 +185,16 @@ class ReadOrchestrator:
                         "result_limit": req.max_items,
                         "returned": len(response.items),
                         "page_full": len(response.items) >= req.max_items,
+                        **(
+                            {
+                                "page_status": coverage_status_from_count(
+                                    found=len(response.items),
+                                    requested=req.max_items,
+                                )
+                            }
+                            if req.query and req.query.strip()
+                            else {}
+                        ),
                         "candidate_pool_unit": "reader_candidates",
                         **dict(response.meta),
                         "completeness": (

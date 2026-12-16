@@ -1015,7 +1015,11 @@ class SqliteFtsResourceIndex:
             hits=hits,
             lexical_candidates=len(lexical),
             semantic_candidates=len(semantic),
-            query_terms=len({term.lower() for term in terms}),
+            # Content terms only: a query of stopwords alone still searches
+            # for them, but matching them proves nothing.
+            query_terms=len(
+                {term.lower() for term in terms if term.lower() not in _STOPWORDS}
+            ),
             similarity_calibrated=self.similarity_calibrated(),
         )
 

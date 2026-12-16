@@ -195,6 +195,9 @@ class EnvelopeBuilder:
                     if isinstance(resp.meta.get("candidate_pool"), int)
                     else 0,
                     graph_view=self.view_by_include.get(inc),
+                    page_status=page_status
+                    if isinstance(page_status := resp.meta.get("page_status"), str)
+                    else None,
                     # Only a family that measured it reports it; anything else
                     # stays None and is judged on coverage alone.
                     best_relevance=float(best_relevance)
