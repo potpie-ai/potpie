@@ -965,17 +965,16 @@ def _with_restart_note(
 
 
 def _public_message(key: str, message: str, *values: str | None) -> str:
-    """``message`` with each rejected value it quotes shown as ``get`` shows it.
+    """``message`` without the rejected values it quotes.
 
-    A credential typed into a URL stays hidden in the error, as it does in
-    the success echo.
+    A rejected value can hold a credential in a form redaction cannot parse,
+    such as a malformed URL, so the error names the key and layer instead.
     """
     for raw in values:
         if raw and raw.strip():
             for text in dict.fromkeys((raw, raw.strip())):
-                message = message.replace(
-                    repr(text), repr(public_config_value(key, text))
-                )
+                message = message.replace(f" (got {text!r})", "")
+                message = message.replace(repr(text), "the given value")
     return message
 
 
