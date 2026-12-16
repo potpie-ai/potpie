@@ -153,7 +153,7 @@ The `gitlab`, `gitbucket`, `linear`, `jira`, and `confluence` `login` commands a
 | `potpie pot info` | Show the resolved pot. |
 | `potpie pot linked` | Show pots linked to a repository and its default pot. Options: `--repo`, `--summary`. |
 | `potpie pot rename <ref> <new-name>` | Rename a pot. |
-| `potpie pot reset [<ref>] --confirm` | Clear a pot's graph and documents. |
+| `potpie pot reset <ref> --confirm` | Clear a pot's graph and documents. The pot must be named. |
 | `potpie pot archive <ref> --confirm` | Clear a pot and retire it. |
 | `potpie pot default show\|set <ref>\|clear` | Manage a repository's default pot. Options: `--repo`, `--with-candidates` (show). |
 | `potpie pot grant <ref> <actor-id>` | Give an actor access to a pot on a managed host. Option: `--role reader\|writer\|admin` (default `writer`). Requires admin. |
@@ -258,7 +258,7 @@ Skills use these commands to read and write the graph directly.
 | `potpie graph rebuild-commits` | Rebuild the commit listing index. Admin only. |
 | `potpie graph inbox add\|list\|show\|claim\|mark-applied\|mark-rejected\|close` | Manage pending graph work. |
 | `potpie graph quality <report>` | Read-only reports: `summary`, `duplicate-candidates`, `stale-facts`, `conflicting-claims`, `orphan-entities`, `low-confidence`, `entity-label-drift`, `projection-drift`. |
-| `potpie graph export <file>` | Write a pot snapshot. Options: `--overwrite`, `--graph-only`. |
+| `potpie graph export <file>` | Write a pot snapshot. Options: `--overwrite`, `--graph-only`. `--overwrite` replaces a folder only when it is empty or holds just an earlier snapshot. |
 | `potpie graph import <file>` | Merge a snapshot into a pot. Options: `--graph-only`, `--mutation-id`, `--yes`. See [Confirm destructive commands](#confirm-destructive-commands). |
 | `potpie graph repair` | Rebuild derived graph data. Options: `--semantic-index`, `--entity-summaries`, `--entity-labels`, `--all`, `--yes`. |
 | `potpie graph nudge --event <event> --session <id>` | Decide whether to inject context, prompt a write, or do nothing for a session event. |
@@ -282,7 +282,8 @@ These commands change or remove data. `pot reset`, `pot archive`, and
 only in human output mode when standard input is a terminal. With `--json`, or
 when standard input is not a terminal, the command fails with
 `destructive_confirmation_required` and exits `1`. In scripts and CI, pass the
-flag.
+flag. An empty `--pot`, such as `--pot "$POT"` with `$POT` unset, fails
+instead of using the active pot.
 
 ## Exit codes
 

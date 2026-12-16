@@ -457,3 +457,33 @@ async def test_reset_recovery_rejects_contradictory_authority(corruption) -> Non
     assert not outcome.value.reset
     mutation.reset_pot.assert_not_called()
     resources.purge_pot.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_typed_graph_reads_accept_what_the_graph_service_accepts() -> None:
+    """A filter-only search and a qualified view reach the service unchanged.
+
+    The service treats an empty query as no text filter and resolves the
+    subgraph from ``subgraph.view``; the explorer's API relies on both.
+    """
+    from potpie_context_engine.requests import ReadRequest, SearchEntitiesRequest
+
+    seen: list[object] = []
+    graph = SimpleNamespace(
+        read=lambda request: seen.append(request) or "read",
+        search_entities=lambda request: seen.append(request) or "searched",
+    )
+    operations = LocalEngineOperations(SimpleNamespace(graph=graph))
+
+    read = await operations.read(
+        ContextIdentity("pot-1"),
+        ReadRequest(subgraph="", view="knowledge.document_context"),
+    )
+    searched = await operations.search_entities(
+        ContextIdentity("pot-1"), SearchEntitiesRequest(query="", type="Repository")
+    )
+
+    assert read == Success("read")
+    assert searched == Success("searched")
+    assert seen[0].subgraph == "" and seen[0].view == "knowledge.document_context"
+    assert seen[1].query == "" and seen[1].type == "Repository"

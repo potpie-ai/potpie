@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from potpie_context_engine.application.readers._common import (
+    claim_ended_at,
     EXCLUDE_KNOWLEDGE_SUBGRAPH,
     ReadRequest,
     ReadResponse,
@@ -106,6 +107,8 @@ class CodingPreferencesReader:
                     payload=_payload_from_row(row),
                     strength=row.evidence_strength,
                     valid_at=row.valid_at,
+                    invalid_at=claim_ended_at(row),
+                    confidence=row.confidence,
                     corroboration_count=claim_corroboration(row),
                     scope_overlap=overlap if scope_keys else None,
                     semantic_similarity=claim_semantic_similarity(row),

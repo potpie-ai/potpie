@@ -17,6 +17,7 @@ import pytest
 from typer.testing import CliRunner
 
 from potpie.cli.commands import _common, resource
+from potpie.cli.commands._common import EXIT_DEGRADED
 from potpie_context_engine.core.ports.resource_index import (
     DrainReport,
     IndexReport,
@@ -208,7 +209,8 @@ def test_build_wait_stops_when_a_batch_embeds_nothing():
 
     result = runner.invoke(_app(resources), ["index", "build", "--wait"])
 
-    assert result.exit_code == 0, result.stdout
+    # Gave up with work pending: a CI step waiting for search must not pass.
+    assert result.exit_code == EXIT_DEGRADED, result.stdout
     assert len(resources.builds) == 1
     assert _json(result)["detail"] == "embedder down"
 
@@ -244,7 +246,7 @@ def test_build_wait_stops_after_the_idle_timeout(monkeypatch):
 
     result = runner.invoke(_app(resources), ["index", "build", "--wait"])
 
-    assert result.exit_code == 0, result.stdout
+    assert result.exit_code == EXIT_DEGRADED, result.stdout
     assert len(resources.builds) == 2
     assert _json(result)["remaining"] == 9
 
