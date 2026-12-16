@@ -1100,6 +1100,7 @@ def build_graph_runtime(
     reconciliation_config: ReconciliationConfig | None = None,
     resource_index: ResourceIndexPort | None = None,
     resource_store: ResourceStorePort | None = None,
+    code_index: Any = None,
     commit_mirror: Any = None,
     preview_store: RollbackPreviewStorePort | None = None,
     commit_host: str = "local",
@@ -1122,7 +1123,8 @@ def build_graph_runtime(
       ``GraphObserver``; observer failures never hide results),
       ``reconciliation_config`` (read once from the environment when omitted),
       ``resource_index`` and ``resource_store`` (the document store behind the
-      ``resources`` include family), and the commit-history wiring:
+      ``resources`` include family), ``code_index`` (a ``CodeIndexPort``
+      behind the ``code`` family), and the commit-history wiring:
       ``commit_mirror`` (the rebuildable commit listing index),
       ``preview_store`` (a ``RollbackPreviewStorePort``), ``commit_host`` and
       ``commit_actor`` (the host label and a callable returning the acting
@@ -1155,6 +1157,7 @@ def build_graph_runtime(
         reconciliation_config=reconciliation_config,
         resource_index=resource_index,
         resource_store=resource_store,
+        code_index=code_index,
         commit_mirror=commit_mirror,
         preview_store=preview_store,
         commit_host=commit_host,
@@ -1174,6 +1177,7 @@ def build_graph_runtime_with_sources(
     reconciliation_config: ReconciliationConfig | None = None,
     resource_index: ResourceIndexPort | None = None,
     resource_store: ResourceStorePort | None = None,
+    code_index: Any = None,
     commit_mirror: Any = None,
     preview_store: RollbackPreviewStorePort | None = None,
     commit_host: str = "local",
@@ -1349,6 +1353,7 @@ def build_graph_runtime_with_sources(
         policy=policy,
         reconciliation_config=reconciliation,
         resource_index=resource_index,
+        code_index=code_index,
         **({"resource_store": resource_store} if resource_store is not None else {}),
     )
     # Fail closed: a runtime composed without an explicit authorization serves

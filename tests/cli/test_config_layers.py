@@ -26,8 +26,10 @@ from potpie.pots.local_store import LocalPotStore
 runner = CliRunner()
 
 
-def _registry() -> SettingsRegistry:
+def _registry(*, with_real: bool = False) -> SettingsRegistry:
     registry = SettingsRegistry()
+    for setting in settings_module.SETTINGS if with_real else ():
+        registry.register(setting)
     registry.register(
         Setting(
             "demo.mode",
@@ -165,7 +167,7 @@ def test_the_catalog_reads_older_key_names_and_computes_defaults(
 def home(tmp_path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
     monkeypatch.delenv("POTPIE_DEMO_MODE", raising=False)
-    monkeypatch.setattr(settings_module, "SETTINGS", _registry())
+    monkeypatch.setattr(settings_module, "SETTINGS", _registry(with_real=True))
     from potpie.cli.commands import bootstrap
 
     registry = settings_module.SETTINGS

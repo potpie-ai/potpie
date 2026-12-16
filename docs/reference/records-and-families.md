@@ -55,6 +55,7 @@ The following free-form types store the summary and the details as a note:
 | `timeline` | Activities that mention the scope, such as pull requests, tickets, deploys, and alerts. |
 | `docs` | Documents and document sections, matched on their summaries and text. |
 | `resources` | Matching passages from the text of imported documents. |
+| `code` | Definitions, files, and lines in the pot's local checkouts that match the query. Off unless requested; see [Search code](#search-code). |
 
 Enabled extensions can add more families. `potpie graph catalog` lists every family that your version supports.
 
@@ -76,6 +77,14 @@ Without `--include`, `potpie resolve` infers an intent from the task text and se
 | `security` | `infra_topology`, `prior_bugs`, `decisions` |
 | `test` | `coding_preferences`, `timeline` |
 | `unknown` | `infra_topology`, `timeline`, `decisions`, `docs`, `resources` |
+
+## Search code
+
+`potpie search` and `potpie resolve` also search code when asked. `--code` adds the `code` family and `--no-code` removes it. Without either flag, the `search.code` setting decides: `off` (the default), `on`, or `auto`. `auto` searches code when the query is one identifier or path, such as `retry_budget` or `billing/retry.py`, or when the intent is `feature`, `debugging`, `refactor`, `test`, or `review`. To set it for one pot, run `potpie config set search.code auto --pot <pot>`.
+
+Potpie reads code only from checkouts registered to the pot: a repository source registered by path, or the checkout you run the command in when its `origin` remote is registered. Each result is a path, line range, enclosing definition, and snippet. The `metadata.sources.code` field of every result says whether code was searched and why.
+
+When other families also return results, code takes at most `search.code.max_share` of the result limit: 0.33 for `search`, and `search.code.resolve_max_share` (0.25) for `resolve`. `search.fusion` sets how families merge: `score` (the default) sorts by score, and `weighted_rrf` orders by rank within each family.
 
 ## Retrieval modes
 

@@ -19,6 +19,7 @@ from datetime import datetime
 from typing import Any, Mapping
 
 from potpie_context_engine.application.readers._common import ReadRequest
+from potpie_context_engine.application.readers.code import CodeReader
 from potpie_context_engine.application.readers.coding_preferences import (
     CodingPreferencesReader,
 )
@@ -42,6 +43,7 @@ from potpie_context_engine.core.agent_context_port import (
 )
 from potpie_context_engine.core.agent_envelope import (
     AgentEnvelope,
+    EvidenceItem,
     UnsupportedInclude,
     bound_agent_envelope,
 )
@@ -51,7 +53,8 @@ from potpie_context_engine.core.cli_commands import (
 )
 from potpie_context_engine.core.definition import GraphReaderSpec
 from potpie_context_engine.core.ports.claim_query import ClaimQueryPort
-from potpie_context_engine.core.ports.resource_index import ResourceIndexPort
+from potpie_context_engine.core.ports.code_index import CodeIndexPort, NullCodeIndex
+from potpie_context_engine.core.ports.resource_index import RRF_K, ResourceIndexPort
 from potpie_context_engine.core.search_profile import search_span
 from potpie_context_engine.domain.ranking import RankingService
 from potpie_context_engine.application.search_identity import (
@@ -82,6 +85,8 @@ class ReadOrchestrator:
     the include family is always registered: the substitute answers zero hits
     with ``match_mode="disabled"`` instead of the family vanishing from the
     contract, which is what keeps the coherence check meaningful."""
+    code_index: CodeIndexPort | None = None
+    """Backs ``code``. ``None`` answers ``match_mode="disabled"``, labeled."""
 
     _routing: dict[str, _ReaderT] = field(init=False)
 
@@ -104,6 +109,12 @@ class ReadOrchestrator:
             # through the second.
             "resources": ResourcesReader(
                 index=self.resource_index or _disabled_resource_index(), ranker=rk
+            ),
+            # Source code from the checkouts the host passes per request.
+            "code": CodeReader(
+                index=self.code_index
+                or NullCodeIndex(detail="no code index is wired on this host"),
+                ranker=rk,
             ),
             # Visualization read: the whole canonical partition (all RELATES_TO,
             # incl. generic RELATED_TO) for the graph explorer — not a UC slice.
@@ -144,6 +155,7 @@ class ReadOrchestrator:
         query_threshold: float | None = None,
         depth: int | None = None,
         direction: str | None = None,
+        code_roots: tuple[str, ...] = (),
         metadata: Mapping[str, Any] | None = None,
     ) -> AgentEnvelope:
         intent = normalize_context_intent(intent)
@@ -164,6 +176,7 @@ class ReadOrchestrator:
             query_threshold=query_threshold,
             depth=depth,
             direction=direction,
+            code_roots=tuple(code_roots),
         )
         results: list[IncludeResult] = []
         extra_unsupported: list[UnsupportedInclude] = []
@@ -211,6 +224,15 @@ class ReadOrchestrator:
                 as_of=as_of,
                 metadata=metadata,
             )
+            envelope = replace(
+                envelope,
+                items=merge_items(
+                    envelope.items,
+                    max_items=max_items,
+                    fusion=str((metadata or {}).get("fusion") or "score"),
+                    max_share=dict((metadata or {}).get("family_max_share") or {}),
+                ),
+            )
             result = _describe_search_result(
                 envelope,
                 query=query,
@@ -222,7 +244,68 @@ class ReadOrchestrator:
             return result
 
 
-__all__ = ["ReadOrchestrator"]
+__all__ = ["FUSION_POLICIES", "ReadOrchestrator", "merge_items"]
+
+FUSION_POLICIES: tuple[str, ...] = ("score", "weighted_rrf")
+
+
+def merge_items(
+    items: tuple[EvidenceItem, ...] | list[EvidenceItem],
+    *,
+    max_items: int,
+    fusion: str = "score",
+    max_share: Mapping[str, float] | None = None,
+) -> tuple[EvidenceItem, ...]:
+    """Order items from every family into one list, then cap crowding families.
+
+    ``score`` keeps the builder's order: descending ranker score. ``weighted_rrf``
+    orders by ``Σ 1 / (RRF_K + rank within family)``, which ignores score scales;
+    a family's items keep their own order either way.
+
+    ``max_share`` caps a family at that share of ``max_items`` (at least one
+    item) while other families have items to fill the page. Items it holds back
+    come back only if the page would otherwise be short. With no caps and
+    ``score`` fusion this returns ``items`` unchanged.
+    """
+    ordered = list(items)
+    if fusion not in FUSION_POLICIES:
+        raise ValueError(
+            f"unknown fusion policy {fusion!r}; use one of: {', '.join(FUSION_POLICIES)}"
+        )
+    if fusion == "weighted_rrf":
+        rank_in_family: dict[str, int] = {}
+        fused: list[tuple[float, int, EvidenceItem]] = []
+        for position, item in enumerate(ordered):
+            rank = rank_in_family[item.include] = (
+                rank_in_family.get(item.include, 0) + 1
+            )
+            fused.append((1.0 / (RRF_K + rank), -position, item))
+        fused.sort(key=lambda row: (row[0], row[1]), reverse=True)
+        ordered = [item for _, _, item in fused]
+    caps = {
+        family: max(1, int(share * max_items))
+        for family, share in (max_share or {}).items()
+        if max_items > 0
+    }
+    if not caps or len({item.include for item in ordered}) < 2:
+        return tuple(ordered)
+    kept: list[int] = []
+    held: list[int] = []
+    counts: dict[str, int] = {}
+    for position, item in enumerate(ordered):
+        cap = caps.get(item.include)
+        if cap is not None and counts.get(item.include, 0) >= cap:
+            held.append(position)
+            continue
+        counts[item.include] = counts.get(item.include, 0) + 1
+        kept.append(position)
+    shortfall = max(0, max_items - len(kept))
+    kept.extend(held[:shortfall])
+    keep = set(kept)
+    return tuple(
+        [ordered[i] for i in sorted(keep)]
+        + [ordered[i] for i in range(len(ordered)) if i not in keep]
+    )
 
 
 def _describe_search_result(

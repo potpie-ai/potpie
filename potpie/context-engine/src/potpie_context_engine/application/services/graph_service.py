@@ -152,6 +152,9 @@ class DefaultGraphService:
     trunk is one orchestrator and ``resources`` is one of its include families
     — routing it anywhere else would mean a second read path and a second
     envelope shape for the same ``--include`` flag."""
+    code_index: Any = None
+    """Backs the ``code`` include family (a ``CodeIndexPort``); ``None`` degrades
+    it, labeled. Which checkouts it may read comes with each request."""
 
     _orchestrator: ReadOrchestrator = field(init=False)
     _mutation_workbench: GraphWorkbenchService = field(init=False)
@@ -164,6 +167,7 @@ class DefaultGraphService:
             reader_registry=self.definition.readers,
             resource_index=self.resource_index,
             resource_store=self.resource_store,
+            code_index=self.code_index,
         )
         self._orchestrator.builder.view_by_include = self.definition.view_by_include
         if self.validator is None:
@@ -213,6 +217,7 @@ class DefaultGraphService:
             max_items=request.max_items,
             freshness_preference=request.freshness_preference,
             include_invalidated=request.include_invalidated,
+            code_roots=tuple(request.code_roots),
             metadata={
                 "mode": request.mode,
                 "source_policy": request.source_policy,
@@ -234,6 +239,7 @@ class DefaultGraphService:
                 scope=dict(request.scope),
                 include=list(request.include) or None,
                 max_items=request.max_items,
+                code_roots=tuple(request.code_roots),
                 metadata={
                     "mode": request.mode,
                     "search": True,
