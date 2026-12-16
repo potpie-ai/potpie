@@ -325,16 +325,17 @@ def _refuse_if_graph_server_runs(home: Path) -> None:
         wait_for_clean_exit,
     )
 
-    for path in _lite_paths(home):
-        # Before the backup: one taken while a server's clean exit is still
-        # removing its settings file would put that file back on a rollback,
-        # where it reads as a crash nothing will clear.
-        wait_for_clean_exit(str(path))
     if not all(stop_orphaned_embedded_server(str(p)) for p in _lite_paths(home)):
         raise GraphServerRunning(
             "a FalkorDB Lite server another Potpie process started has the graph "
             "open; stop that process (or run 'potpie daemon stop'), then retry"
         )
+    for path in _lite_paths(home):
+        # After the check above, which a server alive until then passes, and
+        # before the backup: one taken while a server's clean exit is still
+        # removing its settings file would put that file back on a rollback,
+        # where it reads as a crash nothing will clear.
+        wait_for_clean_exit(str(path))
 
 
 def read_format(home: Path) -> int | None:
