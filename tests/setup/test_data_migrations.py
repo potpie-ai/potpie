@@ -511,3 +511,73 @@ def test_an_embedded_only_upgrade_leaves_an_unrelated_falkordb_server_alone(
         assert (home / "graph.json").read_text() == "not json"
     finally:
         falkordb_writer.stop_orphaned_embedded_server(str(graph))
+
+
+def test_a_failed_upgrade_restores_the_graph_log_beside_a_graph_in_the_home(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("redislite")
+    from potpie_context_engine.adapters.outbound.graph import (
+        falkordb_record_ids,
+        falkordb_writer,
+    )
+
+    home = _old_home(tmp_path)
+    (home / "context_graph" / "falkordb.db").unlink()
+    graph = home / "falkordb.db"  # so its log is a home entry of its own
+    monkeypatch.setenv("CONTEXT_ENGINE_FALKORDB_LITE_PATH", str(graph))
+
+    class _Lite:
+        def falkordb_mode(self):
+            return "lite"
+
+        def falkordb_lite_path(self):
+            return str(graph)
+
+    falkordb_writer.build_falkordb_database(_Lite()).select_graph("g").query(
+        "CREATE (:N)"
+    )
+    falkordb_writer.shutdown_embedded_servers()
+    log = home / "appendonlydir"
+    before = {p.name: p.read_bytes() for p in log.iterdir()}
+
+    def write_then_fail(database, _graph):
+        database.select_graph("g").query("CREATE (:N)")
+        raise RuntimeError("migration broke")
+
+    monkeypatch.setattr(falkordb_record_ids, "backfill_record_ids", write_then_fail)
+
+    with pytest.raises(DataMigrationError, match="unchanged"):
+        migrate_home(home)
+
+    assert {p.name: p.read_bytes() for p in log.iterdir()} == before
+
+
+def test_an_override_does_not_leave_the_default_graph_unupgraded(tmp_path, monkeypatch):
+    from potpie_context_engine.adapters.outbound.graph import (
+        falkordb_record_ids,
+        falkordb_writer,
+    )
+
+    home = _old_home(tmp_path)
+    default = home / "context_graph" / "falkordb.db"
+    monkeypatch.setenv("CONTEXT_ENGINE_FALKORDB_LITE_PATH", str(tmp_path / "x.db"))
+    opened = []
+    monkeypatch.setattr(
+        falkordb_writer,
+        "build_falkordb_database",
+        lambda settings: opened.append(settings.falkordb_lite_path()),
+    )
+    monkeypatch.setattr(
+        falkordb_record_ids,
+        "backfill_record_ids",
+        lambda _db, _graph: falkordb_record_ids.RecordIdBackfill(),
+    )
+
+    migrate_home(home)
+    assert opened == [str(default)]
+
+    # With the override gone, the next start finds that graph already upgraded.
+    monkeypatch.delenv("CONTEXT_ENGINE_FALKORDB_LITE_PATH")
+    assert migrate_home(home).applied == ()
+    assert opened == [str(default)]

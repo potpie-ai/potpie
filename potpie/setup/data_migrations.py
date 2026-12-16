@@ -94,6 +94,11 @@ class MigrationReport:
 
 def _falkordb_record_ids(home: Path) -> str:
     """Records from releases up to 2.0.1 have a ``uuid`` but no ``record_id``."""
+    details = [_repair_falkordb_graph(path) for path in _lite_paths(home)]
+    return "; ".join(details)
+
+
+def _repair_falkordb_graph(path: Path) -> str:
     from potpie_context_engine.adapters.outbound.graph.falkordb_record_ids import (
         backfill_record_ids,
     )
@@ -103,8 +108,6 @@ def _falkordb_record_ids(home: Path) -> str:
     from potpie_context_engine.adapters.outbound.settings_env import (
         EnvContextEngineSettings,
     )
-
-    path = _lite_path(home)
 
     class _LiteSettings(EnvContextEngineSettings):
         # The local graph needs the repair even while server mode is selected,
@@ -117,7 +120,7 @@ def _falkordb_record_ids(home: Path) -> str:
 
     settings = _LiteSettings()
     if not path.exists() and not (path.parent / "appendonlydir").exists():
-        return "no local FalkorDB graph"
+        return f"no local FalkorDB graph at {path}"
     database = build_falkordb_database(settings)
     done = backfill_record_ids(database, settings.falkordb_graph_name())
     if done.unidentified:
@@ -134,11 +137,7 @@ def _falkordb_record_ids(home: Path) -> str:
 
 def _falkordb_graph_is_backed_up(home: Path) -> None:
     """Refuse, before the backup, a graph file a rollback could not put back."""
-    path = _lite_path(home)
-    aof = path.parent / "appendonlydir"
-    # A live server's settings file stands for data it has not saved yet.
-    settings = path.with_name(path.name + ".settings")
-    for file in (path, settings, aof, *(aof.iterdir() if aof.is_dir() else ())):
+    for file in _falkordb_files(home):
         if (file.exists() or file.is_symlink()) and not _backed_up(home, file):
             raise DataMigrationError(
                 f"the FalkorDB graph file {file} is stored at {file.resolve()}, "
@@ -146,6 +145,29 @@ def _falkordb_graph_is_backed_up(home: Path) -> None:
                 "somewhere safe, then point CONTEXT_ENGINE_FALKORDB_LITE_PATH "
                 f"at {home / 'context_graph'}, or unset it"
             )
+
+
+def _falkordb_files(home: Path) -> list[Path]:
+    """Every file opening the FalkorDB Lite graphs may change."""
+    files: list[Path] = []
+    for path in _lite_paths(home):
+        aof = path.parent / "appendonlydir"
+        # A live server's settings file stands for data it has not saved yet.
+        settings = path.with_name(path.name + ".settings")
+        files += [path, settings, aof, *(aof.iterdir() if aof.is_dir() else ())]
+    return files
+
+
+def _falkordb_owns(home: Path) -> tuple[str, ...]:
+    """The home entries holding the graph files, where they are and where they lead."""
+    return tuple(
+        {
+            name
+            for file in _falkordb_files(home)
+            for place in (file, Path(os.path.realpath(file)))
+            for name in _top_level(home, place)
+        }
+    )
 
 
 def _embedded_record_ids(home: Path) -> str:
@@ -166,7 +188,7 @@ MIGRATIONS: tuple[Migration, ...] = (
         2,
         "0002-falkordb-record-ids",
         _falkordb_record_ids,
-        owns=lambda home: _top_level(home, _lite_path(home)),
+        owns=_falkordb_owns,
         check=_falkordb_graph_is_backed_up,
         graph_server=True,
     ),
@@ -265,6 +287,19 @@ def _fail_and_restore(
     ) from exc
 
 
+def _lite_paths(home: Path) -> tuple[Path, ...]:
+    """The graph in use, then the home's default one if an override hides it.
+
+    An override may be temporary, so the default graph is upgraded too: else
+    the home would be marked current with that graph still in the old format.
+    """
+    chosen = _lite_path(home)
+    default = home / "context_graph" / "falkordb.db"
+    if os.path.abspath(chosen) == os.path.abspath(default):
+        return (chosen,)
+    return (chosen, default)
+
+
 def _lite_path(home: Path) -> Path:
     """The FalkorDB Lite file of ``home``: an explicit override, else its default.
 
@@ -289,7 +324,7 @@ def _refuse_if_graph_server_runs(home: Path) -> None:
         stop_orphaned_embedded_server,
     )
 
-    if not stop_orphaned_embedded_server(str(_lite_path(home))):
+    if not all(stop_orphaned_embedded_server(str(p)) for p in _lite_paths(home)):
         raise GraphServerRunning(
             "a FalkorDB Lite server another Potpie process started has the graph "
             "open; stop that process (or run 'potpie daemon stop'), then retry"
