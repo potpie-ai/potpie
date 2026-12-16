@@ -325,6 +325,41 @@ def test_filtered_slice_marks_retired_edges() -> None:
     assert [edge.properties.get("retired") for edge in sl.edges] == [True]
 
 
+def test_filtered_slice_loads_every_end_when_the_server_cuts_reads() -> None:
+    class _TwoClaims:
+        def find_claims(self, filter_: ClaimQueryFilter) -> list[ClaimRow]:
+            return [
+                ClaimRow(
+                    pot_id=POT,
+                    predicate="LINKS",
+                    subject_key=src,
+                    object_key=tgt,
+                    claim_key=src,
+                    environment="prod",
+                )
+                for src, tgt in (("a", "b"), ("c", "d"))
+            ]
+
+    class _CutGraph(_FakeGraph):
+        # The server returns at most two rows per read.
+        def ro_query(self, cypher, params=None):
+            result = super().ro_query(cypher, params)
+            result.result_set = result.result_set[:2]
+            return result
+
+    for limit in ((2, True), (None, False)):
+        insp = FalkorDBInspection(
+            settings=object(), graph=_CutGraph(), claim_query=_TwoClaims()
+        )
+        insp._server_limit = lambda pot_id, limit=limit: limit
+        sl = insp.slice(
+            pot_id=POT,
+            filter_=ClaimQueryFilter(pot_id=POT, environment_in=("prod",), limit=1),
+        )
+        assert [(e.from_key, e.to_key) for e in sl.edges] == [("a", "b")], limit
+        assert sl.truncated is True
+
+
 def test_filtered_slice_keeps_within_the_node_cap() -> None:
     class _DisjointClaims:
         def find_claims(self, filter_: ClaimQueryFilter) -> list[ClaimRow]:

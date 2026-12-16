@@ -1741,8 +1741,19 @@ def _quality_projection_drift(
         projection_edges = {
             (edge.from_key, edge.predicate, edge.to_key) for edge in sl.edges
         }
-        missing = sorted(claim_edges - projection_edges)
+        # A truncated slice leaves edges out for display, not because the
+        # projection lacks them, so only its extra edges are evidence.
+        missing = [] if sl.truncated else sorted(claim_edges - projection_edges)
         extra = sorted(projection_edges - claim_edges)
+        if sl.truncated:
+            unsupported += (
+                {
+                    "name": "inspection.slice",
+                    "reason": "truncated",
+                    "detail": "Missing-edge drift was not checked: the "
+                    "projection reached the backend scan limit.",
+                },
+            )
         if missing or extra:
             findings.append(
                 _quality_finding(

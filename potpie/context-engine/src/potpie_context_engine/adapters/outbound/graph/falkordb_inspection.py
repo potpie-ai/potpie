@@ -268,15 +268,29 @@ class FalkorDBInspection:
         allowed: AllowedSources | None = None,
         *,
         include_retired: bool = False,
+        server_limit: int | None = None,
     ) -> tuple[GraphNode, ...]:
-        if not keys:
-            return ()
-        recs = self._query(
-            _hydrate_cypher(self._per_pot),
-            {"gid": pot_id, "keys": keys, "include_retired": include_retired},
-            allowed,
-            "e",
-        )
+        """The entities among ``keys`` that load.
+
+        With the server's row limit given, keys are read in chunks of at most
+        that many, so no read is cut short and a key missing from the result
+        is absent.
+        """
+        chunk = server_limit or len(keys) or 1
+        recs = [
+            rec
+            for start in range(0, len(keys), chunk)
+            for rec in self._query(
+                _hydrate_cypher(self._per_pot),
+                {
+                    "gid": pot_id,
+                    "keys": keys[start : start + chunk],
+                    "include_retired": include_retired,
+                },
+                allowed,
+                "e",
+            )
+        ]
         return tuple(
             GraphNode(
                 key=rec["key"],
@@ -362,7 +376,9 @@ class FalkorDBInspection:
             truncated = any(
                 _edge_key(rec, props) not in edges for rec, props in hop(frontier)
             )
-        nodes = self._hydrate_nodes(pot_id, sorted(visited), allowed)
+        nodes = self._hydrate_nodes(
+            pot_id, sorted(visited), allowed, server_limit=server_limit
+        )
         # The graph can change between the edge reads and this node load, so
         # keep only edges whose ends both loaded.
         loaded = {node.key for node in nodes}
@@ -519,12 +535,23 @@ class FalkorDBInspection:
         found = self._claim_query.find_claims(replace(filter_, limit=probe))
         hydrated: dict[str, GraphNode] = {}
         tried: set[str] = set()
-        rows = self._shown_claims(pot_id, filter_, found, hydrated, tried, want=probe)
-        if len(rows) < probe and len(found) >= probe:
-            found = self._claim_query.find_claims(replace(filter_, limit=None))
-            rows = self._shown_claims(
-                pot_id, filter_, found, hydrated, tried, want=probe
+        server_limit, limit_known = self._server_limit(pot_id)
+
+        def shown(claims: list[ClaimRow]) -> list[ClaimRow]:
+            return self._shown_claims(
+                pot_id,
+                filter_,
+                claims,
+                hydrated,
+                tried,
+                want=probe,
+                server_limit=server_limit,
+                limit_known=limit_known,
             )
+
+        rows = shown(found)
+        if len(rows) < probe and len(found) >= probe:
+            rows = shown(self._claim_query.find_claims(replace(filter_, limit=None)))
         truncated = len(rows) > requested_limit
         rows = rows[:requested_limit]
         # Keep each claim with both its ends, within the node cap.
@@ -569,11 +596,13 @@ class FalkorDBInspection:
         tried: set[str],
         *,
         want: int,
+        server_limit: int | None,
+        limit_known: bool,
     ) -> list[ClaimRow]:
         """The first ``want`` claims whose ends both load, loading in batches.
 
-        ``hydrated`` collects the loaded nodes and ``tried`` every key asked
-        for, so a call after another loads no key twice.
+        ``hydrated`` collects the loaded nodes and ``tried`` the keys known
+        not to load, so a later call asks for neither again.
         """
         shown: list[ClaimRow] = []
         for start in range(0, len(claims), _HYDRATE_BATCH):
@@ -584,9 +613,12 @@ class FalkorDBInspection:
                 sorted(keys - tried),
                 filter_.allowed,
                 include_retired=filter_.include_retired,
+                server_limit=server_limit,
             ):
                 hydrated[node.key] = node
-            tried |= keys
+            # Without the server's row limit a short read may have been cut,
+            # so a key that did not load is known absent only with it.
+            tried |= keys if limit_known else keys & hydrated.keys()
             shown.extend(
                 row
                 for row in batch
