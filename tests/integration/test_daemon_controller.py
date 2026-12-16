@@ -31,6 +31,7 @@ from potpie.runtime import (
     CanonicalDaemonRuntime,
     OperationCoordinator,
     RuntimeEndpoint,
+    RuntimeOwnershipLock,
     run_foreground,
 )
 from potpie_context_engine import Success
@@ -43,7 +44,7 @@ runtime = CanonicalDaemonRuntime(
     endpoint=RuntimeEndpoint(kind="uds", address=os.environ["TEST_DAEMON_SOCKET"]),
     bearer_token=os.environ["TEST_DAEMON_TOKEN"],
     operation_handler=Handler(),
-    ownership_lock_path=Path(os.environ["TEST_DAEMON_LOCK"]),
+    ownership=RuntimeOwnershipLock(Path(os.environ["TEST_DAEMON_LOCK"])),
     instance_id=os.environ["TEST_DAEMON_INSTANCE"],
     coordinator=OperationCoordinator(),
 )

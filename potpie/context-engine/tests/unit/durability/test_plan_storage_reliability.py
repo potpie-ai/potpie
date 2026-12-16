@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 import os
+from pathlib import Path
 import random
 import sqlite3
 import stat
@@ -312,10 +313,35 @@ def test_json_plan_store_is_imported_once_and_kept_aside(tmp_path):
     assert LocalSqliteGraphPlanStore(tmp_path).list(pot_id="q") == (other_pot,)
 
 
+@pytest.mark.parametrize("release", ["2.0.0", "2.0.1"])
+def test_json_plan_store_from_a_release_is_imported(tmp_path, release):
+    # Written by `potpie graph propose` on that release, which named no schema.
+    fixture = (
+        Path(__file__).parents[2]
+        / "fixtures"
+        / "released_homes"
+        / f"graph_plans-{release}.json"
+    )
+    legacy = json.loads(fixture.read_text())
+    (tmp_path / "graph_plans.json").write_text(fixture.read_text())
+
+    store = LocalSqliteGraphPlanStore(tmp_path)
+    for pot_id, plans in legacy["plans"].items():
+        assert {record.plan_id for record in store.list(pot_id=pot_id)} == set(plans)
+        for plan_id, payload in plans.items():
+            record = store.get(pot_id=pot_id, plan_id=plan_id)
+            assert record is not None
+            assert record.status == payload["status"]
+            assert record.original_payload == payload["original_payload"]
+            assert record.mutation_id == payload["mutation_id"]
+    assert json.loads((tmp_path / "graph_plans.json.migrated").read_text()) == legacy
+
+
 @pytest.mark.parametrize(
     "payload",
     [
         "{",
+        '{"schema_version":"1","plans":{}}',
         "[]",
         "null",
         '{"schema_version":1,"plans":null}',

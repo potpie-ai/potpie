@@ -134,11 +134,23 @@ class LocalRuntimeComposition:
 
 
 def default_backend_profile() -> str:
+    """Env, then the ``backend`` setup saved in ``config.json``, then the default.
+
+    The config step keeps a daemon started without the variable, after a reboot
+    or by a command on demand, on the backend the user set up, instead of an
+    empty graph on the platform default.
+    """
     for env_name in ("CONTEXT_ENGINE_BACKEND", "GRAPH_DB_BACKEND"):
         profile = (os.getenv(env_name) or "").strip().lower()
         if profile:
             return profile
-    return default_setup_backend()
+    configured = (LocalConfigService().get("backend") or "").strip().lower()
+    return configured or default_setup_backend()
+
+
+def local_config_service() -> LocalConfigService:
+    """The ``config.json`` service alone, without building a runtime."""
+    return LocalConfigService()
 
 
 def default_host_mode() -> str:
@@ -315,5 +327,6 @@ __all__ = [
     "LocalRuntimeComposition",
     "build_local_runtime",
     "default_backend_profile",
+    "local_config_service",
     "default_host_mode",
 ]

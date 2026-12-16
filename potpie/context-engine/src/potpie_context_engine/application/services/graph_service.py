@@ -261,13 +261,38 @@ class DefaultGraphService:
             raise ValueError(
                 f"unsupported context record type {record_type!r}; use one of: {allowed}"
             )
-        source_id = build_context_record_source_id(
+        identity = dict(
             record_type=record_type,
             summary=request.summary,
             scope=dict(request.scope),
             source_refs=list(request.source_refs),
-            idempotency_key=request.idempotency_key,
         )
+        details = dict(request.details)
+        source_id = build_context_record_source_id(
+            **identity, idempotency_key=request.idempotency_key, details=details
+        )
+        legacy = None
+        # Automatic keys used to omit details. When this record carries the
+        # automatic key (directly or passed through by ingestion), an identical
+        # record saved under the older key is the same record.
+        if details and source_id == build_context_record_source_id(
+            **identity, idempotency_key=None, details=details
+        ):
+            legacy_id = build_context_record_source_id(**identity, idempotency_key=None)
+            legacy = (
+                legacy_id,
+                record_to_semantic_request(
+                    # Ingestion forwarded the automatic key as the request
+                    # key, and the lowering hashes that key into the claims.
+                    dataclasses.replace(
+                        request,
+                        idempotency_key=legacy_id if request.idempotency_key else None,
+                    ),
+                    record_type=record_type,
+                    source_id=legacy_id,
+                    definition=self.definition,
+                ),
+            )
         sem_request = record_to_semantic_request(
             request,
             record_type=record_type,
@@ -285,6 +310,7 @@ class DefaultGraphService:
             workbench=self.record_workbench
             if request.idempotency_key
             else self._mutation_workbench,
+            legacy=legacy,
         )
 
     # --- Graph Surface Lite -------------------------------------------------
@@ -655,7 +681,8 @@ class DefaultGraphService:
             rows = cq.find_claims(ClaimQueryFilter(**common_filter))
         rows = [row for row in rows if _matches_search_filters(row, request)]
         if request.environment:
-            rows = [r for r in rows if _row_env(r) == request.environment.lower()]
+            wanted = request.environment.strip().lower()
+            rows = [r for r in rows if _row_env(r) == wanted]
 
         # Aggregate per entity: best score + supporting claims.
         agg: dict[str, dict] = {}
@@ -1613,7 +1640,11 @@ def _canonical_search_filters(
 def _matches_search_filters(row: ClaimRow, request: GraphEntitySearchRequest) -> bool:
     if request.subgraph and row.subgraph != request.subgraph:
         return False
-    if request.truth and row.truth != request.truth:
+    # Stored values may carry stray whitespace or case, as the store's
+    # filter allows.
+    if request.truth and (row.truth or "").strip().lower() != (
+        request.truth.strip().lower()
+    ):
         return False
     if request.source_family and _row_source_family(row) != request.source_family:
         return False
@@ -1745,7 +1776,8 @@ def _row_matches_source_ref(row: ClaimRow, source_ref: str) -> bool:
 
 def _row_env(row: ClaimRow) -> str | None:
     env = row.environment
-    return env.lower() if isinstance(env, str) else None
+    # Stored values may carry stray whitespace, as the store's filter allows.
+    return env.strip().lower() if isinstance(env, str) else None
 
 
 def _row_source_family(row: ClaimRow) -> str | None:
