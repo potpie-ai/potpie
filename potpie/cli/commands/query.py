@@ -384,6 +384,9 @@ def run_record(
 
 
 def register(root: typer.Typer) -> None:
+    # ``potpie.cli.fast_path`` parses resolve, search and record itself, with
+    # its own copy of their options and defaults. Add or change an option on
+    # these commands there as well; its tests compare the two on random input.
     @root.command()
     def resolve(
         task: str = typer.Argument(..., help="The task to pull context for."),

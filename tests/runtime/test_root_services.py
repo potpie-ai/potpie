@@ -112,17 +112,17 @@ def test_engine_services_use_the_home_the_runtime_was_built_with(
 
 
 @pytest.mark.parametrize("package", ["potpie.runtime", "potpie_context_engine"])
-def test_every_lazy_export_is_public_and_every_public_name_is_lazy(
-    package: str,
-) -> None:
-    # A name in ``__all__`` without a lazy entry breaks star-imports, and an
-    # entry missing from ``__all__`` is reachable but undocumented.
+def test_a_star_import_resolves_every_public_name(package: str) -> None:
+    # The names load lazily, so one that cannot be loaded fails only when
+    # someone imports it.
     import importlib
 
-    module = importlib.import_module(package)
+    namespace: dict[str, object] = {}
+    exec(f"from {package} import *", namespace)  # noqa: S102
 
-    assert set(module._EXPORTS) == set(module.__all__)
-    assert len(module.__all__) == len(set(module.__all__))
+    public = importlib.import_module(package).__all__
+    assert set(public) <= set(namespace)
+    assert all(namespace[name] is not None for name in public)
 
 
 def test_pot_resource_service_exposes_only_finite_control_plane_operations() -> None:

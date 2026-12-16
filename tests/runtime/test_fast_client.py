@@ -18,8 +18,9 @@ from potpie_context_engine.requests import SearchRequest
 from potpie.daemon.discovery import load_daemon_connection
 from potpie.runtime import catalog_snapshot
 from potpie.runtime.codec import encode_response
+from potpie.runtime import fast_client
 from potpie.runtime.fast_client import FastDaemonClient, RecordedExchange, success_value
-from potpie.runtime.protocol import SuccessResponse
+from potpie.runtime.protocol import HandshakeResult, SuccessResponse
 from potpie.runtime.recorded_transport import (
     RECORDED_REQUEST_MISMATCH,
     recorded_engine_client,
@@ -328,3 +329,24 @@ def test_only_a_read_stops_waiting_for_a_slow_answer(
     else:
         # The same failure the typed transport reports for a read timeout.
         assert exchange.failure_code == "daemon_connection_lost"
+
+
+def test_the_fast_client_expects_the_fields_the_daemon_sends() -> None:
+    # The fast client declines any reply whose fields differ from these sets.
+    # A field the daemon adds would turn the fast path off without failing
+    # anything, so pin the sets to what the daemon actually encodes.
+    handshake = HandshakeResult(
+        protocol_min=3,
+        protocol_max=3,
+        instance_id="instance-1",
+        lifecycle_state="ready",
+        capabilities=("search",),
+        operation_catalog_fingerprint="fingerprint",
+        compatibility_ticket="ticket",
+    )
+    document = encode_response(
+        SuccessResponse(protocol_version=3, request_id="-", outcome=Success(handshake))
+    )
+
+    assert set(document) == fast_client._RESPONSE_FIELDS
+    assert set(document["outcome"]["value"]) == fast_client._HANDSHAKE_FIELDS
