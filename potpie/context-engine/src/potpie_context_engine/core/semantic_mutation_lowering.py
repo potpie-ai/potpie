@@ -27,6 +27,7 @@ from potpie_context_engine.core.graph_contract import (
     GRAPH_CONTRACT_VERSION,
     SemanticMutationOp,
     edge_identity_key,
+    entity_key_prefix,
     evidence_strength_for_truth,
     make_claim_key,
     normalize_entity_key,
@@ -244,7 +245,7 @@ def _lower_claim(
         discriminator=_discriminator(op, request),
         environment=op.environment,
     )
-    preserved_claim_key = op.extra.get("_preserve_claim_key")
+    preserved_claim_key = op.internal.get("_preserve_claim_key")
     if isinstance(preserved_claim_key, str) and preserved_claim_key.strip():
         claim_key = preserved_claim_key.strip()
     props = _claim_properties(
@@ -263,7 +264,7 @@ def _lower_claim(
             from_entity_key=subject.entity_key,
             to_entity_key=object_key,
             properties=props,
-            metadata_review_record_id=op.extra.get("_preserve_claim_record_id"),
+            metadata_review_record_id=op.internal.get("_preserve_claim_record_id"),
         )
     )
     return [claim_key]
@@ -755,8 +756,9 @@ def _ensure_entity(
 
 
 def _label_for(ref: GraphEntityRef, default_label: str) -> str:
-    prefix = normalize_entity_key(ref.key).partition(":")[0]
-    prefix_label = _CURRENT_DEFINITION.get().entity_by_key_prefix.get(prefix)
+    # The validator infers endpoint types with the same prefix normalization.
+    prefix = entity_key_prefix(ref.key)
+    prefix_label = _CURRENT_DEFINITION.get().entity_by_key_prefix.get(prefix or "")
     if prefix_label:
         return prefix_label
     if ref.type and ref.type in _entity_types():
@@ -837,19 +839,19 @@ def _claim_properties(
     if op.valid_until:
         props["valid_until"] = _utc_iso(op.valid_until)
     props.update(_structured_claim_fields_for(op))
-    preserved = op.extra.get("_preserve_claim_properties")
+    preserved = op.internal.get("_preserve_claim_properties")
     if isinstance(preserved, Mapping):
         for key, value in preserved.items():
             props.setdefault(str(key), value)
-    preserved_fact = op.extra.get("_preserve_claim_fact")
+    preserved_fact = op.internal.get("_preserve_claim_fact")
     if isinstance(preserved_fact, str):
         props["fact"] = preserved_fact
-    preserved_source_system = op.extra.get("_preserve_source_system")
+    preserved_source_system = op.internal.get("_preserve_source_system")
     if isinstance(preserved_source_system, str):
         props["source_system"] = preserved_source_system
-    if op.extra.get("_preserve_claim_record_id"):
-        props["source_ref"] = op.extra.get("_preserve_source_ref")
-        snapshot = op.extra.get("_expected_claim_snapshot", {})
+    if op.internal.get("_preserve_claim_record_id"):
+        props["source_ref"] = op.internal.get("_preserve_source_ref")
+        snapshot = op.internal.get("_expected_claim_snapshot", {})
         props["subgraph"] = snapshot.get("subgraph")
         props["source_identity_stable"] = snapshot.get("properties", {}).get(
             "source_identity_stable", False
@@ -987,7 +989,7 @@ def _actor_dict(request: SemanticMutationRequest) -> dict[str, str]:
 def _discriminator(
     op: SemanticMutation, request: SemanticMutationRequest
 ) -> str | None:
-    internal = op.extra.get("_claim_discriminator")
+    internal = op.internal.get("_claim_discriminator")
     if isinstance(internal, str) and internal.strip():
         return internal.strip()
     if op.evidence:

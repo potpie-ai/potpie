@@ -28,6 +28,9 @@ from tests.embedded_falkordb import embedded_falkordb  # noqa: E402
 from potpie_context_engine.adapters.outbound.graph.backends.falkordb_backend import (  # noqa: E402
     FalkorDBGraphBackend,
 )
+from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (  # noqa: E402
+    ensure_pot_indexes,
+)
 from potpie_context_engine.adapters.outbound.graph.falkordb_reader import (  # noqa: E402
     FalkorDBClaimQueryStore,
 )
@@ -111,7 +114,7 @@ def test_search_profile_reports_the_actual_reads_without_replaying_them(
         },
     )
     service = DefaultGraphService(
-        FalkorDBGraphBackend(_Settings(), graph_provider=lambda: shared_graph)
+        FalkorDBGraphBackend(_Settings(), graph_provider=lambda _pot: shared_graph)
     )
     request = SearchRequest(
         pot_id="private-pot",
@@ -123,7 +126,8 @@ def test_search_profile_reports_the_actual_reads_without_replaying_them(
     # counters in the profiler. A later predicate pushdown may fetch fewer.
     observed = []
     replays = []
-    query = shared_graph.query
+    # Reads go through GRAPH.RO_QUERY.
+    query = shared_graph.ro_query
     native_profile = shared_graph.profile
 
     def observe(cypher, *, params):
@@ -137,7 +141,7 @@ def test_search_profile_reports_the_actual_reads_without_replaying_them(
         replays.append((cypher.strip(), params, len(observed)))
         return native_profile(cypher, params=params)
 
-    monkeypatch.setattr(shared_graph, "query", observe)
+    monkeypatch.setattr(shared_graph, "ro_query", observe)
     monkeypatch.setattr(shared_graph, "profile", observe_replay)
     plain = service.search(request)
     baseline = [(text, rows) for text, rows, _, _ in observed]
@@ -169,21 +173,21 @@ def test_search_profile_reports_the_actual_reads_without_replaying_them(
         s["parent_id"] == lookup["id"] and s["bindings"].get("subjects") == 1
         for s in statements
     )
-    # The shared parameter map includes Python-side filters and false flags.
-    # Only a non-null parameter used by this statement belongs in its shape.
+    # A claim read binds only the filters its query tests: nothing checked
+    # on hydrated rows, and no flag, reaches the statement or its shape.
     first_match = next(s for s in statements if s["operation"] == "claim_match")
     _, _, _, params = observed[first_match["statement_number"] - 1]
-    assert params["include_retired"] is False and params["include_invalid"] is True
+    assert {"include_retired", "include_invalid", "query_time"}.isdisjoint(params)
     bindings = first_match["bindings"]
-    assert bindings["include_retired"] is True  # presence, not the bound value
-    assert {"include_invalid", "query_time", "objects"}.isdisjoint(bindings)
+    assert bindings.keys() == params.keys()
+    assert "objects" not in bindings
     assert "private" not in json.dumps(profile)
 
-    # Rescoring uses the same Cypher as the first hop, but different bindings.
+    # Rescoring is a later statement, selected here by its bindings.
     number = next(
         n for n, (_, _, _, binds) in enumerate(observed, 1) if binds.get("claim_keys")
     )
-    assert number > 1 and observed[number - 1][0] == observed[0][0]
+    assert number > 1
     observed.clear()
     diagnosed = service.search(replace(request, profile_plan=number))
     assert diagnosed.items == plain.items
@@ -278,7 +282,7 @@ def test_write_read_reset_roundtrip(shared_graph) -> None:
 
     # Resolve raw invalidation inside the atomic backend. The low-level writer
     # consumes frozen closures and cannot select correction targets itself.
-    backend = FalkorDBGraphBackend(settings, graph_provider=lambda: shared_graph)
+    backend = FalkorDBGraphBackend(settings, graph_provider=lambda _pot: shared_graph)
     invalidated = backend.mutation.apply(
         MutationBatch(
             invalidations=[
@@ -377,7 +381,7 @@ def test_entity_label_repair_cleans_existing_pollution(shared_graph) -> None:
     settings = _Settings()
     backend = FalkorDBGraphBackend(
         settings,
-        graph_provider=lambda: shared_graph,
+        graph_provider=lambda _pot: shared_graph,
     )
     workbench = GraphWorkbenchService(
         backend=backend,
@@ -416,8 +420,13 @@ def test_vector_search_orders_by_cosine_distance(shared_graph) -> None:
     pot = "potV"
     prov = ProvenanceRef(pot_id=pot, source_event_id="e1", source_system="agent")
 
+    # A pot this small has no vector index of its own accord; this is the
+    # search a large pot gets.
+    ensure_pot_indexes(
+        shared_graph, vector_dimensions=embedder.dimensions, vector_min_facts=0
+    )
+
     async def _seed() -> None:
-        assert await writer.ensure_indexes() is True
         await writer.upsert_entities(
             pot,
             [
@@ -461,8 +470,9 @@ def test_vector_search_orders_by_cosine_distance(shared_graph) -> None:
 def test_source_ref_filters_accept_legacy_scalars(shared_graph, fact_query) -> None:
     """Exercise real Cypher with mixed stored types and case-insensitive OR matching."""
     settings = _Settings()
-    writer = FalkorDBGraphWriter(settings, graph=shared_graph, embedder=_FakeEmbedder())
-    assert asyncio.run(writer.ensure_indexes()) is True
+    ensure_pot_indexes(
+        shared_graph, vector_dimensions=_FakeEmbedder.dimensions, vector_min_facts=0
+    )
     for key, refs, primary, gid in [
         ("scalar", "ref:a", "ref:primary", "p1"),
         ("array", ["ref:b", "ref:c"], "ref:other", "p1"),
@@ -484,12 +494,17 @@ def test_source_ref_filters_accept_legacy_scalars(shared_graph, fact_query) -> N
     reader = FalkorDBClaimQueryStore(
         settings, graph=shared_graph, embedder=_FakeEmbedder()
     )
-    if fact_query:
-        # Do not let the adapter's lexical fallback mask a broken vector filter.
-        def no_fallback(_params):
-            raise AssertionError("vector query unexpectedly fell back to lexical")
+    # The lexical read and exact ranking return the same claims, so a broken
+    # index filter would pass unseen: check what the index query returned.
+    ranked: list[list] = []
+    nearest = reader._nearest_by_index
 
-        reader._find_claims_lexical = no_fallback
+    def recording(*args, **kwargs):
+        scored = nearest(*args, **kwargs)
+        ranked.append([row for _, row in scored])
+        return scored
+
+    reader._nearest_by_index = recording
     for refs, expected in [
         (("ref:a",), {"scalar"}),
         (("ref:c",), {"array"}),
@@ -506,6 +521,8 @@ def test_source_ref_filters_accept_legacy_scalars(shared_graph, fact_query) -> N
             )
         )
         assert {row.claim_key for row in rows} == expected
+        if fact_query:
+            assert {row.claim_key for row in ranked.pop()} == expected
         if "scalar" in expected:
             assert next(
                 row for row in rows if row.claim_key == "scalar"
@@ -628,3 +645,156 @@ def test_environment_claims_survive_normalization_storage_and_reassertion(
         "claim:prod",
         "claim:staging",
     }
+
+
+def test_vector_search_finds_a_pot_ranked_below_other_pots(shared_graph) -> None:
+    """The index ranks every pot together; another pot's closer claims must
+    not hide this pot's matches or cut its page short."""
+    settings = _Settings()
+    writer = FalkorDBGraphWriter(settings, graph=shared_graph, embedder=_FakeEmbedder())
+    assert asyncio.run(writer.ensure_indexes()) is True
+    for gid, count, vector in [
+        ("noise", 60, [1.0, 0.0, 0.0]),
+        ("mine", 12, [0.8, 0.6, 0.0]),
+    ]:
+        for i in range(count):
+            shared_graph.query(
+                "CREATE (a:Entity {group_id: $gid, entity_key: $key})"
+                "-[r:RELATES_TO {group_id: $gid, name: 'DEPENDS_ON',"
+                " subject_key: $key, object_key: 'service:auth', claim_key: $key,"
+                " fact: 'login auth'}]->"
+                "(b:Entity {group_id: $gid, entity_key: 'service:auth'}) "
+                "SET r.fact_embedding = vecf32($vector)",
+                params={"gid": gid, "key": f"service:{gid}{i}", "vector": vector},
+            )
+    reader = FalkorDBClaimQueryStore(
+        settings, graph=shared_graph, embedder=_FakeEmbedder()
+    )
+
+    def no_fallback(*_args):
+        raise AssertionError("vector query unexpectedly fell back to lexical")
+
+    reader._find_claims_lexical = no_fallback
+
+    page = reader.find_claims(
+        ClaimQueryFilter(pot_id="mine", fact_query="login auth", limit=2)
+    )
+    everything = reader.find_claims(
+        ClaimQueryFilter(pot_id="mine", fact_query="login auth")
+    )
+
+    assert len(page) == 2
+    assert len(everything) == 12
+    assert {row.pot_id for row in page + everything} == {"mine"}
+    assert page[0].properties["semantic_similarity"] == pytest.approx(0.8, abs=1e-6)
+
+
+def test_neighborhood_keeps_only_current_claims_and_whole_edges(shared_graph) -> None:
+    from potpie_context_engine.adapters.outbound.graph.falkordb_inspection import (
+        FalkorDBInspection,
+    )
+
+    for src, tgt, extra in [
+        ("hub", "n1", {}),
+        ("hub", "n2", {}),
+        ("hub", "later", {"valid_at": "2999-01-01T00:00:00+00:00"}),
+        ("hub", "ended", {"valid_until": "2000-01-01T00:00:00+00:00"}),
+        ("n1", "c1", {}),
+        ("c1", "c2", {}),
+        ("c2", "c3", {}),
+        ("c3", "c4", {}),
+    ]:
+        shared_graph.query(
+            "MERGE (a:Entity {group_id: 'p', entity_key: $src}) "
+            "MERGE (b:Entity {group_id: 'p', entity_key: $tgt}) "
+            "CREATE (a)-[r:RELATES_TO {group_id: 'p', name: 'LINKS',"
+            " subject_key: $src, object_key: $tgt, claim_key: $src + '>' + $tgt}]->(b) "
+            "SET r += $extra",
+            params={"src": src, "tgt": tgt, "extra": extra},
+        )
+    inspection = FalkorDBInspection(settings=_Settings(), graph=shared_graph)
+
+    def walk(**kwargs):
+        sl = inspection.neighborhood(pot_id="p", entity_key="hub", **kwargs)
+        edges = {(e.from_key, e.to_key) for e in sl.edges}
+        nodes = {n.key for n in sl.nodes}
+        assert {key for edge in edges for key in edge} <= nodes
+        return edges, nodes, sl.truncated
+
+    # Claims not yet valid, or no longer valid, are not current structure.
+    assert walk(depth=1) == ({("hub", "n1"), ("hub", "n2")}, {"hub", "n1", "n2"}, False)
+    # A capped walk keeps each kept edge's far end.
+    assert walk(depth=1, limit=1) == ({("hub", "n1")}, {"hub", "n1"}, True)
+    # Four hops is the cap; the chain goes one further.
+    assert walk(depth=4)[2] is False
+    edges, nodes, truncated = walk(depth=9)
+    assert truncated is True
+    assert "c4" not in nodes and ("c2", "c3") in edges
+    # A chain that ends at the depth cap is complete.
+    chain = inspection.neighborhood(
+        pot_id="p", entity_key="n1", depth=9, direction="out"
+    )
+    assert len(chain.edges) == 4 and chain.truncated is False
+
+
+def test_slice_limit_counts_only_current_edges(shared_graph) -> None:
+    from potpie_context_engine.adapters.outbound.graph.falkordb_inspection import (
+        FalkorDBInspection,
+    )
+
+    for tgt, extra in [
+        ("b", {"valid_until": "2000-01-01T00:00:00+00:00"}),
+        ("c", {"valid_at": "2999-01-01T00:00:00+00:00"}),
+        ("d", {}),
+    ]:
+        shared_graph.query(
+            "MERGE (a:Entity {group_id: 'q', entity_key: 'a'}) "
+            "MERGE (b:Entity {group_id: 'q', entity_key: $tgt}) "
+            "CREATE (a)-[r:RELATES_TO {group_id: 'q', name: 'LINKS',"
+            " subject_key: 'a', object_key: $tgt, claim_key: $tgt}]->(b) "
+            "SET r += $extra",
+            params={"tgt": tgt, "extra": extra},
+        )
+    inspection = FalkorDBInspection(settings=_Settings(), graph=shared_graph)
+
+    sl = inspection.slice(pot_id="q", filter_=ClaimQueryFilter(pot_id="q", limit=1))
+
+    assert [(e.from_key, e.to_key) for e in sl.edges] == [("a", "d")]
+    assert sl.truncated is False
+
+
+def test_filtered_slice_keeps_only_edges_with_both_ends_shown(shared_graph) -> None:
+    from potpie_context_engine.adapters.outbound.graph.falkordb_inspection import (
+        FalkorDBInspection,
+    )
+
+    settings = _Settings()
+    for src, tgt in [("a", "gone"), ("a", "b")]:
+        shared_graph.query(
+            "MERGE (a:Entity {group_id: 'r', entity_key: $src}) "
+            "MERGE (b:Entity {group_id: 'r', entity_key: $tgt}) "
+            "CREATE (a)-[:RELATES_TO {group_id: 'r', name: 'LINKS', environment: 'prod',"
+            " subject_key: $src, object_key: $tgt, claim_key: $tgt}]->(b)",
+            params={"src": src, "tgt": tgt},
+        )
+    shared_graph.query(
+        "MATCH (e:Entity {group_id: 'r', entity_key: 'gone'}) SET e.retired = true"
+    )
+    inspection = FalkorDBInspection(
+        settings=settings,
+        graph=shared_graph,
+        claim_query=FalkorDBClaimQueryStore(settings, graph=shared_graph),
+    )
+
+    def shown(**kwargs):
+        sl = inspection.slice(
+            pot_id="r",
+            filter_=ClaimQueryFilter(pot_id="r", environment_in=("prod",), **kwargs),
+        )
+        edges = {(e.from_key, e.to_key) for e in sl.edges}
+        assert {k for edge in edges for k in edge} <= {n.key for n in sl.nodes}
+        return edges
+
+    # A retired end hides its claim, unless the caller asks for retired ones.
+    assert shown() == {("a", "b")}
+    assert shown(include_retired=True) == {("a", "b"), ("a", "gone")}

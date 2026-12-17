@@ -187,17 +187,27 @@ _TYPES = {
 }
 
 
+# Field names of each journal dataclass, read once per type.
+_FIELD_NAMES: dict[type, tuple[str, ...]] = {}
+
+
 def encode_journal(value: Any) -> Any:
     """Canonical tagged values, including dictionaries with reserved-looking keys."""
+    kind = type(value)
+    # Most values in a receipt are plain scalars; answer those before the
+    # dataclass and abstract-class checks below.
+    if kind is str or kind is int or kind is bool or value is None:
+        return value
     if is_dataclass(value) and not isinstance(value, type):
-        name = type(value).__name__
-        if _TYPES.get(name) is not type(value):
+        name = kind.__name__
+        if _TYPES.get(name) is not kind:
             raise JournalError(f"unsupported journal type: {name}")
+        names = _FIELD_NAMES.get(kind)
+        if names is None:
+            names = _FIELD_NAMES[kind] = tuple(f.name for f in fields(value))
         return {
             "type": name,
-            "value": {
-                f.name: encode_journal(getattr(value, f.name)) for f in fields(value)
-            },
+            "value": {n: encode_journal(getattr(value, n)) for n in names},
         }
     if isinstance(value, datetime):
         if value.tzinfo is None:

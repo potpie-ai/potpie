@@ -1,16 +1,12 @@
-"""Shared fixtures for the live end-to-end integration tests.
+"""Shared fixtures for the end-to-end integration tests.
 
-These fixtures are **opt-in** — only the e2e tests that request them are
-affected, so the existing (Neo4j-free) integration tests are untouched.
-
-Environment is loaded from the repo-root ``.env`` (Neo4j vars only) without
-overriding anything already set in the real environment. If Neo4j is not
-reachable the dependent tests skip rather than fail.
+These fixtures are **opt-in**; only the e2e tests that request them use them.
+The ingestion server runs on FalkorDB in embedded Lite mode, so the only live service is the Postgres instance behind
+``pg_test_db``, which skips when it is missing.
 """
 
 from __future__ import annotations
 
-import asyncio
 import os
 import socket
 import uuid
@@ -18,10 +14,6 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
-
-# Only these keys are pulled from .env — we deliberately do NOT load DB / LLM
-# vars so the e2e suite stays deterministic (NullQueryAgent, NoOp telemetry).
-_NEO4J_KEYS = ("NEO4J_URI", "NEO4J_USERNAME", "NEO4J_PASSWORD")
 
 
 def _find_dotenv() -> Path | None:
@@ -46,38 +38,20 @@ def _parse_dotenv(path: Path) -> dict[str, str]:
     return out
 
 
-def _bolt_reachable(uri: str) -> bool:
-    parsed = urlparse(uri)
-    host = parsed.hostname or "127.0.0.1"
-    port = parsed.port or 7687
-    try:
-        with socket.create_connection((host, port), timeout=2):
-            return True
-    except OSError:
-        return False
-
-
 @pytest.fixture()
-def live_env(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
-    """Set Neo4j env from real env or repo .env; skip if missing/unreachable."""
-    dotenv = _parse_dotenv(_find_dotenv()) if _find_dotenv() else {}
-    resolved: dict[str, str] = {}
-    for key in _NEO4J_KEYS:
-        value = os.environ.get(key) or dotenv.get(key)
-        if value:
-            monkeypatch.setenv(key, value)
-            resolved[key] = value
+def settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    pytest.importorskip("redislite.falkordb_client")
+    for name in (
+        "CONTEXT_ENGINE_FALKORDB_URL",
+        "FALKORDB_URL",
+        "CONTEXT_ENGINE_FALKORDB_MODE",
+        "FALKORDB_MODE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GRAPH_DB_BACKEND", "falkordb")
     monkeypatch.setenv("CONTEXT_GRAPH_ENABLED", "1")
-
-    if not all(resolved.get(k) for k in _NEO4J_KEYS):
-        pytest.skip("Neo4j env (NEO4J_URI/USERNAME/PASSWORD) not configured")
-    if not _bolt_reachable(resolved["NEO4J_URI"]):
-        pytest.skip(f"Neo4j not reachable at {resolved['NEO4J_URI']}")
-    return resolved
-
-
-@pytest.fixture()
-def settings(live_env):
+    monkeypatch.setenv("CONTEXT_ENGINE_EMBEDDER", "none")
+    monkeypatch.setenv("CONTEXT_ENGINE_FALKORDB_LITE_PATH", str(tmp_path / "graph.db"))
     from potpie_context_engine.adapters.outbound.settings_env import (
         EnvContextEngineSettings,
     )
@@ -98,10 +72,9 @@ def repo_name() -> str:
 
 @pytest.fixture()
 def container(settings, pot_id, repo_name):
-    """A fully-wired container backed by live Neo4j, no LLM / DB / Redis.
+    """A fully-wired container on FalkorDB Lite, no LLM / DB / Redis.
 
     The pot resolves to a single GitHub repo via ``ExplicitPotResolution``.
-    The pot's graph partition is reset on teardown.
     """
     from potpie_context_engine.bootstrap.ingestion_server import build_ingestion_server
     from potpie_context_engine.bootstrap.http_projects import ExplicitPotResolution
@@ -111,10 +84,11 @@ def container(settings, pot_id, repo_name):
         pots=ExplicitPotResolution({pot_id: repo_name}),
     )
     yield c
-    try:
-        asyncio.run(c.backend.writer.reset_pot(pot_id))
-    except Exception:
-        pass
+    from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
+        shutdown_embedded_servers,
+    )
+
+    shutdown_embedded_servers()
 
 
 # ---------------------------------------------------------------------------
@@ -150,7 +124,7 @@ def _pg_url_with_available_driver(url: str) -> str:
     is present so the DB fixture runs on either driver instead of erroring at
     ``create_engine``.
     """
-    from urllib.parse import urlparse, urlunparse
+    from urllib.parse import urlunparse
 
     parsed = urlparse(url)
     if parsed.scheme in ("postgresql", "postgres"):
@@ -181,7 +155,7 @@ def pg_test_db():
     database so tests never touch the app database. Schema is built from the
     context-engine ORM ``Base``; the database is dropped on teardown.
     """
-    from urllib.parse import urlparse, urlunparse
+    from urllib.parse import urlunparse
 
     from sqlalchemy import create_engine, text
     from sqlalchemy.orm import sessionmaker
@@ -229,83 +203,6 @@ def pg_test_db():
     admin.dispose()
 
 
-# ---------------------------------------------------------------------------
-# Real LLM
-# ---------------------------------------------------------------------------
-
-_LLM_KEYS = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY")
-_LLM_MODEL_VARS = (
-    # The read-side query-agent + answer-synthesis surfaces were removed when
-    # the engine collapsed onto one evidence-envelope read contract; only the
-    # reconciliation (ingestion) LLM surface remains.
-    "CONTEXT_ENGINE_RECONCILIATION_MODEL",
-)
-
-
-@pytest.fixture()
-def llm_env(monkeypatch: pytest.MonkeyPatch) -> str:
-    """Load LLM keys + select the reconciliation (ingestion) model.
-
-    Skips if no API key is configured. The read path is deterministic (one
-    evidence-envelope contract, no LLM synthesis), so the only LLM surface left
-    is reconciliation during ingestion.
-    """
-    have_key = False
-    for key in _LLM_KEYS:
-        value = _env_or_dotenv(key)
-        if value:
-            monkeypatch.setenv(key, value)
-            have_key = True
-    if not have_key:
-        pytest.skip("No LLM API key configured")
-
-    model = (
-        _env_or_dotenv("CONTEXT_ENGINE_RECONCILIATION_MODEL")
-        or "openai-responses:gpt-5.4-mini"
-    )
-    for var in _LLM_MODEL_VARS:
-        monkeypatch.setenv(var, model)
-    # Bound LLM time so a slow/hung run can't stall the suite.
-    monkeypatch.setenv("CONTEXT_ENGINE_AGENT_RUN_TIMEOUT_SECS", "180")
-    monkeypatch.setenv("CONTEXT_ENGINE_QUERY_AGENT_TIMEOUT_SECS", "90")
-    return model
-
-
-@pytest.fixture()
-def pipeline_container(
-    monkeypatch: pytest.MonkeyPatch, settings, llm_env, pg_test_db, pot_id, repo_name
-):
-    """Container with a real reconciliation agent + real Postgres + Neo4j.
-
-    ``build_ingestion_server`` attaches the context graph + read tools to the agent
-    and wires the real query agent / answer synthesizer from the LLM env. The
-    Celery job queue is replaced with a NoOp so batches are driven in-process.
-    """
-    monkeypatch.setenv("DATABASE_URL", pg_test_db.url)
-
-    from potpie_context_engine.bootstrap.ingestion_server import build_ingestion_server
-    from potpie_context_engine.bootstrap.http_projects import ExplicitPotResolution
-    from potpie_context_engine.domain.ports.context_graph_job_queue import (
-        NoOpContextGraphJobQueue,
-    )
-    from potpie_context_engine.adapters.outbound.reconciliation.pydantic_deep_agent import (
-        PydanticDeepReconciliationAgent,
-    )
-
-    agent = PydanticDeepReconciliationAgent()  # model resolved from llm_env
-    c = build_ingestion_server(
-        settings=settings,
-        pots=ExplicitPotResolution({pot_id: repo_name}),
-        reconciliation_agent=agent,
-        jobs=NoOpContextGraphJobQueue(),
-    )
-    yield c
-    try:
-        asyncio.run(c.backend.writer.reset_pot(pot_id))
-    except Exception:
-        pass
-
-
 @pytest.fixture()
 def db_container(settings, pg_test_db, pot_id, repo_name):
     """Container with a real (constructed-but-not-invoked) agent + real Postgres.
@@ -330,7 +227,8 @@ def db_container(settings, pg_test_db, pot_id, repo_name):
         jobs=NoOpContextGraphJobQueue(),
     )
     yield c
-    try:
-        asyncio.run(c.backend.writer.reset_pot(pot_id))
-    except Exception:
-        pass
+    from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
+        shutdown_embedded_servers,
+    )
+
+    shutdown_embedded_servers()

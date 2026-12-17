@@ -37,6 +37,10 @@ class ResolveRequest(EngineRequest):
     include_invalidated: bool = False
     freshness_preference: str = "balanced"
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    code: bool | None = None
+    """Search code too (``True``), never (``False``), or as configured (``None``)."""
+    code_roots: tuple[str, ...] = ()
+    """Candidate checkouts; the host keeps only ones registered to the pot."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +57,8 @@ class SearchRequest(EngineRequest):
     profile: bool = False
     profile_plan: int | None = None
     """One-based retrieval statement to diagnose. Implies profile."""
+    code: bool | None = None
+    code_roots: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -406,7 +412,7 @@ class NudgeRequest(EngineRequest):
 
 # --- document resources -----------------------------------------------------
 # Document payloads (the bytes the graph only points at) and the retrieval
-# index over them. See "Resource store" in ``docs/context-graph/architecture.md``.
+# index over them.
 
 
 @dataclass(frozen=True, slots=True)

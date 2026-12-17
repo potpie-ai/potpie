@@ -602,8 +602,7 @@ ENTITY_TYPES: dict[str, EntityTypeSpec] = {
     ),
     # --- Ingested reference material ----------------------------------------
     # A document is split in half: its structure lives here, its payload bytes
-    # live in the resource store as chunk files (see "Resource store" in
-    # ``docs/context-graph/architecture.md``). Sections are the searchable grain —
+    # live in the resource store as chunk files. Sections are the searchable grain —
     # each carries an agent-authored summary that becomes an ordinary claim, so
     # the existing embedding path is the index and no chunk ever enters a node.
     "Document": _e(
@@ -1705,6 +1704,10 @@ STRUCTURAL_INCLUDES: frozenset[str] = frozenset(
         # derived. ``docs`` stays the record-backed family for what an agent
         # wrote *about* a document.
         "resources",
+        # Source code from the pot's local checkouts, served by a code index
+        # rather than the claim store. Off in default reads: the host adds it
+        # when the request, the pot or the global ``search.code`` setting asks.
+        "code",
     }
 )
 

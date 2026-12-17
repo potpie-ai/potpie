@@ -249,7 +249,19 @@ class LocalCliAuthorizer:
         context: ContextIdentity,
     ):
         if operation != EngineOperation.RESET_CONTEXT:
-            archived = await asyncio.to_thread(self._archived_pot, context.value)
+            try:
+                archived = await asyncio.to_thread(self._archived_pot, context.value)
+            except Exception as exc:  # noqa: BLE001 - any catalog failure refuses.
+                # Without the catalog the pot may be archived; admitting the
+                # operation would let a retired pot take writes.
+                return Failure(
+                    AuthorizationError(
+                        code="pot_catalog_unreadable",
+                        message=f"Could not read the pot catalog: {exc}",
+                        # Refused before running, so a retry after repair is safe.
+                        retry_posture="safe",
+                    )
+                )
             if archived is not None:
                 return Failure(
                     AuthorizationError(
@@ -272,10 +284,7 @@ class LocalCliAuthorizer:
         pots = getattr(self._services, "pots", None)
         if pots is None:
             return None
-        try:
-            rows = pots.list_pots()
-        except Exception:  # noqa: BLE001 - selection just read the same catalog.
-            return None
+        rows = pots.list_pots()
         return next(
             (pot for pot in rows if pot.pot_id == pot_id and is_archived(pot)),
             None,
@@ -332,6 +341,8 @@ class ServiceEngineOperations:
                     include_invalidated=request.include_invalidated,
                     freshness_preference=request.freshness_preference,
                     metadata=request.metadata,
+                    code=request.code,
+                    code_roots=tuple(request.code_roots),
                 )
             )
         )
@@ -353,6 +364,8 @@ class ServiceEngineOperations:
                     metadata=request.metadata,
                     profile=request.profile,
                     profile_plan=request.profile_plan,
+                    code=request.code,
+                    code_roots=tuple(request.code_roots),
                 )
             )
         )
@@ -419,7 +432,9 @@ class ServiceEngineOperations:
             lambda: self._services.graph.read(
                 GraphReadRequest(
                     pot_id=context.value,
-                    subgraph=_required_value(request.subgraph, "subgraph"),
+                    # The service resolves the subgraph from a qualified view
+                    # (``knowledge.document_context``) and rejects a conflict.
+                    subgraph=request.subgraph or "",
                     view=_required_value(request.view, "view"),
                     query=request.query,
                     scope=request.scope,
@@ -447,7 +462,9 @@ class ServiceEngineOperations:
             lambda: self._services.graph.search_entities(
                 GraphEntitySearchRequest(
                     pot_id=context.value,
-                    query=_required_value(request.query, "query"),
+                    # An empty query is a filter-only search, as in the
+                    # service; the CLI requires one before it gets here.
+                    query=request.query or "",
                     type=request.type,
                     predicate=request.predicate,
                     subgraph=request.subgraph,

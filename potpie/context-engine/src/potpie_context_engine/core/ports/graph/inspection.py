@@ -13,6 +13,13 @@ from typing import Any, Iterable, Mapping, Protocol
 
 from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter
 
+# Bounds every backend holds an inspection to, so a runaway pot can never
+# exhaust the explorer or the daemon. A slice cut short says so in
+# ``GraphSlice.truncated``.
+MAX_INSPECTION_NODES = 2000
+MAX_INSPECTION_EDGES = 4000
+MAX_INSPECTION_DEPTH = 4
+
 
 @dataclass(frozen=True, slots=True)
 class GraphNode:
@@ -43,23 +50,17 @@ class GraphSlice:
     truncated: bool = False
 
 
-def neighborhood_edge_order(edge: GraphEdge) -> tuple[Any, ...]:
-    """Order of edges within one neighborhood hop, before the edge limit cuts.
+def sorts_last(predicate: str, from_key: str, to_key: str) -> bool:
+    """Whether a neighborhood walk reads this edge after the others of its hop.
 
     Document sections and generated ``MENTIONS`` links go last so domain edges
-    survive truncation; the rest is a stable key order, so a smaller limit
-    always keeps a prefix of what a larger one returns.
+    survive the edge limit.
     """
-    props = edge.properties or {}
-    last = (
-        str(edge.predicate).upper() == "MENTIONS"
-        or edge.from_key.startswith("docsection:")
-        or edge.to_key.startswith("docsection:")
+    return (
+        str(predicate).upper() == "MENTIONS"
+        or from_key.startswith("docsection:")
+        or to_key.startswith("docsection:")
     )
-    identity = str(
-        props.get("record_id") or props.get("uuid") or props.get("claim_key") or ""
-    )
-    return (last, edge.from_key, edge.to_key, str(edge.predicate), identity)
 
 
 class GraphInspectionPort(Protocol):
@@ -106,9 +107,12 @@ class GraphInspectionPort(Protocol):
 
 
 __all__ = [
+    "MAX_INSPECTION_DEPTH",
+    "MAX_INSPECTION_EDGES",
+    "MAX_INSPECTION_NODES",
     "GraphEdge",
     "GraphInspectionPort",
     "GraphNode",
     "GraphSlice",
-    "neighborhood_edge_order",
+    "sorts_last",
 ]

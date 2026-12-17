@@ -334,10 +334,11 @@ def _read_legacy(path: Path) -> list[GraphMutationPlanRecord]:
         raise MutationPersistenceError(f"graph plan store unreadable: {path}") from exc
     try:
         data = strict_json_load(StringIO(raw))
+        # Releases up to 2.0.1 wrote schema 1 without naming it.
         if (
             not isinstance(data, dict)
-            or type(data.get("schema_version")) is not int
-            or data.get("schema_version") != 1
+            or type(data.get("schema_version", 1)) is not int
+            or data.get("schema_version", 1) != 1
         ):
             raise ValueError("unsupported graph plan store schema")
         if not isinstance(data.get("plans"), dict):

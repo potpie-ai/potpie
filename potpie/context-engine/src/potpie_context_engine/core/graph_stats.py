@@ -1,7 +1,7 @@
 """``graph stats`` reports: one full claim scan, one cohort selector.
 
 Every report reads the pot through :func:`scan_claims`, so their numbers agree:
-one ``find_claims`` read (served by every backend, Neo4j included), the head
+one ``find_claims`` read (served by every backend), the head
 revision read before and after it, and honest ``scanned``/``total``/``complete``
 counts. Claims carry no revision, so a report describes the head revision and
 refuses any other instead of answering a past revision with current data.
