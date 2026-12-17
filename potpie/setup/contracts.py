@@ -46,8 +46,15 @@ class SetupOrchestrator(Protocol):
         skip reason), unexecuted. Carries no ``StepResult``s."""
         ...
 
-    def run(self, plan: SetupPlan) -> SetupReport:
-        """Execute each step in dependency order; never crash on a soft gap."""
+    def run(self, plan: SetupPlan, *, defer_embeddings: bool = False) -> SetupReport:
+        """Execute each step in dependency order; never crash on a soft gap.
+
+        ``defer_embeddings`` leaves the embedding-model step out, so the caller
+        can run it with ``prepare_embeddings`` in the background."""
+        ...
+
+    def prepare_embeddings(self, plan: SetupPlan) -> StepResult:
+        """Run only the soft embedding-model step."""
         ...
 
 
