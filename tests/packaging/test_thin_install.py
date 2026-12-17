@@ -2,8 +2,8 @@
 
 A bare ``pip install potpie`` gets the CLI, the daemon and the local FalkorDB
 backend. Embeddings (fastembed, and through it ONNX Runtime), ingestion
-clients, telemetry, the graph explorer and the CLI logo are extras. Every CI job and the dev venv
-install all extras, so a regression in the base set is invisible everywhere
+clients, telemetry and the graph explorer are extras. Every CI job and the dev
+venv install all extras, so a regression in the base set is invisible everywhere
 else until it reaches a user's first run. PyTorch is reachable from no install:
 the CPU embeddings extra once pulled 3 GB of CUDA wheels on Linux. These tests read the declared metadata and the lockfile, which is what
 an installer resolves from.
@@ -123,6 +123,8 @@ def test_the_explorer_server_comes_only_with_the_ui_extra() -> None:
     assert server <= ui
     # uvicorn[standard]'s extras: the daemon runs uvicorn on its own loop.
     assert ui & {"uvloop", "httptools", "watchfiles", "websockets"} == set()
+    # Setup no longer plays the logo animation, the one thing that drew on Pillow.
+    assert "pillow" not in ui
 
 
 @pytest.mark.parametrize("extras", [("embeddings",), ("all",)], ids=",".join)

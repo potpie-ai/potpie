@@ -2284,7 +2284,6 @@ dependencies = [
 all = [
     { name = "fastapi" },
     { name = "keyring" },
-    { name = "pillow" },
     { name = "potpie-context-engine", extra = ["all"], marker = "(extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-all') or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-embeddings') or (extra == 'extra-21-potpie-context-engine-all' and extra != 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-all') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-embeddings') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra != 'extra-6-potpie-embeddings-gpu') or (extra != 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all') or (extra != 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings') or (extra != 'extra-21-potpie-context-engine-embeddings-gpu' and extra != 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
     { name = "potpie-context-engine", extra = ["embeddings"], marker = "(extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-all') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-embeddings') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra != 'extra-6-potpie-embeddings-gpu') or (extra != 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra != 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (extra != 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra != 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
     { name = "potpie-context-engine", extra = ["github", "http", "local", "observability", "reconciliation-agent"], marker = "extra == 'extra-6-potpie-all' or extra == 'extra-6-potpie-embeddings' or extra != 'extra-6-potpie-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
@@ -2321,7 +2320,6 @@ telemetry = [
 ]
 ui = [
     { name = "fastapi" },
-    { name = "pillow" },
     { name = "starlette" },
     { name = "uvicorn" },
 ]
@@ -2347,7 +2345,6 @@ requires-dist = [
     { name = "fastapi", marker = "extra == 'ui'", specifier = ">=0.115.0" },
     { name = "httpx", specifier = ">=0.28.0" },
     { name = "keyring", marker = "extra == 'auth'", specifier = ">=25.0.0" },
-    { name = "pillow", marker = "extra == 'ui'", specifier = ">=12.3.0" },
     { name = "potpie", extras = ["daemon", "local", "auth", "embeddings", "ingest", "telemetry", "ui"], marker = "extra == 'all'" },
     { name = "potpie-context-engine", extras = ["all"], marker = "extra == 'all'", editable = "potpie/context-engine" },
     { name = "potpie-context-engine", extras = ["embeddings"], marker = "extra == 'embeddings'", editable = "potpie/context-engine" },

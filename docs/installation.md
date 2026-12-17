@@ -49,7 +49,7 @@ The base install includes the CLI, the daemon, the embedded graph database, embe
 | `embeddings-gpu` | The same model on an NVIDIA GPU, on Linux or Windows x64, with CUDA 13 and cuDNN 9 included. About 1.5 GB, and it needs NVIDIA driver 580 or newer. Install it instead of `embeddings`, never on top of it. |
 | `ingest` | The GitHub client library and the reconciliation agent dependencies. |
 | `telemetry` | Sentry error reporting and OpenTelemetry export. |
-| `ui` | The [graph explorer](/products/potpie/guides/graph-explorer/) that `potpie ui` opens, and Pillow, which renders the animated logo in the setup wizard. Up to 8 MB, most of it Pillow. |
+| `ui` | The [graph explorer](/products/potpie/guides/graph-explorer/) that `potpie ui` opens. About 1 MB. |
 | `all` | Every extra in this table except `embeddings-gpu`, plus the Postgres backend and the observability packages of the context engine. |
 
 The `local` extra adds nothing to a standard install, because the base install already includes its packages. The `daemon` extra adds the context engine's own HTTP service, which the local daemon does not need. The `auth` extra installs `keyring`, which only the end-to-end auth tests use.
