@@ -1138,6 +1138,12 @@ def _build_context_status_report(
     nudge = get_skill_service(shell).nudge(agent=harness) if harness else None
     backend_ready = bool(data_plane.backend_ready)
     quality = quality_block(dict(data_plane.quality), summary=quality_summary)
+    try:
+        daemon_up = bool(get_daemon_service(shell).status().get("up"))
+    except OSError:
+        # The engine already answered; an unreadable local daemon lock file
+        # should mark the daemon down, not drop the whole report.
+        daemon_up = False
     next_action = status_next_action(
         has_pot=pot is not None,
         backend_ready=backend_ready,
@@ -1146,7 +1152,7 @@ def _build_context_status_report(
     return StatusReport(
         pot_id=pot_id,
         profile="managed" if origin == "managed" else shell.profile,
-        daemon_up=bool(get_daemon_service(shell).status().get("up")),
+        daemon_up=daemon_up,
         active_pot=pot.name if pot else None,
         backend_ready=backend_ready,
         data_plane={

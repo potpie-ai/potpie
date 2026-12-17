@@ -442,6 +442,25 @@ def test_status_names_the_pot_it_reports_on_not_the_active_one(
     assert json.loads(result.stdout)["active_pot"] == "shop"
 
 
+def test_status_reports_daemon_down_when_its_lock_file_is_unreadable() -> None:
+    report = StatusReport(
+        pot_id="pot-shop",
+        profile="local",
+        daemon_up=True,
+        active_pot="shop",
+        backend_ready=True,
+    )
+    mock_host = MagicMock()
+    _configure_status_host(mock_host, report)
+    mock_host.daemon.status.side_effect = PermissionError("start lock")
+    _common.set_runtime(mock_host)
+
+    result = runner.invoke(cli_main.app, ["--json", "status"])
+
+    assert result.exit_code == 0, result.stdout
+    assert json.loads(result.stdout)["daemon_up"] is False
+
+
 def test_status_host_json_output(monkeypatch: pytest.MonkeyPatch) -> None:
     report = StatusReport(
         pot_id="foo-pot",
