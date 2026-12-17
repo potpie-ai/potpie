@@ -134,6 +134,9 @@ class Daemon:
     home: Path = field(default_factory=default_home)
     in_process: bool = True
     startup_timeout_s: float = 60.0
+    # FalkorDB Lite's embedded server shutdown (especially 2.0.1's redislite
+    # atexit handler) can take slightly over 10 s to flush and exit.
+    stop_timeout_s: float = 30.0
     _controller: DaemonController | None = field(default=None, init=False, repr=False)
     _runner: asyncio.Runner | None = field(default=None, init=False, repr=False)
     _pending_endpoint: RuntimeEndpoint | None = field(
@@ -517,7 +520,13 @@ class Daemon:
             yield
             return
         lock = RuntimeOwnershipLock((self.home / START_LOCK_FILENAME).resolve())
-        deadline = time.monotonic() + self.startup_timeout_s + _START_LOCK_MARGIN_S
+        # An owned child can wait stop_timeout_s twice (typed shutdown, then SIGTERM).
+        deadline = (
+            time.monotonic()
+            + self.startup_timeout_s
+            + 2 * self.stop_timeout_s
+            + _START_LOCK_MARGIN_S
+        )
         while isinstance(lock.acquire(), Failure):
             if time.monotonic() >= deadline:
                 raise DaemonStartError(
@@ -535,7 +544,7 @@ class Daemon:
         return DaemonController(
             boot_factory=lambda: self._boot_spec(backend=backend),
             readiness_timeout_s=self.startup_timeout_s,
-            stop_timeout_s=10.0,
+            stop_timeout_s=self.stop_timeout_s,
             log_paths=self._log_paths(),
         )
 
