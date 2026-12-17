@@ -7,7 +7,8 @@ For every final release since 2.0.0, in a fresh home:
    committed, as a user mid-task would;
 3. stop that release's daemon and start the new one, which upgrades the home,
    or, with ``--old-daemon-running``, leave it running for the new release's
-   first command to replace, as an in-place upgrade does;
+   first command to replace (or keep until ``daemon restart`` when compatible
+   or the same release), as an in-place upgrade does;
 4. check the new release reads the old learning, writes a new one, and stamps
    the home with its format. The plan is not committed: a plan an older release
    proposed may be refused, and proposing it again is the expected recovery.
@@ -28,6 +29,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -45,6 +47,22 @@ TIMEOUT_S = 300
 def _version(text: str) -> tuple[int, ...] | None:
     parts = text.split(".")
     return tuple(map(int, parts)) if all(p.isdigit() for p in parts) else None
+
+
+def _installed_version(python: Path) -> tuple[int, ...] | None:
+    done = subprocess.run(
+        [
+            str(python),
+            "-c",
+            "from importlib.metadata import version; print(version('potpie'))",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    match = re.match(r"\d+(?:\.\d+)*", done.stdout.strip())
+    return tuple(map(int, match.group().split("."))) if match else None
 
 
 def published_releases() -> dict[str, str]:
@@ -102,9 +120,13 @@ class Upgrade:
         backend: str | None,
         *,
         old_daemon_running: bool = False,
+        old_version: tuple[int, ...] | None = None,
+        new_version: tuple[int, ...] | None = None,
     ) -> None:
         self.label = label
         self.old_daemon_running = old_daemon_running
+        self.old_version = old_version
+        self.new_version = new_version
         root = work / "homes" / (label + ("-running" if old_daemon_running else ""))
         shutil.rmtree(root, ignore_errors=True)
         self.repo = root / "repo"
@@ -270,9 +292,11 @@ def upgrade(old: Path, new: Path, case: Upgrade) -> list[str]:
 def replace_running_daemon(old: Path, new: Path, case: Upgrade) -> None:
     """The new release's first command meets the old release's daemon.
 
-    It replaces a daemon it can stop. One from 2.0.0 it cannot stop: it must
-    say so, name the process, and leave that daemon's records alone, and
-    after the person ends that process the next command must work.
+    It replaces an incompatible older daemon automatically. One from 2.0.0 it
+    cannot stop: it must say so, name the process, and leave that daemon's
+    records alone, and after the person ends that process the next command must
+    work. A compatible daemon, or an incompatible one from the same or newer
+    release, is left alone until ``potpie daemon restart`` replaces it.
     """
     old_pid = _recorded_pid(case.home)
     # Without a live old daemon, a fresh one would read as a replacement.
@@ -309,12 +333,48 @@ def replace_running_daemon(old: Path, new: Path, case: Upgrade) -> None:
         _end_process(old_pid)
         case.run(new, "new: command after ending it", "search", "Upgrade marker")
     elif first.returncode:
-        case.failures.append(f"new: first command exited {first.returncode}")
-        print("    " + (first.stdout + first.stderr).strip()[-1500:], flush=True)
+        said = " ".join((first.stdout + first.stderr).split())
+        same_or_newer = (
+            case.old_version is not None
+            and case.new_version is not None
+            and case.old_version >= case.new_version
+        )
+        if same_or_newer:
+            asked = (
+                "potpie daemon restart" in said
+                and str(old_pid) in said
+                and _recorded_pid(case.home) == old_pid
+                and _alive(old_pid)
+            )
+            case.check(
+                "new: asks to restart same-version daemon",
+                asked,
+                f"(exit {first.returncode}: {said[-300:]})",
+            )
+            if not asked:
+                return
+            case.run(new, "new: daemon restart", "daemon", "restart")
+        else:
+            case.failures.append(f"new: first command exited {first.returncode}")
+            print("    " + (first.stdout + first.stderr).strip()[-1500:], flush=True)
     status = case.json_of(
         case.run(new, "new: daemon status", "--json", "daemon", "status")
     )
     status = status.get("result", status)
+    if (
+        not case.label.startswith("2.0.0")
+        and first.returncode == 0
+        and bool(status.get("ready"))
+        and status.get("compatible") is True
+        and status.get("pid") == old_pid
+    ):
+        # A compatible daemon keeps serving until restarted (docs/installation.md).
+        case.check("new: compatible daemon kept", True)
+        case.run(new, "new: daemon restart", "daemon", "restart")
+        status = case.json_of(
+            case.run(new, "new: daemon status", "--json", "daemon", "status")
+        )
+        status = status.get("result", status)
     case.check(
         "new: old daemon replaced",
         bool(status.get("ready"))
@@ -480,20 +540,27 @@ def main() -> int:
     )
     args = parser.parse_args()
     new = args.new.parent / ("potpie.exe" if os.name == "nt" else "potpie")
+    new_version = _installed_version(args.new)
     releases = published_releases()
     versions = args.versions or list(releases)
     since = BACKEND_SINCE.get(args.backend or "falkordb", FIRST_RELEASE)
     failed: dict[str, list[str]] = {}
     ran = 0
     for version in versions:
-        if _version(version) < since:
+        old_version = _version(version)
+        if old_version is None or old_version < since:
             print(f"[{version}] skipped: no {args.backend} backend", flush=True)
             continue
         ran += 1
         old = install(version, releases[version], args.work / "venvs", args.backend)
         label = f"{version}-{args.backend or 'default'}"
         case = Upgrade(
-            label, args.work, args.backend, old_daemon_running=args.old_daemon_running
+            label,
+            args.work,
+            args.backend,
+            old_daemon_running=args.old_daemon_running,
+            old_version=old_version,
+            new_version=new_version,
         )
         failures = upgrade(old, new, case)
         if failures:
