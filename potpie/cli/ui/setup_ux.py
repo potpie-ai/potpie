@@ -518,7 +518,8 @@ def _skippable(exc: BaseException) -> bool:
     """Ctrl-C, end of input, or a login command's own cancel (exit 130)."""
     import typer
 
-    if isinstance(exc, (KeyboardInterrupt, EOFError, click.Abort)):
+    # typer.Abort is Typer's own class, not a click.Abort subclass.
+    if isinstance(exc, (KeyboardInterrupt, EOFError, click.Abort, typer.Abort)):
         return True
     return isinstance(exc, typer.Exit) and getattr(exc, "exit_code", None) == 130
 
@@ -685,8 +686,13 @@ def _maybe_prompt_github() -> None:
     started_ms = now_ms()
     capture_github_prompt_shown(default_answer=False)
     try:
+        from potpie.cli.ui.setup_wizard_ui import _setup_console_uses_stderr
+
+        # Same stream as the picker, so `potpie setup > log` still shows it.
         confirmed = typer.confirm(
-            "Connect GitHub to access private repos?", default=False
+            "Connect GitHub to access private repos?",
+            default=False,
+            err=_setup_console_uses_stderr(),
         )
         capture_github_prompt_outcome(
             "accepted" if confirmed else "declined",
@@ -782,15 +788,19 @@ class BackgroundEmbeddings:
                 progress.add_task("download", total=None)
                 self._thread.join()
         result = self.result
-        if not self._will_download or result is None or result.state == "done":
+        if result is None or result.state == "done":
             return
         from potpie.cli.ui.output import print_plain_line
 
-        print_plain_line(
-            "! Model download failed. Using built-in search.",
-            as_json=False,
-            markup=False,
-        )
+        if self._will_download:
+            message = "! Model download failed. Using built-in search."
+        elif result.state == "failed":
+            # An explicitly requested model that cannot load says how to fix
+            # it; the automatic fallback is "skipped" and stays quiet.
+            message = f"! Search model unavailable: {result.detail}"
+        else:
+            return
+        print_plain_line(message, as_json=False, markup=False)
 
 
 def maybe_prompt_github_login(

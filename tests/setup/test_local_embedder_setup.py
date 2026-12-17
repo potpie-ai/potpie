@@ -572,3 +572,20 @@ def _setup_orchestrator_with_embedder(embedder: object) -> DefaultSetupOrchestra
         auth=MagicMock(),
         skills=MagicMock(),
     )
+
+
+@pytest.mark.parametrize(
+    ("mode", "shown"),
+    [("sentence-transformers", True), ("auto", False)],
+)
+def test_setup_names_an_explicit_model_it_cannot_load(
+    mode: str, shown: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from potpie.cli.ui.setup_ux import BackgroundEmbeddings
+
+    orchestrator = _setup_orchestrator_with_embedder(HashingEmbedder())
+
+    BackgroundEmbeddings(orchestrator, SetupPlan(embeddings=mode)).start().finish()
+
+    # An explicit choice says how to fix it; the automatic fallback is quiet.
+    assert ("potpie[embeddings]" in capsys.readouterr().out) is shown

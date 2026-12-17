@@ -91,6 +91,45 @@ def test_declining_github_says_how_to_connect_later(
     assert "Connect later: potpie github login" in capsys.readouterr().out
 
 
+def test_github_question_goes_to_the_setup_stream_not_redirected_stdout(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(setup_ux, "is_interactive_tty", lambda: True)
+    _common.set_store(InMemoryCredentialStore())
+    monkeypatch.setattr("typer._click.termui.visible_prompt_func", lambda _p: "n")
+    monkeypatch.setattr(setup_ux, "_print_setup_finished", lambda **_k: None)
+
+    setup_ux.maybe_prompt_github_login(repo=None)
+
+    captured = capsys.readouterr()
+    assert "Connect GitHub" in captured.err
+    assert "Connect GitHub" not in captured.out
+
+
+def test_ctrl_c_at_the_github_question_skips_github_and_finishes_setup(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(setup_ux, "is_interactive_tty", lambda: True)
+    _common.set_store(InMemoryCredentialStore())
+    finished: list[bool] = []
+
+    def _interrupt(_prompt: str) -> str:
+        raise KeyboardInterrupt
+
+    # The real typer.confirm turns Ctrl-C into typer.Abort, not click.Abort.
+    monkeypatch.setattr("typer._click.termui.visible_prompt_func", _interrupt)
+    monkeypatch.setattr(
+        setup_ux, "_print_setup_finished", lambda **_k: finished.append(True)
+    )
+
+    setup_ux.maybe_prompt_github_login(repo=None)
+
+    assert finished == [True]
+    assert "GitHub skipped" in capsys.readouterr().out
+
+
 def test_maybe_prompt_github_login_skips_when_already_authenticated(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
