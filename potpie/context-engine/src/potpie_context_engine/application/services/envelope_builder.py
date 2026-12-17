@@ -9,7 +9,7 @@ per F5. It is the only envelope shape.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Iterable, Mapping, Sequence
 
@@ -62,11 +62,19 @@ def include_rank_weight(include: str, intent: str | None = None) -> float:
 
 
 def _lexical_coverage_floor(include: str, payload: Mapping[str, object]) -> float:
-    """Protect strong query-term matches, not partial overlaps or unknown scores."""
+    """Protect strong query-term matches, not partial overlaps or unknown scores.
+
+    Only a query of two or more distinct words counts: every chunk containing
+    the one word of a one-word query has full coverage, which proves little.
+    """
     retrieval = payload.get("retrieval")
     if include != "resources" or not isinstance(retrieval, Mapping):
         return 0.0
     coverage = retrieval.get("term_coverage")
+    terms = retrieval.get("query_terms")
+    # An index that did not count its terms cannot show the query had two.
+    if not isinstance(terms, int) or isinstance(terms, bool) or terms < 2:
+        return 0.0
     if (
         retrieval.get("lexical_rank") is not None
         and isinstance(coverage, (int, float))
@@ -75,6 +83,24 @@ def _lexical_coverage_floor(include: str, payload: Mapping[str, object]) -> floa
     ):
         return float(coverage)
     return 0.0
+
+
+def _cap_lexical_floor(item: EvidenceItem, cap: float) -> EvidenceItem:
+    floor = item.breakdown.get("lexical_coverage_floor", 0.0)
+    base = item.breakdown["reader_score"] * item.breakdown["include_weight"]
+    if floor <= base or floor <= cap:
+        return item
+    capped = max(base, cap)
+    return replace(
+        item,
+        score=capped,
+        breakdown={**dict(item.breakdown), "lexical_coverage_floor": capped},
+    )
+
+
+def _floor_lifted(item: EvidenceItem) -> bool:
+    base = item.breakdown["reader_score"] * item.breakdown["include_weight"]
+    return item.breakdown.get("lexical_coverage_floor", 0.0) > base
 
 
 @dataclass(slots=True)
@@ -145,12 +171,12 @@ class EnvelopeBuilder:
                     if intent != "definition"
                     else 0.0
                 )
-                score = max(ranked.score * weight, lexical_floor)
+                score = ranked.score * weight
                 items.append(
                     EvidenceItem(
                         include=inc,
                         candidate_key=ranked.candidate.candidate_key,
-                        score=score,
+                        score=max(score, lexical_floor),
                         payload=payload,
                         coverage_status=resp.coverage_status,
                         breakdown={
@@ -170,6 +196,9 @@ class EnvelopeBuilder:
                     if isinstance(resp.meta.get("candidate_pool"), int)
                     else 0,
                     graph_view=self.view_by_include.get(inc),
+                    page_status=page_status
+                    if isinstance(page_status := resp.meta.get("page_status"), str)
+                    else None,
                     # Only a family that measured it reports it; anything else
                     # stays None and is judged on coverage alone.
                     best_relevance=float(best_relevance)
@@ -179,8 +208,23 @@ class EnvelopeBuilder:
                 )
             )
 
-        # Ties break on family and key, not on reader completion order.
-        items.sort(key=lambda i: (-i.score, i.include, i.candidate_key))
+        # A lexical floor can tie the best result from project memory but not
+        # pass it, so a document match never evicts the top decision or bug.
+        memory_best = max(
+            (
+                item.breakdown["reader_score"] * item.breakdown["include_weight"]
+                for item in items
+                if item.include != "resources"
+            ),
+            default=None,
+        )
+        if memory_best is not None:
+            items = [_cap_lexical_floor(item, memory_best) for item in items]
+        # On a tie, project memory goes ahead of a passage the floor lifted;
+        # remaining ties break on family and key, not reader completion order.
+        items.sort(
+            key=lambda i: (-i.score, _floor_lifted(i), i.include, i.candidate_key)
+        )
 
         return AgentEnvelope(
             pot_id=pot_id,

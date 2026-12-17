@@ -411,12 +411,15 @@ def term_coverage(text: str, terms: Sequence[str]) -> float | None:
     over-confidence, not a recall mechanism, so under-counting costs a hit some
     score and never its place in the result set.
     """
-    if not terms:
+    # Distinct terms, as ``IndexSearchResult.query_terms`` counts them: a word
+    # repeated in the query must not stand in for one the text lacks.
+    distinct = list(dict.fromkeys(term.lower() for term in terms))
+    if not distinct:
         return None
     # Tokens are ASCII, and lowercasing bytes changes only ASCII letters, so
     # the tokens of this UTF-8 are the lowercased tokens of the text.
     data = (text or "").encode("utf-8", "surrogatepass").lower()
-    return sum(_covers(data, term.lower()) for term in terms) / len(terms)
+    return sum(_covers(data, term) for term in distinct) / len(distinct)
 
 
 def _covers(data: bytes, term: str) -> bool:
@@ -1340,13 +1343,14 @@ class SqliteFtsResourceIndex:
                 },
             ),
         }
+        terms = query_terms(query)
         hits = self._hydrate(
             conn,
             ordered=ordered,
             lexical=lexical,
             semantic=semantic,
             caps=caps,
-            terms=query_terms(query),
+            terms=terms,
         )
         return IndexSearchResult(
             profile=self.profile,
@@ -1354,6 +1358,11 @@ class SqliteFtsResourceIndex:
             hits=hits,
             lexical_candidates=len(lexical),
             semantic_candidates=len(semantic),
+            # Content terms only: a query of stopwords alone still searches
+            # for them, but matching them proves nothing.
+            query_terms=len(
+                {term.lower() for term in terms if term.lower() not in _STOPWORDS}
+            ),
             similarity_calibrated=self.similarity_calibrated(),
         )
 

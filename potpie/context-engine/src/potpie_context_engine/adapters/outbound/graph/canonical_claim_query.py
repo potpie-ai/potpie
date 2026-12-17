@@ -170,15 +170,25 @@ def stamp_similarity(rows: Iterable[ClaimRow], query: str) -> list[ClaimRow]:
         key=lambda pair: pair[0],
         reverse=True,
     )
-    return stamp_scored_rows(scored)
+    return stamp_scored_rows(scored, lexical=True)
 
 
-def stamp_scored_rows(scored: Iterable[tuple[float, ClaimRow]]) -> list[ClaimRow]:
-    """Stamp precomputed scores onto rows, preserving score order."""
+def stamp_scored_rows(
+    scored: Iterable[tuple[float, ClaimRow]], *, lexical: bool = False
+) -> list[ClaimRow]:
+    """Stamp precomputed scores onto rows, preserving score order.
+
+    ``lexical`` marks scores that came from word overlap rather than vectors,
+    so a reader can tell a shared filler word from a match in meaning.
+    """
     out: list[ClaimRow] = []
     for score, row in scored:
         props = dict(row.properties)
         props["semantic_similarity"] = float(score)
+        if lexical:
+            props["similarity_mode"] = "lexical"
+        else:
+            props.pop("similarity_mode", None)
         out.append(dataclasses.replace(row, properties=props))
     return out
 
