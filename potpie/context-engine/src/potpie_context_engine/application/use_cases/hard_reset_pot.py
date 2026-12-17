@@ -43,6 +43,15 @@ def hard_reset_pot(
             "this pot; it would discard the pot's commit history"
         )
         return out
+    # The same holds for a pot whose exact-text token index is enabled.
+    text_tokens_enabled = getattr(backend, "text_tokens_enabled", None)
+    if callable(text_tokens_enabled) and text_tokens_enabled(pot_id) is True:
+        out["error"] = "text_tokens_enabled"
+        out["detail"] = (
+            "hard reset is refused while the pot's exact-text token index is "
+            "enabled; the graph reset would refuse it after the ledgers were cleared"
+        )
+        return out
 
     if reconciliation_ledger is not None:
         out["reconciliation_rows_deleted"] = reconciliation_ledger.delete_all_for_pot(

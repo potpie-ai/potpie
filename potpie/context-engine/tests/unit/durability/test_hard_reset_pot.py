@@ -147,3 +147,20 @@ def test_hard_reset_is_refused_before_any_ledger_row_while_journaling() -> None:
     reconciliation_ledger.delete_all_for_pot.assert_not_called()
     backend.mutation.reset_pot.assert_not_called()
     resources.purge_pot.assert_not_called()
+
+
+def test_hard_reset_is_refused_before_any_ledger_row_for_a_token_indexed_pot() -> None:
+    backend = MagicMock()
+    backend.text_tokens_enabled.return_value = True
+    ledger, reconciliation = MagicMock(), MagicMock()
+
+    out = hard_reset_pot(
+        backend, "pot-1", ledger=ledger, reconciliation_ledger=reconciliation
+    )
+
+    assert out["ok"] is False
+    assert out["error"] == "text_tokens_enabled"
+    backend.text_tokens_enabled.assert_called_once_with("pot-1")
+    ledger.delete_all_for_pot.assert_not_called()
+    reconciliation.delete_all_for_pot.assert_not_called()
+    backend.mutation.reset_pot.assert_not_called()

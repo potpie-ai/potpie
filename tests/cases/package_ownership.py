@@ -61,10 +61,7 @@ EXPECTED_CAPABILITY_SYMBOLS = {
     "potpie/setup/installation.py": {"Installer"},
     "potpie/setup/local_installer.py": {"LocalInstaller"},
     "potpie/setup/state.py": {"MigrationPort", "StateStorePort"},
-    "potpie/setup/flat_file_state.py": {
-        "FlatFileMigrator",
-        "FlatFileStateStore",
-    },
+    "potpie/setup/flat_file_state.py": {"FlatFileStateStore"},
     "potpie/setup/orchestrator.py": {"DefaultSetupOrchestrator"},
     "potpie/skills/contracts.py": {
         "AgentTargetPort",
@@ -93,8 +90,8 @@ CONCRETE_ASSEMBLY_TYPES = frozenset(
         "AgentContextService",
         "DefaultSetupOrchestrator",
         "DefaultSkillManager",
-        "FlatFileMigrator",
         "FlatFileStateStore",
+        "HomeMigrator",
         "LocalAuthService",
         "LocalConfigService",
         "LocalInstaller",

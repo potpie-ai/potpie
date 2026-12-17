@@ -16,6 +16,7 @@ from .cypher import (
     claim_embedding_card,
     embed_claim_cards,
 )
+from .claim_text_tokens import TEXT_TOKENS, claim_text_tokens
 from .falkordb_connection import prefetch
 
 
@@ -31,12 +32,14 @@ def encode_native_claims(
     *,
     embeddings=None,
     more_reads=None,
+    text_tokens=False,
 ):
     """Validate native endpoints/identities and encode the planner's final rows.
 
     ``embeddings`` caches claim vectors by card across a write's attempts.
     ``more_reads`` maps the final writes to reads the caller makes next, which
-    travel with this step's last read.
+    travel with this step's last read. ``text_tokens`` stores each written
+    claim's exact-text tokens with it, for a pot that indexes them.
     """
     _validate_endpoints(graph, pipe, plan, params["pot"])
     writes, counts = _encode_writes(
@@ -64,6 +67,11 @@ def encode_native_claims(
         }
         for item in writes
     ]
+    if text_tokens:
+        # From the complete stored properties, after the journal captured
+        # ``writes``: tokens are derived, and no part of a claim's history.
+        for item in native_writes:
+            item["props"][TEXT_TOKENS] = claim_text_tokens(item["props"])
     params.update(
         claim_updates=[item for item in native_writes if item["record_id"] in original],
         claim_creates=[
@@ -196,6 +204,9 @@ def _encode_writes(plan, params, provenance, embedder, original, rows, embedding
                 )
             )
         props.update(claim_properties(row))
+        # Derived from the properties above: neither the tokens stored with
+        # the claim this write replaces nor a property a caller sets.
+        props.pop(TEXT_TOKENS, None)
         if edge is not None and not edge.resolution.metadata_review:
             props["provenance_source_event"] = provenance.source_event_id
         props.update(annotations.get(identity, {}))

@@ -37,6 +37,7 @@ from ._mutation_execution import (
     MutationExecutionReuseError,
     complete_execution,
 )
+from .claim_text_tokens import TEXT_TOKENS
 from .falkordb_connection import transaction_client
 from .falkordb_journal_publication import publish_query as _publish_query
 from .falkordb_receipts import unpack_text
@@ -289,7 +290,10 @@ def _decode_records(pot_id, node_rows, edge_rows):
                 "object_key": target,
                 "subject_record_id": entity_ids[source],
                 "object_record_id": entity_ids[target],
-                "properties": {k: v for k, v in props.items() if k != "retired"},
+                # Exact-text tokens are derived at publication, never history.
+                "properties": {
+                    k: v for k, v in props.items() if k not in ("retired", TEXT_TOKENS)
+                },
             },
         )
     return records
@@ -639,6 +643,7 @@ class FalkorJournal:
         actor,
         provenance_context,
         receipt_batch,
+        text_tokens=False,
     ):
         """Publish a batch on ``pipe``, whose WATCH also covers ``reads``."""
         from potpie_context_engine.core.journal_capture import (
@@ -686,6 +691,7 @@ class FalkorJournal:
             result=summary,
             execution=result,
             journal=encoded,
+            text_tokens=text_tokens,
         )
         try:
             self._execute(pipe, query, values, revision_checked=True)
@@ -810,7 +816,15 @@ class FalkorJournal:
                 if plan.mode == "rollback"
                 else None,
             )
-            query, params = _publish_query(before, after, state=state, receipt=receipt)
+            from .falkordb_text_tokens import text_tokens_state
+
+            query, params = _publish_query(
+                before,
+                after,
+                state=state,
+                receipt=receipt,
+                text_tokens=text_tokens_state(graph, plan.pot_id, pipe) is not None,
+            )
             self._execute(pipe, query, params)
             return receipt
 

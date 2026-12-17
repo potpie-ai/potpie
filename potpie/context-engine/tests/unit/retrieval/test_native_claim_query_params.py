@@ -55,23 +55,24 @@ def test_native_reader_preserves_scopes_and_backend_filtering(
     )
 
     assert store.find_claims(filter_) == []
-    # FalkorDB binds only the scopes its query tests. Text, environment, truth
-    # and validity are checked on the hydrated rows.
-    assert driver.calls == [
-        {
-            "gid": "p1",
-            "preds": ["USES"],
-            "subjects": ["service:web"],
-            "objects": ["service:db"],
-            "claim_keys": ["claim:1"],
-            "record_ids": ["record:1"],
-            "subgraphs": ["infra_topology"],
-            "excluded_subgraphs": ["resources"],
-            "mutation_ids": ["mutation:1"],
-            "source_refs": ["repo:config"],
-            "sources": ["github"],
-            "subject_label": "Service",
-            "object_label": "Database",
-            "endpoint_label": "Entity",
-        }
-    ]
+    scopes = {
+        "gid": "p1",
+        "preds": ["USES"],
+        "subjects": ["service:web"],
+        "objects": ["service:db"],
+        "claim_keys": ["claim:1"],
+        "record_ids": ["record:1"],
+        "subgraphs": ["infra_topology"],
+        "excluded_subgraphs": ["resources"],
+        "mutation_ids": ["mutation:1"],
+        "source_refs": ["repo:config"],
+        "sources": ["github"],
+        "subject_label": "Service",
+        "object_label": "Database",
+        "endpoint_label": "Entity",
+    }
+    # FalkorDB binds the scopes its query tests, next to what it narrows the
+    # scan by. Text, environment, truth and validity are checked on the
+    # hydrated rows.
+    (bound,) = driver.calls
+    assert scopes.items() <= bound.items()
