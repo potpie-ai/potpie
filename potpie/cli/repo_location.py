@@ -6,6 +6,7 @@ import hashlib
 import re
 from pathlib import Path
 
+from potpie_context_engine.core.repository_identity import normalize_repo_ref
 from potpie_context_engine.domain.git_probe import run_git_probe, run_git_probe_bytes
 
 
@@ -59,31 +60,6 @@ def current_git_remote(cwd: Path) -> str | None:
     if not remote:
         return None
     return normalize_repo_ref(remote)
-
-
-def normalize_repo_ref(value: str) -> str | None:
-    raw = (value or "").strip()
-    if not raw:
-        return None
-    if raw.endswith(".git"):
-        raw = raw[:-4]
-    if raw.startswith("git@") and ":" in raw:
-        host, path = raw[4:].split(":", 1)
-        return f"{host}/{path}".strip("/").lower()
-    if "://" in raw:
-        from urllib.parse import urlparse
-
-        parsed = urlparse(raw)
-        host = parsed.hostname or ""
-        try:
-            port = parsed.port
-        except ValueError:
-            port = None
-        if port:
-            host = f"{host}:{port}"
-        if host and parsed.path:
-            return f"{host}/{parsed.path.strip('/')}".lower()
-    return raw.strip("/").lower()
 
 
 def document_source_ref(source: Path, parsed_sha256: str | None) -> str | None:
