@@ -3,12 +3,14 @@ from __future__ import annotations
 # ruff: noqa: S101 - pytest unit tests use assertions intentionally.
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+from potpie.config.local import LocalConfigService
 from potpie.config.local_state import LocalStateUnreadableError
 from potpie.pots.local_store import LocalPotStore
 
@@ -108,3 +110,30 @@ def test_pot_updates_are_serialized_across_processes(tmp_path: Path) -> None:
     assert {pot["name"] for pot in pots} == {f"pot-{index}" for index in range(6)}
     assert len(pots) == 6
     assert list(tmp_path.glob(".pots.json.*.tmp")) == []
+
+
+@pytest.mark.parametrize("content", ['{"pots": {"p1": {"name": "a"', "[1, 2]"])
+@pytest.mark.parametrize("store", ["pots", "config"])
+def test_a_corrupt_state_file_is_refused_not_overwritten(
+    tmp_path: Path, store: str, content: str
+) -> None:
+    path = tmp_path / f"{store}.json"
+    path.write_text(content, encoding="utf-8")
+    if store == "pots":
+        pots = LocalPotStore(home=tmp_path)
+        read, write = pots.list_pots, lambda: pots.create(name="new")
+    else:
+        config = LocalConfigService(home=tmp_path)
+        read, write = config.list_public, lambda: config.set("backend", "embedded")
+
+    for call in (read, write):
+        with pytest.raises(LocalStateUnreadableError, match=re.escape(str(path))):
+            call()
+
+    assert path.read_text(encoding="utf-8") == content
+
+
+def test_a_blank_state_file_reads_as_empty(tmp_path: Path) -> None:
+    (tmp_path / "pots.json").write_text("\n", encoding="utf-8")
+
+    assert LocalPotStore(home=tmp_path).list_pots() == []

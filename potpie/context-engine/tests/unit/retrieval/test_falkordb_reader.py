@@ -352,9 +352,84 @@ def test_exact_identity_filters_hydrated_rows_before_limit(field, vector) -> Non
     )
     assert len(rows) == 1
     assert rows[0].subject_key == props[1]["subject_key"]
-    # FalkorDBLite corrupts memory matching text inside ANY, so the needles
-    # never reach a query.
-    assert all(params.get("exact_text") is None for _, params in graph.captured)
+    # FalkorDBLite corrupts memory matching text inside ANY, so no query
+    # uses it. The query only narrows the scan; the hydrated rows decide.
+    assert not any(" ANY(" in cypher.upper() for cypher, _ in graph.captured)
+
+
+@pytest.mark.parametrize(
+    ("needles", "in_query"),
+    (
+        (("pr #42", "pr 42", "/pull/42"), True),
+        (("eng-123",), True),
+        # Python prints a number, a boolean or an unprintable character its
+        # own way, and JSON escapes a quote: the stored JSON cannot say which
+        # claims hold these, so every claim is fetched and checked.
+        (("42",), False),
+        (("true",), False),
+        (("-inf",), False),
+        (("a0",), False),
+        (("x8",), False),
+        (("u20",), False),
+        (("t",), False),
+        (('say "pr 42"',), False),
+        (("caf\u00e9",), False),
+    ),
+)
+def test_exact_text_narrows_the_scan_only_when_the_stored_json_shows_it(
+    needles, in_query
+) -> None:
+    from potpie_context_engine.adapters.outbound.graph.falkordb_claim_cypher import (
+        build_claims_query,
+    )
+
+    filter_ = ClaimQueryFilter(
+        pot_id="p1", predicate_in=("TOUCHED",), exact_text_in=needles
+    )
+    for per_pot in (True, False):
+        query = build_claims_query(filter_, per_pot=per_pot)
+        assert ("CONTAINS" in query.cypher) is in_query
+        if in_query:
+            # Every needle is bound, lowercased; none is written into the text.
+            assert all(needle in query.params.values() for needle in needles)
+            assert not any(needle in query.cypher for needle in needles)
+
+
+def test_a_claims_tokens_hold_exactly_the_record_needles_its_text_holds() -> None:
+    import random
+
+    from potpie_context_engine.adapters.outbound.graph.claim_text_tokens import (
+        indexed_needles,
+        text_tokens,
+    )
+    from potpie_context_engine.application.search_identity import (
+        ExactIdentity,
+        exact_text_needles,
+    )
+
+    assert text_tokens("xpr-420, expr 42 and /pull//pull/9") == [
+        "/pull/9",
+        "pr 4",
+        "pr 42",
+        "pr-4",
+        "pr-42",
+        "pr-420",
+    ]
+    rng = random.Random(7)
+    pieces = ("pr", "issue", "/pull/", "/issues/", " ", "#", ":", "-", "/", "x")
+    pieces += ("4", "2", "42", "420", "0", "1234567890123", "\uff14", "', '")
+    needles = [
+        needle
+        for kind in ("pull_request", "issue")
+        for value in ("4", "42", "420", "042", "123456789012")
+        for needle in indexed_needles(
+            exact_text_needles(ExactIdentity(kind, value, value))
+        )
+    ]
+    for _ in range(3000):
+        text = "".join(rng.choice(pieces) for _ in range(rng.randrange(1, 12)))
+        tokens = set(text_tokens(text))
+        assert all((needle in tokens) == (needle in text) for needle in needles), text
 
 
 class _DispatchGraph:

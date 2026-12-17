@@ -480,6 +480,15 @@ class FalkorDBGraphBackend:
     def profile(self) -> str:
         return self.profile_name
 
+    def text_tokens_enabled(self, pot_id: str) -> bool:
+        """Whether the pot's exact-text token index is building or ready, which
+        refuses a reset of the pot."""
+        from potpie_context_engine.adapters.outbound.graph.falkordb_text_tokens import (
+            text_tokens_state,
+        )
+
+        return text_tokens_state(self.graph_provider(pot_id), pot_id) is not None
+
     @property
     def journal(self):
         from potpie_context_engine.adapters.outbound.graph.falkordb_journal import (
