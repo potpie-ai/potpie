@@ -625,6 +625,11 @@ jobs:
         run: >-
           python -I scripts/test_upgrades.py --new "$RUNNER_TEMP/new/bin/python"
           --work "$RUNNER_TEMP/upgrades" --backend '${{ matrix.backend }}'
+      - name: Upgrade in place, with each release's daemon still running
+        run: >-
+          python -I scripts/test_upgrades.py --new "$RUNNER_TEMP/new/bin/python"
+          --work "$RUNNER_TEMP/upgrades" --backend '${{ matrix.backend }}'
+          --old-daemon-running
 
   ci-ok:
     if: always()

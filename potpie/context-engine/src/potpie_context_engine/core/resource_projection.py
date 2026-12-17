@@ -10,9 +10,12 @@ from __future__ import annotations
 import re
 import json
 from dataclasses import replace
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 
-from .ports.resource_store import Chunk
+if TYPE_CHECKING:
+    # Only named in a signature: the envelope imports this module to project
+    # metadata, and the resource store is not something a client loads.
+    from .ports.resource_store import Chunk
 
 _FIELD = re.compile(
     r'(?m)(?P<prefix>(?:^|(?<=[{,]))\s*"(?P<key>[^"\\\r\n]{1,120})"\s*:\s*)'

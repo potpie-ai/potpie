@@ -3,8 +3,10 @@ from __future__ import annotations
 # ruff: noqa: S101 - pytest integration tests use assertions intentionally.
 
 import asyncio
+import os
 import signal
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -198,10 +200,10 @@ async def test_process_creation_failure_closes_observer(
 ) -> None:
     observer = _FallbackObserver(ready=True)
 
-    async def fail_process_creation(*_args: object, **_kwargs: object) -> object:
+    def fail_process_creation(*_args: object, **_kwargs: object) -> object:
         raise OSError("cannot create process")
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fail_process_creation)
+    monkeypatch.setattr(subprocess, "Popen", fail_process_creation)
     controller = DaemonController(
         boot_factory=lambda: DaemonBootSpec(
             launch=DaemonLaunchSpec(command=(sys.executable, "-c", "pass")),
@@ -369,4 +371,110 @@ async def test_readiness_failure_terminates_owned_child_and_returns_typed_error(
     assert isinstance(outcome, Failure)
     assert outcome.error.code == "daemon_readiness_failed"
     assert controller.pid is None
+    assert observer.closed == 1
+
+
+class _HungObserver(_FallbackObserver):
+    def __init__(self) -> None:
+        super().__init__(ready=False)
+        self.waiting = asyncio.Event()
+        self.pid: int | None = None
+
+    async def wait_ready(self, process, *, timeout_s: float):
+        del timeout_s
+        self.pid = process.pid
+        self.waiting.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+
+@pytest.mark.anyio
+async def test_cancelled_start_terminates_the_unrecorded_child() -> None:
+    # Ctrl+C during readiness cancels start(). The child sits in its own
+    # session and has no PID record yet, so start() must stop it itself.
+    from potpie.daemon.process_liveness import pid_alive
+
+    observer = _HungObserver()
+    controller = DaemonController(
+        boot_factory=lambda: DaemonBootSpec(
+            launch=DaemonLaunchSpec(
+                command=(sys.executable, "-c", "import time; time.sleep(60)"),
+            ),
+            observer=observer,
+        ),
+        readiness_timeout_s=60,
+        stop_timeout_s=5,
+    )
+
+    start = asyncio.ensure_future(controller.start())
+    await asyncio.wait_for(observer.waiting.wait(), timeout=30)
+    start.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start
+
+    assert observer.pid is not None
+    assert not pid_alive(observer.pid)
+    assert controller.pid is None
+    assert observer.closed == 1
+
+
+class _StubbornChildObserver(_FallbackObserver):
+    """Fails readiness once the child has started ignoring SIGTERM."""
+
+    def __init__(self, marker: Path) -> None:
+        super().__init__(ready=False)
+        self.marker = marker
+        self.failed = asyncio.Event()
+        self.process = None
+
+    async def wait_ready(self, process, *, timeout_s: float):
+        self.process = process
+        deadline = asyncio.get_running_loop().time() + timeout_s
+        while not self.marker.exists():
+            assert asyncio.get_running_loop().time() < deadline, "child never started"
+            await asyncio.sleep(0.01)
+        self.failed.set()
+        return await super().wait_ready(process, timeout_s=timeout_s)
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM cannot be ignored")
+async def test_cancelling_a_failed_start_while_stopping_kills_the_child(
+    tmp_path: Path,
+) -> None:
+    # Readiness failed and the child ignores SIGTERM, so start() is waiting
+    # out the stop timeout when Ctrl+C lands. It must not leave the child
+    # running unrecorded.
+    marker = tmp_path / "ignoring-sigterm"
+    child = (
+        "import pathlib, signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "pathlib.Path(sys.argv[1]).touch()\n"
+        "time.sleep(60)\n"
+    )
+    observer = _StubbornChildObserver(marker)
+    controller = DaemonController(
+        boot_factory=lambda: DaemonBootSpec(
+            launch=DaemonLaunchSpec(
+                command=(sys.executable, "-c", child, str(marker)),
+            ),
+            observer=observer,
+        ),
+        readiness_timeout_s=30,
+        stop_timeout_s=60,
+    )
+
+    start = asyncio.ensure_future(controller.start())
+    await asyncio.wait_for(observer.failed.wait(), timeout=30)
+    await asyncio.sleep(0.2)
+    assert not start.done()
+    start.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start
+
+    # The controller killed the child and reaped it: nothing is left to wait
+    # on. Check before reading ``returncode``, whose poll would reap it too.
+    with pytest.raises(ChildProcessError):
+        os.waitpid(observer.process.pid, os.WNOHANG)
+    assert observer.process.returncode == -signal.SIGKILL
     assert observer.closed == 1

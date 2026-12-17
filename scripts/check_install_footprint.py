@@ -9,7 +9,7 @@ The embeddings extra once pulled 3.1 GB of CUDA wheels on Linux through
 PyTorch, and nothing in the repository noticed. Every rule below names one way
 that can happen again.
 
-usage: check_install_footprint.py [--root PATH] [--engine PATH]
+usage: check_install_footprint.py [--root PATH] [--engine PATH] [--parsing PATH]
 """
 
 from __future__ import annotations
@@ -112,15 +112,18 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--engine", type=Path, default=ROOT / "potpie/context-engine")
+    # The checkout may require a parser release that is not on PyPI yet.
+    parser.add_argument("--parsing", type=Path, default=ROOT / "potpie/parsing")
     args = parser.parse_args()
     engine = f"potpie-context-engine @ {args.engine.resolve().as_uri()}"
+    parsing = f"potpie-parsing @ {args.parsing.resolve().as_uri()}"
 
     failed = False
     for extra, budget in BUDGET_MB.items():
         largest = 0
         for target, (platform, _system, _arches) in TARGETS.items():
             root = f"potpie{f'[{extra}]' if extra else ''} @ {args.root.resolve().as_uri()}"
-            packages = resolve([root, engine], platform)
+            packages = resolve([root, engine, parsing], platform)
             if packages is None:
                 problems, size = ["the install does not resolve (uv output above)"], 0
             else:

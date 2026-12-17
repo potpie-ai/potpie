@@ -134,6 +134,9 @@ class Daemon:
     home: Path = field(default_factory=default_home)
     in_process: bool = True
     startup_timeout_s: float = 60.0
+    # FalkorDB Lite's embedded server shutdown (especially 2.0.1's redislite
+    # atexit handler) can take slightly over 10 s to flush and exit.
+    stop_timeout_s: float = 30.0
     _controller: DaemonController | None = field(default=None, init=False, repr=False)
     _runner: asyncio.Runner | None = field(default=None, init=False, repr=False)
     _pending_endpoint: RuntimeEndpoint | None = field(
@@ -517,7 +520,13 @@ class Daemon:
             yield
             return
         lock = RuntimeOwnershipLock((self.home / START_LOCK_FILENAME).resolve())
-        deadline = time.monotonic() + self.startup_timeout_s + _START_LOCK_MARGIN_S
+        # An owned child can wait stop_timeout_s twice (typed shutdown, then SIGTERM).
+        deadline = (
+            time.monotonic()
+            + self.startup_timeout_s
+            + 2 * self.stop_timeout_s
+            + _START_LOCK_MARGIN_S
+        )
         while isinstance(lock.acquire(), Failure):
             if time.monotonic() >= deadline:
                 raise DaemonStartError(
@@ -535,7 +544,7 @@ class Daemon:
         return DaemonController(
             boot_factory=lambda: self._boot_spec(backend=backend),
             readiness_timeout_s=self.startup_timeout_s,
-            stop_timeout_s=10.0,
+            stop_timeout_s=self.stop_timeout_s,
             log_paths=self._log_paths(),
         )
 
@@ -776,7 +785,9 @@ def _legacy_daemon_pid(home: Path) -> int | None:
     stopped through today's protocol. Its records are kept and the process
     left alone: only a directly owned child may be signalled (DAEMON-052).
     Where the command line is readable it must name that daemon, so a PID
-    reused after a reboot still reads as stale.
+    reused after a reboot still reads as stale. The daemon answering at this
+    home's recorded address must also report that PID, so a 2.0.0 daemon of
+    another home that the OS gave the same PID is not taken for this one.
     """
 
     try:
@@ -789,7 +800,41 @@ def _legacy_daemon_pid(home: Path) -> int | None:
     if not _pid_alive(pid):
         return None
     command = _command_line(pid)
-    return pid if command is None or "daemon_runtime" in command else None
+    if command is not None and "host.daemon_main" not in command:
+        return None
+    return pid if _legacy_daemon_serves(document.get("base_url"), pid) else None
+
+
+def _legacy_daemon_serves(base_url: object, pid: int) -> bool:
+    """Whether the 2.0.0 daemon at ``base_url`` is process ``pid``.
+
+    Its ``/health`` reports its PID without authentication. Nothing listening,
+    or another PID answering, means the record is stale. A daemon that accepts
+    the connection but does not answer in time still counts, so a busy one is
+    named rather than started beside.
+    """
+
+    import urllib.error
+    import urllib.request
+    from urllib.parse import urlsplit
+
+    if not isinstance(base_url, str):
+        return False
+    url = urlsplit(base_url)
+    if url.scheme != "http" or url.hostname not in {"127.0.0.1", "localhost"}:
+        return False
+    try:
+        # No proxy: the address is this machine's loopback.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"http://{url.netloc}/health", timeout=2) as response:
+            answered = json.loads(response.read())
+    except TimeoutError:
+        return True
+    except urllib.error.URLError as exc:
+        return isinstance(exc.reason, TimeoutError)
+    except (OSError, ValueError):
+        return False
+    return isinstance(answered, dict) and answered.get("pid") == pid
 
 
 def _command_line(pid: int) -> str | None:

@@ -541,6 +541,23 @@ def test_setup_embedding_model_metadata_preserves_resolved_model() -> None:
     assert step.metadata["model"] == "fallback-model"
 
 
+def test_deferred_run_leaves_embeddings_for_prepare_embeddings() -> None:
+    class _PreparedEmbedder:
+        name = "prepared-embedder"
+
+        def prepare(self) -> dict[str, object]:
+            return {"model": "m"}
+
+    orchestrator = _setup_orchestrator_with_embedder(_PreparedEmbedder())
+    plan = SetupPlan(repo=None, embeddings="sentence-transformers")
+
+    report = orchestrator.run(plan, defer_embeddings=True)
+    step = orchestrator.prepare_embeddings(plan)
+
+    assert "embeddings.model" not in [s.step for s in report.steps]
+    assert (step.step, step.state, step.hard) == ("embeddings.model", DONE, False)
+
+
 def _setup_orchestrator_with_embedder(embedder: object) -> DefaultSetupOrchestrator:
     backend = MagicMock()
     backend.embedder = embedder
@@ -555,3 +572,49 @@ def _setup_orchestrator_with_embedder(embedder: object) -> DefaultSetupOrchestra
         auth=MagicMock(),
         skills=MagicMock(),
     )
+
+
+@pytest.mark.parametrize(
+    ("mode", "shown"),
+    [("sentence-transformers", True), ("auto", False)],
+)
+def test_setup_names_an_explicit_model_it_cannot_load(
+    mode: str, shown: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from potpie.cli.ui.setup_ux import BackgroundEmbeddings
+
+    orchestrator = _setup_orchestrator_with_embedder(HashingEmbedder())
+
+    BackgroundEmbeddings(orchestrator, SetupPlan(embeddings=mode)).start().finish()
+
+    # An explicit choice says how to fix it; the automatic fallback is quiet.
+    assert ("potpie[embeddings]" in capsys.readouterr().out) is shown
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("all-MiniLM-L6-v2", 384),
+        ("BAAI/bge-base-en-v1.5", 768),
+        # Not in fastembed's registry: only then does configuration decide.
+        ("acme/custom-encoder", 1536),
+    ],
+)
+def test_a_model_reports_its_own_size_before_it_loads(
+    monkeypatch: pytest.MonkeyPatch, model: str, expected: int
+) -> None:
+    # Setup can provision the vector index before the model loads; a stale
+    # configured size must not give that index the wrong dimensions.
+    monkeypatch.setenv("CONTEXT_ENGINE_EMBEDDING_DIMENSIONS", "1536")
+
+    def _size(name: str) -> int:
+        sizes = {"BAAI/bge-base-en-v1.5": 768}
+        if name not in sizes:
+            raise ValueError(f"Embedding size for model {name} was None.")
+        return sizes[name]
+
+    fake = types.ModuleType("fastembed")
+    fake.TextEmbedding = types.SimpleNamespace(get_embedding_size=_size)
+    monkeypatch.setitem(sys.modules, "fastembed", fake)
+
+    assert local_embedder.OnnxEmbedder(model_name=model).dimensions == expected
