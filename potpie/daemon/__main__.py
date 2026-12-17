@@ -8,10 +8,8 @@ import logging
 import os
 import socket
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from pathlib import Path
-
-import uvicorn
 
 from potpie import build_info
 from potpie.setup.data_migrations import DataMigrationError, migrate_home
@@ -22,7 +20,7 @@ from potpie.daemon.discovery import (
     write_daemon_discovery,
     write_daemon_pid,
 )
-from potpie.daemon.http.ui import build_ui_app
+from potpie.daemon.http import ui_installed
 from potpie.daemon.ledger_sync import DaemonLedgerSync
 from potpie.runtime import CanonicalDaemonRuntime, DaemonBuild, RuntimeEndpoint
 from potpie.runtime.clients import LocalEngineClient, TypedEngineOperationHandler
@@ -33,6 +31,9 @@ from potpie.runtime.resource_manager import ContextResourceManager, ContextSelec
 from potpie.runtime.server import run_foreground
 from potpie_context_engine import Failure
 from potpie_context_engine.bootstrap.logging_setup import configure_logging
+
+if TYPE_CHECKING:
+    import uvicorn
 
 _ENV_ENDPOINT_KIND = "POTPIE_DAEMON_ENDPOINT_KIND"
 _ENV_ENDPOINT_ADDRESS = "POTPIE_DAEMON_ENDPOINT_ADDRESS"
@@ -136,9 +137,11 @@ async def _serve(
 ) -> None:
     # Both ports are bound here and served as bound, and the CLI learns them
     # from what this daemon reports. A port the CLI probed free and passed in
-    # could be taken by another program before this process bound it.
-    ui_socket = _bind_loopback()
-    ui_url = f"http://127.0.0.1:{ui_socket.getsockname()[1]}"
+    # could be taken by another program before this process bound it. Without
+    # the ``ui`` extra there is no explorer to serve, and the daemon reports
+    # ``ui_url="none"`` so ``potpie ui`` can say how to install it.
+    ui_socket = _bind_loopback() if ui_installed() else None
+    ui_url = f"http://127.0.0.1:{ui_socket.getsockname()[1]}" if ui_socket else "none"
     endpoint_socket: socket.socket | None = None
     if endpoint is None:
         endpoint_socket = _bind_loopback()
@@ -150,12 +153,14 @@ async def _serve(
     # resource-index drain: pending embeddings from earlier imports resume here.
     composition.start_background_work()
     resource_manager = build_local_resource_manager(composition.engine)
-    ui_server = _build_ui_server(
-        composition=composition,
-        bearer_token=bearer_token,
-        resource_manager=resource_manager,
-    )
-    ui_task = asyncio.create_task(ui_server.serve(sockets=[ui_socket]))
+    ui_server = ui_task = None
+    if ui_socket is not None:
+        ui_server = _build_ui_server(
+            composition=composition,
+            bearer_token=bearer_token,
+            resource_manager=resource_manager,
+        )
+        ui_task = asyncio.create_task(ui_server.serve(sockets=[ui_socket]))
     sync = DaemonLedgerSync(
         home, _local_engine_client(composition, resource_manager, "ledger_sync")
     )
@@ -164,6 +169,8 @@ async def _serve(
     )
 
     async def stop_ui() -> None:
+        if ui_server is None or ui_task is None:
+            return
         ui_server.should_exit = True
         with contextlib.suppress(Exception):
             await ui_task
@@ -218,7 +225,8 @@ async def _serve(
         listen_socket=endpoint_socket,
     )
     try:
-        await _wait_for_ui_start(ui_server, ui_task)
+        if ui_server is not None and ui_task is not None:
+            await _wait_for_ui_start(ui_server, ui_task)
         await runtime.start()
         sync.start()
         await run_foreground(runtime)
@@ -296,6 +304,11 @@ def _build_ui_server(
     bearer_token: str,
     resource_manager: ContextResourceManager,
 ) -> uvicorn.Server:
+    # Imported here: both come from the ``ui`` extra, which _serve checked.
+    import uvicorn
+
+    from potpie.daemon.http.ui import build_ui_app
+
     # The explorer takes the same per-boot secret as the typed endpoint: the
     # CLI reads it from the owner-only credential file and spends it on a
     # single-use browser handoff, so no second secret store is needed.

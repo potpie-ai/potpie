@@ -253,3 +253,112 @@ def test_a_mint_that_produces_nothing_does_not_open_a_dead_page(
     ui_cmd.ui_command(open_browser=True, pot=None)
 
     assert opened == []
+
+
+# --- installs without the ``ui`` extra ----------------------------------------
+
+
+def _run_failing_json(*args: str) -> dict[str, Any]:
+    _common.set_json(True)
+    app = typer.Typer()
+    ui_cmd.register(app)
+    result = CliRunner().invoke(app, list(args))
+    assert result.exit_code != 0, result.output
+    return json.loads(result.output)
+
+
+def test_without_the_ui_extra_it_says_how_to_install_it(daemon, monkeypatch) -> None:
+    """A base install's daemon serves no explorer, and the fix is the extra."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "fastapi", None)
+    monkeypatch.setattr(daemon, "status", lambda: {"ready": True, "url": "none"})
+
+    payload = _run_failing_json("--no-open")
+
+    assert payload["code"] == "ui_not_installed"
+    assert '"potpie[ui]"' in payload["recommended_next_action"]
+    assert "potpie daemon restart" in payload["recommended_next_action"]
+
+
+def test_a_serving_daemon_is_used_without_the_extra_here(calls, monkeypatch) -> None:
+    """The daemon, not this process, serves the explorer."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "fastapi", None)
+
+    payload = _run_json("--no-open")
+
+    assert payload["url"] == f"{BASE}/ui?host=local&k=handoff-code"
+
+
+def test_thin_cli_refreshes_the_explorer_url_after_pot_lookup(
+    daemon, calls, monkeypatch
+) -> None:
+    import sys
+
+    monkeypatch.setitem(sys.modules, "fastapi", None)
+    new_url = "http://127.0.0.1:8766"
+
+    def resolve(_host, _pot):
+        monkeypatch.setattr(daemon, "status", lambda: {"ready": True, "url": new_url})
+        return "resolved-pot"
+
+    monkeypatch.setattr(ui_cmd, "resolve_pot_id", resolve)
+
+    payload = _run_json("--no-open", "--pot", "test-pot")
+
+    assert payload["url"] == f"{new_url}/ui?host=local&pot=resolved-pot&k=handoff-code"
+
+
+def test_a_credential_change_during_status_stops_the_handoff(
+    daemon, calls, monkeypatch
+) -> None:
+    def status() -> dict[str, Any]:
+        write_daemon_credential(daemon.home, TOKEN + "-new-boot")
+        return {"ready": True, "url": BASE}
+
+    monkeypatch.setattr(daemon, "status", status)
+
+    payload = _run_failing_json("--no-open")
+
+    assert payload["code"] == "daemon_changed"
+    assert calls == {}
+
+
+def test_missing_extra_leaves_a_stopped_daemon_stopped(daemon, monkeypatch) -> None:
+    import sys
+
+    started = False
+
+    def ensure() -> None:
+        nonlocal started
+        started = True
+
+    def status() -> dict[str, Any]:
+        if started:
+            return {"up": True, "ready": True, "url": "none"}
+        # Status removes the credential left behind by a stopped daemon.
+        (daemon.home / "daemon.credential").unlink(missing_ok=True)
+        return {"up": False, "ready": False}
+
+    monkeypatch.setitem(sys.modules, "fastapi", None)
+    monkeypatch.setattr(daemon, "ensure", ensure)
+    monkeypatch.setattr(daemon, "status", status)
+
+    payload = _run_failing_json("--no-open")
+
+    assert payload["code"] == "ui_not_installed"
+    assert not daemon.status()["up"]
+
+
+def test_a_daemon_started_without_the_explorer_is_restarted(
+    daemon, monkeypatch
+) -> None:
+    """Installing the extra does not reach a daemon that is already running."""
+    monkeypatch.setattr(daemon, "status", lambda: {"ready": True, "url": "none"})
+
+    payload = _run_failing_json("--no-open")
+
+    assert payload["code"] == "ui_not_served"
+    assert payload["recommended_next_action"].startswith("run 'potpie daemon restart'")
