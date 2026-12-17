@@ -42,6 +42,9 @@ FIRST_RELEASE = (2, 0, 0)
 # Backends an older release did not offer are skipped for it, not failed.
 BACKEND_SINCE = {"falkordb": (2, 0, 0), "embedded": (2, 0, 0), "ladybug": (2, 0, 2)}
 TIMEOUT_S = 300
+_INCOMPATIBLE_ERROR_CODES = frozenset(
+    {"operation_catalog_mismatch", "protocol_version_incompatible"}
+)
 
 
 def _version(text: str) -> tuple[int, ...] | None:
@@ -195,9 +198,10 @@ class Upgrade:
 
     def json_of(self, done) -> dict:
         try:
-            return json.loads(done.stdout)
+            parsed = json.loads(done.stdout)
         except ValueError:
             return {}
+        return parsed if isinstance(parsed, dict) else {}
 
     def search(self, potpie: Path, step: str) -> str:
         done = self.run(
@@ -307,10 +311,31 @@ def replace_running_daemon(old: Path, new: Path, case: Upgrade) -> None:
     )
     if old_pid is None or not _alive(old_pid):
         return
+    is_legacy = case.label.startswith("2.0.0")
+    compatible_before = False
+    if not is_legacy:
+        before_done = case.run_quietly(
+            new,
+            "new: daemon status before search",
+            "--json",
+            "daemon",
+            "status",
+            stdin="",
+        )
+        before = case.json_of(before_done)
+        before = before.get("result", before)
+        if not isinstance(before, dict):
+            before = {}
+        compatible_before = (
+            before_done.returncode == 0
+            and bool(before.get("ready"))
+            and before.get("compatible") is True
+            and before.get("pid") == old_pid
+        )
     first = case.run_quietly(
-        new, "new: first command", "search", "Upgrade marker", stdin=""
+        new, "new: first command", "--json", "search", "Upgrade marker", stdin=""
     )
-    if case.label.startswith("2.0.0"):
+    if is_legacy:
         said = first.stdout + first.stderr
         named = (
             first.returncode != 0
@@ -333,23 +358,43 @@ def replace_running_daemon(old: Path, new: Path, case: Upgrade) -> None:
         _end_process(old_pid)
         case.run(new, "new: command after ending it", "search", "Upgrade marker")
     elif first.returncode:
-        said = " ".join((first.stdout + first.stderr).split())
         same_or_newer = (
             case.old_version is not None
             and case.new_version is not None
             and case.old_version >= case.new_version
         )
-        if same_or_newer:
+        if same_or_newer and not compatible_before:
+            payload = case.json_of(first)
+            error = (
+                payload.get("error")
+                if isinstance(payload.get("error"), dict)
+                else payload
+            )
+            code = error.get("code") if isinstance(error, dict) else None
+            detail = error.get("detail") if isinstance(error, dict) else None
+            next_action = (
+                payload.get("recommended_next_action")
+                or (
+                    error.get("recommended_next_action")
+                    if isinstance(error, dict)
+                    else None
+                )
+                or ""
+            )
+            guidance = " ".join(str(next_action).split())
             asked = (
-                "potpie daemon restart" in said
-                and str(old_pid) in said
+                code in _INCOMPATIBLE_ERROR_CODES
+                and "potpie daemon restart" in guidance
+                and str(old_pid) in guidance
+                and isinstance(detail, dict)
+                and detail.get("pid") == old_pid
                 and _recorded_pid(case.home) == old_pid
                 and _alive(old_pid)
             )
             case.check(
                 "new: asks to restart same-version daemon",
                 asked,
-                f"(exit {first.returncode}: {said[-300:]})",
+                f"(exit {first.returncode}: {(first.stdout + first.stderr).strip()[-300:]})",
             )
             if not asked:
                 return
@@ -361,15 +406,21 @@ def replace_running_daemon(old: Path, new: Path, case: Upgrade) -> None:
         case.run(new, "new: daemon status", "--json", "daemon", "status")
     )
     status = status.get("result", status)
-    if (
-        not case.label.startswith("2.0.0")
-        and first.returncode == 0
-        and bool(status.get("ready"))
-        and status.get("compatible") is True
-        and status.get("pid") == old_pid
-    ):
-        # A compatible daemon keeps serving until restarted (docs/installation.md).
-        case.check("new: compatible daemon kept", True)
+    if compatible_before:
+        kept = (
+            first.returncode == 0
+            and bool(status.get("ready"))
+            and status.get("compatible") is True
+            and status.get("pid") == old_pid
+            and _alive(old_pid)
+        )
+        case.check(
+            "new: compatible daemon kept",
+            kept,
+            f"(exit {first.returncode}, status {status}, old pid {old_pid} alive: {_alive(old_pid)})",
+        )
+        if not kept:
+            return
         case.run(new, "new: daemon restart", "daemon", "restart")
         status = case.json_of(
             case.run(new, "new: daemon status", "--json", "daemon", "status")
