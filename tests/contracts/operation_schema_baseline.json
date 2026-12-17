@@ -7677,6 +7677,31 @@
        "kind": "any"
       }
      }
+    },
+    {
+     "default": null,
+     "name": "code",
+     "schema": {
+      "kind": "union",
+      "options": [
+       {
+        "kind": "boolean"
+       },
+       {
+        "kind": "null"
+       }
+      ]
+     }
+    },
+    {
+     "default": [],
+     "name": "code_roots",
+     "schema": {
+      "items": {
+       "kind": "string"
+      },
+      "kind": "array"
+     }
     }
    ],
    "kind": "object",
@@ -8683,6 +8708,31 @@
         "kind": "null"
        }
       ]
+     }
+    },
+    {
+     "default": null,
+     "name": "code",
+     "schema": {
+      "kind": "union",
+      "options": [
+       {
+        "kind": "boolean"
+       },
+       {
+        "kind": "null"
+       }
+      ]
+     }
+    },
+    {
+     "default": [],
+     "name": "code_roots",
+     "schema": {
+      "items": {
+       "kind": "string"
+      },
+      "kind": "array"
      }
     }
    ],

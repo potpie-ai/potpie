@@ -20,6 +20,9 @@ from potpie_context_engine.adapters.outbound.graph.backends.falkordb_backend imp
 from potpie_context_engine.adapters.outbound.graph.falkordb_adoption import (
     adopted_key,
 )
+from potpie_context_engine.adapters.outbound.graph.falkordb_record_ids import (
+    backfill_record_ids,
+)
 from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
     POT_RANGE_INDEXES,
     FalkorDBGraphProvider,
@@ -396,6 +399,32 @@ def test_provisioning_copies_every_pot_out_of_the_shared_graph(database, base):
     assert objects(backend, "pot-b") == ["service:cache"]
 
 
+def test_records_from_before_record_id_take_writes_after_the_backfill(database, base):
+    old = shared_backend(database, base)
+    write(old, "pot-a", dependency("service:db"), "a1")
+    shared = database.select_graph(base)
+    # Releases up to 2.0.1 stored only ``uuid``.
+    shared.query("MATCH (n:Entity) REMOVE n.record_id")
+    shared.query("MATCH ()-[r]->() REMOVE r.record_id")
+    with pytest.raises(Exception, match="no record_id"):
+        write(old, "pot-a", dependency("service:db", summary="changed"), "a2")
+
+    done = backfill_record_ids(database, base)
+
+    assert (done.entities, done.claims, done.unidentified) == (2, 1, 0)
+    unmatched = "MATCH (n:Entity) WHERE n.record_id <> n.uuid RETURN count(n)"
+    assert shared.ro_query(unmatched).result_set == [[0]]
+    backend = pots_backend(database, base)
+    write(backend, "pot-a", dependency("service:db", summary="changed"), "a2")
+    assert (
+        backend.claim_query.entity_properties(pot_id="pot-a", entity_key="service:web")[
+            "summary"
+        ]
+        == "changed"
+    )
+    assert backfill_record_ids(database, base) == type(done)()
+
+
 def test_a_delete_sees_the_whole_history_whatever_the_limit_does(tmp_path, monkeypatch):
     # Its own server: the setting applies to every graph on it.
     with embedded_falkordb(tmp_path / "capped.db") as database:
@@ -559,14 +588,17 @@ def test_a_path_search_cut_short_by_the_server_says_so(tmp_path):
             del client.execute_command
 
 
-def test_a_ranked_read_keeps_a_text_match_stored_without_a_vector(database, base):
+@pytest.mark.parametrize("limit", [5, None])
+def test_a_ranked_read_keeps_a_text_match_stored_without_a_vector(
+    database, base, limit
+):
     embedded = pots_backend(database, base, embedder=Embedder())
     write(embedded, "pot", dependency("service:db"), "m1")
     # Written with no embedder, as claims were before they were embedded.
     write(pots_backend(database, base), "pot", dependency("service:cache"), "m2")
 
     found = embedded.claim_query.find_claims(
-        ClaimQueryFilter(pot_id="pot", fact_query="web service:cache", limit=5)
+        ClaimQueryFilter(pot_id="pot", fact_query="web service:cache", limit=limit)
     )
 
     # The vector ranking finds only service:db, at similarity 0 (the lexical

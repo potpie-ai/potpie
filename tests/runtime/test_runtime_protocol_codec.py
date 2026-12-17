@@ -3,6 +3,7 @@ from __future__ import annotations
 # ruff: noqa: S101 - pytest unit tests use assertions intentionally.
 
 from dataclasses import dataclass
+from typing import Optional, Union
 
 import pytest
 
@@ -301,6 +302,14 @@ def test_wire_schema_descriptor_changes_for_field_and_type_drift() -> None:
 
     assert _type_schema(FieldAdded) != original
     assert _type_schema(TypeChanged) != original
+
+
+def test_both_spellings_of_a_union_are_one_shape_in_the_fingerprint() -> None:
+    # ``X | Y`` is ``types.UnionType`` before Python 3.14 and ``typing.Union``
+    # from 3.14 on; a client and a daemon on either side must still agree.
+    assert _type_schema(int | None) == _type_schema(Optional[int])  # noqa: UP045
+    assert _type_schema(int | str) == _type_schema(Union[int, str])  # noqa: UP007
+    assert _type_schema(int | str) != _type_schema(int | bytes)
 
 
 def test_no_operation_request_can_carry_a_server_only_restore_type() -> None:

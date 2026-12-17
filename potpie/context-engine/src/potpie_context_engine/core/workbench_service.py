@@ -714,16 +714,33 @@ class GraphWorkbenchService(GraphCommitSurface):
         terminal = _terminal_inbox_result(item, action=action)
         if terminal is not None:
             return terminal
+        actor = _required_clean(closed_by, "closed_by")
+        now = datetime.now(timezone.utc)
+        holder = _active_inbox_claim_holder(item, now=now)
+        if holder is not None and holder != actor:
+            return _inbox_claim_conflict_result(item, action=action)
         closed = replace(
             item,
             status=status,
-            closed_by=_required_clean(closed_by, "closed_by"),
-            closed_at=datetime.now(timezone.utc),
+            closed_by=actor,
+            closed_at=now,
             linked_plan_id=linked_plan_id,
             linked_mutation_id=linked_mutation_id,
             rejection_reason=rejection_reason,
         )
-        store.save(closed)
+        # Same atomic swap as a claim: a close that raced another close or a
+        # claim is told it lost instead of overwriting the winner.
+        if not store.compare_and_set(expected=item, replacement=closed):
+            return GraphInboxResult(
+                ok=False,
+                pot_id=pot_id,
+                action=action,
+                item=store.get(pot_id=pot_id, item_id=item.item_id) or item,
+                detail="inbox item changed while it was being closed",
+                recommended_next_action=(
+                    "Re-read the item with graph inbox show --json before closing it."
+                ),
+            )
         return GraphInboxResult(ok=True, pot_id=pot_id, action=action, item=closed)
 
     def _inbox_store(self) -> GraphInboxStorePort:
@@ -1741,8 +1758,19 @@ def _quality_projection_drift(
         projection_edges = {
             (edge.from_key, edge.predicate, edge.to_key) for edge in sl.edges
         }
-        missing = sorted(claim_edges - projection_edges)
+        # A truncated slice leaves edges out for display, not because the
+        # projection lacks them, so only its extra edges are evidence.
+        missing = [] if sl.truncated else sorted(claim_edges - projection_edges)
         extra = sorted(projection_edges - claim_edges)
+        if sl.truncated:
+            unsupported += (
+                {
+                    "name": "inspection.slice",
+                    "reason": "truncated",
+                    "detail": "Missing-edge drift was not checked: the "
+                    "projection reached the backend scan limit.",
+                },
+            )
         if missing or extra:
             findings.append(
                 _quality_finding(
@@ -2473,12 +2501,14 @@ def _active_inbox_claim_holder(item: GraphInboxItem, *, now: datetime) -> str | 
     return item.claimed_by if expires_at > now else None
 
 
-def _inbox_claim_conflict_result(item: GraphInboxItem) -> GraphInboxResult:
+def _inbox_claim_conflict_result(
+    item: GraphInboxItem, *, action: str = "claim"
+) -> GraphInboxResult:
     until = _dt_iso(item.claim_expires_at) or "an unbounded lease"
     return GraphInboxResult(
         ok=False,
         pot_id=item.pot_id,
-        action="claim",
+        action=action,
         item=item,
         detail=(f"inbox item is already claimed by {item.claimed_by!r} until {until}"),
         recommended_next_action=(

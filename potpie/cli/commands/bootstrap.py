@@ -21,6 +21,7 @@ from potpie.cli.cli_install_status import (
 )
 from potpie.cli.commands._common import (
     EXIT_DEGRADED,
+    EXIT_UNAVAILABLE,
     EXIT_VALIDATION,
     activation_command_outcome,
     contract,
@@ -59,7 +60,7 @@ from potpie.cli.telemetry.onboarding_events import (
 )
 from potpie.cli.ui import setup_ux
 from potpie_context_engine.adapters.outbound.intelligence.local_embedder import (
-    DEFAULT_SENTENCE_TRANSFORMER_MODEL,
+    DEFAULT_EMBEDDING_MODEL,
     configured_embedder_choice,
     configured_embedding_model,
 )
@@ -71,17 +72,21 @@ from potpie.agent_context import (
     status_next_action,
 )
 from potpie.config.local import (
-    GRAPH_PROTOCOLS_KEY,
     KNOWN_CONFIG_KEYS,
-    SWITCH_VALUES,
     is_known_config_key,
     is_secret_config_key,
-    normalize_switch,
     public_config_value,
+)
+from potpie.config.settings import (
+    SETTINGS,
+    Setting,
+    SettingError,
+    SettingsResolver,
 )
 from potpie_context_engine.bootstrap import sentry_metrics_runtime
 from potpie_context_engine.domain.embedding_modes import normalize_embedding_mode
 from potpie_context_engine.core.lifecycle import SetupPlan, SetupReport
+from potpie_context_engine.core.errors import CapabilityNotImplemented
 from potpie_context_engine.core.ports.agent_context import StatusReport
 from potpie_context_engine.requests import DataPlaneStatusRequest, QualityRequest
 
@@ -159,19 +164,22 @@ def register(root: typer.Typer) -> None:
             help=(
                 "Embedding mode for local semantic search "
                 "(auto, sentence-transformers, local, none). Defaults to auto: "
-                "sentence-transformers when the potpie[embeddings] extra is "
-                "installed, otherwise the bundled hashing embedder."
+                "all-MiniLM-L6-v2 on ONNX Runtime when the potpie[embeddings] "
+                "or potpie[embeddings-gpu] extra is installed, otherwise the "
+                "bundled hashing embedder."
             ),
         ),
         embedding_model: str = typer.Option(
             None,
             "--embedding-model",
-            help="SentenceTransformer model to prepare during setup.",
+            help="Embedding model to prepare during setup (one fastembed supports).",
         ),
     ) -> None:
         """Idempotent first-run: provision config, storage, daemon, default pot, skills."""
         with contract():
             _pin_setup_to_this_machine()
+            if not dry_run:
+                _migrate_home_before_setup()
             json_output = is_json()
             human_output = not json_output
             interactive_onboarding = (
@@ -261,7 +269,9 @@ def register(root: typer.Typer) -> None:
                 agent=agent,
                 scan=scan,
                 assume_yes=yes,
-                defer_default_pot=interactive_onboarding,
+                # The pot is created in the checklist even in the wizard; only
+                # skills wait for the user's agent choice.
+                defer_default_pot=False,
                 defer_skills=interactive_onboarding,
                 embeddings=selected_embeddings,
                 embedding_model=selected_embedding_model,
@@ -316,6 +326,7 @@ def register(root: typer.Typer) -> None:
                         use_rich=True,
                         config_home=getattr(get_daemon_service(host), "home", None),
                         observer=setup_observer,
+                        defer_embeddings=interactive_onboarding,
                     )
                 elif stream_plain_progress:
                     report = setup_ux.run_setup_plain(
@@ -325,6 +336,7 @@ def register(root: typer.Typer) -> None:
                         agent=agent,
                         scan=scan,
                         observer=setup_observer,
+                        defer_embeddings=interactive_onboarding,
                     )
                 else:
                     report = get_setup_service(host).run(plan)
@@ -364,10 +376,15 @@ def register(root: typer.Typer) -> None:
                     ),
                 )
             if interactive_onboarding and report.ok:
+                # The checklist left the embedding model out; it downloads
+                # while the user answers the wizard's questions.
                 setup_ux.maybe_prompt_github_login(
                     repo=Path(repo),
                     setup_agent=agent,
                     default_pot_name=pot,
+                    embeddings=setup_ux.BackgroundEmbeddings(
+                        get_setup_service(host), plan, observer=setup_observer
+                    ),
                 )
 
             if not report.ok:
@@ -586,24 +603,34 @@ def register(root: typer.Typer) -> None:
         )
     )
 
-    def _emit_config_list() -> None:
+    def _emit_config_list(pot: str | None = None) -> None:
         config = get_config_service().list_public()
-        payload = {
+        payload: dict[str, object] = {
             "config": config,
             "known_keys": list(KNOWN_CONFIG_KEYS),
         }
-        if not config:
-            human = "config: (empty)"
-        else:
-            lines = [f"{key}={value}" for key, value in config.items()]
-            human = "\n".join(lines)
-        emit(payload, human=human)
+        lines = [f"{key}={value}" for key, value in config.items()]
+        if pot is not None:
+            directory, pot_id = _pot_settings_target(pot)
+            pot_values = {
+                key: public_config_value(key, value)
+                for key, value in sorted(directory.pot_settings(pot_id=pot_id).items())
+            }
+            payload["pot"] = {"pot_id": pot_id, "settings": pot_values}
+            lines += [
+                f"{key}={value}  (pot {pot_id})" for key, value in pot_values.items()
+            ]
+        emit(payload, human="\n".join(lines) or "config: (empty)")
 
     @config_app.command("list")
-    def config_list() -> None:
+    def config_list(
+        pot: str = typer.Option(
+            None, "--pot", help="Also list this pot's own settings."
+        ),
+    ) -> None:
         """List all non-secret config entries."""
         with contract():
-            _emit_config_list()
+            _emit_config_list(pot)
 
     @config_app.command("get")
     def config_get(
@@ -614,20 +641,40 @@ def register(root: typer.Typer) -> None:
                 "(same as `potpie config list`)."
             ),
         ),
+        pot: str = typer.Option(
+            None, "--pot", help="Read this pot's own value instead of the global one."
+        ),
     ) -> None:
         with contract():
             if key is None:
-                _emit_config_list()
+                _emit_config_list(pot)
                 return
             # Distinct from the omitted argument above: `config get ''` reads a
             # key that cannot exist and must not answer like an unset one.
             key = require_text(key, argument="key", example="potpie config get backend")
+            if pot is not None:
+                directory, pot_id = _pot_settings_target(pot)
+                value = directory.pot_settings(pot_id=pot_id).get(key)
+                value = public_config_value(key, value)
+                emit(
+                    {key: value, "pot_id": pot_id},
+                    human=f"{key}={value}  (pot {pot_id})",
+                )
+                return
             value = get_config_service().get(key)
             value = public_config_value(key, value)
             emit({key: value}, human=f"{key}={value}")
 
     @config_app.command("set")
-    def config_set(key: str, value: str) -> None:
+    def config_set(
+        key: str,
+        value: str,
+        pot: str = typer.Option(
+            None,
+            "--pot",
+            help="Set the value for one pot only; it overrides the global value there.",
+        ),
+    ) -> None:
         """Persist one known config key. The write keeps the value; the echo does not.
 
         The catalog check turns a typo into a refusal instead of a persisted key
@@ -654,11 +701,27 @@ def register(root: typer.Typer) -> None:
                     ),
                     exit_code=EXIT_VALIDATION,
                 )
+            # A blank value would persist as "" and be skipped by resolution:
+            # stored, listed, and read by nothing. `unset` is how to clear one.
+            value = require_text(
+                value, argument="value", example=f"potpie config unset {key}"
+            ).strip()
+            # An older spelling follows its setting's rules: the runtime reads
+            # it only where it reads the setting itself.
+            setting = SETTINGS.canonical(key)
             if key == "resource_index":
                 value = _require_resource_index_profile(value)
-            if key == GRAPH_PROTOCOLS_KEY:
-                value = _require_switch(key, value)
-            get_config_service().set(key, value)
+            elif setting is not None:
+                value = _require_setting_value(setting, value)
+            _require_scope(
+                setting.key if setting else key, "pot" if pot is not None else "global"
+            )
+            pot_id = None
+            if pot is not None:
+                directory, pot_id = _pot_settings_target(pot)
+                directory.set_pot_setting(pot_id=pot_id, key=key, value=value)
+            else:
+                get_config_service().set(key, value)
             shown = public_config_value(key, value)
             payload: dict[str, object] = {
                 "key": key,
@@ -667,13 +730,19 @@ def register(root: typer.Typer) -> None:
                 "persisted": True,
             }
             human = f"set {key}={shown}"
-            if key in _STARTUP_CONFIG_KEYS:
-                payload.update(_STARTUP_CONFIG_NOTE)
-                human += f"\n{_STARTUP_CONFIG_NOTE['next_action']}"
+            if pot_id is not None:
+                payload["pot_id"] = pot_id
+                human += f" for pot {pot_id}"
+            payload, human = _with_restart_note(key, payload, human)
             emit(payload, human=human)
 
     @config_app.command("unset")
-    def config_unset(key: str) -> None:
+    def config_unset(
+        key: str,
+        pot: str = typer.Option(
+            None, "--pot", help="Remove this pot's own value for the key."
+        ),
+    ) -> None:
         """Remove one config key. Accepts keys the catalog no longer knows.
 
         Ungated on purpose, where ``set`` is gated: the write gate strands every
@@ -685,15 +754,93 @@ def register(root: typer.Typer) -> None:
             key = require_text(
                 key, argument="key", example="potpie config unset github_token"
             )
-            removed = get_config_service().unset(key)
-            payload: dict[str, object] = {"key": key, "removed": removed}
-            human = (
-                f"unset {key}" if removed else f"{key} was not set (nothing removed)"
-            )
-            if removed and key in _STARTUP_CONFIG_KEYS:
-                payload.update(_STARTUP_CONFIG_NOTE)
-                human += f"\n{_STARTUP_CONFIG_NOTE['next_action']}"
+            payload: dict[str, object] = {"key": key}
+            if pot is not None:
+                directory, pot_id = _pot_settings_target(pot)
+                removed = directory.unset_pot_setting(pot_id=pot_id, key=key)
+                payload.update(removed=removed, pot_id=pot_id)
+                human = (
+                    f"unset {key} for pot {pot_id}"
+                    if removed
+                    else f"{key} was not set for pot {pot_id} (nothing removed)"
+                )
+            else:
+                removed = get_config_service().unset(key)
+                payload["removed"] = removed
+                human = (
+                    f"unset {key}"
+                    if removed
+                    else f"{key} was not set (nothing removed)"
+                )
+            if removed:
+                payload, human = _with_restart_note(key, payload, human)
             emit(payload, human=human)
+
+    @config_app.command("explain")
+    def config_explain(
+        key: str,
+        pot: str = typer.Option(
+            None,
+            "--pot",
+            help="Pot whose own value to consider (default: the pot search uses here).",
+        ),
+    ) -> None:
+        """Show a setting's effective value, which layer supplied it, and every layer."""
+        with contract():
+            key = require_text(
+                key, argument="key", example="potpie config explain resource_index"
+            )
+            setting = SETTINGS.get(key)
+            if setting is None:
+                fail(
+                    code="validation_error",
+                    message=f"unknown config key {key!r}",
+                    detail={"key": key, "known_keys": list(KNOWN_CONFIG_KEYS)},
+                    next_action=f"use one of: {', '.join(KNOWN_CONFIG_KEYS)}",
+                    exit_code=EXIT_VALIDATION,
+                )
+            directory = pot_id = None
+            if pot is not None:
+                # Checked first so a bad or blank --pot is refused for every
+                # key, not only the ones a pot can set.
+                _require_scope(key, "pot")
+                directory, pot_id = _pot_settings_target(pot)
+            elif "pot" in setting.scopes:
+                directory, pot_id = _implicit_pot_settings_target()
+            resolver = SettingsResolver(config=get_config_service(), pots=directory)
+            layers = resolver.layers(key, pot_id=pot_id)
+            try:
+                resolved = resolver.resolve_layers(key, layers)
+            except SettingError as exc:
+                fail(
+                    code="validation_error",
+                    message=_public_message(key, str(exc), *layers.values()),
+                    detail={"key": key},
+                    next_action=exc.recommended_next_action,
+                    exit_code=EXIT_VALIDATION,
+                )
+            shown = public_config_value(key, resolved.value)
+            payload = {
+                "key": key,
+                "value": shown,
+                "source": resolved.source,
+                "description": setting.description,
+                "choices": list(setting.choices),
+                "scopes": sorted(setting.scopes),
+                "env": setting.env,
+                "pot_id": pot_id,
+                "layers": {
+                    layer: _public_layer_value(setting, raw)
+                    for layer, raw in layers.items()
+                },
+            }
+            lines = [f"{key}={shown}  (from {resolved.source})"]
+            lines += [
+                f"  {layer:<8} {_public_layer_value(setting, raw) or '-'}"
+                for layer, raw in layers.items()
+                if layer != "request"
+            ]
+            emit(payload, human="\n".join(lines))
 
     root.add_typer(config_app, name="config")
 
@@ -809,7 +956,6 @@ def _resource_doctor_human(resources: dict, index: dict) -> str:
 
 #: Keys the local runtime reads once, when it is composed. A daemon that is
 #: already running keeps serving the value it started with.
-_STARTUP_CONFIG_KEYS: frozenset[str] = frozenset({GRAPH_PROTOCOLS_KEY})
 _STARTUP_CONFIG_NOTE: dict[str, object] = {
     "restart_required": True,
     "next_action": (
@@ -819,22 +965,128 @@ _STARTUP_CONFIG_NOTE: dict[str, object] = {
 }
 
 
-def _require_switch(key: str, value: str) -> str:
-    """``on`` or ``off`` for an on/off key, refusing anything else.
+def _with_restart_note(
+    key: str, payload: dict[str, object], human: str
+) -> tuple[dict[str, object], str]:
+    """Add the restart note when the runtime reads ``key`` only at startup."""
+    setting = SETTINGS.canonical(key)
+    if setting is None or not setting.restart_required:
+        return payload, human
+    return {**payload, **_STARTUP_CONFIG_NOTE}, (
+        f"{human}\n{_STARTUP_CONFIG_NOTE['next_action']}"
+    )
 
-    Refused here rather than read as off later: a typo would otherwise leave
-    the feature silently disabled with ``config get`` showing the typo.
+
+def _public_message(key: str, message: str, *values: str | None) -> str:
+    """``message`` without the rejected values it quotes.
+
+    A rejected value can hold a credential in a form redaction cannot parse,
+    such as a malformed URL, so the error names the key and layer instead.
     """
-    normalized = normalize_switch(value)
-    if normalized is None:
+    for raw in values:
+        if raw and raw.strip():
+            for text in dict.fromkeys((raw, raw.strip())):
+                message = message.replace(f" (got {text!r})", "")
+                message = message.replace(repr(text), "the given value")
+    return message
+
+
+def _public_layer_value(setting: Setting, raw: str | None) -> str | None:
+    """A layer's value as ``get`` shows it, or ``<invalid>`` for one not allowed.
+
+    An overridden layer is never validated, and a value it does not allow can
+    hold a credential that redaction cannot parse, such as a malformed URL.
+    """
+    if raw is None or not raw.strip():
+        return raw
+    try:
+        setting.normalize(raw)
+    except SettingError:
+        return "<invalid>"
+    return public_config_value(setting.key, raw)
+
+
+def _require_setting_value(setting: Setting, value: str) -> str:
+    """The value normalized as the setting allows, refusing anything else.
+
+    Refused here rather than read later: a typo would otherwise leave the
+    feature silently on its default with ``config get`` showing the typo.
+    """
+    try:
+        return setting.normalize(value)
+    except SettingError as exc:
         fail(
             code="validation_error",
-            message=f"{key} must be one of: {', '.join(SWITCH_VALUES)} (got {value!r})",
-            detail={"key": key, "values": list(SWITCH_VALUES)},
-            next_action=f"potpie config set {key} on",
+            message=_public_message(setting.key, str(exc), value),
+            detail={"key": setting.key, "values": list(setting.choices)},
+            next_action=exc.recommended_next_action,
             exit_code=EXIT_VALIDATION,
         )
-    return normalized
+
+
+def _require_scope(key: str, scope: str) -> None:
+    """Refuse a write or read at a layer the setting does not support."""
+    setting = SETTINGS.get(key)
+    if setting is None or scope in setting.scopes:
+        return
+    if scope == "pot":
+        per_pot = [s.key for s in SETTINGS if "pot" in s.scopes]
+        fail(
+            code="validation_error",
+            message=f"{key} can only be set globally, not per pot",
+            detail={"key": key, "pot_settings": per_pot},
+            next_action=f"drop --pot: potpie config set {key} <value>",
+            exit_code=EXIT_VALIDATION,
+        )
+    fail(
+        code="validation_error",
+        message=f"{key} can only be set per pot, not globally",
+        detail={"key": key},
+        next_action=f"potpie config set {key} <value> --pot <pot>",
+        exit_code=EXIT_VALIDATION,
+    )
+
+
+def _pot_settings_directory(host):
+    """The current origin's pot directory, refusing one without pot settings."""
+    directory = pot_directory(runtime=host)
+    if not getattr(directory, "supports_pot_settings", False):
+        raise CapabilityNotImplemented(
+            "host.pot_settings",
+            detail="this host does not store per-pot settings",
+            recommended_next_action="use a local pot, or set the value globally",
+        )
+    return directory
+
+
+def _pot_settings_target(pot: str):
+    """The pot directory that stores per-pot settings, and the named pot's id.
+
+    The ref is resolved first: a qualified ref such as ``managed:api`` moves
+    the invocation to its origin, and the settings must come from that origin.
+    """
+    host = get_root_runtime()
+    pot_id = resolve_pot_id(host, pot, infer_from_repo=False)
+    return _pot_settings_directory(host), pot_id
+
+
+def _implicit_pot_settings_target():
+    """The pot ``search`` would use here, or no pot when there is none.
+
+    Same order as every pot-scoped command (repo default, the one pot linked to
+    this repo, the active pot), so ``explain`` describes the pot a search in
+    this directory actually reads. With no pot at all only the global layers
+    apply. A host without per-pot settings has no pot layer.
+    """
+    host = get_root_runtime()
+    directory = pot_directory(runtime=host)
+    if not getattr(directory, "supports_pot_settings", False):
+        return None, None
+    routing = repo_effective_pot_info(host)
+    if routing["effective_pot"] is None and routing["status"] != "ambiguous":
+        return None, None
+    # Ambiguity is refused here as search refuses it.
+    return directory, resolve_pot_id(host)
 
 
 def _require_resource_index_profile(value: str) -> str:
@@ -848,18 +1100,18 @@ def _require_resource_index_profile(value: str) -> str:
         KNOWN_PROFILES,
     )
 
-    normalized = value.strip().lower().replace("-", "_")
-    if normalized in {"off", "disabled"}:
-        normalized = "none"
-    if normalized not in KNOWN_PROFILES:
+    try:
+        return SETTINGS.require("resource_index").normalize(value)
+    except SettingError:
         fail(
             code="validation_error",
-            message=f"unknown resource index profile {value!r}",
+            message=_public_message(
+                "resource_index", f"unknown resource index profile {value!r}", value
+            ),
             detail={"key": "resource_index", "profiles": list(KNOWN_PROFILES)},
             next_action=f"use one of: {', '.join(KNOWN_PROFILES)}",
             exit_code=EXIT_VALIDATION,
         )
-    return normalized
 
 
 def _build_context_status_report(
@@ -1099,7 +1351,7 @@ def _setup_embedding_model(raw: str | None) -> str:
     if raw is not None and raw.strip():
         return raw.strip()
     configured = configured_embedding_model()
-    return configured or DEFAULT_SENTENCE_TRANSFORMER_MODEL
+    return configured or DEFAULT_EMBEDDING_MODEL
 
 
 def _apply_setup_embedding_env(
@@ -1233,6 +1485,39 @@ def _managed_doctor(host) -> None:
             + f"\n{_document_parser_human(parser)}"
         ),
     )
+
+
+def _migrate_home_before_setup() -> None:
+    """Upgrade or refuse the home before setup builds anything that writes to it.
+
+    A running daemon holds the stores and upgrades them when it restarts, so
+    setup goes on; any other refusal stops setup before it changes the home.
+    """
+    from potpie.setup.data_migrations import (
+        DaemonHoldsHome,
+        DataMigrationError,
+        GraphServerRunning,
+        migrate_home,
+    )
+
+    try:
+        migrate_home()
+    except GraphServerRunning as exc:
+        fail(
+            code="migration_blocked",
+            message=str(exc),
+            next_action="stop the other Potpie process, then run 'potpie setup' again",
+            exit_code=EXIT_UNAVAILABLE,
+        )
+    except DaemonHoldsHome:
+        return
+    except DataMigrationError as exc:
+        fail(
+            code="migration_failed",
+            message=str(exc),
+            next_action="reinstall the previous Potpie release, or upgrade Potpie",
+            exit_code=EXIT_UNAVAILABLE,
+        )
 
 
 def _pin_setup_to_this_machine() -> None:

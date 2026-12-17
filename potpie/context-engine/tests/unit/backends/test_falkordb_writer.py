@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -852,10 +853,15 @@ def test_a_settings_file_with_no_pidfile_counts_as_unclean(tmp_path) -> None:
     assert _died_without_saving(path) is True
 
 
-def test_unclean_shutdown_without_an_aof_refuses_to_serve(tmp_path) -> None:
+def test_unclean_shutdown_without_an_aof_refuses_to_serve(
+    tmp_path, monkeypatch
+) -> None:
     # The data on disk may predate writes that were reported as committed.
     # Answering from it would be a confident wrong answer, which is worse for a
     # memory product than an error.
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    monkeypatch.setattr(falkordb_writer, "_CLEAN_EXIT_WAIT_S", 0.2)
     path = _lite_db(tmp_path)
     _write_settings(path, pid=_dead_pid())
 
@@ -864,6 +870,34 @@ def test_unclean_shutdown_without_an_aof_refuses_to_serve(tmp_path) -> None:
 
     # The refusal is only useful if it names the way out.
     assert ".settings" in (exc.value.recommended_next_action or "")
+
+
+def test_a_clean_exit_still_removing_its_settings_file_serves_normally(
+    tmp_path, monkeypatch
+) -> None:
+    # A clean exit stops the server and removes the settings file only after
+    # it: an older daemon does this at interpreter exit, after releasing the
+    # daemon lock, so the next start can look in between and must wait.
+    from potpie_context_engine.adapters.outbound.graph import falkordb_writer
+
+    path = _lite_db(tmp_path)
+    _write_settings(path, pid=_dead_pid())
+    waits: list[bool] = []
+
+    def _exit_finishes(_seconds: float) -> None:
+        # Only once the check has seen the stale file and waits on it.
+        waits.append(_died_without_saving(path))
+        os.remove(path + ".settings")
+
+    monkeypatch.setattr(
+        falkordb_writer,
+        "time",
+        SimpleNamespace(monotonic=time.monotonic, sleep=_exit_finishes),
+    )
+
+    _refuse_untrustworthy_state(path)  # must not raise
+
+    assert waits == [True]
 
 
 def test_unclean_shutdown_with_a_complete_aof_serves_normally(tmp_path) -> None:
