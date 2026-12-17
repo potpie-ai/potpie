@@ -190,7 +190,7 @@ class DefaultSetupOrchestrator:
             plan=plan, steps=tuple(_planned_steps(plan)), ok_to_run=True
         )
 
-    def run(self, plan: SetupPlan) -> SetupReport:
+    def run(self, plan: SetupPlan, *, defer_embeddings: bool = False) -> SetupReport:
         def hard(step: str) -> bool:
             return _is_hard(step, plan.host_mode)
 
@@ -205,11 +205,7 @@ class DefaultSetupOrchestrator:
             migrated,
             self._step("config", hard("config"), lambda: self._config(plan)),
             self._step("installer", hard("installer"), self._installer),
-            self._step(
-                "embeddings.model",
-                hard("embeddings.model"),
-                lambda: self._embedding_model(plan),
-            ),
+            *([] if defer_embeddings else [self.prepare_embeddings(plan)]),
             self._step(
                 "backend.provision",
                 hard("backend.provision"),
@@ -246,6 +242,15 @@ class DefaultSetupOrchestrator:
             ),
         ]
         return SetupReport(plan=plan, steps=tuple(steps))
+
+    def prepare_embeddings(self, plan: SetupPlan) -> StepResult:
+        """Run the soft embedding-model step on its own, for example on a worker
+        thread while the interactive wizard asks its questions."""
+        return self._step(
+            "embeddings.model",
+            _is_hard("embeddings.model", plan.host_mode),
+            lambda: self._embedding_model(plan),
+        )
 
     # --- step runner --------------------------------------------------------
     def _step(self, name: str, hard: bool, fn: Callable[[], object]) -> StepResult:
