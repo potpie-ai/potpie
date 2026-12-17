@@ -62,7 +62,7 @@ def ui_command(
         host = get_root_runtime()
         daemon = get_daemon_service(host)
         can_serve_ui = ui_installed()
-        if not can_serve_ui:
+        if not can_serve_ui and pot:
             # Another installation may already be serving the explorer. Check
             # without starting a daemon that has no UI packages.
             daemon_status = daemon.status()
@@ -74,10 +74,8 @@ def ui_command(
                 )
                 return
 
-        # Resolve the pot before starting the daemon: a qualified ref like 'managed:api'
-        # moves the target origin, and the URL has to name the host the pot id
-        # was looked up on, or the explorer reads an id from one graph against
-        # the other.
+        # A qualified ref like 'managed:api' moves the target origin. The URL
+        # must name the host where the pot was looked up.
         pot_id = resolve_pot_id(host, pot) if pot else None
         target = current_origin()
         if can_serve_ui:
@@ -85,7 +83,24 @@ def ui_command(
                 daemon.ensure()
             except Exception:  # noqa: BLE001 — fall through to the discovery check
                 pass
-            daemon_status = daemon.status()
+        # Pot lookup can outlast a daemon restart. Discover the URL now and use
+        # only the credential that was present throughout authenticated status.
+        headers = _auth_headers(daemon)
+        daemon_status = daemon.status()
+        if headers != _auth_headers(daemon):
+            fail(
+                code="daemon_changed",
+                message="The daemon credential changed while opening the graph explorer.",
+                next_action="run 'potpie ui' again",
+            )
+            return
+        if not can_serve_ui and daemon_status.get("url") in (None, "", "none"):
+            fail(
+                code="ui_not_installed",
+                message="The graph explorer is not installed.",
+                next_action=UI_INSTALL_HINT,
+            )
+            return
         if not daemon_status.get("ready") or not daemon_status.get("url"):
             fail(
                 code="daemon_unavailable",
@@ -104,7 +119,6 @@ def ui_command(
         params: dict[str, str] = {"host": target}
         if pot_id:
             params["pot"] = pot_id
-        headers = _auth_headers(daemon)
         warning = _probe_ui(base, headers)
         if warning is None:
             code, warning = _handoff_code(base, headers)

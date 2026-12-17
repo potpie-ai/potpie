@@ -292,6 +292,40 @@ def test_a_serving_daemon_is_used_without_the_extra_here(calls, monkeypatch) -> 
     assert payload["url"] == f"{BASE}/ui?host=local&k=handoff-code"
 
 
+def test_thin_cli_refreshes_the_explorer_url_after_pot_lookup(
+    daemon, calls, monkeypatch
+) -> None:
+    import sys
+
+    monkeypatch.setitem(sys.modules, "fastapi", None)
+    new_url = "http://127.0.0.1:8766"
+
+    def resolve(_host, _pot):
+        monkeypatch.setattr(daemon, "status", lambda: {"ready": True, "url": new_url})
+        return "resolved-pot"
+
+    monkeypatch.setattr(ui_cmd, "resolve_pot_id", resolve)
+
+    payload = _run_json("--no-open", "--pot", "test-pot")
+
+    assert payload["url"] == f"{new_url}/ui?host=local&pot=resolved-pot&k=handoff-code"
+
+
+def test_a_credential_change_during_status_stops_the_handoff(
+    daemon, calls, monkeypatch
+) -> None:
+    def status() -> dict[str, Any]:
+        write_daemon_credential(daemon.home, TOKEN + "-new-boot")
+        return {"ready": True, "url": BASE}
+
+    monkeypatch.setattr(daemon, "status", status)
+
+    payload = _run_failing_json("--no-open")
+
+    assert payload["code"] == "daemon_changed"
+    assert calls == {}
+
+
 def test_missing_extra_leaves_a_stopped_daemon_stopped(daemon, monkeypatch) -> None:
     import sys
 
