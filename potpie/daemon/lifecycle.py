@@ -520,10 +520,11 @@ class Daemon:
             yield
             return
         lock = RuntimeOwnershipLock((self.home / START_LOCK_FILENAME).resolve())
+        # An owned child can wait stop_timeout_s twice (typed shutdown, then SIGTERM).
         deadline = (
             time.monotonic()
             + self.startup_timeout_s
-            + self.stop_timeout_s
+            + 2 * self.stop_timeout_s
             + _START_LOCK_MARGIN_S
         )
         while isinstance(lock.acquire(), Failure):
