@@ -591,11 +591,30 @@ def test_setup_names_an_explicit_model_it_cannot_load(
     assert ("potpie[embeddings]" in capsys.readouterr().out) is shown
 
 
-def test_a_known_model_reports_its_own_size_before_it_loads(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("all-MiniLM-L6-v2", 384),
+        ("BAAI/bge-base-en-v1.5", 768),
+        # Not in fastembed's registry: only then does configuration decide.
+        ("acme/custom-encoder", 1536),
+    ],
+)
+def test_a_model_reports_its_own_size_before_it_loads(
+    monkeypatch: pytest.MonkeyPatch, model: str, expected: int
 ) -> None:
     # Setup can provision the vector index before the model loads; a stale
     # configured size must not give that index the wrong dimensions.
     monkeypatch.setenv("CONTEXT_ENGINE_EMBEDDING_DIMENSIONS", "1536")
 
-    assert local_embedder.OnnxEmbedder().dimensions == 384
+    def _size(name: str) -> int:
+        sizes = {"BAAI/bge-base-en-v1.5": 768}
+        if name not in sizes:
+            raise ValueError(f"Embedding size for model {name} was None.")
+        return sizes[name]
+
+    fake = types.ModuleType("fastembed")
+    fake.TextEmbedding = types.SimpleNamespace(get_embedding_size=_size)
+    monkeypatch.setitem(sys.modules, "fastembed", fake)
+
+    assert local_embedder.OnnxEmbedder(model_name=model).dimensions == expected
