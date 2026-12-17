@@ -270,7 +270,9 @@ def register(root: typer.Typer) -> None:
                 agent=agent,
                 scan=scan,
                 assume_yes=yes,
-                defer_default_pot=interactive_onboarding,
+                # The pot is created in the checklist even in the wizard; only
+                # skills wait for the user's agent choice.
+                defer_default_pot=False,
                 defer_skills=interactive_onboarding,
                 embeddings=selected_embeddings,
                 embedding_model=selected_embedding_model,
@@ -325,6 +327,7 @@ def register(root: typer.Typer) -> None:
                         use_rich=True,
                         config_home=getattr(get_daemon_service(host), "home", None),
                         observer=setup_observer,
+                        defer_embeddings=interactive_onboarding,
                     )
                 elif stream_plain_progress:
                     report = setup_ux.run_setup_plain(
@@ -334,6 +337,7 @@ def register(root: typer.Typer) -> None:
                         agent=agent,
                         scan=scan,
                         observer=setup_observer,
+                        defer_embeddings=interactive_onboarding,
                     )
                 else:
                     report = get_setup_service(host).run(plan)
@@ -373,10 +377,15 @@ def register(root: typer.Typer) -> None:
                     ),
                 )
             if interactive_onboarding and report.ok:
+                # The checklist left the embedding model out; it downloads
+                # while the user answers the wizard's questions.
                 setup_ux.maybe_prompt_github_login(
                     repo=Path(repo),
                     setup_agent=agent,
                     default_pot_name=pot,
+                    embeddings=setup_ux.BackgroundEmbeddings(
+                        get_setup_service(host), plan, observer=setup_observer
+                    ),
                 )
 
             if not report.ok:
