@@ -46,7 +46,7 @@ def test_no_config_defaults_to_bundled_hashing_embedder(
     embedder = local_embedder.build_embedder()
 
     assert isinstance(embedder, HashingEmbedder)
-    assert embedder.name == "local-hashing-v1"
+    assert embedder.name == "local-hashing-v2"
 
 
 def test_build_embedder_reads_setup_config(
@@ -350,9 +350,9 @@ def test_base_install_reports_the_builtin_embedder_as_information() -> None:
     step = orchestrator._embedding_model(SetupPlan(embeddings="auto"))  # noqa: SLF001
 
     assert step.state == SKIPPED
-    assert step.detail.startswith("using the built-in local-hashing-v1 embedder")
+    assert step.detail.startswith("using the built-in local-hashing-v2 embedder")
     assert "potpie[embeddings]" in step.detail
-    assert step.metadata["fallback"] == "local-hashing-v1"
+    assert step.metadata["fallback"] == "local-hashing-v2"
 
 
 def test_an_explicit_semantic_choice_without_the_extra_fails_the_step() -> None:

@@ -34,7 +34,6 @@ import json
 import logging
 import math
 import os
-import re
 import threading
 import warnings
 from contextlib import contextmanager
@@ -56,10 +55,10 @@ from potpie_context_engine.core.ports.resource_index import (
     embedding_model_is_calibrated,
 )
 from potpie_context_engine.domain.ports.embedder import EmbedderPort
+from potpie_context_engine.domain.words import words as split_words
 
 _DEFAULT_DIMENSIONS = 256
 DEFAULT_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
-_WORD_RE = re.compile(r"[a-z0-9]+")
 _CHAR_NGRAM_MIN = 3
 _CHAR_NGRAM_MAX = 4
 #: Words up to this length share cached contributions; longer ones are rare.
@@ -83,7 +82,9 @@ class HashingEmbedder:
     """Deterministic feature-hashing embedder (the bundled local default)."""
 
     dimensions: int = _DEFAULT_DIMENSIONS
-    name: str = "local-hashing-v1"
+    # v2: words in every script, not ASCII only. The new name tells stores
+    # that vectors written by v1 are in a different space and need re-embedding.
+    name: str = "local-hashing-v2"
 
     calibrated: bool = False
     """Its cosine ranks, but does not measure meaning — see ``EmbedderPort``.
@@ -103,7 +104,9 @@ class HashingEmbedder:
     def embed(self, text: str) -> tuple[float, ...]:
         vec = [0.0] * self.dimensions
         if text:
-            for word in _WORD_RE.findall(text.lower()):
+            # Letters, digits and combining marks in any script. Underscore
+            # still separates words, as the ASCII-only pattern did.
+            for word in split_words(text, underscore=False):
                 contributions = (
                     _word_contributions(word, self.dimensions)
                     if len(word) <= _CACHED_WORD_CHARS

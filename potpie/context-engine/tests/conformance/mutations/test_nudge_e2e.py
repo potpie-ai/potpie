@@ -133,7 +133,7 @@ def test_loop_runs_without_any_api_key(monkeypatch) -> None:
     assert agent_planner_enabled() is False  # LLM reconciliation parked
     embedder = HashingEmbedder()
     assert embedder is not None
-    assert embedder.name == "local-hashing-v1"  # bundled, dependency-free
+    assert embedder.name == "local-hashing-v2"  # bundled, dependency-free
 
     nudge, svc = _stack()
     _seed_bug(svc)

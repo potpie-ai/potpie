@@ -21,7 +21,7 @@ class EmbedderPort(Protocol):
 
     @property
     def name(self) -> str:
-        """Stable embedder identifier (e.g. ``local-hashing-v1``)."""
+        """Stable embedder identifier (e.g. ``local-hashing-v2``)."""
         ...
 
     @property

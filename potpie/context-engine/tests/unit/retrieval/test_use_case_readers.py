@@ -13,6 +13,8 @@ from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from potpie_context_engine.adapters.outbound.graph.in_memory_reader import (
     InMemoryClaimQueryStore,
 )
@@ -164,6 +166,103 @@ def test_coding_preferences_reader_scope_filters_off_irrelevant_policies() -> No
     assert "policy:no-eval" not in keys
 
 
+def test_coding_preferences_reader_honours_every_listed_repo_and_list_rule_scopes() -> (
+    None
+):
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:api-rule",
+            object_key="repo:acme/api",
+            fact="api rule",
+        )
+    )
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:ledger-only",
+            object_key="scope:any",
+            fact="ledger rule",
+            properties={"code_scope": {"services": ["ledger"]}},
+        )
+    )
+    reader = CodingPreferencesReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(
+        ReadRequest(
+            pot_id="pot-1",
+            scope={"repos": ["acme/web", "acme/api"], "service": "payments"},
+            max_items=10,
+        )
+    )
+
+    keys = [r.candidate.payload["subject_key"] for r in response.items]
+    assert keys == ["policy:api-rule"]
+
+
+def test_coding_preferences_reader_applies_plural_file_paths_and_rejects_unreadable_scopes() -> (
+    None
+):
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:payments-only",
+            object_key="repo:acme/api",
+            fact="payments rule",
+            properties={"code_scope": {"file_paths": ["src/payments/**"]}},
+        )
+    )
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:garbled",
+            object_key="scope:any",
+            fact="garbled rule",
+            properties={"code_scope": {"services": {"name": "ledger"}}},
+        )
+    )
+    reader = CodingPreferencesReader(claim_query=store, ranker=RankingService())
+
+    def keys(scope: dict[str, str]) -> list[str]:
+        response = reader.read(ReadRequest(pot_id="pot-1", scope=scope, max_items=10))
+        return [r.candidate.payload["subject_key"] for r in response.items]
+
+    assert keys({"repo": "acme/api", "file_path": "src/auth/login.py"}) == []
+    assert keys({"repo": "acme/api", "file_path": "src/payments/client.py"}) == [
+        "policy:payments-only"
+    ]
+    assert keys({}) == ["policy:payments-only"]
+
+
+@pytest.mark.parametrize(
+    ("fact", "query", "expected"),
+    [
+        ("Retry after a timeout.", "timeout retry", True),
+        ("Raise the DB pool size", "db pool", True),
+        ("Request timeout in the UI", "db timeout", False),
+        ("The decision was made last week", "ci", False),
+        ("Fix the flaky CI/CD pipeline", "ci", True),
+        ("ログイン 失敗 タイムアウト", "タイムアウト", True),
+        ("कि", "की", False),
+        ("किताब पढ़ो", "किताब", True),
+    ],
+)
+def test_row_matches_query_compares_whole_words(
+    fact: str, query: str, expected: bool
+) -> None:
+    row = _row(
+        predicate="DECIDED",
+        subject_key="decision:x",
+        object_key="service:x",
+        fact=fact,
+        source_ref="src:1",
+        claim_key="claim:1",
+    )
+    assert row_matches_query(row, query, threshold=1.1) is expected
+
+
 def test_coding_preferences_reader_semantic_query_surfaces_matching_fact() -> None:
     store = _coding_preferences_reader_setup_store()
     reader = CodingPreferencesReader(claim_query=store, ranker=RankingService())
@@ -186,7 +285,8 @@ def test_coding_preferences_reader_query_filters_out_non_matching_preferences() 
         ReadRequest(
             pot_id="pot-1",
             scope={"language": "python"},
-            query="does-not-exist-12345",
+            # Hyphens split words, so the query must share no word with a rule.
+            query="qwzx-vbnm-12345",
             max_items=5,
         )
     )
@@ -2160,6 +2260,199 @@ def test_infra_topology_depth_disclosure_reader_bound_is_the_view_contracts_boun
         2,
         response.meta["effective_depth"],
     )
+
+
+def test_coding_preferences_reader_skips_a_rule_with_an_unkeyable_service() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:bad",
+            object_key="scope:any",
+            fact="bad rule",
+            properties={"code_scope": {"services": ["payments", "!!!"]}},
+        )
+    )
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:good",
+            object_key="scope:any",
+            fact="good rule",
+        )
+    )
+    reader = CodingPreferencesReader(claim_query=store, ranker=RankingService())
+
+    for scope in ({}, {"service": "payments"}):
+        response = reader.read(ReadRequest(pot_id="pot-1", scope=scope, max_items=10))
+        keys = [r.candidate.payload["subject_key"] for r in response.items]
+        assert keys == ["policy:good"]
+
+
+def test_coding_preferences_reader_rejects_a_saved_path_for_another_file() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:client",
+            object_key="code:repo:acme/api:src/payments/client.py",
+            fact="client rule",
+            properties={"code_scope": {"paths": ["src/ledger/client.py"]}},
+        )
+    )
+    reader = CodingPreferencesReader(claim_query=store, ranker=RankingService())
+
+    for path in ("src/ledger/client.py", "src/payments/client.py", "src/payments"):
+        response = reader.read(
+            ReadRequest(
+                pot_id="pot-1",
+                scope={"repo": "acme/api", "file_path": path},
+                max_items=10,
+            )
+        )
+        assert response.items == (), path
+
+
+def test_coding_preferences_reader_keeps_saved_scopes_consistent() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:api",
+            object_key="repo:acme/api",
+            fact="api rule",
+        )
+    )
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:client",
+            object_key="code:repo:acme/api:src/payments/client.py",
+            fact="client rule",
+            properties={"code_scope": {"file_paths": ["src/payments/**"]}},
+        )
+    )
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:bad-project",
+            object_key="scope:any",
+            fact="bad project rule",
+            properties={"code_scope": {"project": 123}},
+        )
+    )
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:bad-service",
+            object_key="service:payments",
+            fact="bad service rule",
+            properties={"code_scope": {"services": {"name": "ledger"}}},
+        )
+    )
+    reader = CodingPreferencesReader(claim_query=store, ranker=RankingService())
+
+    def keys(scope: dict[str, object]) -> set[str]:
+        response = reader.read(ReadRequest(pot_id="pot-1", scope=scope, max_items=10))
+        return {r.candidate.payload["subject_key"] for r in response.items}
+
+    assert keys({"repos": ["REPO:acme/api"]}) >= {"policy:api"}
+    assert "policy:client" in keys(
+        {"repo": "acme/api", "file_path": "src/payments/client.py"}
+    )
+    assert "policy:bad-project" not in keys({"project": "ledger"})
+    assert not {"policy:bad-project", "policy:bad-service"} & keys({})
+
+
+def test_coding_preferences_reader_reads_a_saved_windows_path_as_the_same_file() -> (
+    None
+):
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:client",
+            object_key="code:repo:acme/api:src/payments/client.py",
+            fact="client rule",
+            properties={
+                "code_scope": {"file_path": "packages\\api\\src\\payments\\client.py"}
+            },
+        )
+    )
+    reader = CodingPreferencesReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(ReadRequest(pot_id="pot-1", max_items=10))
+
+    assert [r.candidate.payload["subject_key"] for r in response.items] == [
+        "policy:client"
+    ]
+
+
+def test_coding_preferences_reader_matches_a_package_relative_path_in_a_list() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:client",
+            object_key="code:repo:acme/api:src/payments/client.py",
+            fact="client rule",
+            properties={
+                "code_scope": {
+                    "file_paths": [
+                        "packages/api/src/payments/client.py",
+                        "src/ledger/client.py",
+                    ]
+                }
+            },
+        )
+    )
+    reader = CodingPreferencesReader(claim_query=store, ranker=RankingService())
+    response = reader.read(
+        ReadRequest(
+            pot_id="pot-1",
+            scope={
+                "repo": "acme/api",
+                "file_path": "packages/api/src/payments/client.py",
+            },
+            max_items=10,
+        )
+    )
+    assert [r.candidate.payload["subject_key"] for r in response.items] == [
+        "policy:client"
+    ]
+
+
+def test_coding_preferences_reader_keeps_the_target_file_when_a_glob_covers_it() -> (
+    None
+):
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:client",
+            object_key="code:repo:acme/api:src/payments/client.py",
+            fact="client rule",
+            properties={
+                "code_scope": {
+                    "file_paths": ["**/src/payments/client.py", "src/ledger/client.py"]
+                }
+            },
+        )
+    )
+    reader = CodingPreferencesReader(claim_query=store, ranker=RankingService())
+
+    def keys(path: str) -> list[str]:
+        response = reader.read(
+            ReadRequest(
+                pot_id="pot-1",
+                scope={"repo": "acme/api", "file_path": path},
+                max_items=10,
+            )
+        )
+        return [r.candidate.payload["subject_key"] for r in response.items]
+
+    assert keys("src/payments/client.py") == ["policy:client"]
+    assert keys("packages/other/src/payments/client.py") == []
 
 
 def test_claim_corroboration_counts_one_document_once() -> None:
