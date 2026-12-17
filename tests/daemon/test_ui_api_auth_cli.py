@@ -292,6 +292,30 @@ def test_a_serving_daemon_is_used_without_the_extra_here(calls, monkeypatch) -> 
     assert payload["url"] == f"{BASE}/ui?host=local&k=handoff-code"
 
 
+def test_missing_extra_leaves_a_stopped_daemon_stopped(daemon, monkeypatch) -> None:
+    import sys
+
+    started = False
+
+    def ensure() -> None:
+        nonlocal started
+        started = True
+
+    def status() -> dict[str, Any]:
+        if started:
+            return {"up": True, "ready": True, "url": "none"}
+        return {"up": False, "ready": False}
+
+    monkeypatch.setitem(sys.modules, "fastapi", None)
+    monkeypatch.setattr(daemon, "ensure", ensure)
+    monkeypatch.setattr(daemon, "status", status)
+
+    payload = _run_failing_json("--no-open")
+
+    assert payload["code"] == "ui_not_installed"
+    assert not daemon.status()["up"]
+
+
 def test_a_daemon_started_without_the_explorer_is_restarted(
     daemon, monkeypatch
 ) -> None:

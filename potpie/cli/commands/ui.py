@@ -60,19 +60,32 @@ def ui_command(
         from potpie.daemon.http import UI_INSTALL_HINT, ui_installed
 
         host = get_root_runtime()
-        # Resolve the pot before the daemon: a qualified ref like 'managed:api'
+        daemon = get_daemon_service(host)
+        can_serve_ui = ui_installed()
+        if not can_serve_ui:
+            # Another installation may already be serving the explorer. Check
+            # without starting a daemon that has no UI packages.
+            daemon_status = daemon.status()
+            if not daemon_status.get("url") or daemon_status["url"] == "none":
+                fail(
+                    code="ui_not_installed",
+                    message="The graph explorer is not installed.",
+                    next_action=UI_INSTALL_HINT,
+                )
+                return
+
+        # Resolve the pot before starting the daemon: a qualified ref like 'managed:api'
         # moves the target origin, and the URL has to name the host the pot id
         # was looked up on, or the explorer reads an id from one graph against
         # the other.
         pot_id = resolve_pot_id(host, pot) if pot else None
         target = current_origin()
-        daemon = get_daemon_service(host)
-        # Bring the detached daemon up if needed (in-process host is a no-op).
-        try:
-            daemon.ensure()
-        except Exception:  # noqa: BLE001 — fall through to the discovery check
-            pass
-        daemon_status = daemon.status()
+        if can_serve_ui:
+            try:
+                daemon.ensure()
+            except Exception:  # noqa: BLE001 — fall through to the discovery check
+                pass
+            daemon_status = daemon.status()
         if not daemon_status.get("ready") or not daemon_status.get("url"):
             fail(
                 code="daemon_unavailable",
@@ -80,17 +93,7 @@ def ui_command(
                 next_action="run 'potpie setup' (or 'potpie daemon restart'), then 'potpie ui'",
             )
             return
-        # The daemon decides: it may serve the explorer from packages this
-        # process lacks. Only when it serves none does this installation say
-        # whether the extra is missing or the daemon booted before it arrived.
         if daemon_status["url"] == "none":
-            if not ui_installed():
-                fail(
-                    code="ui_not_installed",
-                    message="The graph explorer is not installed.",
-                    next_action=UI_INSTALL_HINT,
-                )
-                return
             fail(
                 code="ui_not_served",
                 message="The running daemon started without the graph explorer.",
