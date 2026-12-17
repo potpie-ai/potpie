@@ -65,6 +65,7 @@ def normalize_repo_ref(value: str) -> str | None:
     raw = (value or "").strip()
     if not raw:
         return None
+    raw = raw.rstrip("/")
     if raw.endswith(".git"):
         raw = raw[:-4]
     if raw.startswith("git@") and ":" in raw:
