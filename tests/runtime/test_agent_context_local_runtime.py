@@ -7,6 +7,7 @@ the agent door, the graph service, the readers and the workbench are all real.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 
 import pytest
@@ -397,6 +398,20 @@ def test_status_reports_the_active_pot_for_a_blank_ref(runtime) -> None:
 
     assert report.pot_id == active.pot_id
     assert report.pot_summary["sources"] == ["shop-repo"]
+
+
+def test_status_reports_daemon_down_when_its_lock_file_is_unreadable(runtime) -> None:
+    class _UnreadableLock:
+        def status(self):
+            raise PermissionError("start lock")
+
+    service = dataclasses.replace(
+        runtime.engine.agent_context, daemon=_UnreadableLock()
+    )
+
+    report = service.status(StatusRequest(pot_id=""))
+
+    assert report.daemon_up is False
 
 
 def test_status_refuses_a_missing_or_archived_pot(runtime) -> None:

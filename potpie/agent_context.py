@@ -253,7 +253,7 @@ class AgentContextService:
         return StatusReport(
             pot_id=pot_id,
             profile=self.profile,
-            daemon_up=self.daemon is not None and bool(self.daemon.status().get("up")),
+            daemon_up=_daemon_up(self.daemon),
             active_pot=pot.name if pot else None,
             backend_ready=backend_ready,
             data_plane=_data_plane_dict(data_plane, quality=quality),
@@ -359,6 +359,20 @@ class QualitySummaryUnavailable:
     """The quality summary could not be read; ``detail`` says why."""
 
     detail: str
+
+
+def _daemon_up(daemon: Any) -> bool:
+    """Whether the local daemon runs; an unreadable lock file counts as down.
+
+    The pot and graph reads have already answered by now, so a local
+    filesystem error here should not cost the caller the whole report.
+    """
+    if daemon is None:
+        return False
+    try:
+        return bool(daemon.status().get("up"))
+    except OSError:
+        return False
 
 
 def _workbench_quality_summary(workbench: Any, *, pot_id: str):
