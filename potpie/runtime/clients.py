@@ -85,6 +85,7 @@ from potpie_context_engine.requests import (
     DisableRollbackRequest,
     EngineRequest,
     ExportSnapshotRequest,
+    GraphPathRequest,
     GraphSliceRequest,
     HistoryRequest,
     ImportSnapshotRequest,
@@ -104,6 +105,7 @@ from potpie_context_engine.requests import (
     ProposeRequest,
     QualityRequest,
     ReadRequest,
+    StatsRequest,
     RebuildCommitsRequest,
     RecordRequest,
     RepairRequest,
@@ -252,6 +254,9 @@ class EngineClient(ABC):
     async def graph_slice(self, request: GraphSliceRequest) -> ClientOutcome:
         return await self._dispatch(EngineOperation.GRAPH_SLICE, request)
 
+    async def graph_path(self, request: GraphPathRequest) -> ClientOutcome:
+        return await self._dispatch(EngineOperation.GRAPH_PATH, request)
+
     async def export_snapshot(self, request: ExportSnapshotRequest) -> ClientOutcome:
         return await self._dispatch(EngineOperation.EXPORT_SNAPSHOT, request)
 
@@ -294,6 +299,9 @@ class EngineClient(ABC):
 
     async def quality(self, request: QualityRequest) -> ClientOutcome:
         return await self._dispatch(EngineOperation.QUALITY, request)
+
+    async def stats(self, request: StatsRequest) -> ClientOutcome:
+        return await self._dispatch(EngineOperation.STATS, request)
 
     async def inbox_add(self, request: InboxAddRequest) -> ClientOutcome:
         return await self._dispatch(EngineOperation.INBOX_ADD, request)
@@ -437,6 +445,8 @@ async def _invoke_engine(
             return await engine.inspect(cast(InspectRequest, request))
         case EngineOperation.GRAPH_SLICE:
             return await engine.slice(cast(GraphSliceRequest, request))
+        case EngineOperation.GRAPH_PATH:
+            return await engine.path(cast(GraphPathRequest, request))
         case EngineOperation.EXPORT_SNAPSHOT:
             return await engine.export_snapshot(cast(ExportSnapshotRequest, request))
         case EngineOperation.IMPORT_SNAPSHOT:
@@ -453,6 +463,8 @@ async def _invoke_engine(
             return await engine.history(cast(HistoryRequest, request))
         case EngineOperation.QUALITY:
             return await engine.quality(cast(QualityRequest, request))
+        case EngineOperation.STATS:
+            return await engine.stats(cast(StatsRequest, request))
         case EngineOperation.INBOX_ADD:
             return await engine.inbox_add(cast(InboxAddRequest, request))
         case EngineOperation.INBOX_LIST:

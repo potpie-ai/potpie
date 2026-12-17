@@ -23,6 +23,7 @@ GRAPH_WORKBENCH_COMMANDS: tuple[str, ...] = (
     "search-entities",
     "read",
     "neighborhood",
+    "path",
     "propose",
     "commit",
     "bulk",
@@ -35,6 +36,7 @@ GRAPH_WORKBENCH_COMMANDS: tuple[str, ...] = (
     "apply-preview",
     "inbox",
     "quality",
+    "stats",
 )
 
 GRAPH_WORKBENCH_ADMIN_COMMANDS: tuple[str, ...] = (

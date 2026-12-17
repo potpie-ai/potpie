@@ -25,6 +25,7 @@ from potpie_context_engine.results import (
     DescribeResult,
     DisableRollbackResult,
     ExportSnapshotResult,
+    GraphPathResult,
     GraphSliceResult,
     HistoryResult,
     ImportSnapshotResult,
@@ -44,6 +45,7 @@ from potpie_context_engine.results import (
     ProposeResult,
     QualityResult,
     ReadResult,
+    StatsResult,
     RebuildCommitsResult,
     RecordResult,
     RepairResult,
@@ -77,6 +79,7 @@ from potpie_context_engine.requests import (
     DisableRollbackRequest,
     EngineRequest,
     ExportSnapshotRequest,
+    GraphPathRequest,
     GraphSliceRequest,
     HistoryRequest,
     ImportSnapshotRequest,
@@ -96,6 +99,7 @@ from potpie_context_engine.requests import (
     ProposeRequest,
     QualityRequest,
     ReadRequest,
+    StatsRequest,
     RebuildCommitsRequest,
     RecordRequest,
     RepairRequest,
@@ -205,6 +209,10 @@ class GraphOperations(Protocol):
         self, context: ContextIdentity, request: GraphSliceRequest
     ) -> GraphSliceResult | Outcome[GraphSliceResult]: ...
 
+    async def path(
+        self, context: ContextIdentity, request: GraphPathRequest
+    ) -> GraphPathResult | Outcome[GraphPathResult]: ...
+
     async def export_snapshot(
         self, context: ContextIdentity, request: ExportSnapshotRequest
     ) -> ExportSnapshotResult | Outcome[ExportSnapshotResult]: ...
@@ -238,6 +246,10 @@ class WorkbenchOperations(Protocol):
     async def quality(
         self, context: ContextIdentity, request: QualityRequest
     ) -> QualityResult | Outcome[QualityResult]: ...
+
+    async def stats(
+        self, context: ContextIdentity, request: StatsRequest
+    ) -> StatsResult | Outcome[StatsResult]: ...
 
     async def inbox_add(
         self, context: ContextIdentity, request: InboxAddRequest
@@ -560,6 +572,16 @@ class ContextEngine:
             )
         return await self._invoke("graph_slice", handler, request)
 
+    async def path(self, request: GraphPathRequest) -> Outcome[GraphPathResult]:
+        """A shortest path between two entities, as the ``graph_path`` operation."""
+
+        handler = getattr(self._dependencies.graph, "path", None)
+        if handler is None:
+            return await self._invoke(
+                "graph_path", _not_composed("graph_path"), request
+            )
+        return await self._invoke("graph_path", handler, request)
+
     async def export_snapshot(
         self, request: ExportSnapshotRequest
     ) -> Outcome[ExportSnapshotResult]:
@@ -603,6 +625,9 @@ class ContextEngine:
         return await self._invoke(
             "quality", self._dependencies.workbench.quality, request
         )
+
+    async def stats(self, request: StatsRequest) -> Outcome[StatsResult]:
+        return await self._invoke("stats", self._dependencies.workbench.stats, request)
 
     async def inbox_add(self, request: InboxAddRequest) -> Outcome[InboxAddResult]:
         return await self._invoke(

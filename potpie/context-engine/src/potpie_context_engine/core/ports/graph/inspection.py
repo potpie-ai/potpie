@@ -50,6 +50,19 @@ class GraphSlice:
     truncated: bool = False
 
 
+def sorts_last(predicate: str, from_key: str, to_key: str) -> bool:
+    """Whether a neighborhood walk reads this edge after the others of its hop.
+
+    Document sections and generated ``MENTIONS`` links go last so domain edges
+    survive the edge limit.
+    """
+    return (
+        str(predicate).upper() == "MENTIONS"
+        or from_key.startswith("docsection:")
+        or to_key.startswith("docsection:")
+    )
+
+
 class GraphInspectionPort(Protocol):
     """Structural traversal over the canonical graph."""
 
@@ -67,9 +80,19 @@ class GraphInspectionPort(Protocol):
         ...
 
     def path(
-        self, *, pot_id: str, from_key: str, to_key: str, max_depth: int = 4
+        self,
+        *,
+        pot_id: str,
+        from_key: str,
+        to_key: str,
+        max_depth: int = 4,
+        predicates: tuple[str, ...] = (),
     ) -> GraphSlice:
-        """Return a shortest path (if any) between two entities."""
+        """Return a shortest path (if any) between two entities.
+
+        The walk ignores edge direction. A non-empty ``predicates`` allows only
+        edges with those predicates on the path.
+        """
         ...
 
     def labels(
@@ -91,4 +114,5 @@ __all__ = [
     "GraphInspectionPort",
     "GraphNode",
     "GraphSlice",
+    "sorts_last",
 ]

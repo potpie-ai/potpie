@@ -149,6 +149,42 @@ def test_reads_show_only_what_allowed_repositories_alone_know():
     assert host.seen([]) == (set(), set(), set())
 
 
+def test_a_path_routes_around_a_hidden_shortcut():
+    host = _Host()
+    # Written with no repository, these never hide, so a and x stay visible.
+    host.write(None, "service:m")
+    host.write(None, "service:x", subject="service:m")
+    # The direct a→x claim is known from A alone.
+    host.write(REPO_A, "service:x")
+    host.hidden = [REPO_A]
+
+    found = host.runtime.backend.inspection.path(
+        pot_id=POT, from_key="service:a", to_key="service:x", max_depth=4
+    )
+
+    assert [(edge.from_key, edge.to_key) for edge in found.edges] == [
+        ("service:a", "service:m"),
+        ("service:m", "service:x"),
+    ]
+
+
+def test_an_entity_that_records_no_source_keeps_its_labels_when_reads_filter():
+    host = _Host()
+    host.write(REPO_A, "service:b")
+    # Labelled, but no write recorded a source or any property on it.
+    host.stores[0].store.set_entity_label(
+        pot_id=POT, entity_key="service:bare", labels=("Service",)
+    )
+    host.hidden = [REPO_A]
+    claims = host.runtime.backend.claim_query
+
+    keys = ("service:a", "service:bare")
+    assert claims.entity_keys(pot_id=POT) == ("service:bare",)
+    assert claims.entity_labels(pot_id=POT, entity_keys=keys) == {
+        "service:bare": ("Service",)
+    }
+
+
 def test_a_repository_removed_from_the_pot_is_hidden_until_it_is_added_back():
     host = _Host()
     host.write(REPO_A, "service:b")

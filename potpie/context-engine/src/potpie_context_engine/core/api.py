@@ -128,6 +128,7 @@ from potpie_context_engine.core.graph_quality import (
     GraphQualityReport,
     GraphQualityResult,
 )
+from potpie_context_engine.core.graph_stats import GraphStatsResult
 from potpie_context_engine.core.mutation_policy import (
     DEFAULT_MUTATION_POLICY,
     GraphMutationPolicy,
@@ -323,6 +324,7 @@ __all__ = [
     "GraphQualityIssue",
     "GraphQualityReport",
     "GraphQualityResult",
+    "GraphStatsResult",
     "GraphHistoryEntry",
     "GraphHistoryRequest",
     "GraphHistoryResult",

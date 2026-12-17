@@ -31,6 +31,7 @@ from potpie_context_engine.core.definition import (
     DEFAULT_GRAPH_DEFINITION,
     GraphDefinition,
 )
+from potpie_context_engine.core.errors import CapabilityNotImplemented
 from potpie_context_engine.core.mutation_policy import (
     DEFAULT_MUTATION_POLICY,
     GraphMutationPolicy,
@@ -255,8 +256,14 @@ class _ClaimQueryPortBridge:
         labels = self._bridge.call("entity_labels", pot_id=pot_id, entity_keys=keys)
         if allowed is None:
             return labels
-        visible = self.entity_properties_many(pot_id=pot_id, entity_keys=keys)
-        return {key: value for key, value in labels.items() if visible.get(key)}
+        # Judge the stored properties: an entity with none records no source,
+        # which the visibility rule shows, as ``entity_keys`` does.
+        found = self._raw_properties_many(pot_id=pot_id, entity_keys=keys, extra={})
+        return {
+            key: value
+            for key, value in labels.items()
+            if not is_hidden(found.get(key), allowed)
+        }
 
     async def entity_labels_async(self, *, pot_id: str, entity_keys: Any) -> Any:
         keys = tuple(entity_keys)
@@ -272,30 +279,59 @@ class _ClaimQueryPortBridge:
             return labels
         out = {}
         for key, value in labels.items():
-            if await self.entity_properties_async(pot_id=pot_id, entity_key=key):
+            props = await self._bridge.call_async(
+                "entity_properties", pot_id=pot_id, entity_key=key
+            )
+            if not is_hidden(props, allowed):
                 out[key] = value
         return out
 
-    def entity_properties_many(self, *, pot_id, entity_keys):
+    def entity_keys(self, *, pot_id: str) -> tuple[str, ...]:
+        """Every visible live entity; an optional capability of the port."""
+        if not callable(getattr(self._target, "entity_keys", None)) and not callable(
+            getattr(self._target, "entity_keys_async", None)
+        ):
+            raise CapabilityNotImplemented(
+                "claim_query.entity_keys",
+                detail="this backend cannot list entities that no claim cites",
+            )
         allowed = allowed_for_read(self._allowed, pot_id)
-        # A port that hides in its query leaves hidden entities out itself.
-        extra = {"allowed": allowed} if allowed is not None and self._in_query else {}
+        if allowed is not None and self._in_query:
+            return tuple(
+                self._bridge.call("entity_keys", pot_id=pot_id, allowed=allowed)
+            )
+        keys = tuple(self._bridge.call("entity_keys", pot_id=pot_id))
+        if allowed is None:
+            return keys
+        # Judge the stored properties: an entity with none records no source,
+        # which the visibility rule shows.
+        found = self._raw_properties_many(pot_id=pot_id, entity_keys=keys, extra={})
+        return tuple(key for key in keys if not is_hidden(found.get(key), allowed))
+
+    def _raw_properties_many(self, *, pot_id, entity_keys, extra):
         if callable(getattr(self._target, "entity_properties_many", None)) or callable(
             getattr(self._target, "entity_properties_many_async", None)
         ):
-            found = self._bridge.call(
+            return self._bridge.call(
                 "entity_properties_many",
                 pot_id=pot_id,
                 entity_keys=entity_keys,
                 **extra,
             )
-        else:
-            found = {
-                key: self._bridge.call(
-                    "entity_properties", pot_id=pot_id, entity_key=key, **extra
-                )
-                for key in entity_keys
-            }
+        return {
+            key: self._bridge.call(
+                "entity_properties", pot_id=pot_id, entity_key=key, **extra
+            )
+            for key in entity_keys
+        }
+
+    def entity_properties_many(self, *, pot_id, entity_keys):
+        allowed = allowed_for_read(self._allowed, pot_id)
+        # A port that hides in its query leaves hidden entities out itself.
+        extra = {"allowed": allowed} if allowed is not None and self._in_query else {}
+        found = self._raw_properties_many(
+            pot_id=pot_id, entity_keys=entity_keys, extra=extra
+        )
         if extra or allowed is None:
             return found
         return {
@@ -408,11 +444,18 @@ class _InspectionPortBridge:
         self._allowed = allowed
         self._claims = claims
         self._in_query = _hides_in_query(target)
+        # A search must skip hidden elements while it runs: hiding them from
+        # its answer afterwards turns a hidden shortcut into "no path".
+        self._path_in_query = self._in_query or bool(
+            getattr(target, "path_hides_in_query", False)
+        )
 
-    def _args(self, pot_id: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+    def _args(
+        self, pot_id: str, kwargs: dict[str, Any], *, in_query: bool | None = None
+    ) -> dict[str, Any]:
         """A call's arguments, with the allowed sources for a port that takes them."""
         allowed = allowed_for_read(self._allowed, pot_id)
-        if allowed is not None and self._in_query:
+        if allowed is not None and (self._in_query if in_query is None else in_query):
             return {"pot_id": pot_id, **kwargs, "allowed": allowed}
         return {"pot_id": pot_id, **kwargs}
 
@@ -442,15 +485,12 @@ class _InspectionPortBridge:
         )
 
     def path(self, *, pot_id: str, **kwargs: Any) -> Any:
-        return self._path(
-            self._bridge.call("path", **self._args(pot_id, kwargs)), pot_id
-        )
+        args = self._args(pot_id, kwargs, in_query=self._path_in_query)
+        return self._path(self._bridge.call("path", **args), pot_id)
 
     async def path_async(self, *, pot_id: str, **kwargs: Any) -> Any:
-        return self._path(
-            await self._bridge.call_async("path", **self._args(pot_id, kwargs)),
-            pot_id,
-        )
+        args = self._args(pot_id, kwargs, in_query=self._path_in_query)
+        return self._path(await self._bridge.call_async("path", **args), pot_id)
 
     def labels(self, *, pot_id: str, entity_keys: Any) -> Any:
         keys = tuple(entity_keys)
@@ -878,6 +918,9 @@ class GraphRuntime(GraphCommitSurface):
     def quality(self, **kwargs):
         return self.workbench.quality(**kwargs)
 
+    def stats(self, **kwargs):
+        return self.workbench.stats(**kwargs)
+
     def inbox_add(self, **kwargs):
         return self.workbench.inbox_add(**kwargs)
 
@@ -1019,6 +1062,9 @@ class GraphRuntime(GraphCommitSurface):
 
     async def quality_async(self, **kwargs):
         return await _async_call(self.workbench, "quality", **kwargs)
+
+    async def stats_async(self, **kwargs):
+        return await _async_call(self.workbench, "stats", **kwargs)
 
     async def inbox_add_async(self, **kwargs):
         return await _async_call(self.workbench, "inbox_add", **kwargs)

@@ -54,7 +54,12 @@ from potpie_context_engine.core.graph_snapshot import (
     build_snapshot_payload,
     snapshot_record_id,
 )
-from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter, ClaimRow
+from potpie_context_engine.core.ports.claim_query import (
+    AllowedSources,
+    ClaimQueryFilter,
+    ClaimRow,
+)
+from potpie_context_engine.core.repository_visibility import is_hidden
 from potpie_context_engine.core.ports.graph.analytics import RepairReport
 from potpie_context_engine.core.ports.graph.backend import BackendCapabilities
 from potpie_context_engine.core.ports.graph.inspection import (
@@ -64,6 +69,7 @@ from potpie_context_engine.core.ports.graph.inspection import (
     GraphEdge,
     GraphNode,
     GraphSlice,
+    sorts_last,
 )
 from potpie_context_engine.core.ports.graph.mutation import (
     BackendReadiness,
@@ -483,6 +489,10 @@ class _Semantic:
 class _Inspection:
     store: InMemoryClaimQueryStore
 
+    #: ``path`` takes the read's allowed sources and searches only what they
+    #: show; the other reads are filtered after they return.
+    path_hides_in_query = True
+
     @coherent_store_read
     def neighborhood(
         self,
@@ -539,6 +549,7 @@ class _Inspection:
                 and not retired(row.object_key)
             ),
             key=lambda row: (
+                sorts_last(row.predicate, row.subject_key, row.object_key),
                 row.subject_key,
                 row.object_key,
                 row.predicate,
@@ -606,9 +617,30 @@ class _Inspection:
 
     @coherent_store_read
     def path(
-        self, *, pot_id: str, from_key: str, to_key: str, max_depth: int = 4
+        self,
+        *,
+        pot_id: str,
+        from_key: str,
+        to_key: str,
+        max_depth: int = 4,
+        predicates: tuple[str, ...] = (),
+        allowed: AllowedSources | None = None,
     ) -> GraphSlice:
-        # Naive BFS over undirected claim edges.
+        # Naive BFS over undirected claim edges. Retired and hidden entities
+        # and hidden claims are left out before the search, so it can find a
+        # longer visible route instead of a short one the caller cannot see.
+        predicate_set = {p.upper() for p in predicates if p}
+        endpoint_seen: dict[str, bool] = {}
+
+        def endpoint_usable(key: str) -> bool:
+            if key not in endpoint_seen:
+                stored = self.store.entity_property_index.get((pot_id, key), {})
+                endpoint_seen[key] = not stored.get("retired", False) and (
+                    allowed is None
+                    or not is_hidden(self._node(pot_id, key).properties, allowed)
+                )
+            return endpoint_seen[key]
+
         adjacency: dict[str, list[ClaimRow]] = {}
         for row in self.store.rows:
             if (
@@ -617,6 +649,14 @@ class _Inspection:
                 or row.pot_id != pot_id
                 or not claim_is_applicable(row)
             ):
+                continue
+            if predicate_set and row.predicate.upper() not in predicate_set:
+                continue
+            if not (
+                endpoint_usable(row.subject_key) and endpoint_usable(row.object_key)
+            ):
+                continue
+            if allowed is not None and is_hidden(_edge(row).properties, allowed):
                 continue
             adjacency.setdefault(row.subject_key, []).append(row)
             adjacency.setdefault(row.object_key, []).append(row)

@@ -172,6 +172,21 @@ class InMemoryClaimQueryStore:
         return candidates
 
     @_coherent_read
+    def entity_keys(self, *, pot_id: str) -> tuple[str, ...]:
+        """Every live entity in the pot, including ones no claim cites."""
+        keys = {key for pid, key in self.entity_label_index if pid == pot_id}
+        keys.update(key for pid, key in self.entity_property_index if pid == pot_id)
+        return tuple(
+            sorted(
+                key
+                for key in keys
+                if not self.entity_property_index.get((pot_id, key), {}).get(
+                    "retired", False
+                )
+            )
+        )
+
+    @_coherent_read
     def entity_labels(
         self, *, pot_id: str, entity_keys: Iterable[str]
     ) -> Mapping[str, tuple[str, ...]]:

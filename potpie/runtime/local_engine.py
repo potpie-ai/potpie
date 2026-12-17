@@ -100,6 +100,7 @@ from potpie_context_engine.requests import (
     DisableRollbackRequest,
     EngineRequest,
     ExportSnapshotRequest,
+    GraphPathRequest,
     GraphSliceRequest,
     HistoryRequest,
     ImportSnapshotRequest,
@@ -118,6 +119,7 @@ from potpie_context_engine.requests import (
     ProposeRequest,
     QualityRequest,
     ReadRequest,
+    StatsRequest,
     RebuildCommitsRequest,
     RecordRequest,
     RepairRequest,
@@ -504,6 +506,19 @@ class ServiceEngineOperations:
             lambda: self._inspection_neighborhood(context=context, request=request)
         )
 
+    async def path(
+        self, context: ContextIdentity, request: GraphPathRequest
+    ) -> Outcome[object]:
+        return await self._call(
+            lambda: self._inspection_port("path").path(
+                pot_id=context.value,
+                from_key=_required_value(request.from_key, "from_key"),
+                to_key=_required_value(request.to_key, "to_key"),
+                max_depth=_path_depth(request.max_depth),
+                predicates=request.predicates,
+            )
+        )
+
     async def slice(
         self, context: ContextIdentity, request: GraphSliceRequest
     ) -> Outcome[object]:
@@ -615,6 +630,29 @@ class ServiceEngineOperations:
                 subgraph=request.subgraph,
                 limit=request.limit,
                 confidence_threshold=request.confidence_threshold,
+            )
+        )
+
+    async def stats(
+        self, context: ContextIdentity, request: StatsRequest
+    ) -> Outcome[object]:
+        return await self._call(
+            lambda: self._services.graph_workbench.stats(
+                pot_id=context.value,
+                report=_required_value(request.report, "report"),
+                entity_keys=request.entity_keys,
+                mutation_ids=request.mutation_ids,
+                subgraphs=request.subgraphs,
+                labels=request.labels,
+                source_refs=request.source_refs,
+                source_systems=request.source_systems,
+                revision=request.revision,
+                predicates=request.predicates,
+                top=request.top,
+                uncovered_offset=request.uncovered_offset,
+                uncovered_limit=request.uncovered_limit,
+                by=request.by,
+                strongly_connected=request.strongly_connected,
             )
         )
 
@@ -1112,6 +1150,7 @@ class ServiceEngineOperations:
             EngineOperation.NEIGHBORHOOD: self.neighborhood,
             EngineOperation.INSPECT: self.inspect,
             EngineOperation.GRAPH_SLICE: self.slice,
+            EngineOperation.GRAPH_PATH: self.path,
             EngineOperation.EXPORT_SNAPSHOT: self.export_snapshot,
             EngineOperation.IMPORT_SNAPSHOT: self.import_snapshot,
             EngineOperation.REPAIR: self.repair,
@@ -1120,6 +1159,7 @@ class ServiceEngineOperations:
             EngineOperation.COMMIT: self.commit,
             EngineOperation.HISTORY: self.history,
             EngineOperation.QUALITY: self.quality,
+            EngineOperation.STATS: self.stats,
             EngineOperation.INBOX_ADD: self.inbox_add,
             EngineOperation.INBOX_LIST: self.inbox_list,
             EngineOperation.INBOX_SHOW: self.inbox_show,
@@ -1166,6 +1206,16 @@ class ServiceEngineOperations:
         context: ContextIdentity,
         request: NeighborhoodRequest | InspectRequest,
     ) -> object:
+        return self._inspection_port("neighborhood").neighborhood(
+            pot_id=context.value,
+            entity_key=_required_value(request.entity_key, "entity_key"),
+            depth=request.depth,
+            direction=request.direction,
+            predicates=request.predicates,
+            limit=request.limit,
+        )
+
+    def _inspection_port(self, method: str) -> Any:
         capabilities = self._services.backend.capabilities()
         if not bool(getattr(capabilities, "inspection", False)):
             profile = getattr(
@@ -1174,24 +1224,16 @@ class ServiceEngineOperations:
                 getattr(self._services.backend, "profile", "unknown"),
             )
             raise CapabilityNotImplemented(
-                f"graph.{profile}.inspection.neighborhood",
+                f"graph.{profile}.inspection.{method}",
                 detail=(
-                    "graph neighborhood is not supported by the active "
-                    f"'{profile}' backend"
+                    f"graph {method} is not supported by the active '{profile}' backend"
                 ),
                 recommended_next_action=(
                     "run 'potpie backend status' to inspect capabilities, or switch "
                     "to a backend that implements inspection"
                 ),
             )
-        return self._services.backend.inspection.neighborhood(
-            pot_id=context.value,
-            entity_key=_required_value(request.entity_key, "entity_key"),
-            depth=request.depth,
-            direction=request.direction,
-            predicates=request.predicates,
-            limit=request.limit,
-        )
+        return self._services.backend.inspection
 
     def _snapshot_port(self, method: str) -> object:
         capabilities = self._services.backend.capabilities()
@@ -1565,6 +1607,21 @@ def build_local_resource_manager(services: Any) -> ContextResourceManager:
         authorizer=LocalCliAuthorizer(services),
         composer=ServiceResourceComposer(services),
     )
+
+
+#: The deepest path any backend walks. Backends disagree outside 1 to 4
+#: (FalkorDB clamps, in-memory does not), so the boundary refuses it.
+_PATH_MAX_DEPTH = 4
+
+
+def _path_depth(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("max_depth must be an integer")
+    if not 1 <= value <= _PATH_MAX_DEPTH:
+        raise ValueError(
+            f"max_depth must be between 1 and {_PATH_MAX_DEPTH}, got {value}"
+        )
+    return value
 
 
 def _required_value(value: str | None, field: str) -> str:

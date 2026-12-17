@@ -35,6 +35,12 @@ PROFILES = ("in_memory", "embedded", "falkordb_lite", "falkordb")
 POT = "protocol-test-" + uuid.uuid4().hex
 
 
+def _all_claims():
+    from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter
+
+    return ClaimQueryFilter(pot_id=POT)
+
+
 def read(runtime, anchor="request", **kwargs):
     return fixture_read(runtime, anchor, pot_id=POT, **kwargs)
 
@@ -104,6 +110,18 @@ def test_fixture_roundtrip_filters_isolation_and_idempotence(backend_factory, tm
     assert read(runtime, "status").items[0]["fields"][0]["path"] == "header.Status"
     assert read(runtime, "event").items[0]["fields"] == []
     assert read(runtime, "unknown").items[0]["coverage"]["status"] != "complete"
+    # Every backend lists its entities, so the orphan check and the
+    # connectivity singletons agree when every predicate counts.
+    predicates = tuple(
+        {row.predicate for row in backend.claim_query.find_claims(_all_claims())}
+    )
+    stats = runtime.workbench.stats(pot_id=POT, predicates=predicates)
+    assert stats.scan["entities_listed"] and stats.scan["complete"], stats.scan
+    orphans = runtime.workbench.quality(pot_id=POT, report="orphan-entities")
+    assert (
+        orphans.metrics["orphan_count"]
+        == stats.metrics["components"]["singleton_count"]
+    )
     assert not read(runtime, scope={"environment": "prod"}).ok
     assert not runtime.graph.read(
         GraphReadRequest(

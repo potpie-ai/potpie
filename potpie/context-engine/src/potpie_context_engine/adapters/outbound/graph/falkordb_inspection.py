@@ -196,8 +196,7 @@ def _incident_cypher(
 
     A paged read returns each claim's properties a page at a time (``$skip``,
     ``$limit``) in a stable order, with source visibility in its ``WHERE``.
-    Otherwise it returns endpoints, predicate and validity times, up to
-    ``$limit``.
+    Otherwise it returns each claim with its properties, up to ``$limit``.
     """
     anchor, other = ("a", "b") if axis == "out" else ("b", "a")
     scope = "" if per_pot else f"{anchor}.group_id = $gid AND "
@@ -211,13 +210,16 @@ def _incident_cypher(
     if not paged:
         return (
             match + "\nRETURN a.entity_key AS source, b.entity_key AS target,"
-            " r.name AS predicate, r{.valid_from, .valid_at, .valid_until,"
-            " .invalid_at} AS props LIMIT $limit"
+            f" r.name AS predicate, {_EDGE_PROPS} LIMIT $limit"
         )
     return (
         match
         + _visible(visible)
-        + "\nWITH a, r, b ORDER BY a.entity_key, b.entity_key, r.name, r.claim_key,"
+        # Mirrors ``sorts_last``: sections and MENTIONS links come last.
+        + "\nWITH a, r, b ORDER BY CASE WHEN toUpper(r.name) = 'MENTIONS'"
+        " OR a.entity_key STARTS WITH 'docsection:'"
+        " OR b.entity_key STARTS WITH 'docsection:' THEN 1 ELSE 0 END,"
+        " a.entity_key, b.entity_key, r.name, r.claim_key,"
         " coalesce(r.record_id, r.uuid) SKIP $skip LIMIT $limit"
         "\nRETURN a.entity_key AS source, b.entity_key AS target,"
         f" r.name AS predicate, {_EDGE_PROPS}"
@@ -758,16 +760,21 @@ class FalkorDBInspection:
         from_key: str,
         to_key: str,
         max_depth: int = 4,
+        predicates: tuple[str, ...] = (),
         allowed: AllowedSources | None = None,
     ) -> GraphSlice:
+        # FalkorDB allows ``shortestPath`` only in WITH or RETURN, and cannot
+        # filter its edges by predicate, retirement, or visibility; the
+        # incident query can.
         max_depth = max(1, min(int(max_depth), _MAX_DEPTH))
+        preds = sorted({p.upper() for p in predicates if p})
         empty = GraphSlice(pot_id=pot_id, nodes=(), edges=())
         if from_key == to_key:
             return empty
         # Breadth-first from both ends over live, current, visible claims; the
         # smaller frontier grows first. ``parents`` maps each reached entity to
-        # the claim that reached it, oriented as stored.
-        parents: dict[str, dict[str, tuple[str, str, str] | None]] = {
+        # the claim that reached it, oriented as stored, with its properties.
+        parents: dict[str, dict[str, tuple[str, str, str, dict] | None]] = {
             "from": {from_key: None},
             "to": {to_key: None},
         }
@@ -808,13 +815,16 @@ class FalkorDBInspection:
             other = "to" if side == "from" else "from"
             reached: set[str] = set()
             for axis in ("out", "in"):
+                params: dict[str, Any] = {
+                    "gid": pot_id,
+                    "frontier": list(frontiers[side]),
+                    "limit": max_steps + 1,
+                }
+                if preds:
+                    params["preds"] = preds
                 recs = self._query(
-                    _incident_cypher(self._per_pot, axis),
-                    {
-                        "gid": pot_id,
-                        "frontier": list(frontiers[side]),
-                        "limit": max_steps + 1,
-                    },
+                    _incident_cypher(self._per_pot, axis, predicates=bool(preds)),
+                    params,
                     allowed,
                     "r",
                     "a",
@@ -822,14 +832,15 @@ class FalkorDBInspection:
                 )
                 truncated = truncated or len(recs) > max_steps
                 for rec in recs:
+                    props = _clean_props(rec.get("props"), claim=True)
                     # Expired and not-yet-valid claims are not structure.
-                    if not claim_is_applicable(row_from_record(rec)):
+                    if not claim_is_applicable(row_from_record({"props": props})):
                         continue
                     src, tgt, pred = rec["source"], rec["target"], rec["predicate"]
                     near, far = (src, tgt) if axis == "out" else (tgt, src)
                     if far in parents[side]:
                         continue
-                    parents[side][far] = (src, pred, tgt)
+                    parents[side][far] = (src, pred, tgt, props)
                     depths[side][far] = depths[side][near] + 1
                     reached.add(far)
             met = reached & parents[other].keys()
@@ -849,8 +860,8 @@ class FalkorDBInspection:
                 truncated=truncated or not limit_known,
             )
 
-        def steps(side: str) -> list[tuple[str, str, str]]:
-            out: list[tuple[str, str, str]] = []
+        def steps(side: str) -> list[tuple[str, str, str, dict]]:
+            out: list[tuple[str, str, str, dict]] = []
             key = meeting
             while (step := parents[side][key]) is not None:
                 out.append(step)
@@ -859,11 +870,11 @@ class FalkorDBInspection:
 
         path = [*reversed(steps("from")), *steps("to")]
         keys = [from_key]
-        for src, _, tgt in path:
+        for src, _, tgt, _ in path:
             keys.append(tgt if src == keys[-1] else src)
         edges = tuple(
-            GraphEdge(predicate=pred, from_key=src, to_key=tgt)
-            for src, pred, tgt in path
+            GraphEdge(predicate=pred, from_key=src, to_key=tgt, properties=props)
+            for src, pred, tgt, props in path
         )
         # The graph returns the entities in its own order; a path has one.
         found = {node.key: node for node in self._hydrate_nodes(pot_id, keys, allowed)}

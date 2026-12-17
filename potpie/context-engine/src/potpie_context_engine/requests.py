@@ -151,6 +151,20 @@ class InspectRequest(NeighborhoodRequest):
 
 
 @dataclass(frozen=True, slots=True)
+class GraphPathRequest(EngineRequest):
+    """A shortest path between two entities, ignoring edge direction.
+
+    ``max_depth`` caps the hops; a non-empty ``predicates`` allows only those
+    predicates on the path.
+    """
+
+    from_key: str = ""
+    to_key: str = ""
+    max_depth: int = 4
+    predicates: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class GraphSliceRequest(EngineRequest):
     """The whole graph of one pot as nodes and edges (the explorer's view).
 
@@ -256,6 +270,30 @@ class QualityRequest(EngineRequest):
     subgraph: str | None = None
     limit: int = 50
     confidence_threshold: float = 0.5
+
+
+@dataclass(frozen=True, slots=True)
+class StatsRequest(EngineRequest):
+    """One ``graph stats`` report over a cohort at the head revision.
+
+    The cohort fields select entities the same way for every report; the rest
+    tune the connectivity report. ``revision`` other than head is refused.
+    """
+
+    report: str = "connectivity"
+    entity_keys: tuple[str, ...] = ()
+    mutation_ids: tuple[str, ...] = ()
+    subgraphs: tuple[str, ...] = ()
+    labels: tuple[str, ...] = ()
+    source_refs: tuple[str, ...] = ()
+    source_systems: tuple[str, ...] = ()
+    revision: int | None = None
+    predicates: tuple[str, ...] = ()
+    top: int = 5
+    uncovered_offset: int = 0
+    uncovered_limit: int = 25
+    by: str | None = None
+    strongly_connected: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -17,6 +17,7 @@ from potpie_context_engine.core.graph_plans import (
     GraphMutationProposal,
 )
 from potpie_context_engine.core.graph_quality import GraphQualityResult
+from potpie_context_engine.core.graph_stats import GraphStatsResult
 from potpie_context_engine.core.mutation_execution import ExecutionMetadata
 from potpie_context_engine.core.ports.agent_context import RecordReceipt
 from potpie_context_engine.core.ports.graph.analytics import RepairReport
@@ -62,12 +63,14 @@ MutateResult: TypeAlias = SemanticMutationResult
 NeighborhoodResult: TypeAlias = GraphSlice
 InspectResult: TypeAlias = GraphSlice
 GraphSliceResult: TypeAlias = GraphSlice
+GraphPathResult: TypeAlias = GraphSlice
 ImportSnapshotResult: TypeAlias = SnapshotManifest
 RepairResult: TypeAlias = RepairReport
 ProposeResult: TypeAlias = GraphMutationProposal
 CommitResult: TypeAlias = GraphMutationCommitResult
 HistoryResult: TypeAlias = GraphHistoryResult
 QualityResult: TypeAlias = GraphQualityResult
+StatsResult: TypeAlias = GraphStatsResult
 InboxAddResult: TypeAlias = GraphInboxResult
 InboxListResult: TypeAlias = GraphInboxResult
 InboxShowResult: TypeAlias = GraphInboxResult
@@ -243,6 +246,7 @@ __all__ = [
     "DisableRollbackResult",
     "ExportSnapshotResult",
     "GraphJournalResult",
+    "GraphPathResult",
     "GraphSliceResult",
     "HistoryResult",
     "ImportSnapshotResult",
@@ -261,6 +265,7 @@ __all__ = [
     "ProcessingStatusResult",
     "ProposeResult",
     "QualityResult",
+    "StatsResult",
     "ReadResult",
     "RebuildCommitsResult",
     "RecordResult",

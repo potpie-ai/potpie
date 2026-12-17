@@ -288,6 +288,30 @@ def test_quality_orphan_entities_reports_entities_with_only_invalid_claims() -> 
     }
 
 
+def test_quality_orphan_entities_scans_the_whole_pot_and_entities_without_claims() -> (
+    None
+):
+    workbench, backend = _service()
+    backend.store.add(_row("DEPENDS_ON", "service:web", "service:api", claim_key="c1"))
+    backend.store.add(
+        _row("RELATED_TO", "service:loop", "service:loop", claim_key="c2")
+    )
+    # Labelled when it landed, but no claim cites it: the old check never saw it.
+    backend.store.set_entity_label(
+        pot_id=POT, entity_key="service:bare", labels=("Service",)
+    )
+
+    result = workbench.quality(pot_id=POT, report="orphan-entities", limit=1)
+
+    # A self-link connects nothing, matching the connectivity singleton count.
+    assert result.metrics["orphan_count"] == 2
+    assert [finding.entity_keys[0] for finding in result.findings] == ["service:bare"]
+    assert result.metrics["scanned"] == result.metrics["total"] == 2
+    assert result.metrics["complete"] is True
+    connectivity = workbench.stats(pot_id=POT, predicates=("DEPENDS_ON", "RELATED_TO"))
+    assert connectivity.metrics["components"]["singleton_count"] == 2
+
+
 def test_quality_projection_drift_reports_invalid_endpoint_pairs() -> None:
     workbench, backend = _service()
     backend.store.add(

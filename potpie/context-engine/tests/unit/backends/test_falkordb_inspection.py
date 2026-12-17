@@ -578,3 +578,65 @@ def test_full_slice_limit_skips_edges_past_the_node_cap() -> None:
 
     assert [(e.from_key, e.to_key) for e in sl.edges] == [("k0001", "k0002")]
     assert sl.truncated is True
+
+
+def test_in_memory_neighborhood_limit_keeps_a_prefix_of_a_larger_limit() -> None:
+    from potpie_context_engine.adapters.outbound.graph.backends.in_memory_backend import (
+        _Inspection,
+        InMemoryClaimQueryStore,
+    )
+
+    store = InMemoryClaimQueryStore()
+    # Written in reverse, with a section link and a MENTIONS link written first.
+    store.rows.extend(
+        [
+            ClaimRow(
+                pot_id=POT,
+                predicate="SECTION_OF",
+                subject_key="docsection:a#1",
+                object_key="service:hub",
+                claim_key="claim:section",
+            ),
+            ClaimRow(
+                pot_id=POT,
+                predicate="MENTIONS",
+                subject_key="document:a",
+                object_key="service:hub",
+                claim_key="claim:mention",
+            ),
+            *(
+                ClaimRow(
+                    pot_id=POT,
+                    predicate="DEPENDS_ON",
+                    subject_key="service:hub",
+                    object_key=f"service:n{index}",
+                    claim_key=f"claim:{index}",
+                )
+                for index in reversed(range(5))
+            ),
+            ClaimRow(
+                pot_id=POT,
+                predicate="DEPENDS_ON",
+                subject_key="service:n0",
+                object_key="service:far",
+                claim_key="claim:far",
+            ),
+        ]
+    )
+    inspection = _Inspection(store)
+
+    def walk(limit: int):
+        return inspection.neighborhood(
+            pot_id=POT, entity_key="service:hub", depth=2, limit=limit
+        )
+
+    whole = walk(50)
+    assert [e.to_key for e in whole.edges[:5]] == [f"service:n{i}" for i in range(5)]
+    # Hop 1 ends with the section and MENTIONS links, in key order; hop 2 follows.
+    assert [e.predicate for e in whole.edges[5:7]] == ["SECTION_OF", "MENTIONS"]
+    assert whole.edges[7].to_key == "service:far"
+    assert whole.truncated is False
+    for limit in range(1, len(whole.edges)):
+        cut = walk(limit)
+        assert cut.edges == whole.edges[:limit]
+        assert cut.truncated is True

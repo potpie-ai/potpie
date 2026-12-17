@@ -175,6 +175,22 @@
    },
    "safety": "shared_context_read_exclusive_resource_write"
   },
+  "graph_path": {
+   "context_required": true,
+   "destructive": false,
+   "family": "engine",
+   "request": {
+    "kind": "ref",
+    "name": "GraphPathRequest"
+   },
+   "resource_identity_fields": [],
+   "resource_type": null,
+   "result": {
+    "kind": "ref",
+    "name": "GraphSlice"
+   },
+   "safety": "shared_context_read"
+  },
   "graph_slice": {
    "context_required": true,
    "destructive": false,
@@ -972,6 +988,22 @@
    "result": {
     "kind": "ref",
     "name": "GraphEntitySearchResult"
+   },
+   "safety": "shared_context_read"
+  },
+  "stats": {
+   "context_required": true,
+   "destructive": false,
+   "family": "engine",
+   "request": {
+    "kind": "ref",
+    "name": "StatsRequest"
+   },
+   "resource_identity_fields": [],
+   "resource_type": null,
+   "result": {
+    "kind": "ref",
+    "name": "GraphStatsResult"
    },
    "safety": "shared_context_read"
   },
@@ -4560,6 +4592,43 @@
    "kind": "object",
    "python": "potpie_context_engine.domain.nudge.GraphNudgeResult"
   },
+  "GraphPathRequest": {
+   "fields": [
+    {
+     "default": "",
+     "name": "from_key",
+     "schema": {
+      "kind": "string"
+     }
+    },
+    {
+     "default": "",
+     "name": "to_key",
+     "schema": {
+      "kind": "string"
+     }
+    },
+    {
+     "default": 4,
+     "name": "max_depth",
+     "schema": {
+      "kind": "integer"
+     }
+    },
+    {
+     "default": [],
+     "name": "predicates",
+     "schema": {
+      "items": {
+       "kind": "string"
+      },
+      "kind": "array"
+     }
+    }
+   ],
+   "kind": "object",
+   "python": "potpie_context_engine.requests.GraphPathRequest"
+  },
   "GraphQualityFinding": {
    "fields": [
     {
@@ -5213,6 +5282,190 @@
    ],
    "kind": "object",
    "python": "potpie_context_engine.requests.GraphSliceRequest"
+  },
+  "GraphStatsResult": {
+   "fields": [
+    {
+     "name": "ok",
+     "required": true,
+     "schema": {
+      "kind": "boolean"
+     }
+    },
+    {
+     "name": "pot_id",
+     "required": true,
+     "schema": {
+      "kind": "string"
+     }
+    },
+    {
+     "name": "report",
+     "required": true,
+     "schema": {
+      "kind": "string"
+     }
+    },
+    {
+     "name": "status",
+     "required": true,
+     "schema": {
+      "kind": "string"
+     }
+    },
+    {
+     "default": null,
+     "name": "revision",
+     "schema": {
+      "kind": "union",
+      "options": [
+       {
+        "kind": "integer"
+       },
+       {
+        "kind": "null"
+       }
+      ]
+     }
+    },
+    {
+     "default": {},
+     "name": "scan",
+     "schema": {
+      "keys": {
+       "kind": "string"
+      },
+      "kind": "map",
+      "values": {
+       "kind": "any"
+      }
+     }
+    },
+    {
+     "default": {},
+     "name": "cohort",
+     "schema": {
+      "keys": {
+       "kind": "string"
+      },
+      "kind": "map",
+      "values": {
+       "kind": "any"
+      }
+     }
+    },
+    {
+     "default": {},
+     "name": "metrics",
+     "schema": {
+      "keys": {
+       "kind": "string"
+      },
+      "kind": "map",
+      "values": {
+       "kind": "any"
+      }
+     }
+    },
+    {
+     "default": {},
+     "name": "filters",
+     "schema": {
+      "keys": {
+       "kind": "string"
+      },
+      "kind": "map",
+      "values": {
+       "kind": "any"
+      }
+     }
+    },
+    {
+     "default": [],
+     "name": "warnings",
+     "schema": {
+      "items": {
+       "kind": "string"
+      },
+      "kind": "array"
+     }
+    },
+    {
+     "default": [],
+     "name": "unsupported",
+     "schema": {
+      "items": {
+       "keys": {
+        "kind": "string"
+       },
+       "kind": "map",
+       "values": {
+        "kind": "any"
+       }
+      },
+      "kind": "array"
+     }
+    },
+    {
+     "default": null,
+     "name": "detail",
+     "schema": {
+      "kind": "union",
+      "options": [
+       {
+        "kind": "string"
+       },
+       {
+        "kind": "null"
+       }
+      ]
+     }
+    },
+    {
+     "default": null,
+     "name": "recommended_next_action",
+     "schema": {
+      "kind": "union",
+      "options": [
+       {
+        "kind": "string"
+       },
+       {
+        "kind": "null"
+       }
+      ]
+     }
+    },
+    {
+     "default": {},
+     "name": "subgraph_versions",
+     "schema": {
+      "keys": {
+       "kind": "string"
+      },
+      "kind": "map",
+      "values": {
+       "kind": "integer"
+      }
+     }
+    },
+    {
+     "default": "v2",
+     "name": "graph_contract_version",
+     "schema": {
+      "kind": "string"
+     }
+    },
+    {
+     "default": "2026-06-graph",
+     "name": "ontology_version",
+     "schema": {
+      "kind": "string"
+     }
+    }
+   ],
+   "kind": "object",
+   "python": "potpie_context_engine.core.graph_stats.GraphStatsResult"
   },
   "HistoryRequest": {
    "fields": [
@@ -9284,6 +9537,147 @@
    ],
    "kind": "object",
    "python": "potpie.runtime.host_operations.SourceRemoveResult"
+  },
+  "StatsRequest": {
+   "fields": [
+    {
+     "default": "connectivity",
+     "name": "report",
+     "schema": {
+      "kind": "string"
+     }
+    },
+    {
+     "default": [],
+     "name": "entity_keys",
+     "schema": {
+      "items": {
+       "kind": "string"
+      },
+      "kind": "array"
+     }
+    },
+    {
+     "default": [],
+     "name": "mutation_ids",
+     "schema": {
+      "items": {
+       "kind": "string"
+      },
+      "kind": "array"
+     }
+    },
+    {
+     "default": [],
+     "name": "subgraphs",
+     "schema": {
+      "items": {
+       "kind": "string"
+      },
+      "kind": "array"
+     }
+    },
+    {
+     "default": [],
+     "name": "labels",
+     "schema": {
+      "items": {
+       "kind": "string"
+      },
+      "kind": "array"
+     }
+    },
+    {
+     "default": [],
+     "name": "source_refs",
+     "schema": {
+      "items": {
+       "kind": "string"
+      },
+      "kind": "array"
+     }
+    },
+    {
+     "default": [],
+     "name": "source_systems",
+     "schema": {
+      "items": {
+       "kind": "string"
+      },
+      "kind": "array"
+     }
+    },
+    {
+     "default": null,
+     "name": "revision",
+     "schema": {
+      "kind": "union",
+      "options": [
+       {
+        "kind": "integer"
+       },
+       {
+        "kind": "null"
+       }
+      ]
+     }
+    },
+    {
+     "default": [],
+     "name": "predicates",
+     "schema": {
+      "items": {
+       "kind": "string"
+      },
+      "kind": "array"
+     }
+    },
+    {
+     "default": 5,
+     "name": "top",
+     "schema": {
+      "kind": "integer"
+     }
+    },
+    {
+     "default": 0,
+     "name": "uncovered_offset",
+     "schema": {
+      "kind": "integer"
+     }
+    },
+    {
+     "default": 25,
+     "name": "uncovered_limit",
+     "schema": {
+      "kind": "integer"
+     }
+    },
+    {
+     "default": null,
+     "name": "by",
+     "schema": {
+      "kind": "union",
+      "options": [
+       {
+        "kind": "string"
+       },
+       {
+        "kind": "null"
+       }
+      ]
+     }
+    },
+    {
+     "default": false,
+     "name": "strongly_connected",
+     "schema": {
+      "kind": "boolean"
+     }
+    }
+   ],
+   "kind": "object",
+   "python": "potpie_context_engine.requests.StatsRequest"
   },
   "SubmitArtifactRequest": {
    "fields": [

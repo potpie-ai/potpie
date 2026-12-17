@@ -46,6 +46,7 @@ from potpie_context_engine.core.search_profile import (
 )
 
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
+    ENTITY_KEYS_CYPHER,
     FIND_CLAIMS_CYPHER,
     allowed_params,
     claim_matches_post_filter,
@@ -714,6 +715,15 @@ class FalkorDBClaimQueryStore:
             return True
 
         return [(score, row) for score, row in scored if keep(row)]
+
+    def entity_keys(
+        self, *, pot_id: str, allowed: AllowedSources | None = None
+    ) -> tuple[str, ...]:
+        """Every live entity in the pot, including ones no claim cites."""
+        params: dict[str, Any] = {"gid": pot_id}
+        cypher = _filtering(self._scoped(ENTITY_KEYS_CYPHER), params, allowed, "e")
+        result = self._query("entity_keys", cypher, params, pot_id=pot_id)
+        return tuple(sorted({rec["key"] for rec in _records_from_result(result)}))
 
     def entity_labels(
         self,

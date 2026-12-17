@@ -470,3 +470,73 @@ def test_partial_backend_profiles_fail_closed_for_unbuilt_projections(
     else:
         with pytest.raises(CapabilityNotImplemented):
             backend.inspection.neighborhood(pot_id=POT, entity_key="pref:logging")
+
+
+@pytest.mark.parametrize("profile", RUNNABLE_PROFILES)
+def test_path_is_shortest_undirected_and_honors_predicates(
+    profile, tmp_path, monkeypatch
+):
+    backend = _build(profile, tmp_path / "backend", monkeypatch)
+    workbench = GraphWorkbenchService(
+        backend=backend,
+        plan_store=LocalSqliteGraphPlanStore(home=tmp_path / "workbench"),
+        inbox_store=LocalJsonGraphInboxStore(home=tmp_path / "workbench"),
+    )
+
+    def link(subject: str, predicate: str, obj: str, obj_type: str) -> dict:
+        return {
+            "op": "link_entities",
+            "subgraph": "infra_topology",
+            "subject": {"key": subject, "type": "Service"},
+            "predicate": predicate,
+            "object": {"key": obj, "type": obj_type},
+            "truth": "source_observation",
+            "evidence": [{"source_ref": f"repo:{subject}"}],
+            "description": f"{subject} {predicate} {obj}",
+        }
+
+    # web -> api directly, and both USE one data store.
+    proposal = workbench.propose(
+        {
+            "operations": [
+                link("service:web", "DEPENDS_ON", "service:api", "Service"),
+                link("service:web", "USES", "datastore:orders", "DataStore"),
+                link("service:api", "USES", "datastore:orders", "DataStore"),
+            ]
+        },
+        pot_id=POT,
+    )
+    assert workbench.commit(proposal.plan_id, pot_id=POT).ok
+    inspection = backend.inspection
+
+    direct = inspection.path(pot_id=POT, from_key="service:web", to_key="service:api")
+    assert [e.predicate for e in direct.edges] == ["DEPENDS_ON"]
+
+    # Only USES allowed: the long way, walking the second edge backwards.
+    via_store = inspection.path(
+        pot_id=POT,
+        from_key="service:web",
+        to_key="service:api",
+        predicates=("uses",),
+    )
+    assert [(e.from_key, e.predicate, e.to_key) for e in via_store.edges] == [
+        ("service:web", "USES", "datastore:orders"),
+        ("service:api", "USES", "datastore:orders"),
+    ]
+    assert {n.key for n in via_store.nodes} == {
+        "service:web",
+        "datastore:orders",
+        "service:api",
+    }
+    assert via_store.edges[1].properties.get("source_refs") == ["repo:service:api"]
+
+    too_short = inspection.path(
+        pot_id=POT,
+        from_key="service:web",
+        to_key="service:api",
+        max_depth=1,
+        predicates=("USES",),
+    )
+    assert too_short.edges == ()
+    missing = inspection.path(pot_id=POT, from_key="service:web", to_key="service:gone")
+    assert missing.edges == () and missing.nodes == ()
