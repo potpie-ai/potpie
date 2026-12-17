@@ -338,6 +338,8 @@ def test_missing_extra_leaves_a_stopped_daemon_stopped(daemon, monkeypatch) -> N
     def status() -> dict[str, Any]:
         if started:
             return {"up": True, "ready": True, "url": "none"}
+        # Status removes the credential left behind by a stopped daemon.
+        (daemon.home / "daemon.credential").unlink(missing_ok=True)
         return {"up": False, "ready": False}
 
     monkeypatch.setitem(sys.modules, "fastapi", None)

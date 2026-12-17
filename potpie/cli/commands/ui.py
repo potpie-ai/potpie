@@ -87,13 +87,6 @@ def ui_command(
         # only the credential that was present throughout authenticated status.
         headers = _auth_headers(daemon)
         daemon_status = daemon.status()
-        if headers != _auth_headers(daemon):
-            fail(
-                code="daemon_changed",
-                message="The daemon credential changed while opening the graph explorer.",
-                next_action="run 'potpie ui' again",
-            )
-            return
         if not can_serve_ui and daemon_status.get("url") in (None, "", "none"):
             fail(
                 code="ui_not_installed",
@@ -113,6 +106,13 @@ def ui_command(
                 code="ui_not_served",
                 message="The running daemon started without the graph explorer.",
                 next_action="run 'potpie daemon restart', then 'potpie ui'",
+            )
+            return
+        if headers != _auth_headers(daemon):
+            fail(
+                code="daemon_changed",
+                message="The daemon credential changed while opening the graph explorer.",
+                next_action="run 'potpie ui' again",
             )
             return
         base = str(daemon_status["url"]).rstrip("/")
