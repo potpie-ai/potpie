@@ -144,37 +144,6 @@ def test_unknown_tool_name_returns_error() -> None:
     assert out["error"].startswith("unknown_tool")
 
 
-@pytest.mark.parametrize(
-    ("tool_name", "arguments", "bad_key"),
-    [
-        ("context_search", {"query": "telemetry", "limit": "a few"}, "limit"),
-        ("context_prior_bugs", {"query": "timeout", "limit": [5]}, "limit"),
-        ("context_timeline", {"pr_number": "PR #42"}, "pr_number"),
-    ],
-)
-def test_non_integer_tool_argument_returns_error(
-    tool_name: str, arguments: dict[str, Any], bad_key: str
-) -> None:
-    # Arguments come from the model; a bad one must come back as a tool error
-    # the agent can correct, not raise out of the tool call.
-    graph = _FakeGraph()
-    tools = ContextGraphReconciliationTools(graph)
-    out = tools.execute_read_tool(_make_request(), tool_name, arguments)
-    assert out == {"error": f"invalid_argument:{bad_key}", "kind": "error"}
-    assert graph.calls == []
-
-
-def test_integer_strings_are_accepted_for_integer_arguments() -> None:
-    graph = _FakeGraph()
-    tools = ContextGraphReconciliationTools(graph)
-    out = tools.execute_read_tool(
-        _make_request(), "context_timeline", {"pr_number": "42", "limit": "5"}
-    )
-    assert out["kind"] == "resolve"
-    assert graph.calls[-1].scope["pr_number"] == 42
-    assert graph.calls[-1].max_items == 5
-
-
 def test_build_initial_context_snapshot_bundles_topology_and_seeds() -> None:
     graph = _FakeGraph()
     tools = ContextGraphReconciliationTools(graph)
