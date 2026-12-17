@@ -13,7 +13,10 @@ becomes lexical looks identical from the outside until recall is measured.
 
 from __future__ import annotations
 
+import copy
+import json
 import os
+import sqlite3
 from dataclasses import replace
 
 import pytest
@@ -268,3 +271,372 @@ def test_profile_selection_prefers_env_then_config(monkeypatch, tmp_path):
     monkeypatch.setenv("CONTEXT_ENGINE_RESOURCE_INDEX", "   ")
     monkeypatch.setenv("CONTEXT_ENGINE_HOME", str(tmp_path))
     assert default_resource_index_profile() in KNOWN_PROFILES
+
+
+def test_search_status_and_rebuild_catch_index_drift(tmp_path, monkeypatch):
+    from potpie_context_engine.adapters.outbound.resources import LocalResourceStore
+    from potpie_context_engine.adapters.outbound.resources.index import (
+        SqliteFtsResourceIndex,
+    )
+    from potpie_context_engine.application.readers._common import ReadRequest
+    from potpie_context_engine.application.readers.resources import ResourcesReader
+    from potpie_context_engine.application.services.resource_facade import (
+        ResourceFacade,
+    )
+    from potpie_context_engine.domain.ranking import RankingService
+
+    store = LocalResourceStore(home=tmp_path)
+    index = SqliteFtsResourceIndex(home=tmp_path)
+    facade = ResourceFacade(store=store, index=index)
+    reader = ResourcesReader(index=index, ranker=RankingService(), resource_store=store)
+
+    def files(text):
+        return {
+            "meta.json": '{"sections":[{"slug":"body","content_hash":"'
+            + text
+            + '","chunks":[{"seq":0,"label":"Body"}]}]}',
+            "body/0000.txt": f"driftmarker {text}",
+        }
+
+    def found():
+        response = reader.read(ReadRequest(pot_id="p", query="driftmarker"))
+        return sorted(item.candidate.payload["doc"] for item in response.items)
+
+    def fail(*_args, **_kwargs):
+        raise OSError("index unavailable")
+
+    try:
+        for doc in ("deleted", "changed", "kept"):
+            facade.import_dir(pot_id="p", slug=doc, files=files("one"))
+        with monkeypatch.context() as patch:
+            patch.setattr(SqliteFtsResourceIndex, "drop_document", fail)
+            patch.setattr(SqliteFtsResourceIndex, "sync_document", fail)
+            assert facade.delete(pot_id="p", slug="deleted").removed
+            facade.import_dir(pot_id="p", slug="changed", files=files("two"))
+        # The index still holds both documents as they were.
+        assert len(index.search(pot_id="p", query="driftmarker").hits) == 3
+        assert found() == ["kept"]
+        response = reader.read(ReadRequest(pot_id="p", query="driftmarker"))
+        assert response.meta["stale_hits_dropped"] == 2
+        assert facade.index_status(pot_id="p").stale_documents == 2
+
+        reports = facade.index_rebuild(pot_id="p")
+        assert {r.doc for r in reports} == {"deleted", "changed", "kept"}
+        assert index.documents(pot_id="p") == ("changed", "kept")
+        assert facade.index_status(pot_id="p").stale_documents == 0
+        assert found() == ["changed", "kept"]
+    finally:
+        index.close()
+
+
+def test_unreadable_store_does_not_hide_drift_or_empty_the_index(tmp_path, monkeypatch):
+    from potpie_context_engine.adapters.outbound.resources import LocalResourceStore
+    from potpie_context_engine.adapters.outbound.resources.index import (
+        SqliteFtsResourceIndex,
+    )
+    from potpie_context_engine.application.readers._common import ReadRequest
+    from potpie_context_engine.application.readers.resources import ResourcesReader
+    from potpie_context_engine.application.services.resource_facade import (
+        ResourceFacade,
+    )
+    from potpie_context_engine.core.ports.resource_store import ResourceStoreError
+    from potpie_context_engine.domain.ranking import RankingService
+
+    store = LocalResourceStore(home=tmp_path)
+    index = SqliteFtsResourceIndex(home=tmp_path)
+    facade = ResourceFacade(store=store, index=index)
+    reader = ResourcesReader(index=index, ranker=RankingService(), resource_store=store)
+    files = {
+        "meta.json": '{"sections":[{"slug":"body","content_hash":"a",'
+        '"chunks":[{"seq":0,"label":"Body"}]}]}',
+        "body/0000.txt": "unreadablemarker",
+    }
+    current_manifest = LocalResourceStore.current_manifest
+
+    def unreadable_b(self, *, pot_id, slug):
+        if slug == "b-unreadable":
+            raise ResourceStoreError("resource_manifest_invalid", "corrupt")
+        return current_manifest(self, pot_id=pot_id, slug=slug)
+
+    try:
+        for doc in ("a-deleted", "b-unreadable", "c-kept"):
+            facade.import_dir(pot_id="p", slug=doc, files=files)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                SqliteFtsResourceIndex, "drop_document", lambda *a, **k: False
+            )
+            facade.delete(pot_id="p", slug="a-deleted")
+        monkeypatch.setattr(LocalResourceStore, "current_manifest", unreadable_b)
+
+        response = reader.read(ReadRequest(pot_id="p", query="unreadablemarker"))
+        docs = sorted(item.candidate.payload["doc"] for item in response.items)
+        assert docs == ["b-unreadable", "c-kept"]
+        assert response.meta["stale_hits_dropped"] == 1
+        assert "--pot p" in response.meta["warnings"][-1]
+        status = facade.index_status(pot_id="p")
+        assert status.stale_documents == 1
+        assert "could not be checked" in status.detail
+
+        # A listing that fails returns nothing; only confirmed absence removes.
+        monkeypatch.setattr(LocalResourceStore, "documents", lambda *a, **k: ())
+        facade.index_rebuild(pot_id="p")
+        assert index.documents(pot_id="p") == ("b-unreadable", "c-kept")
+    finally:
+        index.close()
+
+
+def test_drift_check_and_cleanup_report_an_unavailable_index(tmp_path, monkeypatch):
+    from potpie_context_engine.adapters.outbound.resources import LocalResourceStore
+    from potpie_context_engine.adapters.outbound.resources.index import (
+        SqliteFtsResourceIndex,
+    )
+    from potpie_context_engine.application.services.resource_facade import (
+        ResourceFacade,
+    )
+
+    store = LocalResourceStore(home=tmp_path)
+    index = SqliteFtsResourceIndex(home=tmp_path)
+    facade = ResourceFacade(store=store, index=index)
+    files = {
+        "meta.json": '{"sections":[{"slug":"body","content_hash":"a",'
+        '"chunks":[{"seq":0,"label":"Body"}]}]}',
+        "body/0000.txt": "cleanupmarker",
+    }
+    try:
+        facade.import_dir(pot_id="p", slug="gone", files=files)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                SqliteFtsResourceIndex, "drop_document", lambda *a, **k: False
+            )
+            facade.delete(pot_id="p", slug="gone")
+        # The document is re-imported after the rebuild first finds it gone
+        # and before it drops the entry; the import must survive the rebuild.
+        store_lacks = ResourceFacade._store_lacks
+        calls = []
+
+        def reimported_meanwhile(self, *, pot_id, slug):
+            calls.append(slug)
+            if len(calls) == 1:
+                facade.import_dir(pot_id=pot_id, slug=slug, files=files)
+                return True
+            return store_lacks(self, pot_id=pot_id, slug=slug)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ResourceFacade, "_store_lacks", reimported_meanwhile)
+            facade.index_rebuild(pot_id="p")
+        assert len(calls) == 2
+        assert index.documents(pot_id="p") == ("gone",)
+        assert index.search(pot_id="p", query="cleanupmarker").hits
+        facade.delete(pot_id="p", slug="gone")
+        facade.import_dir(pot_id="p", slug="gone", files=files)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                SqliteFtsResourceIndex, "drop_document", lambda *a, **k: False
+            )
+            facade.delete(pot_id="p", slug="gone")
+
+        def unavailable(*_args, **_kwargs):
+            raise sqlite3.OperationalError("no such table: documents")
+
+        monkeypatch.setattr(SqliteFtsResourceIndex, "document_versions", unavailable)
+        status = facade.index_status(pot_id="p")
+        assert "could not be checked" in status.detail
+        monkeypatch.undo()
+
+        [report] = facade.index_rebuild(pot_id="p", doc="gone")
+        assert report.detail.startswith("removed from the index")
+        assert index.documents(pot_id="p") == ()
+        # The emptied pot gives back its postings table, as a delete does.
+        assert not index._connect().execute("SELECT 1 FROM fts_pots").fetchall()
+    finally:
+        index.close()
+
+
+def test_unreadable_pot_directory_does_not_empty_the_index(tmp_path, monkeypatch):
+    from potpie_context_engine.adapters.outbound.resources import LocalResourceStore
+    from potpie_context_engine.adapters.outbound.resources.index import (
+        SqliteFtsResourceIndex,
+    )
+    from potpie_context_engine.application.services.resource_facade import (
+        ResourceFacade,
+    )
+
+    store = LocalResourceStore(home=tmp_path / "store")
+    index = SqliteFtsResourceIndex(home=tmp_path / "index")
+    facade = ResourceFacade(store=store, index=index)
+    files = {
+        "meta.json": '{"sections":[{"slug":"body","content_hash":"a",'
+        '"chunks":[{"seq":0,"label":"Body"}]}]}',
+        "body/0000.txt": "permissionmarker",
+    }
+    facade.import_dir(pot_id="p", slug="guide", files=files)
+    pot_root = str(store._pot_root("p"))
+    stat = os.stat
+
+    def unreadable(path, *args, **kwargs):
+        # What an unreadable pot directory does to every lookup inside it,
+        # simulated so the test also runs as root and on Windows.
+        if os.fspath(path).startswith(pot_root):
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        return stat(path, *args, **kwargs)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "stat", unreadable)
+            patch.setattr(LocalResourceStore, "documents", lambda *a, **k: ())
+            try:
+                facade.index_rebuild(pot_id="p")
+            except Exception:  # noqa: BLE001 - failing loudly is acceptable
+                pass
+        assert index.documents(pot_id="p") == ("guide",)
+    finally:
+        index.close()
+
+
+def test_rebuild_fails_when_the_index_cannot_open(tmp_path, monkeypatch):
+    from potpie_context_engine.adapters.outbound.resources import LocalResourceStore
+    from potpie_context_engine.adapters.outbound.resources.index import (
+        SqliteFtsResourceIndex,
+    )
+    from potpie_context_engine.application.services.resource_facade import (
+        ResourceFacade,
+    )
+
+    store = LocalResourceStore(home=tmp_path)
+    index = SqliteFtsResourceIndex(home=tmp_path)
+    facade = ResourceFacade(store=store, index=index)
+    files = {
+        "meta.json": '{"sections":[{"slug":"body","content_hash":"a",'
+        '"chunks":[{"seq":0,"label":"Body"}]}]}',
+        "body/0000.txt": "closedmarker",
+    }
+    try:
+        facade.import_dir(pot_id="p", slug="gone", files=files)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                SqliteFtsResourceIndex, "drop_document", lambda *a, **k: False
+            )
+            facade.delete(pot_id="p", slug="gone")
+        with monkeypatch.context() as patch:
+            patch.setattr(SqliteFtsResourceIndex, "_try_connect", lambda self: None)
+            with pytest.raises(ResourceIndexError) as exc:
+                facade.index_rebuild(pot_id="p", doc="gone")
+        assert exc.value.code == "resource_index_unavailable"
+        assert index.documents(pot_id="p") == ("gone",)
+    finally:
+        index.close()
+
+
+def test_restored_text_at_the_same_revision_is_stale(tmp_path, monkeypatch):
+    from potpie_context_engine.adapters.outbound.resources import LocalResourceStore
+    from potpie_context_engine.adapters.outbound.resources.index import (
+        SqliteFtsResourceIndex,
+    )
+    from potpie_context_engine.application.readers._common import ReadRequest
+    from potpie_context_engine.application.readers.resources import ResourcesReader
+    from potpie_context_engine.application.services.resource_facade import (
+        ResourceFacade,
+    )
+    from potpie_context_engine.domain.ranking import RankingService
+
+    def files(text):
+        return {
+            "meta.json": '{"sections":[{"slug":"body","content_hash":"same",'
+            '"chunks":[{"seq":0,"label":"Body"}]}]}',
+            "body/0000.txt": f"restoremarker {text}",
+        }
+
+    other = LocalResourceStore(home=tmp_path / "other")
+    other.import_dir(pot_id="p", slug="guide", files=files("newtext"))
+    snapshot = other.export_snapshot(pot_id="p")
+
+    store = LocalResourceStore(home=tmp_path / "store")
+    index = SqliteFtsResourceIndex(home=tmp_path / "index")
+    facade = ResourceFacade(store=store, index=index)
+    reader = ResourcesReader(index=index, ranker=RankingService(), resource_store=store)
+    try:
+        facade.import_dir(pot_id="p", slug="guide", files=files("oldtext"))
+        old_manifest = store.current_manifest(pot_id="p", slug="guide")
+        old_chunks = store.get_many(
+            pot_id="p",
+            resource_ids=tuple(
+                format_resource_id("guide", section.slug, ref.seq, revision=1)
+                for section in old_manifest.sections
+                for ref in section.chunks
+            ),
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                SqliteFtsResourceIndex, "drop_document", lambda *a, **k: False
+            )
+            facade.delete(pot_id="p", slug="guide")
+        with store.restore_snapshot(pot_id="p", payload=snapshot):
+            pass
+        assert store.current_manifest(pot_id="p", slug="guide").revision == 1
+        assert index.search(pot_id="p", query="oldtext").hits[0].revision == 1
+
+        response = reader.read(ReadRequest(pot_id="p", query="oldtext"))
+        assert response.items == ()
+        assert response.meta["stale_hits_dropped"] == 1
+        assert facade.index_status(pot_id="p").stale_documents == 1
+
+        # A rebuild that lands between the search and the store check must not
+        # vouch for the old hit with the new text's fingerprint.
+        search = SqliteFtsResourceIndex.search
+
+        def rebuilt_after_search(self, **kwargs):
+            result = search(self, **kwargs)
+            facade.index_rebuild(pot_id="p")
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(SqliteFtsResourceIndex, "search", rebuilt_after_search)
+            response = reader.read(ReadRequest(pot_id="p", query="oldtext"))
+        assert response.items == ()
+        assert response.meta["stale_hits_dropped"] == 1
+        assert facade.index_status(pot_id="p").stale_documents == 0
+        assert not index.search(pot_id="p", query="oldtext").hits
+        response = reader.read(ReadRequest(pot_id="p", query="newtext"))
+        assert len(response.items) == 1
+
+        # An import of the old text that was delayed past all of this must not
+        # replace the restored text's projection at the same revision.
+        facade._write_index_document(
+            pot_id="p", manifest=old_manifest, chunks=old_chunks
+        )
+        assert index.search(pot_id="p", query="newtext").hits
+        assert not index.search(pot_id="p", query="oldtext").hits
+
+        # An archive whose fingerprint does not describe its text is refused.
+        forged = copy.deepcopy(snapshot)
+        meta = json.loads(forged["files"]["guide/meta.json"])
+        meta["fingerprint"] = {"not": "a digest"}
+        forged["files"]["guide/meta.json"] = json.dumps(meta)
+        with pytest.raises(ValueError, match="fingerprint"):
+            with LocalResourceStore(home=tmp_path / "forged").restore_snapshot(
+                pot_id="p", payload=forged
+            ):
+                pass
+    finally:
+        index.close()
+
+
+def test_reimporting_unchanged_text_keeps_a_manifest_without_fingerprint(tmp_path):
+    from potpie_context_engine.adapters.outbound.resources import LocalResourceStore
+
+    store = LocalResourceStore(home=tmp_path)
+    files = {
+        "meta.json": '{"sections":[{"slug":"body","content_hash":"a",'
+        '"chunks":[{"seq":0,"label":"Body"}]}]}',
+        "body/0000.txt": "legacymarker",
+    }
+    store.import_dir(pot_id="p", slug="guide", files=files)
+    meta = store._pot_root("p") / "guide" / "meta.json"
+    legacy = json.loads(meta.read_text(encoding="utf-8"))
+    del legacy["fingerprint"]
+    meta.write_text(json.dumps(legacy), encoding="utf-8")
+    written = meta.read_bytes()
+
+    manifest = store.import_dir(pot_id="p", slug="guide", files=files)
+    assert manifest.revision == 1 and manifest.fingerprint is None
+    assert meta.read_bytes() == written

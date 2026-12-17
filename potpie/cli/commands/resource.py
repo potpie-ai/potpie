@@ -31,6 +31,7 @@ from potpie.cli.commands._common import (
     EXIT_VALIDATION,
     confirm_destructive_operation,
     contract,
+    current_origin,
     emit,
     fail,
     get_engine_client,
@@ -40,6 +41,7 @@ from potpie.cli.commands._common import (
     run_engine_operation,
 )
 from potpie.cli.repo_location import document_source_ref
+from potpie.config.host_registry import MANAGED, persisted_origin, qualify
 from potpie_context_engine.core.cli_commands import join_command
 from potpie_context_engine.core.ports.resource_store import (
     RESOURCE_GET_MAX_IDS,
@@ -569,8 +571,11 @@ def resource_index_status(
             "location": status.location,
             "replica": status.replica,
             "shared_store": status.shared_store,
+            "stale_documents": status.stale_documents,
             "detail": status.detail,
-            "recommended_next_action": _index_next_action(status),
+            "recommended_next_action": _index_next_action(
+                status, pot_ref=_pot_ref(pot_id)
+            ),
         }
         emit(payload, human=_index_status_human(payload))
 
@@ -707,12 +712,26 @@ def resource_index_rebuild(
         emit(payload, human=_index_rebuild_human(payload))
 
 
-def _index_next_action(status: Any) -> str:
+def _pot_ref(pot_id: str) -> str:
+    """The pot as a suggested command must name it, which runs without --host."""
+    origin = current_origin()
+    if MANAGED in (origin, persisted_origin()):
+        return qualify(origin, pot_id)
+    return pot_id
+
+
+def _index_next_action(status: Any, *, pot_ref: str) -> str:
     if not status.ready:
         return (
             "Set a working profile with 'potpie config set resource_index "
             "<qdrant_hybrid|sqlite_fts>' (CONTEXT_ENGINE_RESOURCE_INDEX overrides "
             "it), then run 'potpie resource index rebuild --confirm'."
+        )
+    if status.stale_documents:
+        return (
+            f"{status.stale_documents} indexed document(s) no longer match the "
+            f"store. Run 'potpie resource index rebuild --confirm --pot {pot_ref}' "
+            "to resync."
         )
     if status.pending_embeddings:
         return (
@@ -742,6 +761,8 @@ def _index_status_human(payload: dict[str, Any]) -> str:
         lines.append(f"  replica: {payload['replica']}")
     if payload["detail"]:
         lines.append(f"  ! {payload['detail']}")
+    if payload["stale_documents"]:
+        lines.append(f"  next: {payload['recommended_next_action']}")
     return "\n".join(lines)
 
 

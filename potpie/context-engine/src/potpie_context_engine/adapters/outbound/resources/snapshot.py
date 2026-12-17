@@ -17,8 +17,10 @@ from potpie_context_engine.adapters.outbound.resources.local_resource_store impo
     META_FILENAME,
     VERSIONS_DIRNAME,
     LocalResourceStore,
+    _document_fingerprint,
     _load_manifest,
     _pot_lock,
+    _read_document_texts,
     _read_revision_counter,
     _write_revision_counter,
     read_source_document,
@@ -79,6 +81,17 @@ def _validate_documents(root: Path, files: Mapping[str, str], *, pot_id: str) ->
         if raw.get("doc") != doc:
             raise ValueError(f"resource document identity disagrees with {name}")
         parts = Path(name).parts
+        # Search trusts the current revision's fingerprint to name its text.
+        fingerprint = raw.get("fingerprint")
+        if (
+            VERSIONS_DIRNAME not in parts
+            and fingerprint is not None
+            and fingerprint
+            != _document_fingerprint(
+                manifest, _read_document_texts(directory, manifest)
+            )
+        ):
+            raise ValueError(f"resource fingerprint disagrees with {name}")
         if VERSIONS_DIRNAME in parts and int(parts[2]) != manifest.revision:
             raise ValueError(f"resource revision identity disagrees with {name}")
         prefix = Path(name).parent.as_posix()

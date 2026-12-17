@@ -109,7 +109,9 @@ class ReadOrchestrator:
             # says it" — a fact no section summary mentions is reachable only
             # through the second.
             "resources": ResourcesReader(
-                index=self.resource_index or _disabled_resource_index(), ranker=rk
+                index=self.resource_index or _disabled_resource_index(),
+                ranker=rk,
+                resource_store=self.resource_store,
             ),
             # Source code from the checkouts the host passes per request.
             "code": CodeReader(

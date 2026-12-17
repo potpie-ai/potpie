@@ -288,6 +288,13 @@ class ChunkHit:
     ``None`` when no arm measured it (a semantic-only hit, or an index with no
     lexical arm), which readers must treat as "unknown", never as zero."""
 
+    fingerprint: str | None = None
+    """The document content fingerprint indexed with this chunk's text.
+
+    Read in the same snapshot as the hit, so a reader can compare it with the
+    store even when a rebuild replaces the document after the search. ``None``
+    when the index does not record one."""
+
 
 @dataclass(frozen=True, slots=True)
 class IndexSearchResult:
@@ -387,6 +394,11 @@ class ResourceIndexStatus:
     replica: str | None = None
     shared_store: bool = False
     detail: str | None = None
+    stale_documents: int = 0
+    """Indexed documents the store has deleted or replaced since indexing.
+
+    Search skips their hits, and a rebuild clears them. Counted only for a
+    status scoped to one pot."""
 
 
 # --- Port -------------------------------------------------------------------
