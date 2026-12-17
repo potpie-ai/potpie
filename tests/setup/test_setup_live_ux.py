@@ -9,9 +9,9 @@ import pytest
 
 from potpie.cli.ui import setup_ux
 from potpie.cli.ui import setup_wizard_ui
-from potpie.cli.ui.setup_wizard_ui import SetupWizardUI
 from potpie_context_engine.core.lifecycle import (
     DONE,
+    FAILED,
     NOT_IMPLEMENTED,
     PlannedSetupStep,
     SetupPlan,
@@ -25,8 +25,8 @@ pytestmark = pytest.mark.unit
 
 def test_embedding_model_step_uses_onboarding_label() -> None:
     assert setup_ux.STEP_LABELS["embeddings.model"] == (
-        "Setting up embedding model…",
-        "Embedding model ready",
+        "Setting up search model…",
+        "Search model",
     )
 
 
@@ -145,26 +145,14 @@ def test_composite_setup_observer_isolates_callback_failures() -> None:
     assert recorder.calls == [("started", "config"), ("completed", "config")]
 
 
-def test_live_setup_marks_embedding_step_running_before_completion(
+def test_live_setup_prints_outcomes_not_internal_steps(
+    capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    events: list[tuple[str, str]] = []
-    original_start = SetupWizardUI.start_step
-    original_complete = SetupWizardUI.complete_step
-
-    def start(self, step_id: str) -> None:
-        events.append(("start", step_id))
-        original_start(self, step_id)
-
-    def complete(self, step_id: str, **kwargs) -> None:
-        events.append(("complete", step_id))
-        original_complete(self, step_id, **kwargs)
-
-    monkeypatch.setattr(SetupWizardUI, "start_step", start)
-    monkeypatch.setattr(SetupWizardUI, "complete_step", complete)
     monkeypatch.setattr(setup_ux, "capture_wizard_event", lambda *_a, **_k: None)
+    monkeypatch.setattr(setup_ux, "_telemetry_enabled", lambda: False)
 
-    setup_ux.run_setup_live(
+    report = setup_ux.run_setup_live(
         _FakeSetup(),
         SetupPlan(repo=None, defer_default_pot=True, defer_skills=True),
         repo=Path("."),
@@ -173,19 +161,33 @@ def test_live_setup_marks_embedding_step_running_before_completion(
         use_rich=False,
     )
 
-    assert events == [
-        ("start", "config"),
-        ("complete", "config"),
-        ("start", "embeddings.model"),
-        ("complete", "embeddings.model"),
-    ]
+    err = capsys.readouterr().err
+    assert any(step.step == "auth" for step in report.steps)
+    assert "✓ Potpie is running locally" in err
+    for internal in ("Config files ready", "Embedding model", "auth"):
+        assert internal not in err
 
 
-def test_auth_step_is_hidden_from_live_setup() -> None:
-    setup = _FakeSetup()
+# A hard not_implemented step degrades setup too, so it must not print success.
+@pytest.mark.parametrize("state", [FAILED, NOT_IMPLEMENTED])
+def test_live_setup_names_the_failed_hard_step(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+) -> None:
+    monkeypatch.setattr(setup_ux, "capture_wizard_event", lambda *_a, **_k: None)
 
-    report = setup_ux.run_setup_live(
-        setup,
+    class _FailingSetup(_FakeSetup):
+        def run(self, plan: SetupPlan) -> SetupReport:
+            return SetupReport(
+                plan=plan,
+                steps=(
+                    StepResult("backend.provision", state, "glibc too old", hard=True),
+                ),
+            )
+
+    setup_ux.run_setup_live(
+        _FailingSetup(),
         SetupPlan(repo=None, defer_default_pot=True, defer_skills=True),
         repo=Path("."),
         agent="claude",
@@ -193,11 +195,41 @@ def test_auth_step_is_hidden_from_live_setup() -> None:
         use_rich=False,
     )
 
-    assert any(step.step == "auth" for step in report.steps)
-    assert "auth" not in {
-        step.step_id
-        for step in setup.observer._observers[0]._wizard.steps  # noqa: SLF001
-    }
+    err = capsys.readouterr().err
+    assert "✗ Backend ready failed" in err
+    assert "glibc too old" in err
+    assert "Potpie is running locally" not in err
+
+
+class _DeferringSetup(_FakeSetup):
+    def __init__(self) -> None:
+        super().__init__()
+        self.defer_embeddings: bool | None = None
+
+    def run(self, plan: SetupPlan, *, defer_embeddings: bool = False) -> SetupReport:
+        self.defer_embeddings = defer_embeddings
+        return SetupReport(
+            plan=plan, steps=(StepResult("config", DONE, "config ready", hard=True),)
+        )
+
+
+def test_live_setup_passes_embedding_deferral_to_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(setup_ux, "capture_wizard_event", lambda *_a, **_k: None)
+    setup = _DeferringSetup()
+
+    setup_ux.run_setup_live(
+        setup,
+        SetupPlan(repo=None, defer_default_pot=True, defer_skills=True),
+        repo=Path("."),
+        agent="claude",
+        scan=False,
+        use_rich=False,
+        defer_embeddings=True,
+    )
+
+    assert setup.defer_embeddings is True
 
 
 def test_auth_not_implemented_is_hidden_from_replay(
@@ -351,6 +383,6 @@ def test_plain_setup_streams_embedding_step_before_completion(
     )
 
     err = capsys.readouterr().err
-    start = err.index("› Setting up embedding model…")
-    done = err.index("✓ Embedding model ready all-MiniLM-L6-v2 ready")
+    start = err.index("› Setting up search model…")
+    done = err.index("✓ Search model all-MiniLM-L6-v2 ready")
     assert start < done

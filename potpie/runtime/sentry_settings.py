@@ -17,11 +17,7 @@ def load_sentry_settings() -> SentrySettings:
 
 def sentry_settings_from_runtime(settings: RuntimeSettings) -> SentrySettings:
     return SentrySettings(
-        enabled=(
-            settings.sentry_dsn is not None
-            and settings.sentry_enabled
-            and not settings.telemetry_disabled
-        ),
+        enabled=settings.crash_reports_on,
         dsn=settings.sentry_dsn,
         environment=settings.environment,
         release=_env("POTPIE_SENTRY_RELEASE") or default_cli_release(),

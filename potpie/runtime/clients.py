@@ -907,8 +907,15 @@ class DaemonEngineClient(EngineClient):
 #: catalog, so status and shutdown reach it only by presenting that catalog at
 #: its version. The ticket serves nothing but status and shutdown, whose wire
 #: shape protocol 3 kept. Protocol 2 is potpie 2.0.1, which pins its engine.
+#: Its catalog digest covers type schemas that Python renders differently by
+#: minor version, so it has one value per Python it supports.
 _LEGACY_CONTROL_CATALOGS: dict[int, tuple[str, ...]] = {
-    2: ("7265390c883e2004a1615a7cdc39e1f1dc2895feff0ac5f7d04570d0884c2a50",),
+    2: (
+        # Python 3.12 and 3.13
+        "7265390c883e2004a1615a7cdc39e1f1dc2895feff0ac5f7d04570d0884c2a50",
+        # Python 3.14
+        "3bdf041b79b8f62765fa344a1409d1d508f8d7bf14c686aa541e6c06186c99db",
+    ),
 }
 
 

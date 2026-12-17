@@ -64,11 +64,18 @@ from potpie_context_engine.adapters.outbound.graph.falkordb_claim_cypher import 
     one_pot_per_graph,
     scoped_entity_cypher,
 )
+from potpie_context_engine.adapters.outbound.graph.claim_text_tokens import (
+    indexed_needles,
+)
 from potpie_context_engine.adapters.outbound.graph.falkordb_pots import (
     NO_GRAPH,
     FalkorDBGraphProvider,
     existing_indexes,
     read_query,
+)
+from potpie_context_engine.adapters.outbound.graph.falkordb_text_tokens import (
+    READY,
+    text_tokens_state,
 )
 from potpie_context_engine.adapters.outbound.graph.falkordb_writer import (
     _records_from_result,
@@ -240,6 +247,7 @@ class FalkorDBClaimQueryStore:
         self._claim_counts: OrderedDict[str, tuple[dict[str, int], float]] = (
             OrderedDict()
         )
+        self._text_indexed: OrderedDict[str, tuple[bool, float]] = OrderedDict()
 
     @property
     def match_mode(self) -> str:
@@ -297,14 +305,21 @@ class FalkorDBClaimQueryStore:
         if filter_.fact_query and self._embedder is not None:
             rows = self._find_claims_vector(filter_, query_time=query_time)
             wanted = (
-                filter_.limit if filter_.limit is not None and filter_.limit > 0 else 10
+                filter_.limit
+                if filter_.limit is not None and filter_.limit > 0
+                else None
             )
-            if len(rows) >= wanted:
+            if rows and wanted is not None and len(rows) >= wanted:
                 return rows
             if rows:
+                # Claims stored without a vector are never ranked; without a
+                # limit every text match among them joins the answer.
                 try:
                     extra = self._text_matches(
-                        filter_, query_time, wanted - len(rows), rows
+                        filter_,
+                        query_time,
+                        None if wanted is None else wanted - len(rows),
+                        rows,
                     )
                 except Exception:  # noqa: BLE001 - the vector hits still stand
                     annotate(fallback_reason="text_match_error")
@@ -341,10 +356,12 @@ class FalkorDBClaimQueryStore:
         self,
         filter_: ClaimQueryFilter,
         query_time: datetime,
-        slots: int,
+        slots: int | None,
         ranked: list[ClaimRow],
     ) -> list[ClaimRow]:
         """Claims whose text matches, for a ranked page that came back short.
+
+        ``slots`` None asks for every match.
 
         Claims stored without a vector, such as those written before claims
         were embedded, are never ranked. One whose text matches the query
@@ -359,12 +376,11 @@ class FalkorDBClaimQueryStore:
             for _, row in self._fetch(filter_, query_time=query_time, limit=None)
             if (row.record_id or row.claim_key) not in seen
         )
+        positive = (pair for pair in scored if pair[0] > 0)
         matches = stamp_scored_rows(
-            heapq.nlargest(
-                slots,
-                (pair for pair in scored if pair[0] > 0),
-                key=lambda pair: pair[0],
-            )
+            sorted(positive, key=lambda pair: pair[0], reverse=True)
+            if slots is None
+            else heapq.nlargest(slots, positive, key=lambda pair: pair[0])
         )
         annotate(text_matches=len(matches))
         return matches
@@ -390,9 +406,18 @@ class FalkorDBClaimQueryStore:
             fetch = limit
             if _checks_hydrated_rows(filter_):
                 fetch += max(limit // 4, _FETCH_MARGIN_MIN)
+        text_index = (
+            self._per_pot
+            and indexed_needles(filter_.exact_text_in) is not None
+            and self._has_text_index(filter_.pot_id)
+        )
         while True:
             query = build_claims_query(
-                filter_, per_pot=self._per_pot, limit=fetch, embedding=embedding
+                filter_,
+                per_pot=self._per_pot,
+                limit=fetch,
+                embedding=embedding,
+                text_index=text_index,
             )
             records = _records_from_result(
                 self._query(
@@ -456,6 +481,24 @@ class FalkorDBClaimQueryStore:
         self._remember_vector_index(
             name, False, time.monotonic() + _VECTOR_INDEX_RETRY_S
         )
+
+    def _has_text_index(self, pot_id: str) -> bool:
+        """Whether every claim of the pot carries indexed exact-text tokens."""
+        now = time.monotonic()
+        with self._lock:
+            known = self._text_indexed.get(pot_id)
+        if known is not None and known[1] > now:
+            return known[0]
+        try:
+            ready = text_tokens_state(self._get_graph(pot_id), pot_id) == READY
+        except Exception:  # noqa: BLE001 - the read looks at claim text instead
+            ready = False
+        with self._lock:
+            self._text_indexed[pot_id] = (ready, now + _VECTOR_INDEX_TTL_S)
+            self._text_indexed.move_to_end(pot_id)
+            while len(self._text_indexed) > _CLAIM_COUNT_CACHE:
+                self._text_indexed.popitem(last=False)
+        return ready
 
     def _predicate_counts(self, pot_id: str) -> Mapping[str, int] | None:
         """Claims per predicate in ``pot_id``'s own graph; None when unknown."""
@@ -524,13 +567,17 @@ class FalkorDBClaimQueryStore:
         query_time: datetime,
     ) -> list[ClaimRow]:
         assert filter_.fact_query is not None
-        limit = filter_.limit if filter_.limit is not None and filter_.limit > 0 else 10
+        # ``None`` (or a negative limit) asks for every match, as the lexical
+        # read returns; only exact ranking can promise all of them.
+        limit = (
+            filter_.limit if filter_.limit is not None and filter_.limit > 0 else None
+        )
         reason = "embedding_error"
         try:
             embedding = self._embed_query(filter_.fact_query)
             reason = "vector_query_error"
             scored: list[tuple[float, ClaimRow]] = []
-            k = self._index_k(filter_, limit)
+            k = self._index_k(filter_, limit) if limit is not None else None
             if k is not None:
                 from redis.exceptions import ResponseError
 
@@ -543,7 +590,7 @@ class FalkorDBClaimQueryStore:
                     # needs no index, so the read stays a semantic one.
                     annotate(vector_index="unavailable")
                     self._skip_vector_index(filter_.pot_id)
-            if len(scored) < limit:
+            if limit is None or len(scored) < limit:
                 # The index cuts its top k before the read's filters run, and
                 # in a shared graph before the pot filter too, so a short page
                 # says nothing about the pot. Rank its matching claims exactly.

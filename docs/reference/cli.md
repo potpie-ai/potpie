@@ -120,7 +120,7 @@ unsupported read, failed read, or failed diagnostic reports `unsupported`,
 | `potpie setup` | Provision config, storage, backend, default pot, daemon, repository source, and skills. Safe to run again. Options: `--repo` (default `.`), `--pot` (default `default`), `--agent` (default `claude`), `--backend`, `--embeddings`, `--embedding-model`, `--daemon/--in-process`, `--dry-run`, `--yes`. |
 | `potpie doctor` | Diagnose the daemon, CLI install, backend, Event Ledger, repository default pot, and document index. |
 | `potpie ui` | Open the graph explorer. Options: `--pot`, `--no-open`. |
-| `potpie config list\|get\|set\|unset` | Read and write `config.json`. See [Config keys in the configuration reference](/products/potpie/reference/configuration/#config-keys). |
+| `potpie config list\|get\|set\|unset\|explain` | Read and write `config.json` and per-pot settings (`--pot`), and explain where a value comes from. See [Config keys in the configuration reference](/products/potpie/reference/configuration/#config-keys). |
 | `potpie telemetry status\|enable\|disable` | Show or change the telemetry setting. See [Telemetry and privacy](/products/potpie/reference/telemetry/). |
 
 ## Accounts and integrations
@@ -153,7 +153,7 @@ The `gitlab`, `gitbucket`, `linear`, `jira`, and `confluence` `login` commands a
 | `potpie pot info` | Show the resolved pot. |
 | `potpie pot linked` | Show pots linked to a repository and its default pot. Options: `--repo`, `--summary`. |
 | `potpie pot rename <ref> <new-name>` | Rename a pot. |
-| `potpie pot reset [<ref>] --confirm` | Clear a pot's graph and documents. |
+| `potpie pot reset <ref> --confirm` | Clear a pot's graph and documents. The pot must be named. |
 | `potpie pot archive <ref> --confirm` | Clear a pot and retire it. |
 | `potpie pot default show\|set <ref>\|clear` | Manage a repository's default pot. Options: `--repo`, `--with-candidates` (show). |
 | `potpie pot grant <ref> <actor-id>` | Give an actor access to a pot on a managed host. Option: `--role reader\|writer\|admin` (default `writer`). Requires admin. |
@@ -222,7 +222,7 @@ See [Add documents](/products/potpie/guides/documents/).
 | Command | Purpose |
 | --- | --- |
 | `potpie daemon start\|stop\|restart` | Control the local daemon. |
-| `potpie daemon status` | Exit `0` when the daemon is ready and compatible with this CLI, `2` otherwise. A daemon from another version reports `stale: true` and exits `2` (`daemon_incompatible`) when incompatible. Run `potpie daemon restart` to replace it. |
+| `potpie daemon status` | Exit `0` when the daemon is ready and compatible with this CLI, `2` otherwise. A daemon from another version reports `stale: true` and exits `2` (`daemon_incompatible`) when incompatible. Commands start a missing daemon and replace an incompatible one from an older version. Run `potpie daemon restart` to replace any other. |
 | `potpie daemon logs` | Show the end of the daemon log. Options: `--tail` (default `200`), `--follow`, `--since`. |
 | `potpie backend list` | List graph backend profiles. `*` marks the active profile. |
 | `potpie backend status` | Show the active profile and its capabilities. |
@@ -258,7 +258,7 @@ Skills use these commands to read and write the graph directly.
 | `potpie graph rebuild-commits` | Rebuild the commit listing index. Admin only. |
 | `potpie graph inbox add\|list\|show\|claim\|mark-applied\|mark-rejected\|close` | Manage pending graph work. |
 | `potpie graph quality <report>` | Read-only reports: `summary`, `duplicate-candidates`, `stale-facts`, `conflicting-claims`, `orphan-entities`, `low-confidence`, `entity-label-drift`, `projection-drift`. |
-| `potpie graph export <file>` | Write a pot snapshot. Options: `--overwrite`, `--graph-only`. |
+| `potpie graph export <file>` | Write a pot snapshot. Options: `--overwrite`, `--graph-only`. `--overwrite` replaces a folder only when it is empty or holds just an earlier snapshot. |
 | `potpie graph import <file>` | Merge a snapshot into a pot. Options: `--graph-only`, `--mutation-id`, `--yes`. See [Confirm destructive commands](#confirm-destructive-commands). |
 | `potpie graph repair` | Rebuild derived graph data. Options: `--semantic-index`, `--entity-summaries`, `--entity-labels`, `--all`, `--yes`. |
 | `potpie graph nudge --event <event> --session <id>` | Decide whether to inject context, prompt a write, or do nothing for a session event. |
@@ -282,7 +282,8 @@ These commands change or remove data. `pot reset`, `pot archive`, and
 only in human output mode when standard input is a terminal. With `--json`, or
 when standard input is not a terminal, the command fails with
 `destructive_confirmation_required` and exits `1`. In scripts and CI, pass the
-flag.
+flag. An empty `--pot`, such as `--pot "$POT"` with `$POT` unset, fails
+instead of using the active pot.
 
 ## Exit codes
 
