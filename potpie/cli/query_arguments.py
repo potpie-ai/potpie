@@ -122,10 +122,22 @@ def current_repo_identity() -> str | None:
     return current_git_remote(cwd) or str(cwd)
 
 
+def current_repo_locator() -> str | None:
+    """The ``origin`` URL without credentials when it spells out a port."""
+    from potpie.cli.repo_location import current_git_remote_locator
+
+    try:
+        cwd = Path.cwd().resolve()
+    except OSError:
+        return None
+    return current_git_remote_locator(cwd)
+
+
 def context_selector_parts(
     explicit_pot: str | None,
     *,
     repo_identity: Callable[[], str | None] = current_repo_identity,
+    locator: Callable[[], str | None] = current_repo_locator,
 ) -> tuple[str, str | None]:
     """``(kind, value)`` of the context selector one invocation sends.
 
@@ -137,9 +149,12 @@ def context_selector_parts(
         return "explicit", explicit_pot
     repo = repo_identity()
     if repo:
-        from potpie.cli.repo_location import repo_identity_key
+        from potpie_context_engine.core.repository_identity import repo_identity_key
 
-        return "repository", repo_identity_key(repo)
+        # An origin that spells out its default port goes as a credential-free
+        # URL, so the daemon also matches sources stored under the older
+        # ``host:443/o/r`` key; the bare key cannot say which default it dropped.
+        return "repository", locator() or repo_identity_key(repo)
     return "active", None
 
 
@@ -148,6 +163,7 @@ __all__ = [
     "code_root_candidates",
     "context_selector_parts",
     "current_repo_identity",
+    "current_repo_locator",
     "parse_detail_pairs",
     "parse_scope_pairs",
     "split_includes",
