@@ -589,3 +589,13 @@ def test_setup_names_an_explicit_model_it_cannot_load(
 
     # An explicit choice says how to fix it; the automatic fallback is quiet.
     assert ("potpie[embeddings]" in capsys.readouterr().out) is shown
+
+
+def test_a_known_model_reports_its_own_size_before_it_loads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Setup can provision the vector index before the model loads; a stale
+    # configured size must not give that index the wrong dimensions.
+    monkeypatch.setenv("CONTEXT_ENGINE_EMBEDDING_DIMENSIONS", "1536")
+
+    assert local_embedder.OnnxEmbedder().dimensions == 384

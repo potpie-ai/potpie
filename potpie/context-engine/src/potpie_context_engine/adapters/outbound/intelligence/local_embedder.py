@@ -154,13 +154,15 @@ class OnnxEmbedder:
 
     @property
     def dimensions(self) -> int:
+        # A known model's size wins over configuration before the load too, so
+        # an index provisioned before the model loads matches its vectors.
+        known = _KNOWN_MODEL_DIMS.get((self.model_name or "").strip().lower())
+        if known is not None:
+            return known
         if self._model is None:
             configured = _configured_embedding_dimensions()
             if configured is not None:
                 return configured
-        known = _KNOWN_MODEL_DIMS.get((self.model_name or "").strip().lower())
-        if known is not None:
-            return known
         from fastembed import TextEmbedding
 
         return int(TextEmbedding.get_embedding_size(self.fastembed_model))
