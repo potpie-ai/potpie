@@ -329,6 +329,8 @@ def test_timeline_recent_passes_project_scope_and_time_window() -> None:
     assert req.scope == {}
     assert req.limit == 40
     assert req.since is not None
+    # The timeline view refuses query_threshold, so it is sent only when asked for.
+    assert req.query_threshold is None
     emitted = json.loads(result.output)
     assert emitted["event_count"] == 2
 
