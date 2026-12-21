@@ -42,7 +42,13 @@ class RuntimeOwnershipLock:
             os.O_RDWR | os.O_CREAT,
             0o600,
         )
-        os.chmod(self.path, 0o600)
+        try:
+            os.chmod(self.path, 0o600)
+        except BaseException:
+            # Not a lock conflict, so let it propagate, but don't leak the
+            # handle: long-lived callers would run out of descriptors.
+            os.close(descriptor)
+            raise
         try:
             if fcntl is not None:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
