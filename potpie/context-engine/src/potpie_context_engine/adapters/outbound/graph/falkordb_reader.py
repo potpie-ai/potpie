@@ -49,6 +49,7 @@ from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import 
     FIND_CLAIMS_CYPHER,
     allowed_params,
     claim_matches_post_filter,
+    claim_tie_key,
     embedding_score,
     row_from_record,
     stamp_scored_rows,
@@ -327,8 +328,10 @@ class FalkorDBClaimQueryStore:
                 # One page ordered by similarity, as the filter promises.
                 return sorted(
                     rows + extra,
-                    key=lambda row: row.properties["semantic_similarity"],
-                    reverse=True,
+                    key=lambda row: (
+                        -row.properties["semantic_similarity"],
+                        claim_tie_key(row),
+                    ),
                 )
 
         limit = (
@@ -377,10 +380,15 @@ class FalkorDBClaimQueryStore:
             if (row.record_id or row.claim_key) not in seen
         )
         positive = (pair for pair in scored if pair[0] > 0)
+
+        def order(pair: tuple[float, ClaimRow]) -> tuple[float, tuple[str, ...]]:
+            # Ties break on the claim key, not on the backend's scan order.
+            return (-pair[0], claim_tie_key(pair[1]))
+
         matches = stamp_scored_rows(
-            sorted(positive, key=lambda pair: pair[0], reverse=True)
+            sorted(positive, key=order)
             if slots is None
-            else heapq.nlargest(slots, positive, key=lambda pair: pair[0])
+            else heapq.nsmallest(slots, positive, key=order)
         )
         annotate(text_matches=len(matches))
         return matches
@@ -623,6 +631,8 @@ class FalkorDBClaimQueryStore:
             annotate(match_mode="vector", rows_after_filter=len(scored))
         else:
             annotate(fallback_reason="no_vector_hits")
+        # Ties break on the claim key, not on the index's or scan's order.
+        scored.sort(key=lambda pair: (-pair[0], claim_tie_key(pair[1])))
         return stamp_scored_rows(scored[:limit])
 
     def _nearest_by_index(
