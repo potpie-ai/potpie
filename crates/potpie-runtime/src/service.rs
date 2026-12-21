@@ -21,24 +21,76 @@ use potpie_core::ranking::{
     DEFAULT_HALF_LIFE_SECS,
 };
 use potpie_core::snapshot::{normalize_snapshot_v2, validate_snapshot_merge};
+use potpie_embed_onnx::{ConfigurableEmbedder, EmbedderMode};
 use potpie_store_api::{
     ClaimQuery, ClaimQueryFilter, Embedder, EntityKey, Fingerprint, GraphAnalytics,
-    GraphInspection, GraphJournal, GraphMutationDoor, GraphSnapshot, MutationExecutionLookup,
-    MutationId, PlanId, PlanRecord, PlanStatus, PlanStore, PotId, PreparedMutation,
-    ProvenanceContext, ReserveOutcome, Revision, StoreError, VectorIndex, WriteDisposition,
+    GraphInspection, GraphJournal, GraphMutationDoor, GraphSnapshot, InboxStatus, InboxStore,
+    LocalStoreOptions, MutationExecutionLookup, MutationId, NewInboxItem, PlanId, PlanRecord,
+    PlanStatus, PlanStore, PotId, PreparedMutation, ProvenanceContext, ReserveOutcome,
+    ResourceChunk, ResourceDocument, ResourceIndex, ResourceStore, Revision, StoreError,
+    VectorIndex, WriteDisposition,
 };
 use roaring::RoaringBitmap;
 use sha2::{Digest, Sha256};
 
+use crate::config::ConfigStore;
 use crate::protocol::{EngineOperation, ProtocolError};
+
+/// Resolve the active `ConfigurableEmbedder` from `ConfigStore` (`embedder`,
+/// `embedding_model`, `embedding_cache`).
+pub fn build_embedder_from_config(
+    config: &ConfigStore,
+) -> Result<Option<ConfigurableEmbedder>, StoreError> {
+    let mode_raw = config
+        .resolve("embedder", None, None)
+        .ok()
+        .and_then(|r| r.value)
+        .unwrap_or_else(|| "auto".to_string());
+    let mode = EmbedderMode::parse(&mode_raw).ok_or_else(|| {
+        StoreError::Validation(format!(
+            "invalid embedder setting '{mode_raw}'; expected auto, onnx, local, or none"
+        ))
+    })?;
+    let model = config
+        .resolve("embedding_model", None, None)
+        .ok()
+        .and_then(|r| r.value);
+    let cache = config
+        .resolve("embedding_cache", None, None)
+        .ok()
+        .and_then(|r| r.value)
+        .map(std::path::PathBuf::from);
+    ConfigurableEmbedder::resolve(mode, model.as_deref(), cache.as_deref())
+}
+
+/// Resolve `LocalStoreOptions` from `ConfigStore` (including optional
+/// `storage.memory_budget_mb` for bounded 4 MiB streaming vector scans).
+pub fn local_store_options_from_config(config: &ConfigStore) -> LocalStoreOptions {
+    let mut opts = LocalStoreOptions::default();
+    if let Some(raw) = config
+        .resolve("storage.memory_budget_mb", None, None)
+        .ok()
+        .and_then(|r| r.value)
+    {
+        if let Ok(mb) = raw.trim().parse::<usize>() {
+            opts.memory_budget_mb = Some(mb);
+        }
+    }
+    opts
+}
+
+/// Combined trait object supertrait for local/remote resource stores + indexes.
+pub trait ResourceBackend: ResourceStore + ResourceIndex + Send + Sync {}
+impl<T: ResourceStore + ResourceIndex + Send + Sync> ResourceBackend for T {}
 
 /// Lightweight, deterministic, zero-dependency 384-D hash embedder (C6 default).
 /// Produces normalized unit vectors using signed SHA-256 token + character 3-gram
 /// feature hashing so cosine similarity captures lexical overlap without loading
 /// an ML runtime.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct DeterministicHashEmbedder {
     dims: usize,
+    embedder_id: String,
 }
 
 impl Default for DeterministicHashEmbedder {
@@ -48,12 +100,19 @@ impl Default for DeterministicHashEmbedder {
 }
 
 impl DeterministicHashEmbedder {
-    pub const fn new(dims: usize) -> Self {
-        Self { dims }
+    pub fn new(dims: usize) -> Self {
+        Self {
+            dims,
+            embedder_id: format!("hash:v1:{dims}"),
+        }
     }
 }
 
 impl Embedder for DeterministicHashEmbedder {
+    fn embedder_id(&self) -> &str {
+        &self.embedder_id
+    }
+
     fn dimensions(&self) -> usize {
         self.dims
     }
@@ -159,7 +218,9 @@ pub struct EngineRuntime<G, P, V, E = DeterministicHashEmbedder> {
     graph: Arc<G>,
     plans: Arc<P>,
     vectors: Arc<V>,
-    embedder: Arc<E>,
+    embedder: Option<Arc<E>>,
+    inbox: Option<Arc<dyn InboxStore>>,
+    resources: Option<Arc<dyn ResourceBackend>>,
     backend_profile: String,
     prepared_plans: Mutex<BTreeMap<(String, String), PendingPlanBatch>>,
 }
@@ -188,10 +249,42 @@ where
             graph,
             plans,
             vectors,
-            embedder,
+            embedder: Some(embedder),
+            inbox: None,
+            resources: None,
             backend_profile: backend_profile.into(),
             prepared_plans: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Construct a runtime with an optional embedder (supporting `embedder=none`).
+    pub fn with_optional_embedder(
+        graph: Arc<G>,
+        plans: Arc<P>,
+        vectors: Arc<V>,
+        embedder: Option<Arc<E>>,
+        backend_profile: impl Into<String>,
+    ) -> Self {
+        Self {
+            graph,
+            plans,
+            vectors,
+            embedder,
+            inbox: None,
+            resources: None,
+            backend_profile: backend_profile.into(),
+            prepared_plans: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn with_inbox(mut self, inbox: Arc<dyn InboxStore>) -> Self {
+        self.inbox = Some(inbox);
+        self
+    }
+
+    pub fn with_resources(mut self, resources: Arc<dyn ResourceBackend>) -> Self {
+        self.resources = Some(resources);
+        self
     }
 
     pub fn graph(&self) -> &Arc<G> {
@@ -206,8 +299,24 @@ where
         &self.vectors
     }
 
+    pub fn embedder(&self) -> Option<&Arc<E>> {
+        self.embedder.as_ref()
+    }
+
+    pub fn inbox(&self) -> Option<&Arc<dyn InboxStore>> {
+        self.inbox.as_ref()
+    }
+
+    pub fn resources(&self) -> Option<&Arc<dyn ResourceBackend>> {
+        self.resources.as_ref()
+    }
+
     pub fn backend_profile(&self) -> &str {
         &self.backend_profile
+    }
+
+    fn embedder_dyn(&self) -> Option<&dyn Embedder> {
+        self.embedder.as_deref().map(|e| e as &dyn Embedder)
     }
 
     /// Dispatch one typed `EngineOperation` against `pot_id`.
@@ -249,6 +358,25 @@ where
             EngineOperation::ApplyPreview => self.op_apply_preview(pot_id, payload),
             EngineOperation::DisableRollback => self.op_disable_rollback(pot_id),
             EngineOperation::Quality => self.op_quality(pot_id),
+            EngineOperation::InboxAdd => self.op_inbox_add(pot_id, payload, actor_id),
+            EngineOperation::InboxList => self.op_inbox_list(pot_id, payload),
+            EngineOperation::InboxShow => self.op_inbox_show(pot_id, payload),
+            EngineOperation::InboxClaim => self.op_inbox_claim(pot_id, payload, actor_id),
+            EngineOperation::InboxMarkApplied => {
+                self.op_inbox_mark_applied(pot_id, payload, actor_id)
+            }
+            EngineOperation::InboxMarkRejected => {
+                self.op_inbox_mark_rejected(pot_id, payload, actor_id)
+            }
+            EngineOperation::InboxClose => self.op_inbox_close(pot_id, payload, actor_id),
+            EngineOperation::ResourceImport => self.op_resource_import(pot_id, payload),
+            EngineOperation::ResourceGet => self.op_resource_get(pot_id, payload),
+            EngineOperation::ResourceList => self.op_resource_list(pot_id),
+            EngineOperation::ResourceRm => self.op_resource_rm(pot_id, payload),
+            EngineOperation::ResourceStatus => self.op_resource_status(pot_id),
+            EngineOperation::ResourceIndexStatus => self.op_resource_index_status(pot_id),
+            EngineOperation::ResourceIndexBuild => self.op_resource_index_build(pot_id),
+            EngineOperation::ResourceIndexRebuild => self.op_resource_index_rebuild(pot_id),
             other => Err(ProtocolError {
                 code: "not_implemented".to_string(),
                 message: format!(
@@ -267,6 +395,11 @@ where
     }
 
     fn index_pot_claims(&self, pot_id: &PotId) -> Result<(), StoreError> {
+        let Some(embedder) = &self.embedder else {
+            return Ok(());
+        };
+        self.vectors
+            .check_or_bind_embedder(pot_id, embedder.embedder_id(), embedder.dimensions())?;
         let claims = self.graph.find_claims(&ClaimQueryFilter {
             pot_id: pot_id.as_str().to_string(),
             include_invalidated: true,
@@ -275,7 +408,7 @@ where
         })?;
         for claim in &claims {
             let text = claim_embedding_text(claim);
-            let vec = self.embedder.embed(&text)?;
+            let vec = embedder.embed(&text)?;
             self.vectors.upsert(pot_id, claim_vector_id(claim), &vec)?;
         }
         Ok(())
@@ -286,11 +419,17 @@ where
         let counts = self.graph.counts(pot_id).map_err(store_to_proto)?;
         let freshness = self.graph.freshness(pot_id).map_err(store_to_proto)?;
         let journal = self.graph.journal_status(pot_id).map_err(store_to_proto)?;
+        let resource_index = match &self.resources {
+            Some(res) => res.resource_index_status(pot_id).ok(),
+            None => None,
+        };
+        let embedder_id = self.embedder.as_ref().map(|e| e.embedder_id().to_string());
 
         Ok(serde_json::json!({
             "pot_id": pot_id.as_str(),
             "backend_profile": self.backend_profile,
             "backend_ready": true,
+            "embedder_id": embedder_id,
             "revision": rev.0,
             "counts": {
                 "entities": counts.entity_count,
@@ -301,6 +440,7 @@ where
             },
             "freshness": freshness,
             "journal": journal,
+            "resource_index": resource_index,
         }))
     }
 
@@ -787,23 +927,31 @@ where
 
         let mut sim_map: BTreeMap<u32, f64> = BTreeMap::new();
         if !query.is_empty() && !claims.is_empty() {
-            let mut bitmap = RoaringBitmap::new();
-            for c in &claims {
-                let id = claim_vector_id(c);
-                bitmap.insert(id);
-                let vec = self
-                    .embedder
-                    .embed(&claim_embedding_text(c))
+            if let Some(embedder) = &self.embedder {
+                self.vectors
+                    .check_or_bind_embedder(pot_id, embedder.embedder_id(), embedder.dimensions())
                     .map_err(store_to_proto)?;
-                let _ = self.vectors.upsert(pot_id, id, &vec);
-            }
-            let qvec = self.embedder.embed(query).map_err(store_to_proto)?;
-            let hits = self
-                .vectors
-                .search_filtered(pot_id, &qvec, &bitmap, claims.len().min(500))
-                .map_err(store_to_proto)?;
-            for (id, score) in hits {
-                sim_map.insert(id, (score as f64).clamp(0.0, 1.0));
+                let mut bitmap = RoaringBitmap::new();
+                for c in &claims {
+                    bitmap.insert(claim_vector_id(c));
+                }
+                let qvec = embedder.embed(query).map_err(store_to_proto)?;
+                let mut hits = self
+                    .vectors
+                    .search_filtered(pot_id, &qvec, &bitmap, claims.len().min(500))
+                    .map_err(store_to_proto)?;
+                // Lazy backfill if claims were inserted directly into the graph
+                // store without going through `op_record`/`op_commit`.
+                if hits.is_empty() {
+                    self.index_pot_claims(pot_id).map_err(store_to_proto)?;
+                    hits = self
+                        .vectors
+                        .search_filtered(pot_id, &qvec, &bitmap, claims.len().min(500))
+                        .map_err(store_to_proto)?;
+                }
+                for (id, score) in hits {
+                    sim_map.insert(id, (score as f64).clamp(0.0, 1.0));
+                }
             }
         }
 
@@ -855,7 +1003,22 @@ where
         let total = ranked.len();
         ranked.truncate(limit);
 
-        let coverage = if ranked.is_empty() {
+        let include_resources = payload
+            .get("include_resources")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        let resource_results = if include_resources && !query.is_empty() {
+            if let Some(res) = &self.resources {
+                res.search_resources(pot_id, query, self.embedder_dyn(), limit)
+                    .map_err(store_to_proto)?
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        let coverage = if ranked.is_empty() && resource_results.is_empty() {
             "no_coverage"
         } else {
             "complete"
@@ -895,6 +1058,7 @@ where
             "coverage": coverage,
             "total": total,
             "results": items,
+            "resource_results": resource_results,
         }))
     }
 
@@ -1210,6 +1374,7 @@ where
             .graph
             .reset_pot(pot_id, mid.as_ref())
             .map_err(store_to_proto)?;
+        let _ = self.vectors.clear_pot(pot_id);
         Ok(serde_json::json!({
             "ok": true,
             "disposition": applied.disposition,
@@ -1370,6 +1535,439 @@ where
             "low_confidence_claim_count": low_confidence,
         }))
     }
+
+    // -----------------------------------------------------------------------
+    // Inbox operations (7 ops)
+    // -----------------------------------------------------------------------
+
+    fn require_inbox(&self) -> Result<&Arc<dyn InboxStore>, ProtocolError> {
+        self.inbox.as_ref().ok_or_else(|| {
+            ProtocolError::unavailable("inbox_unavailable", "no inbox store configured on runtime")
+        })
+    }
+
+    fn op_inbox_add(
+        &self,
+        pot_id: &PotId,
+        payload: &serde_json::Value,
+        actor_id: &str,
+    ) -> Result<serde_json::Value, ProtocolError> {
+        let inbox = self.require_inbox()?;
+        let summary = payload
+            .get("summary")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| ProtocolError::domain("validation_error", "summary is required"))?
+            .to_string();
+        let details = payload
+            .get("details")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let item_id = payload
+            .get("item_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let string_vec = |key: &str| -> Vec<String> {
+            payload
+                .get(key)
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let created = inbox
+            .add_inbox_item(
+                pot_id,
+                NewInboxItem {
+                    item_id,
+                    summary,
+                    details,
+                    evidence: string_vec("evidence"),
+                    source_refs: string_vec("source_refs"),
+                    suspected_subgraphs: string_vec("suspected_subgraphs"),
+                    created_by: payload
+                        .get("created_by")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(actor_id)
+                        .to_string(),
+                    created_at: now_utc_micros(),
+                },
+            )
+            .map_err(store_to_proto)?;
+        serde_json::to_value(created).map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+    }
+
+    fn op_inbox_list(
+        &self,
+        pot_id: &PotId,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value, ProtocolError> {
+        let inbox = self.require_inbox()?;
+        let status = match payload.get("status").and_then(serde_json::Value::as_str) {
+            None | Some("") | Some("all") => None,
+            Some("pending") => Some(InboxStatus::Pending),
+            Some("claimed") => Some(InboxStatus::Claimed),
+            Some("applied") => Some(InboxStatus::Applied),
+            Some("rejected") => Some(InboxStatus::Rejected),
+            Some("closed") => Some(InboxStatus::Closed),
+            Some(other) => {
+                return Err(ProtocolError::domain(
+                    "validation_error",
+                    format!("unknown inbox status '{other}'"),
+                ));
+            }
+        };
+        let limit = payload
+            .get("limit")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(50)
+            .clamp(1, 500) as usize;
+        let items = inbox
+            .list_inbox_items(pot_id, status, limit)
+            .map_err(store_to_proto)?;
+        Ok(serde_json::json!({
+            "pot_id": pot_id.as_str(),
+            "count": items.len(),
+            "items": items,
+        }))
+    }
+
+    fn op_inbox_show(
+        &self,
+        pot_id: &PotId,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value, ProtocolError> {
+        let inbox = self.require_inbox()?;
+        let item_id = payload
+            .get("item_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| ProtocolError::domain("validation_error", "item_id is required"))?;
+        let item = inbox
+            .get_inbox_item(pot_id, item_id)
+            .map_err(store_to_proto)?
+            .ok_or_else(|| {
+                ProtocolError::domain("not_found", format!("inbox item '{item_id}' not found"))
+            })?;
+        serde_json::to_value(item).map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+    }
+
+    fn op_inbox_claim(
+        &self,
+        pot_id: &PotId,
+        payload: &serde_json::Value,
+        actor_id: &str,
+    ) -> Result<serde_json::Value, ProtocolError> {
+        let inbox = self.require_inbox()?;
+        let item_id = payload
+            .get("item_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| ProtocolError::domain("validation_error", "item_id is required"))?;
+        let actor = payload
+            .get("actor")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(actor_id);
+        let lease_secs = payload
+            .get("lease_secs")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(300)
+            .clamp(1, 86_400);
+        let item = inbox
+            .claim_inbox_item(pot_id, item_id, actor, now_utc_micros(), lease_secs)
+            .map_err(store_to_proto)?;
+        serde_json::to_value(item).map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+    }
+
+    fn op_inbox_mark_applied(
+        &self,
+        pot_id: &PotId,
+        payload: &serde_json::Value,
+        actor_id: &str,
+    ) -> Result<serde_json::Value, ProtocolError> {
+        let inbox = self.require_inbox()?;
+        let item_id = payload
+            .get("item_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| ProtocolError::domain("validation_error", "item_id is required"))?;
+        let actor = payload
+            .get("actor")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(actor_id);
+        let plan_id = payload
+            .get("plan_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let mutation_id = payload
+            .get("mutation_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let item = inbox
+            .mark_inbox_applied(pot_id, item_id, actor, now_utc_micros(), plan_id, mutation_id)
+            .map_err(store_to_proto)?;
+        serde_json::to_value(item).map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+    }
+
+    fn op_inbox_mark_rejected(
+        &self,
+        pot_id: &PotId,
+        payload: &serde_json::Value,
+        actor_id: &str,
+    ) -> Result<serde_json::Value, ProtocolError> {
+        let inbox = self.require_inbox()?;
+        let item_id = payload
+            .get("item_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| ProtocolError::domain("validation_error", "item_id is required"))?;
+        let actor = payload
+            .get("actor")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(actor_id);
+        let reason = payload
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| ProtocolError::domain("validation_error", "reason is required"))?
+            .to_string();
+        let item = inbox
+            .mark_inbox_rejected(pot_id, item_id, actor, now_utc_micros(), reason)
+            .map_err(store_to_proto)?;
+        serde_json::to_value(item).map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+    }
+
+    fn op_inbox_close(
+        &self,
+        pot_id: &PotId,
+        payload: &serde_json::Value,
+        actor_id: &str,
+    ) -> Result<serde_json::Value, ProtocolError> {
+        let inbox = self.require_inbox()?;
+        let item_id = payload
+            .get("item_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| ProtocolError::domain("validation_error", "item_id is required"))?;
+        let actor = payload
+            .get("actor")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(actor_id);
+        let item = inbox
+            .close_inbox_item(pot_id, item_id, actor, now_utc_micros())
+            .map_err(store_to_proto)?;
+        serde_json::to_value(item).map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+    }
+
+    // -----------------------------------------------------------------------
+    // Resource store & hybrid FTS5+SQ8 index operations (8 ops)
+    // -----------------------------------------------------------------------
+
+    fn require_resources(&self) -> Result<&Arc<dyn ResourceBackend>, ProtocolError> {
+        self.resources.as_ref().ok_or_else(|| {
+            ProtocolError::unavailable(
+                "resource_store_unavailable",
+                "no resource store configured on runtime",
+            )
+        })
+    }
+
+    fn op_resource_import(
+        &self,
+        pot_id: &PotId,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value, ProtocolError> {
+        let resources = self.require_resources()?;
+        let slug = payload
+            .get("slug")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| ProtocolError::domain("validation_error", "slug is required"))?
+            .to_string();
+        let title = payload
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(&slug)
+            .to_string();
+        let source_kind = payload
+            .get("source_kind")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("markdown")
+            .to_string();
+        let source_ref = payload
+            .get("source_ref")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+
+        let chunks: Vec<ResourceChunk> = if let Some(arr) = payload.get("chunks") {
+            serde_json::from_value(arr.clone()).map_err(|e| {
+                ProtocolError::domain("validation_error", format!("invalid chunks: {e}"))
+            })?
+        } else {
+            let body = payload
+                .get("body")
+                .or_else(|| payload.get("content"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    ProtocolError::domain("validation_error", "chunks or body/content is required")
+                })?;
+            chunk_markdown_document(body)
+        };
+
+        let doc = ResourceDocument {
+            pot_id: pot_id.clone(),
+            slug,
+            title,
+            source_kind,
+            source_ref,
+            imported_at: now_utc_micros(),
+            chunks,
+        };
+        let summary = resources
+            .import_resource(doc, self.embedder_dyn())
+            .map_err(store_to_proto)?;
+        serde_json::to_value(summary)
+            .map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+    }
+
+    fn op_resource_get(
+        &self,
+        pot_id: &PotId,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value, ProtocolError> {
+        let resources = self.require_resources()?;
+        let slug = payload
+            .get("slug")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| ProtocolError::domain("validation_error", "slug is required"))?;
+        let doc = resources
+            .get_resource(pot_id, slug)
+            .map_err(store_to_proto)?
+            .ok_or_else(|| {
+                ProtocolError::domain("not_found", format!("resource '{slug}' not found"))
+            })?;
+        serde_json::to_value(doc).map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+    }
+
+    fn op_resource_list(&self, pot_id: &PotId) -> Result<serde_json::Value, ProtocolError> {
+        let resources = self.require_resources()?;
+        let items = resources.list_resources(pot_id).map_err(store_to_proto)?;
+        Ok(serde_json::json!({
+            "pot_id": pot_id.as_str(),
+            "count": items.len(),
+            "resources": items,
+        }))
+    }
+
+    fn op_resource_rm(
+        &self,
+        pot_id: &PotId,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value, ProtocolError> {
+        let resources = self.require_resources()?;
+        let slug = payload
+            .get("slug")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| ProtocolError::domain("validation_error", "slug is required"))?;
+        let removed = resources
+            .remove_resource(pot_id, slug)
+            .map_err(store_to_proto)?;
+        Ok(serde_json::json!({
+            "pot_id": pot_id.as_str(),
+            "slug": slug,
+            "removed": removed,
+        }))
+    }
+
+    fn op_resource_status(&self, pot_id: &PotId) -> Result<serde_json::Value, ProtocolError> {
+        let resources = self.require_resources()?;
+        let status = resources
+            .resource_index_status(pot_id)
+            .map_err(store_to_proto)?;
+        let docs = resources.list_resources(pot_id).map_err(store_to_proto)?;
+        Ok(serde_json::json!({
+            "pot_id": pot_id.as_str(),
+            "index": status,
+            "resources": docs,
+        }))
+    }
+
+    fn op_resource_index_status(&self, pot_id: &PotId) -> Result<serde_json::Value, ProtocolError> {
+        let resources = self.require_resources()?;
+        let status = resources
+            .resource_index_status(pot_id)
+            .map_err(store_to_proto)?;
+        serde_json::to_value(status)
+            .map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+    }
+
+    fn op_resource_index_build(&self, pot_id: &PotId) -> Result<serde_json::Value, ProtocolError> {
+        let resources = self.require_resources()?;
+        let status = resources
+            .build_resource_index(pot_id, self.embedder_dyn())
+            .map_err(store_to_proto)?;
+        serde_json::to_value(status)
+            .map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+    }
+
+    fn op_resource_index_rebuild(
+        &self,
+        pot_id: &PotId,
+    ) -> Result<serde_json::Value, ProtocolError> {
+        let resources = self.require_resources()?;
+        let status = resources
+            .rebuild_resource_index(pot_id, self.embedder_dyn())
+            .map_err(store_to_proto)?;
+        serde_json::to_value(status)
+            .map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+    }
+}
+
+/// Split raw markdown/text into heading-scoped `ResourceChunk`s when the caller
+/// passes `body`/`content` rather than pre-split `chunks`.
+fn chunk_markdown_document(body: &str) -> Vec<ResourceChunk> {
+    let mut chunks = Vec::new();
+    let mut current_heading: Option<String> = None;
+    let mut current_lines: Vec<&str> = Vec::new();
+
+    let flush = |chunks: &mut Vec<ResourceChunk>,
+                 heading: &Option<String>,
+                 lines: &mut Vec<&str>| {
+        let text = lines.join("\n").trim().to_string();
+        lines.clear();
+        if text.is_empty() {
+            return;
+        }
+        let ord = chunks.len() as u32;
+        chunks.push(ResourceChunk {
+            chunk_id: format!("c-{}", ord + 1),
+            heading: heading.clone(),
+            body: text,
+            ordinal: ord,
+        });
+    };
+
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            flush(&mut chunks, &current_heading, &mut current_lines);
+            let h = trimmed.trim_start_matches('#').trim();
+            current_heading = if h.is_empty() {
+                None
+            } else {
+                Some(h.to_string())
+            };
+        } else {
+            current_lines.push(line);
+        }
+    }
+    flush(&mut chunks, &current_heading, &mut current_lines);
+
+    if chunks.is_empty() && !body.trim().is_empty() {
+        chunks.push(ResourceChunk {
+            chunk_id: "c-1".to_string(),
+            heading: None,
+            body: body.trim().to_string(),
+            ordinal: 0,
+        });
+    }
+    chunks
 }
 
 fn default_label_for_pattern(pat: EndpointPattern) -> EntityLabel {
@@ -1573,6 +2171,22 @@ pub fn store_to_proto(err: StoreError) -> ProtocolError {
             ProtocolError::domain("validation_error", msg)
         }
         StoreError::Journal(msg) => ProtocolError::domain("journal_error", msg),
+        StoreError::EmbedderMismatch { expected, actual } => ProtocolError {
+            code: "embedder_mismatch".to_string(),
+            message: format!(
+                "vector index is bound to embedder '{expected}', but active embedder is '{actual}'"
+            ),
+            details: BTreeMap::from([
+                ("expected".to_string(), serde_json::json!(expected)),
+                ("actual".to_string(), serde_json::json!(actual)),
+            ]),
+            recommended_next_action: Some(
+                "Run `potpie resource index rebuild` (or reindex) after switching embedders"
+                    .to_string(),
+            ),
+            retry_posture: "do_not_retry".to_string(),
+            category: "domain".to_string(),
+        },
         StoreError::Internal(msg) => ProtocolError::unavailable("internal_error", msg),
     }
 }

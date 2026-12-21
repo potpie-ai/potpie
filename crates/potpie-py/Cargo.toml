@@ -14,10 +14,12 @@ default = ["documents"]
 documents = ["parsing_rs/documents"]
 extension-module = ["pyo3/extension-module", "parsing_rs/extension-module"]
 abi3-py312 = ["pyo3/abi3-py312"]
+onnx-runtime = ["potpie-runtime/onnx-runtime", "potpie-embed-onnx/onnx-runtime"]
 
 [dependencies]
 parsing_rs = { path = "../../potpie/parsing", default-features = false }
 potpie-core = { path = "../potpie-core" }
+potpie-embed-onnx = { path = "../potpie-embed-onnx" }
 potpie-runtime = { path = "../potpie-runtime" }
 potpie-store-api = { path = "../potpie-store-api" }
 potpie-store-lmdb = { path = "../potpie-store-lmdb" }

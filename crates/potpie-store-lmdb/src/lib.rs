@@ -11,6 +11,7 @@
 //!   C++ dependency.
 
 pub mod db;
+pub mod resources;
 pub mod vector;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -33,17 +34,20 @@ use potpie_core::snapshot::{
 use potpie_store_api::{
     AppliedMutation, ClaimQuery, ClaimQueryFilter, CommitDetail, CommitSummary, EntityKey,
     Fingerprint, GraphAnalytics, GraphCounts, GraphEntity, GraphFreshness, GraphInspection,
-    GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot, LocalStoreOptions,
-    MutationExecutionLookup, MutationId, MutationReceipt, MutationResult, PlanId, PlanRecord,
-    PlanStore, PotId, PreparedMutation, ProvenanceContext, ReserveOutcome, Revision, StoreError,
-    StoredRollbackPreview, WriteDisposition,
+    GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot, InboxItem, InboxStatus,
+    InboxStore, LocalStoreOptions, MutationExecutionLookup, MutationId, MutationReceipt,
+    MutationResult, NewInboxItem, PlanId, PlanRecord, PlanStore, PotId, PreparedMutation,
+    ProvenanceContext, ReserveOutcome, Revision, StoreError, StoredRollbackPreview,
+    WriteDisposition,
 };
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
 use crate::db::{
-    PotDb, PotPool, TxnErr, bitmap_insert, bitmap_remove, map_heed_err, read_bitmap, write_bitmap,
+    BitmapBucket, PotDb, PotPool, TxnErr, bitmap_insert, bitmap_remove, map_heed_err, read_bitmap,
+    write_bitmap,
 };
+pub use crate::resources::SqliteResourceStore;
 pub use crate::vector::Sq8VectorIndex;
 
 /// Persistent per-pot LMDB store implementing all Potpie graph and plan traits.
@@ -840,45 +844,93 @@ impl ClaimQuery for LmdbStore {
         let pot = PotId(filter.pot_id.clone());
         let db = self.pool.get_or_open(&pot)?;
         db.read_txn(|rtxn| {
+            let rev = db.read_revision(rtxn)?;
             let mut candidates = read_bitmap(&db.meta, rtxn, "all_ordinals")?;
             if candidates.is_empty() {
                 return Ok(Vec::new());
             }
 
-            // Subtract rare minority bitmaps first.
+            // Subtract rare minority bitmaps first (served from revision-keyed hot cache).
             if !filter.include_retired {
-                let retired = read_bitmap(&db.idx_minority, rtxn, "_retired")?;
-                candidates -= retired;
+                let retired = db.read_cached_bitmap(
+                    rtxn,
+                    rev,
+                    BitmapBucket::Minority,
+                    &db.idx_minority,
+                    "_retired",
+                )?;
+                candidates -= &*retired;
             }
             if filter.active_at.is_none() && !filter.include_invalidated {
-                let invalidated = read_bitmap(&db.idx_minority, rtxn, "_invalidated")?;
-                candidates -= invalidated;
+                let invalidated = db.read_cached_bitmap(
+                    rtxn,
+                    rev,
+                    BitmapBucket::Minority,
+                    &db.idx_minority,
+                    "_invalidated",
+                )?;
+                candidates -= &*invalidated;
             }
 
             if let Some(sub) = &filter.subgraph {
-                candidates &= read_bitmap(&db.idx_subgraph, rtxn, sub)?;
+                let bm = db.read_cached_bitmap(
+                    rtxn,
+                    rev,
+                    BitmapBucket::Subgraph,
+                    &db.idx_subgraph,
+                    sub,
+                )?;
+                candidates &= &*bm;
             }
             if let Some(env) = &filter.environment {
-                candidates &= read_bitmap(&db.idx_environment, rtxn, env)?;
+                let bm = db.read_cached_bitmap(
+                    rtxn,
+                    rev,
+                    BitmapBucket::Environment,
+                    &db.idx_environment,
+                    env,
+                )?;
+                candidates &= &*bm;
             }
             if !filter.predicates.is_empty() {
                 let mut union = RoaringBitmap::new();
                 for p in &filter.predicates {
-                    union |= read_bitmap(&db.idx_predicate, rtxn, p)?;
+                    let bm = db.read_cached_bitmap(
+                        rtxn,
+                        rev,
+                        BitmapBucket::Predicate,
+                        &db.idx_predicate,
+                        p,
+                    )?;
+                    union |= &*bm;
                 }
                 candidates &= union;
             }
             if !filter.subject_keys.is_empty() {
                 let mut union = RoaringBitmap::new();
                 for s in &filter.subject_keys {
-                    union |= read_bitmap(&db.idx_subject, rtxn, s)?;
+                    let bm = db.read_cached_bitmap(
+                        rtxn,
+                        rev,
+                        BitmapBucket::Subject,
+                        &db.idx_subject,
+                        s,
+                    )?;
+                    union |= &*bm;
                 }
                 candidates &= union;
             }
             if !filter.object_keys.is_empty() {
                 let mut union = RoaringBitmap::new();
                 for o in &filter.object_keys {
-                    union |= read_bitmap(&db.idx_object, rtxn, o)?;
+                    let bm = db.read_cached_bitmap(
+                        rtxn,
+                        rev,
+                        BitmapBucket::Object,
+                        &db.idx_object,
+                        o,
+                    )?;
+                    union |= &*bm;
                 }
                 candidates &= union;
             }
@@ -1901,12 +1953,275 @@ impl PlanStore for LmdbStore {
     }
 }
 
+// ---------------------------------------------------------------------------
+// InboxStore (co-located per-pot LMDB named database `inbox`)
+// ---------------------------------------------------------------------------
+
+impl InboxStore for LmdbStore {
+    fn add_inbox_item(&self, pot_id: &PotId, item: NewInboxItem) -> Result<InboxItem, StoreError> {
+        if item.summary.trim().is_empty() {
+            return Err(StoreError::Validation(
+                "inbox item summary cannot be empty".into(),
+            ));
+        }
+        let db = self.pool.get_or_open(pot_id)?;
+        db.write_txn(|wtxn| {
+            let item_id = match &item.item_id {
+                Some(id) if !id.trim().is_empty() => {
+                    if db.inbox.get(wtxn, id.as_str()).map_err(TxnErr::from_heed)?.is_some() {
+                        return Err(TxnErr::Store(StoreError::Validation(format!(
+                            "inbox item {id:?} already exists"
+                        ))));
+                    }
+                    id.clone()
+                }
+                _ => db.alloc_id(wtxn, "inb")?,
+            };
+            let stored = InboxItem {
+                item_id: item_id.clone(),
+                pot_id: pot_id.clone(),
+                status: InboxStatus::Pending,
+                summary: item.summary.clone(),
+                details: item.details.clone(),
+                evidence: item.evidence.clone(),
+                source_refs: item.source_refs.clone(),
+                suspected_subgraphs: item.suspected_subgraphs.clone(),
+                created_by: item.created_by.clone(),
+                created_at: item.created_at,
+                claimed_by: None,
+                claimed_at: None,
+                claim_expires_at: None,
+                closed_by: None,
+                closed_at: None,
+                linked_plan_id: None,
+                linked_mutation_id: None,
+                rejection_reason: None,
+            };
+            let bytes = serde_json::to_vec(&stored)
+                .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
+            db.inbox
+                .put(wtxn, item_id.as_str(), &bytes)
+                .map_err(TxnErr::from_heed)?;
+            Ok(stored)
+        })
+    }
+
+    fn get_inbox_item(
+        &self,
+        pot_id: &PotId,
+        item_id: &str,
+    ) -> Result<Option<InboxItem>, StoreError> {
+        let db = self.pool.get_or_open(pot_id)?;
+        db.read_txn(|rtxn| match db.inbox.get(rtxn, item_id).map_err(map_heed_err)? {
+            Some(bytes) => serde_json::from_slice(bytes)
+                .map(Some)
+                .map_err(|e| StoreError::Internal(format!("corrupt inbox item: {e}"))),
+            None => Ok(None),
+        })
+    }
+
+    fn list_inbox_items(
+        &self,
+        pot_id: &PotId,
+        status: Option<InboxStatus>,
+        limit: usize,
+    ) -> Result<Vec<InboxItem>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let db = self.pool.get_or_open(pot_id)?;
+        db.read_txn(|rtxn| {
+            let mut out = Vec::new();
+            for entry in db.inbox.iter(rtxn).map_err(map_heed_err)? {
+                let (_, bytes) = entry.map_err(map_heed_err)?;
+                let item: InboxItem = serde_json::from_slice(bytes)
+                    .map_err(|e| StoreError::Internal(format!("corrupt inbox item: {e}")))?;
+                if status.map_or(true, |st| item.status == st) {
+                    out.push(item);
+                }
+            }
+            out.sort_by(|a, b| {
+                b.created_at
+                    .cmp(&a.created_at)
+                    .then_with(|| a.item_id.cmp(&b.item_id))
+            });
+            out.truncate(limit);
+            Ok(out)
+        })
+    }
+
+    fn claim_inbox_item(
+        &self,
+        pot_id: &PotId,
+        item_id: &str,
+        actor: &str,
+        now: UtcMicros,
+        lease_secs: i64,
+    ) -> Result<InboxItem, StoreError> {
+        if actor.trim().is_empty() {
+            return Err(StoreError::Validation("actor cannot be empty".into()));
+        }
+        let db = self.pool.get_or_open(pot_id)?;
+        db.write_txn(|wtxn| {
+            let bytes = db
+                .inbox
+                .get(wtxn, item_id)
+                .map_err(TxnErr::from_heed)?
+                .ok_or_else(|| TxnErr::Store(StoreError::NotFound(format!("inbox item {item_id:?}"))))?;
+            let mut item: InboxItem = serde_json::from_slice(bytes)
+                .map_err(|e| TxnErr::Store(StoreError::Internal(format!("corrupt inbox item: {e}"))))?;
+            if item.status.is_terminal() {
+                return Err(TxnErr::Store(StoreError::Validation(format!(
+                    "inbox item {item_id:?} is already terminal ({:?})",
+                    item.status
+                ))));
+            }
+            if item.status == InboxStatus::Claimed {
+                let active_other = item.claimed_by.as_deref() != Some(actor)
+                    && item
+                        .claim_expires_at
+                        .map_or(true, |exp| exp.0 > now.0);
+                if active_other {
+                    return Err(TxnErr::Store(StoreError::Validation(format!(
+                        "inbox item {item_id:?} is actively claimed by {:?}",
+                        item.claimed_by
+                    ))));
+                }
+            }
+            let lease_us = lease_secs.max(1).saturating_mul(1_000_000);
+            item.status = InboxStatus::Claimed;
+            item.claimed_by = Some(actor.to_string());
+            item.claimed_at = Some(now);
+            item.claim_expires_at = Some(UtcMicros(now.0.saturating_add(lease_us)));
+            let updated = serde_json::to_vec(&item)
+                .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
+            db.inbox
+                .put(wtxn, item_id, &updated)
+                .map_err(TxnErr::from_heed)?;
+            Ok(item)
+        })
+    }
+
+    fn mark_inbox_applied(
+        &self,
+        pot_id: &PotId,
+        item_id: &str,
+        actor: &str,
+        now: UtcMicros,
+        plan_id: Option<String>,
+        mutation_id: Option<String>,
+    ) -> Result<InboxItem, StoreError> {
+        let db = self.pool.get_or_open(pot_id)?;
+        db.write_txn(|wtxn| {
+            let bytes = db
+                .inbox
+                .get(wtxn, item_id)
+                .map_err(TxnErr::from_heed)?
+                .ok_or_else(|| TxnErr::Store(StoreError::NotFound(format!("inbox item {item_id:?}"))))?;
+            let mut item: InboxItem = serde_json::from_slice(bytes)
+                .map_err(|e| TxnErr::Store(StoreError::Internal(format!("corrupt inbox item: {e}"))))?;
+            if item.status.is_terminal() {
+                return Err(TxnErr::Store(StoreError::Validation(format!(
+                    "inbox item {item_id:?} is already terminal ({:?})",
+                    item.status
+                ))));
+            }
+            item.status = InboxStatus::Applied;
+            item.closed_by = Some(actor.to_string());
+            item.closed_at = Some(now);
+            item.linked_plan_id = plan_id.clone();
+            item.linked_mutation_id = mutation_id.clone();
+            let updated = serde_json::to_vec(&item)
+                .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
+            db.inbox
+                .put(wtxn, item_id, &updated)
+                .map_err(TxnErr::from_heed)?;
+            Ok(item)
+        })
+    }
+
+    fn mark_inbox_rejected(
+        &self,
+        pot_id: &PotId,
+        item_id: &str,
+        actor: &str,
+        now: UtcMicros,
+        reason: String,
+    ) -> Result<InboxItem, StoreError> {
+        if reason.trim().is_empty() {
+            return Err(StoreError::Validation(
+                "rejection reason cannot be empty".into(),
+            ));
+        }
+        let db = self.pool.get_or_open(pot_id)?;
+        db.write_txn(|wtxn| {
+            let bytes = db
+                .inbox
+                .get(wtxn, item_id)
+                .map_err(TxnErr::from_heed)?
+                .ok_or_else(|| TxnErr::Store(StoreError::NotFound(format!("inbox item {item_id:?}"))))?;
+            let mut item: InboxItem = serde_json::from_slice(bytes)
+                .map_err(|e| TxnErr::Store(StoreError::Internal(format!("corrupt inbox item: {e}"))))?;
+            if item.status.is_terminal() {
+                return Err(TxnErr::Store(StoreError::Validation(format!(
+                    "inbox item {item_id:?} is already terminal ({:?})",
+                    item.status
+                ))));
+            }
+            item.status = InboxStatus::Rejected;
+            item.closed_by = Some(actor.to_string());
+            item.closed_at = Some(now);
+            item.rejection_reason = Some(reason.clone());
+            let updated = serde_json::to_vec(&item)
+                .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
+            db.inbox
+                .put(wtxn, item_id, &updated)
+                .map_err(TxnErr::from_heed)?;
+            Ok(item)
+        })
+    }
+
+    fn close_inbox_item(
+        &self,
+        pot_id: &PotId,
+        item_id: &str,
+        actor: &str,
+        now: UtcMicros,
+    ) -> Result<InboxItem, StoreError> {
+        let db = self.pool.get_or_open(pot_id)?;
+        db.write_txn(|wtxn| {
+            let bytes = db
+                .inbox
+                .get(wtxn, item_id)
+                .map_err(TxnErr::from_heed)?
+                .ok_or_else(|| TxnErr::Store(StoreError::NotFound(format!("inbox item {item_id:?}"))))?;
+            let mut item: InboxItem = serde_json::from_slice(bytes)
+                .map_err(|e| TxnErr::Store(StoreError::Internal(format!("corrupt inbox item: {e}"))))?;
+            if item.status.is_terminal() {
+                return Err(TxnErr::Store(StoreError::Validation(format!(
+                    "inbox item {item_id:?} is already terminal ({:?})",
+                    item.status
+                ))));
+            }
+            item.status = InboxStatus::Closed;
+            item.closed_by = Some(actor.to_string());
+            item.closed_at = Some(now);
+            let updated = serde_json::to_vec(&item)
+                .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
+            db.inbox
+                .put(wtxn, item_id, &updated)
+                .map_err(TxnErr::from_heed)?;
+            Ok(item)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use potpie_core::mutations::{EdgeUpsert, EntityUpsert, MutationBatch};
-    use potpie_store_api::conformance;
-    use potpie_store_memory::MemoryGraphStore;
+    use potpie_store_api::{ResourceIndex, ResourceStore, VectorIndex, conformance};
+    use potpie_store_memory::{HashEmbedder, MemoryGraphStore};
     use proptest::prelude::*;
     use tempfile::TempDir;
 
@@ -1926,6 +2241,132 @@ mod tests {
     fn lmdb_passes_plan_store_idempotency_v2_conformance() {
         let (_dir, store) = temp_store();
         conformance::verify_plan_store_idempotency_v2(&store);
+    }
+
+    #[test]
+    fn lmdb_inbox_store_passes_conformance_and_reopen() {
+        let dir = TempDir::new().unwrap();
+        {
+            let store = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+            conformance::verify_inbox_store_contract(&store);
+        }
+        // Reopen LMDB and confirm persisted terminal inbox items survive.
+        let reopened = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+        let pot = PotId::from("pot-inbox");
+        let item = reopened.get_inbox_item(&pot, "inb-1").unwrap().unwrap();
+        assert_eq!(item.status, InboxStatus::Applied);
+        assert_eq!(item.linked_plan_id.as_deref(), Some("plan-99"));
+    }
+
+    #[test]
+    fn sqlite_resource_store_passes_conformance_and_reopen() {
+        let dir = TempDir::new().unwrap();
+        let embedder = HashEmbedder::new(64);
+        {
+            let store =
+                SqliteResourceStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+            conformance::verify_resource_store_and_index_contract(&store, &embedder);
+
+            // Re-import a document to verify reopen persistence.
+            store
+                .import_resource(
+                    potpie_store_api::ResourceDocument {
+                        pot_id: PotId::from("pot-persist"),
+                        slug: "runbook-auth".to_string(),
+                        title: "Auth Token Runbook".to_string(),
+                        source_kind: "markdown".to_string(),
+                        source_ref: None,
+                        imported_at: UtcMicros::from_secs(1_700_000_000),
+                        chunks: vec![potpie_store_api::ResourceChunk {
+                            chunk_id: "c-1".to_string(),
+                            heading: Some("Rotation".to_string()),
+                            body: "Rotate SIGNING_KEY_PRIMARY every 30 days.".to_string(),
+                            ordinal: 0,
+                        }],
+                    },
+                    Some(&embedder),
+                )
+                .unwrap();
+        }
+
+        let reopened =
+            SqliteResourceStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+        let hits = reopened
+            .search_resources(&PotId::from("pot-persist"), "SIGNING_KEY_PRIMARY", Some(&embedder), 5)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].doc_slug, "runbook-auth");
+
+        // Different embedder is refused with EmbedderMismatch until explicit rebuild.
+        let wrong_embedder = HashEmbedder::new(128);
+        let err = reopened
+            .search_resources(&PotId::from("pot-persist"), "rotation", Some(&wrong_embedder), 5)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::EmbedderMismatch { .. }));
+
+        // Explicit rebuild binds the new embedder and succeeds.
+        let rebuilt = reopened
+            .rebuild_resource_index(&PotId::from("pot-persist"), Some(&wrong_embedder))
+            .unwrap();
+        assert_eq!(rebuilt.indexed_windows, 1);
+        assert_eq!(rebuilt.embedder_id.as_deref(), Some("hash:v1:128"));
+    }
+
+    #[test]
+    fn sq8_disk_vector_index_passes_conformance_reopen_and_streaming_parity() {
+        let dir = TempDir::new().unwrap();
+        let pot = PotId::from("pot-vec-disk");
+        let dims = 64usize;
+        let count = 400u32;
+
+        // 1. Run standard conformance on disk-backed index.
+        {
+            let idx = Sq8VectorIndex::open(dir.path(), LocalStoreOptions::default()).unwrap();
+            conformance::verify_vector_index_contract(&idx);
+
+            idx.check_or_bind_embedder(&pot, "test:64", dims).unwrap();
+            for id in 0..count {
+                let mut v = vec![0.0_f32; dims];
+                for d in 0..dims {
+                    let seed = (id as f32 * 0.37) + (d as f32 * 0.13);
+                    v[d] = seed.sin() + (seed * 1.7).cos() * 0.5;
+                }
+                idx.upsert(&pot, id, &v).unwrap();
+            }
+        }
+
+        // 2. Reopen in mmap mode (`memory_budget_mb: None`).
+        let mut query = vec![0.0_f32; dims];
+        for d in 0..dims {
+            query[d] = ((d as f32) * 0.21).cos();
+        }
+        let mut all_ids = RoaringBitmap::new();
+        all_ids.insert_range(0..count);
+
+        let mmap_idx = Sq8VectorIndex::open(dir.path(), LocalStoreOptions::default()).unwrap();
+        assert_eq!(
+            mmap_idx.bound_embedder(&pot).unwrap(),
+            Some(("test:64".to_string(), dims))
+        );
+        assert!(matches!(
+            mmap_idx.check_or_bind_embedder(&pot, "other:64", dims),
+            Err(StoreError::EmbedderMismatch { .. })
+        ));
+        let mmap_hits = mmap_idx.search_filtered(&pot, &query, &all_ids, 20).unwrap();
+        assert!(!mmap_idx.last_scan_used_streaming(&pot));
+        assert_eq!(mmap_hits.len(), 20);
+
+        // 3. Reopen with `memory_budget_mb: Some(0)` to force 4 MiB streaming `pread` scan.
+        let stream_opts = LocalStoreOptions {
+            memory_budget_mb: Some(0),
+            ..LocalStoreOptions::default()
+        };
+        let stream_idx = Sq8VectorIndex::open(dir.path(), stream_opts).unwrap();
+        let stream_hits = stream_idx
+            .search_filtered(&pot, &query, &all_ids, 20)
+            .unwrap();
+        assert!(stream_idx.last_scan_used_streaming(&pot));
+        assert_eq!(mmap_hits, stream_hits);
     }
 
     #[test]
@@ -2016,6 +2457,7 @@ mod tests {
                 durability: potpie_store_api::DurabilityMode::Bulk,
                 max_open_pots: 2,
                 initial_map_bytes: 1024 * 1024,
+                memory_budget_mb: None,
             },
         )
         .unwrap();

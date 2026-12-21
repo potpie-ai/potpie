@@ -25,17 +25,20 @@ use axum::routing::post;
 use axum::Router;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use potpie_embed_onnx::ConfigurableEmbedder;
 use potpie_runtime::config::{
     generate_bearer_token, remove_daemon_records, select_uds_path, write_daemon_records,
-    DaemonDiscovery, DiscoveryTransport, LocalPotCatalog,
+    ConfigStore, DaemonDiscovery, DiscoveryTransport, LocalPotCatalog,
 };
 use potpie_runtime::coordinator::{LifecycleState, OperationCoordinator};
 use potpie_runtime::endpoint::{
     CompatibilityPolicy, HostIdentity, OperationEndpoint, ShutdownSignal,
 };
-use potpie_runtime::service::{DeterministicHashEmbedder, EngineRuntime};
-use potpie_store_api::{DurabilityMode, LocalStoreOptions};
-use potpie_store_lmdb::{LmdbStore, Sq8VectorIndex};
+use potpie_runtime::service::{
+    build_embedder_from_config, local_store_options_from_config, EngineRuntime,
+};
+use potpie_store_api::DurabilityMode;
+use potpie_store_lmdb::{LmdbStore, Sq8VectorIndex, SqliteResourceStore};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tower::Service;
@@ -46,7 +49,7 @@ pub type DefaultEndpoint = OperationEndpoint<
     LmdbStore,
     LmdbStore,
     Sq8VectorIndex,
-    DeterministicHashEmbedder,
+    ConfigurableEmbedder,
 >;
 
 #[derive(Debug, Clone)]
@@ -100,23 +103,35 @@ impl RunningDaemon {
         let instance_id = format!("potpie-{}", uuid::Uuid::new_v4().simple());
         let token = generate_bearer_token();
 
-        let store_opts = LocalStoreOptions {
-            durability: config.durability,
-            ..LocalStoreOptions::default()
-        };
+        let cfg_store = ConfigStore::new(&config.home);
+        let mut store_opts = local_store_options_from_config(&cfg_store);
+        store_opts.durability = config.durability;
         let store = Arc::new(
             LmdbStore::open(config.home.join("graphs"), store_opts)
                 .map_err(|e| format!("failed to open LmdbStore: {e}"))?,
         );
-        let vectors = Arc::new(Sq8VectorIndex::new());
-        let embedder = Arc::new(DeterministicHashEmbedder::default());
-        let runtime = Arc::new(EngineRuntime::new(
-            Arc::clone(&store),
-            Arc::clone(&store),
-            vectors,
-            embedder,
-            "lmdb",
-        ));
+        let vectors = Arc::new(
+            Sq8VectorIndex::open(config.home.join("vectors"), store_opts)
+                .map_err(|e| format!("failed to open Sq8VectorIndex: {e}"))?,
+        );
+        let resources = Arc::new(
+            SqliteResourceStore::open(config.home.join("resources"), store_opts)
+                .map_err(|e| format!("failed to open SqliteResourceStore: {e}"))?,
+        );
+        let embedder = build_embedder_from_config(&cfg_store)
+            .map_err(|e| format!("failed to initialize embedder: {e}"))?
+            .map(Arc::new);
+        let runtime = Arc::new(
+            EngineRuntime::with_optional_embedder(
+                Arc::clone(&store),
+                Arc::clone(&store),
+                vectors,
+                embedder,
+                "lmdb",
+            )
+            .with_inbox(store)
+            .with_resources(resources),
+        );
 
         let pots = LocalPotCatalog::new(&config.home);
         // Ensure a default pot exists if catalog is completely empty so first-run works immediately.

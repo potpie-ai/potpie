@@ -5,6 +5,7 @@ members = [
     "crates/potpie-store-api",
     "crates/potpie-store-memory",
     "crates/potpie-store-lmdb",
+    "crates/potpie-embed-onnx",
     "crates/potpie-runtime",
     "crates/potpie-daemon",
     "crates/potpie-cli",

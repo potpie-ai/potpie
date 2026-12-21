@@ -17,6 +17,61 @@ use roaring::RoaringBitmap;
 
 pub const MAX_NAMED_DBS: u32 = 20;
 pub const MAX_MAP_RESIZE_ATTEMPTS: usize = 8;
+const MAX_CACHED_BITMAPS_PER_BUCKET: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitmapBucket {
+    Predicate,
+    Subject,
+    Object,
+    Subgraph,
+    Environment,
+    Minority,
+}
+
+#[derive(Default)]
+struct HotBitmapCache {
+    version_stamp: (u64, u64),
+    predicates: BTreeMap<String, Arc<RoaringBitmap>>,
+    subjects: BTreeMap<String, Arc<RoaringBitmap>>,
+    objects: BTreeMap<String, Arc<RoaringBitmap>>,
+    subgraphs: BTreeMap<String, Arc<RoaringBitmap>>,
+    environments: BTreeMap<String, Arc<RoaringBitmap>>,
+    minority: BTreeMap<String, Arc<RoaringBitmap>>,
+}
+
+impl HotBitmapCache {
+    fn clear(&mut self) {
+        self.predicates.clear();
+        self.subjects.clear();
+        self.objects.clear();
+        self.subgraphs.clear();
+        self.environments.clear();
+        self.minority.clear();
+    }
+
+    fn bucket(&self, kind: BitmapBucket) -> &BTreeMap<String, Arc<RoaringBitmap>> {
+        match kind {
+            BitmapBucket::Predicate => &self.predicates,
+            BitmapBucket::Subject => &self.subjects,
+            BitmapBucket::Object => &self.objects,
+            BitmapBucket::Subgraph => &self.subgraphs,
+            BitmapBucket::Environment => &self.environments,
+            BitmapBucket::Minority => &self.minority,
+        }
+    }
+
+    fn bucket_mut(&mut self, kind: BitmapBucket) -> &mut BTreeMap<String, Arc<RoaringBitmap>> {
+        match kind {
+            BitmapBucket::Predicate => &mut self.predicates,
+            BitmapBucket::Subject => &mut self.subjects,
+            BitmapBucket::Object => &mut self.objects,
+            BitmapBucket::Subgraph => &mut self.subgraphs,
+            BitmapBucket::Environment => &mut self.environments,
+            BitmapBucket::Minority => &mut self.minority,
+        }
+    }
+}
 
 /// All named LMDB databases inside one per-pot environment.
 pub struct PotDb {
@@ -39,6 +94,11 @@ pub struct PotDb {
     pub previews: Database<Str, Bytes>,
     pub plans: Database<Str, Bytes>,
     pub plan_reservations: Database<Str, Str>,
+    /// Co-located Graph V2 staging inbox items (`item_id -> JSON`).
+    pub inbox: Database<Str, Bytes>,
+    /// Revision-keyed hot RoaringBitmap cache invalidated on every write commit.
+    bitmap_cache: RwLock<HotBitmapCache>,
+    write_epoch: AtomicU64,
     /// Serializes map_size growth against write transactions on this pot.
     resize_gate: RwLock<usize>,
     last_used: AtomicU64,
@@ -101,6 +161,9 @@ impl PotDb {
         let plan_reservations = env
             .create_database(&mut wtxn, Some("plan_reservations"))
             .map_err(map_heed_err)?;
+        let inbox = env
+            .create_database(&mut wtxn, Some("inbox"))
+            .map_err(map_heed_err)?;
         wtxn.commit().map_err(map_heed_err)?;
 
         Ok(Self {
@@ -122,9 +185,45 @@ impl PotDb {
             previews,
             plans,
             plan_reservations,
+            inbox,
+            bitmap_cache: RwLock::new(HotBitmapCache::default()),
+            write_epoch: AtomicU64::new(1),
             resize_gate: RwLock::new(options.initial_map_bytes.max(1024 * 1024)),
             last_used: AtomicU64::new(0),
         })
+    }
+
+    /// Read a `RoaringBitmap` from LMDB, using the per-pot hot bitmap cache
+    /// keyed by `(revision, write_epoch)` so repeated reads at the same revision
+    /// avoid LMDB deserialization and every commit immediately invalidates it.
+    pub fn read_cached_bitmap(
+        &self,
+        txn: &RoTxn<'_>,
+        rev: Revision,
+        bucket: BitmapBucket,
+        db: &Database<Str, Bytes>,
+        key: &str,
+    ) -> Result<Arc<RoaringBitmap>, StoreError> {
+        let stamp = (rev.0, self.write_epoch.load(Ordering::Acquire));
+        if let Ok(cache) = self.bitmap_cache.read() {
+            if cache.version_stamp == stamp {
+                if let Some(hit) = cache.bucket(bucket).get(key) {
+                    return Ok(Arc::clone(hit));
+                }
+            }
+        }
+        let bm = Arc::new(read_bitmap(db, txn, key)?);
+        if let Ok(mut cache) = self.bitmap_cache.write() {
+            if cache.version_stamp != stamp {
+                cache.clear();
+                cache.version_stamp = stamp;
+            }
+            let map = cache.bucket_mut(bucket);
+            if map.len() < MAX_CACHED_BITMAPS_PER_BUCKET {
+                map.insert(key.to_string(), Arc::clone(&bm));
+            }
+        }
+        Ok(bm)
     }
 
     /// Execute a read-only LMDB transaction under the resize read gate.
@@ -162,7 +261,10 @@ impl PotDb {
                 };
                 match f(&mut wtxn) {
                     Ok(val) => match wtxn.commit() {
-                        Ok(()) => return Ok(val),
+                        Ok(()) => {
+                            self.write_epoch.fetch_add(1, Ordering::Release);
+                            return Ok(val);
+                        }
                         Err(heed::Error::Mdb(MdbError::MapFull)) => true,
                         Err(e) => return Err(map_heed_err(e)),
                     },

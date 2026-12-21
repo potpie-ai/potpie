@@ -183,6 +183,38 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(code, 1, "{rev_denied}");
     assert_eq!(rev_denied["code"], "rollback_disabled");
 
+    // 11b. `inbox` and `resource` CLI commands over live UDS daemon (LMDB + SQLite FTS5 + SQ8)
+    let (code, inb) = run_cli(home, &["inbox", "add", "Check payment retries"]);
+    assert_eq!(code, 0, "{inb}");
+    let item_id = inb["item_id"].as_str().unwrap().to_string();
+    let (code, clm) = run_cli(home, &["inbox", "claim", &item_id, "--actor", "cli-test"]);
+    assert_eq!(code, 0, "{clm}");
+    assert_eq!(clm["status"], "claimed");
+    let (code, app) = run_cli(home, &["inbox", "mark-applied", &item_id]);
+    assert_eq!(code, 0, "{app}");
+    assert_eq!(app["status"], "applied");
+
+    let (code, rimp) = run_cli(
+        home,
+        &[
+            "resource",
+            "import",
+            "payments-runbook",
+            "--title",
+            "Payments Runbook",
+            "--body",
+            "# Errors\nTimeouts emit ERR_PAY_TIMEOUT.",
+        ],
+    );
+    assert_eq!(code, 0, "{rimp}");
+    let (code, ridx) = run_cli(home, &["resource", "index", "status"]);
+    assert_eq!(code, 0, "{ridx}");
+    assert_eq!(ridx["backend"], "sqlite-wal-fts5+sq8");
+    assert_eq!(ridx["indexed_windows"], 1);
+    let (code, rsearch) = run_cli(home, &["search", "ERR_PAY_TIMEOUT"]);
+    assert_eq!(code, 0, "{rsearch}");
+    assert_eq!(rsearch["resource_results"][0]["doc_slug"], "payments-runbook");
+
     // 12. Graceful shutdown via `daemon stop`
     let (code, stop_val) = run_cli(home, &["daemon", "stop"]);
     assert_eq!(code, 0, "{stop_val}");

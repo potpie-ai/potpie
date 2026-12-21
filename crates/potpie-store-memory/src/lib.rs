@@ -1615,6 +1615,7 @@ impl PlanStore for MemoryPlanStore {
 #[derive(Debug, Default)]
 pub struct MemoryVectorIndex {
     vectors: RwLock<BTreeMap<String, BTreeMap<u32, Vec<f32>>>>,
+    bindings: RwLock<BTreeMap<String, (String, usize)>>,
 }
 
 impl MemoryVectorIndex {
@@ -1646,6 +1647,47 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 }
 
 impl VectorIndex for MemoryVectorIndex {
+    fn check_or_bind_embedder(
+        &self,
+        pot_id: &PotId,
+        embedder_id: &str,
+        dims: usize,
+    ) -> Result<(), StoreError> {
+        let mut guard = self
+            .bindings
+            .write()
+            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
+        if let Some((existing_id, existing_dims)) = guard.get(pot_id.as_str()) {
+            if existing_id != embedder_id || *existing_dims != dims {
+                return Err(StoreError::EmbedderMismatch {
+                    expected: format!("{existing_id} ({existing_dims}d)"),
+                    actual: format!("{embedder_id} ({dims}d)"),
+                });
+            }
+            return Ok(());
+        }
+        guard.insert(pot_id.0.clone(), (embedder_id.to_string(), dims));
+        Ok(())
+    }
+
+    fn bound_embedder(&self, pot_id: &PotId) -> Result<Option<(String, usize)>, StoreError> {
+        let guard = self
+            .bindings
+            .read()
+            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
+        Ok(guard.get(pot_id.as_str()).cloned())
+    }
+
+    fn clear_pot(&self, pot_id: &PotId) -> Result<(), StoreError> {
+        if let Ok(mut g) = self.vectors.write() {
+            g.remove(pot_id.as_str());
+        }
+        if let Ok(mut g) = self.bindings.write() {
+            g.remove(pot_id.as_str());
+        }
+        Ok(())
+    }
+
     fn upsert(&self, pot_id: &PotId, id: u32, vector: &[f32]) -> Result<(), StoreError> {
         let mut guard = self
             .vectors
@@ -1703,11 +1745,16 @@ impl VectorIndex for MemoryVectorIndex {
 #[derive(Debug, Clone)]
 pub struct HashEmbedder {
     dims: usize,
+    id: String,
 }
 
 impl HashEmbedder {
     pub fn new(dims: usize) -> Self {
-        Self { dims: dims.max(8) }
+        let d = dims.max(8);
+        Self {
+            dims: d,
+            id: format!("hash:v1:{d}"),
+        }
     }
 }
 
@@ -1718,6 +1765,10 @@ impl Default for HashEmbedder {
 }
 
 impl Embedder for HashEmbedder {
+    fn embedder_id(&self) -> &str {
+        &self.id
+    }
+
     fn dimensions(&self) -> usize {
         self.dims
     }
@@ -1742,6 +1793,571 @@ impl Embedder for HashEmbedder {
             }
         }
         Ok(vec)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MemoryInboxStore (Graph V2 inbox staging oracle)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+pub struct MemoryInboxStore {
+    items: RwLock<BTreeMap<(String, String), potpie_store_api::InboxItem>>,
+    seq: std::sync::atomic::AtomicU64,
+}
+
+impl MemoryInboxStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl potpie_store_api::InboxStore for MemoryInboxStore {
+    fn add_inbox_item(
+        &self,
+        pot_id: &PotId,
+        item: potpie_store_api::NewInboxItem,
+    ) -> Result<potpie_store_api::InboxItem, StoreError> {
+        use potpie_store_api::{InboxItem, InboxStatus};
+        if item.summary.trim().is_empty() {
+            return Err(StoreError::Validation("inbox summary must not be empty".into()));
+        }
+        let n = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let item_id = item
+            .item_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("inb-{n:06}"));
+        let rec = InboxItem {
+            item_id: item_id.clone(),
+            pot_id: pot_id.clone(),
+            status: InboxStatus::Pending,
+            summary: item.summary,
+            details: item.details,
+            evidence: item.evidence,
+            source_refs: item.source_refs,
+            suspected_subgraphs: item.suspected_subgraphs,
+            created_by: item.created_by,
+            created_at: item.created_at,
+            claimed_by: None,
+            claimed_at: None,
+            claim_expires_at: None,
+            closed_by: None,
+            closed_at: None,
+            linked_plan_id: None,
+            linked_mutation_id: None,
+            rejection_reason: None,
+        };
+        let mut guard = self
+            .items
+            .write()
+            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
+        guard.insert((pot_id.0.clone(), item_id), rec.clone());
+        Ok(rec)
+    }
+
+    fn get_inbox_item(
+        &self,
+        pot_id: &PotId,
+        item_id: &str,
+    ) -> Result<Option<potpie_store_api::InboxItem>, StoreError> {
+        let guard = self
+            .items
+            .read()
+            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
+        Ok(guard.get(&(pot_id.0.clone(), item_id.to_string())).cloned())
+    }
+
+    fn list_inbox_items(
+        &self,
+        pot_id: &PotId,
+        status: Option<potpie_store_api::InboxStatus>,
+        limit: usize,
+    ) -> Result<Vec<potpie_store_api::InboxItem>, StoreError> {
+        let guard = self
+            .items
+            .read()
+            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
+        let mut out: Vec<_> = guard
+            .iter()
+            .filter(|((p, _), item)| p == pot_id.as_str() && status.is_none_or(|s| item.status == s))
+            .map(|(_, item)| item.clone())
+            .collect();
+        out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.item_id.cmp(&b.item_id)));
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    fn claim_inbox_item(
+        &self,
+        pot_id: &PotId,
+        item_id: &str,
+        actor: &str,
+        now: UtcMicros,
+        lease_secs: i64,
+    ) -> Result<potpie_store_api::InboxItem, StoreError> {
+        use potpie_store_api::InboxStatus;
+        let mut guard = self
+            .items
+            .write()
+            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
+        let Some(rec) = guard.get_mut(&(pot_id.0.clone(), item_id.to_string())) else {
+            return Err(StoreError::NotFound(format!("inbox item '{item_id}'")));
+        };
+        if rec.status.is_terminal() {
+            return Err(StoreError::Lifecycle(format!(
+                "inbox item '{item_id}' is already {:?}",
+                rec.status
+            )));
+        }
+        if rec.status == InboxStatus::Claimed {
+            let active = rec
+                .claim_expires_at
+                .is_some_and(|exp| exp > now)
+                && rec.claimed_by.as_deref() != Some(actor);
+            if active {
+                return Err(StoreError::Lifecycle(format!(
+                    "inbox item '{item_id}' is actively claimed by {:?}",
+                    rec.claimed_by
+                )));
+            }
+        }
+        rec.status = InboxStatus::Claimed;
+        rec.claimed_by = Some(actor.to_string());
+        rec.claimed_at = Some(now);
+        rec.claim_expires_at = Some(UtcMicros(
+            now.0.saturating_add(lease_secs.max(1).saturating_mul(UtcMicros::MICROS_PER_SEC)),
+        ));
+        Ok(rec.clone())
+    }
+
+    fn mark_inbox_applied(
+        &self,
+        pot_id: &PotId,
+        item_id: &str,
+        actor: &str,
+        now: UtcMicros,
+        plan_id: Option<String>,
+        mutation_id: Option<String>,
+    ) -> Result<potpie_store_api::InboxItem, StoreError> {
+        use potpie_store_api::InboxStatus;
+        let mut guard = self
+            .items
+            .write()
+            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
+        let Some(rec) = guard.get_mut(&(pot_id.0.clone(), item_id.to_string())) else {
+            return Err(StoreError::NotFound(format!("inbox item '{item_id}'")));
+        };
+        if rec.status.is_terminal() {
+            return Err(StoreError::Lifecycle(format!(
+                "inbox item '{item_id}' is already {:?}",
+                rec.status
+            )));
+        }
+        rec.status = InboxStatus::Applied;
+        rec.closed_by = Some(actor.to_string());
+        rec.closed_at = Some(now);
+        rec.linked_plan_id = plan_id;
+        rec.linked_mutation_id = mutation_id;
+        Ok(rec.clone())
+    }
+
+    fn mark_inbox_rejected(
+        &self,
+        pot_id: &PotId,
+        item_id: &str,
+        actor: &str,
+        now: UtcMicros,
+        reason: String,
+    ) -> Result<potpie_store_api::InboxItem, StoreError> {
+        use potpie_store_api::InboxStatus;
+        let mut guard = self
+            .items
+            .write()
+            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
+        let Some(rec) = guard.get_mut(&(pot_id.0.clone(), item_id.to_string())) else {
+            return Err(StoreError::NotFound(format!("inbox item '{item_id}'")));
+        };
+        if rec.status.is_terminal() {
+            return Err(StoreError::Lifecycle(format!(
+                "inbox item '{item_id}' is already {:?}",
+                rec.status
+            )));
+        }
+        rec.status = InboxStatus::Rejected;
+        rec.closed_by = Some(actor.to_string());
+        rec.closed_at = Some(now);
+        rec.rejection_reason = Some(reason);
+        Ok(rec.clone())
+    }
+
+    fn close_inbox_item(
+        &self,
+        pot_id: &PotId,
+        item_id: &str,
+        actor: &str,
+        now: UtcMicros,
+    ) -> Result<potpie_store_api::InboxItem, StoreError> {
+        use potpie_store_api::InboxStatus;
+        let mut guard = self
+            .items
+            .write()
+            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
+        let Some(rec) = guard.get_mut(&(pot_id.0.clone(), item_id.to_string())) else {
+            return Err(StoreError::NotFound(format!("inbox item '{item_id}'")));
+        };
+        if rec.status.is_terminal() {
+            return Err(StoreError::Lifecycle(format!(
+                "inbox item '{item_id}' is already {:?}",
+                rec.status
+            )));
+        }
+        rec.status = InboxStatus::Closed;
+        rec.closed_by = Some(actor.to_string());
+        rec.closed_at = Some(now);
+        Ok(rec.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MemoryResourceStore (Hybrid lexical + dense reference oracle)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+pub struct MemoryResourceStore {
+    docs: RwLock<BTreeMap<(String, String), potpie_store_api::ResourceDocument>>,
+    /// Embedded chunk windows: `(pot_id, slug, chunk_id, window_idx) -> vector`.
+    windows: RwLock<BTreeMap<(String, String, String, usize), Vec<f32>>>,
+    embedder_ids: RwLock<BTreeMap<String, String>>,
+}
+
+impl MemoryResourceStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn index_doc_windows(
+        &self,
+        doc: &potpie_store_api::ResourceDocument,
+        embedder: Option<&dyn Embedder>,
+    ) -> Result<(), StoreError> {
+        use potpie_core::fts::{
+            split_embedding_windows, EMBED_WINDOW_CHARS, EMBED_WINDOW_OVERLAP_CHARS,
+        };
+        let Some(emb) = embedder else {
+            return Ok(());
+        };
+        {
+            let mut eids = self
+                .embedder_ids
+                .write()
+                .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
+            if let Some(existing) = eids.get(doc.pot_id.as_str()) {
+                if existing != emb.embedder_id() {
+                    return Err(StoreError::EmbedderMismatch {
+                        expected: existing.clone(),
+                        actual: emb.embedder_id().to_string(),
+                    });
+                }
+            } else {
+                eids.insert(doc.pot_id.0.clone(), emb.embedder_id().to_string());
+            }
+        }
+        let mut wguard = self
+            .windows
+            .write()
+            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
+        wguard.retain(|(p, s, _, _), _| !(p == doc.pot_id.as_str() && s == &doc.slug));
+        for ch in &doc.chunks {
+            let text = match &ch.heading {
+                Some(h) if !h.is_empty() => format!("{h}\n{}", ch.body),
+                _ => ch.body.clone(),
+            };
+            let wins =
+                split_embedding_windows(&text, EMBED_WINDOW_CHARS, EMBED_WINDOW_OVERLAP_CHARS);
+            for (idx, win) in wins.into_iter().enumerate() {
+                let vec = emb.embed(&win)?;
+                wguard.insert(
+                    (doc.pot_id.0.clone(), doc.slug.clone(), ch.chunk_id.clone(), idx),
+                    vec,
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+impl potpie_store_api::ResourceStore for MemoryResourceStore {
+    fn import_resource(
+        &self,
+        doc: potpie_store_api::ResourceDocument,
+        embedder: Option<&dyn Embedder>,
+    ) -> Result<potpie_store_api::ResourceSummary, StoreError> {
+        let summary = potpie_store_api::ResourceSummary {
+            pot_id: doc.pot_id.clone(),
+            slug: doc.slug.clone(),
+            title: doc.title.clone(),
+            source_kind: doc.source_kind.clone(),
+            source_ref: doc.source_ref.clone(),
+            imported_at: doc.imported_at,
+            chunk_count: doc.chunks.len(),
+        };
+        {
+            let mut guard = self
+                .docs
+                .write()
+                .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
+            guard.insert((doc.pot_id.0.clone(), doc.slug.clone()), doc.clone());
+        }
+        self.index_doc_windows(&doc, embedder)?;
+        Ok(summary)
+    }
+
+    fn get_resource(
+        &self,
+        pot_id: &PotId,
+        slug: &str,
+    ) -> Result<Option<potpie_store_api::ResourceDocument>, StoreError> {
+        let guard = self
+            .docs
+            .read()
+            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
+        Ok(guard.get(&(pot_id.0.clone(), slug.to_string())).cloned())
+    }
+
+    fn list_resources(
+        &self,
+        pot_id: &PotId,
+    ) -> Result<Vec<potpie_store_api::ResourceSummary>, StoreError> {
+        let guard = self
+            .docs
+            .read()
+            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
+        Ok(guard
+            .iter()
+            .filter(|((p, _), _)| p == pot_id.as_str())
+            .map(|(_, d)| potpie_store_api::ResourceSummary {
+                pot_id: d.pot_id.clone(),
+                slug: d.slug.clone(),
+                title: d.title.clone(),
+                source_kind: d.source_kind.clone(),
+                source_ref: d.source_ref.clone(),
+                imported_at: d.imported_at,
+                chunk_count: d.chunks.len(),
+            })
+            .collect())
+    }
+
+    fn remove_resource(&self, pot_id: &PotId, slug: &str) -> Result<bool, StoreError> {
+        let removed = {
+            let mut guard = self
+                .docs
+                .write()
+                .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
+            guard.remove(&(pot_id.0.clone(), slug.to_string())).is_some()
+        };
+        if removed {
+            if let Ok(mut wguard) = self.windows.write() {
+                wguard.retain(|(p, s, _, _), _| !(p == pot_id.as_str() && s == slug));
+            }
+        }
+        Ok(removed)
+    }
+}
+
+impl potpie_store_api::ResourceIndex for MemoryResourceStore {
+    fn resource_index_status(
+        &self,
+        pot_id: &PotId,
+    ) -> Result<potpie_store_api::ResourceIndexStatus, StoreError> {
+        let dguard = self
+            .docs
+            .read()
+            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
+        let mut doc_count = 0usize;
+        let mut chunk_count = 0usize;
+        for ((p, _), d) in dguard.iter() {
+            if p == pot_id.as_str() {
+                doc_count += 1;
+                chunk_count += d.chunks.len();
+            }
+        }
+        let wguard = self
+            .windows
+            .read()
+            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
+        let indexed_windows = wguard
+            .keys()
+            .filter(|(p, _, _, _)| p == pot_id.as_str())
+            .count();
+        let embedder_id = self
+            .embedder_ids
+            .read()
+            .ok()
+            .and_then(|g| g.get(pot_id.as_str()).cloned());
+        Ok(potpie_store_api::ResourceIndexStatus {
+            pot_id: pot_id.clone(),
+            backend: "memory".to_string(),
+            document_count: doc_count,
+            chunk_count,
+            indexed_windows,
+            pending_windows: 0,
+            embedder_id,
+        })
+    }
+
+    fn build_resource_index(
+        &self,
+        pot_id: &PotId,
+        embedder: Option<&dyn Embedder>,
+    ) -> Result<potpie_store_api::ResourceIndexStatus, StoreError> {
+        let docs: Vec<_> = {
+            let guard = self
+                .docs
+                .read()
+                .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
+            guard
+                .iter()
+                .filter(|((p, _), _)| p == pot_id.as_str())
+                .map(|(_, d)| d.clone())
+                .collect()
+        };
+        for d in &docs {
+            self.index_doc_windows(d, embedder)?;
+        }
+        self.resource_index_status(pot_id)
+    }
+
+    fn rebuild_resource_index(
+        &self,
+        pot_id: &PotId,
+        embedder: Option<&dyn Embedder>,
+    ) -> Result<potpie_store_api::ResourceIndexStatus, StoreError> {
+        if let Ok(mut wguard) = self.windows.write() {
+            wguard.retain(|(p, _, _, _), _| p != pot_id.as_str());
+        }
+        if let Ok(mut eids) = self.embedder_ids.write() {
+            eids.remove(pot_id.as_str());
+        }
+        self.build_resource_index(pot_id, embedder)
+    }
+
+    fn search_resources(
+        &self,
+        pot_id: &PotId,
+        query: &str,
+        embedder: Option<&dyn Embedder>,
+        limit: usize,
+    ) -> Result<Vec<potpie_store_api::ResourceHit>, StoreError> {
+        use potpie_core::fts::tokenize_fts_query;
+        use potpie_core::ranking::RRF_K;
+
+        let q_tokens: Vec<String> = tokenize_fts_query(query)
+            .into_iter()
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+        if q_tokens.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let dguard = self
+            .docs
+            .read()
+            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
+
+        // Lexical arm
+        let mut lex_scores: Vec<((String, String), f64)> = Vec::new();
+        let mut chunk_meta: BTreeMap<(String, String), (String, Option<String>, String)> =
+            BTreeMap::new();
+        for ((p, slug), d) in dguard.iter() {
+            if p != pot_id.as_str() {
+                continue;
+            }
+            for ch in &d.chunks {
+                let hay = format!(
+                    "{} {} {}",
+                    d.title,
+                    ch.heading.as_deref().unwrap_or(""),
+                    ch.body
+                )
+                .to_ascii_lowercase();
+                let hits = q_tokens.iter().filter(|t| hay.contains(t.as_str())).count();
+                chunk_meta.insert(
+                    (slug.clone(), ch.chunk_id.clone()),
+                    (d.title.clone(), ch.heading.clone(), ch.body.clone()),
+                );
+                if hits > 0 {
+                    lex_scores.push(((slug.clone(), ch.chunk_id.clone()), hits as f64));
+                }
+            }
+        }
+        lex_scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        // Semantic arm (best window per chunk)
+        let mut sem_best: BTreeMap<(String, String), f32> = BTreeMap::new();
+        if let Some(emb) = embedder {
+            let qvec = emb.embed(query)?;
+            let wguard = self
+                .windows
+                .read()
+                .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
+            for ((p, slug, cid, _), vec) in wguard.iter() {
+                if p != pot_id.as_str() {
+                    continue;
+                }
+                let sim = cosine_similarity(&qvec, vec);
+                let key = (slug.clone(), cid.clone());
+                sem_best
+                    .entry(key)
+                    .and_modify(|s| {
+                        if sim > *s {
+                            *s = sim;
+                        }
+                    })
+                    .or_insert(sim);
+            }
+        }
+        let mut sem_scores: Vec<((String, String), f32)> = sem_best.into_iter().collect();
+        sem_scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        // RRF fusion
+        let mut fused: BTreeMap<(String, String), (f64, Option<usize>, Option<usize>)> =
+            BTreeMap::new();
+        for (idx, (k, _)) in lex_scores.iter().enumerate() {
+            let entry = fused.entry(k.clone()).or_insert((0.0, None, None));
+            entry.0 += 1.0 / ((RRF_K + idx + 1) as f64);
+            entry.1 = Some(idx + 1);
+        }
+        for (idx, (k, sim)) in sem_scores.iter().enumerate() {
+            if *sim <= 0.0 {
+                continue;
+            }
+            let entry = fused.entry(k.clone()).or_insert((0.0, None, None));
+            entry.0 += 1.0 / ((RRF_K + idx + 1) as f64);
+            entry.2 = Some(idx + 1);
+        }
+
+        let mut ranked: Vec<_> = fused.into_iter().collect();
+        ranked.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(limit);
+
+        let mut out = Vec::with_capacity(ranked.len());
+        for ((slug, cid), (score, lrank, srank)) in ranked {
+            if let Some((title, heading, body)) = chunk_meta.get(&(slug.clone(), cid.clone())) {
+                let snippet: String = body.chars().take(240).collect();
+                out.push(potpie_store_api::ResourceHit {
+                    pot_id: pot_id.clone(),
+                    doc_slug: slug,
+                    doc_title: title.clone(),
+                    chunk_id: cid,
+                    heading: heading.clone(),
+                    snippet,
+                    score,
+                    lexical_rank: lrank,
+                    semantic_rank: srank,
+                });
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -1778,6 +2394,19 @@ mod tests {
     fn memory_vector_index_passes_conformance() {
         let idx = MemoryVectorIndex::new();
         conformance::verify_vector_index_contract(&idx);
+    }
+
+    #[test]
+    fn memory_inbox_store_passes_conformance() {
+        let inbox = MemoryInboxStore::new();
+        conformance::verify_inbox_store_contract(&inbox);
+    }
+
+    #[test]
+    fn memory_resource_store_passes_conformance() {
+        let res = MemoryResourceStore::new();
+        let emb = HashEmbedder::default();
+        conformance::verify_resource_store_and_index_contract(&res, &emb);
     }
 
     #[test]

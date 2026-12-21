@@ -5,8 +5,13 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+onnx-runtime = ["potpie-embed-onnx/onnx-runtime"]
+
 [dependencies]
 potpie-core = { path = "../potpie-core" }
+potpie-embed-onnx = { path = "../potpie-embed-onnx" }
 potpie-store-api = { path = "../potpie-store-api" }
 roaring.workspace = true
 serde.workspace = true

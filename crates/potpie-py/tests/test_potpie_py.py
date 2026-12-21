@@ -261,3 +261,56 @@ def test_unified_parsing_submodule_in_single_wheel(tmp_path: Path) -> None:
 
     found = parsing.find_symbols(str(tmp_path), "InvoiceService", 10)
     assert any(sym.name == "InvoiceService" for sym in found)
+
+
+def test_inbox_and_sqlite_fts5_resources_persist_across_reopen(tmp_path: Path) -> None:
+    home = tmp_path / "potpie-home"
+    with create_engine(home_dir=home, pot_id="pot-full", memory_budget_mb=0) as eng:
+        added_out = eng.inbox_add(
+            "Verify OAuth token expiry", evidence=["incident-7"]
+        )
+        assert isinstance(added_out, Success)
+        added = added_out.value
+        item_id = added["item_id"]
+        assert added["status"] == "pending"
+
+        claimed_out = eng.inbox_claim(item_id, actor="triage-bot", lease_secs=60)
+        assert isinstance(claimed_out, Success)
+        assert claimed_out.value["status"] == "claimed"
+
+        applied_out = eng.inbox_mark_applied(item_id, plan_id="plan-42")
+        assert isinstance(applied_out, Success)
+        assert applied_out.value["status"] == "applied"
+
+        imp_out = eng.resource_import(
+            "oauth-spec",
+            title="OAuth Token Spec",
+            body="# Errors\nExpired tokens return ERR_OAUTH_EXPIRED.\n# Refresh\nUse refresh tokens.",
+        )
+        assert isinstance(imp_out, Success)
+        assert imp_out.value["chunk_count"] == 2
+
+    # Reopen from disk and confirm LMDB inbox + SQLite FTS5 + disk SQ8 vectors survive.
+    with create_engine(home_dir=home, pot_id="pot-full", memory_budget_mb=0) as eng2:
+        shown_out = eng2.inbox_show(item_id)
+        assert isinstance(shown_out, Success)
+        assert shown_out.value["status"] == "applied"
+        assert shown_out.value["linked_plan_id"] == "plan-42"
+
+        idx_out = eng2.resource_index_status()
+        assert isinstance(idx_out, Success)
+        assert idx_out.value["backend"] == "sqlite-wal-fts5+sq8"
+        assert idx_out.value["indexed_windows"] == 2
+
+        res_out = eng2.search("ERR_OAUTH_EXPIRED")
+        assert isinstance(res_out, Success)
+        assert res_out.value["coverage"] == "complete"
+        assert res_out.value["resource_results"][0]["doc_slug"] == "oauth-spec"
+
+        rebuilt_out = eng2.resource_index_rebuild()
+        assert isinstance(rebuilt_out, Success)
+        assert rebuilt_out.value["indexed_windows"] == 2
+
+        removed_out = eng2.resource_rm("oauth-spec")
+        assert isinstance(removed_out, Success)
+        assert removed_out.value["removed"] is True

@@ -136,6 +136,8 @@ pub enum StoreError {
     Snapshot(String),
     #[error("journal error: {0}")]
     Journal(String),
+    #[error("embedder mismatch: index bound to {expected:?}, active embedder is {actual:?}")]
+    EmbedderMismatch { expected: String, actual: String },
     #[error("internal store error: {0}")]
     Internal(String),
 }
@@ -161,6 +163,10 @@ pub struct LocalStoreOptions {
     pub max_open_pots: usize,
     /// Initial memory-map size in bytes for LMDB-backed pots (grown dynamically on MapFull).
     pub initial_map_bytes: usize,
+    /// Optional soft/hard RAM budget in MiB for vector scans. When `Some(mb)` and
+    /// a pot's `vectors.sq8` file exceeds `mb * 1024 * 1024` bytes, `Sq8VectorIndex`
+    /// streams fixed 4 MiB chunks via `pread` instead of memory-mapping the file.
+    pub memory_budget_mb: Option<usize>,
 }
 
 impl Default for LocalStoreOptions {
@@ -169,6 +175,7 @@ impl Default for LocalStoreOptions {
             durability: DurabilityMode::Strict,
             max_open_pots: 64,
             initial_map_bytes: 16 * 1024 * 1024,
+            memory_budget_mb: None,
         }
     }
 }
@@ -499,8 +506,23 @@ pub trait PlanStore: Send + Sync {
 }
 
 pub trait VectorIndex: Send + Sync {
+    /// Bind this pot's vector index to `(embedder_id, dims)` if unbound, or
+    /// verify it matches the existing binding; returns `StoreError::EmbedderMismatch`
+    /// if a different embedder tries to read or write incompatible vectors.
+    fn check_or_bind_embedder(
+        &self,
+        pot_id: &PotId,
+        embedder_id: &str,
+        dims: usize,
+    ) -> Result<(), StoreError>;
+
+    /// Return the persisted `(embedder_id, dims)` bound to `pot_id`, if any.
+    fn bound_embedder(&self, pot_id: &PotId) -> Result<Option<(String, usize)>, StoreError>;
+
     fn upsert(&self, pot_id: &PotId, id: u32, vector: &[f32]) -> Result<(), StoreError>;
     fn remove(&self, pot_id: &PotId, id: u32) -> Result<(), StoreError>;
+    /// Wipe all vectors and embedder binding for `pot_id` (used before explicit rebuild).
+    fn clear_pot(&self, pot_id: &PotId) -> Result<(), StoreError>;
     /// Pre-filtered top-k cosine similarity search over candidate internal IDs.
     fn search_filtered(
         &self,
@@ -512,9 +534,206 @@ pub trait VectorIndex: Send + Sync {
 }
 
 pub trait Embedder: Send + Sync {
+    /// Stable model + dimension identifier (e.g. `"hash:v1:384"` or
+    /// `"onnx:sentence-transformers/all-MiniLM-L6-v2:384"`). Persisted alongside
+    /// vectors so incompatible vector spaces are never silently mixed.
+    fn embedder_id(&self) -> &str;
     fn dimensions(&self) -> usize;
     fn embed(&self, text: &str) -> Result<Vec<f32>, StoreError>;
     fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, StoreError> {
         texts.iter().map(|t| self.embed(t)).collect()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Inbox Store (Graph V2 staging queue)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxStatus {
+    Pending,
+    Claimed,
+    Applied,
+    Rejected,
+    Closed,
+}
+
+impl InboxStatus {
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Applied | Self::Rejected | Self::Closed)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxItem {
+    pub item_id: String,
+    pub pot_id: PotId,
+    pub status: InboxStatus,
+    pub summary: String,
+    pub details: Option<String>,
+    pub evidence: Vec<String>,
+    pub source_refs: Vec<String>,
+    pub suspected_subgraphs: Vec<String>,
+    pub created_by: String,
+    pub created_at: UtcMicros,
+    pub claimed_by: Option<String>,
+    pub claimed_at: Option<UtcMicros>,
+    pub claim_expires_at: Option<UtcMicros>,
+    pub closed_by: Option<String>,
+    pub closed_at: Option<UtcMicros>,
+    pub linked_plan_id: Option<String>,
+    pub linked_mutation_id: Option<String>,
+    pub rejection_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewInboxItem {
+    pub item_id: Option<String>,
+    pub summary: String,
+    pub details: Option<String>,
+    pub evidence: Vec<String>,
+    pub source_refs: Vec<String>,
+    pub suspected_subgraphs: Vec<String>,
+    pub created_by: String,
+    pub created_at: UtcMicros,
+}
+
+pub trait InboxStore: Send + Sync {
+    fn add_inbox_item(&self, pot_id: &PotId, item: NewInboxItem) -> Result<InboxItem, StoreError>;
+    fn get_inbox_item(&self, pot_id: &PotId, item_id: &str)
+        -> Result<Option<InboxItem>, StoreError>;
+    fn list_inbox_items(
+        &self,
+        pot_id: &PotId,
+        status: Option<InboxStatus>,
+        limit: usize,
+    ) -> Result<Vec<InboxItem>, StoreError>;
+    /// Atomically claim a `Pending` item or take over an expired `Claimed` lease.
+    fn claim_inbox_item(
+        &self,
+        pot_id: &PotId,
+        item_id: &str,
+        actor: &str,
+        now: UtcMicros,
+        lease_secs: i64,
+    ) -> Result<InboxItem, StoreError>;
+    fn mark_inbox_applied(
+        &self,
+        pot_id: &PotId,
+        item_id: &str,
+        actor: &str,
+        now: UtcMicros,
+        plan_id: Option<String>,
+        mutation_id: Option<String>,
+    ) -> Result<InboxItem, StoreError>;
+    fn mark_inbox_rejected(
+        &self,
+        pot_id: &PotId,
+        item_id: &str,
+        actor: &str,
+        now: UtcMicros,
+        reason: String,
+    ) -> Result<InboxItem, StoreError>;
+    fn close_inbox_item(
+        &self,
+        pot_id: &PotId,
+        item_id: &str,
+        actor: &str,
+        now: UtcMicros,
+    ) -> Result<InboxItem, StoreError>;
+}
+
+// ---------------------------------------------------------------------------
+// Resource Store & Hybrid Resource Index (BM25 + SQ8 dense windows)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceChunk {
+    pub chunk_id: String,
+    pub heading: Option<String>,
+    pub body: String,
+    pub ordinal: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceDocument {
+    pub pot_id: PotId,
+    pub slug: String,
+    pub title: String,
+    pub source_kind: String,
+    pub source_ref: Option<String>,
+    pub imported_at: UtcMicros,
+    pub chunks: Vec<ResourceChunk>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceSummary {
+    pub pot_id: PotId,
+    pub slug: String,
+    pub title: String,
+    pub source_kind: String,
+    pub source_ref: Option<String>,
+    pub imported_at: UtcMicros,
+    pub chunk_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceHit {
+    pub pot_id: PotId,
+    pub doc_slug: String,
+    pub doc_title: String,
+    pub chunk_id: String,
+    pub heading: Option<String>,
+    pub snippet: String,
+    pub score: f64,
+    pub lexical_rank: Option<usize>,
+    pub semantic_rank: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceIndexStatus {
+    pub pot_id: PotId,
+    pub backend: String,
+    pub document_count: usize,
+    pub chunk_count: usize,
+    pub indexed_windows: usize,
+    pub pending_windows: usize,
+    pub embedder_id: Option<String>,
+}
+
+pub trait ResourceStore: Send + Sync {
+    fn import_resource(
+        &self,
+        doc: ResourceDocument,
+        embedder: Option<&dyn Embedder>,
+    ) -> Result<ResourceSummary, StoreError>;
+    fn get_resource(
+        &self,
+        pot_id: &PotId,
+        slug: &str,
+    ) -> Result<Option<ResourceDocument>, StoreError>;
+    fn list_resources(&self, pot_id: &PotId) -> Result<Vec<ResourceSummary>, StoreError>;
+    fn remove_resource(&self, pot_id: &PotId, slug: &str) -> Result<bool, StoreError>;
+}
+
+pub trait ResourceIndex: Send + Sync {
+    fn resource_index_status(&self, pot_id: &PotId) -> Result<ResourceIndexStatus, StoreError>;
+    fn build_resource_index(
+        &self,
+        pot_id: &PotId,
+        embedder: Option<&dyn Embedder>,
+    ) -> Result<ResourceIndexStatus, StoreError>;
+    fn rebuild_resource_index(
+        &self,
+        pot_id: &PotId,
+        embedder: Option<&dyn Embedder>,
+    ) -> Result<ResourceIndexStatus, StoreError>;
+    fn search_resources(
+        &self,
+        pot_id: &PotId,
+        query: &str,
+        embedder: Option<&dyn Embedder>,
+        limit: usize,
+    ) -> Result<Vec<ResourceHit>, StoreError>;
 }

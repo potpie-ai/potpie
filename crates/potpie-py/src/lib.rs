@@ -16,7 +16,8 @@ use potpie_core::identity::{
     validate_entity_key, EntityKeyInput,
 };
 use potpie_core::ontology::{EdgeType, EntityLabel, RecordType, GRAPH_CONTRACT_VERSION, ONTOLOGY_VERSION};
-use potpie_runtime::config::{LocalPotCatalog, LocalStateError};
+use potpie_embed_onnx::{ConfigurableEmbedder, EmbedderMode};
+use potpie_runtime::config::{ConfigStore, LocalPotCatalog, LocalStateError};
 use potpie_runtime::coordinator::{LifecycleState, OperationCoordinator};
 use potpie_runtime::endpoint::{
     CompatibilityPolicy, HostIdentity, OperationEndpoint, ShutdownSignal,
@@ -24,17 +25,21 @@ use potpie_runtime::endpoint::{
 use potpie_runtime::protocol::{
     operation_catalog_fingerprint, EngineOperation, ProtocolError, PROTOCOL_VERSION,
 };
-use potpie_runtime::service::{DeterministicHashEmbedder, EngineRuntime};
-use potpie_store_api::{DurabilityMode, LocalStoreOptions, PotId};
-use potpie_store_lmdb::{LmdbStore, Sq8VectorIndex};
-use potpie_store_memory::{MemoryGraphStore, MemoryPlanStore, MemoryVectorIndex};
+use potpie_runtime::service::{
+    build_embedder_from_config, local_store_options_from_config, EngineRuntime,
+};
+use potpie_store_api::{DurabilityMode, PotId};
+use potpie_store_lmdb::{LmdbStore, Sq8VectorIndex, SqliteResourceStore};
+use potpie_store_memory::{
+    MemoryGraphStore, MemoryInboxStore, MemoryPlanStore, MemoryResourceStore, MemoryVectorIndex,
+};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 enum RuntimeBackend {
     Lmdb {
-        runtime: Arc<EngineRuntime<LmdbStore, LmdbStore, Sq8VectorIndex, DeterministicHashEmbedder>>,
+        runtime: Arc<EngineRuntime<LmdbStore, LmdbStore, Sq8VectorIndex, ConfigurableEmbedder>>,
         pots: LocalPotCatalog,
     },
     Memory {
@@ -43,7 +48,7 @@ enum RuntimeBackend {
                 MemoryGraphStore,
                 MemoryPlanStore,
                 MemoryVectorIndex,
-                DeterministicHashEmbedder,
+                ConfigurableEmbedder,
             >,
         >,
     },
@@ -90,14 +95,16 @@ impl NativeEngine {
 
 #[pymethods]
 impl NativeEngine {
-    /// Open a persistent per-pot LMDB + SQ8 engine rooted at `home_dir`.
+    /// Open a persistent per-pot LMDB + SQ8 + SQLite-FTS5 engine rooted at `home_dir`.
     #[staticmethod]
-    #[pyo3(signature = (home_dir, durability = "strict", max_open_pots = 64))]
+    #[pyo3(signature = (home_dir, durability = "strict", max_open_pots = 64, memory_budget_mb = None, embedder = None))]
     fn open(
         py: Python<'_>,
         home_dir: String,
         durability: &str,
         max_open_pots: usize,
+        memory_budget_mb: Option<usize>,
+        embedder: Option<String>,
     ) -> PyResult<Self> {
         let dur = match durability {
             "strict" => DurabilityMode::Strict,
@@ -108,29 +115,56 @@ impl NativeEngine {
                 )));
             }
         };
+        let embedder_mode_override = match embedder.as_deref() {
+            Some(raw) => Some(EmbedderMode::parse(raw).ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "invalid embedder '{raw}'; expected 'auto', 'onnx', 'local', or 'none'"
+                ))
+            })?),
+            None => None,
+        };
         let home = PathBuf::from(home_dir);
         let home_str = home.display().to_string();
         let backend = py.detach(move || -> Result<RuntimeBackend, String> {
             std::fs::create_dir_all(&home)
                 .map_err(|e| format!("failed to create home dir {}: {e}", home.display()))?;
-            let opts = LocalStoreOptions {
-                durability: dur,
-                max_open_pots: max_open_pots.max(1),
-                ..LocalStoreOptions::default()
-            };
+            let cfg_store = ConfigStore::new(&home);
+            let mut opts = local_store_options_from_config(&cfg_store);
+            opts.durability = dur;
+            opts.max_open_pots = max_open_pots.max(1);
+            if memory_budget_mb.is_some() {
+                opts.memory_budget_mb = memory_budget_mb;
+            }
             let store = Arc::new(
                 LmdbStore::open(home.join("graphs"), opts)
                     .map_err(|e| format!("failed to open LmdbStore: {e}"))?,
             );
-            let vectors = Arc::new(Sq8VectorIndex::new());
-            let embedder = Arc::new(DeterministicHashEmbedder::default());
-            let runtime = Arc::new(EngineRuntime::new(
-                Arc::clone(&store),
-                Arc::clone(&store),
-                vectors,
-                embedder,
-                "lmdb",
-            ));
+            let vectors = Arc::new(
+                Sq8VectorIndex::open(home.join("vectors"), opts)
+                    .map_err(|e| format!("failed to open Sq8VectorIndex: {e}"))?,
+            );
+            let resources = Arc::new(
+                SqliteResourceStore::open(home.join("resources"), opts)
+                    .map_err(|e| format!("failed to open SqliteResourceStore: {e}"))?,
+            );
+            let emb = match embedder_mode_override {
+                Some(mode) => ConfigurableEmbedder::resolve(mode, None, None)
+                    .map_err(|e| format!("failed to initialize embedder: {e}"))?,
+                None => build_embedder_from_config(&cfg_store)
+                    .map_err(|e| format!("failed to initialize embedder: {e}"))?,
+            }
+            .map(Arc::new);
+            let runtime = Arc::new(
+                EngineRuntime::with_optional_embedder(
+                    Arc::clone(&store),
+                    Arc::clone(&store),
+                    vectors,
+                    emb,
+                    "lmdb",
+                )
+                .with_inbox(store)
+                .with_resources(resources),
+            );
             let pots = LocalPotCatalog::new(&home);
             Ok(RuntimeBackend::Lmdb { runtime, pots })
         });
@@ -145,13 +179,17 @@ impl NativeEngine {
     /// Create an ephemeral in-memory reference oracle engine (`potpie-store-memory`).
     #[staticmethod]
     fn in_memory() -> Self {
-        let runtime = Arc::new(EngineRuntime::new(
-            Arc::new(MemoryGraphStore::new()),
-            Arc::new(MemoryPlanStore::new()),
-            Arc::new(MemoryVectorIndex::new()),
-            Arc::new(DeterministicHashEmbedder::default()),
-            "memory",
-        ));
+        let runtime = Arc::new(
+            EngineRuntime::with_optional_embedder(
+                Arc::new(MemoryGraphStore::new()),
+                Arc::new(MemoryPlanStore::new()),
+                Arc::new(MemoryVectorIndex::new()),
+                Some(Arc::new(ConfigurableEmbedder::local_hash())),
+                "memory",
+            )
+            .with_inbox(Arc::new(MemoryInboxStore::new()))
+            .with_resources(Arc::new(MemoryResourceStore::new())),
+        );
         let backend = RuntimeBackend::Memory { runtime };
         Self {
             profile: backend.backend_profile(),
@@ -315,7 +353,7 @@ impl NativeEngine {
 #[pyclass(name = "NativeEndpoint")]
 pub struct NativeEndpoint {
     endpoint: Arc<
-        OperationEndpoint<LmdbStore, LmdbStore, Sq8VectorIndex, DeterministicHashEmbedder>,
+        OperationEndpoint<LmdbStore, LmdbStore, Sq8VectorIndex, ConfigurableEmbedder>,
     >,
     rt: Arc<tokio::runtime::Runtime>,
 }
@@ -345,17 +383,34 @@ impl NativeEndpoint {
         let built = py.detach(move || -> Result<Self, String> {
             std::fs::create_dir_all(&home)
                 .map_err(|e| format!("failed to create home dir {}: {e}", home.display()))?;
+            let cfg_store = ConfigStore::new(&home);
+            let opts = local_store_options_from_config(&cfg_store);
             let store = Arc::new(
-                LmdbStore::open(home.join("graphs"), LocalStoreOptions::default())
+                LmdbStore::open(home.join("graphs"), opts)
                     .map_err(|e| format!("failed to open LmdbStore: {e}"))?,
             );
-            let runtime = Arc::new(EngineRuntime::new(
-                Arc::clone(&store),
-                Arc::clone(&store),
-                Arc::new(Sq8VectorIndex::new()),
-                Arc::new(DeterministicHashEmbedder::default()),
-                "lmdb",
-            ));
+            let vectors = Arc::new(
+                Sq8VectorIndex::open(home.join("vectors"), opts)
+                    .map_err(|e| format!("failed to open Sq8VectorIndex: {e}"))?,
+            );
+            let resources = Arc::new(
+                SqliteResourceStore::open(home.join("resources"), opts)
+                    .map_err(|e| format!("failed to open SqliteResourceStore: {e}"))?,
+            );
+            let emb = build_embedder_from_config(&cfg_store)
+                .map_err(|e| format!("failed to initialize embedder: {e}"))?
+                .map(Arc::new);
+            let runtime = Arc::new(
+                EngineRuntime::with_optional_embedder(
+                    Arc::clone(&store),
+                    Arc::clone(&store),
+                    vectors,
+                    emb,
+                    "lmdb",
+                )
+                .with_inbox(store)
+                .with_resources(resources),
+            );
             let pots = LocalPotCatalog::new(&home);
             let coord = Arc::new(OperationCoordinator::new(LifecycleState::Ready));
             let identity = HostIdentity {

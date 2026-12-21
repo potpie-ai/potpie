@@ -117,11 +117,111 @@ enum Commands {
         #[command(subcommand)]
         action: GraphCmd,
     },
+    /// Staging inbox commands (`add`, `list`, `show`, `claim`, `mark-applied`, `mark-rejected`, `close`).
+    Inbox {
+        #[command(subcommand)]
+        action: InboxCmd,
+    },
+    /// Stored document resource & hybrid FTS5+SQ8 index commands (`import`, `get`, `list`, `rm`, `status`, `index`).
+    Resource {
+        #[command(subcommand)]
+        action: ResourceCmd,
+    },
     /// Print or open an authenticated one-time URL for the local graph explorer UI.
     Ui {
         #[arg(long)]
         no_open: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum InboxCmd {
+    Add {
+        summary: String,
+        #[arg(long)]
+        details: Option<String>,
+        #[arg(long = "evidence")]
+        evidence: Vec<String>,
+        #[arg(long = "source-ref")]
+        source_refs: Vec<String>,
+        #[arg(long = "subgraph")]
+        suspected_subgraphs: Vec<String>,
+    },
+    List {
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: u64,
+    },
+    Show {
+        item_id: String,
+    },
+    Claim {
+        item_id: String,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long, default_value_t = 300)]
+        lease_secs: i64,
+    },
+    MarkApplied {
+        item_id: String,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        plan_id: Option<String>,
+        #[arg(long)]
+        mutation_id: Option<String>,
+    },
+    MarkRejected {
+        item_id: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        actor: Option<String>,
+    },
+    Close {
+        item_id: String,
+        #[arg(long)]
+        actor: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ResourceCmd {
+    Import {
+        slug: String,
+        #[arg(long)]
+        title: Option<String>,
+        /// Path to a markdown/text file (or `-` for stdin).
+        #[arg(long)]
+        file: Option<String>,
+        /// Inline body text when `--file` is omitted.
+        #[arg(long)]
+        body: Option<String>,
+        #[arg(long, default_value = "markdown")]
+        source_kind: String,
+        #[arg(long)]
+        source_ref: Option<String>,
+    },
+    Get {
+        slug: String,
+    },
+    List,
+    Rm {
+        slug: String,
+    },
+    Status,
+    Index {
+        #[command(subcommand)]
+        action: ResourceIndexCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ResourceIndexCmd {
+    Status,
+    Build,
+    Rebuild,
 }
 
 #[derive(Debug, Subcommand)]
@@ -370,6 +470,8 @@ async fn run(cli: Cli, home: &Path) -> Result<serde_json::Value, ClientError> {
         Commands::Config { action } => run_config(home, pot_ref, action),
         Commands::Daemon { action } => run_daemon(home, action).await,
         Commands::Graph { action } => run_graph(home, pot_ref, action).await,
+        Commands::Inbox { action } => run_inbox(home, pot_ref, action).await,
+        Commands::Resource { action } => run_resource(home, pot_ref, action).await,
         Commands::Ui { no_open: _ } => {
             let client = DaemonClient::connect(home, true).await?;
             let status = client.daemon_status().await?;
@@ -689,6 +791,234 @@ async fn run_graph(
                 .call(EngineOperation::Quality, pot_ref, serde_json::json!({}))
                 .await
         }
+    }
+}
+
+async fn run_inbox(
+    home: &Path,
+    pot_ref: Option<&str>,
+    action: InboxCmd,
+) -> Result<serde_json::Value, ClientError> {
+    let client = DaemonClient::connect(home, true).await?;
+    match action {
+        InboxCmd::Add {
+            summary,
+            details,
+            evidence,
+            source_refs,
+            suspected_subgraphs,
+        } => {
+            client
+                .call(
+                    EngineOperation::InboxAdd,
+                    pot_ref,
+                    serde_json::json!({
+                        "summary": summary,
+                        "details": details,
+                        "evidence": evidence,
+                        "source_refs": source_refs,
+                        "suspected_subgraphs": suspected_subgraphs,
+                    }),
+                )
+                .await
+        }
+        InboxCmd::List { status, limit } => {
+            client
+                .call(
+                    EngineOperation::InboxList,
+                    pot_ref,
+                    serde_json::json!({ "status": status, "limit": limit }),
+                )
+                .await
+        }
+        InboxCmd::Show { item_id } => {
+            client
+                .call(
+                    EngineOperation::InboxShow,
+                    pot_ref,
+                    serde_json::json!({ "item_id": item_id }),
+                )
+                .await
+        }
+        InboxCmd::Claim {
+            item_id,
+            actor,
+            lease_secs,
+        } => {
+            client
+                .call(
+                    EngineOperation::InboxClaim,
+                    pot_ref,
+                    serde_json::json!({
+                        "item_id": item_id,
+                        "actor": actor,
+                        "lease_secs": lease_secs,
+                    }),
+                )
+                .await
+        }
+        InboxCmd::MarkApplied {
+            item_id,
+            actor,
+            plan_id,
+            mutation_id,
+        } => {
+            client
+                .call(
+                    EngineOperation::InboxMarkApplied,
+                    pot_ref,
+                    serde_json::json!({
+                        "item_id": item_id,
+                        "actor": actor,
+                        "plan_id": plan_id,
+                        "mutation_id": mutation_id,
+                    }),
+                )
+                .await
+        }
+        InboxCmd::MarkRejected {
+            item_id,
+            reason,
+            actor,
+        } => {
+            client
+                .call(
+                    EngineOperation::InboxMarkRejected,
+                    pot_ref,
+                    serde_json::json!({
+                        "item_id": item_id,
+                        "reason": reason,
+                        "actor": actor,
+                    }),
+                )
+                .await
+        }
+        InboxCmd::Close { item_id, actor } => {
+            client
+                .call(
+                    EngineOperation::InboxClose,
+                    pot_ref,
+                    serde_json::json!({ "item_id": item_id, "actor": actor }),
+                )
+                .await
+        }
+    }
+}
+
+async fn run_resource(
+    home: &Path,
+    pot_ref: Option<&str>,
+    action: ResourceCmd,
+) -> Result<serde_json::Value, ClientError> {
+    let client = DaemonClient::connect(home, true).await?;
+    match action {
+        ResourceCmd::Import {
+            slug,
+            title,
+            file,
+            body,
+            source_kind,
+            source_ref,
+        } => {
+            let content = match (file, body) {
+                (Some(path), _) => read_text_or_stdin(&path)?,
+                (None, Some(text)) => text,
+                (None, None) => {
+                    return Err(ClientError::validation(
+                        "validation_error",
+                        "pass --file <path|-> or --body <text> to import a resource",
+                    ));
+                }
+            };
+            client
+                .call(
+                    EngineOperation::ResourceImport,
+                    pot_ref,
+                    serde_json::json!({
+                        "slug": slug,
+                        "title": title,
+                        "body": content,
+                        "source_kind": source_kind,
+                        "source_ref": source_ref,
+                    }),
+                )
+                .await
+        }
+        ResourceCmd::Get { slug } => {
+            client
+                .call(
+                    EngineOperation::ResourceGet,
+                    pot_ref,
+                    serde_json::json!({ "slug": slug }),
+                )
+                .await
+        }
+        ResourceCmd::List => {
+            client
+                .call(EngineOperation::ResourceList, pot_ref, serde_json::json!({}))
+                .await
+        }
+        ResourceCmd::Rm { slug } => {
+            client
+                .call(
+                    EngineOperation::ResourceRm,
+                    pot_ref,
+                    serde_json::json!({ "slug": slug }),
+                )
+                .await
+        }
+        ResourceCmd::Status => {
+            client
+                .call(
+                    EngineOperation::ResourceStatus,
+                    pot_ref,
+                    serde_json::json!({}),
+                )
+                .await
+        }
+        ResourceCmd::Index { action } => match action {
+            ResourceIndexCmd::Status => {
+                client
+                    .call(
+                        EngineOperation::ResourceIndexStatus,
+                        pot_ref,
+                        serde_json::json!({}),
+                    )
+                    .await
+            }
+            ResourceIndexCmd::Build => {
+                client
+                    .call(
+                        EngineOperation::ResourceIndexBuild,
+                        pot_ref,
+                        serde_json::json!({}),
+                    )
+                    .await
+            }
+            ResourceIndexCmd::Rebuild => {
+                client
+                    .call(
+                        EngineOperation::ResourceIndexRebuild,
+                        pot_ref,
+                        serde_json::json!({}),
+                    )
+                    .await
+            }
+        },
+    }
+}
+
+fn read_text_or_stdin(path: &str) -> Result<String, ClientError> {
+    if path == "-" {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| ClientError::validation("io_error", format!("failed reading stdin: {e}")))?;
+        Ok(buf)
+    } else {
+        std::fs::read_to_string(path).map_err(|e| {
+            ClientError::validation("io_error", format!("failed reading '{path}': {e}"))
+        })
     }
 }
 

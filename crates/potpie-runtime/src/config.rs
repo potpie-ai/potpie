@@ -128,7 +128,7 @@ pub struct SettingSpec {
     pub pot_scoped: bool,
 }
 
-pub const SETTINGS: [SettingSpec; 17] = [
+pub const SETTINGS: [SettingSpec; 18] = [
     SettingSpec {
         key: "profile",
         description: "Runtime profile written by setup.",
@@ -156,9 +156,17 @@ pub const SETTINGS: [SettingSpec; 17] = [
     SettingSpec {
         key: "embedder",
         description: "Embedding mode: auto, local, onnx, or none.",
-        default_value: Some("local"),
+        default_value: Some("auto"),
         env_var: Some("CONTEXT_ENGINE_EMBEDDER"),
         choices: &["auto", "local", "onnx", "none"],
+        pot_scoped: false,
+    },
+    SettingSpec {
+        key: "storage.memory_budget_mb",
+        description: "Optional RAM cap in MiB for vector scans (streams 4 MiB chunks via pread above this).",
+        default_value: None,
+        env_var: Some("CONTEXT_ENGINE_MEMORY_BUDGET_MB"),
+        choices: &[],
         pot_scoped: false,
     },
     SettingSpec {

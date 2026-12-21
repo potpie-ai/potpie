@@ -9,6 +9,10 @@ license.workspace = true
 name = "potpie-daemon"
 path = "src/main.rs"
 
+[features]
+default = []
+onnx-runtime = ["potpie-runtime/onnx-runtime", "potpie-embed-onnx/onnx-runtime"]
+
 [dependencies]
 axum.workspace = true
 clap.workspace = true
@@ -17,6 +21,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 potpie-core = { path = "../potpie-core" }
+potpie-embed-onnx = { path = "../potpie-embed-onnx" }
 potpie-runtime = { path = "../potpie-runtime" }
 potpie-store-api = { path = "../potpie-store-api" }
 potpie-store-lmdb = { path = "../potpie-store-lmdb" }

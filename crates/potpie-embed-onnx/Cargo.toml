@@ -1,0 +1,24 @@
+[package]
+name = "potpie-embed-onnx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Enable native Rust ONNX Runtime inference via `ort` (dynamically loading
+# libonnxruntime) + pure-Rust `tokenizers` (WordPiece / BERT).
+onnx-runtime = ["dep:ort", "dep:tokenizers"]
+
+[dependencies]
+potpie-store-api = { path = "../potpie-store-api" }
+potpie-store-memory = { path = "../potpie-store-memory" }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-20"], optional = true }
+tokenizers = { version = "1.0.0", default-features = false, features = ["wordpiece", "normalizers", "serialize", "convert", "unicode-scripts", "regex"], optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

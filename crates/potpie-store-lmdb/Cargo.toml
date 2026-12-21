@@ -7,9 +7,11 @@ license.workspace = true
 
 [dependencies]
 heed = "0.22"
+memmap2 = "0.9"
 potpie-core = { path = "../potpie-core" }
 potpie-store-api = { path = "../potpie-store-api" }
 roaring.workspace = true
+rusqlite = { version = "0.34", features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
 

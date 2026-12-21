@@ -187,6 +187,125 @@ class ContextEngine:
     def reset(self) -> Outcome[dict[str, Any]]:
         return self.call("reset_context")
 
+    # --- Inbox convenience methods (7 ops) ---
+
+    def inbox_add(
+        self,
+        summary: str,
+        *,
+        details: str | None = None,
+        evidence: list[str] | None = None,
+        source_refs: list[str] | None = None,
+        suspected_subgraphs: list[str] | None = None,
+        item_id: str | None = None,
+    ) -> Outcome[dict[str, Any]]:
+        payload: dict[str, Any] = {"summary": summary}
+        if details is not None:
+            payload["details"] = details
+        if evidence is not None:
+            payload["evidence"] = list(evidence)
+        if source_refs is not None:
+            payload["source_refs"] = list(source_refs)
+        if suspected_subgraphs is not None:
+            payload["suspected_subgraphs"] = list(suspected_subgraphs)
+        if item_id is not None:
+            payload["item_id"] = item_id
+        return self.call("inbox_add", payload)
+
+    def inbox_list(
+        self, *, status: str | None = None, limit: int = 50
+    ) -> Outcome[dict[str, Any]]:
+        return self.call("inbox_list", {"status": status, "limit": limit})
+
+    def inbox_show(self, item_id: str) -> Outcome[dict[str, Any]]:
+        return self.call("inbox_show", {"item_id": item_id})
+
+    def inbox_claim(
+        self, item_id: str, *, actor: str | None = None, lease_secs: int = 300
+    ) -> Outcome[dict[str, Any]]:
+        return self.call(
+            "inbox_claim",
+            {"item_id": item_id, "actor": actor, "lease_secs": lease_secs},
+        )
+
+    def inbox_mark_applied(
+        self,
+        item_id: str,
+        *,
+        actor: str | None = None,
+        plan_id: str | None = None,
+        mutation_id: str | None = None,
+    ) -> Outcome[dict[str, Any]]:
+        return self.call(
+            "inbox_mark_applied",
+            {
+                "item_id": item_id,
+                "actor": actor,
+                "plan_id": plan_id,
+                "mutation_id": mutation_id,
+            },
+        )
+
+    def inbox_mark_rejected(
+        self, item_id: str, *, reason: str, actor: str | None = None
+    ) -> Outcome[dict[str, Any]]:
+        return self.call(
+            "inbox_mark_rejected",
+            {"item_id": item_id, "reason": reason, "actor": actor},
+        )
+
+    def inbox_close(
+        self, item_id: str, *, actor: str | None = None
+    ) -> Outcome[dict[str, Any]]:
+        return self.call("inbox_close", {"item_id": item_id, "actor": actor})
+
+    # --- Resource & hybrid FTS5+SQ8 index convenience methods (8 ops) ---
+
+    def resource_import(
+        self,
+        slug: str,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+        chunks: list[dict[str, Any]] | None = None,
+        source_kind: str = "markdown",
+        source_ref: str | None = None,
+    ) -> Outcome[dict[str, Any]]:
+        payload: dict[str, Any] = {
+            "slug": slug,
+            "source_kind": source_kind,
+        }
+        if title is not None:
+            payload["title"] = title
+        if body is not None:
+            payload["body"] = body
+        if chunks is not None:
+            payload["chunks"] = chunks
+        if source_ref is not None:
+            payload["source_ref"] = source_ref
+        return self.call("resource_import", payload)
+
+    def resource_get(self, slug: str) -> Outcome[dict[str, Any]]:
+        return self.call("resource_get", {"slug": slug})
+
+    def resource_list(self) -> Outcome[dict[str, Any]]:
+        return self.call("resource_list")
+
+    def resource_rm(self, slug: str) -> Outcome[dict[str, Any]]:
+        return self.call("resource_rm", {"slug": slug})
+
+    def resource_status(self) -> Outcome[dict[str, Any]]:
+        return self.call("resource_status")
+
+    def resource_index_status(self) -> Outcome[dict[str, Any]]:
+        return self.call("resource_index_status")
+
+    def resource_index_build(self) -> Outcome[dict[str, Any]]:
+        return self.call("resource_index_build")
+
+    def resource_index_rebuild(self) -> Outcome[dict[str, Any]]:
+        return self.call("resource_index_rebuild")
+
     # --- Persistent pot catalog helpers ---
 
     def create_pot(self, name: str, *, set_active: bool = True) -> dict[str, Any]:
@@ -240,6 +359,8 @@ def create_engine(
     backend: str = "lmdb",
     durability: str = "strict",
     max_open_pots: int = 64,
+    memory_budget_mb: int | None = None,
+    embedder: str | None = None,
     actor_id: str = "python",
 ) -> ContextEngine:
     """Create a Rust-backed ``ContextEngine`` (``backend='lmdb'`` or ``'memory'``)."""
@@ -248,7 +369,9 @@ def create_engine(
     elif backend == "lmdb":
         if home_dir is None:
             raise ValueError("home_dir is required when backend='lmdb'")
-        native = _native.NativeEngine.open(str(home_dir), durability, max_open_pots)
+        native = _native.NativeEngine.open(
+            str(home_dir), durability, max_open_pots, memory_budget_mb, embedder
+        )
     else:
         raise ValueError(f"unsupported backend {backend!r}; expected 'lmdb' or 'memory'")
     return ContextEngine(native, pot_id=pot_id, actor_id=actor_id)

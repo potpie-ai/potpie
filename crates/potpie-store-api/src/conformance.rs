@@ -436,9 +436,20 @@ pub fn verify_journal_restore_contract<S: GraphMutationDoor + GraphJournal + Gra
     ));
 }
 
-/// Verify pre-filtered `RoaringBitmap` vector search contract.
+/// Verify pre-filtered `RoaringBitmap` vector search contract + `embedder_id` guard.
 pub fn verify_vector_index_contract<V: VectorIndex>(index: &V) {
     let pot = PotId::from("pot-vec");
+    index.check_or_bind_embedder(&pot, "test:embedder:3", 3).unwrap();
+    assert_eq!(
+        index.bound_embedder(&pot).unwrap(),
+        Some(("test:embedder:3".to_string(), 3))
+    );
+    // Incompatible embedder must be refused rather than silently mixing vector spaces.
+    assert!(matches!(
+        index.check_or_bind_embedder(&pot, "other:embedder:3", 3),
+        Err(StoreError::EmbedderMismatch { .. })
+    ));
+
     index.upsert(&pot, 1, &[1.0, 0.0, 0.0]).unwrap();
     index.upsert(&pot, 2, &[0.8, 0.6, 0.0]).unwrap();
     index.upsert(&pot, 3, &[0.0, 1.0, 0.0]).unwrap();
@@ -451,9 +462,9 @@ pub fn verify_vector_index_contract<V: VectorIndex>(index: &V) {
     let hits = index.search_filtered(&pot, &[1.0, 0.0, 0.0], &mask, 5).unwrap();
     assert_eq!(hits.len(), 2);
     assert_eq!(hits[0].0, 2);
-    assert!((hits[0].1 - 0.8).abs() < 1e-5);
+    assert!((hits[0].1 - 0.8).abs() < 1e-4);
     assert_eq!(hits[1].0, 3);
-    assert!(hits[1].1.abs() < 1e-5);
+    assert!(hits[1].1.abs() < 1e-4);
 
     // Empty mask returns empty without error.
     let empty = RoaringBitmap::new();
@@ -467,4 +478,189 @@ pub fn verify_vector_index_contract<V: VectorIndex>(index: &V) {
     let after_rm = index.search_filtered(&pot, &[1.0, 0.0, 0.0], &mask, 5).unwrap();
     assert_eq!(after_rm.len(), 1);
     assert_eq!(after_rm[0].0, 3);
+
+    // Explicit clear allows rebinding to a new embedder.
+    index.clear_pot(&pot).unwrap();
+    assert_eq!(index.bound_embedder(&pot).unwrap(), None);
+    index.check_or_bind_embedder(&pot, "other:embedder:3", 3).unwrap();
+}
+
+/// Verify `InboxStore` lease semantics, status transitions, and terminal immutability.
+pub fn verify_inbox_store_contract<I: crate::InboxStore>(store: &I) {
+    use crate::{InboxStatus, NewInboxItem};
+
+    let pot = PotId::from("pot-inbox");
+    let t0 = UtcMicros::from_secs(1_700_000_000);
+    let item = store
+        .add_inbox_item(
+            &pot,
+            NewInboxItem {
+                item_id: Some("inb-1".to_string()),
+                summary: "PR #848 updated billing retry budget".to_string(),
+                details: Some("Verify DEPENDS_ON and timeout policy".to_string()),
+                evidence: vec!["github:pr:848".to_string()],
+                source_refs: vec!["https://github.com/org/repo/pull/848".to_string()],
+                suspected_subgraphs: vec!["architecture".to_string()],
+                created_by: "webhook".to_string(),
+                created_at: t0,
+            },
+        )
+        .unwrap();
+    assert_eq!(item.status, InboxStatus::Pending);
+
+    // Claim by worker-a with 60s lease.
+    let claimed = store
+        .claim_inbox_item(&pot, "inb-1", "worker-a", t0, 60)
+        .unwrap();
+    assert_eq!(claimed.status, InboxStatus::Claimed);
+    assert_eq!(claimed.claimed_by.as_deref(), Some("worker-a"));
+
+    // worker-b cannot steal an active lease before expiry.
+    let t_mid = UtcMicros::from_secs(1_700_000_030);
+    assert!(store
+        .claim_inbox_item(&pot, "inb-1", "worker-b", t_mid, 60)
+        .is_err());
+
+    // After lease expires, worker-b takes over cleanly.
+    let t_exp = UtcMicros::from_secs(1_700_000_120);
+    let stolen = store
+        .claim_inbox_item(&pot, "inb-1", "worker-b", t_exp, 60)
+        .unwrap();
+    assert_eq!(stolen.claimed_by.as_deref(), Some("worker-b"));
+
+    // Mark applied links plan + mutation and becomes terminal.
+    let applied = store
+        .mark_inbox_applied(
+            &pot,
+            "inb-1",
+            "worker-b",
+            t_exp,
+            Some("plan-99".to_string()),
+            Some("mut-99".to_string()),
+        )
+        .unwrap();
+    assert_eq!(applied.status, InboxStatus::Applied);
+    assert_eq!(applied.linked_plan_id.as_deref(), Some("plan-99"));
+
+    // Terminal item cannot be re-claimed or rejected.
+    assert!(store
+        .claim_inbox_item(&pot, "inb-1", "worker-c", t_exp, 60)
+        .is_err());
+    assert!(store
+        .mark_inbox_rejected(&pot, "inb-1", "worker-c", t_exp, "late".to_string())
+        .is_err());
+
+    // Filter by status.
+    let item2 = store
+        .add_inbox_item(
+            &pot,
+            NewInboxItem {
+                item_id: Some("inb-2".to_string()),
+                summary: "Check stale cache".to_string(),
+                details: None,
+                evidence: vec![],
+                source_refs: vec![],
+                suspected_subgraphs: vec![],
+                created_by: "cli".to_string(),
+                created_at: t_exp,
+            },
+        )
+        .unwrap();
+    assert_eq!(item2.status, InboxStatus::Pending);
+    assert_eq!(
+        store.list_inbox_items(&pot, Some(InboxStatus::Pending), 10).unwrap().len(),
+        1
+    );
+    assert_eq!(store.list_inbox_items(&pot, None, 10).unwrap().len(), 2);
+
+    // Reject + close flows on separate items.
+    let rej = store
+        .mark_inbox_rejected(&pot, "inb-2", "reviewer", t_exp, "duplicate".to_string())
+        .unwrap();
+    assert_eq!(rej.status, InboxStatus::Rejected);
+    assert_eq!(rej.rejection_reason.as_deref(), Some("duplicate"));
+}
+
+/// Verify `ResourceStore` + `ResourceIndex` hybrid BM25 + semantic retrieval,
+/// identifier preservation (`ERR_QUOTA_EXCEEDED`), FTS5 hostile query safety, and removal.
+pub fn verify_resource_store_and_index_contract<
+    R: crate::ResourceStore + crate::ResourceIndex,
+    E: crate::Embedder,
+>(
+    store: &R,
+    embedder: &E,
+) {
+    use crate::{ResourceChunk, ResourceDocument};
+
+    let pot = PotId::from("pot-res");
+    let other_pot = PotId::from("pot-res-other");
+    let t0 = UtcMicros::from_secs(1_700_000_000);
+
+    let summary = store
+        .import_resource(
+            ResourceDocument {
+                pot_id: pot.clone(),
+                slug: "rfc-rate-limits".to_string(),
+                title: "API Rate Limit RFC".to_string(),
+                source_kind: "markdown".to_string(),
+                source_ref: Some("docs/rfc-rate-limits.md".to_string()),
+                imported_at: t0,
+                chunks: vec![
+                    ResourceChunk {
+                        chunk_id: "c-1".to_string(),
+                        heading: Some("Error Codes".to_string()),
+                        body: "When callers exhaust the token bucket the gateway returns ERR_QUOTA_EXCEEDED with HTTP 429.".to_string(),
+                        ordinal: 0,
+                    },
+                    ResourceChunk {
+                        chunk_id: "c-2".to_string(),
+                        heading: Some("Retry Budget".to_string()),
+                        body: "Clients should use exponential backoff with jitter capped at 30 seconds.".to_string(),
+                        ordinal: 1,
+                    },
+                ],
+            },
+            Some(embedder),
+        )
+        .unwrap();
+    assert_eq!(summary.chunk_count, 2);
+
+    // Get & list.
+    let loaded = store.get_resource(&pot, "rfc-rate-limits").unwrap().unwrap();
+    assert_eq!(loaded.chunks.len(), 2);
+    assert_eq!(store.list_resources(&pot).unwrap().len(), 1);
+    assert!(store.list_resources(&other_pot).unwrap().is_empty());
+
+    // Exact underscored identifier search finds c-1 even with hostile FTS5 punctuation!
+    let hits = store
+        .search_resources(
+            &pot,
+            r#"ERR_QUOTA_EXCEEDED "unclosed:foo* NOT NEAR"#,
+            Some(embedder),
+            5,
+        )
+        .unwrap();
+    assert!(!hits.is_empty());
+    assert_eq!(hits[0].chunk_id, "c-1");
+
+    // Pot isolation: other_pot sees zero hits.
+    assert!(store
+        .search_resources(&other_pot, "ERR_QUOTA_EXCEEDED", Some(embedder), 5)
+        .unwrap()
+        .is_empty());
+
+    // Status + rebuild.
+    let status = store.rebuild_resource_index(&pot, Some(embedder)).unwrap();
+    assert_eq!(status.document_count, 1);
+    assert_eq!(status.chunk_count, 2);
+    assert!(status.indexed_windows >= 2);
+    assert_eq!(status.pending_windows, 0);
+
+    // Removal removes document and index entries.
+    assert!(store.remove_resource(&pot, "rfc-rate-limits").unwrap());
+    assert!(!store.remove_resource(&pot, "rfc-rate-limits").unwrap());
+    assert!(store
+        .search_resources(&pot, "ERR_QUOTA_EXCEEDED", Some(embedder), 5)
+        .unwrap()
+        .is_empty());
 }

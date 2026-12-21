@@ -1088,4 +1088,199 @@ mod tests {
         let json = resp.json_value().unwrap();
         assert_eq!(json["outcome"]["error"]["code"], "request_fields_unsupported");
     }
+
+    #[tokio::test]
+    async fn full_inbox_and_resource_lifecycle_over_lmdb_and_sqlite_fts5() {
+        use potpie_embed_onnx::{ConfigurableEmbedder, EmbedderMode};
+        use potpie_store_api::LocalStoreOptions;
+        use potpie_store_lmdb::{LmdbStore, Sq8VectorIndex, SqliteResourceStore};
+
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        let catalog = LocalPotCatalog::new(home);
+        catalog.create("default", true).unwrap();
+
+        let opts = LocalStoreOptions::default();
+        let lmdb = Arc::new(LmdbStore::open(home.join("graphs"), opts).unwrap());
+        let vectors = Arc::new(Sq8VectorIndex::open(home.join("vectors"), opts).unwrap());
+        let resources =
+            Arc::new(SqliteResourceStore::open(home.join("resources"), opts).unwrap());
+        let embedder = ConfigurableEmbedder::resolve(EmbedderMode::Local, None, None)
+            .unwrap()
+            .map(Arc::new);
+
+        let runtime = Arc::new(
+            EngineRuntime::with_optional_embedder(
+                Arc::clone(&lmdb),
+                Arc::clone(&lmdb),
+                vectors,
+                embedder,
+                "lmdb",
+            )
+            .with_inbox(lmdb)
+            .with_resources(resources),
+        );
+        let token = "tok-full-ops".to_string();
+        let ep = OperationEndpoint::new(
+            runtime,
+            LocalPotCatalog::new(home),
+            Arc::new(OperationCoordinator::new(LifecycleState::Ready)),
+            HostIdentity {
+                host_id: "inst-full".to_string(),
+                pid: std::process::id(),
+                version: Some("0.1.0".to_string()),
+                build: None,
+                backend_profile: "lmdb".to_string(),
+                ui_url: "http://127.0.0.1:0/ui".to_string(),
+            },
+            &token,
+            CompatibilityPolicy::per_boot("inst-full"),
+            Arc::new(ShutdownSignal::new()),
+        );
+        let headers = auth_headers(&token);
+        let hs = ep
+            .handle(
+                &serde_json::to_vec(&serde_json::json!({
+                    "protocol_version": PROTOCOL_VERSION,
+                    "request_id": "hs-full",
+                    "operation": "daemon.handshake",
+                    "payload": {
+                        "client_protocol_min": PROTOCOL_VERSION,
+                        "client_protocol_max": PROTOCOL_VERSION,
+                        "client_operation_catalog_fingerprint": operation_catalog_fingerprint()
+                    }
+                }))
+                .unwrap(),
+                &headers,
+            )
+            .await;
+        let ticket = hs.json_value().unwrap()["outcome"]["value"]["compatibility_ticket"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let call = |req_id: &str, op: &str, payload: serde_json::Value| {
+            let op_name = op.to_string();
+            let body = serde_json::to_vec(&serde_json::json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "request_id": req_id,
+                "operation": op,
+                "selector": { "kind": "active", "value": "" },
+                "payload": payload,
+                "compatibility_ticket": ticket
+            }))
+            .unwrap();
+            let ep_ref = &ep;
+            let hdrs = &headers;
+            async move {
+                let r = ep_ref.handle(&body, hdrs).await;
+                assert_eq!(r.status, 200, "{op_name} failed: {}", String::from_utf8_lossy(&r.body));
+                r.json_value().unwrap()["outcome"]["value"].clone()
+            }
+        };
+
+        // 1. All 7 inbox ops
+        let added = call(
+            "inb-1",
+            "inbox_add",
+            serde_json::json!({ "summary": "Gateway timeout bumped to 30s", "evidence": ["pr-42"] }),
+        )
+        .await;
+        let item_id = added["item_id"].as_str().unwrap().to_string();
+        assert_eq!(added["status"], "pending");
+
+        let listed = call("inb-2", "inbox_list", serde_json::json!({ "status": "pending" })).await;
+        assert_eq!(listed["count"], 1);
+
+        let shown = call("inb-3", "inbox_show", serde_json::json!({ "item_id": item_id })).await;
+        assert_eq!(shown["summary"], "Gateway timeout bumped to 30s");
+
+        let claimed = call(
+            "inb-4",
+            "inbox_claim",
+            serde_json::json!({ "item_id": item_id, "actor": "agent-1", "lease_secs": 120 }),
+        )
+        .await;
+        assert_eq!(claimed["status"], "claimed");
+
+        let applied = call(
+            "inb-5",
+            "inbox_mark_applied",
+            serde_json::json!({ "item_id": item_id, "plan_id": "plan-1" }),
+        )
+        .await;
+        assert_eq!(applied["status"], "applied");
+
+        let item2 = call(
+            "inb-6",
+            "inbox_add",
+            serde_json::json!({ "summary": "Duplicate finding" }),
+        )
+        .await;
+        let rej = call(
+            "inb-7",
+            "inbox_mark_rejected",
+            serde_json::json!({ "item_id": item2["item_id"], "reason": "already tracked" }),
+        )
+        .await;
+        assert_eq!(rej["status"], "rejected");
+
+        let item3 = call(
+            "inb-8",
+            "inbox_add",
+            serde_json::json!({ "summary": "Obsolete note" }),
+        )
+        .await;
+        let closed = call(
+            "inb-9",
+            "inbox_close",
+            serde_json::json!({ "item_id": item3["item_id"] }),
+        )
+        .await;
+        assert_eq!(closed["status"], "closed");
+
+        // 2. All 8 resource ops + hybrid search
+        let imp = call(
+            "res-1",
+            "resource_import",
+            serde_json::json!({
+                "slug": "auth-rfc",
+                "title": "Auth Gateway RFC",
+                "body": "# Tokens\nExpired JWTs return ERR_TOKEN_EXPIRED with HTTP 401.\n# Rotation\nRotate keys every 30 days."
+            }),
+        )
+        .await;
+        assert_eq!(imp["chunk_count"], 2);
+
+        let got = call("res-2", "resource_get", serde_json::json!({ "slug": "auth-rfc" })).await;
+        assert_eq!(got["chunks"].as_array().unwrap().len(), 2);
+
+        let rlist = call("res-3", "resource_list", serde_json::json!({})).await;
+        assert_eq!(rlist["count"], 1);
+
+        let rstatus = call("res-4", "resource_status", serde_json::json!({})).await;
+        assert_eq!(rstatus["index"]["indexed_windows"], 2);
+
+        let ridx_status = call("res-5", "resource_index_status", serde_json::json!({})).await;
+        assert_eq!(ridx_status["backend"], "sqlite-wal-fts5+sq8");
+
+        let ridx_build = call("res-6", "resource_index_build", serde_json::json!({})).await;
+        assert_eq!(ridx_build["pending_windows"], 0);
+
+        let ridx_rebuild = call("res-7", "resource_index_rebuild", serde_json::json!({})).await;
+        assert_eq!(ridx_rebuild["indexed_windows"], 2);
+
+        // Hybrid search returns resource hits alongside graph claims!
+        let search = call(
+            "res-search",
+            "search",
+            serde_json::json!({ "query": "ERR_TOKEN_EXPIRED" }),
+        )
+        .await;
+        assert_eq!(search["coverage"], "complete");
+        assert_eq!(search["resource_results"][0]["doc_slug"], "auth-rfc");
+
+        let rm = call("res-8", "resource_rm", serde_json::json!({ "slug": "auth-rfc" })).await;
+        assert_eq!(rm["removed"], true);
+    }
 }
