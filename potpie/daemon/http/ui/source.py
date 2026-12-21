@@ -120,16 +120,18 @@ class LocalExplorerSource:
     async def pot_counts(self, pots: list[Any]) -> dict[str, dict[str, Any]]:
         counts: dict[str, dict[str, Any]] = {}
         for pot in pots:
-            try:
-                status = await self.data_plane_status(pot.pot_id)
-            except Exception:  # noqa: BLE001 - a pot without counts still lists
-                status = None
-            counts[pot.pot_id] = {
+            entry: dict[str, Any] = {
                 "source_count": await asyncio.to_thread(
                     _source_count, self._pots, pot.pot_id
                 ),
-                "counts": _counts(status),
             }
+            try:
+                status = await self.data_plane_status(pot.pot_id)
+            except Exception:  # noqa: BLE001 - a pot without counts still lists
+                pass
+            else:
+                entry["counts"] = _counts(status)
+            counts[pot.pot_id] = entry
         return counts
 
     async def _typed_read(

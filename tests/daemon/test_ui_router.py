@@ -182,6 +182,43 @@ def test_pots_api_includes_counts_for_selector() -> None:
     assert body["pots"][1]["counts"] == {"claims": 82, "entities": 46}
 
 
+def test_pots_api_omits_counts_a_pot_could_not_read() -> None:
+    class Pot:
+        def __init__(self, pot_id, name, active=False):
+            self.pot_id = pot_id
+            self.name = name
+            self.active = active
+
+    class Pots:
+        def list_pots(self):
+            return [Pot("p1", "empty", True), Pot("p2", "broken")]
+
+        def active_pot(self):
+            return None
+
+        def list_sources(self, *, pot_id):
+            return []
+
+    class Status:
+        def __init__(self, counts):
+            self.counts = counts
+
+    class Graph:
+        def data_plane_status(self, pot_id):
+            if pot_id == "p2":
+                raise RuntimeError("status unavailable")
+            return Status({"claims": 0})
+
+    client = _client(pots=Pots(), graph=Graph(), backend=object())
+
+    body = client.get("/ui/api/pots").json()
+
+    empty, broken = body["pots"]
+    assert empty["counts"] == {"claims": 0}
+    assert "counts" not in broken
+    assert body["counts_complete"] is False
+
+
 def test_ui_session_beacon_records_usage_without_sensitive_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
