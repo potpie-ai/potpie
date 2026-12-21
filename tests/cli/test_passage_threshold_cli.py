@@ -193,3 +193,39 @@ def test_search_also_exposes_reader_warnings(passage_service):
     )
     assert "Weak passage matches" in query.envelope_human(envelope)
     assert envelope.to_dict()["metadata"]["readers"]["resources"]["warnings"]
+
+
+def test_stale_passage_warning_names_a_managed_pot_with_its_origin(monkeypatch):
+    """A search on ``--host managed`` with a local default suggests a command
+    that still reaches the managed pot when copied into a new invocation."""
+    import json as _json
+
+    from potpie.cli import query_presenter
+    from potpie.config import host_registry
+    from potpie_context_engine.core.agent_envelope import AgentEnvelope
+
+    monkeypatch.setattr(host_registry, "current_origin", lambda: "managed")
+    monkeypatch.setattr(host_registry, "persisted_origin", lambda: "local")
+    env = AgentEnvelope(
+        pot_id="pot-1",
+        intent="docs",
+        items=(),
+        coverage=(),
+        metadata={
+            "readers": {
+                "resources": {
+                    "stale_hits_dropped": 1,
+                    "warnings": ["Skipped 1 indexed passage(s)."],
+                }
+            }
+        },
+    )
+
+    shown = query_presenter.with_resource_rebuild_hint(env)
+
+    for output in (
+        query_presenter.envelope_human(shown),
+        _json.dumps(shown.to_dict()),
+    ):
+        assert "rebuild --confirm --pot managed:pot-1" in output
+        assert "--pot pot-1" not in output

@@ -32,6 +32,7 @@ sequences.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
@@ -120,6 +121,11 @@ SIMILARITY_BLEND = 0.75
 #: absolute ``--query-threshold`` on passages is refused rather than applied.
 #: Re-measure before adding a model; never add one by analogy.
 CALIBRATED_EMBEDDING_MODELS: frozenset[str] = frozenset({"all-minilm-l6-v2"})
+
+
+def indexed_text_digest(text: str) -> str:
+    """A digest of chunk text as indexed, for comparing it with the store's."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def embedding_model_is_calibrated(model_name: str | None) -> bool:
@@ -288,6 +294,20 @@ class ChunkHit:
     ``None`` when no arm measured it (a semantic-only hit, or an index with no
     lexical arm), which readers must treat as "unknown", never as zero."""
 
+    fingerprint: str | None = None
+    """The document content fingerprint indexed with this chunk's text.
+
+    Read in the same snapshot as the hit, so a reader can compare it with the
+    store even when a rebuild replaces the document after the search. ``None``
+    when the index does not record one."""
+
+    text_digest: str | None = None
+    """:func:`indexed_text_digest` of this chunk's indexed text, read with the hit.
+
+    Lets a reader check the hit against the store's chunk when either side
+    has no fingerprint, as for a version indexed or stored before they
+    existed. ``None`` when the index does not provide it."""
+
 
 @dataclass(frozen=True, slots=True)
 class IndexSearchResult:
@@ -387,6 +407,11 @@ class ResourceIndexStatus:
     replica: str | None = None
     shared_store: bool = False
     detail: str | None = None
+    stale_documents: int = 0
+    """Indexed documents the store has deleted or replaced since indexing.
+
+    Search skips their hits, and a rebuild clears them. Counted only for a
+    status scoped to one pot."""
 
 
 # --- Port -------------------------------------------------------------------

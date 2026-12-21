@@ -59,6 +59,7 @@ from potpie.cli.query_presenter import (
     profile_human,
     record_human,
     record_payload,
+    with_resource_rebuild_hint,
 )
 from potpie.cli.telemetry.query_events import (
     capture_context_result as _capture_context_result,
@@ -250,7 +251,7 @@ def run_resolve(
                     )
                 )
             )
-            env = bound_agent_envelope(env)
+            env = with_resource_rebuild_hint(bound_agent_envelope(env))
         _capture_context_result(
             command="resolve",
             item_count=len(env.items),
@@ -331,7 +332,7 @@ def run_search(
                         next_action="Use a host with search profiling support, or omit the profiling options.",
                     )
                 env = replace(env, metadata=metadata)
-            env = bound_agent_envelope(env)
+            env = with_resource_rebuild_hint(bound_agent_envelope(env))
         _capture_context_result(
             command="search",
             item_count=len(env.items),
