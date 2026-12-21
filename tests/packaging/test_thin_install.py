@@ -1,11 +1,11 @@
 """The base ``potpie`` install is the local product without the ML stack.
 
 A bare ``pip install potpie`` gets the CLI, the daemon and the local FalkorDB
-backend. Embeddings (sentence-transformers, and through it torch), ingestion
+backend. Embeddings (fastembed, and through it ONNX Runtime), ingestion
 clients, telemetry and the CLI logo are extras. Every CI job and the dev venv
 install all extras, so a regression in the base set is invisible everywhere
-else until it reaches a user's first run, or trips an installer that refuses
-torch. These tests read the declared metadata and the lockfile, which is what
+else until it reaches a user's first run. PyTorch is reachable from no install:
+the CPU embeddings extra once pulled 3 GB of CUDA wheels on Linux. These tests read the declared metadata and the lockfile, which is what
 an installer resolves from.
 """
 
@@ -34,6 +34,7 @@ EXPECTED_EXTRAS = {
     "local",
     "auth",
     "embeddings",
+    "embeddings-gpu",
     "ingest",
     "telemetry",
     "ui",
@@ -48,8 +49,11 @@ LEAN_INSTALLS = [
     ("local", "auth", "telemetry"),
 ]
 
-#: Never reachable from a lean install. `nvidia-*` CUDA wheels come with torch.
-ML_STACK = {"torch", "sentence-transformers", "transformers", "triton"}
+#: Never reachable from a lean install.
+ML_STACK = {"fastembed", "onnxruntime", "onnxruntime-gpu"}
+
+#: Never reachable from any install but `embeddings-gpu`, and torch from none.
+CUDA_STACK = {"torch", "sentence-transformers", "transformers", "triton"}
 
 #: The embedded FalkorDBLite store and the pins that exist only for it.
 EMBEDDED_STORE = {"falkordblite", "redis", "hiredis"}
@@ -110,17 +114,29 @@ def test_lean_installs_resolve_no_ml_stack(extras: tuple[str, ...]) -> None:
     assert {"potpie-context-engine", "falkordb", "fastapi", "uvicorn"} <= closure
 
 
-def test_the_embeddings_extra_is_where_the_ml_stack_lives() -> None:
-    """Guards the walker above: it must be able to find torch at all."""
-    closure = _resolved_closure(("embeddings",))
+@pytest.mark.parametrize("extras", [("embeddings",), ("all",)], ids=",".join)
+def test_cpu_installs_reach_onnx_but_no_cuda(extras: tuple[str, ...]) -> None:
+    """Also guards the walker above: it must be able to find the ML stack."""
+    closure = _resolved_closure(extras)
 
-    assert {"sentence-transformers", "torch"} <= closure
+    assert {"fastembed", "onnxruntime"} <= closure
+    assert closure & CUDA_STACK == set()
+    assert "onnxruntime-gpu" not in closure
+    assert not any(name.startswith(("nvidia-", "cuda-")) for name in closure)
+
+
+def test_the_gpu_extra_brings_cuda_without_torch() -> None:
+    closure = _resolved_closure(("embeddings-gpu",))
+
+    assert {"fastembed-gpu", "onnxruntime-gpu"} <= closure
+    assert any(name.startswith("nvidia-") for name in closure)
+    assert closure & CUDA_STACK == set()
 
 
 def test_all_restores_every_engine_adapter() -> None:
     closure = _resolved_closure(("all",))
 
-    for package in ("sentence-transformers", "neo4j", "pygithub", "sentry-sdk"):
+    for package in ("fastembed", "psycopg", "pygithub", "sentry-sdk"):
         assert package in closure, package
 
 
@@ -138,7 +154,8 @@ def test_named_extras_exist_and_all_covers_them() -> None:
         if canonicalize_name(req.name) == "potpie"
     ]
     assert len(umbrella) == 1
-    assert set(umbrella[0].extras) == EXPECTED_EXTRAS - {"all"}
+    # embeddings-gpu conflicts with embeddings, so `all` takes the CPU one.
+    assert set(umbrella[0].extras) == EXPECTED_EXTRAS - {"all", "embeddings-gpu"}
 
 
 def test_engine_pin_is_the_single_unconditional_exact_pin() -> None:
@@ -156,7 +173,7 @@ def test_engine_pin_is_the_single_unconditional_exact_pin() -> None:
     assert pin.marker is None
     assert str(pin.specifier) == f"=={engine_version}"
     assert {"http", "local"} <= set(pin.extras)
-    assert not {"all", "embeddings"} & set(pin.extras)
+    assert not {"all", "embeddings", "embeddings-gpu"} & set(pin.extras)
 
 
 def test_base_declares_no_heavy_or_optional_package() -> None:
@@ -165,7 +182,7 @@ def test_base_declares_no_heavy_or_optional_package() -> None:
         for req in _requirements(_project(ROOT_PYPROJECT)["dependencies"])
     }
 
-    for absent in ("sentence-transformers", "torch", "keyring", "pillow", "sentry-sdk"):
+    for absent in ("fastembed", "torch", "keyring", "pillow", "sentry-sdk"):
         assert absent not in names, f"{absent} is a base dependency again"
 
 
@@ -260,7 +277,7 @@ def test_other_platforms_get_the_embedded_store_from_the_base(
     installed = _declared_install((), sys_platform)
 
     assert EMBEDDED_STORE | {"falkordb"} <= installed
-    assert "sentence-transformers" not in installed
+    assert "fastembed" not in installed
 
 
 # --- the wheel ----------------------------------------------------------------

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import traceback
 from typing import Any
 
 import pytest
@@ -132,6 +133,31 @@ def test_no_check_refuses_an_address_it_could_never_use(home, monkeypatch, url) 
     assert json.loads(result.output)["code"] == "validation_error"
     assert hosts.managed_endpoint() is None
     assert not (home / "cli_hosts.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("url", "part"),
+    [
+        ("https://user:secret@your-host.example", "password"),
+        ("https://secret@your-host.example:8090/graph", "password"),
+        ("https://your-host.example/graph?token=secret", "query string"),
+        ("https://your-host.example/graph?", "query string"),
+        ("https://your-host.example#secret", "fragment"),
+        # Typos that fail an earlier check still hold the secret.
+        ("user:secret@your-host.example", "scheme"),
+        ("https://user:secret@[::1", "not a URL"),
+        ("https://user:secret@your-host.example\uff0fevil", "not a URL"),
+        ("https://user:secret/foo@your-host.example", "port"),
+        ("http://your-host.example/?token=secret", "query string"),
+    ],
+)
+def test_a_managed_url_carries_no_credentials_query_or_fragment(url, part) -> None:
+    """Potpie sends its own token, and its API path is appended to the URL."""
+    with pytest.raises(ValueError, match=part) as refused:
+        hosts.normalize_managed_url(url)
+    # A secret typed into the address is never printed back, not even in a
+    # traceback of the chained exceptions.
+    assert "secret" not in "".join(traceback.format_exception(refused.value))
 
 
 def test_a_successful_set_stores_the_pair_with_credential_permissions(
@@ -688,6 +714,42 @@ def test_an_unusable_environment_override_is_reported_not_counted_as_configured(
     assert "POTPIE_MANAGED_URL" in managed["problem"]
     assert "port" in managed["problem"]
     assert "POTPIE_MANAGED_URL" in _run("host", "list").output
+
+
+def test_a_password_in_an_unusable_managed_url_is_not_echoed(home, monkeypatch) -> None:
+    for url in (
+        "http://user:hunter2@svc.example/x",
+        "http://:hunter2@svc.example/x",
+        "https://user:hunter2@svc.example",
+        "http://user:hunter2/x@svc.example/x",
+        "http://user:hunter2@tailvalue@svc.example/x",
+        "http://user:hunter2@svc.example:80x/x",
+    ):
+        monkeypatch.setenv("POTPIE_MANAGED_URL", url)
+        monkeypatch.setenv("POTPIE_MANAGED_TOKEN", "")
+
+        problem = hosts.managed_endpoint_problem()
+
+        assert problem is not None
+        assert "hunter2" not in problem and "tailvalue" not in problem
+
+
+def test_a_hand_edited_stored_url_is_not_quoted_in_a_token_mismatch(
+    home, monkeypatch
+) -> None:
+    monkeypatch.setenv("POTPIE_MANAGED_URL", "https://other.example")
+    monkeypatch.delenv("POTPIE_MANAGED_TOKEN", raising=False)
+    for stored in (
+        "http://user:hunter2/x@svc.example/x",
+        "https://svc.example/?pwd=hunter2",
+        "https://svc.example/hunter2",
+    ):
+        hosts._write_state({"managed_url": stored, "managed_token": "t"})
+
+        problem = hosts.managed_endpoint_problem()
+
+        assert problem is not None and "stored token belongs to" in problem
+        assert "hunter2" not in problem
 
 
 def test_a_usable_environment_override_wins_over_the_file(

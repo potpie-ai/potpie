@@ -59,7 +59,7 @@ def _run(
         pot_id = resolve_pot_id(get_root_runtime(), pot)
         ctx.set_pot_id(pot_id)
         if destructive is None:
-            result = run_engine_operation(call(get_engine_client(pot)))
+            result = run_engine_operation(call(get_engine_client(pot_id)))
         else:
             # Destructive intent binds the exact context, so name it by id.
             confirmation = destructive(pot_id)

@@ -9,6 +9,7 @@ import re
 from potpie_context_engine.core.graph_journal import JournalError, journal_json
 
 from ._mutation_execution import _mutation_result_to_dict
+from .claim_text_tokens import TEXT_TOKENS, claim_text_tokens
 from .falkordb_receipts import pack_text
 
 _STATE = "PotpieRevision"
@@ -25,10 +26,12 @@ def publish_query(
     result=None,
     execution=None,
     journal=None,
+    text_tokens=False,
 ):
     """One command that writes the changed records, the next HEAD and receipt.
 
     ``journal`` is the receipt's journal JSON when the caller already has it.
+    ``text_tokens`` stores each written claim's exact-text tokens with it.
     """
     params = {
         "pot": state.pot_id,
@@ -64,6 +67,8 @@ def publish_query(
             )
         else:
             vector = props.pop("fact_embedding", None)
+            if text_tokens:
+                props[TEXT_TOKENS] = claim_text_tokens(props)
             row = {
                 "rid": record.record_id,
                 "src": record.fields["subject_record_id"],
@@ -97,6 +102,16 @@ def publish_query(
             + f"RETURN count(r) AS count{count} }}"
         )
         count += 1
+    if count:
+        # A claim whose endpoint record is gone matches nothing. Like the
+        # direct write's guard, a runtime error here rolls back every record,
+        # the revision bump and the receipt; a WHERE filter would keep them.
+        names = [f"count{i}" for i in range(count)]
+        written = " AND ".join(f"count{i}=size($records{i})" for i in range(count))
+        clauses.append(
+            f"CALL {{ WITH {', '.join(names)} RETURN 1/CASE WHEN {written} "
+            "THEN 1 ELSE 0 END AS record_count_guard }"
+        )
     next_state = state
     if receipt:
         clauses[0] += (

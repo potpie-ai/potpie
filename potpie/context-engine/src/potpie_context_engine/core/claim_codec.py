@@ -32,6 +32,8 @@ CONTRACT_EDGE_KEYS = frozenset(
         "environment",
         "evidence",
         "evidence_strength",
+        # Derived by the FalkorDB profile from the claim's other properties.
+        "exact_text_tokens",
         "expired_at",
         "fact",
         "fact_embedding",
@@ -102,7 +104,7 @@ def parse_dt(value: Any) -> datetime | None:
         # the same claims to several readers, and a mutation stamps one
         # instant on every claim it writes.
         return _parse_text(value)
-    # neo4j.time.DateTime -> native
+    # Driver temporal types -> native
     to_native = getattr(value, "to_native", None)
     if callable(to_native):
         try:
@@ -200,7 +202,7 @@ def stored_temporal_diagnostics(
         except ValueError as exc:
             diagnostics[name] = str(exc)
             continue
-        # Native Neo4j timestamps can contain nanoseconds; Python's datetime
+        # Driver timestamps can contain nanoseconds; Python's datetime
         # would silently truncate them. Readback cannot prove exact equality.
         nanosecond = getattr(value, "nanosecond", None)
         if isinstance(nanosecond, int) and nanosecond % 1000:

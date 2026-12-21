@@ -39,6 +39,7 @@ from potpie_context_engine.core.mutation_execution import MutationCapabilities
 from potpie_context_engine.core.ports.claim_query import (
     AllowedSources,
     ClaimQueryFilter,
+    takes_keyword,
 )
 from potpie_context_engine.core.ports.graph.backend import GraphBackend
 from potpie_context_engine.core.ports.graph.inbox_store import GraphInboxStorePort
@@ -276,18 +277,25 @@ class _ClaimQueryPortBridge:
                 out[key] = value
         return out
 
-    def entity_properties_many(self, *, pot_id, entity_keys):
+    def entity_properties_many(self, *, pot_id, entity_keys, include_retired=False):
         allowed = allowed_for_read(self._allowed, pot_id)
         # A port that hides in its query leaves hidden entities out itself.
         extra = {"allowed": allowed} if allowed is not None and self._in_query else {}
-        if callable(getattr(self._target, "entity_properties_many", None)) or callable(
-            getattr(self._target, "entity_properties_many_async", None)
-        ):
+        bulk = getattr(self._target, "entity_properties_many", None)
+        if not callable(bulk):
+            bulk = getattr(self._target, "entity_properties_many_async", None)
+        if callable(bulk):
+            retired = (
+                {"include_retired": True}
+                if include_retired and takes_keyword(bulk, "include_retired")
+                else {}
+            )
             found = self._bridge.call(
                 "entity_properties_many",
                 pot_id=pot_id,
                 entity_keys=entity_keys,
                 **extra,
+                **retired,
             )
         else:
             found = {
@@ -1100,6 +1108,7 @@ def build_graph_runtime(
     reconciliation_config: ReconciliationConfig | None = None,
     resource_index: ResourceIndexPort | None = None,
     resource_store: ResourceStorePort | None = None,
+    code_index: Any = None,
     commit_mirror: Any = None,
     preview_store: RollbackPreviewStorePort | None = None,
     commit_host: str = "local",
@@ -1122,7 +1131,8 @@ def build_graph_runtime(
       ``GraphObserver``; observer failures never hide results),
       ``reconciliation_config`` (read once from the environment when omitted),
       ``resource_index`` and ``resource_store`` (the document store behind the
-      ``resources`` include family), and the commit-history wiring:
+      ``resources`` include family), ``code_index`` (a ``CodeIndexPort``
+      behind the ``code`` family), and the commit-history wiring:
       ``commit_mirror`` (the rebuildable commit listing index),
       ``preview_store`` (a ``RollbackPreviewStorePort``), ``commit_host`` and
       ``commit_actor`` (the host label and a callable returning the acting
@@ -1155,6 +1165,7 @@ def build_graph_runtime(
         reconciliation_config=reconciliation_config,
         resource_index=resource_index,
         resource_store=resource_store,
+        code_index=code_index,
         commit_mirror=commit_mirror,
         preview_store=preview_store,
         commit_host=commit_host,
@@ -1174,6 +1185,7 @@ def build_graph_runtime_with_sources(
     reconciliation_config: ReconciliationConfig | None = None,
     resource_index: ResourceIndexPort | None = None,
     resource_store: ResourceStorePort | None = None,
+    code_index: Any = None,
     commit_mirror: Any = None,
     preview_store: RollbackPreviewStorePort | None = None,
     commit_host: str = "local",
@@ -1349,6 +1361,7 @@ def build_graph_runtime_with_sources(
         policy=policy,
         reconciliation_config=reconciliation,
         resource_index=resource_index,
+        code_index=code_index,
         **({"resource_store": resource_store} if resource_store is not None else {}),
     )
     # Fail closed: a runtime composed without an explicit authorization serves

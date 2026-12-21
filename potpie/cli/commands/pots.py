@@ -40,7 +40,7 @@ from potpie.cli.telemetry.onboarding_events import (
     sanitized_failure_kind,
 )
 from potpie.cli.telemetry.usage_events import capture_usage_command_succeeded
-from potpie.cli.repo_location import repo_identity_key, resolve_repo_location
+from potpie.cli.repo_location import resolve_repo_location
 from potpie.cli.source_kinds import (
     SourceKind,
     known_tokens,
@@ -50,6 +50,10 @@ from potpie.cli.source_kinds import (
 from potpie.pots.directory import is_remote_repo_key
 from potpie.pots.resolution import is_archived, match_pot_ref
 from potpie_context_engine.core.errors import CapabilityNotImplemented
+from potpie_context_engine.core.repository_identity import (
+    repo_identity_key,
+    repo_ref_is_ambiguous,
+)
 from potpie_context_engine.requests import ResetContextRequest
 
 pot_app = typer.Typer(help="Pots: workspace/tenant boundaries.")
@@ -271,6 +275,32 @@ def _matching_repo_source(
     return None
 
 
+def _refuse_ambiguous_source(source: Any, *, pot_id: str, location: str) -> None:
+    """Refuse to reuse an older ``host:443/o/r`` row for a URL with a scheme.
+
+    That row may have been registered for the HTTPS or the SSH remote, so
+    keeping it would keep routing either clone here; rewriting it would guess.
+    """
+    refs = (
+        str(getattr(source, "location", "") or ""),
+        str(getattr(source, "name", "") or ""),
+    )
+    if not any(repo_ref_is_ambiguous(ref) for ref in refs if ref):
+        return
+    fail(
+        code="repo_source_ambiguous",
+        message=(
+            f"Pot {pot_id} already has repo source '{refs[0] or refs[1]}' "
+            f"({source.source_id}) with no scheme, so it cannot say whether it "
+            f"means '{location}' or another scheme on that port."
+        ),
+        next_action=(
+            f"remove it with 'potpie source remove {source.source_id} --pot "
+            f"{pot_id}', then register this checkout again"
+        ),
+    )
+
+
 def register_repo_source(
     host: Any,
     *,
@@ -284,6 +314,51 @@ def register_repo_source(
     Resolves ``.`` / ``current`` to git remote or absolute path, persists
     ``location`` on the source row, and sets the repo-local default unless
     ``make_default`` is false.
+    """
+    resolved_location, repo_key = check_repo_source(
+        host, location=location, make_default=make_default
+    )
+    existing = _matching_repo_source(
+        host,
+        pot_id=pot_id,
+        resolved_location=resolved_location,
+        repo_key=repo_key,
+    )
+    if existing is not None and "://" in resolved_location:
+        _refuse_ambiguous_source(existing, pot_id=pot_id, location=resolved_location)
+    if existing is not None:
+        src = existing
+    else:
+        src = pot_directory(runtime=host).add_source(
+            pot_id=pot_id,
+            kind="repo",
+            location=resolved_location,
+            name=name,
+        )
+    repo_default_set = False
+    if make_default:
+        pot_directory(runtime=host).set_repo_default(repo=repo_key, pot_id=pot_id)
+        repo_default_set = True
+    return {
+        "source_id": src.source_id,
+        "kind": src.kind,
+        "name": src.name,
+        "location": resolved_location,
+        "pot_id": pot_id,
+        "repo_default_set": repo_default_set,
+        "repo_key": repo_key,
+        "registration_only": True,
+    }
+
+
+def check_repo_source(
+    host: Any, *, location: str, make_default: bool
+) -> tuple[str, str | None]:
+    """Refuse a repo source this host cannot register, before anything changes.
+
+    Needs no pot, so ``pot create --repo`` runs it first: a refused source
+    then leaves no new pot behind, active or not. Returns the resolved
+    location and its repo key.
     """
     resolved_location = resolve_repo_location(location)
     repo_key = repo_identity_key(resolved_location)
@@ -301,51 +376,20 @@ def register_repo_source(
                 "remote, e.g. 'potpie source add repo github.com/<owner>/<repo>'"
             ),
         )
-    repo_default_set = False
-    repo_default_setter = None
     if make_default:
-        pot_service = pot_directory(runtime=host)
-        if not pot_service.supports_repo_defaults:
+        if not pot_directory(runtime=host).supports_repo_defaults:
             fail(
                 code="repo_default_unavailable",
                 message="This host does not support repo default bindings.",
                 next_action="upgrade the local context-engine host",
             )
-        repo_default_setter = pot_service.set_repo_default
-    existing = _matching_repo_source(
-        host,
-        pot_id=pot_id,
-        resolved_location=resolved_location,
-        repo_key=repo_key,
-    )
-    if existing is not None:
-        src = existing
-    else:
-        src = pot_directory(runtime=host).add_source(
-            pot_id=pot_id,
-            kind="repo",
-            location=resolved_location,
-            name=name,
-        )
-    if make_default:
         if not repo_key:
             fail(
                 code="repo_unresolved",
                 message="Could not resolve the repository identity.",
                 next_action="pass a repo location such as '<owner>/<repo>'",
             )
-        repo_default_setter(repo=repo_key, pot_id=pot_id)
-        repo_default_set = True
-    return {
-        "source_id": src.source_id,
-        "kind": src.kind,
-        "name": src.name,
-        "location": resolved_location,
-        "pot_id": pot_id,
-        "repo_default_set": repo_default_set,
-        "repo_key": repo_key,
-        "registration_only": True,
-    }
+    return resolved_location, repo_key
 
 
 @pot_app.command("create")
@@ -365,6 +409,12 @@ def pot_create(
 ) -> None:
     with contract():
         host = get_root_runtime()
+        if repo is not None:
+            # Resolved once: register_repo_source re-checks the resolved form,
+            # which needs no second git lookup.
+            repo, _ = check_repo_source(
+                host, location=repo, make_default=not no_default
+            )
         pot = pot_directory(runtime=host).create_pot(name=name, use=use)
         # ``create`` reuses a live pot of the same name so ``setup`` can re-run.
         # Saying "created" for a pot that already holds a project's memory reads
@@ -552,6 +602,9 @@ def pot_default_clear(repo: str = typer.Option("current", "--repo")) -> None:
     with contract():
         host = get_root_runtime()
         repo_key = _repo_key_from_option(repo)
+        # Only the current key: ``host:443/o/r``, which older versions stored
+        # for ``https://host:443/o/r``, is also the current key of
+        # ``ssh://host:443/o/r``, so clearing it could drop the SSH default.
         cleared = pot_directory(runtime=host).clear_repo_default(repo=repo_key)
         emit(
             {"repo": repo_key, "cleared": cleared},
@@ -577,6 +630,13 @@ def pot_reset(
     confirm: bool = typer.Option(False, "--confirm"),
 ) -> None:
     with contract():
+        # Reset wipes a whole pot, so it never falls back to the active pot.
+        if ref is None:
+            fail(
+                code="validation_error",
+                message="pot reset needs the pot to reset.",
+                next_action="run 'potpie pot reset <id-or-name> --confirm'",
+            )
         host = get_root_runtime()
         pot_id = resolve_pot_id(host, ref)
         pot = next(

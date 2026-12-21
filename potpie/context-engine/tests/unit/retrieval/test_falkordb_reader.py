@@ -3,7 +3,7 @@
 No live FalkorDB: an injected fake graph returns canned ``result_set`` rows so
 we exercise param-building, row parsing (reusing ``_row_from_record``), the
 fact_query token-overlap stamping + ordering, limit truncation, and
-``entity_labels`` — mirroring ``test_neo4j_claim_query`` for parity.
+``entity_labels``.
 """
 
 from __future__ import annotations
@@ -249,7 +249,9 @@ def test_fact_query_uses_native_relationship_vector_index_when_embedder_present(
     assert params["k"] == 50
     # The page is cut inside the query, a little wider than the read's limit
     # for the checks that run on hydrated rows.
-    assert cypher.endswith("LIMIT $limit")
+    assert "LIMIT $limit RETURN" in cypher
+    # Ties are ordered by claim key before the LIMIT can cut them.
+    assert cypher.index("claim_key") < cypher.index("LIMIT $limit")
     assert 1 < params["limit"] < params["k"]
     assert rows[0].subject_key == "a"
     assert rows[0].properties["semantic_similarity"] == pytest.approx(0.88)
@@ -283,6 +285,30 @@ def test_fact_query_falls_back_to_lexical_when_embedder_fails() -> None:
     assert "db.idx.vector.queryRelationships" not in graph.captured[0][0]
     assert rows[0].subject_key == "a"
     assert rows[0].properties["semantic_similarity"] > 0
+
+
+def test_short_page_text_matches_break_ties_on_the_claim_key() -> None:
+    graph = _props_graph(
+        *[
+            {
+                "group_id": "p1",
+                "name": "X",
+                "subject_key": key,
+                "object_key": "o",
+                "claim_key": f"claim:{key}",
+                "fact": "connection pool exhausted",
+            }
+            for key in ("z", "a")
+        ]
+    )
+    store = FalkorDBClaimQueryStore(settings=object(), graph=graph)  # type: ignore[arg-type]
+    rows = store._text_matches(
+        ClaimQueryFilter(pot_id="p1", fact_query="connection pool"),
+        datetime.now(timezone.utc),
+        1,
+        [],
+    )
+    assert [row.claim_key for row in rows] == ["claim:a"]
 
 
 def test_limit_truncates() -> None:
@@ -352,9 +378,84 @@ def test_exact_identity_filters_hydrated_rows_before_limit(field, vector) -> Non
     )
     assert len(rows) == 1
     assert rows[0].subject_key == props[1]["subject_key"]
-    # FalkorDBLite corrupts memory matching text inside ANY, so the needles
-    # never reach a query.
-    assert all(params.get("exact_text") is None for _, params in graph.captured)
+    # FalkorDBLite corrupts memory matching text inside ANY, so no query
+    # uses it. The query only narrows the scan; the hydrated rows decide.
+    assert not any(" ANY(" in cypher.upper() for cypher, _ in graph.captured)
+
+
+@pytest.mark.parametrize(
+    ("needles", "in_query"),
+    (
+        (("pr #42", "pr 42", "/pull/42"), True),
+        (("eng-123",), True),
+        # Python prints a number, a boolean or an unprintable character its
+        # own way, and JSON escapes a quote: the stored JSON cannot say which
+        # claims hold these, so every claim is fetched and checked.
+        (("42",), False),
+        (("true",), False),
+        (("-inf",), False),
+        (("a0",), False),
+        (("x8",), False),
+        (("u20",), False),
+        (("t",), False),
+        (('say "pr 42"',), False),
+        (("caf\u00e9",), False),
+    ),
+)
+def test_exact_text_narrows_the_scan_only_when_the_stored_json_shows_it(
+    needles, in_query
+) -> None:
+    from potpie_context_engine.adapters.outbound.graph.falkordb_claim_cypher import (
+        build_claims_query,
+    )
+
+    filter_ = ClaimQueryFilter(
+        pot_id="p1", predicate_in=("TOUCHED",), exact_text_in=needles
+    )
+    for per_pot in (True, False):
+        query = build_claims_query(filter_, per_pot=per_pot)
+        assert ("CONTAINS" in query.cypher) is in_query
+        if in_query:
+            # Every needle is bound, lowercased; none is written into the text.
+            assert all(needle in query.params.values() for needle in needles)
+            assert not any(needle in query.cypher for needle in needles)
+
+
+def test_a_claims_tokens_hold_exactly_the_record_needles_its_text_holds() -> None:
+    import random
+
+    from potpie_context_engine.adapters.outbound.graph.claim_text_tokens import (
+        indexed_needles,
+        text_tokens,
+    )
+    from potpie_context_engine.application.search_identity import (
+        ExactIdentity,
+        exact_text_needles,
+    )
+
+    assert text_tokens("xpr-420, expr 42 and /pull//pull/9") == [
+        "/pull/9",
+        "pr 4",
+        "pr 42",
+        "pr-4",
+        "pr-42",
+        "pr-420",
+    ]
+    rng = random.Random(7)
+    pieces = ("pr", "issue", "/pull/", "/issues/", " ", "#", ":", "-", "/", "x")
+    pieces += ("4", "2", "42", "420", "0", "1234567890123", "\uff14", "', '")
+    needles = [
+        needle
+        for kind in ("pull_request", "issue")
+        for value in ("4", "42", "420", "042", "123456789012")
+        for needle in indexed_needles(
+            exact_text_needles(ExactIdentity(kind, value, value))
+        )
+    ]
+    for _ in range(3000):
+        text = "".join(rng.choice(pieces) for _ in range(rng.randrange(1, 12)))
+        tokens = set(text_tokens(text))
+        assert all((needle in tokens) == (needle in text) for needle in needles), text
 
 
 class _DispatchGraph:
@@ -482,7 +583,9 @@ def test_limit_is_filled_when_rows_fail_checks_made_after_hydration(ranked) -> N
     if ranked:
         # No vector index: ranked exactly, nearest first, inside the query.
         cypher = graph.captured[-1][0]
-        assert "ORDER BY score ASC LIMIT $limit" in cypher
+        # Ties are ordered by claim key before the LIMIT can cut them.
+        assert "ORDER BY score ASC, coalesce(r.claim_key, '') ASC" in cypher
+        assert cypher.index("claim_key") < cypher.index("LIMIT $limit")
         assert rows[0].properties["semantic_similarity"] == pytest.approx(0.6)
 
 
@@ -582,6 +685,35 @@ def test_vector_page_widens_when_label_checks_leave_it_short() -> None:
     # First a page of the limit plus its margin, then every neighbour.
     assert pages == [19, None]
     assert not any("vec.cosineDistance" in c for c, _ in graph.captured)
+
+
+@pytest.mark.parametrize("limit", (1, 5))
+def test_tied_vector_hits_break_on_the_claim_key(limit) -> None:
+    def claim(key):
+        return {
+            "group_id": "p1",
+            "name": "X",
+            "subject_key": key,
+            "object_key": "o",
+            "claim_key": f"claim:{key}",
+            "fact": "match",
+        }
+
+    # Same distance, scanned z first. A short page (limit 5) also goes
+    # through the merge with text matches.
+    graph = _DispatchGraph(
+        [[claim("z"), 0.2], [claim("a"), 0.2]],
+        [["z", ["Entity"]], ["a", ["Entity"]], ["o", ["Entity"]]],
+    )
+    store = FalkorDBClaimQueryStore(
+        settings=object(), graph=graph, embedder=_FakeEmbedder()
+    )  # type: ignore[arg-type]
+
+    rows = store.find_claims(
+        ClaimQueryFilter(pot_id="p1", fact_query="match", limit=limit)
+    )
+
+    assert [row.claim_key for row in rows] == ["claim:a", "claim:z"][:limit]
 
 
 @pytest.mark.parametrize(
@@ -805,3 +937,27 @@ def test_entity_properties_returns_node_props() -> None:
     cypher, params = graph.captured[0]
     assert "RETURN properties(e) AS props" in cypher
     assert params == {"gid": "p1", "key": "service:web"}
+
+
+def test_environment_filter_ignores_stray_whitespace() -> None:
+    graph = _props_graph(
+        {
+            "group_id": "p1",
+            "name": "X",
+            "subject_key": "a",
+            "object_key": "b",
+            "environment": " Prod ",
+        },
+        {
+            "group_id": "p1",
+            "name": "X",
+            "subject_key": "a",
+            "object_key": "c",
+            "environment": "staging",
+        },
+    )
+    store = FalkorDBClaimQueryStore(settings=object(), graph=graph)  # type: ignore[arg-type]
+
+    rows = store.find_claims(ClaimQueryFilter(pot_id="p1", environment_in=("prod",)))
+
+    assert [row.object_key for row in rows] == ["b"]

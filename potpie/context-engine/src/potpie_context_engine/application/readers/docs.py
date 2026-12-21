@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 from potpie_context_engine.application.readers._common import (
+    claim_ended_at,
     ReadRequest,
     ReadResponse,
     claim_candidate_key,
@@ -88,6 +89,8 @@ class DocsReader:
                     payload=_payload_from_row(row),
                     strength=row.evidence_strength,
                     valid_at=row.valid_at,
+                    invalid_at=claim_ended_at(row),
+                    confidence=row.confidence,
                     corroboration_count=claim_corroboration(row),
                     scope_overlap=overlap if anchor_keys else None,
                     semantic_similarity=claim_semantic_similarity(row),

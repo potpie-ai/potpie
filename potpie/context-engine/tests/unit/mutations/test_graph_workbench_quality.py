@@ -307,6 +307,29 @@ def test_quality_projection_drift_reports_invalid_endpoint_pairs() -> None:
     assert result.findings[0].claim_keys == ("bad",)
 
 
+def test_quality_projection_drift_ignores_edges_a_truncated_slice_left_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workbench, backend = _service()
+    backend.store.add(
+        _row("DEPLOYED_TO", "service:web", "environment:prod", claim_key="deploy")
+    )
+    inspection_type = type(backend.inspection)
+    original_slice = inspection_type.slice
+
+    def capped_slice(self, **kwargs):
+        """Leave every edge out, as a display cap would."""
+        return replace(original_slice(self, **kwargs), edges=(), truncated=True)
+
+    monkeypatch.setattr(inspection_type, "slice", capped_slice)
+
+    result = workbench.quality(pot_id=POT, report="projection-drift")
+
+    assert [f.kind for f in result.findings] == []
+    assert result.status == "partial"
+    assert result.unsupported[0]["reason"] == "truncated"
+
+
 def test_quality_entity_label_drift_reports_conflicting_labels() -> None:
     workbench, backend = _service()
     backend.store.add(

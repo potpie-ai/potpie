@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import sys
 import time
 from contextlib import contextmanager
@@ -14,7 +13,6 @@ import typer
 from rich.console import Console, Group
 from rich.live import Live
 from rich.table import Table
-from rich.markup import escape
 from rich.text import Text
 
 from potpie.cli.ui.brand import (
@@ -27,8 +25,9 @@ from potpie.cli.ui.brand import (
 from potpie.cli.ui.potpie_logo_anim import (
     content_width_for_panel,
     panel_width_for_console,
-    play_intro,
 )
+from potpie.cli.ui.terminal import env_flag as _env_flag
+from potpie.cli.ui.terminal import rich_ui_enabled
 
 StepStatus = Literal["pending", "running", "done", "skipped", "failed", "warn"]
 
@@ -91,10 +90,6 @@ def stderr_console() -> Console:
     )
 
 
-def _env_flag(name: str) -> bool:
-    return os.getenv(name, "").strip().lower() in ("1", "true", "yes")
-
-
 def _setup_console_uses_stderr() -> bool:
     """Prefer stderr, but use stdout when it is the only terminal stream."""
     if sys.stderr.isatty():
@@ -112,19 +107,6 @@ def _truncate_middle(text: str, max_len: int) -> str:
     keep = max_len - 1
     left = keep // 2
     return f"{text[:left]}…{text[-(keep - left) :]}"
-
-
-def rich_ui_enabled(*, as_json: bool) -> bool:
-    """Rich styling when stderr/stdout is a TTY (Cursor often has non-TTY stdin)."""
-    if as_json:
-        return False
-    if _env_flag("POTPIE_PLAIN"):
-        return False
-    if _env_flag("POTPIE_FORCE_UI"):
-        return True
-    if os.getenv("TERM", "").strip().lower() == "dumb":
-        return False
-    return sys.stderr.isatty() or sys.stdout.isatty()
 
 
 def live_ui_enabled(*, as_json: bool) -> bool:
@@ -196,18 +178,8 @@ class SetupWizardUI:
             print("Potpie Setup")
             print("Preparing your local context graph...")
             return
+        del repo, agent, scan
         console = stderr_console()
-        width = panel_width_for_console(console)
-        extras = f"agent {agent}"
-        if scan:
-            extras += " · scan on"
-        play_intro(
-            console,
-            subtitle=f"Repo {repo.resolve()} · {extras}",
-            seconds=2.6,
-            panel_width=width,
-        )
-        console.print()
         console.print("[bold]Potpie Setup[/bold]")
         console.print("[dim]Setting up local onboarding for this repo.[/dim]\n")
 
@@ -218,6 +190,10 @@ class SetupWizardUI:
         table.add_column(width=label_width, no_wrap=True, overflow="ellipsis")
         frame = int((time.monotonic() - self._started_at) / 0.12)
         for step in self.steps:
+            # A row appears once its step starts, so no-op rows the caller
+            # removes on completion never show up as a pending list first.
+            if step.status == "pending":
+                continue
             icon = _status_icon(step.status, frame)
             text = step.display_label()
             line = Text(text, style="bold" if step.status == "running" else "")
@@ -233,6 +209,11 @@ class SetupWizardUI:
         console = console or stderr_console()
         width = panel_width_for_console(console)
         return Group(self._render_table(content_width=content_width_for_panel(width)))
+
+    def remove_step(self, step_id: str) -> None:
+        """Drop a row, for a step that turned out to have nothing to do."""
+        self.steps = [s for s in self.steps if s.step_id != step_id]
+        self.refresh()
 
     def refresh(self) -> None:
         if self._live is not None:
@@ -330,7 +311,6 @@ class SetupWizardUI:
 
         console = stderr_console()
         width = panel_width_for_console(console)
-        cw = content_width_for_panel(width)
         console.print()
         title = (
             f"[bold {LOGO_COLOR}]Potpie is ready![/bold {LOGO_COLOR}]"
@@ -338,16 +318,8 @@ class SetupWizardUI:
             else "[dim]Already set up — no changes needed.[/dim]"
         )
         console.print(title)
-        lines: list[str] = [
-            f"[{LOGO_COLOR}]✓[/{LOGO_COLOR}] Config [cyan]{escape(_truncate_middle(setup_path, cw - 10))}[/cyan]",
-            f"[{LOGO_COLOR}]✓[/{LOGO_COLOR}] Data [cyan]{escape(_truncate_middle(data_path, cw - 8))}[/cyan]",
-        ]
-        if pot_name:
-            lines.append(
-                f"[{LOGO_COLOR}]✓[/{LOGO_COLOR}] Pot [bold]{escape(pot_name)}[/bold]"
-            )
-        lines.extend(["", "Next: [bold]connect tools & agents[/bold]"])
-        console.print("\n".join(lines))
+        del setup_path, data_path, pot_name
+        console.print("Next: [bold]connect tools & agents[/bold]")
         console.print(_subtle_green_separator(width))
 
     def print_failed(self, *, step_id: str, verbose_hint: bool = True) -> None:

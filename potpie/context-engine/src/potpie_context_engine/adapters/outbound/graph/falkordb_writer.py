@@ -1,9 +1,8 @@
 """FalkorDB :class:`GraphWriterPort` adapter (lightweight local backend).
 
-Same Position-B substrate as the Neo4j writer, same five write verbs. The
-mutation Cypher (`MERGE` / `ON CREATE SET randomUUID()` / `timestamp()` /
-dynamic `SET e:Label`) is identical on FalkorDB (verified by the Phase-0
-spike), so this adapter **reuses** ``cypher.py``'s async mutation functions
+Position-B substrate with five write verbs. The mutation Cypher (`MERGE` /
+`ON CREATE SET randomUUID()` / `timestamp()` / dynamic `SET e:Label`) runs
+as written on FalkorDB (verified by the Phase-0 spike), so this adapter **reuses** ``cypher.py``'s async mutation functions
 through a thin async-driver shim over the synchronous ``falkordb`` client —
 rather than duplicating the bitemporal / supersession logic.
 
@@ -79,16 +78,27 @@ logger = logging.getLogger(__name__)
 _AOF_DIRNAME = "appendonlydir"
 _AOF_MANIFEST = "appendonly.aof.manifest"
 
-# A rewrite of a local graph is sub-second; this bound only exists so a wedged
-# rewrite degrades instead of hanging the CLI.
-_AOF_REWRITE_TIMEOUT_S = 30.0
+# A rewrite takes about 1.6 s per million claims. It is waited for however long
+# it runs while it makes progress; this is only how often a long one is logged.
+_AOF_PROGRESS_LOG_S = 30.0
+# How long a running rewrite may write nothing before it counts as stuck. Its
+# temp file grows by tens of megabytes a second while it works.
+_AOF_STALL_S = 60.0
 _AOF_POLL_S = 0.05
+# How long the server may report no rewrite at all, finished or running, before
+# the migration counts as stopped.
+_AOF_IDLE_S = 1.0
 
 # ``redislite`` writes this handshake file beside the db so a second process
 # attaches to the running server instead of spawning its own, and removes it
 # when the owning process exits cleanly. Left behind, it is a record of a server
 # that died without saving — see ``_died_without_saving``.
 _SETTINGS_SUFFIX = ".settings"
+# A clean exit stops the server, then deletes its pidfile, then the settings
+# file, so for a moment a server that saved looks like one that died. A crash
+# leaves the file for good; a clean exit removes it well within this.
+_CLEAN_EXIT_WAIT_S = 10.0
+_CLEAN_EXIT_POLL_S = 0.1
 
 # Clients this process holds on embedded servers, by db path, whether it spawned
 # the server or attached to one another process started. Kept because
@@ -105,10 +115,10 @@ _RESET_BATCH = 500
 
 
 def _records_from_result(result: Any) -> list[dict[str, Any]]:
-    """Map a FalkorDB ``QueryResult`` to Neo4j-shaped record dicts.
+    """Map a FalkorDB ``QueryResult`` to record dicts keyed by column.
 
     ``header`` is ``[[type_code, name], ...]`` and ``result_set`` is a list of
-    rows; we key each row by its column alias so reused Neo4j code can do
+    rows; we key each row by its column alias so ``cypher.py`` can do
     ``rec["props"]`` / ``rec["cnt"]`` unchanged.
     """
     header = getattr(result, "header", None) or []
@@ -135,7 +145,7 @@ class _FalkorAsyncResult:
 class _FalkorAsyncSession:
     """Async-shaped session over the sync ``falkordb`` graph handle.
 
-    Mirrors the slice of the Neo4j async session API that ``cypher.py`` uses:
+    Provides the async session API that ``cypher.py`` uses:
     ``async with``, ``await run(...)`` → result with ``await single()`` /
     ``await consume()``.
     """
@@ -177,13 +187,26 @@ class _FalkorAsyncSession:
                 params["journal_pot"] = pot_id
                 guarded = (
                     "OPTIONAL MATCH (journal_revision:PotpieRevision {pot_id:$journal_pot}) "
-                    "WITH journal_revision WHERE journal_revision IS NULL OR journal_revision.journal IS NULL "
-                    + cypher
+                    # This writer stores no exact-text tokens, which a pot's
+                    # token index must have for every claim.
+                    "WITH journal_revision WHERE journal_revision IS NULL OR "
+                    "(journal_revision.journal IS NULL "
+                    "AND journal_revision.exact_text_tokens IS NULL) " + cypher
                 )
             result = self._graph.query(guarded, params=params or None)
             records = _records_from_result(result)
-            if pot_id and not records and _state(self._graph, pot_id) is not None:
-                raise JournalError("journal activation fenced the legacy direct writer")
+            if pot_id and not records:
+                from .falkordb_text_tokens import text_tokens_state
+
+                if _state(self._graph, pot_id) is not None:
+                    raise JournalError(
+                        "journal activation fenced the legacy direct writer"
+                    )
+                if text_tokens_state(self._graph, pot_id) is not None:
+                    raise JournalError(
+                        "legacy direct writer is unsupported on a pot with an "
+                        "exact-text token index"
+                    )
             return records
 
         records = await asyncio.to_thread(_run)
@@ -305,6 +328,27 @@ def _died_without_saving(path: str) -> bool:
     return not _pid_is_alive(pid)
 
 
+def embedded_server_is_running(path: str) -> bool:
+    """Is a live embedded server, started by any process, serving this db?"""
+    return os.path.isfile(_settings_file(path)) and not _died_without_saving(path)
+
+
+def wait_for_clean_exit(path: str) -> bool:
+    """Let the last server for this db finish a clean exit; return whether it did.
+
+    The process that owned the server may still be cleaning up: an older daemon
+    stops its server at interpreter exit, after it has released the daemon
+    lock, so the next start can look between the server stopping and its
+    settings file going away. False means the server died without saving.
+    """
+    deadline = time.monotonic() + _CLEAN_EXIT_WAIT_S
+    while _died_without_saving(path):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(_CLEAN_EXIT_POLL_S)
+    return True
+
+
 def _refuse_untrustworthy_state(path: str) -> None:
     """Do not open a graph that may silently be missing its most recent writes.
 
@@ -320,7 +364,7 @@ def _refuse_untrustworthy_state(path: str) -> None:
     acknowledgement — it is the record of the crash, and removing it says the
     operator accepts continuing from the last snapshot.
     """
-    if not _died_without_saving(path) or _aof_is_ready(path):
+    if _aof_is_ready(path) or wait_for_clean_exit(path):
         return
     raise GraphSubstrateUnavailable(
         f"the embedded graph server for {path} shut down without saving, and no "
@@ -379,6 +423,40 @@ def shutdown_embedded_servers() -> int:
         except Exception as exc:  # noqa: BLE001 - shutdown must not raise
             logger.debug("falkordb_lite: server at %s did not stop (%s)", path, exc)
     return stopped
+
+
+def stop_orphaned_embedded_server(path: str) -> bool:
+    """Stop the embedded server for this db if no process is connected to it.
+
+    Releases up to 2.0.0 leave the server running after their daemon exits,
+    with nobody attached; it then holds the db until the machine reboots.
+    Stopping it saves first, as ``potpie daemon stop`` does today. A server
+    some process is still connected to is left alone.
+
+    Returns whether no live server serves the db afterwards.
+    """
+    if not embedded_server_is_running(path):
+        return True
+    socket = _active_socket(path)
+    if not socket:
+        return False
+    import redis
+
+    conn = redis.Redis(unix_socket_path=socket)
+    _without_retries(conn)
+    try:
+        if len(conn.client_list()) > 1:
+            return False
+        conn.shutdown(save=True, now=True, force=True)
+    except redis.RedisError as exc:
+        logger.debug(
+            "falkordb_lite: orphaned server at %s did not stop (%s)", path, exc
+        )
+        return False
+    finally:
+        conn.connection_pool.disconnect()
+    _forget_stopped_server(path, socket)
+    return not embedded_server_is_running(path)
 
 
 def _stop_if_unused(path: str, clients: list[Any]) -> bool:
@@ -549,8 +627,14 @@ def _ensure_lite_durability(db: Any, path: str) -> None:
     handful of claims per interaction — the per-write fsync is affordable at
     that volume, and it makes "committed" mean durable.
 
-    Best-effort: a store that will not take the setting is still usable exactly
-    as it was before, so this warns rather than failing startup.
+    So the wait has no deadline while the rewrite makes progress: giving up on
+    a healthy rewrite would acknowledge writes a crash then loses. It ends when
+    the rewrite fails, stops without a manifest, or writes nothing for
+    ``_AOF_STALL_S`` (a stuck disk), so a hung rewrite cannot hang the open.
+
+    Best-effort: a store that will not take the setting, or whose rewrite
+    fails, is still usable exactly as it was before, so this warns rather than
+    failing startup.
     """
     if _aof_is_ready(path):
         return
@@ -558,17 +642,57 @@ def _ensure_lite_durability(db: Any, path: str) -> None:
         conn = db.connection
         conn.config_set("appendfsync", "always")
         conn.config_set("appendonly", "yes")
-        deadline = time.monotonic() + _AOF_REWRITE_TIMEOUT_S
-        while time.monotonic() < deadline:
+        started = time.monotonic()
+        next_log = started + _AOF_PROGRESS_LOG_S
+        idle_since: float | None = None
+        progress: tuple[int, int] | None = None
+        progressed_at = started
+        while True:
             info = conn.info("persistence")
-            if not info.get("aof_rewrite_in_progress") and _aof_is_ready(path):
+            rewriting = info.get("aof_rewrite_in_progress") or info.get(
+                "aof_rewrite_scheduled"
+            )
+            if not rewriting and _aof_is_ready(path):
                 return
+            # A failed rewrite is retried with a growing backoff, which can
+            # outlast any reasonable wait, so the first failure ends it. The
+            # status stays "err" while a retry runs, so a retry already under
+            # way is still waited for.
+            if info.get("aof_last_bgrewrite_status") == "err" and not info.get(
+                "aof_rewrite_in_progress"
+            ):
+                reason = "failed"
+                break
+            now = time.monotonic()
+            # Redis's own progress counters count keys, and a graph is one
+            # key, so they sit at zero until the end. The temp file grows.
+            seen = (_rewrite_bytes_written(path), int(bool(rewriting)))
+            if seen != progress:
+                progress, progressed_at = seen, now
+            elif rewriting and now - progressed_at >= _AOF_STALL_S:
+                reason = f"wrote nothing for {_AOF_STALL_S:.0f}s"
+                break
+            if rewriting:
+                idle_since = None
+            elif idle_since is None:
+                idle_since = now
+            elif now - idle_since >= _AOF_IDLE_S:
+                reason = "stopped without finishing"
+                break
+            if now >= next_log:
+                logger.warning(
+                    "falkordb_lite: still turning on crash-safe writes at %s "
+                    "after %.0fs; the graph opens once the rewrite finishes",
+                    _aof_dir(path),
+                    now - started,
+                )
+                next_log = now + _AOF_PROGRESS_LOG_S
             time.sleep(_AOF_POLL_S)
         logger.warning(
-            "falkordb_lite: AOF rewrite at %s did not complete within %.0fs; "
-            "the graph persists only on clean shutdown until it does",
+            "falkordb_lite: AOF rewrite at %s %s; the graph persists only on "
+            "clean shutdown until it succeeds",
             _aof_dir(path),
-            _AOF_REWRITE_TIMEOUT_S,
+            reason,
         )
     except Exception as exc:  # noqa: BLE001 - degrade, never block startup
         logger.warning(
@@ -577,6 +701,27 @@ def _ensure_lite_durability(db: Any, path: str) -> None:
             _aof_dir(path),
             exc,
         )
+
+
+def _rewrite_bytes_written(path: str) -> int:
+    """Bytes the rewrite child has written to its temp files so far.
+
+    Only ``temp-rewriteaof-*``: writes made meanwhile land in the incremental
+    AOF, and counting them would keep a stalled rewrite looking busy.
+    """
+    total = 0
+    for directory in (os.path.dirname(path) or ".", _aof_dir(path)):
+        try:
+            entries = list(os.scandir(directory))
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name.startswith("temp-rewriteaof-"):
+                try:
+                    total += entry.stat().st_size
+                except OSError:
+                    continue  # renamed as the rewrite finished
+    return total
 
 
 def _stop_lite_query_log(db: Any) -> None:
@@ -866,5 +1011,6 @@ __all__ = [
     "build_falkordb_database",
     "build_falkordb_graph",
     "embedded_server_report",
+    "embedded_server_is_running",
     "shutdown_embedded_servers",
 ]

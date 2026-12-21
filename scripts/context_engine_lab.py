@@ -643,15 +643,6 @@ class _LabSettings:
     def is_enabled(self) -> bool:
         return True
 
-    def neo4j_uri(self) -> str | None:
-        return None
-
-    def neo4j_user(self) -> str | None:
-        return None
-
-    def neo4j_password(self) -> str | None:
-        return None
-
     def backfill_max_prs_per_run(self) -> int:
         return 0
 

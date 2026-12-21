@@ -31,6 +31,7 @@ from potpie_context_engine.core.workbench_service import (
 )
 from potpie.cli.commands._common import (
     CliCancellationExit,
+    EngineClientError,
     EXIT_UNAVAILABLE,
     EXIT_VALIDATION,
     confirm_destructive_operation,
@@ -55,9 +56,16 @@ from potpie.cli.commands._common import (
 from potpie.config.host_registry import MANAGED, persisted_origin, qualify
 from potpie.cli.commands.graph_commits import register_commit_commands
 from potpie.cli.catalog_presenter import render_catalog
-from potpie.cli.snapshot_io import local_path, read_snapshot, write_snapshot
+from potpie.cli.snapshot_io import (
+    check_export_destination,
+    local_path,
+    read_snapshot,
+    recover_interrupted_replace,
+    write_snapshot,
+)
 from potpie.cli.read_presenter import (
     build_presentation_context,
+    engine_fetch_was_full,
     prepare_items,
     render_items_bullets,
     render_items_table,
@@ -119,7 +127,6 @@ from potpie_context_engine.core.graph_views import (
 )
 from potpie_context_engine.requests import (
     CatalogRequest as EngineCatalogRequest,
-    CommitRequest as EngineCommitRequest,
     DataPlaneStatusRequest as EngineDataPlaneStatusRequest,
     DescribeRequest as EngineDescribeRequest,
     ExportSnapshotRequest as EngineExportSnapshotRequest,
@@ -597,7 +604,7 @@ def graph_catalog(
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         result = run_engine_operation(
-            get_engine_client(pot).catalog(
+            get_engine_client(pot_id).catalog(
                 EngineCatalogRequest(task=task, subgraph=subgraph)
             )
         )
@@ -738,7 +745,7 @@ def graph_read(
             requested_limit=limit,
         )
         result = run_engine_operation(
-            get_engine_client(pot).read(
+            get_engine_client(pot_id).read(
                 EngineReadRequest(
                     subgraph=subgraph,
                     view=view,
@@ -841,7 +848,7 @@ def timeline_recent(
             requested_limit=limit,
         )
         result = run_engine_operation(
-            get_engine_client(pot).read(
+            get_engine_client(pot_id).read(
                 EngineReadRequest(
                     subgraph="recent_changes",
                     view="timeline",
@@ -857,6 +864,22 @@ def timeline_recent(
                 )
             )
         )
+        if getattr(result, "ok", True) is False:
+            # A refused read is an error, as it is for graph read; printed as
+            # an empty timeline with exit 0 it reads as "nothing happened".
+            payload = _read_payload(
+                result,
+                format_="raw",
+                sort="occurred_at",
+                dedupe="source_ref",
+                event_limit=limit,
+            )
+            fail(
+                code=_error_code_from_result(payload),
+                message=_error_message_from_result(payload),
+                detail=with_adjustments(payload, tuple(adjustments)),
+                next_action=payload.get("recommended_next_action"),
+            )
         _emit_read(
             result,
             format_=format_,
@@ -914,14 +937,14 @@ def graph_search_entities(
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         type_, predicate, subgraph = _canonical_search_vocabulary(
-            pot,
+            pot_id,
             type_=type_,
             predicate=predicate,
             subgraph=subgraph,
             adjustments=adjustments,
         )
         result = run_engine_operation(
-            get_engine_client(pot).search_entities(
+            get_engine_client(pot_id).search_entities(
                 EngineSearchEntitiesRequest(
                     query=effective_query,
                     type=type_,
@@ -1384,7 +1407,7 @@ def graph_nudge(
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         result = run_engine_operation(
-            get_engine_client(pot).nudge(
+            get_engine_client(pot_id).nudge(
                 EngineNudgeRequest(
                     event=event,
                     session_id=session,
@@ -1413,7 +1436,7 @@ def graph_status(pot: str = typer.Option(None, "--pot")) -> None:
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         dp = run_engine_operation(
-            get_engine_client(pot).data_plane_status(EngineDataPlaneStatusRequest())
+            get_engine_client(pot_id).data_plane_status(EngineDataPlaneStatusRequest())
         )
         versions = {"_global": int(dict(dp.counts).get("claims", 0))}
         ctx.set_subgraph_versions(versions)
@@ -1569,7 +1592,7 @@ def graph_neighborhood(
         ctx.set_pot_id(pot_id)
         predicates = _parse_predicates(predicate)
         sl = run_engine_operation(
-            get_engine_client(pot).neighborhood(
+            get_engine_client(pot_id).neighborhood(
                 EngineNeighborhoodRequest(
                     entity_key=entity,
                     depth=depth,
@@ -1657,7 +1680,7 @@ def graph_propose(
         ctx.set_pot_id(pot_id)
         payload = _load_json(file)
         result = run_engine_operation(
-            get_engine_client(pot).propose(
+            get_engine_client(pot_id).propose(
                 EngineProposeRequest(
                     mutation=_context_bound_mutation(payload),
                     ttl_seconds=_parse_ttl_seconds(ttl),
@@ -1708,7 +1731,7 @@ def graph_commit(
         quoted_plan = shlex.quote(plan_id)
         quoted_pot = shlex.quote(pot_id)
         result = commit_with_recovery(
-            get_engine_client(pot),
+            get_engine_client(pot_id),
             plan_id=plan_id,
             pot_id=pot_id,
             approved_by=approved_by,
@@ -1852,8 +1875,23 @@ def graph_bulk_apply(
             start_chunk=start_chunk,
             manifest=manifest,
         )
-        client = get_engine_client(pot)
+        client = get_engine_client(pot_id)
         ok = True
+        from potpie.cli.commit_recovery import commit_with_recovery, outcome_unknown
+
+        # A resume script reads this file, so it exists before the first
+        # engine call and is rewritten after every chunk, including one the
+        # daemon failed on.
+        _write_bulk_manifest(manifest, run)
+        # Suggested commands run later without `--host`, so they name the host
+        # whenever a bare pot ID would reach a different one.
+        origin = current_origin()
+        pot_ref = (
+            qualify(origin, pot_id)
+            if MANAGED in (origin, persisted_origin())
+            else pot_id
+        )
+        quoted_pot = shlex.quote(pot_ref)
 
         for chunk in chunks:
             index = int(chunk["index"])
@@ -1864,14 +1902,22 @@ def graph_bulk_apply(
             entry = _bulk_chunk_entry(chunk)
             run["chunks_attempted"] += 1
             run["operations_attempted"] += entry["operation_count"]
-            proposal = run_engine_operation(
-                client.propose(
-                    EngineProposeRequest(
-                        mutation=_context_bound_mutation(chunk["payload"]),
-                        ttl_seconds=ttl_seconds,
+            try:
+                proposal = run_engine_operation(
+                    client.propose(
+                        EngineProposeRequest(
+                            mutation=_context_bound_mutation(chunk["payload"]),
+                            ttl_seconds=ttl_seconds,
+                        )
                     )
                 )
-            )
+            except EngineClientError as exc:
+                ok = False
+                _bulk_record_engine_error(run, entry, exc, status="proposal_failed")
+                _write_bulk_manifest(manifest, run)
+                if not continue_on_error:
+                    break
+                continue
             entry["proposal"] = _bulk_proposal_summary(proposal)
             entry["plan_id"] = proposal.plan_id
 
@@ -1916,15 +1962,41 @@ def graph_bulk_apply(
                     break
                 continue
 
-            commit = run_engine_operation(
-                client.commit(
-                    EngineCommitRequest(
-                        plan_id=proposal.plan_id,
-                        approved_by=approved_by,
-                        verify=verify,
-                    )
-                )
+            quoted_plan = shlex.quote(proposal.plan_id)
+            history_command = (
+                f"potpie --json graph history --plan {quoted_plan} --pot {quoted_pot}"
             )
+            try:
+                commit = commit_with_recovery(
+                    client,
+                    plan_id=proposal.plan_id,
+                    pot_id=pot_id,
+                    approved_by=approved_by,
+                    verify=verify,
+                    history_command=history_command,
+                    retry_command=(
+                        f"potpie --json graph commit {quoted_plan} --verify "
+                        f"--pot {quoted_pot}"
+                    ),
+                    run=run_engine_outcome,
+                )
+            except EngineClientError as exc:
+                ok = False
+                if outcome_unknown(exc.error):
+                    # The chunk may have landed. Say so, and name the read that
+                    # settles it, so a resume does not apply it a second time.
+                    _bulk_record_engine_error(
+                        run, entry, exc, status="commit_outcome_unknown"
+                    )
+                    entry["outcome_unknown"] = True
+                    entry["history_command"] = history_command
+                    run["issues"][-1]["code"] = "commit_outcome_unknown"
+                else:
+                    _bulk_record_engine_error(run, entry, exc, status="commit_failed")
+                _write_bulk_manifest(manifest, run)
+                if not continue_on_error:
+                    break
+                continue
             entry["commit"] = _bulk_commit_summary(commit)
             verification = getattr(commit, "verification", None)
             if verification is not None and not verification.ok:
@@ -1959,20 +2031,42 @@ def graph_bulk_apply(
             if not entry["ok"] and not continue_on_error:
                 break
 
+        if verify:
+            # Committed counts are saved now, but the run stays nonterminal
+            # until the status read settles, so an interrupted read cannot
+            # leave a finished-and-verified manifest behind.
+            run["verification"] = {"status": "pending"}
+            _write_bulk_manifest(manifest, run)
+            try:
+                status = run_engine_operation(
+                    client.data_plane_status(EngineDataPlaneStatusRequest())
+                )
+                run["verification"] = _data_plane_status_payload(status)
+            except EngineClientError as exc:
+                # The committed counts stand; the run is not verified.
+                ok = False
+                code = str(getattr(exc.error, "code", "context_operation_failed"))
+                run["verification"] = {
+                    "ok": False,
+                    "status": "unavailable",
+                    "error": {"code": code, "message": str(exc)},
+                }
+                run["issues"].append(
+                    {
+                        "code": "verification_unavailable",
+                        "message": f"graph data-plane status failed: {exc}",
+                        "severity": "error",
+                    }
+                )
+
         run["ok"] = ok
         run["status"] = _bulk_run_status(run, dry_run=dry_run, ok=ok)
-        if verify:
-            status = run_engine_operation(
-                client.data_plane_status(EngineDataPlaneStatusRequest())
-            )
-            run["verification"] = _data_plane_status_payload(status)
-
         _write_bulk_manifest(manifest, run)
         _emit_graph_result(
             ctx,
             run,
             human=_bulk_human(run),
-            recommended_next_action=_bulk_next_action(run),
+            recommended_next_action=_bulk_next_action(run, pot_ref=pot_ref),
         )
         if not ok:
             raise typer.Exit(code=EXIT_VALIDATION)
@@ -2000,7 +2094,7 @@ def graph_history(
         bounds = _resolve_time_bounds(since=since, until=until, window=None)
         since_dt, until_dt = bounds.since, bounds.until
         result = run_engine_operation(
-            get_engine_client(pot).history(
+            get_engine_client(pot_id).history(
                 EngineHistoryRequest(
                     entity_key=entity,
                     claim_key=claim,
@@ -2036,7 +2130,7 @@ def graph_inbox_add(
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         result = run_engine_operation(
-            get_engine_client(pot).inbox_add(
+            get_engine_client(pot_id).inbox_add(
                 EngineInboxAddRequest(
                     summary=summary,
                     details=details,
@@ -2068,7 +2162,7 @@ def graph_inbox_list(
         bounds = _resolve_time_bounds(since=since, until=until, window=None)
         since_dt, until_dt = bounds.since, bounds.until
         result = run_engine_operation(
-            get_engine_client(pot).inbox_list(
+            get_engine_client(pot_id).inbox_list(
                 EngineInboxListRequest(
                     status=tuple(status or ()),
                     claimed_by=claimed_by,
@@ -2095,7 +2189,9 @@ def graph_inbox_show(
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         result = run_engine_operation(
-            get_engine_client(pot).inbox_show(EngineInboxShowRequest(item_id=item_id))
+            get_engine_client(pot_id).inbox_show(
+                EngineInboxShowRequest(item_id=item_id)
+            )
         )
         _emit_inbox_result(ctx, result)
 
@@ -2113,7 +2209,7 @@ def graph_inbox_claim(
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         result = run_engine_operation(
-            get_engine_client(pot).inbox_claim(
+            get_engine_client(pot_id).inbox_claim(
                 EngineInboxClaimRequest(item_id=item_id, claimed_by=claimed_by)
             )
         )
@@ -2135,7 +2231,7 @@ def graph_inbox_mark_applied(
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         result = run_engine_operation(
-            get_engine_client(pot).inbox_mark_applied(
+            get_engine_client(pot_id).inbox_mark_applied(
                 EngineInboxMarkAppliedRequest(
                     item_id=item_id,
                     closed_by=closed_by,
@@ -2161,7 +2257,7 @@ def graph_inbox_mark_rejected(
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         result = run_engine_operation(
-            get_engine_client(pot).inbox_mark_rejected(
+            get_engine_client(pot_id).inbox_mark_rejected(
                 EngineInboxMarkRejectedRequest(
                     item_id=item_id,
                     closed_by=closed_by,
@@ -2188,7 +2284,7 @@ def graph_inbox_close(
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         result = run_engine_operation(
-            get_engine_client(pot).inbox_close(
+            get_engine_client(pot_id).inbox_close(
                 EngineInboxCloseRequest(
                     item_id=item_id,
                     closed_by=closed_by,
@@ -2329,7 +2425,7 @@ def _run_quality_report(
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
         result = run_engine_operation(
-            get_engine_client(pot).quality(
+            get_engine_client(pot_id).quality(
                 EngineQualityRequest(
                     report=report,
                     subgraph=subgraph,
@@ -2362,14 +2458,11 @@ def graph_export(
         host = get_root_runtime()
         pot_id = resolve_pot_id(host, pot)
         ctx.set_pot_id(pot_id)
-        # The snapshot comes back as data and this process writes it, so an
-        # existing destination is refused before the engine reads anything.
-        path = local_path(file)
-        if path.exists() and not overwrite:
-            raise ValueError(
-                f"export destination already exists: {path}; pass --overwrite to "
-                "replace it"
-            )
+        # The snapshot comes back as data and this process writes it, so a
+        # destination it must not replace is refused before the engine reads
+        # anything.
+        recover_interrupted_replace(local_path(file))
+        check_export_destination(file, overwrite=overwrite)
         exported = run_engine_operation(
             get_engine_client(pot_id).export_snapshot(
                 EngineExportSnapshotRequest(version=2, include_resources=not graph_only)
@@ -3189,6 +3282,33 @@ def _bulk_issues_from_proposal(result, chunk_index: int) -> list[dict[str, Any]]
     return issues
 
 
+def _bulk_record_engine_error(
+    run: dict[str, Any],
+    entry: dict[str, Any],
+    exc: EngineClientError,
+    *,
+    status: str,
+) -> None:
+    """Record a daemon failure against its chunk instead of aborting the run."""
+    error = exc.error
+    entry["ok"] = False
+    entry["status"] = status
+    entry["error"] = {
+        "code": str(getattr(error, "code", "context_operation_failed")),
+        "message": str(exc),
+        "recommended_next_action": getattr(error, "recommended_next_action", None),
+    }
+    run["issues"].append(
+        {
+            "code": entry["error"]["code"],
+            "message": str(exc),
+            "severity": "error",
+            "chunk": entry["index"],
+        }
+    )
+    run["chunks"].append(entry)
+
+
 def _bulk_run_status(
     run: Mapping[str, Any],
     *,
@@ -3202,15 +3322,113 @@ def _bulk_run_status(
     return "validated" if dry_run else "committed"
 
 
-def _bulk_next_action(run: Mapping[str, Any]) -> str | None:
+def _bulk_next_action(run: Mapping[str, Any], *, pot_ref: str) -> str | None:
     if run.get("ok"):
         if run.get("dry_run"):
             return "Rerun without --dry-run to commit the proposed chunks."
         return None
-    for issue in run.get("issues") or ():
-        if isinstance(issue, Mapping) and issue.get("code") == "approval_required":
-            return "Review the chunk plan, then rerun with --approved-by when policy allows."
-    return "Inspect the failed chunk, fix the mutation input, and rerun with --start-chunk if earlier chunks succeeded."
+    issues = [i for i in run.get("issues") or () if isinstance(i, Mapping)]
+    if issues and all(i.get("code") == "verification_unavailable" for i in issues):
+        # Every chunk succeeded; only the read-only status check failed.
+        pot = shlex.quote(pot_ref)
+        if run.get("dry_run"):
+            return (
+                "All chunks validated and nothing was committed. Once the daemon "
+                f"is ready, check it with 'potpie --json graph status --pot {pot}', "
+                "then rerun without --dry-run to commit."
+            )
+        return (
+            "All chunks committed; do not rerun them. Once the daemon is ready, "
+            f"check the graph with 'potpie --json graph status --pot {pot}'."
+        )
+    return _bulk_recovery_advice(run, pot_ref=pot_ref)
+
+
+def _bulk_recovery_advice(run: Mapping[str, Any], *, pot_ref: str) -> str:
+    """Advice built from every chunk's outcome, so nothing applied is rerun.
+
+    With --continue-on-error, chunks after a failure can still commit, so the
+    first failure alone does not say where a resume is safe.
+    """
+    chunks = [
+        chunk
+        for chunk in run.get("chunks") or ()
+        if isinstance(chunk, Mapping) and chunk.get("status") != "skipped"
+    ]
+    pot = shlex.quote(pot_ref)
+    parts: list[str] = []
+    committed: list[int] = []
+    not_applied: list[int] = []
+    keyed = {
+        int(chunk.get("index") or 0): bool(chunk.get("idempotency_key"))
+        for chunk in chunks
+    }
+    for chunk in chunks:
+        index = int(chunk.get("index") or 0)
+        commit = chunk.get("commit")
+        if chunk.get("outcome_unknown"):
+            # It may have landed, so a resume from before it is not safe.
+            committed.append(index)
+            parts.append(
+                f"Chunk {index} may already be applied: check with "
+                f"'{chunk.get('history_command')}' before retrying it."
+            )
+        elif isinstance(commit, Mapping) and commit.get("ok"):
+            committed.append(index)
+            verification = commit.get("verification")
+            if isinstance(verification, Mapping) and not verification.get("ok"):
+                # Applied already; only its check can be repeated, through
+                # the saved plan.
+                plan = shlex.quote(str(chunk.get("plan_id") or ""))
+                advice = verification.get("recommended_next_action")
+                parts.append(
+                    f"Chunk {index} committed but did not verify; do not rerun it."
+                    + (f" {advice}" if advice and " --verify" not in advice else "")
+                    + f" Recheck it with 'potpie --json graph commit {plan} "
+                    f"--verify --pot {pot}'."
+                )
+        elif chunk.get("status") == "review_required":
+            not_applied.append(index)
+            parts.append(
+                f"Chunk {index} needs approval: review its plan, then rerun it "
+                "with --approved-by when policy allows."
+            )
+        else:
+            not_applied.append(index)
+    if not_applied:
+        first = min(not_applied)
+        listed = ", ".join(str(i) for i in not_applied)
+        later = [i for i in committed if i > first]
+        unkeyed = [i for i in later if not keyed.get(i)]
+        if unkeyed:
+            # Without its original key, a resumed chunk gets a new plan and
+            # its operations are written a second time.
+            parts.append(
+                f"Do not rerun with --start-chunk {first}: chunks "
+                f"{', '.join(str(i) for i in unkeyed)} committed or may have and "
+                f"have no idempotency key, so they would be written again. Retry "
+                f"chunks {listed} on their own instead."
+            )
+        elif later:
+            parts.append(
+                f"Chunks {listed} did not apply. Rerun with --start-chunk {first} "
+                "only with the original input and flags unchanged, including "
+                "--idempotency-key exactly as the first run passed or omitted it, "
+                "so every chunk keeps its key and reuses its plan."
+            )
+        else:
+            parts.append(
+                f"Chunks {listed} did not apply: fix their input and rerun with "
+                f"--start-chunk {first}."
+            )
+    else:
+        last = max((int(chunk.get("index") or 0) for chunk in chunks), default=0)
+        if last and last < int(run.get("chunks_total") or 0):
+            parts.append(f"Resume the rest with --start-chunk {last + 1}.")
+    return " ".join(parts) or (
+        "Inspect the failed chunk, fix the mutation input, and rerun with "
+        "--start-chunk if earlier chunks succeeded."
+    )
 
 
 def _bulk_human(run: Mapping[str, Any]) -> str:
@@ -3714,7 +3932,9 @@ def _emit_graph_read(
         return
 
     if normalized_format == "jsonl":
-        rows = _timeline_events(result, sort=sort, dedupe=dedupe, limit=event_limit)
+        rows, omitted = _limit_events(
+            _timeline_events(result, sort=sort, dedupe=dedupe), event_limit
+        )
         if not rows:
             rows = _raw_item_rows(result)
         payload = _read_payload(
@@ -3729,6 +3949,8 @@ def _emit_graph_read(
         payload["read_shape"] = "jsonl"
         payload["rows"] = rows
         payload["row_count"] = len(rows)
+        payload["omitted_event_count"] = omitted
+        payload["more_events_may_exist"] = engine_fetch_was_full(result)
     else:
         payload = _read_payload(
             result,
@@ -3775,7 +3997,20 @@ def _emit_read(
             typer.echo(line, err=True)
         for warning in warnings:
             typer.echo(f"! {warning}", err=True)
-        rows = _timeline_events(result, sort=sort, dedupe=dedupe, limit=event_limit)
+        rows, omitted = _limit_events(
+            _timeline_events(result, sort=sort, dedupe=dedupe), event_limit
+        )
+        if omitted:
+            typer.echo(
+                f"! omitted_events={omitted}: rerun with a larger --limit for more",
+                err=True,
+            )
+        if engine_fetch_was_full(result):
+            typer.echo(
+                "! more_events_may_exist: the read returned as many items as it "
+                "fetched",
+                err=True,
+            )
         if not rows:
             rows = _raw_item_rows(result)
         for row in rows:
@@ -4085,12 +4320,18 @@ def _read_payload(
         # `--format` is a rendering choice over the same items, so they stay
         # in the machine body too.
         return payload
-    events = _timeline_events(result, sort=sort, dedupe=dedupe, limit=event_limit)
+    events, omitted = _limit_events(
+        _timeline_events(result, sort=sort, dedupe=dedupe), event_limit
+    )
     if payload.get("detail") != "full":
         payload.pop("items", None)
     payload["read_shape"] = "events"
     payload["events"] = events
     payload["event_count"] = len(events)
+    # Counts only what --limit cut from this fetch; a full fetch can leave
+    # more behind in the graph, which more_events_may_exist reports.
+    payload["omitted_event_count"] = omitted
+    payload["more_events_may_exist"] = engine_fetch_was_full(result)
     payload["freshness"] = _timeline_freshness(events)
     return payload
 
@@ -4160,7 +4401,7 @@ def _read_human_body(
     )
     shaped_items = prepare_items(result)
     if _is_timeline_view(ctx.view):
-        events = _timeline_events(result, sort=sort, dedupe=dedupe, limit=event_limit)
+        events = _timeline_events(result, sort=sort, dedupe=dedupe)
         if format_ == "table":
             return render_timeline_table(result, events, shaped_items, ctx)
         if format_ == "events":
@@ -4211,7 +4452,6 @@ def _timeline_events(
     *,
     sort: str = "auto",
     dedupe: str = "auto",
-    limit: int | None = None,
 ) -> list[dict[str, Any]]:
     payload = result.to_dict()
     if not _is_timeline_view(payload.get("view")):
@@ -4235,8 +4475,20 @@ def _timeline_events(
             ordered.append(event)
             if key is not None:
                 by_key[key] = event
-    events = _sort_events(ordered, sort=sort)
-    return events[:limit] if limit is not None and limit >= 0 else events
+    return _sort_events(ordered, sort=sort)
+
+
+def _limit_events(
+    events: list[dict[str, Any]], limit: int | None
+) -> tuple[list[dict[str, Any]], int]:
+    """The first ``limit`` events, and how many that leaves out.
+
+    Timeline reads ask the engine for several times ``--limit`` so dedupe has
+    enough to work with, so the cut here is where results go missing.
+    """
+    if limit is None or limit < 0:
+        return events, 0
+    return events[:limit], max(0, len(events) - limit)
 
 
 def _events_from_item(item: Mapping[str, Any]) -> list[dict[str, Any]]:

@@ -14,7 +14,7 @@ import re
 
 _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # user:password@host  (covers x-access-token:<tok>@, oauth2:<tok>@, …)
-    (re.compile(r"://[^/\s:@]+:[^/\s@]+@"), "://***:***@"),
+    (re.compile(r"://[^/\s:@]*:[^/\s@]+@"), "://***:***@"),
     # GitHub tokens (classic / fine-grained / oauth / server / refresh)
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"), "***"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"), "***"),
