@@ -159,3 +159,60 @@ def test_a_dangling_repo_default_is_still_repaired_by_a_repeat_run(host) -> None
     active = host.pots.active_pot()
     assert active is not None
     assert host.pots.repo_default(repo="github.com/acme/shop") == active.pot_id
+
+
+def _ssh_checkout(tmp_path, monkeypatch):
+    repo = tmp_path / "sshrepo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "ssh://git@git.example.com:443/o/r.git"],
+        cwd=repo,
+        check=True,
+    )
+    monkeypatch.chdir(repo)
+
+
+def _linked(host, origin: str) -> list[str]:
+    from potpie.cli.commands import _common
+
+    rows = _common.repo_pot_candidates(host, origin, include_counts=False)
+    return [row["pot_id"] for row in rows["candidates"]]
+
+
+@pytest.mark.parametrize("path", ["source_add", "setup"])
+def test_an_older_ambiguous_source_is_rebound_not_reused(
+    host, tmp_path, monkeypatch, path: str
+) -> None:
+    """``git.example.com:443/o/r`` from an older version may mean HTTPS or SSH."""
+    from potpie.cli.commands import _common
+    from potpie.cli.commands.pots import register_repo_source
+
+    _ssh_checkout(tmp_path, monkeypatch)
+    pot = host.pots.create_pot(name="p", use=True)
+    legacy = host.pots.add_source(
+        pot_id=pot.pot_id, kind="repo", location="git.example.com:443/o/r"
+    )
+    https_443 = "https://git.example.com:443/o/r"
+    ssh = "ssh://git.example.com:443/o/r"
+
+    def _register():
+        if path == "setup":
+            step = _step(host.setup.run(_plan(repo=".")), "source")
+            if step.state != DONE:
+                raise ValueError(step.detail)
+            return
+        register_repo_source(host, pot_id=pot.pot_id, location=".", make_default=False)
+
+    with pytest.raises((ValueError, _common.CliExpectedFailureExit)):
+        _register()
+    assert [s.source_id for s in _repo_sources(host, pot.pot_id)] == [legacy.source_id]
+
+    # The rebind the refusal asks for: remove the old row, register again.
+    host.pots.remove_source(pot_id=pot.pot_id, source_id=legacy.source_id)
+    _register()
+
+    assert [s.location for s in _repo_sources(host, pot.pot_id)] == [ssh]
+    assert _linked(host, ssh) == [pot.pot_id]
+    assert _linked(host, https_443) == []
+    assert _linked(host, "https://git.example.com/o/r") == []
