@@ -289,7 +289,7 @@ def build_ui_api_router(
                     }
                     if p.pot_id in counts:
                         row.update(counts[p.pot_id])
-                    else:
+                    if "claims" not in row.get("counts", ()):
                         counts_complete = False
                     rows.append(row)
                     # Each host keeps its own pointer; the one that counts as

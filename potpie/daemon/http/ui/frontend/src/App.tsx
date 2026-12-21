@@ -520,10 +520,10 @@ export default function App() {
           {view !== "commits" && <><div className="canvas-stats">
             <div className="stat-pill">
               <span className="stat-seg">
-                <b>{counts.entities ?? 0}</b> entities
+                <b>{counts.entities ?? "—"}</b> entities
               </span>
               <span className="stat-seg">
-                <b>{counts.claims ?? 0}</b> claims
+                <b>{counts.claims ?? "—"}</b> claims
               </span>
             </div>
             <span className="stat-chip">{status?.backend_profile || "—"}</span>
