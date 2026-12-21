@@ -4,6 +4,7 @@ members = [
     "crates/potpie-core",
     "crates/potpie-store-api",
     "crates/potpie-store-memory",
+    "crates/potpie-store-lmdb",
 ]
 exclude = ["potpie/parsing"]
 

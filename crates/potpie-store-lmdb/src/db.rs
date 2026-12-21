@@ -1,0 +1,421 @@
+//! Per-pot LMDB environment management, bounded LRU handle cache, dynamic
+//! `map_size` growth, and `RoaringBitmap` index codecs.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use heed::byteorder::BE;
+use heed::types::{Bytes, Str, U32, U64};
+use heed::{Database, Env, EnvFlags, EnvOpenOptions, MdbError, RoTxn, RwTxn};
+use potpie_core::identity::pot_dir_name;
+use potpie_core::journal::{JournalLimits, JournalState};
+use potpie_store_api::{DurabilityMode, LocalStoreOptions, PotId, Revision, StoreError};
+use roaring::RoaringBitmap;
+
+pub const MAX_NAMED_DBS: u32 = 20;
+pub const MAX_MAP_RESIZE_ATTEMPTS: usize = 8;
+
+/// All named LMDB databases inside one per-pot environment.
+pub struct PotDb {
+    pub pot_id: String,
+    pub env: Env,
+    pub meta: Database<Str, Bytes>,
+    pub entities: Database<Str, Bytes>,
+    pub claims: Database<U32<BE>, Bytes>,
+    pub claim_by_record_id: Database<Str, U32<BE>>,
+    pub idx_predicate: Database<Str, Bytes>,
+    pub idx_subject: Database<Str, Bytes>,
+    pub idx_object: Database<Str, Bytes>,
+    pub idx_subgraph: Database<Str, Bytes>,
+    pub idx_environment: Database<Str, Bytes>,
+    /// Minority-set RoaringBitmaps (`"_invalidated"`, `"_retired"`).
+    pub idx_minority: Database<Str, Bytes>,
+    pub receipts: Database<Str, Bytes>,
+    pub commits: Database<U64<BE>, Bytes>,
+    pub commit_snapshots: Database<Str, Bytes>,
+    pub previews: Database<Str, Bytes>,
+    pub plans: Database<Str, Bytes>,
+    pub plan_reservations: Database<Str, Str>,
+    /// Serializes map_size growth against write transactions on this pot.
+    resize_gate: RwLock<usize>,
+    last_used: AtomicU64,
+}
+
+impl PotDb {
+    pub fn open(pot_id: &str, dir: &Path, options: LocalStoreOptions) -> Result<Self, StoreError> {
+        fs::create_dir_all(dir)
+            .map_err(|e| StoreError::Internal(format!("create pot dir {}: {e}", dir.display())))?;
+
+        let mut opts = EnvOpenOptions::new();
+        opts.max_dbs(MAX_NAMED_DBS);
+        opts.map_size(options.initial_map_bytes.max(1024 * 1024));
+        if options.durability == DurabilityMode::Bulk {
+            // SAFETY: Bulk mode explicitly trades per-txn fsync for throughput;
+            // callers invoke `sync_pot` after batch completion.
+            unsafe {
+                opts.flags(EnvFlags::NO_SYNC | EnvFlags::NO_META_SYNC);
+            }
+        }
+
+        // SAFETY: Each pot directory is owned by this `LmdbStore` instance and
+        // never opened twice concurrently within the same process (enforced by
+        // the `PotPool` mutex + bounded LRU cache).
+        let env = unsafe { opts.open(dir) }
+            .map_err(|e| StoreError::Internal(format!("open lmdb {}: {e}", dir.display())))?;
+
+        let mut wtxn = env.write_txn().map_err(map_heed_err)?;
+        let meta = env.create_database(&mut wtxn, Some("meta")).map_err(map_heed_err)?;
+        let entities = env.create_database(&mut wtxn, Some("entities")).map_err(map_heed_err)?;
+        let claims = env.create_database(&mut wtxn, Some("claims")).map_err(map_heed_err)?;
+        let claim_by_record_id = env
+            .create_database(&mut wtxn, Some("claim_by_record_id"))
+            .map_err(map_heed_err)?;
+        let idx_predicate = env
+            .create_database(&mut wtxn, Some("idx_predicate"))
+            .map_err(map_heed_err)?;
+        let idx_subject = env
+            .create_database(&mut wtxn, Some("idx_subject"))
+            .map_err(map_heed_err)?;
+        let idx_object = env
+            .create_database(&mut wtxn, Some("idx_object"))
+            .map_err(map_heed_err)?;
+        let idx_subgraph = env
+            .create_database(&mut wtxn, Some("idx_subgraph"))
+            .map_err(map_heed_err)?;
+        let idx_environment = env
+            .create_database(&mut wtxn, Some("idx_environment"))
+            .map_err(map_heed_err)?;
+        let idx_minority = env
+            .create_database(&mut wtxn, Some("idx_minority"))
+            .map_err(map_heed_err)?;
+        let receipts = env.create_database(&mut wtxn, Some("receipts")).map_err(map_heed_err)?;
+        let commits = env.create_database(&mut wtxn, Some("commits")).map_err(map_heed_err)?;
+        let commit_snapshots = env
+            .create_database(&mut wtxn, Some("commit_snapshots"))
+            .map_err(map_heed_err)?;
+        let previews = env.create_database(&mut wtxn, Some("previews")).map_err(map_heed_err)?;
+        let plans = env.create_database(&mut wtxn, Some("plans")).map_err(map_heed_err)?;
+        let plan_reservations = env
+            .create_database(&mut wtxn, Some("plan_reservations"))
+            .map_err(map_heed_err)?;
+        wtxn.commit().map_err(map_heed_err)?;
+
+        Ok(Self {
+            pot_id: pot_id.to_string(),
+            env,
+            meta,
+            entities,
+            claims,
+            claim_by_record_id,
+            idx_predicate,
+            idx_subject,
+            idx_object,
+            idx_subgraph,
+            idx_environment,
+            idx_minority,
+            receipts,
+            commits,
+            commit_snapshots,
+            previews,
+            plans,
+            plan_reservations,
+            resize_gate: RwLock::new(options.initial_map_bytes.max(1024 * 1024)),
+            last_used: AtomicU64::new(0),
+        })
+    }
+
+    /// Execute a read-only LMDB transaction under the resize read gate.
+    pub fn read_txn<T, F>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&RoTxn<'_>) -> Result<T, StoreError>,
+    {
+        let _gate = self
+            .resize_gate
+            .read()
+            .map_err(|_| StoreError::Internal("poisoned resize gate".into()))?;
+        let rtxn = self.env.read_txn().map_err(map_heed_err)?;
+        f(&rtxn)
+    }
+
+    /// Execute a write LMDB transaction with automatic dynamic `map_size` growth on `MapFull`.
+    pub fn write_txn<T, F>(&self, mut f: F) -> Result<T, StoreError>
+    where
+        F: FnMut(&mut RwTxn<'_>) -> Result<T, TxnErr>,
+    {
+        for _ in 0..MAX_MAP_RESIZE_ATTEMPTS {
+            let need_grow = {
+                let _gate = self
+                    .resize_gate
+                    .read()
+                    .map_err(|_| StoreError::Internal("poisoned resize gate".into()))?;
+                let mut wtxn = match self.env.write_txn() {
+                    Ok(t) => t,
+                    Err(heed::Error::Mdb(MdbError::MapFull)) => {
+                        drop(_gate);
+                        self.grow_map()?;
+                        continue;
+                    }
+                    Err(e) => return Err(map_heed_err(e)),
+                };
+                match f(&mut wtxn) {
+                    Ok(val) => match wtxn.commit() {
+                        Ok(()) => return Ok(val),
+                        Err(heed::Error::Mdb(MdbError::MapFull)) => true,
+                        Err(e) => return Err(map_heed_err(e)),
+                    },
+                    Err(TxnErr::MapFull) => {
+                        wtxn.abort();
+                        true
+                    }
+                    Err(TxnErr::Store(e)) => {
+                        wtxn.abort();
+                        return Err(e);
+                    }
+                }
+            };
+            if need_grow {
+                self.grow_map()?;
+            }
+        }
+        Err(StoreError::Internal(
+            "LMDB map_size remained full after max resize attempts".into(),
+        ))
+    }
+
+    fn grow_map(&self) -> Result<(), StoreError> {
+        let mut size = self
+            .resize_gate
+            .write()
+            .map_err(|_| StoreError::Internal("poisoned resize gate".into()))?;
+        let next_size = size.saturating_mul(2).max(2 * 1024 * 1024);
+        // SAFETY: Exclusive `resize_gate` write lock ensures zero active transactions
+        // exist on `self.env` in this process during `resize`.
+        unsafe { self.env.resize(next_size) }
+            .map_err(|e| StoreError::Internal(format!("LMDB resize to {next_size}: {e}")))?;
+        *size = next_size;
+        Ok(())
+    }
+
+    pub fn force_sync(&self) -> Result<(), StoreError> {
+        self.env.force_sync().map_err(map_heed_err)
+    }
+
+    pub fn read_revision(&self, txn: &RoTxn<'_>) -> Result<Revision, StoreError> {
+        match self.meta.get(txn, "revision").map_err(map_heed_err)? {
+            Some(bytes) if bytes.len() == 8 => {
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(bytes);
+                Ok(Revision(u64::from_le_bytes(arr)))
+            }
+            _ => Ok(Revision(0)),
+        }
+    }
+
+    pub fn write_revision(&self, wtxn: &mut RwTxn<'_>, rev: Revision) -> Result<(), TxnErr> {
+        self.meta
+            .put(wtxn, "revision", &rev.0.to_le_bytes())
+            .map_err(TxnErr::from_heed)
+    }
+
+    pub fn alloc_id(&self, wtxn: &mut RwTxn<'_>, prefix: &str) -> Result<String, TxnErr> {
+        let next = match self.meta.get(wtxn, "next_id").map_err(TxnErr::from_heed)? {
+            Some(bytes) if bytes.len() == 8 => {
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(bytes);
+                u64::from_le_bytes(arr)
+            }
+            _ => 1,
+        };
+        self.meta
+            .put(wtxn, "next_id", &(next + 1).to_le_bytes())
+            .map_err(TxnErr::from_heed)?;
+        Ok(format!("{prefix}-{next}"))
+    }
+
+    pub fn alloc_ordinal(&self, wtxn: &mut RwTxn<'_>) -> Result<u32, TxnErr> {
+        let next = match self
+            .meta
+            .get(wtxn, "next_ordinal")
+            .map_err(TxnErr::from_heed)?
+        {
+            Some(bytes) if bytes.len() == 4 => {
+                let mut arr = [0u8; 4];
+                arr.copy_from_slice(bytes);
+                u32::from_le_bytes(arr)
+            }
+            _ => 1,
+        };
+        self.meta
+            .put(wtxn, "next_ordinal", &(next + 1).to_le_bytes())
+            .map_err(TxnErr::from_heed)?;
+        Ok(next)
+    }
+
+    pub fn read_journal_state(&self, txn: &RoTxn<'_>) -> Result<JournalState, StoreError> {
+        match self.meta.get(txn, "journal_state").map_err(map_heed_err)? {
+            Some(bytes) => serde_json::from_slice(bytes)
+                .map_err(|e| StoreError::Journal(format!("corrupt journal_state: {e}"))),
+            None => Ok(JournalState {
+                pot_id: self.pot_id.clone(),
+                generation: "gen-1".to_string(),
+                sequence: 0,
+                head: None,
+                coverage_start: 1,
+                resource_generation: 0,
+                resource_guard: None,
+                rollback_enabled: false,
+                limits: JournalLimits::default(),
+            }),
+        }
+    }
+
+    pub fn write_journal_state(
+        &self,
+        wtxn: &mut RwTxn<'_>,
+        state: &JournalState,
+    ) -> Result<(), TxnErr> {
+        let bytes = serde_json::to_vec(state)
+            .map_err(|e| TxnErr::Store(StoreError::Journal(e.to_string())))?;
+        self.meta
+            .put(wtxn, "journal_state", &bytes)
+            .map_err(TxnErr::from_heed)
+    }
+}
+
+/// Internal transaction error distinguishing `MapFull` (retryable after resize)
+/// from semantic `StoreError`s.
+pub enum TxnErr {
+    MapFull,
+    Store(StoreError),
+}
+
+impl TxnErr {
+    pub fn from_heed(err: heed::Error) -> Self {
+        match err {
+            heed::Error::Mdb(MdbError::MapFull) => Self::MapFull,
+            other => Self::Store(map_heed_err(other)),
+        }
+    }
+}
+
+impl From<StoreError> for TxnErr {
+    fn from(e: StoreError) -> Self {
+        Self::Store(e)
+    }
+}
+
+pub fn map_heed_err(err: heed::Error) -> StoreError {
+    StoreError::Internal(format!("LMDB error: {err}"))
+}
+
+pub fn read_bitmap(
+    db: &Database<Str, Bytes>,
+    txn: &RoTxn<'_>,
+    key: &str,
+) -> Result<RoaringBitmap, StoreError> {
+    match db.get(txn, key).map_err(map_heed_err)? {
+        Some(bytes) => RoaringBitmap::deserialize_from(bytes)
+            .map_err(|e| StoreError::Internal(format!("corrupt roaring bitmap {key:?}: {e}"))),
+        None => Ok(RoaringBitmap::new()),
+    }
+}
+
+pub fn write_bitmap(
+    db: &Database<Str, Bytes>,
+    wtxn: &mut RwTxn<'_>,
+    key: &str,
+    bm: &RoaringBitmap,
+) -> Result<(), TxnErr> {
+    if bm.is_empty() {
+        db.delete(wtxn, key).map_err(TxnErr::from_heed)?;
+        return Ok(());
+    }
+    let mut buf = Vec::with_capacity(bm.serialized_size());
+    bm.serialize_into(&mut buf)
+        .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
+    db.put(wtxn, key, &buf).map_err(TxnErr::from_heed)
+}
+
+pub fn bitmap_insert(
+    db: &Database<Str, Bytes>,
+    wtxn: &mut RwTxn<'_>,
+    key: &str,
+    ordinal: u32,
+) -> Result<(), TxnErr> {
+    let mut bm = read_bitmap(db, wtxn, key).map_err(TxnErr::Store)?;
+    if bm.insert(ordinal) {
+        write_bitmap(db, wtxn, key, &bm)?;
+    }
+    Ok(())
+}
+
+pub fn bitmap_remove(
+    db: &Database<Str, Bytes>,
+    wtxn: &mut RwTxn<'_>,
+    key: &str,
+    ordinal: u32,
+) -> Result<(), TxnErr> {
+    let mut bm = read_bitmap(db, wtxn, key).map_err(TxnErr::Store)?;
+    if bm.remove(ordinal) {
+        write_bitmap(db, wtxn, key, &bm)?;
+    }
+    Ok(())
+}
+
+/// Bounded LRU pool of per-pot `PotDb` handles (LMDB uses 3 FDs per open pot).
+pub struct PotPool {
+    root: PathBuf,
+    options: LocalStoreOptions,
+    open: Mutex<BTreeMap<String, Arc<PotDb>>>,
+    clock: AtomicU64,
+}
+
+impl PotPool {
+    pub fn new(root: PathBuf, options: LocalStoreOptions) -> Result<Self, StoreError> {
+        fs::create_dir_all(&root)
+            .map_err(|e| StoreError::Internal(format!("create store root: {e}")))?;
+        Ok(Self {
+            root,
+            options,
+            open: Mutex::new(BTreeMap::new()),
+            clock: AtomicU64::new(1),
+        })
+    }
+
+    pub fn get_or_open(&self, pot_id: &PotId) -> Result<Arc<PotDb>, StoreError> {
+        let tick = self.clock.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self
+            .open
+            .lock()
+            .map_err(|_| StoreError::Internal("poisoned pool lock".into()))?;
+        if let Some(existing) = guard.get(pot_id.as_str()) {
+            existing.last_used.store(tick, Ordering::Relaxed);
+            return Ok(Arc::clone(existing));
+        }
+
+        // Evict least-recently-used unreferenced pot when at capacity.
+        let max_open = self.options.max_open_pots.max(1);
+        while guard.len() >= max_open {
+            let victim = guard
+                .iter()
+                .filter(|(_, db)| Arc::strong_count(db) == 1)
+                .min_by_key(|(_, db)| db.last_used.load(Ordering::Relaxed))
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(key) => {
+                    guard.remove(&key);
+                }
+                None => break,
+            }
+        }
+
+        let dir = self.root.join(pot_dir_name(pot_id.as_str()));
+        let db = Arc::new(PotDb::open(pot_id.as_str(), &dir, self.options)?);
+        db.last_used.store(tick, Ordering::Relaxed);
+        guard.insert(pot_id.0.clone(), Arc::clone(&db));
+        Ok(db)
+    }
+}
