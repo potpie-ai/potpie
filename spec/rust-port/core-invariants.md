@@ -1,0 +1,72 @@
+# `potpie-core` Formal Invariant Specification (Phase 0)
+
+Every invariant below MUST be enforced by `#![forbid(unsafe_code)]` Rust code in `potpie-core` and verified by Kani harnesses (`cargo kani`) and `proptest` suites before moving to Phase 2.
+
+## 1. Ontology Coherence (`potpie_core::ontology`)
+
+The catalog defines exactly 25 `EntityLabel`s, 28 `EdgeType`s (27 public plus private `RELATED_TO`, with 2 singletons: `OWNED_BY` and `SECTION_OF`), and 15 `RecordType`s matching `potpie_context_engine/core/ontology.py`.
+
+- **ONT-1 (Unique Prefixes):** Every `EntityLabel` maps to a unique, non-empty, ASCII lowercase `key_prefix` containing only `[a-z0-9_]`. Verified at compile time (`const fn` assertion) and Kani.
+- **ONT-2 (Endpoint Totality):** Every `allowed_pairs` entry on every `EdgeType` references either a valid `EntityLabel`, `@Scope` (resolving to the 6 scope-flagged entities: `Repository`, `Service`, `Environment`, `DataStore`, `Cluster`, `DeploymentTarget`), `@Activity` (resolving to `Activity`), or `*`.
+- **ONT-3 (Record Coherence):** Every `RecordType` maps to a valid `anchor_label: EntityLabel` and, when `emits_predicate` is `Some(p)`, `p` is a valid public `EdgeType` whose allowed subjects include `anchor_label`.
+- **ONT-4 (Truth-to-Strength Totality):** Every `TruthClass` maps deterministically to an `EvidenceStrength`:
+  - `authoritative_fact`, `source_observation` -> `deterministic` (1.00)
+  - `user_decision`, `preference`, `timeline_event` -> `attested` (0.80)
+  - `agent_claim` -> `stated` (0.60)
+  - `quality_finding` -> `inferred` (0.45)
+
+## 2. Entity Identity & Path Safety (`potpie_core::identity`)
+
+- **ID-1 (Strict Slug Grammar):** `is_valid_slug_body(s)` returns `true` iff `s` is non-empty ASCII matching `^[a-z0-9]([a-z0-9-]*[a-z0-9])?$` with NO trailing newline (`\n` / `\r`).
+- **ID-2 (Slugify Idempotency & Validity):** For any byte/string input `s`, if `slugify(s) == Ok(slug)`, then:
+  1. `is_valid_slug_body(&slug) == true`
+  2. `slugify(&slug) == Ok(slug)` (idempotent)
+  3. `slug` contains no leading hyphen, trailing hyphen, consecutive `--`, uppercase ASCII, or whitespace.
+- **ID-3 (External-ID Normalization):** `normalize_external_id(s)` trims, lowercases, replaces `' '` with `'-'`, preserves `[a-z0-9._/-]` when every byte is in that set, and falls back to `slugify` otherwise. Never returns empty or whitespace.
+- **ID-4 (Mint-Validate Round-Trip):** For every `EntityLabel` and valid input, `validate_entity_key(label, &mint_entity_key(label, input)?) == true`.
+- **ID-5 (Path-Safe `pot_dir_name`):** For any non-empty `pot_id`, `pot_dir_name(pot_id)` produces `<sanitized-body>-<sha256-16hex>` containing ONLY `[a-z0-9-]`, never empty, never containing `/`, `\`, `\0`, or `..`, and bounded in length (`<= 48 + 1 + 16 = 65` bytes).
+- **ID-6 (Deterministic `make_claim_key`):** `make_claim_key` produces a deterministic string prefixed with `claim:<pot>:<subgraph>:<subject>:<PREDICATE>:...` where `environment`, when non-empty, is lowercased and folded as `@<env>` so cross-environment claims never collide.
+
+## 3. Claim Lifecycle, Intervals & Frozen Closures (`potpie_core::claims`)
+
+Timestamps are represented as UTC epoch microseconds (`UtcMicros(i64)`), avoiding timezone ambiguity and floating-point drift.
+
+- **CLM-1 (Positive Interval Duration):** For any valid `ClaimInterval { valid_at, invalid_at, valid_until }`, whenever `valid_at = Some(start)`, every present bound `end` in `{invalid_at, valid_until}` satisfies `end > start`. `interval_end` is `min(invalid_at, valid_until)` over present bounds.
+- **CLM-2 (No Self-Supersession or Duplicate Predecessors):** A `ClaimWriteResolution` MUST have a non-empty `record_id`, unique `superseded_record_ids`, `record_id ∉ superseded_record_ids`, and when `existing == false`, `valid_at == Some(effective_at)`.
+- **CLM-3 (Overlap Symmetry & Correctness):** Two intervals `A` and `B` overlap iff NOT (`end(A) <= start(B)` or `end(B) <= start(A)`). Half-open `[start, end)` semantics: touching intervals (`end(A) == start(B)`) do NOT overlap. Proven symmetric (`overlaps(A, B) == overlaps(B, A)`).
+- **CLM-4 (Soft Closure Safety):** `close_claim_at(row, point, anchor)`:
+  - If `row.retired` or `interval_end(row) <= Some(point)` -> returns `row` unchanged (idempotent).
+  - If `interval_end(row) <= Some(anchor)` -> returns `Err(AlreadyClosedRequiresCorrection)`.
+  - If `row.valid_at >= Some(point)` -> returns `Err(ClosureBeforeStart)`.
+  - Otherwise sets `invalid_at = Some(point)`, preserving `valid_at` and guaranteeing CLM-1 on the result.
+- **CLM-5 (Non-Overlapping History):** `validate_incarnation_history` rejects any pair of rows sharing logical claim identity with overlapping intervals, and rejects any pair of active different-object deterministic/stable-source singleton claims in the same scope with overlapping intervals.
+
+## 4. Semantic Mutation Validation & Lowering (`potpie_core::mutations`)
+
+- **MUT-1 (Closed Contract Version):** Only `""` / `None` (defaulting to `"v1.5"`) and `"v1.5"` are accepted; any other version returns `Err(UnsupportedContractVersion)`.
+- **MUT-2 (Evidence Gate):** Any mutation asserting `TruthClass::AuthoritativeFact` or `TruthClass::SourceObservation` MUST carry at least one evidence ref with a `STRONG_AUTHORITY` (`repository_metadata`, `authoritative_code`, `external_system`, `ci_run`, `user_statement`). Low-authority and subjective classes (`agent_claim`, `quality_finding`, `user_decision`, `preference`, `timeline_event`) do not require evidence.
+- **MUT-3 (Entity Prefix Check):** `upsert_entity` / `patch_entity` / `link_entities` / `assert_claim` enforce that an entity's key prefix matches its declared `EntityLabel`'s canonical `key_prefix`.
+- **MUT-4 (Deterministic Fingerprints):** `request_fingerprint` hashes the canonical request payload excluding `expected_subgraph_versions`; `batch_fingerprint` hashes the lowered `MutationBatch`. Identical logical inputs always produce identical 64-hex SHA-256 digests.
+
+## 5. Uniform Ranker & Weighted RRF (`potpie_core::ranking`)
+
+Matches `potpie_context_engine/domain/ranking.py` exactly:
+
+- Weights:
+  - Standing (`query` empty): `semantic_similarity=1.3, strength=1.2, scope_overlap=1.1, corroboration=0.8, coverage_quality=0.5` (sum = `4.9`).
+  - Query-driven (`query` non-empty): `semantic_similarity=2.5, scope_overlap=1.1, strength=0.6, coverage_quality=0.5, corroboration=0.3` (sum = `5.0`).
+  - `freshness_preference == Fresh` adds `recency` weight `1.0` (standing) or `0.3` (query-driven).
+- Constants: `RECENCY_STRENGTH_FLOOR = 0.85`, `INVALIDATED_SCORE_FACTOR = 0.5`, `FUTURE_SKEW_SECS = 300`, `DEFAULT_HALF_LIFE_SECS = 30 * 86400`.
+- **RNK-1 (Finite Bounded Output):** For EVERY finite or non-finite (`NaN`, `±Inf`) input factor and ANY timestamp `valid_at`, `invalid_at`, `now`, `score` is finite (`!score.is_nan() && !score.is_infinite()`) and strictly `0.0 <= score <= 1.0`.
+- **RNK-2 (Strength Tier Monotonicity):** Because `RECENCY_STRENGTH_FLOOR = 0.85` removes at most 15% of strength while adjacent tiers differ by at least 20% (`1.00 * 0.85 = 0.85 > 0.80`; `0.80 * 0.85 = 0.68 > 0.60`; `0.60 * 0.85 = 0.51 > 0.45`; `0.45 * 0.85 = 0.3825 > 0.20`), at equal confidence `c > 0` and equal non-strength factors under `Balanced` or `Historical` freshness, the oldest possible claim (`recency = 0.0`) of a higher tier strictly outscores the newest possible claim (`recency = 1.0`) of the tier immediately below it.
+- **RNK-3 (Invalidated Discount):** An invalidated claim (`invalid_at <= now`) receives exactly `0.5 * active_score`, staying strictly `<= 0.5` and below an identical active claim.
+- **RNK-4 (Unscored Similarity Cap):** In a pool with measured finite similarities, `unscored_similarity = clamp(min(measured), 0.0, 0.5)`; when no candidate has a measured similarity, `unscored_similarity = 0.5`.
+- **RNK-5 (Total Deterministic Ordering):** Ranking breaks equal scores lexicographically by `candidate_key` ascending (never by hash-map or scan order).
+- **RNK-6 (Family Share Cap & RRF):** `weighted_rrf` and `family_max_share` enforce that no capped family exceeds `floor(max_items * share)` (when other families also contribute) and all fused scores remain finite and non-negative.
+
+## 6. Snapshot v2 & Journal Inverse (`potpie_core::snapshot`, `potpie_core::journal`)
+
+- **SNP-1 (Format & Referential Integrity):** `normalize_snapshot_v2` accepts only `format_version == "2"`, rejects unknown top-level/entity/claim fields, rejects reserved internal property keys, rejects duplicate conflicting entity keys or claim identities, and rejects any claim referencing a `subject_key` or `object_key` absent from `entities`.
+- **SNP-2 (Merge Safety):** `validate_snapshot_merge` rejects any reassigned physical `record_id`, any modified existing entity/claim incarnation, and any overlapping claim incarnation history across existing + incoming rows (CLM-5).
+- **JRN-1 (Server-Only Restore Types):** `RestorePlan` and `RestoreRecord` are constructed solely from verified journal hashes and do not implement `serde::Deserialize` on wire request envelopes.
+- **JRN-2 (Canonical Inverse Hash):** Computing `inverse_hash` over a `RestorePlan`'s records is deterministic and sensitive to any field/key/record change.
