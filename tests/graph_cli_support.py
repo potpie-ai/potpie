@@ -58,6 +58,12 @@ class _Pots:
     def list_sources(self, *, pot_id):
         return []
 
+    def list_repo_sources(self):
+        return []
+
+    def repo_default(self, *, repo):
+        return None
+
 
 class _NoSelectedPots:
     def active_pot(self):

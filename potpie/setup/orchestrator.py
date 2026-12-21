@@ -37,8 +37,12 @@ from potpie_context_engine.adapters.outbound.intelligence.local_embedder import 
     unsupported_embedding_model,
     upgraded_without_embeddings_extra,
 )
-from potpie_context_engine.domain.git_probe import current_git_remote
-from potpie_context_engine.core.repository_identity import repo_identity_key
+from potpie_context_engine.domain.git_probe import current_git_remote, run_git_probe
+from potpie_context_engine.core.repository_identity import (
+    repo_identity_key,
+    repo_ref_is_ambiguous,
+    repo_url_locator,
+)
 from potpie_context_engine.core.lifecycle import (
     DONE,
     FAILED,
@@ -429,6 +433,17 @@ class DefaultSetupOrchestrator:
         existing = _matching_repo_source(
             self.pots.list_sources(pot_id=active.pot_id), repo_key=repo_key
         )
+        if existing is not None and "://" in location:
+            refs = (getattr(existing, "location", ""), getattr(existing, "name", ""))
+            if any(repo_ref_is_ambiguous(str(ref or "")) for ref in refs):
+                # An older ``host:443/o/r`` row may mean the HTTPS or the SSH
+                # remote: reusing it keeps routing both here, rewriting guesses.
+                raise ValueError(
+                    f"repo source {existing.source_id} has no scheme, so it "
+                    f"cannot say whether it means '{location}'; "
+                    f"remove it with 'potpie source remove {existing.source_id}', "
+                    "then rerun setup"
+                )
         if existing is not None:
             self._converge_repo_default(location=location, pot_id=active.pot_id)
             return StepResult(
@@ -540,8 +555,9 @@ def _resolve_setup_repo_location(location: str) -> str:
     raw = (location or "").strip()
     if raw.lower() in (".", "current"):
         cwd = Path.cwd().resolve()
-        remote = _current_git_remote(cwd)
-        return remote or str(cwd)
+        # An origin with a port keeps its scheme, as ``source add repo .`` does.
+        origin = run_git_probe(["remote", "get-url", "origin"], cwd=cwd, timeout=2)
+        return repo_url_locator(origin) or _current_git_remote(cwd) or str(cwd)
     if raw.startswith((".", "~")):
         return str(Path(raw).expanduser().resolve(strict=False))
     return raw

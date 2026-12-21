@@ -40,7 +40,7 @@ from potpie.cli.telemetry.onboarding_events import (
     sanitized_failure_kind,
 )
 from potpie.cli.telemetry.usage_events import capture_usage_command_succeeded
-from potpie.cli.repo_location import repo_identity_key, resolve_repo_location
+from potpie.cli.repo_location import resolve_repo_location
 from potpie.cli.source_kinds import (
     SourceKind,
     known_tokens,
@@ -50,6 +50,10 @@ from potpie.cli.source_kinds import (
 from potpie.pots.directory import is_remote_repo_key
 from potpie.pots.resolution import is_archived, match_pot_ref
 from potpie_context_engine.core.errors import CapabilityNotImplemented
+from potpie_context_engine.core.repository_identity import (
+    repo_identity_key,
+    repo_ref_is_ambiguous,
+)
 from potpie_context_engine.requests import ResetContextRequest
 
 pot_app = typer.Typer(help="Pots: workspace/tenant boundaries.")
@@ -271,6 +275,32 @@ def _matching_repo_source(
     return None
 
 
+def _refuse_ambiguous_source(source: Any, *, pot_id: str, location: str) -> None:
+    """Refuse to reuse an older ``host:443/o/r`` row for a URL with a scheme.
+
+    That row may have been registered for the HTTPS or the SSH remote, so
+    keeping it would keep routing either clone here; rewriting it would guess.
+    """
+    refs = (
+        str(getattr(source, "location", "") or ""),
+        str(getattr(source, "name", "") or ""),
+    )
+    if not any(repo_ref_is_ambiguous(ref) for ref in refs if ref):
+        return
+    fail(
+        code="repo_source_ambiguous",
+        message=(
+            f"Pot {pot_id} already has repo source '{refs[0] or refs[1]}' "
+            f"({source.source_id}) with no scheme, so it cannot say whether it "
+            f"means '{location}' or another scheme on that port."
+        ),
+        next_action=(
+            f"remove it with 'potpie source remove {source.source_id} --pot "
+            f"{pot_id}', then register this checkout again"
+        ),
+    )
+
+
 def register_repo_source(
     host: Any,
     *,
@@ -294,6 +324,8 @@ def register_repo_source(
         resolved_location=resolved_location,
         repo_key=repo_key,
     )
+    if existing is not None and "://" in resolved_location:
+        _refuse_ambiguous_source(existing, pot_id=pot_id, location=resolved_location)
     if existing is not None:
         src = existing
     else:
@@ -570,6 +602,9 @@ def pot_default_clear(repo: str = typer.Option("current", "--repo")) -> None:
     with contract():
         host = get_root_runtime()
         repo_key = _repo_key_from_option(repo)
+        # Only the current key: ``host:443/o/r``, which older versions stored
+        # for ``https://host:443/o/r``, is also the current key of
+        # ``ssh://host:443/o/r``, so clearing it could drop the SSH default.
         cleared = pot_directory(runtime=host).clear_repo_default(repo=repo_key)
         emit(
             {"repo": repo_key, "cleared": cleared},

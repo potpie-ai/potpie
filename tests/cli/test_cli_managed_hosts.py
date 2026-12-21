@@ -63,6 +63,21 @@ def test_a_persisted_origin_that_is_no_longer_configured_degrades(
     assert host_registry.current_origin() == host_registry.LOCAL
 
 
+def test_an_unusable_managed_host_does_not_degrade_to_local(monkeypatch) -> None:
+    """A broken managed address must fail, not send writes to the local graph."""
+    host_registry.reset_for_tests()
+    monkeypatch.setattr(host_registry, "managed_endpoint", lambda: ("https://s", "t"))
+    host_registry.set_persisted_origin(host_registry.MANAGED)
+    monkeypatch.setattr(host_registry, "managed_endpoint", lambda: None)
+    monkeypatch.setattr(
+        host_registry, "managed_endpoint_problem", lambda: "bad POTPIE_MANAGED_URL"
+    )
+
+    assert host_registry.current_origin() == host_registry.MANAGED
+    with pytest.raises(Exception, match="bad POTPIE_MANAGED_URL"):
+        _common.get_engine_client()
+
+
 # --- listing ----------------------------------------------------------------
 
 

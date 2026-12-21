@@ -6,7 +6,7 @@ import dataclasses
 import math
 import re
 from collections.abc import Iterable, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from potpie_context_engine.core.repository_visibility import NO_REPOSITORY
 from potpie_context_engine.domain.words import words as split_words
@@ -175,10 +175,10 @@ def embedding_score(fact: str | None, query: str) -> float:
 
 def stamp_similarity(rows: Iterable[ClaimRow], query: str) -> list[ClaimRow]:
     """Sort rows by lexical similarity and stamp ``semantic_similarity``."""
+    # Ties break on the claim key, not on the backend's scan order.
     scored = sorted(
         ((embedding_score(row.fact, query), row) for row in rows),
-        key=lambda pair: pair[0],
-        reverse=True,
+        key=lambda pair: (-pair[0], claim_tie_key(pair[1])),
     )
     return stamp_scored_rows(scored)
 
@@ -201,6 +201,48 @@ def stamp_scored_rows(scored: Iterable[tuple[float, ClaimRow]]) -> list[ClaimRow
         )
         out.append(dataclasses.replace(row, properties=props))
     return out
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def newest_first(rows: Iterable[ClaimRow]) -> list[ClaimRow]:
+    """Rows newest ``valid_at`` first, undated last, ties by claim key.
+
+    A limit applied to storage order kept whichever rows the backend happened
+    to scan first, so a newer claim could be dropped before ranking saw it.
+    """
+
+    def instant(row: ClaimRow) -> int:
+        # Whole microseconds: a float timestamp cannot tell apart instants a
+        # microsecond apart far from 1970.
+        value = row.valid_at
+        if value is None:
+            return 0
+        if value.tzinfo is None or value.utcoffset() is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return -((value - _EPOCH) // timedelta(microseconds=1))
+
+    return sorted(
+        rows,
+        key=lambda row: (row.valid_at is None, instant(row), claim_tie_key(row)),
+    )
+
+
+def claim_tie_key(row: ClaimRow) -> tuple[str, str, str, str, str]:
+    """A stable order for claims that tie, keyless ones by their triple.
+
+    A tuple, not a joined string: keys may contain the separator, so
+    ``("a:b", "c")`` and ``("a", "b:c")`` would otherwise compare equal. The
+    record ID last separates incarnations of one claim read with history.
+    """
+    return (
+        row.claim_key or "",
+        row.predicate,
+        row.subject_key,
+        row.object_key,
+        row.record_id or "",
+    )
 
 
 # Concatenating with [] preserves native arrays and wraps legacy scalar
@@ -367,6 +409,8 @@ __all__ = [
     "claim_query_params",
     "embedding_score",
     "iso",
+    "newest_first",
+    "claim_tie_key",
     "parse_dt",
     "row_from_record",
     "stamp_scored_rows",
