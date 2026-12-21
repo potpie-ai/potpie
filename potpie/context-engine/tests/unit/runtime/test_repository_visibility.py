@@ -1197,3 +1197,27 @@ def test_the_stable_builder_takes_no_source_settings() -> None:
     ):
         with pytest.raises(TypeError, match=name):
             build_graph_runtime(*stores, **{name: lambda pot_id: None})
+
+
+def test_a_repository_hidden_by_url_hides_provenance_stored_with_its_port() -> None:
+    """Older writes stored ``host:443/o/r``; hiding the URL must hide them too."""
+    from potpie_context_engine.core.repository_visibility import allowed_lookup
+
+    lookup = allowed_lookup(
+        None, None, lambda _pot: ["https://git.example.com:443/acme/repo"]
+    )
+    allowed = lookup("pot")
+
+    assert not allowed.allows_repository("git.example.com:443/acme/repo")
+    assert not allowed.allows_repository("git.example.com/acme/repo")
+    assert allowed.allows_repository("git.example.com:8443/acme/repo")
+
+
+def test_a_portless_hidden_url_does_not_hide_another_endpoint() -> None:
+    from potpie_context_engine.core.repository_visibility import allowed_lookup
+
+    lookup = allowed_lookup(None, None, lambda _pot: ["https://git.example.com/a/r"])
+    allowed = lookup("pot")
+
+    assert not allowed.allows_repository("git.example.com/a/r")
+    assert allowed.allows_repository("git.example.com:22/a/r")

@@ -863,3 +863,243 @@ def test_graph_history_plan_returns_envelope() -> None:
             "include_claims": True,
         }
     ]
+
+
+@pytest.mark.parametrize(
+    ("app_name", "argv"),
+    [("graph", ["propose", "--file", "{file}"])],
+)
+def test_engine_calls_go_to_the_pot_the_cli_resolved(
+    monkeypatch, tmp_path, app_name, argv
+) -> None:
+    """The engine is asked for the pot the CLI resolved, not for raw ``--pot``.
+
+    Without ``--pot`` the engine used to receive a repository selector it
+    matched differently (exact keys only, else the active pot), so a command
+    run in a subdirectory of a linked repo reported one pot and wrote another.
+    """
+    from potpie.cli.main import app as root_app
+
+    seen: list[str | None] = []
+
+    class _Stop(Exception):
+        pass
+
+    def _client(pot=None, **_kwargs):
+        seen.append(pot)
+        raise _Stop
+
+    monkeypatch.setattr(graph, "get_root_runtime", lambda: None)
+    monkeypatch.setattr(graph, "resolve_pot_id", lambda *_a, **_k: "pot_linked")
+    monkeypatch.setattr(graph, "get_engine_client", _client)
+    payload_file = tmp_path / "mutation.json"
+    payload_file.write_text(json.dumps(_valid_mutation_payload()), encoding="utf-8")
+    argv = [arg.format(file=payload_file) for arg in argv]
+
+    CliRunner().invoke(graph.graph_app if app_name == "graph" else root_app, argv)
+
+    assert seen == ["pot_linked"]
+
+
+def test_a_failed_repo_lookup_is_refused_not_sent_to_the_active_pot(
+    monkeypatch, tmp_path
+) -> None:
+    """The resolved pot is authoritative now, so a failed lookup cannot guess."""
+    from types import SimpleNamespace
+
+    def _down():
+        raise OSError("store down")
+
+    directory = SimpleNamespace(
+        active_pot=lambda: SimpleNamespace(pot_id="pot_active"),
+        list_pots=lambda: [],
+        repo_default=lambda repo: None,
+        list_repo_sources=_down,
+    )
+    monkeypatch.setattr(_common, "_directory", lambda host=None: directory)
+    monkeypatch.setattr(_common, "_current_repo_identity", lambda: "/srv/shop")
+
+    with pytest.raises(_common.CliExpectedFailureExit) as raised:
+        _common.resolve_pot_id(None)
+
+    assert raised.value.error_code == "context_selection_unavailable"
+    assert raised.value.exit_code == _common.EXIT_UNAVAILABLE
+
+    # An unreadable pots.json is the user's file to repair, not a daemon outage.
+    from potpie.config.local_state import LocalStateUnreadableError
+
+    def _corrupt():
+        raise LocalStateUnreadableError(tmp_path / "pots.json", "not JSON")
+
+    directory.list_repo_sources = _corrupt
+    with pytest.raises(LocalStateUnreadableError):
+        _common.resolve_pot_id(None)
+
+
+def test_a_failed_pot_listing_does_not_mark_the_repo_default_stale(
+    monkeypatch,
+) -> None:
+    """A default that cannot be checked is refused, not skipped for the active pot."""
+    from types import SimpleNamespace
+
+    def _down():
+        raise OSError("store down")
+
+    directory = SimpleNamespace(
+        active_pot=lambda: SimpleNamespace(pot_id="pot_active"),
+        list_pots=_down,
+        repo_default=lambda repo: "pot_default",
+        list_repo_sources=lambda: [],
+    )
+    monkeypatch.setattr(_common, "_directory", lambda host=None: directory)
+    monkeypatch.setattr(_common, "_current_repo_identity", lambda: "/srv/shop")
+
+    with pytest.raises(_common.CliExpectedFailureExit) as raised:
+        _common.resolve_pot_id(None)
+
+    assert raised.value.error_code == "context_selection_unavailable"
+
+
+def test_https_and_ssh_defaults_on_port_443_stay_separate(monkeypatch) -> None:
+    """``host:443/o/r`` is the SSH origin's key, never an HTTPS fallback.
+
+    Older versions stored ``https://host:443/o/r`` under that key too, so it
+    cannot say whose default it holds; reading or clearing it for the HTTPS
+    origin would act on the SSH default.
+    """
+    from types import SimpleNamespace
+
+    from potpie.cli import repo_location
+    from potpie.cli.commands import pots
+    from potpie.cli.main import app
+
+    defaults = {
+        "git.example.com/o/r": "pot_https",
+        "git.example.com:443/o/r": "pot_ssh",
+    }
+
+    def _clear(*, repo):
+        return defaults.pop(repo, None) is not None
+
+    directory = SimpleNamespace(
+        active_pot=lambda: SimpleNamespace(pot_id="pot_active"),
+        list_pots=lambda: [
+            SimpleNamespace(pot_id=pid, name=pid, archived=False)
+            for pid in ("pot_https", "pot_ssh", "pot_active")
+        ],
+        repo_default=lambda repo: defaults.get(repo),
+        clear_repo_default=_clear,
+        list_repo_sources=lambda: [],
+        list_sources=lambda pot_id: [],
+    )
+    monkeypatch.setattr(_common, "_directory", lambda host=None: directory)
+    monkeypatch.setattr(pots, "pot_directory", lambda **_k: directory)
+    monkeypatch.setattr(pots, "get_root_runtime", lambda: None)
+    https = "https://git.example.com:443/o/r"
+    ssh = "ssh://git.example.com:443/o/r"
+
+    def _clear_https():
+        result = CliRunner().invoke(
+            app, ["--json", "pot", "default", "clear", "--repo", https]
+        )
+        assert result.exit_code == 0, result.output
+        return json.loads(result.output)["cleared"]
+
+    assert _clear_https() is True
+    assert _clear_https() is False
+    assert defaults == {"git.example.com:443/o/r": "pot_ssh"}
+    assert (
+        _common.repo_pot_candidates(None, https, include_counts=False)["default_pot_id"]
+        is None
+    )
+    assert (
+        _common.repo_pot_candidates(None, ssh, include_counts=False)["default_pot_id"]
+        == "pot_ssh"
+    )
+
+    # Routing from an HTTPS clone does not pick up the SSH default either.
+    monkeypatch.setattr(
+        repo_location, "run_git_probe", lambda *_a, **_k: https + ".git"
+    )
+    assert _common.resolve_pot_scope(None) == ("pot_active", "active_pot")
+    monkeypatch.setattr(repo_location, "run_git_probe", lambda *_a, **_k: ssh)
+    assert _common.resolve_pot_scope(None) == ("pot_ssh", "repo_default")
+
+
+def test_an_ssh_source_on_port_443_never_links_an_https_clone(monkeypatch) -> None:
+    """Both HTTPS spellings of one endpoint route alike; the SSH clone links."""
+    from types import SimpleNamespace
+
+    from potpie.cli import repo_location
+
+    ssh = "ssh://git.example.com:443/o/r.git"
+    directory = SimpleNamespace(
+        active_pot=lambda: SimpleNamespace(pot_id="pot_active"),
+        list_pots=lambda: [
+            SimpleNamespace(pot_id=pid, name=pid, archived=False)
+            for pid in ("pot_ssh", "pot_active")
+        ],
+        repo_default=lambda repo: None,
+        list_repo_sources=lambda: [
+            SimpleNamespace(pot_id="pot_ssh", pot_name="ssh", name=ssh, location=ssh)
+        ],
+    )
+    monkeypatch.setattr(_common, "_directory", lambda host=None: directory)
+
+    for origin, expected in (
+        ("https://git.example.com/o/r.git", ("pot_active", "active_pot")),
+        ("https://git.example.com:443/o/r.git", ("pot_active", "active_pot")),
+        (ssh, ("pot_ssh", "linked_repo")),
+    ):
+        monkeypatch.setattr(
+            repo_location, "run_git_probe", lambda *_a, _o=origin, **_k: _o
+        )
+        assert _common.resolve_pot_scope(None) == expected, origin
+
+
+def test_the_daemon_selector_keeps_the_scheme_when_an_older_spelling_exists(
+    monkeypatch,
+) -> None:
+    from potpie.cli import repo_location
+
+    monkeypatch.setattr(
+        repo_location,
+        "run_git_probe",
+        lambda *_a, **_k: "https://user:tok@github.com:443/acme/shop.git",
+    )
+
+    selector = _common._context_selector(None)
+
+    assert (selector.kind, selector.value) == (
+        "repository",
+        "https://github.com:443/acme/shop",
+    )
+
+
+@pytest.mark.parametrize("alias", [" current ", " . ", "  "])
+def test_a_padded_current_alias_means_the_current_repo(monkeypatch, alias) -> None:
+    monkeypatch.setattr(
+        _common, "_current_repo_keys", lambda: ("github.com/acme/shop",)
+    )
+
+    assert _common.repo_keys_from_option(alias) == ("github.com/acme/shop",)
+
+
+def test_an_ipv6_origin_keeps_its_brackets_in_the_daemon_selector(monkeypatch) -> None:
+    from pathlib import Path
+
+    from potpie.cli import repo_location
+    from potpie_context_engine.core.repository_identity import normalize_repo_ref
+
+    monkeypatch.setattr(
+        repo_location,
+        "run_git_probe",
+        lambda *_a, **_k: "https://[2001:db8::1]:443/acme/shop.git",
+    )
+
+    locator = repo_location.current_git_remote_locator(Path("."))
+
+    assert locator == "https://[2001:db8::1]:443/acme/shop"
+    assert normalize_repo_ref(locator) == normalize_repo_ref(
+        "https://[2001:db8::1]/acme/shop"
+    )

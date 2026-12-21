@@ -36,7 +36,7 @@ from potpie_context_engine.application.readers._common import (
     dedupe_claim_rows,
     row_matches_query,
 )
-from potpie_context_engine.core.ports.claim_query import ClaimRow
+from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter, ClaimRow
 from potpie_context_engine.domain.ranking import Candidate, RankedItem, RankingService
 
 
@@ -2187,6 +2187,161 @@ def test_infra_topology_depth_disclosure_reader_bound_is_the_view_contracts_boun
         2,
         response.meta["effective_depth"],
     )
+
+
+def test_find_claims_limit_keeps_the_newest_claims_not_storage_order() -> None:
+    store = InMemoryClaimQueryStore()
+    for day, key in ((1, "old"), (30, "newest"), (10, "middle")):
+        store.add(
+            _row(
+                predicate="DECIDED",
+                subject_key=f"decision:{key}",
+                object_key="service:ledger",
+                valid_at=_NOW - timedelta(days=100 - day),
+                claim_key=f"claim:{key}",
+            )
+        )
+    rows = store.find_claims(ClaimQueryFilter(pot_id="pot-1", limit=2))
+    assert [row.claim_key for row in rows] == ["claim:newest", "claim:middle"]
+
+
+def test_newest_first_tells_apart_claims_a_microsecond_apart() -> None:
+    from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
+        newest_first,
+    )
+
+    # Far from 1970, so float timestamps of these two instants are equal.
+    base = datetime(3000, 1, 1, tzinfo=timezone.utc)
+    older = _row(
+        predicate="DECIDED",
+        subject_key="decision:b",
+        object_key="service:x",
+        valid_at=base,
+        claim_key="claim:a-older",
+    )
+    newer = replace(
+        older, valid_at=base + timedelta(microseconds=1), claim_key="claim:b-newer"
+    )
+    assert newest_first([older, newer])[0].claim_key == "claim:b-newer"
+
+
+def test_query_ties_between_keyless_claims_break_on_their_triple() -> None:
+    store = InMemoryClaimQueryStore()
+    for subject in ("decision:z", "decision:a"):
+        row = _row(
+            predicate="DECIDED",
+            subject_key=subject,
+            object_key="service:ledger",
+            fact="use postgres for ledger storage",
+        )
+        store.add(replace(row, claim_key=None))
+    rows = store.find_claims(
+        ClaimQueryFilter(pot_id="pot-1", fact_query="postgres ledger", limit=1)
+    )
+    assert [row.subject_key for row in rows] == ["decision:a"]
+
+
+def test_query_ties_tell_apart_keyless_triples_that_join_to_the_same_text() -> None:
+    store = InMemoryClaimQueryStore()
+    for subject, obj in (("entity:a:b", "c"), ("entity:a", "b:c")):
+        row = _row(
+            predicate="DECIDED",
+            subject_key=subject,
+            object_key=obj,
+            fact="use postgres for ledger storage",
+        )
+        store.add(replace(row, claim_key=None))
+    rows = store.find_claims(
+        ClaimQueryFilter(pot_id="pot-1", fact_query="postgres ledger", limit=1)
+    )
+    assert [row.subject_key for row in rows] == ["entity:a"]
+
+
+def test_prior_bugs_reader_lists_verification_outcomes_newest_first() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="RESOLVED",
+            subject_key="fix:pool-size",
+            object_key="bug_pattern:queuepool",
+            fact="raise pool size",
+        )
+    )
+    # Stored oldest first, so storage order and time order disagree.
+    for hours, fact in ((5, "check passed"), (1, "check failed")):
+        store.add(
+            _row(
+                predicate="VERIFIED",
+                subject_key=f"verification:{hours}",
+                object_key="fix:pool-size",
+                fact=fact,
+                valid_at=_NOW - timedelta(hours=hours),
+            )
+        )
+    from potpie_context_engine.application.readers.prior_bugs import (
+        _verification_outcomes,
+    )
+
+    outcomes = _verification_outcomes(store.rows, entity_details={})
+    facts = [item["fact"] for item in outcomes["fix:pool-size"]["items"]]
+    assert facts == ["check failed", "check passed"]
+
+    # Far from 1970 a float timestamp cannot tell these apart.
+    far = datetime(3000, 1, 1, tzinfo=timezone.utc)
+    rows = [
+        _row(
+            predicate="VERIFIED",
+            subject_key=f"verification:{fact}",
+            object_key="fix:pool-size",
+            fact=fact,
+            valid_at=far + timedelta(microseconds=offset),
+        )
+        for offset, fact in ((0, "earlier"), (1, "later"))
+    ]
+    outcomes = _verification_outcomes(rows, entity_details={})
+    facts = [item["fact"] for item in outcomes["fix:pool-size"]["items"]]
+    assert facts == ["later", "earlier"]
+
+
+def test_newest_first_puts_undated_last_and_compares_offsets_as_instants() -> None:
+    from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
+        newest_first,
+    )
+
+    base = _row(predicate="DECIDED", subject_key="decision:x", object_key="service:y")
+    utc = replace(
+        base,
+        claim_key="claim:utc",
+        valid_at=datetime(2026, 5, 1, 5, tzinfo=timezone.utc),
+    )
+    ist = replace(
+        base,
+        claim_key="claim:ist",
+        valid_at=datetime.fromisoformat("2026-05-01T09:00:00+05:30"),
+    )
+    undated = replace(base, claim_key="claim:none", valid_at=None)
+    # 09:00+05:30 is 03:30Z, older than 05:00Z.
+    assert [r.claim_key for r in newest_first([undated, ist, utc])] == [
+        "claim:utc",
+        "claim:ist",
+        "claim:none",
+    ]
+
+
+def test_query_ties_between_incarnations_of_one_claim_break_on_record_id() -> None:
+    store = InMemoryClaimQueryStore()
+    row = _row(
+        predicate="DECIDED",
+        subject_key="decision:a",
+        object_key="service:ledger",
+        fact="use postgres for ledger storage",
+    )
+    for record_id in ("rec:b", "rec:a"):
+        store.add(replace(row, record_id=record_id))
+    rows = store.find_claims(
+        ClaimQueryFilter(pot_id="pot-1", fact_query="postgres ledger", limit=1)
+    )
+    assert [r.record_id for r in rows] == ["rec:a"]
 
 
 def test_claim_corroboration_counts_one_document_once() -> None:

@@ -42,6 +42,13 @@ from .falkordb_pots import FalkorDBGraphProvider
 # Neither the vector nor the exact-text tokens are read from a returned claim.
 _PROPS = f"r{{.*, fact_embedding: NULL, {TEXT_TOKENS}: NULL}} AS props"
 
+# Nearest first, ties in ``claim_tie_key`` order, so a LIMIT inside the query
+# keeps the claim the reader's own tie-break would.
+_NEAREST_FIRST = (
+    "score ASC, coalesce(r.claim_key, '') ASC, r.name ASC, r.subject_key ASC, "
+    "r.object_key ASC, coalesce(r.record_id, r.uuid, '') ASC"
+)
+
 #: A read naming predicates and at most this many claim keys starts from the
 #: ``claim_key`` index instead of the predicate index. Measured on a pot of
 #: 200,000 claims: 152 keys are found 4 times faster than through a predicate
@@ -342,7 +349,7 @@ def build_claims_query(
         params["embedding"] = embedding
         cypher += (
             " WITH r, vec.cosineDistance(r.fact_embedding, vecf32($embedding)) "
-            "AS score ORDER BY score ASC"
+            f"AS score ORDER BY {_NEAREST_FIRST}"
             + (" LIMIT $limit" if limit is not None else "")
             + f" RETURN {_PROPS}, score"
         )
@@ -424,12 +431,12 @@ def build_vector_query(
         "CALL db.idx.vector.queryRelationships('RELATES_TO', 'fact_embedding', "
         "$k, vecf32($embedding)) YIELD relationship AS r, score"
         + (" WHERE " + " AND ".join(where) if where else "")
-        + f" RETURN {_PROPS}, score ORDER BY score ASC"
+        + f" WITH r, score ORDER BY {_NEAREST_FIRST}"
     )
     if limit is not None:
         params["limit"] = int(limit)
         cypher += " LIMIT $limit"
-    return ClaimsQuery(cypher, params)
+    return ClaimsQuery(cypher + f" RETURN {_PROPS}, score", params)
 
 
 #: How many claims of a pot's own graph carry each predicate. One pass over

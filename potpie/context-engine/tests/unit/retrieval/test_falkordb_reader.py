@@ -249,7 +249,9 @@ def test_fact_query_uses_native_relationship_vector_index_when_embedder_present(
     assert params["k"] == 50
     # The page is cut inside the query, a little wider than the read's limit
     # for the checks that run on hydrated rows.
-    assert cypher.endswith("LIMIT $limit")
+    assert "LIMIT $limit RETURN" in cypher
+    # Ties are ordered by claim key before the LIMIT can cut them.
+    assert cypher.index("claim_key") < cypher.index("LIMIT $limit")
     assert 1 < params["limit"] < params["k"]
     assert rows[0].subject_key == "a"
     assert rows[0].properties["semantic_similarity"] == pytest.approx(0.88)
@@ -283,6 +285,30 @@ def test_fact_query_falls_back_to_lexical_when_embedder_fails() -> None:
     assert "db.idx.vector.queryRelationships" not in graph.captured[0][0]
     assert rows[0].subject_key == "a"
     assert rows[0].properties["semantic_similarity"] > 0
+
+
+def test_short_page_text_matches_break_ties_on_the_claim_key() -> None:
+    graph = _props_graph(
+        *[
+            {
+                "group_id": "p1",
+                "name": "X",
+                "subject_key": key,
+                "object_key": "o",
+                "claim_key": f"claim:{key}",
+                "fact": "connection pool exhausted",
+            }
+            for key in ("z", "a")
+        ]
+    )
+    store = FalkorDBClaimQueryStore(settings=object(), graph=graph)  # type: ignore[arg-type]
+    rows = store._text_matches(
+        ClaimQueryFilter(pot_id="p1", fact_query="connection pool"),
+        datetime.now(timezone.utc),
+        1,
+        [],
+    )
+    assert [row.claim_key for row in rows] == ["claim:a"]
 
 
 def test_limit_truncates() -> None:
@@ -557,7 +583,9 @@ def test_limit_is_filled_when_rows_fail_checks_made_after_hydration(ranked) -> N
     if ranked:
         # No vector index: ranked exactly, nearest first, inside the query.
         cypher = graph.captured[-1][0]
-        assert "ORDER BY score ASC LIMIT $limit" in cypher
+        # Ties are ordered by claim key before the LIMIT can cut them.
+        assert "ORDER BY score ASC, coalesce(r.claim_key, '') ASC" in cypher
+        assert cypher.index("claim_key") < cypher.index("LIMIT $limit")
         assert rows[0].properties["semantic_similarity"] == pytest.approx(0.6)
 
 
@@ -657,6 +685,35 @@ def test_vector_page_widens_when_label_checks_leave_it_short() -> None:
     # First a page of the limit plus its margin, then every neighbour.
     assert pages == [19, None]
     assert not any("vec.cosineDistance" in c for c, _ in graph.captured)
+
+
+@pytest.mark.parametrize("limit", (1, 5))
+def test_tied_vector_hits_break_on_the_claim_key(limit) -> None:
+    def claim(key):
+        return {
+            "group_id": "p1",
+            "name": "X",
+            "subject_key": key,
+            "object_key": "o",
+            "claim_key": f"claim:{key}",
+            "fact": "match",
+        }
+
+    # Same distance, scanned z first. A short page (limit 5) also goes
+    # through the merge with text matches.
+    graph = _DispatchGraph(
+        [[claim("z"), 0.2], [claim("a"), 0.2]],
+        [["z", ["Entity"]], ["a", ["Entity"]], ["o", ["Entity"]]],
+    )
+    store = FalkorDBClaimQueryStore(
+        settings=object(), graph=graph, embedder=_FakeEmbedder()
+    )  # type: ignore[arg-type]
+
+    rows = store.find_claims(
+        ClaimQueryFilter(pot_id="p1", fact_query="match", limit=limit)
+    )
+
+    assert [row.claim_key for row in rows] == ["claim:a", "claim:z"][:limit]
 
 
 @pytest.mark.parametrize(
