@@ -68,6 +68,7 @@ from potpie_context_engine.core.ports.resource_store import (
 )
 from potpie_context_engine.core.resource_to_semantic import document_key, section_key
 from potpie_context_engine.core.search_profile import annotate, defer_plan, statement
+from potpie_context_engine.domain.stopwords import FILLER_WORDS
 from potpie_context_engine.adapters.outbound.local_paths import default_home
 from potpie_context_engine.adapters.outbound.resources.index._unimplemented import (
     UnimplementedSemanticArm,
@@ -325,22 +326,9 @@ _MAX_IDLE_READERS = 8
 # "why/did/we" hit everything, while the one chunk containing "CRDTs" ranked
 # fifth.
 #
-# Kept deliberately small and closed-class: articles, pronouns, prepositions,
-# auxiliaries, and the question words. Nothing here can be the answer to
-# anything. Domain words a user might plausibly search for ("no", "not", "off",
-# "all") are NOT here — an operator searching "not cumulative" means it.
-_STOPWORDS = frozenset(
-    """
-    a an the this that these those
-    i we you he she it they them us me my our your its their
-    is am are was were be been being do does did doing done
-    have has had having will would shall should can could may might must
-    of in on at to from by for with without into onto over under about as
-    and or but if then than so because while during before after
-    what when where which who whom whose why how
-    there here any some each every
-    """.split()
-)
+# The list is :data:`potpie_context_engine.domain.stopwords.FILLER_WORDS`,
+# shared with the graph readers' match checks.
+_STOPWORDS = FILLER_WORDS
 
 
 @dataclass(frozen=True, slots=True)

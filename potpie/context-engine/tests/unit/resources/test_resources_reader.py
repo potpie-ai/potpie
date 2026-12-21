@@ -540,9 +540,3 @@ def test_term_coverage_counts_a_repeated_query_word_once() -> None:
 
     terms = ["auth"] * 5 + ["billing"]
     assert term_coverage("auth tokens rotate daily", terms) == 0.5
-
-
-def test_index_result_keeps_calibration_as_its_seventh_positional_field() -> None:
-    result = IndexSearchResult("sqlite_fts", "hybrid", (), 0, 0, None, True)
-    assert result.similarity_calibrated is True
-    assert result.query_terms is None

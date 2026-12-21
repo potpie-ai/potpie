@@ -95,6 +95,13 @@ class InMemoryClaimQueryStore:
         """Active semantic-match mode: ``vector`` (embedder) or ``lexical``."""
         return "vector" if self.embedder is not None else "lexical"
 
+    @property
+    def scores_calibrated(self) -> bool:
+        """Whether query scores come from an embedder whose scale was measured."""
+        return bool(
+            self.embedder is not None and getattr(self.embedder, "calibrated", False)
+        )
+
     # ------------------------------------------------------------------
     # Loading helpers (used by tests + benches to populate the store)
     # ------------------------------------------------------------------

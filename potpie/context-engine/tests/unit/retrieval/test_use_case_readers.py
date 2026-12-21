@@ -34,6 +34,7 @@ from potpie_context_engine.application.readers._common import (
     claim_semantic_similarity,
     coverage_status_for,
     dedupe_claim_rows,
+    keep_relevant_rows,
     row_matches_query,
 )
 from potpie_context_engine.core.ports.claim_query import ClaimQueryFilter, ClaimRow
@@ -2499,6 +2500,149 @@ def test_decisions_reader_query_drops_far_rows_and_reports_coverage_by_match() -
     assert response.meta["best_similarity"] > 0.5
 
 
+def test_keep_relevant_rows_does_not_bring_back_a_cut_decision_through_a_neighbour() -> (
+    None
+):
+    rows = [
+        _scored(
+            _row(
+                predicate="DECIDED",
+                subject_key="decision:a",
+                object_key="service:ledger",
+            ),
+            0.9,
+        ),
+        _scored(
+            _row(
+                predicate="AUTHORED_BY",
+                subject_key="decision:a",
+                object_key="person:alice",
+            ),
+            None,
+        ),
+        _scored(
+            _row(
+                predicate="DECIDED", subject_key="decision:b", object_key="service:web"
+            ),
+            0.1,
+        ),
+        # Shares alice with decision:a, but belongs to the decision that was cut.
+        _scored(
+            _row(
+                predicate="AUTHORED_BY",
+                subject_key="decision:b",
+                object_key="person:alice",
+            ),
+            None,
+        ),
+        _scored(
+            _row(predicate="AFFECTS", subject_key="decision:b", object_key="team:web"),
+            None,
+        ),
+    ]
+    kept = keep_relevant_rows(
+        rows, ReadRequest(pot_id="pot-1", query="ledger database")
+    )
+    assert [(r.subject_key, r.object_key) for r in kept] == [
+        ("decision:a", "service:ledger"),
+        ("decision:a", "person:alice"),
+    ]
+
+
+def test_hashing_embedder_scores_on_unrelated_text_are_not_complete() -> None:
+    from potpie_context_engine.adapters.outbound.intelligence.local_embedder import (
+        HashingEmbedder,
+    )
+
+    store = InMemoryClaimQueryStore(embedder=HashingEmbedder())
+    for key, fact in (
+        ("tabs", "always use tabs in Makefiles"),
+        ("button", "the primary button colour is blue"),
+        ("friday", "no deploys on Friday afternoons"),
+        ("composition", "prefer composition over inheritance"),
+    ):
+        store.add(
+            _row(
+                predicate="DECIDED",
+                subject_key=f"decision:{key}",
+                object_key="service:ledger",
+                fact=fact,
+            )
+        )
+    reader = DecisionsReader(claim_query=store, ranker=RankingService())
+    request = ReadRequest(
+        pot_id="pot-1", query="how do we rotate kafka consumer offsets", max_items=12
+    )
+
+    assert reader.read(request).coverage_status == "sparse"
+
+    store.add(
+        _row(
+            predicate="DECIDED",
+            subject_key="decision:offsets",
+            object_key="service:ledger",
+            fact="rotate kafka consumer offsets with the reset tool",
+        )
+    )
+    response = reader.read(request)
+    assert response.coverage_status == "complete"
+    assert response.items[0].candidate.payload["subject_key"] == "decision:offsets"
+
+
+def test_owners_reader_query_drops_a_far_owner() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="OWNED_BY",
+            subject_key="service:ledger",
+            object_key="person:alice",
+            fact="alice owns the ledger database",
+        )
+    )
+    store.add(
+        _row(
+            predicate="OWNED_BY",
+            subject_key="service:web",
+            object_key="person:bob",
+            fact="bob maintains frontend button colours",
+        )
+    )
+    reader = OwnersReader(claim_query=store, ranker=RankingService())
+    response = reader.read(
+        ReadRequest(pot_id="pot-1", query="ledger database", max_items=10)
+    )
+    assert [r.candidate.payload["subject_key"] for r in response.items] == [
+        "service:ledger"
+    ]
+
+
+def test_features_reader_query_drops_a_far_feature() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="PROVIDES",
+            subject_key="service:search-api",
+            object_key="feature:search",
+            fact="full text search over documents",
+        )
+    )
+    store.add(
+        _row(
+            predicate="PROVIDES",
+            subject_key="service:billing",
+            object_key="feature:invoices",
+            fact="monthly invoice emails",
+        )
+    )
+    reader = FeaturesReader(claim_query=store, ranker=RankingService())
+    response = reader.read(
+        ReadRequest(pot_id="pot-1", query="full text search", max_items=10)
+    )
+    assert [r.candidate.payload["object_key"] for r in response.items] == [
+        "feature:search"
+    ]
+
+
 def test_scoring_metadata_is_not_searchable_claim_text() -> None:
     store = InMemoryClaimQueryStore()
     store.add(
@@ -2608,6 +2752,12 @@ def test_coverage_honours_the_callers_threshold() -> None:
         breakdown={},
     )
     req = ReadRequest(pot_id="pot-1", query="ledger storage", query_threshold=0.01)
-    assert coverage_status_for(items=[weak_match], req=req) == "complete"
+    # A calibrated embedder, so only the threshold decides.
+    assert (
+        coverage_status_for(items=[weak_match], req=req, calibrated=True) == "complete"
+    )
     default = ReadRequest(pot_id="pot-1", query="ledger storage")
-    assert coverage_status_for(items=[weak_match], req=default) == "sparse"
+    assert (
+        coverage_status_for(items=[weak_match], req=default, calibrated=True)
+        == "sparse"
+    )

@@ -90,6 +90,7 @@ class DecisionsReader:
                 items=ranked,
                 req=req,
                 match_mode=getattr(self.claim_query, "match_mode", None),
+                calibrated=getattr(self.claim_query, "scores_calibrated", False),
             ),
             meta={
                 "best_similarity": best,

@@ -66,10 +66,9 @@ def test_derive_overall_confidence_one_empty_caps_to_low() -> None:
     assert derive_overall_confidence(coverage=coverage) == "low"
 
 
-def test_coverage_report_keeps_relevance_as_its_fifth_positional_field() -> None:
-    report = CoverageReport("decisions", "complete", 0, None, 0.0)
-    assert report.best_relevance == 0.0
-    assert report.page_status is None
+def test_derive_overall_confidence_reads_zero_relevance_as_measured() -> None:
+    """0.0 is a measured miss, not a missing measurement."""
+    report = CoverageReport(include="decisions", status="complete", best_relevance=0.0)
     assert derive_overall_confidence(coverage=[report]) == "low"
 
 

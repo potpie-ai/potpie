@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import re
@@ -15,6 +15,7 @@ from potpie_context_engine.application.search_identity import (
 from potpie_context_engine.core.repository_identity import github_scope_name
 from potpie_context_engine.core.ports.claim_query import ClaimRow
 from potpie_context_engine.core.ports.resource_store import RESOURCE_URI_PREFIX
+from potpie_context_engine.domain.stopwords import FILLER_WORDS
 from potpie_context_engine.core.search_profile import search_span
 from potpie_context_engine.core.source_references import evidence_review_fields
 from potpie_context_engine.domain.ranking import (
@@ -424,15 +425,22 @@ def relative_relevance_floor(
     return max(best * fraction, minimum)
 
 
-def keep_relevant_rows(rows: list[ClaimRow], req: ReadRequest) -> list[ClaimRow]:
+def keep_relevant_rows(
+    rows: list[ClaimRow],
+    req: ReadRequest,
+    *,
+    group: Callable[[ClaimRow], str | None] = lambda row: row.subject_key,
+) -> list[ClaimRow]:
     """Drop rows a query read only fetched because they were nearest.
 
     A vector query returns its k nearest rows however far away they are.
     With a query, a scored row stays only at or above the caller's
     ``query_threshold`` or, without one, :func:`relative_relevance_floor`. An
     unscored row (a neighbour fetched to explain a match, such as a bug's fix)
-    stays only while it connects, directly or through other kept rows, to a
-    scored row that stayed. Order is preserved.
+    stays only when it belongs to the same ``group`` as a scored row that
+    stayed: by default the same subject, such as one decision. It does not
+    spread through a shared object, so a person or service two decisions both
+    touch does not bring back the decision that was cut. Order is preserved.
     """
     if not (req.query and req.query.strip()):
         return rows
@@ -448,23 +456,13 @@ def keep_relevant_rows(rows: list[ClaimRow], req: ReadRequest) -> list[ClaimRow]
         and similarity >= floor
         for row in rows
     ]
-    reached = {
-        key
+    kept_groups = {group(row) for row, kept in zip(rows, keep) if kept} - {None}
+    return [
+        row
         for row, kept in zip(rows, keep)
         if kept
-        for key in (row.subject_key, row.object_key)
-    }
-    changed = True
-    while changed:
-        changed = False
-        for index, row in enumerate(rows):
-            if keep[index] or claim_semantic_similarity(row) is not None:
-                continue
-            if row.subject_key in reached or row.object_key in reached:
-                keep[index] = True
-                reached.update((row.subject_key, row.object_key))
-                changed = True
-    return [row for row, kept in zip(rows, keep) if kept]
+        or (claim_semantic_similarity(row) is None and group(row) in kept_groups)
+    ]
 
 
 def best_similarity(rows: Iterable[ClaimRow]) -> float | None:
@@ -482,6 +480,7 @@ def coverage_status_for(
     items: Iterable[RankedItem],
     req: ReadRequest,
     match_mode: str | None = None,
+    calibrated: bool = False,
 ) -> str:
     """Coverage label for a reader's final items.
 
@@ -492,10 +491,12 @@ def coverage_status_for(
     (at the caller's ``query_threshold``, if set), ``sparse`` when rows came
     back but none was measured as a match.
 
-    When the store scored by word overlap (``match_mode == "lexical"``), a
-    match must also share a content word with the query: sharing only "the"
-    earns a score but answers nothing, and a query of filler words alone
-    never matches.
+    When the store scored by word overlap (``match_mode == "lexical"``), or
+    by an embedder whose scale was never measured (``calibrated`` is false,
+    as for the bundled hashing embedder, which gives unrelated text 0.05 to
+    0.10), a match must also share a content word with the query: sharing
+    only "the" earns a score but answers nothing, and a query of filler words
+    alone never matches.
     """
     found = list(items)
     if not (req.query and req.query.strip()):
@@ -509,12 +510,13 @@ def coverage_status_for(
     )
     query_words = _content_words(req.query)
 
-    def lexical(item: RankedItem) -> bool:
+    def needs_shared_word(item: RankedItem) -> bool:
         # The store's configured mode, or the row's own scoring: a row scored
         # by word overlap after an embedder failure, or a text match added to
         # a vector page, is lexical whatever the store is set up for.
         return (
-            match_mode == "lexical"
+            not calibrated
+            or match_mode == "lexical"
             or item.candidate.payload.get("similarity_mode") == "lexical"
         )
 
@@ -522,7 +524,7 @@ def coverage_status_for(
         item.candidate.semantic_similarity is not None
         and item.candidate.semantic_similarity >= floor
         and (
-            not lexical(item)
+            not needs_shared_word(item)
             or bool(
                 query_words & _content_words(str(item.candidate.payload.get("fact")))
             )
@@ -532,27 +534,9 @@ def coverage_status_for(
     return "complete" if matched else "sparse"
 
 
-# Closed-class words that carry no topic, the same set the resource index
-# leaves out of its search terms.
-_FILLER_WORDS = frozenset(
-    """
-    a an the this that these those
-    i we you he she it they them us me my our your its their
-    is am are was were be been being do does did doing done
-    have has had having will would shall should can could may might must
-    of in on at to from by for with without into onto over under about as
-    and or but if then than so because while during before after
-    what when where which who whom whose why how
-    there here any some each every
-    """.split()
-)
-
-
 def _content_words(text: str) -> set[str]:
     return {
-        word
-        for word in re.findall(r"\w+", text.casefold())
-        if word not in _FILLER_WORDS
+        word for word in re.findall(r"\w+", text.casefold()) if word not in FILLER_WORDS
     }
 
 

@@ -97,7 +97,7 @@ class PriorBugsReader:
         # Off-scope rows must not set the relevance floor. Verifications are
         # evidence about a fix, not answers of their own: they stay with any
         # fix that stays, whatever their own similarity.
-        kept = keep_relevant_rows(in_scope, req)
+        kept = keep_relevant_rows(in_scope, req, group=_bug_key_for_row)
         kept_fixes = {key for row in kept if (key := _fix_key_for_row(row))}
         rows = kept + [
             row
@@ -193,6 +193,7 @@ class PriorBugsReader:
                 items=ranked,
                 req=req,
                 match_mode=getattr(self.claim_query, "match_mode", None),
+                calibrated=getattr(self.claim_query, "scores_calibrated", False),
             ),
             meta={
                 "best_similarity": best,
@@ -459,6 +460,15 @@ def _fix_keys(rows: Iterable[ClaimRow]) -> list[str]:
         if fix_key:
             keys.add(fix_key)
     return sorted(keys)
+
+
+def _bug_key_for_row(row: ClaimRow) -> str | None:
+    """The bug a symptom or fix row is about, so a fix stays with its bug."""
+    if row.predicate == "REPRODUCES":
+        return row.subject_key
+    if row.predicate in {"RESOLVED", "ATTEMPTED_FIX_FAILED"}:
+        return row.object_key
+    return None
 
 
 def _fix_key_for_row(row: ClaimRow) -> str | None:
