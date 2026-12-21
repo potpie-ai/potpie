@@ -30,6 +30,7 @@ from potpie_context_engine.core.errors import (
     PotArchived,
     PotNameConflict,
     PotNotFound,
+    SourceNotFound,
 )
 from potpie_context_engine.core.lifecycle import DONE, StepResult
 from potpie_context_engine.core.ports.graph.backend import GraphBackend
@@ -178,7 +179,12 @@ class LocalPotManagementService:
         for row in self.store.list_sources(pot_id=pot_id):
             if row.get("source_id") == source_id:
                 return _source(row)
-        raise PotNotFound(f"No source '{source_id}' in pot '{pot_id}'.")
+        raise SourceNotFound(
+            f"No source '{source_id}' in pot '{pot_id}'.",
+            recommended_next_action=(
+                f"list the pot's sources with 'potpie source list --pot local:{pot_id}'"
+            ),
+        )
 
     def remove_source(self, *, pot_id: str, source_id: str) -> None:
         pot_id = self._pot_id(pot_id)

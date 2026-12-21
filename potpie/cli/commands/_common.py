@@ -33,6 +33,7 @@ from potpie_context_engine.core.errors import (
     PotArchived,
     PotNameConflict,
     PotNotFound,
+    SourceNotFound,
 )
 from potpie_context_engine.core.repository_identity import (
     repo_identity_key,
@@ -1075,6 +1076,16 @@ def contract() -> Iterator[None]:
         error_code = "pot_name_conflict"
         fail(
             code="pot_name_conflict",
+            message=str(exc),
+            next_action=exc.recommended_next_action,
+            exit_code=EXIT_VALIDATION,
+        )
+    except SourceNotFound as exc:
+        # The pot resolved; sending the operator to `pot list` cannot help.
+        result = "source_not_found"
+        error_code = "source_not_found"
+        fail(
+            code="source_not_found",
             message=str(exc),
             next_action=exc.recommended_next_action,
             exit_code=EXIT_VALIDATION,

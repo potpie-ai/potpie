@@ -39,6 +39,7 @@ from potpie_context_engine.core.mutation_execution import MutationCapabilities
 from potpie_context_engine.core.ports.claim_query import (
     AllowedSources,
     ClaimQueryFilter,
+    takes_keyword,
 )
 from potpie_context_engine.core.ports.graph.backend import GraphBackend
 from potpie_context_engine.core.ports.graph.inbox_store import GraphInboxStorePort
@@ -276,18 +277,25 @@ class _ClaimQueryPortBridge:
                 out[key] = value
         return out
 
-    def entity_properties_many(self, *, pot_id, entity_keys):
+    def entity_properties_many(self, *, pot_id, entity_keys, include_retired=False):
         allowed = allowed_for_read(self._allowed, pot_id)
         # A port that hides in its query leaves hidden entities out itself.
         extra = {"allowed": allowed} if allowed is not None and self._in_query else {}
-        if callable(getattr(self._target, "entity_properties_many", None)) or callable(
-            getattr(self._target, "entity_properties_many_async", None)
-        ):
+        bulk = getattr(self._target, "entity_properties_many", None)
+        if not callable(bulk):
+            bulk = getattr(self._target, "entity_properties_many_async", None)
+        if callable(bulk):
+            retired = (
+                {"include_retired": True}
+                if include_retired and takes_keyword(bulk, "include_retired")
+                else {}
+            )
             found = self._bridge.call(
                 "entity_properties_many",
                 pot_id=pot_id,
                 entity_keys=entity_keys,
                 **extra,
+                **retired,
             )
         else:
             found = {

@@ -118,8 +118,13 @@ class InMemoryClaimQueryStore:
 
     @_coherent_read
     def entity_properties_many(
-        self, *, pot_id: str, entity_keys: Iterable[str]
+        self, *, pot_id: str, entity_keys: Iterable[str], include_retired: bool = False
     ) -> dict[str, dict[str, Any]]:
+        if include_retired:
+            return {
+                key: dict(self.entity_property_index.get((pot_id, key), {}))
+                for key in entity_keys
+            }
         return {
             key: self.entity_properties(pot_id=pot_id, entity_key=key)
             for key in entity_keys
