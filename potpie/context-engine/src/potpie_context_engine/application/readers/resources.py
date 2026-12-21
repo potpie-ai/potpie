@@ -45,6 +45,7 @@ from potpie_context_engine.core.ports.resource_index import (
     IndexSearchResult,
     ResourceIndexError,
     ResourceIndexPort,
+    indexed_text_digest,
 )
 from potpie_context_engine.application.readers._common import (
     RELEVANCE_FLOOR_FRACTION,
@@ -54,6 +55,7 @@ from potpie_context_engine.application.readers._common import (
     coverage_status_from_count,
     rank_candidates,
 )
+from potpie_context_engine.core.resource_projection import project_chunk
 from potpie_context_engine.core.search_profile import annotate
 from potpie_context_engine.domain.ranking import Candidate, RankingService
 from potpie_context_engine.domain.definition_retrieval import rank_definitions
@@ -111,7 +113,7 @@ class ResourcesReader:
             doc=_requested_doc(req),
         )
         result, stale = _current_hits(result, self.resource_store, pot_id=req.pot_id)
-        stale_warnings = _stale_warnings(stale, pot_id=req.pot_id)
+        stale_warnings = _stale_warnings(stale)
         annotate(
             match_mode=result.match_mode,
             lexical_candidates=result.lexical_candidates,
@@ -193,9 +195,11 @@ def _current_hits(
     get`` reads the store. A hit the store no longer holds at that revision
     and content would fail to open or show other text, so the store decides.
     The content fingerprint, read in the same snapshot as the hit, catches text
-    restored under a revision number the index already holds. One manifest read per document in the result. A
-    document whose manifest cannot be read keeps its hits: a diagnostic
-    failure must not empty the read.
+    restored under a revision number the index already holds. A version
+    indexed or stored before fingerprints existed has none to compare, so its
+    hits' own text is compared with the store's chunks instead. One manifest
+    read per document in the result. A document the store cannot read keeps
+    its hits: a diagnostic failure must not empty the read.
     """
     if store is None or not result.hits:
         return result, 0
@@ -209,26 +213,46 @@ def _current_hits(
             continue
         except Exception:  # noqa: BLE001 - see the docstring
             continue
-        if any(
-            hit.doc == doc
-            and (
-                hit.revision != current.revision
-                or hit.fingerprint != current.fingerprint
-            )
-            for hit in result.hits
+        found = [hit for hit in result.hits if hit.doc == doc]
+        if any(hit.revision != current.revision for hit in found):
+            stale.add(doc)
+        elif current.fingerprint is not None and all(
+            hit.fingerprint is not None for hit in found
         ):
+            if any(hit.fingerprint != current.fingerprint for hit in found):
+                stale.add(doc)
+        elif not _same_text(found, store, pot_id=pot_id):
             stale.add(doc)
     hits = tuple(hit for hit in result.hits if hit.doc not in stale)
     return replace(result, hits=hits), len(result.hits) - len(hits)
 
 
-def _stale_warnings(stale: int, *, pot_id: str) -> list[str]:
+def _same_text(hits: Sequence[ChunkHit], store: Any, *, pot_id: str) -> bool:
+    """Whether the store holds exactly the text these hits were indexed with."""
+    if any(hit.text_digest is None for hit in hits):
+        return True  # This index cannot say; keep the hits as before.
+    try:
+        chunks = store.get_many(
+            pot_id=pot_id, resource_ids=tuple(hit.resource_id for hit in hits)
+        )
+    except ResourceStoreError as exc:
+        return exc.code != RESOURCE_NOT_FOUND
+    except Exception:  # noqa: BLE001 - a diagnostic failure keeps the hits
+        return True
+    return all(
+        hit.text_digest == indexed_text_digest(project_chunk(chunk).text)
+        for hit, chunk in zip(hits, chunks, strict=True)
+    )
+
+
+def _stale_warnings(stale: int) -> list[str]:
+    # The rebuild command is the CLI's to write: only it knows which host
+    # the caller reached, and a later command must name it.
     if not stale:
         return []
     return [
         f"Skipped {stale} indexed passage(s) from documents deleted or changed since "
-        "they were indexed. Run 'potpie resource index rebuild --confirm "
-        f"--pot {pot_id}' to resync."
+        "they were indexed. Rebuild this pot's resource index to resync."
     ]
 
 

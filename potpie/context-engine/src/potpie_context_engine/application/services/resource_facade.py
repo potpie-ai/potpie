@@ -746,9 +746,43 @@ class ResourceFacade:
                 logger.warning("resource index drift check failed for %s: %s", doc, exc)
                 unchecked += 1
                 continue
-            if current is None or (current.revision, current.fingerprint) != version:
+            if current is None or current.revision != version[0]:
                 stale.append(doc)
+            elif current.fingerprint is not None and version[1] is not None:
+                if current.fingerprint != version[1]:
+                    stale.append(doc)
+            else:
+                # Indexed or stored before fingerprints existed: compare text.
+                try:
+                    if not self._same_indexed_text(pot_id=pot_id, manifest=current):
+                        stale.append(doc)
+                except Exception as exc:  # noqa: BLE001 - see the docstring
+                    logger.warning(
+                        "resource index drift check failed for %s: %s", doc, exc
+                    )
+                    unchecked += 1
         return tuple(stale), unchecked
+
+    def _same_indexed_text(self, *, pot_id: str, manifest: DocumentManifest) -> bool:
+        """Whether the index holds exactly this stored revision's chunk text."""
+        assert self.index is not None
+        texts = getattr(self.index, "document_texts", None)
+        if not callable(texts):
+            raise ResourceIndexError(
+                RESOURCE_INDEX_UNAVAILABLE, "this index cannot list its chunk text"
+            )
+        resource_ids = tuple(
+            format_resource_id(
+                manifest.doc, section.slug, ref.seq, revision=manifest.revision
+            )
+            for section in manifest.sections
+            for ref in section.chunks
+        )
+        stored = {
+            chunk.resource_id: project_chunk(chunk).text
+            for chunk in self.store.get_many(pot_id=pot_id, resource_ids=resource_ids)
+        }
+        return texts(pot_id=pot_id, doc=manifest.doc) == stored
 
     def index_build(
         self,

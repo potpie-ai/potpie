@@ -60,6 +60,7 @@ from potpie_context_engine.core.ports.resource_index import (
     IndexReport,
     IndexSearchResult,
     ResourceIndexStatus,
+    indexed_text_digest,
 )
 from potpie_context_engine.core.ports.resource_store import (
     Chunk,
@@ -1680,6 +1681,7 @@ class SqliteFtsResourceIndex:
                     # scoring coverage on it would report every hit as perfect.
                     term_coverage=term_coverage(str(row["text"] or ""), terms),
                     fingerprint=row["fingerprint"],
+                    text_digest=indexed_text_digest(str(row["text"] or "")),
                 )
             )
         return tuple(hits)
@@ -1785,6 +1787,21 @@ class SqliteFtsResourceIndex:
                 for row in conn.execute(
                     "SELECT doc, revision, fingerprint FROM documents WHERE pot_id=?",
                     (pot_id,),
+                ).fetchall()
+            }
+
+    def document_texts(self, *, pot_id: str, doc: str) -> dict[str, str]:
+        """Each indexed chunk's text for one document, by resource id.
+
+        Raises when the index cannot open: an empty answer would read as a
+        document whose every chunk changed."""
+        conn = self._connect()
+        with self._lock:
+            return {
+                str(row["resource_id"]): str(row["text"] or "")
+                for row in conn.execute(
+                    "SELECT resource_id, text FROM chunks WHERE pot_id=? AND doc=?",
+                    (pot_id, doc),
                 ).fetchall()
             }
 

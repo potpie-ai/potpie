@@ -133,6 +133,29 @@ def profile_human(trace: Mapping) -> str:
     return "\n".join(lines)
 
 
+def with_resource_rebuild_hint(env):
+    """Add the command that resyncs a resource index that served stale hits.
+
+    The engine says only that a rebuild is needed: the command must name the
+    host this invocation reached, which only the CLI knows.
+    """
+    readers = dict((env.metadata or {}).get("readers") or {})
+    reader = dict(readers.get("resources") or {})
+    if not reader.get("stale_hits_dropped"):
+        return env
+    from dataclasses import replace
+
+    from potpie.config.host_registry import suggested_ref
+
+    reader["warnings"] = [
+        *reader.get("warnings", ()),
+        "Run 'potpie resource index rebuild --confirm --pot "
+        f"{suggested_ref(env.pot_id)}' to resync.",
+    ]
+    readers["resources"] = reader
+    return replace(env, metadata={**env.metadata, "readers": readers})
+
+
 def envelope_human(env) -> str:
     """The envelope as lines an agent can act on without ``--json``.
 

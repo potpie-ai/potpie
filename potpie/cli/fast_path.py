@@ -465,8 +465,10 @@ def _result(invocation: Invocation, exchange: RecordedExchange) -> Any | None:
         bound_agent_envelope,
     )
 
-    return bound_agent_envelope(
-        decode_typed_value(value, AgentEnvelope, unknown="ignore")
+    from potpie.cli.query_presenter import with_resource_rebuild_hint
+
+    return with_resource_rebuild_hint(
+        bound_agent_envelope(decode_typed_value(value, AgentEnvelope, unknown="ignore"))
     )
 
 

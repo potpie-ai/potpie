@@ -372,7 +372,7 @@ def test_unreadable_store_does_not_hide_drift_or_empty_the_index(tmp_path, monke
         docs = sorted(item.candidate.payload["doc"] for item in response.items)
         assert docs == ["b-unreadable", "c-kept"]
         assert response.meta["stale_hits_dropped"] == 1
-        assert "--pot p" in response.meta["warnings"][-1]
+        assert "Rebuild this pot's resource index" in response.meta["warnings"][-1]
         status = facade.index_status(pot_id="p")
         assert status.stale_documents == 1
         assert "could not be checked" in status.detail
@@ -640,3 +640,76 @@ def test_reimporting_unchanged_text_keeps_a_manifest_without_fingerprint(tmp_pat
     manifest = store.import_dir(pot_id="p", slug="guide", files=files)
     assert manifest.revision == 1 and manifest.fingerprint is None
     assert meta.read_bytes() == written
+
+
+def test_pre_fingerprint_index_and_snapshot_are_checked_by_text(tmp_path, monkeypatch):
+    from potpie_context_engine.adapters.outbound.resources import LocalResourceStore
+    from potpie_context_engine.adapters.outbound.resources.index import (
+        SqliteFtsResourceIndex,
+    )
+    from potpie_context_engine.application.readers._common import ReadRequest
+    from potpie_context_engine.application.readers.resources import ResourcesReader
+    from potpie_context_engine.application.services.resource_facade import (
+        ResourceFacade,
+    )
+    from potpie_context_engine.domain.ranking import RankingService
+
+    def files(text):
+        return {
+            "meta.json": '{"sections":[{"slug":"body","content_hash":"same",'
+            '"chunks":[{"seq":0,"label":"Body"}]}]}',
+            "body/0000.txt": f"legacymarker {text}",
+        }
+
+    def before_fingerprints(store, doc):
+        meta = store._pot_root("p") / doc / "meta.json"
+        data = json.loads(meta.read_text(encoding="utf-8"))
+        del data["fingerprint"]
+        meta.write_text(json.dumps(data), encoding="utf-8")
+
+    # A snapshot taken before fingerprints existed, holding newtext at rev 1.
+    other = LocalResourceStore(home=tmp_path / "other")
+    other.import_dir(pot_id="p", slug="guide", files=files("newtext"))
+    before_fingerprints(other, "guide")
+    snapshot = other.export_snapshot(pot_id="p")
+
+    store = LocalResourceStore(home=tmp_path / "store")
+    index = SqliteFtsResourceIndex(home=tmp_path / "index")
+    facade = ResourceFacade(store=store, index=index)
+    reader = ResourcesReader(index=index, ranker=RankingService(), resource_store=store)
+    try:
+        facade.import_dir(pot_id="p", slug="guide", files=files("oldtext"))
+        facade.import_dir(pot_id="p", slug="kept", files=files("keptext"))
+        for doc in ("guide", "kept"):
+            before_fingerprints(store, doc)
+        # An index written before fingerprints existed.
+        conn = index._connect()
+        conn.execute("UPDATE documents SET fingerprint=NULL")
+        conn.commit()
+
+        # Unchanged legacy text stays searchable and is not reported.
+        response = reader.read(ReadRequest(pot_id="p", query="keptext"))
+        assert len(response.items) == 1
+        assert response.meta["stale_hits_dropped"] == 0
+        assert facade.index_status(pot_id="p").stale_documents == 0
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                SqliteFtsResourceIndex, "drop_document", lambda *a, **k: False
+            )
+            facade.delete(pot_id="p", slug="guide")
+        with store.restore_snapshot(pot_id="p", payload=snapshot):
+            pass
+        current = store.current_manifest(pot_id="p", slug="guide")
+        assert (current.revision, current.fingerprint) == (1, None)
+
+        response = reader.read(ReadRequest(pot_id="p", query="oldtext"))
+        assert response.items == ()
+        assert response.meta["stale_hits_dropped"] == 1
+        assert facade.index_status(pot_id="p").stale_documents == 1
+
+        facade.index_rebuild(pot_id="p")
+        assert facade.index_status(pot_id="p").stale_documents == 0
+        assert len(reader.read(ReadRequest(pot_id="p", query="newtext")).items) == 1
+    finally:
+        index.close()

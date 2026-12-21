@@ -172,8 +172,9 @@ def test_status_of_an_unready_index_names_the_config_key():
 @pytest.mark.parametrize("json_mode", [True, False])
 def test_stale_status_names_a_managed_pot_with_its_origin(monkeypatch, json_mode):
     """A suggested command runs without ``--host``, so it must name the host."""
-    monkeypatch.setattr(resource, "current_origin", lambda: "managed")
-    monkeypatch.setattr(resource, "persisted_origin", lambda: "local")
+    # As ``--host managed`` with a local default would name it; switching the
+    # process to the managed host here would also send the request there.
+    monkeypatch.setattr(resource, "suggested_ref", lambda ref: f"managed:{ref}")
     resources = FakeResources(
         ResourceIndexStatus(
             profile="sqlite_fts",

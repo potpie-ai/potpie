@@ -268,6 +268,16 @@ def current_origin() -> str:
     return persisted
 
 
+def suggested_ref(ref: str) -> str:
+    """``ref`` as a command suggested now must name it to reach this host.
+
+    A suggested command runs later in a new invocation, without ``--host``, so
+    it names the host whenever the managed one is in play.
+    """
+    origin = current_origin()
+    return qualify(origin, ref) if MANAGED in (origin, persisted_origin()) else ref
+
+
 def origin_degraded() -> bool:
     """True when the origin in effect is not the origin that was asked for."""
     return selected_origin() != current_origin()
