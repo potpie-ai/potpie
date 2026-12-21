@@ -159,7 +159,7 @@ export default function App() {
     setResults([]);
     try {
       const [st, g] = await Promise.all([
-        api.status(target.id, target.origin),
+        api.status(target.id, target.origin).catch(() => null),
         api.graph(target.id, target.origin),
       ]);
       if (!isCurrent()) return false;
