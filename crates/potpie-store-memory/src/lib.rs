@@ -63,7 +63,7 @@ impl PotState {
                 coverage_start: 1,
                 resource_generation: 0,
                 resource_guard: None,
-                rollback_enabled: false,
+                rollback_enabled: true,
                 limits: JournalLimits::default(),
             },
             commits: Vec::new(),

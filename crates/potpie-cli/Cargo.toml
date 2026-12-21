@@ -1,0 +1,31 @@
+[package]
+name = "potpie-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "potpie"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+potpie-core = { path = "../potpie-core" }
+potpie-runtime = { path = "../potpie-runtime" }
+potpie-store-api = { path = "../potpie-store-api" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+potpie-daemon = { path = "../potpie-daemon" }
+tempfile.workspace = true
+
+[lints]
+workspace = true

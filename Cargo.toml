@@ -5,6 +5,9 @@ members = [
     "crates/potpie-store-api",
     "crates/potpie-store-memory",
     "crates/potpie-store-lmdb",
+    "crates/potpie-runtime",
+    "crates/potpie-daemon",
+    "crates/potpie-cli",
 ]
 exclude = ["potpie/parsing"]
 
@@ -18,9 +21,19 @@ license = "Apache-2.0"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.dependencies]
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1"] }
 roaring = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+tempfile = "3"
 thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+uuid = { version = "1", features = ["v4"] }
 proptest = "1"

@@ -1,0 +1,193 @@
+//! End-to-end integration test exercising the real `potpie` native CLI binary
+//! against a live `potpie-daemon` over Unix domain socket (`POST /v1/operations`)
+//! and loopback UI HTTP (`/ui/api/handoff`).
+
+use std::path::Path;
+use std::process::Command;
+
+use potpie_daemon::{DaemonConfig, RunningDaemon};
+use tempfile::tempdir;
+
+fn potpie_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_potpie")
+}
+
+fn run_cli(home: &Path, args: &[&str]) -> (i32, serde_json::Value) {
+    let out = Command::new(potpie_bin())
+        .arg("--home")
+        .arg(home)
+        .arg("--json")
+        .args(args)
+        .output()
+        .expect("spawn potpie binary");
+    let code = out.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+        panic!("invalid JSON stdout (exit {code}): {e}\nstdout: {stdout}\nstderr: {stderr}")
+    });
+    (code, parsed)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+
+    // Before daemon starts, `daemon status` exits with code 2 (unavailable) and JSON error envelope.
+    let (code, err) = run_cli(home, &["daemon", "status"]);
+    assert_eq!(code, 2, "expected EXIT_UNAVAILABLE: {err}");
+    assert!(err.get("code").is_some());
+    assert!(err.get("message").is_some());
+    assert!(err.get("recommended_next_action").is_some());
+
+    // Start real daemon on UDS + ephemeral loopback UI port.
+    let daemon = RunningDaemon::start(DaemonConfig::for_home(home))
+        .await
+        .unwrap();
+
+    // 1. `pot list` and `pot create`
+    let (code, val) = run_cli(home, &["pot", "create", "payments"]);
+    assert_eq!(code, 0, "{val}");
+    assert_eq!(val["created"], true);
+    assert_eq!(val["pot"]["name"], "payments");
+    assert_eq!(val["pot"]["active"], true);
+
+    // 2. `config set` / `config get`
+    let (code, val) = run_cli(home, &["config", "set", "embedder", "local"]);
+    assert_eq!(code, 0, "{val}");
+    assert_eq!(val["value"], "local");
+    assert_eq!(val["source"], "global");
+
+    // 3. `record` + idempotent replay
+    let (code, val) = run_cli(
+        home,
+        &[
+            "record",
+            "--subject",
+            "service:payments-api",
+            "--predicate",
+            "USES",
+            "--object",
+            "datastore:stripe-ledger",
+            "--summary",
+            "payments-api persists transactions in stripe-ledger",
+            "--idempotency-key",
+            "cli-e2e-1",
+        ],
+    );
+    assert_eq!(code, 0, "{val}");
+    assert_eq!(val["disposition"], "applied");
+    assert_eq!(val["revision"], 1);
+
+    let (code, val2) = run_cli(
+        home,
+        &[
+            "record",
+            "--subject",
+            "service:payments-api",
+            "--predicate",
+            "USES",
+            "--object",
+            "datastore:stripe-ledger",
+            "--summary",
+            "payments-api persists transactions in stripe-ledger",
+            "--idempotency-key",
+            "cli-e2e-1",
+        ],
+    );
+    assert_eq!(code, 0, "{val2}");
+    assert_eq!(val2["disposition"], "replayed");
+    assert_eq!(val2["revision"], 1);
+
+    // 4. `search` finds the recorded claim
+    let (code, val) = run_cli(home, &["search", "payments stripe ledger"]);
+    assert_eq!(code, 0, "{val}");
+    assert_eq!(val["results"].as_array().unwrap().len(), 1);
+    assert_eq!(val["results"][0]["predicate"], "USES");
+
+    // 5. `graph propose` + `graph commit` + `graph commits`
+    let (code, prop) = run_cli(
+        home,
+        &[
+            "graph",
+            "propose",
+            "--subject",
+            "service:checkout-web",
+            "--predicate",
+            "DEPENDS_ON",
+            "--object",
+            "service:payments-api",
+            "--summary",
+            "checkout-web submits orders to payments-api",
+        ],
+    );
+    assert_eq!(code, 0, "{prop}");
+    let plan_id = prop["plan_id"].as_str().unwrap().to_string();
+
+    let (code, comm) = run_cli(home, &["graph", "commit", &plan_id]);
+    assert_eq!(code, 0, "{comm}");
+    assert_eq!(comm["revision"], 2);
+    let commit_id = comm["commit_id"].as_str().unwrap().to_string();
+
+    let (code, commits) = run_cli(home, &["graph", "commits"]);
+    assert_eq!(code, 0, "{commits}");
+    assert!(commits["commits"].as_array().unwrap().len() >= 2);
+
+    // 6. `graph revert` + `graph apply-preview`
+    let (code, prev) = run_cli(home, &["graph", "revert", &commit_id]);
+    assert_eq!(code, 0, "{prev}");
+    let preview_id = prev["preview_id"].as_str().unwrap().to_string();
+
+    let (code, applied) = run_cli(home, &["graph", "apply-preview", &preview_id]);
+    assert_eq!(code, 0, "{applied}");
+    assert_eq!(applied["ok"], true);
+
+    // 7. `status` confirms 1 active claim remains
+    let (code, st) = run_cli(home, &["status"]);
+    assert_eq!(code, 0, "{st}");
+    assert_eq!(st["data_plane"]["counts"]["active_claims"], 1);
+
+    // 8. `ui --no-open` mints a one-time handoff URL
+    let (code, ui_val) = run_cli(home, &["ui", "--no-open"]);
+    assert_eq!(code, 0, "{ui_val}");
+    assert!(ui_val["handoff_url"].as_str().unwrap().contains("?k="));
+
+    // 9. Validation error exits with code 1 and exact JSON envelope
+    let (code, val_err) = run_cli(
+        home,
+        &[
+            "record",
+            "--subject",
+            "service:a",
+            "--predicate",
+            "NOT_A_REAL_PREDICATE",
+            "--object",
+            "service:b",
+        ],
+    );
+    assert_eq!(code, 1, "{val_err}");
+    assert_eq!(val_err["code"], "validation_error");
+
+    // 10. `doctor` reports healthy daemon and checks filesystem warnings
+    let (code, doc) = run_cli(home, &["doctor"]);
+    assert_eq!(code, 0, "{doc}");
+    assert_eq!(doc["daemon"]["reachable"], true);
+    assert!(doc["warnings"].is_array());
+
+    // 11. `graph disable-rollback --yes` disables rollback and subsequent revert fails
+    let (code, dis) = run_cli(home, &["graph", "disable-rollback", "--yes"]);
+    assert_eq!(code, 0, "{dis}");
+    assert_eq!(dis["journal"]["rollback_enabled"], false);
+    let (code, rev_denied) = run_cli(home, &["graph", "revert", &commit_id]);
+    assert_eq!(code, 1, "{rev_denied}");
+    assert_eq!(rev_denied["code"], "rollback_disabled");
+
+    // 12. Graceful shutdown via `daemon stop`
+    let (code, stop_val) = run_cli(home, &["daemon", "stop"]);
+    assert_eq!(code, 0, "{stop_val}");
+    assert_eq!(stop_val["accepted"], true);
+
+    daemon.wait_and_shutdown().await;
+    assert!(!home.join("discovery.json").exists());
+}
