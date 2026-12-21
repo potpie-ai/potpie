@@ -1,0 +1,263 @@
+"""End-to-end verification of the unified `potpie-rs` abi3-py312 wheel."""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import json
+from pathlib import Path
+
+import pytest
+
+import potpie_rs
+from potpie_rs import (
+    ContextEngine,
+    DomainError,
+    EngineLifecycleError,
+    Failure,
+    OperationEndpoint,
+    Success,
+    create_engine,
+    make_claim_key,
+    mint_entity_key,
+    normalize_external_id,
+    ontology_catalog,
+    operation_catalog_fingerprint,
+    parsing,
+    pot_dir_name,
+    slugify,
+    validate_entity_key,
+)
+
+
+def test_core_helpers_and_ontology_catalog() -> None:
+    assert potpie_rs.PROTOCOL_VERSION == 3
+    assert potpie_rs.GRAPH_CONTRACT_VERSION == "v1.5"
+    assert slugify("  Hello, World!  ") == "hello-world"
+    assert normalize_external_id("  org/Repo-1  ") == "org/repo-1"
+    key = mint_entity_key("Service", "name", "Billing API")
+    assert key == "service:billing-api"
+    assert validate_entity_key("Service", key) is True
+    assert validate_entity_key("Repository", key) is False
+    assert ".." not in pot_dir_name("../../evil/pot")
+    ck = make_claim_key(
+        "pot-1", "architecture", "service:a", "DEPENDS_ON", "service:b", environment="prod"
+    )
+    assert ck.startswith("claim:pot-1:architecture:")
+
+    cat = ontology_catalog()
+    assert len(cat["entity_labels"]) == 25
+    assert len(cat["edge_types"]) == 28
+    assert len(cat["record_types"]) == 15
+    assert len(operation_catalog_fingerprint()) == 64
+
+
+def test_lmdb_engine_lifecycle_reopen_persistence_and_rollback(tmp_path: Path) -> None:
+    home = tmp_path / "potpie-home"
+    engine = create_engine(home_dir=home, backend="lmdb", pot_id="pot-billing")
+    assert engine.backend_profile == "lmdb"
+
+    # 1. Record + idempotent replay
+    r1 = engine.record(
+        subject="service:billing-api",
+        predicate="USES",
+        object="datastore:invoices-db",
+        summary="billing-api writes invoice rows to invoices-db",
+        idempotency_key="py-idem-1",
+    )
+    assert isinstance(r1, Success)
+    assert r1.value["disposition"] == "applied"
+    assert r1.value["revision"] == 1
+
+    r2 = engine.record(
+        subject="service:billing-api",
+        predicate="USES",
+        object="datastore:invoices-db",
+        summary="billing-api writes invoice rows to invoices-db",
+        idempotency_key="py-idem-1",
+    )
+    assert isinstance(r2, Success)
+    assert r2.value["disposition"] == "replayed"
+    assert r2.value["revision"] == 1
+
+    # 2. Invalid ontology endpoint rejected as DomainError
+    bad = engine.record(
+        subject="service:billing-api",
+        predicate="DEPENDS_ON",
+        object="datastore:invoices-db",
+    )
+    assert isinstance(bad, Failure)
+    assert isinstance(bad.error, DomainError)
+    assert bad.error.code == "validation_error"
+
+    # 3. Search + propose + commit + revert
+    sr = engine.search("billing invoices")
+    assert isinstance(sr, Success)
+    assert len(sr.value["results"]) == 1
+
+    prop = engine.propose(
+        {
+            "subject": "service:checkout",
+            "predicate": "DEPENDS_ON",
+            "object": "service:billing-api",
+            "summary": "checkout calls billing-api",
+        }
+    )
+    assert isinstance(prop, Success)
+    plan_id = prop.value["plan_id"]
+
+    cm = engine.commit(plan_id)
+    assert isinstance(cm, Success)
+    assert cm.value["revision"] == 2
+    commit_id = cm.value["commit_id"]
+
+    prev = engine.revert_preview(commit_id)
+    assert isinstance(prev, Success)
+    applied = engine.apply_preview(prev.value["preview_id"])
+    assert isinstance(applied, Success)
+
+    # 4. Close enforces EngineLifecycleError
+    engine.close()
+    assert engine.is_closed is True
+    after_close = engine.status()
+    assert isinstance(after_close, Failure)
+    assert isinstance(after_close.error, EngineLifecycleError)
+    assert after_close.error.code == "engine_closed"
+
+    # 5. Reopen from disk sees exact persisted state (1 active claim)
+    reopened = create_engine(home_dir=home, backend="lmdb", pot_id="pot-billing")
+    st = reopened.status()
+    assert isinstance(st, Success)
+    assert st.value["counts"]["active_claims"] == 1
+    reopened.close()
+
+
+def test_memory_engine_async_and_multithreaded_gil_release() -> None:
+    with create_engine(backend="memory", pot_id="mem-pot") as engine:
+        for i in range(10):
+            res = engine.record(
+                subject=f"service:svc-{i}",
+                predicate="DEPENDS_ON",
+                object="service:shared-core",
+                summary=f"service {i} depends on shared core",
+            )
+            assert isinstance(res, Success)
+
+        # Async call via asyncio.to_thread
+        async_res = asyncio.run(engine.acall("search", {"query": "shared core", "limit": 5}))
+        assert isinstance(async_res, Success)
+        assert len(async_res.value["results"]) == 5
+
+        # Concurrent Python threads releasing the GIL into Rust
+        def worker(idx: int) -> int:
+            out = engine.search(f"service {idx} shared core", limit=3)
+            assert isinstance(out, Success)
+            return len(out.value["results"])
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            counts = list(pool.map(worker, range(8)))
+        assert all(c == 3 for c in counts)
+
+
+def test_managed_host_operation_endpoint_from_python(tmp_path: Path) -> None:
+    home = tmp_path / "managed-home"
+    # Seed a pot via ContextEngine so `active` selector resolves.
+    with create_engine(home_dir=home, backend="lmdb") as eng:
+        created = eng.create_pot("default", set_active=True)
+        assert created["created"] is True
+
+    token = "s" * 48
+    ep = OperationEndpoint(
+        home_dir=home,
+        bearer_token=token,
+        host_id="managed-py-1",
+        stateless=True,
+        max_request_bytes=1024 * 1024,
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # 401 without token
+    unauth = ep.handle(
+        json.dumps(
+            {
+                "protocol_version": 3,
+                "request_id": "r-401",
+                "operation": "daemon.status",
+                "payload": {},
+            }
+        ).encode(),
+        {},
+    )
+    assert unauth.status == 401
+    assert unauth.json()["request_id"] == "r-401"
+
+    # 403 on daemon.shutdown for stateless managed host
+    sd = ep.handle(
+        json.dumps(
+            {
+                "protocol_version": 3,
+                "request_id": "r-sd",
+                "operation": "daemon.shutdown",
+                "payload": {"reason": "test"},
+            }
+        ).encode(),
+        headers,
+    )
+    assert sd.status == 403
+    assert sd.json()["outcome"]["error"]["code"] == "host_control_refused"
+
+    # 200 on stateless engine operation (record + search)
+    rec = ep.handle(
+        json.dumps(
+            {
+                "protocol_version": 3,
+                "request_id": "r-rec",
+                "operation": "record",
+                "selector": {"kind": "active", "value": ""},
+                "payload": {
+                    "subject": "service:gateway",
+                    "predicate": "DEPENDS_ON",
+                    "object": "service:auth",
+                    "summary": "gateway calls auth",
+                },
+            }
+        ).encode(),
+        headers,
+    )
+    assert rec.status == 200
+    assert rec.json()["outcome"]["value"]["revision"] == 1
+
+    # Drain cleanly blocks subsequent operations with 503
+    ep.drain_and_stop()
+    after = ep.handle(
+        json.dumps(
+            {
+                "protocol_version": 3,
+                "request_id": "r-after",
+                "operation": "catalog",
+                "selector": {"kind": "active", "value": ""},
+                "payload": {},
+            }
+        ).encode(),
+        headers,
+    )
+    assert after.status == 503
+
+
+def test_unified_parsing_submodule_in_single_wheel(tmp_path: Path) -> None:
+    formats = parsing.document_formats()
+    assert "markdown" in formats
+
+    doc = parsing.parse_bytes("README.md", b"# Auth Service\n\nHandles JWT signing.\n")
+    assert doc.source_kind == "markdown"
+    assert "Auth Service" in doc.to_json()
+
+    src = tmp_path / "sample.py"
+    src.write_text("class InvoiceService:\n    def charge(self, amount: int) -> bool:\n        return amount > 0\n")
+
+    outlined = parsing.outline(str(src))
+    assert any(sym.name == "InvoiceService" for sym in outlined)
+    assert any(sym.name == "charge" for sym in outlined)
+
+    found = parsing.find_symbols(str(tmp_path), "InvoiceService", 10)
+    assert any(sym.name == "InvoiceService" for sym in found)

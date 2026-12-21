@@ -8,6 +8,7 @@ members = [
     "crates/potpie-runtime",
     "crates/potpie-daemon",
     "crates/potpie-cli",
+    "crates/potpie-py",
 ]
 exclude = ["potpie/parsing"]
 

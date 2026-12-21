@@ -1,0 +1,16 @@
+[build-system]
+requires = ["maturin>=1.13,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "potpie-rs"
+version = "0.1.0"
+description = "Verified Rust core, LMDB+SQ8 storage, operation endpoint, and unified parsing bindings for Potpie (abi3-py312)"
+requires-python = ">=3.12,<3.15"
+license = "Apache-2.0"
+
+[tool.maturin]
+python-source = "python"
+module-name = "potpie_rs._native"
+features = ["extension-module", "abi3-py312", "documents"]
+strip = true

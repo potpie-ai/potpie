@@ -1,0 +1,262 @@
+"""High-level Python ContextEngine and OperationEndpoint backed by Rust (C2/C4)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping
+
+from potpie_rs import _native
+from potpie_rs.outcomes import Failure, Outcome, Success, decode_error
+
+
+@dataclass(frozen=True, slots=True)
+class EndpointResponse:
+    status: int
+    headers: dict[str, str]
+    body: bytes
+
+    def json(self) -> Any:
+        return json.loads(self.body)
+
+
+class ContextEngine:
+    """Context-bound high-level Python SDK releasing the GIL on every Rust call."""
+
+    def __init__(
+        self,
+        native: _native.NativeEngine,
+        *,
+        pot_id: str,
+        actor_id: str = "python",
+    ) -> None:
+        self._native = native
+        self._pot_id = pot_id
+        self._actor_id = actor_id
+
+    @property
+    def pot_id(self) -> str:
+        return self._pot_id
+
+    @property
+    def backend_profile(self) -> str:
+        return self._native.backend_profile
+
+    @property
+    def is_closed(self) -> bool:
+        return self._native.is_closed
+
+    def close(self) -> None:
+        self._native.close()
+
+    def __enter__(self) -> ContextEngine:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def call(
+        self,
+        operation: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        pot_id: str | None = None,
+        actor_id: str | None = None,
+    ) -> Outcome[dict[str, Any]]:
+        ok, raw = self._native.dispatch(
+            pot_id or self._pot_id,
+            operation,
+            json.dumps(dict(payload) if payload is not None else {}),
+            actor_id or self._actor_id,
+        )
+        data = json.loads(raw)
+        if ok:
+            return Success(data)
+        return Failure(decode_error(data))
+
+    async def acall(
+        self,
+        operation: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        pot_id: str | None = None,
+        actor_id: str | None = None,
+    ) -> Outcome[dict[str, Any]]:
+        return await asyncio.to_thread(
+            self.call,
+            operation,
+            payload,
+            pot_id=pot_id,
+            actor_id=actor_id,
+        )
+
+    # --- Agent-door convenience methods ---
+
+    def record(
+        self,
+        *,
+        subject: str,
+        predicate: str,
+        object: str,
+        summary: str | None = None,
+        truth: str = "agent_claim",
+        environment: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> Outcome[dict[str, Any]]:
+        payload: dict[str, Any] = {
+            "subject": subject,
+            "predicate": predicate,
+            "object": object,
+            "truth": truth,
+        }
+        if summary is not None:
+            payload["summary"] = summary
+        if environment is not None:
+            payload["environment"] = environment
+        if idempotency_key is not None:
+            payload["idempotency_key"] = idempotency_key
+        return self.call("record", payload)
+
+    def search(
+        self,
+        query: str,
+        *,
+        limit: int = 10,
+        freshness: str = "balanced",
+        environment: str | None = None,
+        subgraph: str | None = None,
+        include_invalidated: bool = False,
+    ) -> Outcome[dict[str, Any]]:
+        return self.call(
+            "search",
+            {
+                "query": query,
+                "limit": limit,
+                "freshness": freshness,
+                "environment": environment,
+                "subgraph": subgraph,
+                "include_invalidated": include_invalidated,
+            },
+        )
+
+    def resolve(self, query: str, *, limit: int = 10) -> Outcome[dict[str, Any]]:
+        return self.call("resolve", {"query": query, "limit": limit})
+
+    def status(self) -> Outcome[dict[str, Any]]:
+        return self.call("data_plane_status")
+
+    # --- Graph workbench convenience methods ---
+
+    def catalog(self) -> Outcome[dict[str, Any]]:
+        return self.call("catalog")
+
+    def describe(self, key: str) -> Outcome[dict[str, Any]]:
+        return self.call("describe", {"key": key})
+
+    def neighborhood(
+        self, key: str, *, depth: int = 1, limit: int | None = None
+    ) -> Outcome[dict[str, Any]]:
+        return self.call("neighborhood", {"key": key, "depth": depth, "limit": limit})
+
+    def propose(self, payload: Mapping[str, Any]) -> Outcome[dict[str, Any]]:
+        return self.call("propose", payload)
+
+    def commit(self, plan_id: str) -> Outcome[dict[str, Any]]:
+        return self.call("commit", {"plan_id": plan_id})
+
+    def commits(self, *, limit: int = 50) -> Outcome[dict[str, Any]]:
+        return self.call("commits", {"limit": limit})
+
+    def revert_preview(self, target_commit_id: str) -> Outcome[dict[str, Any]]:
+        return self.call("revert_preview", {"target_commit_id": target_commit_id})
+
+    def rollback_preview(self, target_commit_id: str) -> Outcome[dict[str, Any]]:
+        return self.call("rollback_preview", {"target_commit_id": target_commit_id})
+
+    def apply_preview(self, preview_id: str) -> Outcome[dict[str, Any]]:
+        return self.call("apply_preview", {"preview_id": preview_id})
+
+    def export_snapshot(self) -> Outcome[dict[str, Any]]:
+        return self.call("export_snapshot")
+
+    def import_snapshot(self, snapshot: Mapping[str, Any]) -> Outcome[dict[str, Any]]:
+        return self.call("import_snapshot", {"snapshot": dict(snapshot)})
+
+    def reset(self) -> Outcome[dict[str, Any]]:
+        return self.call("reset_context")
+
+    # --- Persistent pot catalog helpers ---
+
+    def create_pot(self, name: str, *, set_active: bool = True) -> dict[str, Any]:
+        return json.loads(self._native.create_pot(name, set_active))
+
+    def list_pots(self) -> list[dict[str, Any]]:
+        return json.loads(self._native.list_pots())
+
+
+class OperationEndpoint:
+    """Transport-neutral ``POST /v1/operations`` handler for Python embedding hosts."""
+
+    def __init__(
+        self,
+        *,
+        home_dir: str | Path,
+        bearer_token: str,
+        host_id: str = "managed-host",
+        stateless: bool = True,
+        max_request_bytes: int | None = None,
+    ) -> None:
+        self._native = _native.NativeEndpoint.open(
+            str(home_dir),
+            bearer_token,
+            host_id,
+            stateless,
+            max_request_bytes,
+        )
+
+    def handle(
+        self, body: bytes, headers: Mapping[str, str]
+    ) -> EndpointResponse:
+        status, resp_headers, resp_body = self._native.handle(
+            body, {str(k): str(v) for k, v in headers.items()}
+        )
+        return EndpointResponse(status=status, headers=resp_headers, body=resp_body)
+
+    async def ahandle(
+        self, body: bytes, headers: Mapping[str, str]
+    ) -> EndpointResponse:
+        return await asyncio.to_thread(self.handle, body, headers)
+
+    def drain_and_stop(self) -> None:
+        self._native.drain_and_stop()
+
+
+def create_engine(
+    *,
+    pot_id: str = "default",
+    home_dir: str | Path | None = None,
+    backend: str = "lmdb",
+    durability: str = "strict",
+    max_open_pots: int = 64,
+    actor_id: str = "python",
+) -> ContextEngine:
+    """Create a Rust-backed ``ContextEngine`` (``backend='lmdb'`` or ``'memory'``)."""
+    if backend == "memory":
+        native = _native.NativeEngine.in_memory()
+    elif backend == "lmdb":
+        if home_dir is None:
+            raise ValueError("home_dir is required when backend='lmdb'")
+        native = _native.NativeEngine.open(str(home_dir), durability, max_open_pots)
+    else:
+        raise ValueError(f"unsupported backend {backend!r}; expected 'lmdb' or 'memory'")
+    return ContextEngine(native, pot_id=pot_id, actor_id=actor_id)
+
+
+__all__ = [
+    "ContextEngine",
+    "EndpointResponse",
+    "OperationEndpoint",
+    "create_engine",
+]
