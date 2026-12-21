@@ -1,0 +1,520 @@
+//! Interface-first storage traits (`potpie-store-api`) for Potpie.
+//!
+//! Defines the narrow, swappable backend traits specified in
+//! `spec/rust-port/interfaces.md` §5 and the shared backend conformance suite
+//! that every storage implementation (`potpie-store-memory`, LMDB, SQLite,
+//! redb, FalkorDB) MUST pass.
+
+#![forbid(unsafe_code)]
+
+pub mod conformance;
+
+use std::collections::BTreeMap;
+
+use potpie_core::claims::{ClaimRow, UtcMicros};
+use potpie_core::journal::{
+    AccessLevel, CommitReceipt, JournalState, ResourceGuard, RestoreMode, RestorePlan,
+};
+use potpie_core::mutations::{MutationBatch, batch_fingerprint};
+use potpie_core::ontology::EntityLabel;
+use potpie_core::snapshot::SnapshotV2;
+use roaring::RoaringBitmap;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PotId(pub String);
+
+impl PotId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for PotId {
+    fn from(s: &str) -> Self {
+        Self(s.to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MutationId(pub String);
+
+impl MutationId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for MutationId {
+    fn from(s: &str) -> Self {
+        Self(s.to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PlanId(pub String);
+
+impl PlanId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for PlanId {
+    fn from(s: &str) -> Self {
+        Self(s.to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EntityKey(pub String);
+
+impl EntityKey {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for EntityKey {
+    fn from(s: &str) -> Self {
+        Self(s.to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Fingerprint(pub String);
+
+impl Fingerprint {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for Fingerprint {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl From<&str> for Fingerprint {
+    fn from(s: &str) -> Self {
+        Self(s.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Revision(pub u64);
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum StoreError {
+    #[error("version conflict: expected {expected:?}, actual {actual:?}")]
+    VersionConflict { expected: Revision, actual: Revision },
+    #[error("mutation_id {mutation_id:?} was already executed with a different batch fingerprint")]
+    MutationExecutionReuse { mutation_id: String },
+    #[error("idempotency key {key:?} is already owned by a request with a different fingerprint")]
+    IdempotencyConflict { key: String },
+    #[error("resource guard {operation_id:?} is active; operation blocked")]
+    ResourceGuardActive { operation_id: String },
+    #[error("rollback capability is disabled for pot {pot_id:?}")]
+    RollbackDisabled { pot_id: String },
+    #[error("restore preview {preview_id:?} is stale or tampered")]
+    PreviewStale { preview_id: String },
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("validation error: {0}")]
+    Validation(String),
+    #[error("claim lifecycle error: {0}")]
+    Lifecycle(String),
+    #[error("snapshot error: {0}")]
+    Snapshot(String),
+    #[error("journal error: {0}")]
+    Journal(String),
+    #[error("internal store error: {0}")]
+    Internal(String),
+}
+
+/// Durability policy for persistent local storage engines (informed by C5
+/// benchmarks on LMDB vs SQLite WAL).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DurabilityMode {
+    /// Full crash-safe fsync on every commit (default for interactive writes).
+    #[default]
+    Strict,
+    /// Defer fsync during bulk import/reindex; callers sync once at batch end.
+    Bulk,
+}
+
+/// Configuration for bounded per-pot storage handles (e.g. LMDB uses 3 FDs/pot
+/// and requires dynamic map_size growth on Windows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalStoreOptions {
+    pub durability: DurabilityMode,
+    /// Maximum simultaneously open per-pot handles in the LRU cache.
+    pub max_open_pots: usize,
+    /// Initial memory-map size in bytes for LMDB-backed pots (grown dynamically on MapFull).
+    pub initial_map_bytes: usize,
+}
+
+impl Default for LocalStoreOptions {
+    fn default() -> Self {
+        Self {
+            durability: DurabilityMode::Strict,
+            max_open_pots: 64,
+            initial_map_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+
+/// Distinguishes whether a mutation call actually wrote to the graph or replayed
+/// an existing durable receipt (`IdempotencyKeyV2.tla` resolution of Finding 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteDisposition {
+    Applied,
+    Replayed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MutationResult {
+    pub entities_written: usize,
+    pub claims_written: usize,
+    pub claims_closed: usize,
+    pub commit_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedMutation {
+    pub disposition: WriteDisposition,
+    pub revision: Revision,
+    pub result: MutationResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutationReceipt {
+    pub pot_id: PotId,
+    pub mutation_id: MutationId,
+    pub batch_fingerprint: Fingerprint,
+    pub revision: Revision,
+    pub result: MutationResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MutationExecutionLookup {
+    NotFound,
+    Found(MutationReceipt),
+    FingerprintMismatch {
+        expected: Fingerprint,
+        actual: Fingerprint,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreparedMutation {
+    pub mutation_id: Option<MutationId>,
+    pub batch: MutationBatch,
+    pub batch_fingerprint: Fingerprint,
+}
+
+impl PreparedMutation {
+    pub fn from_batch(mutation_id: Option<MutationId>, batch: MutationBatch) -> Self {
+        let fp = Fingerprint(batch_fingerprint(&batch));
+        Self {
+            mutation_id,
+            batch,
+            batch_fingerprint: fp,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvenanceContext {
+    pub source_system: Option<String>,
+    pub source_ref: Option<String>,
+    pub actor_user_id: Option<String>,
+    pub actor_surface: Option<String>,
+    pub message: Option<String>,
+    pub origin: Option<String>,
+    pub required_access: Option<AccessLevel>,
+    pub committed_at: Option<UtcMicros>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimQueryFilter {
+    pub pot_id: String,
+    pub subgraph: Option<String>,
+    pub predicates: Vec<String>,
+    pub subject_keys: Vec<String>,
+    pub object_keys: Vec<String>,
+    pub environment: Option<String>,
+    pub active_at: Option<UtcMicros>,
+    pub include_invalidated: bool,
+    pub include_retired: bool,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GraphEntity {
+    pub key: EntityKey,
+    pub record_id: String,
+    pub labels: Vec<EntityLabel>,
+    pub properties: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GraphSlice {
+    pub entities: Vec<GraphEntity>,
+    pub claims: Vec<ClaimRow>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphCounts {
+    pub entity_count: usize,
+    pub active_claim_count: usize,
+    pub total_claim_count: usize,
+    pub entities_by_label: BTreeMap<String, usize>,
+    pub claims_by_predicate: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphFreshness {
+    pub revision: Revision,
+    pub oldest_active_claim: Option<UtcMicros>,
+    pub newest_active_claim: Option<UtcMicros>,
+    pub newest_observed_at: Option<UtcMicros>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitSummary {
+    pub commit_id: String,
+    pub sequence: u64,
+    pub parent_commit_id: Option<String>,
+    pub committed_at: UtcMicros,
+    pub actor: String,
+    pub message: String,
+    pub origin: String,
+    pub rollback_supported: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommitDetail {
+    pub receipt: CommitReceipt,
+}
+
+/// Server-held preview of a restore plan. Does NOT implement `Deserialize`
+/// because `RestorePlan` is strictly server-constructed (JRN-1).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StoredRollbackPreview {
+    pub preview_id: String,
+    pub plan: RestorePlan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStatus {
+    Proposed,
+    Applying,
+    Committed,
+    Conflict,
+    Expired,
+    Rejected,
+}
+
+impl PlanStatus {
+    /// True iff this terminal status represents a failed, never-applied plan
+    /// eligible for atomic owner retirement under `IdempotencyKeyV2.tla`.
+    pub const fn is_retirable_failure(self) -> bool {
+        matches!(self, Self::Conflict | Self::Expired)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanRecord {
+    pub plan_id: PlanId,
+    pub pot_id: PotId,
+    pub idempotency_key: Option<String>,
+    pub request_fingerprint: Fingerprint,
+    pub batch_fingerprint: Option<Fingerprint>,
+    pub status: PlanStatus,
+    pub reserves_idempotency: bool,
+    pub mutation_id: Option<MutationId>,
+    pub committed_revision: Option<Revision>,
+    pub created_at: UtcMicros,
+    pub updated_at: UtcMicros,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReserveOutcome {
+    /// Caller's plan became the new owner of `(pot_id, idempotency_key)`.
+    Reserved(PlanRecord),
+    /// An existing owner matched `request_fingerprint` and was returned.
+    ExistingOwner(PlanRecord),
+}
+
+// ---------------------------------------------------------------------------
+// Storage Traits (C5)
+// ---------------------------------------------------------------------------
+
+pub trait GraphMutationDoor: Send + Sync {
+    fn current_version(&self, pot_id: &PotId) -> Result<Revision, StoreError>;
+
+    fn lookup_execution(
+        &self,
+        pot_id: &PotId,
+        mutation_id: &MutationId,
+        batch_fingerprint: &Fingerprint,
+    ) -> Result<MutationExecutionLookup, StoreError>;
+
+    /// Atomic write door governed by `GraphWrite.tla`:
+    /// 1. Check receipt for `(pot_id, mutation_id)` FIRST (even if `expected_version` is stale).
+    ///    - Same fingerprint => return `AppliedMutation { disposition: Replayed, .. }`
+    ///    - Different fingerprint => `Err(StoreError::MutationExecutionReuse)`
+    /// 2. Check `current_version == expected_version`.
+    ///    - Mismatch => `Err(StoreError::VersionConflict { expected, actual })`
+    /// 3. Apply entities, exact frozen claim closures, and new claim incarnations;
+    ///    increment revision by 1 (if batch has work); persist durable receipt;
+    ///    publish journal entry — all atomically.
+    fn compare_and_apply(
+        &self,
+        pot_id: &PotId,
+        expected_version: Revision,
+        prepared: &PreparedMutation,
+        provenance: Option<&ProvenanceContext>,
+    ) -> Result<AppliedMutation, StoreError>;
+
+    /// Refuses if an active resource guard exists (`JournalRestore.tla`).
+    /// Otherwise checks receipt first, wipes live entities and claims,
+    /// increments revision by 1, and preserves all prior receipts.
+    fn reset_pot(
+        &self,
+        pot_id: &PotId,
+        mutation_id: Option<&MutationId>,
+    ) -> Result<AppliedMutation, StoreError>;
+}
+
+pub trait ClaimQuery: Send + Sync {
+    fn find_claims(&self, filter: &ClaimQueryFilter) -> Result<Vec<ClaimRow>, StoreError>;
+
+    fn entity_labels(
+        &self,
+        pot_id: &PotId,
+        keys: &[EntityKey],
+    ) -> Result<BTreeMap<EntityKey, Vec<EntityLabel>>, StoreError>;
+
+    fn entity_properties_many(
+        &self,
+        pot_id: &PotId,
+        keys: &[EntityKey],
+    ) -> Result<BTreeMap<EntityKey, BTreeMap<String, serde_json::Value>>, StoreError>;
+}
+
+pub trait GraphInspection: Send + Sync {
+    fn neighborhood(
+        &self,
+        pot_id: &PotId,
+        entity_key: &EntityKey,
+        depth: u8,
+        limit: Option<usize>,
+    ) -> Result<GraphSlice, StoreError>;
+
+    fn slice(&self, filter: &ClaimQueryFilter) -> Result<GraphSlice, StoreError>;
+
+    fn path(
+        &self,
+        pot_id: &PotId,
+        from: &EntityKey,
+        to: &EntityKey,
+        max_depth: u8,
+    ) -> Result<Option<GraphSlice>, StoreError>;
+}
+
+pub trait GraphAnalytics: Send + Sync {
+    fn counts(&self, pot_id: &PotId) -> Result<GraphCounts, StoreError>;
+    fn freshness(&self, pot_id: &PotId) -> Result<GraphFreshness, StoreError>;
+}
+
+pub trait GraphSnapshot: Send + Sync {
+    fn export_snapshot(&self, pot_id: &PotId) -> Result<SnapshotV2, StoreError>;
+    fn import_snapshot(
+        &self,
+        pot_id: &PotId,
+        snapshot: &SnapshotV2,
+        expected_version: Revision,
+    ) -> Result<AppliedMutation, StoreError>;
+}
+
+pub trait GraphJournal: Send + Sync {
+    fn journal_status(&self, pot_id: &PotId) -> Result<JournalState, StoreError>;
+    fn set_rollback_enabled(&self, pot_id: &PotId, enabled: bool) -> Result<(), StoreError>;
+    fn set_resource_guard(
+        &self,
+        pot_id: &PotId,
+        guard: Option<ResourceGuard>,
+    ) -> Result<(), StoreError>;
+    fn list_commits(&self, pot_id: &PotId, limit: usize) -> Result<Vec<CommitSummary>, StoreError>;
+    fn get_commit(&self, pot_id: &PotId, commit_id: &str) -> Result<Option<CommitDetail>, StoreError>;
+    fn create_restore_preview(
+        &self,
+        pot_id: &PotId,
+        target_commit_id: &str,
+        mode: RestoreMode,
+    ) -> Result<StoredRollbackPreview, StoreError>;
+    fn apply_restore_preview(
+        &self,
+        pot_id: &PotId,
+        preview_id: &str,
+    ) -> Result<AppliedMutation, StoreError>;
+}
+
+pub trait PlanStore: Send + Sync {
+    fn get(&self, pot_id: &PotId, plan_id: &PlanId) -> Result<Option<PlanRecord>, StoreError>;
+    fn list(&self, pot_id: &PotId) -> Result<Vec<PlanRecord>, StoreError>;
+    fn save(&self, record: &PlanRecord) -> Result<(), StoreError>;
+    fn compare_and_set(
+        &self,
+        expected: &PlanRecord,
+        replacement: &PlanRecord,
+    ) -> Result<bool, StoreError>;
+    fn get_reservation(
+        &self,
+        pot_id: &PotId,
+        idempotency_key: &str,
+    ) -> Result<Option<PlanRecord>, StoreError>;
+
+    /// Atomic reservation governed by `IdempotencyKeyV2.tla`.
+    fn reserve_idempotency(
+        &self,
+        record: &PlanRecord,
+        idempotency_key: &str,
+        request_fingerprint: &Fingerprint,
+        retire_failed_owner: bool,
+    ) -> Result<ReserveOutcome, StoreError>;
+}
+
+pub trait VectorIndex: Send + Sync {
+    fn upsert(&self, pot_id: &PotId, id: u32, vector: &[f32]) -> Result<(), StoreError>;
+    fn remove(&self, pot_id: &PotId, id: u32) -> Result<(), StoreError>;
+    /// Pre-filtered top-k cosine similarity search over candidate internal IDs.
+    fn search_filtered(
+        &self,
+        pot_id: &PotId,
+        query: &[f32],
+        candidates: &RoaringBitmap,
+        k: usize,
+    ) -> Result<Vec<(u32, f32)>, StoreError>;
+}
+
+pub trait Embedder: Send + Sync {
+    fn dimensions(&self) -> usize;
+    fn embed(&self, text: &str) -> Result<Vec<f32>, StoreError>;
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, StoreError> {
+        texts.iter().map(|t| self.embed(t)).collect()
+    }
+}

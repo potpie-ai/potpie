@@ -1,0 +1,15 @@
+//! Pure, zero-I/O canonical domain core for Potpie.
+//!
+//! Enforces `#![forbid(unsafe_code)]` and implements the formal invariants
+//! specified in `spec/rust-port/core-invariants.md`, verified with Kani
+//! harnesses (`cargo kani`) and `proptest`.
+
+#![forbid(unsafe_code)]
+
+pub mod claims;
+pub mod identity;
+pub mod journal;
+pub mod mutations;
+pub mod ontology;
+pub mod ranking;
+pub mod snapshot;
