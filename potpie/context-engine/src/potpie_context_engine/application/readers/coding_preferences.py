@@ -245,7 +245,11 @@ def _row_applies(
     if _scope_unreadable(row):
         # A saved scope we cannot read must not pass as global.
         return False
-    rule_scope = _rule_scope(row)
+    try:
+        rule_scope = _rule_scope(row)
+    except IdentityError:
+        # A service or project name with no key form, such as ``"!!!"``.
+        return False
     if rule_scope and any(
         "\0" in value for value in rule_scope.values() if isinstance(value, str)
     ):
@@ -283,7 +287,9 @@ def _scope_conflicts(
     return rule_scope is not None and code_scope_conflicts(task_scope, rule_scope)
 
 
-_GLOB_CHARS = frozenset("*?[")
+# ``[`` is not here: the matcher reads it literally, and real paths such as
+# Next.js ``app/[id]/page.tsx`` contain it.
+_GLOB_CHARS = frozenset("*?")
 _PATH_KEYS = ("file_path", "path")
 
 # Plural spellings a saved rule scope may use, read as their singular.
@@ -304,17 +310,15 @@ _PLURAL_SCOPE_KEYS = frozenset(
 
 
 def _scope_unreadable(row: ClaimRow) -> bool:
-    """Whether the rule's saved scope holds a value it cannot be matched on.
-
-    That is a value that is not text or a list of text, or a service or
-    project name that has no key form, such as ``"!!!"``.
+    """Whether the rule's saved scope holds a value that is not text or a
+    list of text. A name with no key form is caught by :func:`_row_applies`.
     """
     raw = row.properties.get("code_scope")
     if raw is None:
         return False
     if not isinstance(raw, Mapping):
         return True
-    if any(
+    return any(
         not (
             value is None
             or isinstance(value, str)
@@ -324,13 +328,7 @@ def _scope_unreadable(row: ClaimRow) -> bool:
             )
         )
         for value in raw.values()
-    ):
-        return True
-    try:
-        _rule_scope(row)
-    except IdentityError:
-        return True
-    return False
+    )
 
 
 def _rule_scope(row: ClaimRow) -> dict[str, Any] | None:
@@ -354,19 +352,24 @@ def _rule_scope(row: ClaimRow) -> dict[str, Any] | None:
         key = str(raw_key)
         if key.endswith("s") and key[:-1] in _PLURAL_SCOPE_KEYS:
             key = key[:-1]
-        if isinstance(value, str):
-            if value.strip():
-                explicit[key] = _normalise_scope_value(key, value)
-        elif isinstance(value, (list, tuple)) and all(
-            isinstance(item, str) for item in value
-        ):
-            values = tuple(
-                dict.fromkeys(
-                    _normalise_scope_value(key, item) for item in value if item.strip()
+        items = [value] if isinstance(value, str) else value
+        if not isinstance(items, (list, tuple)):
+            continue
+        # ``service`` and ``services`` name one dimension: merge them.
+        values = tuple(
+            dict.fromkeys(
+                (
+                    *scope_values(explicit.get(key, ())),
+                    *(
+                        _normalise_scope_value(key, item)
+                        for item in items
+                        if isinstance(item, str) and item.strip()
+                    ),
                 )
             )
-            if values:
-                explicit[key] = values[0] if len(values) == 1 else values
+        )
+        if values:
+            explicit[key] = values[0] if len(values) == 1 else values
     if row.environment:
         explicit.setdefault("environment", row.environment.strip().lower())
 

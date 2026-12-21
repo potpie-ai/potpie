@@ -24,7 +24,8 @@ from typing import Any, Iterable, Mapping
 # (language / framework / repo / service / audience / environment) is exact.
 _PATH_KEYS = ("file_path", "path")
 _SYMBOL_KEYS = ("symbol", "function_name")
-_GLOB_CHARS = frozenset("*?[")
+# ``[`` is matched literally, so a path such as ``app/[id]/page.tsx`` is a path.
+_GLOB_CHARS = frozenset("*?")
 
 
 def _values(value: Any) -> tuple[str, ...] | None:

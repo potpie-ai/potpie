@@ -2422,6 +2422,55 @@ def test_coding_preferences_reader_matches_a_package_relative_path_in_a_list() -
     ]
 
 
+def test_coding_preferences_reader_keeps_a_rule_on_a_bracketed_path() -> None:
+    # Next.js names files like ``app/[id]/page.tsx``; ``[`` is not a glob.
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:page",
+            object_key="code:repo:acme/web:app/[id]/page.tsx",
+            fact="page rule",
+            properties={"code_scope": {"file_path": "packages/web/app/[id]/page.tsx"}},
+        )
+    )
+    reader = CodingPreferencesReader(claim_query=store, ranker=RankingService())
+    response = reader.read(
+        ReadRequest(
+            pot_id="pot-1",
+            scope={"repo": "acme/web", "file_path": "packages/web/app/[id]/page.tsx"},
+            max_items=10,
+        )
+    )
+    assert [r.candidate.payload["subject_key"] for r in response.items] == [
+        "policy:page"
+    ]
+
+
+def test_coding_preferences_reader_merges_service_and_services() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        _row(
+            predicate="POLICY_APPLIES_TO",
+            subject_key="policy:both",
+            object_key="scope:any",
+            fact="shared rule",
+            properties={"code_scope": {"services": ["payments"], "service": "ledger"}},
+        )
+    )
+    reader = CodingPreferencesReader(claim_query=store, ranker=RankingService())
+
+    def keys(service: str) -> list[str]:
+        response = reader.read(
+            ReadRequest(pot_id="pot-1", scope={"service": service}, max_items=10)
+        )
+        return [r.candidate.payload["subject_key"] for r in response.items]
+
+    assert keys("payments") == ["policy:both"]
+    assert keys("ledger") == ["policy:both"]
+    assert keys("billing") == []
+
+
 def test_coding_preferences_reader_keeps_the_target_file_when_a_glob_covers_it() -> (
     None
 ):
