@@ -377,6 +377,7 @@ def build_local_runtime(
                 profile=profile,
                 workbench=graph_workbench,
                 settings=settings,
+                daemon=daemon,
             )
             nudge = NudgeService(
                 graph=graph, ledger=LocalInjectionLedger(home / "nudge_sessions.json")

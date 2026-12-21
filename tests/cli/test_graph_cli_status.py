@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import json
 
 import pytest
@@ -97,6 +99,20 @@ def test_graph_status_warns_when_active_repo_pot_is_empty(monkeypatch) -> None:
 
         def list_sources(self, *, pot_id):
             return [Source()]
+
+        def list_repo_sources(self):
+            return [
+                SimpleNamespace(
+                    pot_id=pot.pot_id,
+                    pot_name=pot.name,
+                    name=Source.name,
+                    location=Source.location,
+                )
+                for pot in self.list_pots()
+            ]
+
+        def repo_default(self, *, repo):
+            return None
 
     monkeypatch.setattr(
         graph, "_current_git_remote", lambda cwd: "github.com/acme/shop", raising=False

@@ -29,6 +29,7 @@ from urllib.parse import urlencode
 import typer
 
 from potpie.cli.commands._common import (
+    _require_usable_origin,
     contract,
     current_origin,
     emit,
@@ -65,6 +66,9 @@ def ui_command(
         # the other.
         pot_id = resolve_pot_id(host, pot) if pot else None
         target = current_origin()
+        # A selected managed host that cannot be used is refused here, not
+        # handed to the explorer to fall back to another graph.
+        _require_usable_origin(target)
         daemon = get_daemon_service(host)
         # Bring the detached daemon up if needed (in-process host is a no-op).
         try:

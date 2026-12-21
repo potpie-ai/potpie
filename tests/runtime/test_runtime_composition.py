@@ -328,6 +328,7 @@ def test_agent_context_delegates_and_composes_status(runtime) -> None:
         pots=pots,
         skills=skills,
         profile="local",
+        daemon=MagicMock(**{"status.return_value": {"up": False}}),
     )
 
     resolve_request = ResolveRequest(pot_id="pot-1", task="resolve")
@@ -386,11 +387,12 @@ def test_agent_context_delegates_and_composes_status(runtime) -> None:
 
     status = service.status(StatusRequest(pot_id="", intent="feature", harness="codex"))
 
-    pots.aggregate_status.assert_called_once_with(pot_id="")
+    pots.aggregate_status.assert_called_once_with(pot_id=None)
     graph.data_plane_status.assert_called_once_with("pot-1")
     skills.nudge.assert_called_once_with(agent="codex")
     assert status.pot_id == "pot-1"
     assert status.active_pot == "shop"
+    assert status.daemon_up is False
     assert status.backend_ready is True
     assert status.data_plane == {
         "backend_profile": "embedded",

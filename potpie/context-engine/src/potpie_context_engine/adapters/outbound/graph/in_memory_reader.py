@@ -29,7 +29,9 @@ from potpie_context_engine.core.search_profile import annotate, profile_claim_lo
 
 from potpie_context_engine.adapters.outbound.graph.canonical_claim_query import (
     claim_matches_post_filter,
+    claim_tie_key,
     embedding_score,
+    newest_first,
 )
 
 from potpie_context_engine.domain.ports.embedder import EmbedderPort
@@ -118,8 +120,13 @@ class InMemoryClaimQueryStore:
 
     @_coherent_read
     def entity_properties_many(
-        self, *, pot_id: str, entity_keys: Iterable[str]
+        self, *, pot_id: str, entity_keys: Iterable[str], include_retired: bool = False
     ) -> dict[str, dict[str, Any]]:
+        if include_retired:
+            return {
+                key: dict(self.entity_property_index.get((pot_id, key), {}))
+                for key in entity_keys
+            }
         return {
             key: self.entity_properties(pot_id=pot_id, entity_key=key)
             for key in entity_keys
@@ -164,8 +171,11 @@ class InMemoryClaimQueryStore:
             match_mode=self.match_mode if filter_.fact_query else "filter",
             rows_after_filter=len(candidates),
         )
-        if filter_.fact_query:
-            candidates = self._semantic_rank(candidates, filter_.fact_query)
+        candidates = (
+            self._semantic_rank(candidates, filter_.fact_query)
+            if filter_.fact_query
+            else newest_first(candidates)
+        )
 
         if filter_.limit is not None and filter_.limit >= 0:
             candidates = candidates[: filter_.limit]
@@ -200,7 +210,7 @@ class InMemoryClaimQueryStore:
                 scored = [(row, embedding_score(row.fact, query)) for row in candidates]
         else:
             scored = [(row, embedding_score(row.fact, query)) for row in candidates]
-        scored.sort(key=lambda pair: pair[1], reverse=True)
+        scored.sort(key=lambda pair: (-pair[1], claim_tie_key(pair[0])))
         return [_stamp_similarity(row, score) for row, score in scored]
 
     def _row_vector(self, row: ClaimRow) -> tuple[float, ...]:
