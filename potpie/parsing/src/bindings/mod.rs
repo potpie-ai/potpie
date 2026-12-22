@@ -17,7 +17,7 @@ pub fn register_parsing_submodule(
 ) -> pyo3::PyResult<()> {
     use pyo3::prelude::*;
     let py = parent.py();
-    let sub = pyo3::wrap_pymodule!(parsing_rs)(py);
+    let sub = pyo3::wrap_pymodule!(self::parsing_rs)(py);
     parent.add(name, sub)?;
     Ok(())
 }
