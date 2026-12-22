@@ -335,9 +335,7 @@ class OperationEndpoint:
             max_request_bytes,
         )
 
-    def handle(
-        self, body: bytes, headers: Mapping[str, str]
-    ) -> EndpointResponse:
+    def handle(self, body: bytes, headers: Mapping[str, str]) -> EndpointResponse:
         status, resp_headers, resp_body = self._native.handle(
             body, {str(k): str(v) for k, v in headers.items()}
         )
@@ -373,7 +371,9 @@ def create_engine(
             str(home_dir), durability, max_open_pots, memory_budget_mb, embedder
         )
     else:
-        raise ValueError(f"unsupported backend {backend!r}; expected 'lmdb' or 'memory'")
+        raise ValueError(
+            f"unsupported backend {backend!r}; expected 'lmdb' or 'memory'"
+        )
     return ContextEngine(native, pot_id=pot_id, actor_id=actor_id)
 
 

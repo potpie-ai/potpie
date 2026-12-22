@@ -6,7 +6,12 @@ import json
 from typing import Any
 
 from potpie_rs import _native, parsing
-from potpie_rs.engine import ContextEngine, EndpointResponse, OperationEndpoint, create_engine
+from potpie_rs.engine import (
+    ContextEngine,
+    EndpointResponse,
+    OperationEndpoint,
+    create_engine,
+)
 from potpie_rs.outcomes import (
     DependencyError,
     DomainError,

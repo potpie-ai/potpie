@@ -7,11 +7,8 @@ import concurrent.futures
 import json
 from pathlib import Path
 
-import pytest
-
 import potpie_rs
 from potpie_rs import (
-    ContextEngine,
     DomainError,
     EngineLifecycleError,
     Failure,
@@ -41,7 +38,12 @@ def test_core_helpers_and_ontology_catalog() -> None:
     assert validate_entity_key("Repository", key) is False
     assert ".." not in pot_dir_name("../../evil/pot")
     ck = make_claim_key(
-        "pot-1", "architecture", "service:a", "DEPENDS_ON", "service:b", environment="prod"
+        "pot-1",
+        "architecture",
+        "service:a",
+        "DEPENDS_ON",
+        "service:b",
+        environment="prod",
     )
     assert ck.startswith("claim:pot-1:architecture:")
 
@@ -144,7 +146,9 @@ def test_memory_engine_async_and_multithreaded_gil_release() -> None:
             assert isinstance(res, Success)
 
         # Async call via asyncio.to_thread
-        async_res = asyncio.run(engine.acall("search", {"query": "shared core", "limit": 5}))
+        async_res = asyncio.run(
+            engine.acall("search", {"query": "shared core", "limit": 5})
+        )
         assert isinstance(async_res, Success)
         assert len(async_res.value["results"]) == 5
 
@@ -253,7 +257,9 @@ def test_unified_parsing_submodule_in_single_wheel(tmp_path: Path) -> None:
     assert "Auth Service" in doc.to_json()
 
     src = tmp_path / "sample.py"
-    src.write_text("class InvoiceService:\n    def charge(self, amount: int) -> bool:\n        return amount > 0\n")
+    src.write_text(
+        "class InvoiceService:\n    def charge(self, amount: int) -> bool:\n        return amount > 0\n"
+    )
 
     outlined = parsing.outline(str(src))
     assert any(sym.name == "InvoiceService" for sym in outlined)
@@ -266,9 +272,7 @@ def test_unified_parsing_submodule_in_single_wheel(tmp_path: Path) -> None:
 def test_inbox_and_sqlite_fts5_resources_persist_across_reopen(tmp_path: Path) -> None:
     home = tmp_path / "potpie-home"
     with create_engine(home_dir=home, pot_id="pot-full", memory_budget_mb=0) as eng:
-        added_out = eng.inbox_add(
-            "Verify OAuth token expiry", evidence=["incident-7"]
-        )
+        added_out = eng.inbox_add("Verify OAuth token expiry", evidence=["incident-7"])
         assert isinstance(added_out, Success)
         added = added_out.value
         item_id = added["item_id"]
