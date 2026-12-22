@@ -66,6 +66,8 @@ class _Host:
         # feeds new work.
         self.viewer: str | None = None
         self.reuse = False
+        # Sources the reader may not open that opened some predicates to them.
+        self.opened: list | None = None
         self.stores = stores = (
             build_test_backend(),
             plan_store or InMemoryGraphPlanStore(),
@@ -81,6 +83,7 @@ class _Host:
             note_author=lambda pot_id: self.author,
             viewer=lambda pot_id: self.viewer,
             reuse=lambda pot_id: self.reuse,
+            opened=lambda pot_id: self.opened,
             commit_mirror=commit_mirror,
             commit_authorize=_allow,
         )
@@ -1439,3 +1442,79 @@ def test_a_write_ends_only_what_its_writer_can_see():
     )
     assert refused(retract)
     assert current([1, 2]) == {"team:c"}
+
+
+def test_an_opened_source_shows_only_the_structure_of_the_claims_it_opened():
+    host = _Host()
+    host.write(REPO_A, "service:b", source_id=1)
+    host.write(REPO_B, "service:c", source_id=2, note="moved after the Dec 12 outage")
+    host.source, host.source_id = REPO_B, 2
+    proposal = host.runtime.propose(
+        {
+            "operations": [
+                {
+                    "op": "link_entities",
+                    "subgraph": "owners",
+                    "subject": {"key": "service:a", "type": "Service"},
+                    "predicate": "OWNED_BY",
+                    "object": {"key": "team:x", "type": "Team"},
+                    "truth": "source_observation",
+                    "evidence": [{"source_ref": "repo:owners"}],
+                    "description": "team:x owns service:a",
+                }
+            ]
+        },
+        pot_id=POT,
+    )
+    assert proposal.ok, proposal
+    assert host.runtime.commit(proposal.plan_id, pot_id=POT, verify=True).ok
+    backend = host.runtime.backend
+
+    def read():
+        claims = backend.claim_query.find_claims(ClaimQueryFilter(pot_id=POT))
+        around = backend.inspection.neighborhood(pot_id=POT, entity_key="service:a")
+        return {row.object_key: row for row in claims}, around
+
+    # Without an opening, source 2 shows nothing to a reader of source 1 alone.
+    host.allowed, host.allowed_ids = [REPO_A], [1]
+    claims, around = read()
+    assert set(claims) == {"service:b"}
+    assert {edge.to_key for edge in around.edges} == {"service:b"}
+
+    # Source 2 opens DEPENDS_ON: that claim shows by its structure alone; its
+    # OWNED_BY claim stays hidden, and so does service:c's own entity, which
+    # only source 2 knows, so the claim names it by key.
+    host.opened = [(2, REPO_B, ["DEPENDS_ON"])]
+    claims, around = read()
+    assert set(claims) == {"service:b", "service:c"}
+    opened = claims["service:c"]
+    assert opened.fact == "service:a depends on service:c"
+    assert (opened.description, opened.evidence, opened.valid_at) == (None, (), None)
+    assert opened.properties["opened"] is True
+    assert "outage" not in repr(opened) and "outage" not in repr(around)
+    assert "service:c depends on" not in repr(claims["service:b"])
+    assert claims["service:b"].description == "service:a depends on service:b"
+    edges = {edge.to_key: edge for edge in around.edges}
+    assert set(edges) == {"service:b", "service:c"}
+    assert edges["service:c"].properties["fact"] == "service:a depends on service:c"
+    assert "service:c" not in {node.key for node in around.nodes}
+
+    # A write never sees through an opening: the opened claim is not the
+    # writer's to end.
+    host.source, host.source_id = REPO_A, 1
+    retract = host.runtime.propose(
+        {
+            "operations": [
+                {
+                    "op": "retract_claim",
+                    "subgraph": "infra_topology",
+                    "subject": {"key": "service:a", "type": "Service"},
+                    "predicate": "DEPENDS_ON",
+                    "object": {"key": "service:c", "type": "Service"},
+                    "reason": "gone",
+                }
+            ]
+        },
+        pot_id=POT,
+    )
+    assert not retract.ok and "hidden_from_writer" in str(retract.to_dict())

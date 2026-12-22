@@ -328,14 +328,25 @@ def _unreadable_cypher(value: str, *, ids: bool) -> str:
     )
 
 
+# Every adapter's reads name the claim edge ``r``; its predicate is ``r.name``.
+_CLAIM_EDGE = "r"
+
+
 def visible_cypher(element: str) -> str:
     """A predicate that holds when every source ``element`` records is allowed.
 
     The in-query form of ``repository_visibility.is_hidden``, over the
     ``$allowed_ids``, ``$allowed_repos``, ``$any_source``, ``$hidden_repos``
     and ``$require_ids`` parameters of ``allowed_params``: an element that
-    records no source holds too.
+    records no source holds too. On the claim edge a source also passes when
+    it opened the edge's predicate (``$opened_ids`` / ``$opened_repos``,
+    ``"id|PREDICATE"`` and ``"repository|PREDICATE"``); the bridge then cuts
+    such a claim to its structure.
     """
+    opened_id = opened_repo = "false"
+    if element == _CLAIM_EDGE:
+        opened_id = f"(toString(prov_id) + '|' + {element}.name) IN $opened_ids"
+        opened_repo = f"(prov_repo + '|' + {element}.name) IN $opened_repos"
     ids = _stored_list_cypher(f"{element}.prov_sources", ids=True)
     stored_names = _stored_list_cypher(f"{element}.prov_repositories", ids=False)
     names = f"[prov_name IN {stored_names} WHERE prov_name <> '{NO_REPOSITORY}']"
@@ -351,9 +362,10 @@ def visible_cypher(element: str) -> str:
         f" AND NOT ($complete_notes_only AND coalesce({element}.prov_partial, false)))))"
         f" OR ((size({ids}) > 0 OR size({names}) > 0)"
         f" AND NOT ($require_ids AND size({ids}) = 0)"
-        f" AND all(prov_id IN {ids} WHERE $any_source OR prov_id IN $allowed_ids)"
+        f" AND all(prov_id IN {ids} WHERE $any_source OR prov_id IN $allowed_ids"
+        f" OR {opened_id})"
         f" AND all(prov_repo IN {names} WHERE NOT prov_repo IN $hidden_repos"
-        f" AND ($any_source OR prov_repo IN $allowed_repos)))))"
+        f" AND ($any_source OR prov_repo IN $allowed_repos OR {opened_repo})))))"
     )
 
 
@@ -366,6 +378,8 @@ def allowed_params(allowed: AllowedSources) -> dict[str, object]:
         "require_ids": allowed.require_source_ids,
         "viewer": allowed.viewer,
         "complete_notes_only": allowed.complete_notes_only,
+        "opened_ids": sorted(f"{i}|{p}" for i, p in allowed.opened_ids),
+        "opened_repos": sorted(f"{n}|{p}" for n, p in allowed.opened_repositories),
     }
 
 

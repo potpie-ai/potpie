@@ -39,6 +39,7 @@ from potpie_context_engine.core.mutation_execution import MutationCapabilities
 from potpie_context_engine.core.ports.claim_query import (
     AllowedSources,
     ClaimQueryFilter,
+    ClaimRow,
     takes_keyword,
 )
 from potpie_context_engine.core.ports.graph.backend import GraphBackend
@@ -51,11 +52,14 @@ from potpie_context_engine.core.reconciliation_flags import (
     reconciliation_config_from_env,
 )
 from potpie_context_engine.core.repository_visibility import (
+    REPOSITORIES_PROPERTY,
+    SOURCES_PROPERTY,
     NoteAuthor,
     allowed_for_read,
     allowed_lookup,
     documents_hidden,
     is_hidden,
+    opened_only,
 )
 from potpie_context_engine.core.workbench_service import GraphWorkbenchService
 
@@ -233,20 +237,22 @@ class _ClaimQueryPortBridge:
         if allowed is None:
             return self._bridge.call("find_claims", filter_)
         if self._in_query:
-            return self._bridge.call("find_claims", replace(filter_, allowed=allowed))
+            rows = self._bridge.call("find_claims", replace(filter_, allowed=allowed))
+            return _shown_rows(rows, allowed)
         rows = self._bridge.call("find_claims", _wider(filter_))
-        return _visible_rows(rows, allowed, filter_.limit)
+        return _shown_rows(_visible_rows(rows, allowed, filter_.limit), allowed)
 
     async def find_claims_async(self, filter_: ClaimQueryFilter) -> Any:
         allowed = allowed_for_read(self._allowed, filter_.pot_id)
         if allowed is None:
             return await self._bridge.call_async("find_claims", filter_)
         if self._in_query:
-            return await self._bridge.call_async(
+            rows = await self._bridge.call_async(
                 "find_claims", replace(filter_, allowed=allowed)
             )
+            return _shown_rows(rows, allowed)
         rows = await self._bridge.call_async("find_claims", _wider(filter_))
-        return _visible_rows(rows, allowed, filter_.limit)
+        return _shown_rows(_visible_rows(rows, allowed, filter_.limit), allowed)
 
     def entity_labels(self, *, pot_id: str, entity_keys: Any) -> Any:
         keys = tuple(entity_keys)
@@ -354,8 +360,77 @@ def _wider(filter_: ClaimQueryFilter) -> ClaimQueryFilter:
 
 
 def _visible_rows(rows: Any, allowed: AllowedSources, limit: int | None) -> list:
-    visible = [row for row in rows if not is_hidden(row.properties, allowed)]
+    visible = [
+        row for row in rows if not is_hidden(row.properties, allowed, row.predicate)
+    ]
     return visible if limit is None else visible[:limit]
+
+
+# What a claim seen only through an opened source keeps: who it is about and
+# how they relate, whether it has ended, and which sources it came from.
+_STRUCTURE_PROPERTIES = frozenset(
+    {
+        "claim_key",
+        "name",
+        "retired",
+        "invalid_at",
+        "semantic_similarity",
+        SOURCES_PROPERTY,
+        REPOSITORIES_PROPERTY,
+    }
+)
+
+
+def _structure_text(subject: str, predicate: str, obj: str) -> str:
+    return f"{subject} {predicate.lower().replace('_', ' ')} {obj}"
+
+
+def _structure_properties(properties: Mapping[str, Any], text: str) -> dict:
+    kept = {k: v for k, v in properties.items() if k in _STRUCTURE_PROPERTIES}
+    return {**kept, "fact": text, "opened": True}
+
+
+def _shown_rows(rows: Any, allowed: AllowedSources | None) -> Any:
+    """``rows`` with each claim seen only through an opened source cut to
+    its structure: none of the words, dates or evidence its source wrote."""
+    if allowed is None or not (allowed.opened_ids or allowed.opened_repositories):
+        return rows
+    out = []
+    for row in rows:
+        if not opened_only(row.properties, allowed, row.predicate):
+            out.append(row)
+            continue
+        text = _structure_text(row.subject_key, row.predicate, row.object_key)
+        out.append(
+            ClaimRow(
+                pot_id=row.pot_id,
+                predicate=row.predicate,
+                subject_key=row.subject_key,
+                object_key=row.object_key,
+                invalid_at=row.invalid_at,
+                fact=text,
+                properties=_structure_properties(row.properties, text),
+                claim_key=row.claim_key,
+                subgraph=row.subgraph,
+                record_id=row.record_id,
+                retired=row.retired,
+            )
+        )
+    return out
+
+
+def _shown_slice(graph_slice: Any, allowed: AllowedSources | None) -> Any:
+    """``graph_slice`` with each claim seen only through an opened source cut
+    to its structure, as ``_shown_rows`` does."""
+    if allowed is None or not (allowed.opened_ids or allowed.opened_repositories):
+        return graph_slice
+    edges = []
+    for edge in graph_slice.edges:
+        if opened_only(edge.properties, allowed, edge.predicate):
+            text = _structure_text(edge.from_key, edge.predicate, edge.to_key)
+            edge = replace(edge, properties=_structure_properties(edge.properties, text))
+        edges.append(edge)
+    return replace(graph_slice, edges=tuple(edges))
 
 
 def _visible_slice(graph_slice: Any, allowed: AllowedSources) -> Any:
@@ -372,7 +447,9 @@ def _visible_slice(graph_slice: Any, allowed: AllowedSources) -> Any:
             n for n in graph_slice.nodes if not is_hidden(n.properties, allowed)
         ),
         edges=tuple(
-            e for e in graph_slice.edges if not is_hidden(e.properties, allowed)
+            e
+            for e in graph_slice.edges
+            if not is_hidden(e.properties, allowed, e.predicate)
         ),
     )
 
@@ -385,30 +462,32 @@ class _SemanticPortBridge:
 
     def _request(
         self, pot_id: str, k: int, kwargs: dict[str, Any]
-    ) -> tuple[AllowedSources | None, int, dict[str, Any]]:
-        """What to leave out after searching, and the ``k`` and arguments to
-        search with."""
+    ) -> tuple[AllowedSources | None, AllowedSources | None, int, dict[str, Any]]:
+        """What to leave out after searching, what the read allows, and the
+        ``k`` and arguments to search with."""
         allowed = allowed_for_read(self._allowed, pot_id)
         if allowed is None:
-            return None, k, kwargs
+            return None, None, k, kwargs
         if self._in_query:
             base = kwargs.get("filter_") or ClaimQueryFilter(pot_id=pot_id)
-            return None, k, {**kwargs, "filter_": replace(base, allowed=allowed)}
-        return allowed, k * 4, kwargs
+            return None, allowed, k, {**kwargs, "filter_": replace(base, allowed=allowed)}
+        return allowed, allowed, k * 4, kwargs
 
     def search(self, *, pot_id: str, query: str, k: int = 10, **kwargs: Any) -> Any:
-        after, ask, kwargs = self._request(pot_id, k, kwargs)
+        after, allowed, ask, kwargs = self._request(pot_id, k, kwargs)
         rows = self._bridge.call("search", pot_id=pot_id, query=query, k=ask, **kwargs)
-        return rows if after is None else _visible_rows(rows, after, k)
+        rows = rows if after is None else _visible_rows(rows, after, k)
+        return _shown_rows(rows, allowed)
 
     async def search_async(
         self, *, pot_id: str, query: str, k: int = 10, **kwargs: Any
     ) -> Any:
-        after, ask, kwargs = self._request(pot_id, k, kwargs)
+        after, allowed, ask, kwargs = self._request(pot_id, k, kwargs)
         rows = await self._bridge.call_async(
             "search", pot_id=pot_id, query=query, k=ask, **kwargs
         )
-        return rows if after is None else _visible_rows(rows, after, k)
+        rows = rows if after is None else _visible_rows(rows, after, k)
+        return _shown_rows(rows, allowed)
 
 
 class _InspectionPortBridge:
@@ -431,10 +510,12 @@ class _InspectionPortBridge:
         return {"pot_id": pot_id, **kwargs}
 
     def _slice(self, graph_slice: Any, pot_id: str) -> Any:
-        if self._in_query:
-            return graph_slice
         allowed = allowed_for_read(self._allowed, pot_id)
-        return graph_slice if allowed is None else _visible_slice(graph_slice, allowed)
+        if allowed is None:
+            return graph_slice
+        if not self._in_query:
+            graph_slice = _visible_slice(graph_slice, allowed)
+        return _shown_slice(graph_slice, allowed)
 
     def _path(self, graph_slice: Any, pot_id: str) -> Any:
         # A path with a hidden step is no path the caller may see.
@@ -1246,6 +1327,7 @@ def build_graph_runtime_with_sources(
     viewer: Callable[[str], str | None] | None = None,
     whole_pot: Callable[[str], bool] | None = None,
     reuse: Callable[[str], bool] | None = None,
+    opened: Callable[[str], Collection[Any] | None] | None = None,
 ) -> GraphRuntime:
     """``build_graph_runtime`` for a host that limits reads to sources.
 
@@ -1294,6 +1376,11 @@ def build_graph_runtime_with_sources(
       feeds new work (an agent's turn) rather than its author's archive.
       With notes their authors' own, such a read shows a note only when the
       run that wrote it recorded every source it used.
+    * ``opened``: a callable taking a pot id and answering
+      ``(source id, repository, predicates)`` for each source the reader may
+      not open whose admin opened those predicates to them. A claim with one
+      of them shows by its structure alone: subject, predicate and object,
+      none of its text, dates or evidence. Writes never see through it.
 
     A read filters when either allow callback answers something other than
     ``None``; a kind answered ``None`` then allows nothing, and an empty
@@ -1418,6 +1505,7 @@ def build_graph_runtime_with_sources(
         viewer,
         whole_pot,
         reuse,
+        opened,
     )
     if resource_index is not None and allowed_sources is not None:
         resource_index = _ResourceIndexBridge(resource_index, allowed_sources)

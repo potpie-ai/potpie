@@ -157,6 +157,18 @@ def scoped_allowed_source_ids(pot_id: str) -> frozenset[int] | None:
     return frozenset(ids)
 
 
+def scoped_opened(pot_id: str) -> Collection | None:
+    """The sources the running operation's reader may not open in ``pot_id``
+    whose admin opened some predicates to them, as
+    ``(source id, repository, predicates)``.
+
+    The ``opened`` callback for an embedding host's graph runtime, read from
+    the scope's ``opened_sources`` attribute; the runtime checks each entry.
+    """
+
+    return _scoped_collection(pot_id, "opened_sources")
+
+
 def _scoped_collection(pot_id: str, name: str) -> Collection | None:
     """The scope's ``name`` attribute for ``pot_id``: a bounded collection,
     or ``None`` when absent or the scope is for another pot."""

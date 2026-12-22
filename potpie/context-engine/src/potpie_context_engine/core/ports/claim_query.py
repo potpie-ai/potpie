@@ -97,13 +97,29 @@ class AllowedSources:
     #: The read feeds new work (an agent's turn), not the author's archive:
     #: a note shows only when its run recorded every source it used.
     complete_notes_only: bool = False
+    #: Sources the reader may not open whose admin opened some kinds of
+    #: claim to them, as ``(source id, predicate)`` and ``(repository,
+    #: predicate)`` pairs. Only a claim asked about with its predicate passes
+    #: through one, and it is shown as its structure alone; see
+    #: ``repository_visibility.opened_only``.
+    opened_ids: frozenset[tuple[int, str]] = frozenset()
+    opened_repositories: frozenset[tuple[str, str]] = frozenset()
 
-    def allows_id(self, source_id: int) -> bool:
-        return self.any_source or source_id in self.ids
+    def allows_id(self, source_id: int, predicate: str | None = None) -> bool:
+        return (
+            self.any_source
+            or source_id in self.ids
+            or (predicate is not None and (source_id, predicate) in self.opened_ids)
+        )
 
-    def allows_repository(self, name: str) -> bool:
+    def allows_repository(self, name: str, predicate: str | None = None) -> bool:
         return name not in self.hidden_repositories and (
-            self.any_source or name in self.repositories
+            self.any_source
+            or name in self.repositories
+            or (
+                predicate is not None
+                and (name, predicate) in self.opened_repositories
+            )
         )
 
 

@@ -390,3 +390,147 @@ def test_falkordb_keeps_each_kind_of_provenance_and_filters_by_it(graph):
     assert set(found()) == {"service:b", "service:c", "service:e"}
     searched = runtime.backend.semantic.search(pot_id=POT, query="depends on", k=10)
     assert {row.object_key for row in searched} == set(found())
+
+
+def test_an_opened_predicate_passes_the_in_query_rule_only_on_claim_edges(graph):
+    readers = [
+        AllowedSources(ids=frozenset({1}), repositories=frozenset({"a/b/c"})),
+        AllowedSources(
+            ids=frozenset({1}),
+            repositories=frozenset({"a/b/c"}),
+            opened_ids=frozenset({(2, "DEPENDS_ON")}),
+            opened_repositories=frozenset({("a/b/d", "DEPENDS_ON")}),
+            require_source_ids=True,
+        ),
+        # Opened by id alone: a claim that also records the repository's
+        # name is not shown through it.
+        AllowedSources(
+            ids=frozenset({1}),
+            repositories=frozenset({"a/b/c"}),
+            opened_ids=frozenset({(2, "DEPENDS_ON")}),
+        ),
+    ]
+    cases = [
+        ("DEPENDS_ON", {"prov_sources": [1], "prov_repositories": ["a/b/c"]}),
+        ("DEPENDS_ON", {"prov_sources": [2], "prov_repositories": ["a/b/d"]}),
+        ("OWNED_BY", {"prov_sources": [2], "prov_repositories": ["a/b/d"]}),
+        ("DEPENDS_ON", {"prov_sources": [1, 2], "prov_repositories": ["a/b/c", "a/b/d"]}),
+        ("DEPENDS_ON", {"prov_sources": [2, 3], "prov_repositories": ["a/b/d", "a/b/e"]}),
+        ("DEPENDS_ON", {"prov_sources": "[2]", "prov_repositories": '["a/b/d"]'}),
+    ]
+    for index, (predicate, props) in enumerate(cases):
+        graph.query(
+            "CREATE (:Case {index: $index})-[r:RELATES_TO {name: $name}]->(:Case)"
+            " SET r += $props",
+            {"props": props, "index": index, "name": predicate},
+        )
+        graph.query(
+            "CREATE (n:Node {index: $index}) SET n += $props",
+            {"props": props, "index": index},
+        )
+    for allowed in readers:
+        edges = graph.query(
+            f"MATCH (a:Case)-[r:RELATES_TO]->() WHERE {visible_cypher('r')} "
+            "RETURN a.index ORDER BY a.index",
+            allowed_params(allowed),
+        ).result_set
+        assert [row[0] for row in edges] == [
+            index
+            for index, (predicate, props) in enumerate(cases)
+            if not is_hidden(props, allowed, predicate)
+        ], allowed
+        # An entity never passes through an opening.
+        nodes = graph.query(
+            f"MATCH (n:Node) WHERE {visible_cypher('n')} RETURN n.index ORDER BY n.index",
+            allowed_params(allowed),
+        ).result_set
+        assert [row[0] for row in nodes] == [
+            index for index, (_, props) in enumerate(cases) if not is_hidden(props, allowed)
+        ], allowed
+    assert [
+        index
+        for index, (predicate, props) in enumerate(cases)
+        if not is_hidden(props, readers[1], predicate)
+    ] == [0, 1, 3, 5]
+    assert [
+        index
+        for index, (predicate, props) in enumerate(cases)
+        if not is_hidden(props, readers[2], predicate)
+    ] == [0]
+
+
+def test_a_read_through_an_opened_source_shows_claims_by_structure_alone(graph):
+    backend = FalkorDBGraphBackend(
+        Settings(), graph_provider=lambda _pot: graph, embedder=_Embedder()
+    )
+    ensure_pot_indexes(
+        graph, vector_dimensions=_Embedder.dimensions, vector_min_facts=0
+    )
+    host: dict = {"id": None, "repo": None, "ids": None, "names": None, "opened": None}
+    runtime = build_graph_runtime_with_sources(
+        backend,
+        InMemoryGraphPlanStore(),
+        InMemoryGraphInboxStore(),
+        source_id=lambda pot_id: host["id"],
+        source_repository=lambda pot_id: host["repo"],
+        allowed_source_ids=lambda pot_id: host["ids"],
+        allowed_repositories=lambda pot_id: host["names"],
+        opened=lambda pot_id: host["opened"],
+    )
+
+    def write(source, repo, predicate, obj, text, obj_type="Service"):
+        host["id"], host["repo"] = source, repo
+        proposal = runtime.propose(
+            {
+                "operations": [
+                    {
+                        "op": "link_entities",
+                        "subgraph": "infra_topology",
+                        "subject": {"key": "service:invoices", "type": "Service"},
+                        "predicate": predicate,
+                        "object": {"key": obj, "type": obj_type},
+                        "truth": "source_observation",
+                        "evidence": [{"source_ref": "repo:manifest"}],
+                        "description": text,
+                    }
+                ]
+            },
+            pot_id=POT,
+        )
+        assert proposal.ok, proposal
+        assert runtime.commit(proposal.plan_id, pot_id=POT, verify=True).ok
+
+    write(1, "github.com/acme/a", "DEPENDS_ON", "service:auth", "invoices calls auth")
+    write(2, "github.com/acme/b", "DEPENDS_ON", "service:ledger", "since the Dec 12 outage")
+    write(
+        2, "github.com/acme/b", "USES", "datastore:vault", "reads the vault token",
+        "DataStore",
+    )
+    host.update(ids=[1], names=["github.com/acme/a"])
+    reads = runtime.backend
+
+    def shown():
+        claims = reads.claim_query.find_claims(ClaimQueryFilter(pot_id=POT))
+        found = reads.semantic.search(pot_id=POT, query="invoices ledger", k=10)
+        around = reads.inspection.neighborhood(
+            pot_id=POT, entity_key="service:invoices"
+        )
+        return claims, found, around
+
+    claims, found, around = shown()
+    assert {row.object_key for row in claims} == {"service:auth"}
+    assert {edge.to_key for edge in around.edges} == {"service:auth"}
+
+    host["opened"] = [(2, "github.com/acme/b", ["DEPENDS_ON"])]
+    claims, found, around = shown()
+    by_object = {row.object_key: row for row in claims}
+    assert set(by_object) == {"service:auth", "service:ledger"}
+    assert by_object["service:ledger"].fact == "service:invoices depends on service:ledger"
+    assert by_object["service:ledger"].description is None
+    assert {row.object_key for row in found} <= {"service:auth", "service:ledger"}
+    edges = {edge.to_key: edge for edge in around.edges}
+    assert set(edges) == {"service:auth", "service:ledger"}
+    assert edges["service:ledger"].properties["opened"] is True
+    for text in ("outage", "vault"):
+        assert text not in repr((claims, found, around))
+    assert "service:ledger" not in {node.key for node in around.nodes}

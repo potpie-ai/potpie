@@ -418,7 +418,9 @@ def _extended(
 
 
 def is_hidden(
-    properties: Mapping[str, Any] | None, allowed: AllowedSources | None
+    properties: Mapping[str, Any] | None,
+    allowed: AllowedSources | None,
+    predicate: str | None = None,
 ) -> bool:
     """Whether a read that allows only ``allowed`` must leave an element out.
 
@@ -429,7 +431,9 @@ def is_hidden(
     known outside sources, or one stored before sources were recorded) is
     shown; one whose sources are kept as text graph queries misread is not.
     ``None`` filters nothing. Backends that filter in their own query apply
-    the same rule.
+    the same rule. A claim asked about with its ``predicate`` also passes a
+    source that opened that predicate to the reader; such a claim must then
+    be shown by its structure alone (``opened_only``).
     """
     if allowed is None:
         return False
@@ -451,8 +455,23 @@ def is_hidden(
     if allowed.require_source_ids and not ids:
         return True
     return not (
-        all(allowed.allows_id(item) for item in ids)
-        and all(allowed.allows_repository(name) for name in names)
+        all(allowed.allows_id(item, predicate) for item in ids)
+        and all(allowed.allows_repository(name, predicate) for name in names)
+    )
+
+
+def opened_only(
+    properties: Mapping[str, Any] | None,
+    allowed: AllowedSources | None,
+    predicate: str,
+) -> bool:
+    """Whether a claim shows only because a source opened its predicate.
+
+    Such a claim is shown by its structure alone: its subject, predicate and
+    object, never the words or details its source wrote.
+    """
+    return is_hidden(properties, allowed) and not is_hidden(
+        properties, allowed, predicate
     )
 
 
@@ -509,6 +528,7 @@ def allowed_lookup(
     viewer: Callable[[str], str | None] | None = None,
     whole_pot: Callable[[str], bool] | None = None,
     reuse: Callable[[str], bool] | None = None,
+    opened: Callable[[str], Collection[Any] | None] | None = None,
 ) -> Callable[[str], AllowedSources | None] | None:
     """One lookup over a host's allowed repositories and allowed source ids.
 
@@ -517,7 +537,9 @@ def allowed_lookup(
     is not a collection, holds an id that is not a positive integer or a
     name that is not a repository, or names more than
     ``MAX_ALLOWED_SOURCES`` of a kind, fails the read rather than show
-    anything.
+    anything. ``opened`` answers ``(source id, repository, predicates)``
+    for sources the reader may not open whose admin opened those
+    predicates to them; it only adds to a filtered read.
     """
     if (
         repositories is None
@@ -579,7 +601,26 @@ def allowed_lookup(
         for item in ids or ():
             if checked_source_id(item) is None:
                 raise ValueError("an allowed source id must be a positive integer")
+        opened_ids: set[tuple[int, str]] = set()
+        opened_repositories: set[tuple[str, str]] = set()
+        for entry in answer(opened, pot_id) or ():
+            if not isinstance(entry, (tuple, list)) or len(entry) != 3:
+                raise ValueError("an opened source is (source id, repository, predicates)")
+            source_id, name, predicates = entry
+            if checked_source_id(source_id) is None:
+                raise ValueError("an opened source id must be a positive integer")
+            if isinstance(predicates, (str, bytes)) or not isinstance(
+                predicates, Collection
+            ):
+                raise ValueError("an opened source's predicates must be a collection")
+            for predicate in predicates:
+                if not isinstance(predicate, str) or not predicate:
+                    raise ValueError("an opened predicate must be a name")
+                opened_ids.add((source_id, predicate))
+                opened_repositories.add((repository(name), predicate))
         return AllowedSources(
+            opened_ids=frozenset(opened_ids),
+            opened_repositories=frozenset(opened_repositories),
             whole_pot=bool(whole_pot and whole_pot(pot_id) is True),
             complete_notes_only=bool(reuse and reuse(pot_id) is True),
             ids=frozenset(ids or ()),
