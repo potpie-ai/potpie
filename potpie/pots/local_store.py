@@ -250,7 +250,11 @@ class LocalPotStore:
     def remove_source(self, *, pot_id: str, source_id: str) -> bool:
         with local_json_transaction(self._path, default_factory=_empty_state) as state:
             sources = state.get("sources", {})
-            rows = sources.get(pot_id, ())
+            rows = sources.get(pot_id, [])
+            if not isinstance(rows, list):
+                raise LocalStateUnreadableError(
+                    self._path, f"pot {pot_id!r} sources is not a JSON array"
+                )
             kept = [row for row in rows if row.get("source_id") != source_id]
             if len(kept) == len(rows):
                 return False

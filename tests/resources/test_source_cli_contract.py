@@ -440,6 +440,25 @@ def test_source_remove_distinguishes_a_removal_from_a_noop(local_pots) -> None:
     assert local_pots.list_sources(pot_id=owner.pot_id) == [sibling]
 
 
+@pytest.mark.parametrize("malformed", [{}, "", None])
+def test_source_remove_rejects_a_malformed_source_list(local_pots, malformed) -> None:
+    pot = local_pots.create_pot(name="shop", use=True)
+    path = local_pots.store.home / "pots.json"
+    state = json.loads(path.read_bytes())
+    state["sources"][pot.pot_id] = malformed
+    before = json.dumps(state).encode("utf-8")
+    path.write_bytes(before)
+    _common.set_json(True)
+
+    result = CliRunner().invoke(
+        pots.source_app, ["remove", "src-typo", "--pot", pot.pot_id]
+    )
+
+    assert result.exit_code == _common.EXIT_VALIDATION, result.output
+    assert json.loads(result.output)["code"] == "local_state_unreadable"
+    assert path.read_bytes() == before
+
+
 def test_source_status_no_id_human_output_contains_kind_and_location() -> None:
     """Plain-text no-ID output shows kind, location, and registration-only hint."""
     src = SourceInfo(
