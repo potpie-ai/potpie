@@ -346,9 +346,7 @@ def visible_cypher(element: str) -> str:
     opened_id = opened_repo = "false"
     if element == _CLAIM_EDGE:
         # One that has ended is not opened: when it ended is not structure.
-        current = (
-            f"{element}.invalid_at IS NULL AND coalesce({element}.retired, false) = false"
-        )
+        current = f"{element}.invalid_at IS NULL AND coalesce({element}.retired, false) = false"
         opened_id = (
             f"({current} AND (toString(prov_id) + '|' + {element}.name) IN $opened_ids)"
         )

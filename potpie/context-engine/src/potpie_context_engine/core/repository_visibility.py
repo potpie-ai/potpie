@@ -608,7 +608,9 @@ def allowed_lookup(
         opened_repositories: set[tuple[str, str]] = set()
         for entry in answer(opened, pot_id) or ():
             if not isinstance(entry, (tuple, list)) or len(entry) != 3:
-                raise ValueError("an opened source is (source id, repository, predicates)")
+                raise ValueError(
+                    "an opened source is (source id, repository, predicates)"
+                )
             source_id, name, predicates = entry
             if checked_source_id(source_id) is None:
                 raise ValueError("an opened source id must be a positive integer")

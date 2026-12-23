@@ -456,9 +456,7 @@ def _own(allowed: AllowedSources) -> AllowedSources:
     """``allowed`` without what other sources opened."""
     if not (allowed.opened_ids or allowed.opened_repositories):
         return allowed
-    return replace(
-        allowed, opened_ids=frozenset(), opened_repositories=frozenset()
-    )
+    return replace(allowed, opened_ids=frozenset(), opened_repositories=frozenset())
 
 
 def _opened_filter(
@@ -500,7 +498,11 @@ def _words(text: str) -> set[str]:
 
 
 def _with_opened(
-    rows: list, found: Any, allowed: AllowedSources, query: str | None, limit: int | None
+    rows: list,
+    found: Any,
+    allowed: AllowedSources,
+    query: str | None,
+    limit: int | None,
 ) -> list:
     """``rows`` and, of ``found``, each opened claim cut to its structure:
     none of the words, dates or evidence its source wrote. With a query, only

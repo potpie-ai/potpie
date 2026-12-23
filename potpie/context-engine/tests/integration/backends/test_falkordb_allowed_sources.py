@@ -415,8 +415,14 @@ def test_an_opened_predicate_passes_the_in_query_rule_only_on_claim_edges(graph)
         ("DEPENDS_ON", {"prov_sources": [1], "prov_repositories": ["a/b/c"]}),
         ("DEPENDS_ON", {"prov_sources": [2], "prov_repositories": ["a/b/d"]}),
         ("OWNED_BY", {"prov_sources": [2], "prov_repositories": ["a/b/d"]}),
-        ("DEPENDS_ON", {"prov_sources": [1, 2], "prov_repositories": ["a/b/c", "a/b/d"]}),
-        ("DEPENDS_ON", {"prov_sources": [2, 3], "prov_repositories": ["a/b/d", "a/b/e"]}),
+        (
+            "DEPENDS_ON",
+            {"prov_sources": [1, 2], "prov_repositories": ["a/b/c", "a/b/d"]},
+        ),
+        (
+            "DEPENDS_ON",
+            {"prov_sources": [2, 3], "prov_repositories": ["a/b/d", "a/b/e"]},
+        ),
         ("DEPENDS_ON", {"prov_sources": "[2]", "prov_repositories": '["a/b/d"]'}),
     ]
     for index, (predicate, props) in enumerate(cases):
@@ -446,7 +452,9 @@ def test_an_opened_predicate_passes_the_in_query_rule_only_on_claim_edges(graph)
             allowed_params(allowed),
         ).result_set
         assert [row[0] for row in nodes] == [
-            index for index, (_, props) in enumerate(cases) if not is_hidden(props, allowed)
+            index
+            for index, (_, props) in enumerate(cases)
+            if not is_hidden(props, allowed)
         ], allowed
     assert [
         index
@@ -502,9 +510,19 @@ def test_a_read_through_an_opened_source_shows_claims_by_structure_alone(graph):
         assert runtime.commit(proposal.plan_id, pot_id=POT, verify=True).ok
 
     write(1, "github.com/acme/a", "DEPENDS_ON", "service:auth", "invoices calls auth")
-    write(2, "github.com/acme/b", "DEPENDS_ON", "service:ledger", "since the Dec 12 outage")
     write(
-        2, "github.com/acme/b", "USES", "datastore:vault", "reads the vault token",
+        2,
+        "github.com/acme/b",
+        "DEPENDS_ON",
+        "service:ledger",
+        "since the Dec 12 outage",
+    )
+    write(
+        2,
+        "github.com/acme/b",
+        "USES",
+        "datastore:vault",
+        "reads the vault token",
         "DataStore",
     )
     host.update(ids=[1], names=["github.com/acme/a"])
@@ -526,7 +544,9 @@ def test_a_read_through_an_opened_source_shows_claims_by_structure_alone(graph):
     claims, found, around = shown()
     by_object = {row.object_key: row for row in claims}
     assert set(by_object) == {"service:auth", "service:ledger"}
-    assert by_object["service:ledger"].fact == "service:invoices depends on service:ledger"
+    assert (
+        by_object["service:ledger"].fact == "service:invoices depends on service:ledger"
+    )
     assert by_object["service:ledger"].description is None
     assert {row.object_key for row in found} <= {"service:auth", "service:ledger"}
     edges = {edge.to_key: edge for edge in around.edges}
