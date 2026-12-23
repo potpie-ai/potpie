@@ -73,8 +73,8 @@ class PotResourceService:
     def source_status(self, *, pot_id: str, source_id: str):
         return self._backend.source_status(pot_id=pot_id, source_id=source_id)
 
-    def remove_source(self, *, pot_id: str, source_id: str) -> None:
-        self._backend.remove_source(pot_id=pot_id, source_id=source_id)
+    def remove_source(self, *, pot_id: str, source_id: str) -> bool:
+        return self._backend.remove_source(pot_id=pot_id, source_id=source_id)
 
     def pot_settings(self, *, pot_id: str) -> dict[str, str]:
         return self._backend.pot_settings(pot_id=pot_id)

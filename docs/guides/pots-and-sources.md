@@ -49,6 +49,8 @@ potpie source status
 potpie source remove <source-id>
 ```
 
+On a local host, if the source isn't registered in the selected pot, the command succeeds and reports that nothing was removed (`"removed": null` in JSON).
+
 Each source kind takes a different location:
 
 | Kind | Location |

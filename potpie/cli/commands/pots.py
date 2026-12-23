@@ -1137,8 +1137,17 @@ def source_remove(source_id: str, pot: str = typer.Option(None, "--pot")) -> Non
     with contract():
         host = get_root_runtime()
         pot_id = resolve_pot_id(host, pot)
-        pot_directory(runtime=host).remove_source(pot_id=pot_id, source_id=source_id)
-        emit({"removed": source_id}, human=f"removed source {source_id}")
+        removed = pot_directory(runtime=host).remove_source(
+            pot_id=pot_id, source_id=source_id
+        )
+        # Managed hosts don't report whether the source was already absent.
+        if removed is False:
+            emit(
+                {"removed": None},
+                human=f"source {source_id} is not registered in pot {pot_id}; nothing removed",
+            )
+        else:
+            emit({"removed": source_id}, human=f"removed source {source_id}")
 
 
 # --- grants ----------------------------------------------------------------

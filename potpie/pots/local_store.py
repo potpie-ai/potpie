@@ -247,12 +247,15 @@ class LocalPotStore:
                 )
         return rows
 
-    def remove_source(self, *, pot_id: str, source_id: str) -> None:
+    def remove_source(self, *, pot_id: str, source_id: str) -> bool:
         with local_json_transaction(self._path, default_factory=_empty_state) as state:
-            rows = state.get("sources", {}).get(pot_id, [])
-            state.setdefault("sources", {})[pot_id] = [
-                r for r in rows if r.get("source_id") != source_id
-            ]
+            sources = state.get("sources", {})
+            rows = sources.get(pot_id, ())
+            kept = [row for row in rows if row.get("source_id") != source_id]
+            if len(kept) == len(rows):
+                return False
+            sources[pot_id] = kept
+            return True
 
     # --- repo defaults ------------------------------------------------------
     def repo_default(self, *, repo: str) -> str | None:
