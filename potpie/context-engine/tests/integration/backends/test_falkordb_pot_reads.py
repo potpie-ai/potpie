@@ -359,17 +359,30 @@ def test_a_slice_leaves_out_what_the_reader_may_not_see(backend) -> None:
         ("service:b", "service:c"),
         ("service:c", "service:d"),
     }
-    # Nothing the denied repository wrote about d comes with it.
-    assert "service:d" not in {node.key for node in seen.nodes}
-    # The same around d's neighbour: c's claims show, d by its key alone.
-    near = backend.inspection.neighborhood(
-        pot_id=pot, entity_key="service:c", allowed=allowed
-    )
-    assert {(edge.from_key, edge.to_key) for edge in near.edges} == {
-        ("service:b", "service:c"),
-        ("service:c", "service:d"),
-    }
-    assert {node.key for node in near.nodes} == {"service:b", "service:c"}
+    # The same around d's neighbour, and in a slice of one predicate: c's
+    # claims show, d by its key alone. A retired d takes its claim with it,
+    # hidden or not.
+    predicate = seen.edges[0].predicate
+
+    def around_c():
+        near = backend.inspection.neighborhood(
+            pot_id=pot, entity_key="service:c", allowed=allowed
+        )
+        only = backend.inspection.slice(
+            pot_id=pot,
+            filter_=ClaimQueryFilter(pot_id=pot, predicate_in=(predicate,)),
+            allowed=allowed,
+        )
+        for found in (near, only):
+            assert {node.key for node in found.nodes} == {"service:b", "service:c"}
+            yield {(edge.from_key, edge.to_key) for edge in found.edges}
+
+    both = {("service:b", "service:c"), ("service:c", "service:d")}
+    assert list(around_c()) == [both, both]
+    retire = "MATCH (d:Entity {entity_key:'service:d'}) SET d.retired = "
+    backend.graph_provider(pot).query(retire + "true")
+    assert list(around_c()) == [{("service:b", "service:c")}] * 2
+    backend.graph_provider(pot).query(retire + "false")
     everything = backend.inspection.slice(
         pot_id=pot, filter_=ClaimQueryFilter(pot_id=pot)
     )

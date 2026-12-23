@@ -622,7 +622,9 @@ def allowed_lookup(
                 if not isinstance(predicate, str) or not predicate:
                     raise ValueError("an opened predicate must be a name")
                 opened_ids.add((source_id, predicate))
-                opened_repositories.add((repository(name), predicate))
+                opened_repositories.update(
+                    (spelling, predicate) for spelling in repository(name)
+                )
         return AllowedSources(
             opened_ids=frozenset(opened_ids),
             opened_repositories=frozenset(opened_repositories),

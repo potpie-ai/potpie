@@ -98,14 +98,14 @@ def _ends_shown(visible: tuple[str, ...]) -> str:
     """
     if not visible:
         return ""
-    return (
-        f", {visible_cypher('a')} AS source_shown, {visible_cypher('b')} AS target_shown"
-    )
+    return f", {visible_cypher('a')} AS source_shown, {visible_cypher('b')} AS target_shown"
 
 
 def _hidden_ends(rec: Mapping[str, Any]) -> set[str]:
     """The live ends of an edge that ``_ends_shown`` found hidden."""
-    return {rec[end] for end in ("source", "target") if rec.get(f"{end}_shown") is False}
+    return {
+        rec[end] for end in ("source", "target") if rec.get(f"{end}_shown") is False
+    }
 
 
 def _nodes_cypher(per_pot: bool, *, visible: tuple[str, ...] = ()) -> str:
@@ -683,9 +683,7 @@ class FalkorDBInspection:
         return GraphSlice(
             pot_id=pot_id,
             nodes=tuple(
-                node
-                for key in sorted(node_keys)
-                if (node := hydrated[key]) is not None
+                node for key in sorted(node_keys) if (node := hydrated[key]) is not None
             ),
             edges=tuple(
                 GraphEdge(

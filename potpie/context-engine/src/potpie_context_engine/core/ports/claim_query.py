@@ -116,10 +116,7 @@ class AllowedSources:
         return name not in self.hidden_repositories and (
             self.any_source
             or name in self.repositories
-            or (
-                predicate is not None
-                and (name, predicate) in self.opened_repositories
-            )
+            or (predicate is not None and (name, predicate) in self.opened_repositories)
         )
 
 

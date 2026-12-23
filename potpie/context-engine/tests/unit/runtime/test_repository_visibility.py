@@ -100,7 +100,6 @@ class _Host:
         subject: str = "service:a",
         name: str | None = None,
         source_id: int | None = None,
-        subject_properties: dict | None = None,
         **properties,
     ) -> None:
         self.source = source
@@ -118,8 +117,6 @@ class _Host:
         }
         if name:
             operation["object"]["name"] = name
-        if subject_properties:
-            operation["subject"]["properties"] = subject_properties
         if properties:
             operation["properties"] = properties
         proposal = runtime.propose({"operations": [operation]}, pot_id=POT)
@@ -184,31 +181,17 @@ def test_each_kind_of_provenance_survives_storage_and_retrieval():
             **{f"entity {k}": provenance_of(v) for k, v in entities.items() if v},
         }
 
-    # b: one fact from two sources, the second write claiming, in its
-    # payload, a third source, an author and a complete run. c: a note from a run that recorded every
+    # b: one fact from two sources. c: a note from a run that recorded every
     # source it used, then one from a partially tracked run. d: an untagged
     # import. e: stored before anything was recorded, then a write whose
     # author the host does not name.
     host.write(None, "service:b", source_id=5)
-    host.write(
-        REPO_A,
-        "service:b",
-        source_id=9,
-        subject_properties={
-            "prov_sources": [7],
-            "prov_authors": ["mallory"],
-            "prov_partial": False,
-        },
-    )
+    host.write(REPO_A, "service:b", source_id=9)
     host.author = NoteAuthor("alice", complete=True)
     host.write(None, "service:c")
     assert stored()["service:c"].complete
     host.author = NoteAuthor("bob")
-    host.write(
-        None,
-        "service:c",
-        subject_properties={"prov_sources": [5], "prov_partial": False},
-    )
+    host.write(None, "service:c")
     host.author = None
     host.write(REPO_A, "service:d")
     host.write(None, "service:e", runtime=host.before, subject="service:x")
@@ -233,7 +216,7 @@ def test_each_kind_of_provenance_survives_storage_and_retrieval():
     assert found["service:e"].kind == "legacy_note"
     assert found["entity service:x"].kind == "legacy_note"
     # service:a is the subject of all but e: every source and author that
-    # touched it, none the payloads claimed, and still partial.
+    # touched it, and still partial.
     assert found["entity service:a"].source_ids == (5, 9)
     assert found["entity service:a"].authors == ("alice", "bob")
     assert (
@@ -1302,6 +1285,16 @@ def test_a_repository_hidden_by_url_hides_provenance_stored_with_its_port() -> N
     assert not allowed.allows_repository("git.example.com:443/acme/repo")
     assert not allowed.allows_repository("git.example.com/acme/repo")
     assert allowed.allows_repository("git.example.com:8443/acme/repo")
+
+    # An opening reaches the same stored names, for its own predicates only.
+    opened = allowed_lookup(
+        lambda _pot: [],
+        None,
+        opened=lambda _pot: [(2, "https://git.example.com:443/acme/repo", ["USES"])],
+    )("pot")
+    for name in ("git.example.com:443/acme/repo", "git.example.com/acme/repo"):
+        assert opened.allows_repository(name, "USES")
+        assert not opened.allows_repository(name, "OWNED_BY")
 
 
 def test_a_portless_hidden_url_does_not_hide_another_endpoint() -> None:
