@@ -226,6 +226,57 @@ def test_a_killed_folder_overwrite_is_recovered_on_the_next_use(
     assert sorted(p.name for p in tmp_path.iterdir()) == ["backup"]
 
 
+@pytest.mark.parametrize("invalid_claims", [False, True])
+def test_invalid_export_path_does_not_consume_recovery_backup(
+    tmp_path: Path, invalid_claims: bool
+) -> None:
+    destination = tmp_path / "backup"
+    backup = tmp_path / ".backup.backup-0123456789ab"
+    write_snapshot(str(destination), _payload())
+    destination.rename(backup)
+    if invalid_claims:
+        shutil.copytree(backup, destination)
+        (destination / "claims.json").write_text("[{}]", encoding="utf-8")
+    else:
+        destination.mkdir()
+    snapshot = _Snapshot(_payload())
+
+    result = _invoke(snapshot, ["import", str(destination)])
+    assert result.exit_code == _common.EXIT_VALIDATION, result.output
+    assert snapshot.import_calls == []
+    assert backup.is_dir()
+
+    result = _invoke(snapshot, ["export", str(destination)])
+    assert result.exit_code == _common.EXIT_VALIDATION, result.output
+    result = _invoke(snapshot, ["export", str(destination), "--overwrite"])
+    assert result.exit_code == _common.EXIT_VALIDATION, result.output
+    assert "move it aside" in json.loads(result.output)["error"]["message"]
+    assert snapshot.export_calls == []
+    assert backup.is_dir()
+
+    shutil.rmtree(destination)
+    _detail(_invoke(snapshot, ["import", str(destination)]))
+    assert snapshot.import_calls == [("p", _payload())]
+    assert not backup.exists()
+
+
+def test_pending_backup_blocks_json_directory_symlink_overwrite(tmp_path: Path) -> None:
+    folder = tmp_path / "outside"
+    write_snapshot(str(folder), _payload())
+    destination = tmp_path / "backup.json"
+    destination.symlink_to(folder, target_is_directory=True)
+    backup = tmp_path / ".backup.json.backup-0123456789ab"
+    shutil.copytree(folder, backup)
+    snapshot = _Snapshot(_payload())
+
+    result = _invoke(snapshot, ["export", str(destination), "--overwrite"])
+
+    assert result.exit_code == _common.EXIT_VALIDATION, result.output
+    assert snapshot.export_calls == []
+    assert destination.is_symlink()
+    assert read_snapshot(str(backup))[0] == _payload()
+
+
 def test_export_after_a_killed_overwrite_refuses_before_the_engine_call(
     tmp_path: Path,
 ) -> None:
@@ -268,24 +319,28 @@ def test_overwriting_a_json_export_never_leaves_the_path_empty(
     assert sorted(p.name for p in tmp_path.iterdir()) == ["backup.json"]
 
 
-def test_a_backup_that_cannot_be_deleted_does_not_block_import(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("cannot_delete", [False, True])
+def test_a_valid_import_cleans_up_backups_if_possible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cannot_delete: bool
 ) -> None:
     from potpie.cli import snapshot_io
 
     destination = tmp_path / "backup"
     write_snapshot(str(destination), _payload())
-    (tmp_path / ".backup.backup-0123456789ab").mkdir()
+    backup = tmp_path / ".backup.backup-0123456789ab"
+    backup.mkdir()
 
     def read_only(path, *args, **kwargs):
         raise PermissionError(13, "Read-only file system", str(path))
 
-    # chmod does not stop root, so stand in for a read-only mount.
-    monkeypatch.setattr(snapshot_io.shutil, "rmtree", read_only)
+    if cannot_delete:
+        # chmod does not stop root, so stand in for a read-only mount.
+        monkeypatch.setattr(snapshot_io.shutil, "rmtree", read_only)
 
     payload, path = read_snapshot(str(destination))
 
     assert (payload, path) == (_payload(), destination)
+    assert backup.exists() is cannot_delete
 
 
 def test_an_overwrite_deletes_backups_left_beside_an_export(tmp_path: Path) -> None:
@@ -471,9 +526,10 @@ def test_overwrite_keeps_a_file_that_appears_while_the_export_is_staged(
     late = folder / "notes.txt"
     recover = snapshot_io.recover_interrupted_replace
 
-    def add_file_after_the_checks(destination: Path) -> None:
-        recover(destination)
+    def add_file_after_the_checks(destination: Path) -> list[Path]:
+        backups = recover(destination)
         late.write_text("keep", encoding="utf-8")
+        return backups
 
     monkeypatch.setattr(
         snapshot_io, "recover_interrupted_replace", add_file_after_the_checks
@@ -510,6 +566,57 @@ def test_overwrite_puts_the_old_export_back_when_the_recheck_fails(
 
     assert (folder / "manifest.json").is_file()
     assert sorted(p.name for p in tmp_path.iterdir()) == ["backup"]
+
+
+def test_overwrite_refuses_if_a_stale_backup_cannot_be_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from potpie.cli import snapshot_io
+
+    folder = tmp_path / "backup"
+    write_snapshot(str(folder), _payload())
+    stale = tmp_path / ".backup.backup-0123456789ab"
+    shutil.copytree(folder, stale)
+    rmtree = shutil.rmtree
+
+    def protect_backup(path, *args, **kwargs):
+        if path == stale:
+            raise PermissionError("read-only backup")
+        rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(snapshot_io.shutil, "rmtree", protect_backup)
+    with pytest.raises(
+        snapshot_io.SnapshotIOError, match="could not remove stale backup"
+    ):
+        write_snapshot(str(folder), {**_payload(), "claims": []}, overwrite=True)
+
+    assert read_snapshot(str(stale))[0] == _payload()
+    assert read_snapshot(str(folder))[0] == _payload()
+
+
+def test_import_mid_overwrite_recovers_the_just_displaced_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "backup"
+    stale = tmp_path / ".backup.backup-0123456789ab"
+    current = _payload()
+    write_snapshot(str(folder), current)
+    shutil.copytree(folder, stale)
+    (stale / "claims.json").write_text("[]", encoding="utf-8")
+    os.utime(folder, (100, 100))
+    os.utime(stale, (200, 200))
+    rename = os.replace
+
+    def import_between_renames(source, target):
+        rename(source, target)
+        if source == folder:
+            assert read_snapshot(str(folder)) == (current, folder)
+
+    monkeypatch.setattr(os, "replace", import_between_renames)
+    with pytest.raises(OSError):
+        write_snapshot(str(folder), {**current, "claims": []}, overwrite=True)
+
+    assert read_snapshot(str(folder)) == (current, folder)
 
 
 def test_write_snapshot_refuses_the_filesystem_root() -> None:

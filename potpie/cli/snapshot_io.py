@@ -54,7 +54,13 @@ def read_snapshot(raw_path: str) -> tuple[dict[str, Any], Path]:
     """Read and validate a folder or single-file snapshot."""
 
     path = local_path(raw_path)
-    recover_interrupted_replace(path)
+    backups = recover_interrupted_replace(path)
+    payload = _read_valid_snapshot(path)
+    _remove_stale_backups(backups)
+    return payload, path
+
+
+def _read_valid_snapshot(path: Path) -> dict[str, Any]:
     if path.is_dir():
         if path.is_symlink():
             raise SnapshotIOError(f"snapshot folder must not be a symlink: {path}")
@@ -64,7 +70,7 @@ def read_snapshot(raw_path: str) -> tuple[dict[str, Any], Path]:
     else:
         raise SnapshotIOError(f"snapshot path does not exist: {path}")
     validate_payload(payload)
-    return payload, path
+    return payload
 
 
 def write_snapshot(
@@ -87,7 +93,7 @@ def write_snapshot(
 
 
 def check_export_destination(raw_path: str, *, overwrite: bool) -> Path:
-    """Refuse an export destination that must not be replaced.
+    """Recover a missing export and refuse unsafe replacements.
 
     ``--overwrite`` replaces the destination wholesale, so a folder destination
     must be empty or hold only a version-2 snapshot. ``export . --overwrite``
@@ -95,6 +101,7 @@ def check_export_destination(raw_path: str, *, overwrite: bool) -> Path:
     """
 
     path = local_path(raw_path)
+    backups = recover_interrupted_replace(path)
     if not (path.exists() or path.is_symlink()):
         return path
     if not overwrite:
@@ -103,6 +110,8 @@ def check_export_destination(raw_path: str, *, overwrite: bool) -> Path:
         )
     is_folder = path.is_dir() and not path.is_symlink()
     if path.suffix.lower() == ".json" and not is_folder:
+        if backups and path.is_dir():
+            _require_valid_recovery_destination(path)
         return path
     refusal = _folder_replace_refusal(path) if is_folder else "it is not a folder"
     if refusal:
@@ -110,7 +119,19 @@ def check_export_destination(raw_path: str, *, overwrite: bool) -> Path:
             f"refusing to replace export destination {path}: {refusal}; "
             "choose a new or empty folder, or a file ending in .json"
         )
+    if backups:
+        _require_valid_recovery_destination(path)
     return path
+
+
+def _require_valid_recovery_destination(path: Path) -> None:
+    try:
+        _read_valid_snapshot(path)
+    except SnapshotIOError as exc:
+        raise SnapshotIOError(
+            f"refusing to replace export destination {path}: "
+            "move it aside first so Potpie can recover its interrupted export backup"
+        ) from exc
 
 
 def _folder_replace_refusal(path: Path) -> str | None:
@@ -367,18 +388,21 @@ def _write_folder_atomic(
 
 
 def _replace_staged(stage: Path, destination: Path, *, overwrite: bool) -> None:
-    recover_interrupted_replace(destination)
-    if not destination.exists():
-        os.replace(stage, destination)
-        return
-    if not overwrite:
+    backups = recover_interrupted_replace(destination)
+    exists = destination.exists()
+    if exists and not overwrite:
         raise SnapshotIOError(
             f"export destination already exists: {destination}; pass --overwrite to replace it"
         )
-    if stage.is_file() and not destination.is_dir():
+    if not exists or (stage.is_file() and not destination.is_dir()):
         # One rename replaces a file atomically, so there is no gap to recover.
         os.replace(stage, destination)
+        _remove_stale_backups(backups)
         return
+    if backups:
+        _require_valid_recovery_destination(destination)
+        # Don't let recovery pick a stale backup during the rename gap.
+        _remove_stale_backups(backups, required=True)
     backup = destination.with_name(
         f"{_backup_prefix(destination)}{secrets.token_hex(6)}"
     )
@@ -408,14 +432,14 @@ def _backup_prefix(destination: Path) -> str:
     return f".{destination.name}.backup-"
 
 
-def recover_interrupted_replace(destination: Path) -> None:
-    """Undo what a killed overwrite left beside ``destination``.
+def recover_interrupted_replace(destination: Path) -> list[Path]:
+    """Restore a missing export and return the remaining backup paths.
 
     A folder is replaced in two renames: the old export moves to a hidden
     backup, then the new one moves into place. A process killed between them
     leaves no export and only the backup. Put the newest backup back when the
-    export is missing; once an export is in place, the backups are stale
-    copies of older exports and are deleted.
+    export is missing. Other backups can be removed once the destination
+    is known to hold a valid snapshot.
 
     Import runs this too, so an import of a path while an overwrite of the
     same path is between its two renames restores the old export, and that
@@ -447,18 +471,23 @@ def recover_interrupted_replace(destination: Path) -> None:
                 break
             if not isinstance(exc, FileNotFoundError):
                 raise
-    if not (destination.exists() or destination.is_symlink()):
-        return
+    return backups
+
+
+def _remove_stale_backups(backups: list[Path], *, required: bool = False) -> None:
     for backup in backups:
         try:
             if backup.is_dir() and not backup.is_symlink():
                 shutil.rmtree(backup)
             else:
                 backup.unlink(missing_ok=True)
-        except OSError:
-            # Best effort: a stale backup must not block a usable export,
-            # for example on a read-only mount.
-            continue
+        except FileNotFoundError:
+            continue  # Another operation already removed it.
+        except OSError as exc:
+            if required:
+                raise SnapshotIOError(
+                    f"could not remove stale backup {backup}: {exc}"
+                ) from exc
 
 
 def _safe_resource_name(raw_name: Any) -> str:

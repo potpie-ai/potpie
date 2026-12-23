@@ -58,9 +58,7 @@ from potpie.cli.commands.graph_commits import register_commit_commands
 from potpie.cli.catalog_presenter import render_catalog
 from potpie.cli.snapshot_io import (
     check_export_destination,
-    local_path,
     read_snapshot,
-    recover_interrupted_replace,
     write_snapshot,
 )
 from potpie.cli.read_presenter import (
@@ -2461,7 +2459,6 @@ def graph_export(
         # The snapshot comes back as data and this process writes it, so a
         # destination it must not replace is refused before the engine reads
         # anything.
-        recover_interrupted_replace(local_path(file))
         check_export_destination(file, overwrite=overwrite)
         exported = run_engine_operation(
             get_engine_client(pot_id).export_snapshot(
