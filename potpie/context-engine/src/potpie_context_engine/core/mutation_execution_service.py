@@ -28,7 +28,7 @@ from potpie_context_engine.core.ports.graph.mutation import (
     MutationExecutionState,
 )
 
-from .repository_visibility import writing
+from .repository_visibility import HiddenFromWriter, guard_writes, writing
 from .mutation_state import (
     _CONFLICT_NEXT_ACTION,
     _apply_if_current,
@@ -265,6 +265,23 @@ def commit_mutation(
             claim_keys=_claim_keys_from_record(conflicted),
             detail=conflicted.detail,
             recommended_next_action=_CONFLICT_NEXT_ACTION,
+        )
+
+    try:
+        # Judged again as the plan takes effect: its writer may have lost a
+        # source since they proposed it.
+        guard_writes(
+            record.lowered_batch,
+            pot_id=pot_id,
+            allowed=self.allowed_sources(pot_id) if self.allowed_sources else None,
+            query=self.backend.claim_query,
+        )
+    except HiddenFromWriter as exc:
+        return _errored_commit_result(
+            record,
+            current_subgraph_versions=current_versions,
+            detail=str(exc),
+            recommended_next_action="Reread current graph state and propose a new plan.",
         )
 
     approval = record.approval

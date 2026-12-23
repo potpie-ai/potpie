@@ -265,6 +265,9 @@ def _is_embedding(key: str, value: Any) -> bool:
     """Heuristic: drop large float vectors / embedding props from explorer payloads."""
     if "embedding" in key.lower() or "vector" in key.lower():
         return True
+    if key.startswith("prov_"):
+        # Who may see an element is judged by these, however many there are.
+        return False
     if (
         isinstance(value, (list, tuple))
         and len(value) > 32

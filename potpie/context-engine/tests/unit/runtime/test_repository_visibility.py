@@ -1,5 +1,6 @@
 """Reads that filter show only knowledge every source of which the host allows."""
 
+import json
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
@@ -23,6 +24,7 @@ from potpie_context_engine.core.ports.claim_query import (
 from potpie_context_engine.core.repository_visibility import (
     NoteAuthor,
     is_hidden,
+    noting_sources,
     plan_hidden,
     provenance_of,
     visible_receipt,
@@ -1518,3 +1520,119 @@ def test_an_opened_source_shows_only_the_structure_of_the_claims_it_opened():
         pot_id=POT,
     )
     assert not retract.ok and "hidden_from_writer" in str(retract.to_dict())
+
+
+def test_what_an_opened_claim_hides_cannot_be_found_out_by_asking():
+    host = _Host()
+    host.write(REPO_B, "service:c", source_id=2, note="after the Dec 12 outage")
+    host.allowed, host.allowed_ids = [REPO_A], [1]
+    host.opened = [(2, REPO_B, ["DEPENDS_ON"])]
+    query = host.runtime.backend.claim_query
+
+    def found(**asked) -> list:
+        return query.find_claims(ClaimQueryFilter(pot_id=POT, **asked))
+
+    (row,) = found()
+    # Its key tells nothing the structure does not: the same whatever wrote it.
+    assert row.claim_key.startswith("opened:") and row.record_id == ""
+    assert "semantic_similarity" not in row.properties
+    now = datetime.now(timezone.utc)
+    for asked in (
+        {"valid_at_after": now - timedelta(days=1)},
+        {"valid_at_before": now + timedelta(days=1)},
+        {"source_ref_in": ("repo:manifest",)},
+        {"truth_in": ("source_observation",)},
+        {"exact_text_in": ("outage",)},
+        {"predicate_in": ("OWNED_BY",)},
+    ):
+        assert found(**asked) == [], asked
+    # A search meets its structure, never the words its source wrote.
+    assert [r.object_key for r in found(fact_query="what does service c do")]
+    assert found(fact_query="december outage") == []
+
+    # One that ended is not opened: when it ended is not structure.
+    host.allowed_ids, host.source, host.source_id = None, REPO_B, 2
+    host.allowed, host.opened = None, None
+    retract = host.runtime.propose(
+        {
+            "operations": [
+                {
+                    "op": "retract_claim",
+                    "subgraph": "infra_topology",
+                    "subject": {"key": "service:a", "type": "Service"},
+                    "predicate": "DEPENDS_ON",
+                    "object": {"key": "service:c", "type": "Service"},
+                    "reason": "gone",
+                }
+            ]
+        },
+        pot_id=POT,
+    )
+    assert retract.ok, retract
+    assert host.runtime.commit(retract.plan_id, pot_id=POT, approved_by="user:1").ok
+    host.allowed, host.allowed_ids = [REPO_A], [1]
+    host.opened = [(2, REPO_B, ["DEPENDS_ON"])]
+    assert found(include_invalidated=True, include_retired=True) == []
+
+
+def test_a_commit_ends_only_what_its_writer_can_still_see():
+    host = _Host()
+    host.write(REPO_B, "service:c", source_id=2)
+    host.source, host.source_id = REPO_A, 1
+    host.allowed, host.allowed_ids = [REPO_A, REPO_B], [1, 2]
+    retract = host.runtime.propose(
+        {
+            "operations": [
+                {
+                    "op": "retract_claim",
+                    "subgraph": "infra_topology",
+                    "subject": {"key": "service:a", "type": "Service"},
+                    "predicate": "DEPENDS_ON",
+                    "object": {"key": "service:c", "type": "Service"},
+                    "reason": "gone",
+                }
+            ]
+        },
+        pot_id=POT,
+    )
+    assert retract.ok, retract
+    # They lose the source before the plan takes effect.
+    host.allowed, host.allowed_ids = [REPO_A], [1]
+    refused = host.runtime.commit(retract.plan_id, pot_id=POT, approved_by="user:1")
+    assert not refused.ok and "its writer can see" in str(refused.detail)
+    host.allowed, host.allowed_ids = None, None
+    claims = host.runtime.backend.claim_query.find_claims(ClaimQueryFilter(pot_id=POT))
+    assert {row.object_key for row in claims} == {"service:c"}
+    # With it back, the same plan goes through.
+    host.allowed, host.allowed_ids = [REPO_A, REPO_B], [1, 2]
+    assert host.runtime.commit(retract.plan_id, pot_id=POT, approved_by="user:1").ok
+
+
+def test_an_answer_names_the_sources_behind_only_what_it_shows():
+    host = _Host()
+    host.write(REPO_A, "service:b", source_id=1)
+    host.write(REPO_B, "service:c", source_id=2)
+    host.write("github.com/acme/c", "service:d", source_id=3)
+    host.allowed, host.allowed_ids = [REPO_A, REPO_B], [1, 2]
+    host.opened = [(3, "github.com/acme/c", ["DEPENDS_ON"])]
+    with noting_sources() as shown_by:
+        rows = host.runtime.backend.claim_query.find_claims(
+            ClaimQueryFilter(pot_id=POT)
+        )
+        assert len(rows) == 3
+        by_object = {row.object_key: row for row in rows}
+        # A read fetches more than its answer names, and an answer may name a
+        # claim by its key, its words or its two ends.
+        assert shown_by(json.dumps({"key": by_object["service:b"].claim_key})) == [1]
+        assert shown_by(json.dumps([{"text": by_object["service:c"].fact}])) == [2]
+        assert shown_by(json.dumps({"service:a": ["service:c"]})) == [2]
+        assert shown_by(json.dumps(["service:a", "service:b", "service:c"])) == [1, 2]
+        # What another source only opened is not the reader's to lose.
+        assert shown_by(json.dumps(by_object["service:d"].properties)) == []
+        assert shown_by(json.dumps({"nothing": "here"})) == []
+        assert shown_by("not json") == [1, 2]
+    with noting_sources() as shown_by:
+        host.runtime.backend.claim_query.entity_properties_many(
+            pot_id=POT, entity_keys=["service:b", "service:c"]
+        )
+        assert shown_by(json.dumps({"entities": [{"key": "service:c"}]})) == [2]

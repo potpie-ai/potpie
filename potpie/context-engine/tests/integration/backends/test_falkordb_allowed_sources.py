@@ -2,6 +2,7 @@
 
 import os
 import uuid
+from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 import pytest
@@ -533,4 +534,31 @@ def test_a_read_through_an_opened_source_shows_claims_by_structure_alone(graph):
     assert edges["service:ledger"].properties["opened"] is True
     for text in ("outage", "vault"):
         assert text not in repr((claims, found, around))
+    assert by_object["service:ledger"].claim_key.startswith("opened:")
+    # A search meets the structure, never the words its source wrote, and one
+    # over dates or evidence meets no opened claim at all.
+    search = reads.semantic.search
+    assert "service:ledger" in {
+        row.object_key for row in search(pot_id=POT, query="what is the ledger", k=5)
+    }
+    assert "service:ledger" not in {
+        row.object_key for row in search(pot_id=POT, query="december outage", k=5)
+    }
+    dated = ClaimQueryFilter(
+        pot_id=POT, valid_at_after=datetime(2000, 1, 1, tzinfo=timezone.utc)
+    )
+    assert {row.object_key for row in reads.claim_query.find_claims(dated)} == {
+        "service:auth"
+    }
+    # Who may see a claim is judged by its sources however many they are.
+    many = list(range(100, 150))
+    graph.query(
+        "MATCH ()-[r:RELATES_TO]->(o:Entity {entity_key: 'service:ledger'}) "
+        "SET r.prov_sources = $ids",
+        {"ids": [2, *many]},
+    )
+    host["opened"] = [
+        (source, "github.com/acme/b", ["DEPENDS_ON"]) for source in (2, *many)
+    ]
+    assert "outage" not in repr(shown())
     assert "service:ledger" not in {node.key for node in around.nodes}

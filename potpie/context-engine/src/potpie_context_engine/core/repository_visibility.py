@@ -454,6 +454,9 @@ def is_hidden(
         )
     if allowed.require_source_ids and not ids:
         return True
+    if (properties or {}).get("invalid_at") or (properties or {}).get("retired"):
+        # Only what holds now is opened: when it ended is not structure.
+        predicate = None
     return not (
         all(allowed.allows_id(item, predicate) for item in ids)
         and all(allowed.allows_repository(name, predicate) for name in names)
@@ -648,6 +651,66 @@ def writing() -> Iterator[None]:
         yield
     finally:
         _WRITING.reset(token)
+
+
+#: What the running operation's filtered reads returned, when a host asked:
+#: for each element, the sets of strings any one of which in the answer means
+#: the answer shows it, and its source ids.
+_SHOWN: ContextVar[list[tuple[tuple[frozenset[str], ...], frozenset[int]]] | None] = (
+    ContextVar("potpie_shown_sources", default=None)
+)
+
+
+@contextmanager
+def noting_sources() -> Iterator[Callable[[str | bytes], list[int]]]:
+    """Note the sources of what the filtered reads inside return.
+
+    Yields a function from an operation's answer, as JSON text, to the
+    source ids behind the elements it shows. Reads fetch more than they
+    answer with, so an element counts only when the answer names it. An
+    answer that cannot be read counts everything.
+    """
+    noted: list[tuple[tuple[frozenset[str], ...], frozenset[int]]] = []
+
+    def shown(answer: str | bytes) -> list[int]:
+        if not noted:
+            return []
+        try:
+            stack = [json.loads(answer)]
+        except ValueError:
+            return sorted(set().union(*(sources for _, sources in noted)))
+        said: set[str] = set()
+        while stack:
+            value = stack.pop()
+            if isinstance(value, str):
+                said.add(value)
+            elif isinstance(value, Mapping):
+                stack.extend(value.keys())
+                stack.extend(value.values())
+            elif isinstance(value, (list, tuple)):
+                stack.extend(value)
+        ids: set[int] = set()
+        for names, sources in noted:
+            if not sources <= ids and any(name <= said for name in names):
+                ids |= sources
+        return sorted(ids)
+
+    token = _SHOWN.set(noted)
+    try:
+        yield shown
+    finally:
+        _SHOWN.reset(token)
+
+
+def note_shown(sources: Collection[int], *names: Collection[str | None]) -> None:
+    """Note an element a filtered read returned. Each of ``names`` is a set of
+    strings that together name it in an answer; one with a missing part names
+    nothing, and an empty one counts it as shown whatever the answer says."""
+    noted = _SHOWN.get()
+    if noted is None or not sources:
+        return
+    known = tuple(frozenset(name) for name in names if all(name))
+    noted.append((known or (frozenset(),), frozenset(sources)))
 
 
 def documents_hidden(allowed: AllowedSources | None) -> bool:
