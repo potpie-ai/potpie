@@ -481,13 +481,18 @@ def _remove_stale_backups(backups: list[Path], *, required: bool = False) -> Non
                 shutil.rmtree(backup)
             else:
                 backup.unlink(missing_ok=True)
-        except FileNotFoundError:
-            continue  # Another operation already removed it.
         except OSError as exc:
-            if required:
-                raise SnapshotIOError(
-                    f"could not remove stale backup {backup}: {exc}"
-                ) from exc
+            if not required:
+                continue
+            if isinstance(exc, FileNotFoundError):
+                # rmtree can report a missing child even if the root remains.
+                try:
+                    backup.lstat()
+                except FileNotFoundError:
+                    continue
+            raise SnapshotIOError(
+                f"could not remove stale backup {backup}: {exc}"
+            ) from exc
 
 
 def _safe_resource_name(raw_name: Any) -> str:

@@ -524,16 +524,15 @@ def test_overwrite_keeps_a_file_that_appears_while_the_export_is_staged(
     folder = tmp_path / "backup"
     write_snapshot(str(folder), _payload())
     late = folder / "notes.txt"
-    recover = snapshot_io.recover_interrupted_replace
+    replace = snapshot_io._replace_staged
 
-    def add_file_after_the_checks(destination: Path) -> list[Path]:
-        backups = recover(destination)
+    def add_file_after_the_checks(
+        stage: Path, destination: Path, *, overwrite: bool
+    ) -> None:
         late.write_text("keep", encoding="utf-8")
-        return backups
+        replace(stage, destination, overwrite=overwrite)
 
-    monkeypatch.setattr(
-        snapshot_io, "recover_interrupted_replace", add_file_after_the_checks
-    )
+    monkeypatch.setattr(snapshot_io, "_replace_staged", add_file_after_the_checks)
 
     with pytest.raises(ValueError, match="notes.txt"):
         write_snapshot(str(folder), _payload(), overwrite=True)
@@ -568,8 +567,9 @@ def test_overwrite_puts_the_old_export_back_when_the_recheck_fails(
     assert sorted(p.name for p in tmp_path.iterdir()) == ["backup"]
 
 
+@pytest.mark.parametrize("error", [PermissionError, FileNotFoundError])
 def test_overwrite_refuses_if_a_stale_backup_cannot_be_removed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: type[OSError]
 ) -> None:
     from potpie.cli import snapshot_io
 
@@ -581,7 +581,7 @@ def test_overwrite_refuses_if_a_stale_backup_cannot_be_removed(
 
     def protect_backup(path, *args, **kwargs):
         if path == stale:
-            raise PermissionError("read-only backup")
+            raise error("cleanup failed while the backup directory still exists")
         rmtree(path, *args, **kwargs)
 
     monkeypatch.setattr(snapshot_io.shutil, "rmtree", protect_backup)
