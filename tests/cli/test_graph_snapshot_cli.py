@@ -226,19 +226,26 @@ def test_a_killed_folder_overwrite_is_recovered_on_the_next_use(
     assert sorted(p.name for p in tmp_path.iterdir()) == ["backup"]
 
 
-@pytest.mark.parametrize("invalid_claims", [False, True])
+@pytest.mark.parametrize(
+    "damage", ["empty", "invalid-claims", "malformed-manifest", "missing-claims"]
+)
 def test_invalid_export_path_does_not_consume_recovery_backup(
-    tmp_path: Path, invalid_claims: bool
+    tmp_path: Path, damage: str
 ) -> None:
     destination = tmp_path / "backup"
     backup = tmp_path / ".backup.backup-0123456789ab"
     write_snapshot(str(destination), _payload())
     destination.rename(backup)
-    if invalid_claims:
-        shutil.copytree(backup, destination)
-        (destination / "claims.json").write_text("[{}]", encoding="utf-8")
-    else:
+    if damage == "empty":
         destination.mkdir()
+    else:
+        shutil.copytree(backup, destination)
+        if damage == "malformed-manifest":
+            (destination / "manifest.json").write_text("{", encoding="utf-8")
+        elif damage == "missing-claims":
+            (destination / "claims.json").unlink()
+        else:
+            (destination / "claims.json").write_text("[{}]", encoding="utf-8")
     snapshot = _Snapshot(_payload())
 
     result = _invoke(snapshot, ["import", str(destination)])
@@ -427,6 +434,7 @@ def test_overwrite_refuses_a_folder_that_is_not_a_snapshot(
     if layout == "snapshot-plus-foreign-file":
         destination = _snapshot_folder_plus(tmp_path, "notes.txt")
         keep = destination / "notes.txt"
+        write_snapshot(str(tmp_path / ".backup.backup-0123456789ab"), _payload())
     elif layout == "manifest-without-graph-files":
         destination = tmp_path / "backups"
         destination.mkdir()
@@ -448,7 +456,10 @@ def test_overwrite_refuses_a_folder_that_is_not_a_snapshot(
     result = _invoke(snapshot, ["export", str(destination), "--overwrite"])
 
     assert result.exit_code == _common.EXIT_VALIDATION, result.output
-    assert json.loads(result.output)["error"]["code"] == "validation_error"
+    error = json.loads(result.output)["error"]
+    assert error["code"] == "validation_error"
+    if layout == "snapshot-plus-foreign-file":
+        assert "notes.txt" in error["message"]
     assert keep.read_text(encoding="utf-8") == before
     assert snapshot.export_calls == []
 

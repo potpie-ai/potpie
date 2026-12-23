@@ -114,13 +114,13 @@ def check_export_destination(raw_path: str, *, overwrite: bool) -> Path:
             _require_valid_recovery_destination(path)
         return path
     refusal = _folder_replace_refusal(path) if is_folder else "it is not a folder"
+    if backups and is_folder:
+        _require_valid_recovery_destination(path)
     if refusal:
         raise SnapshotIOError(
             f"refusing to replace export destination {path}: {refusal}; "
             "choose a new or empty folder, or a file ending in .json"
         )
-    if backups:
-        _require_valid_recovery_destination(path)
     return path
 
 
