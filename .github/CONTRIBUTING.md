@@ -96,7 +96,7 @@ locations are:
 | Engine, rules, protocol, and stores | [`crates/`](../crates/) |
 | Specifications and models | [`spec/rust-port/`](../spec/rust-port/) |
 | Agent skills | [`crates/potpie-cli/templates/`](../crates/potpie-cli/templates/) |
-| Native parser | [`potpie/parsing/`](../potpie/parsing/) |
+| Native parser | [`crates/potpie-parsing/`](../crates/potpie-parsing/), and its Python module in [`potpie/parsing/`](../potpie/parsing/) |
 | Graph explorer | [`ui/`](../ui/) |
 | Python SDK | [`sdk/python/`](../sdk/python/) |
 | Python that a managed host imports | [`potpie/runtime/`](../potpie/runtime/) and [`potpie/context-engine/`](../potpie/context-engine/) |

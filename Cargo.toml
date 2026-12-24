@@ -11,8 +11,8 @@ members = [
     "crates/potpie-runtime",
     "crates/potpie-daemon",
     "crates/potpie-cli",
+    "crates/potpie-parsing",
 ]
-exclude = ["potpie/parsing"]
 
 [workspace.package]
 version = "2.2.0"

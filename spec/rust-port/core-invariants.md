@@ -414,7 +414,7 @@ The CLI parses documents and reads code on the machine where it runs. The daemon
 
 `resource parse` is the preview of an import: it writes the chunk directory that `resource import` reads, so a person or an agent can check it and add summaries. An import of the document itself takes the same path without the stop.
 
-`potpie/parsing/tests/mutations.rs` damages every fixture and samples of source code and expects an answer within 20 s. `POTPIE_FUZZ_ROUNDS` and `POTPIE_FUZZ_SEED` make a longer run from the same test.
+`crates/potpie-parsing/tests/mutations.rs` damages every fixture and samples of source code and expects an answer within 20 s. `POTPIE_FUZZ_ROUNDS` and `POTPIE_FUZZ_SEED` make a longer run from the same test.
 
 ## 29. Upgrading a Home (`potpie_runtime::upgrade`)
 
