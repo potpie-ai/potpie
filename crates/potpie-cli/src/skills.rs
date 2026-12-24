@@ -660,6 +660,16 @@ pub fn run(home: &Path, action: SkillsCmd) -> Result<Value, ClientError> {
     }
 }
 
+/// Refuses an agent that gets no skills.
+pub fn check_agent(home: &Path, agent: &str) -> Result<(), ClientError> {
+    let place = Place {
+        agent: agent.to_owned(),
+        scope: "global".to_owned(),
+        path: None,
+    };
+    Target::new(home, &place).map(drop)
+}
+
 fn list(target: &Target) -> Result<Value, ClientError> {
     let records = target.records();
     let rows = catalog().into_iter().map(|skill| {

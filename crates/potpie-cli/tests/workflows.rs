@@ -591,3 +591,29 @@ fn no_answer_repeats_the_key_in_an_address() {
     let shadowed = &user.ok(&host)["shadowed_by_env"];
     assert_eq!(shadowed, "POTPIE_MANAGED_URL");
 }
+
+/// CLI-7: setup keeps the settings that work and does not hide a failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_never_stores_settings_that_stop_the_daemon() {
+    let user = User::new();
+    let daemon = user.daemon().await;
+    let with = |options: &[&str]| user.run(&[&["setup", "--in-process"], options].concat());
+    let (code, done) = with(&["--agent", "default", "--embeddings", "local"]);
+    assert_eq!(code, 0, "{done}");
+    let next = done["next_steps"].to_string();
+    assert!(next.contains("potpie daemon restart"), "{next}");
+    let (_, again) = with(&["--agent", "default", "--embeddings", "local"]);
+    let next = again["next_steps"].to_string();
+    assert!(!next.contains("potpie daemon restart"), "{next}");
+
+    let broken = ["--embeddings", "onnx", "--embedding-model", "not-a-model"];
+    let (code, failed) = with(&[&broken[..], &["--agent", "default"]].concat());
+    assert_eq!((code, &failed["ok"]), (3, &json!(false)), "{failed}");
+    let stored = user.ok(&["config", "list"]);
+    assert_eq!(stored["config"]["embedder"], "local", "{stored}");
+    assert!(stored["config"]["embedding_model"].is_null(), "{stored}");
+
+    let (code, refused) = with(&["--agent", "nobody"]);
+    assert_eq!((code, &refused["code"]), (1, &json!("validation_error")));
+    daemon.shutdown().await;
+}
