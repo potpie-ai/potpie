@@ -15,6 +15,7 @@ pub mod inspection;
 pub mod journal;
 pub mod mutations;
 pub mod ontology;
+pub mod quality;
 pub mod ranking;
 pub mod record;
 pub mod repository;

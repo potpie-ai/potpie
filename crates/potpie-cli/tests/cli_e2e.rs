@@ -154,6 +154,12 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(code, 0, "{found}");
     assert_eq!(found["match_status"], "possible_matches");
 
+    let (code, health) = run_cli(home, &["graph", "quality"]);
+    assert_eq!(code, 0, "{health}");
+    assert_eq!(health["metrics"]["counts"]["claims"], 4);
+    let (code, health) = run_cli(home, &["graph", "quality", "vibes"]);
+    assert_eq!(code, 1, "{health}");
+
     let (code, commits) = run_cli(home, &["graph", "commits"]);
     assert_eq!(code, 0, "{commits}");
     assert!(commits["commits"].as_array().unwrap().len() >= 2);

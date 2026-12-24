@@ -148,3 +148,17 @@ Three differences from the reference are deliberate:
 - The reference cuts the pool before it applies the scope and the source family, so claims outside the scope can hide a match. Rust applies every filter first.
 - The reference compares repository names with their case, and calls `Acme/web` and `acme/web` two repositories. Rust folds the case, as pot selection does (SEL-6).
 - The reference reads a negative `limit` as a Python slice that drops the last entities. Rust reads it as 0.
+
+## 13. Quality Reports (`potpie_core::quality`)
+
+`quality` looks for claims and entities that need a person or an agent. It never writes. `core/workbench_service.py` and `core/graph_quality.py` are the reference.
+
+- **QLT-1 (Bounded Report):** A report lists 1 to 500 findings. It scans the newest `max(20 * limit, 100)` claims, and at most 5,000. Both hold for every `limit` that a request can hold.
+- **QLT-2 (Stable Finding):** The ID of a finding is a hash of its kind, entities, claims, predicates, subgraph and summary. The same problem has the same ID in every report, and the same ID as in Potpie 2.1.0.
+- **QLT-3 (Conflicts):** A subject has one owner, and a section has one document. Two live claims that name different ones conflict. If they start at the same time, the conflict is an error that a person must settle. If one is newer, it is a warning, and the newer claim should supersede the older one. If a start is unknown, it is a warning for a person.
+- **QLT-4 (Honest Status):** A report is `degraded` with an error, `watch` with only warnings, `partial` if it could not check something, and otherwise `ok`. The summary of an empty pot is `empty`.
+- **QLT-5 (One Read):** The summary runs its seven reports over one read of the claims.
+
+Kani proves the bounds of QLT-1 for every limit, and that the outcome of QLT-3 does not depend on the order of the two claims. Random comparison with the reference covers the reports.
+
+Two differences from the reference are deliberate. The reference reports `projection-drift` for a claim that is due to end later, because it leaves that claim out on one side of the comparison. The Rust stores draw the graph from the claims themselves, so this report checks only the types of both ends. The reference also reads a subgraph name with the space around it, and finds nothing. Rust trims the name.

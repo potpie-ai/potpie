@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use indexmap::{IndexMap, IndexSet};
-use potpie_core::claims::{ClaimRow, UtcMicros};
+use potpie_core::claims::{newest_first, tie_order, ClaimRow, UtcMicros};
 use potpie_core::identity::entity_key_prefix;
 use potpie_core::mutations::display_properties;
 use potpie_core::ontology::{EdgeType, EntityLabel};
@@ -157,18 +157,12 @@ impl<'a> Search<'a> {
             .collect();
         let by_likeness = self.similarity_query().is_some();
         pool.sort_unstable_by(|a, b| {
-            let first = if by_likeness {
-                b.score.total_cmp(&a.score)
+            if by_likeness {
+                let likeness = b.score.total_cmp(&a.score);
+                likeness.then_with(|| tie_order(&a.claim, &b.claim))
             } else {
-                b.claim.interval.valid_at.cmp(&a.claim.interval.valid_at)
-            };
-            let (a, b) = (&a.claim, &b.claim);
-            first
-                .then_with(|| a.claim_key.cmp(&b.claim_key))
-                .then_with(|| a.predicate.cmp(&b.predicate))
-                .then_with(|| a.subject_key.cmp(&b.subject_key))
-                .then_with(|| a.object_key.cmp(&b.object_key))
-                .then_with(|| a.record_id.cmp(&b.record_id))
+                newest_first(&a.claim, &b.claim)
+            }
         });
         if self.identity.is_none() {
             pool.truncate(self.pool_size());

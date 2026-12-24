@@ -35,6 +35,7 @@ pub const TYPED: OperationSet = OperationSet::EMPTY
     .with(Operation::InboxShow)
     .with(Operation::Inspect)
     .with(Operation::Neighborhood)
+    .with(Operation::Quality)
     .with(Operation::Record)
     .with(Operation::Resolve)
     .with(Operation::Search)

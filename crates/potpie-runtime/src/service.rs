@@ -1,7 +1,7 @@
 //! High-level `EngineRuntime` implementing agent-door and graph-workbench
 //! operations over the `potpie-store-api` traits.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -39,7 +39,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::ConfigStore;
 use crate::read::Question;
-use crate::{entities, inbox, inspection, read, record, workbench};
+use crate::{entities, inbox, inspection, quality, read, record, workbench};
 
 /// The least similarity of a claim that contains the query word for word.
 const QUOTED_SIMILARITY: f64 = 0.85;
@@ -417,6 +417,9 @@ where
                 inspection::neighborhood(&*self.graph, pot_id, &request)
                     .map(OperationResult::Neighborhood)
             }
+            Payload::Quality(request) => {
+                quality::quality(&*self.graph, pot_id, &request).map(OperationResult::Quality)
+            }
             Payload::SearchEntities(request) => self
                 .search_entities(pot_id, &request)
                 .map(OperationResult::SearchEntities),
@@ -468,7 +471,6 @@ where
             }
             Operation::ApplyPreview => self.op_apply_preview(pot_id, payload),
             Operation::DisableRollback => self.op_disable_rollback(pot_id),
-            Operation::Quality => self.op_quality(pot_id),
             Operation::ResourceImport => self.op_resource_import(pot_id, payload),
             Operation::ResourceGet => self.op_resource_get(pot_id, payload),
             Operation::ResourceList => self.op_resource_list(pot_id),
@@ -1291,47 +1293,6 @@ where
         Ok(serde_json::json!({
             "ok": true,
             "journal": status,
-        }))
-    }
-
-    fn op_quality(&self, pot_id: &PotId) -> Result<serde_json::Value, BoundaryError> {
-        let counts = self.graph.counts(pot_id).map_err(store_to_proto)?;
-        let slice = self
-            .graph
-            .slice(&ClaimQueryFilter {
-                pot_id: pot_id.as_str().to_string(),
-                include_invalidated: true,
-                include_retired: false,
-                ..Default::default()
-            })
-            .map_err(store_to_proto)?;
-
-        let mut referenced: BTreeSet<&str> = BTreeSet::new();
-        let mut low_confidence = 0usize;
-        for c in &slice.claims {
-            if c.interval.invalid_at.is_none() {
-                referenced.insert(&c.subject_key);
-                referenced.insert(&c.object_key);
-                if c.confidence.unwrap_or(1.0) < 0.5 {
-                    low_confidence += 1;
-                }
-            }
-        }
-        let orphan_entities: Vec<&str> = slice
-            .entities
-            .iter()
-            .filter(|e| !referenced.contains(e.key.as_str()))
-            .map(|e| e.key.as_str())
-            .collect();
-
-        Ok(serde_json::json!({
-            "pot_id": pot_id.as_str(),
-            "entity_count": counts.entity_count,
-            "active_claim_count": counts.active_claim_count,
-            "total_claim_count": counts.total_claim_count,
-            "orphan_entity_count": orphan_entities.len(),
-            "orphan_entities": orphan_entities,
-            "low_confidence_claim_count": low_confidence,
         }))
     }
 

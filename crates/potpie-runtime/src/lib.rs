@@ -21,6 +21,7 @@ mod entities;
 mod inbox;
 mod inspection;
 pub mod protocol;
+mod quality;
 mod read;
 mod record;
 mod selection;

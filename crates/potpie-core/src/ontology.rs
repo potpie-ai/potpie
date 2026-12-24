@@ -506,6 +506,16 @@ pub enum EndpointPattern {
 }
 
 impl EndpointPattern {
+    /// How the workbench contract writes the pattern.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Exact(label) => label.spec().name,
+            Self::Scope => "@Scope",
+            Self::Activity => "@Activity",
+            Self::Wildcard => "*",
+        }
+    }
+
     pub const fn matches(self, label: EntityLabel) -> bool {
         match self {
             Self::Exact(expected) => expected as u8 == label as u8,

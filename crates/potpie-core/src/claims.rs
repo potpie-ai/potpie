@@ -4,6 +4,7 @@
 //! `spec/rust-port/core-invariants.md`, matching
 //! `potpie_context_engine/core/claim_lifecycle.py`.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -506,6 +507,27 @@ pub fn close_interval_at(
         invalid_at: Some(point),
         valid_until: interval.valid_until,
     })
+}
+
+/// Orders claims that are otherwise equal, the same on every store.
+pub fn tie_order(a: &ClaimRow, b: &ClaimRow) -> Ordering {
+    fn key(claim: &ClaimRow) -> [&str; 5] {
+        [
+            &claim.claim_key,
+            &claim.predicate,
+            &claim.subject_key,
+            &claim.object_key,
+            &claim.record_id,
+        ]
+        .map(String::as_str)
+    }
+    key(a).cmp(&key(b))
+}
+
+/// The claim that started last comes first, and one without a start last.
+pub fn newest_first(a: &ClaimRow, b: &ClaimRow) -> Ordering {
+    let start = |claim: &ClaimRow| claim.interval.valid_at;
+    start(b).cmp(&start(a)).then_with(|| tie_order(a, b))
 }
 
 /// Two active, different-object values of one same-source singleton at once.

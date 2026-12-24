@@ -122,6 +122,13 @@ def test_lmdb_engine_lifecycle_reopen_persistence_and_rollback(tmp_path: Path) -
     ]
     assert around.value["edges"][0]["predicate"] == "USES"
     assert engine.graph_slice().value["edges"] == around.value["edges"]
+    health = engine.quality()
+    assert isinstance(health, Success)
+    assert health.value["status"] == "ok"
+    assert health.value["metrics"]["counts"]["claims"] == 1
+    unknown = engine.quality("vibes")
+    assert isinstance(unknown, Failure)
+    assert "expected one of: conflicting-claims" in unknown.error.message
     unnamed = engine.neighborhood(" ")
     assert isinstance(unnamed, Failure)
     assert unnamed.error.code == "validation_error"

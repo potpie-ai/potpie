@@ -34,6 +34,7 @@ hyper-util = { version = "0.1", features = ["tokio", "http1"] }
 roaring = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+sha1 = "0.10"
 sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"

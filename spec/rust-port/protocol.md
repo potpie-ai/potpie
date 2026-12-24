@@ -68,7 +68,7 @@ A request that uses any of these is refused. It is never read as another value.
 
 The runtime, the daemon, the CLI and the draft wheel use the crate's envelope, selectors, confirmations, statuses, tickets and refusals. Two parts of the contract are still open:
 
-- **Payloads and results.** `catalog`, `data_plane_status`, `describe`, `graph_slice`, `inspect`, `neighborhood`, `record`, `resolve`, `search`, `search_entities` and the seven `inbox_*` operations use their typed payload and result. For the other 25, `EngineRuntime` still reads and writes its own shapes, so the endpoint registers them as untyped ones. `TYPED` in `crates/potpie-runtime/src/protocol.rs` is the list. The endpoint publishes its own catalog fingerprint until every operation is on it. A released client therefore gets a control ticket and can only read the daemon's status and stop it.
+- **Payloads and results.** `catalog`, `data_plane_status`, `describe`, `graph_slice`, `inspect`, `neighborhood`, `quality`, `record`, `resolve`, `search`, `search_entities` and the seven `inbox_*` operations use their typed payload and result. For the other 24, `EngineRuntime` still reads and writes its own shapes, so the endpoint registers them as untyped ones. `TYPED` in `crates/potpie-runtime/src/protocol.rs` is the list. The endpoint publishes its own catalog fingerprint until every operation is on it. A released client therefore gets a control ticket and can only read the daemon's status and stop it.
 - **Host operations.** The local daemon answers `operation_unknown` to every `host.*` operation, as the reference does. Managed hosts serve them.
 
 `data_plane_status` answers as the reference does.
@@ -76,6 +76,8 @@ The runtime, the daemon, the CLI and the draft wheel use the crate's envelope, s
 `catalog` and `describe` answer as the reference does (WB-1, WB-2). `describe` reads no pot, so it needs no selected one.
 
 `neighborhood`, `inspect` and `graph_slice` return the same entities and claims as the reference (INS-1 to INS-5). The reference's stores differ in which stored fields an edge shows. The draft shows every field of the claim, as FalkorDB does, with lists and objects as JSON values and not as text. FalkorDB also lists `Entity` among the labels of every node. The draft leaves it out, as the in-memory reference does.
+
+`quality` answers as the reference does (QLT-1 to QLT-5), with the differences that the invariants list. Its `integrity` report is `partial`, as with the in-memory reference: the stores check a pot when they write and have no separate check yet. That check belongs with `repair`, in checkpoint 6.
 
 `search_entities` answers as the reference does (FND-1 to FND-5), with the three differences that the invariants list. With an embedder it scores a claim by the stored vectors, and checkpoint 5 replaces those.
 

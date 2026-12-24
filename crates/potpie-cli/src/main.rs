@@ -428,7 +428,21 @@ enum GraphCmd {
         #[arg(long)]
         yes: bool,
     },
-    Quality,
+    /// Find claims and entities that need attention.
+    Quality {
+        /// `summary`, `integrity`, `duplicate-candidates`, `stale-facts`,
+        /// `conflicting-claims`, `orphan-entities`, `low-confidence`,
+        /// `projection-drift` or `entity-label-drift`.
+        #[arg(default_value = "summary")]
+        report: String,
+        #[arg(long)]
+        subgraph: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
+        /// Report claims below this confidence in `low-confidence`.
+        #[arg(long, default_value_t = 0.5)]
+        confidence_threshold: f64,
+    },
 }
 
 #[tokio::main]
@@ -932,9 +946,23 @@ async fn run_graph(
                 .call(Operation::DisableRollback, pot_ref, serde_json::json!({}))
                 .await
         }
-        GraphCmd::Quality => {
+        GraphCmd::Quality {
+            report,
+            subgraph,
+            limit,
+            confidence_threshold,
+        } => {
             client
-                .call(Operation::Quality, pot_ref, serde_json::json!({}))
+                .call(
+                    Operation::Quality,
+                    pot_ref,
+                    serde_json::json!({
+                        "report": report,
+                        "subgraph": subgraph,
+                        "limit": limit,
+                        "confidence_threshold": confidence_threshold,
+                    }),
+                )
                 .await
         }
     }

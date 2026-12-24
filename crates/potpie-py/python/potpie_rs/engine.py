@@ -186,6 +186,12 @@ class ContextEngine:
         """Find the key of an entity. ``filters`` are the request's other fields."""
         return self.call("search_entities", {"query": query, **filters})
 
+    def quality(
+        self, report: str = "summary", **filters: Any
+    ) -> Outcome[dict[str, Any]]:
+        """Find claims and entities that need attention."""
+        return self.call("quality", {"report": report, **filters})
+
     def neighborhood(
         self,
         entity_key: str,
