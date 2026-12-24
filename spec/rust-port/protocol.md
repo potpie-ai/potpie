@@ -85,7 +85,6 @@ Everything else is Rust's own design: how a reader finds, ranks, groups and limi
 
 These parts are still missing, whatever the design:
 
-- **Exact identifiers.** `resolve` and `read` rank `PR #12` like other text. Checkpoint 5 closes this.
 - **Size of an answer.** An answer has no limit in bytes. Checkpoint 5 adds one.
 - **Code.** The `code` family is empty and says `match_mode: disabled`.
 - **Integrity.** The `integrity` report of `quality` is `partial`. The check belongs with `repair`, in checkpoint 6.

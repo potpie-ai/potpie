@@ -17,10 +17,11 @@ use potpie_core::ranking::{
 };
 use potpie_core::redaction::redact;
 use potpie_core::scope::CodeScope;
+use potpie_core::search::QueryWords;
 use potpie_protocol::requests::{ReadRequest, ResolveRequest, SearchRequest};
 use potpie_protocol::results::{AgentEnvelope, CoverageReport, EvidenceItem, UnsupportedInclude};
 use potpie_protocol::{BoundaryError, JsonMap, Timestamp};
-use potpie_store_api::{ClaimQueryFilter, PotId, ResourceHit};
+use potpie_store_api::{claim_text, ClaimQueryFilter, PotId, ResourceHit};
 use serde_json::{json, Value};
 
 use crate::engine::now_utc_micros;
@@ -39,6 +40,8 @@ pub(crate) struct Question {
     intent: Intent,
     pub query: String,
     families: Vec<Include>,
+    /// Whether the engine chose to read everything (RET-1).
+    is_open: bool,
     unknown: Vec<String>,
     scope: JsonMap,
     walk: Walk,
@@ -83,6 +86,7 @@ impl Question {
         }
         let intent = Intent::from_name(request.intent.as_deref());
         let (families, unknown) = Include::requested(intent, &request.include, &[]);
+        let is_open = intent == Intent::Unknown && names_none(&request.include);
         let mut metadata = JsonMap::new();
         metadata.insert("mode".to_owned(), json!(request.mode));
         metadata.insert("search".to_owned(), json!(true));
@@ -91,6 +95,7 @@ impl Question {
             intent,
             query: request.query,
             families,
+            is_open,
             unknown,
             scope: request.scope,
             walk: Walk::new(None, None),
@@ -109,6 +114,7 @@ impl Question {
     pub fn resolve(request: ResolveRequest) -> Self {
         let intent = Intent::from_name(request.intent.as_deref());
         let (families, unknown) = Include::requested(intent, &request.include, &request.exclude);
+        let is_open = intent == Intent::Unknown && names_none(&request.include);
         let mut metadata = JsonMap::new();
         metadata.insert("mode".to_owned(), json!(request.mode));
         metadata.insert("source_policy".to_owned(), json!(request.source_policy));
@@ -118,6 +124,7 @@ impl Question {
             intent,
             query: request.task.unwrap_or_default(),
             families,
+            is_open,
             unknown,
             scope: request.scope,
             walk: Walk::new(None, None),
@@ -144,6 +151,7 @@ impl Question {
             intent: Intent::from_name(None),
             query: request.query.clone().unwrap_or_default(),
             families: vec![family],
+            is_open: false,
             unknown: Vec::new(),
             scope,
             walk: Walk::new(request.depth, request.direction.as_deref()),
@@ -204,6 +212,13 @@ impl Question {
     fn select<'a>(&self, family: Include, claims: &'a [ClaimRow]) -> Vec<(&'a ClaimRow, Fit)> {
         let read = claims.iter().filter(|claim| self.reads(family, claim));
         let mut found: Vec<_> = match family {
+            // A scope means for the rest what it means for decisions.
+            Include::RawGraph if self.is_open => {
+                let others = self.families.iter().filter(|&&one| one != family);
+                let is_left =
+                    |claim: &&ClaimRow| !others.clone().any(|&one| self.reads(one, claim));
+                self.fitting(Include::Decisions, read.filter(is_left).collect())
+            }
             Include::RawGraph => read.map(|claim| (claim, Some(0.5))).collect(),
             Include::InfraTopology => {
                 let anchors = anchors(&self.scope, family);
@@ -320,6 +335,10 @@ impl Question {
     }
 }
 
+fn names_none(include: &[String]) -> bool {
+    include.iter().all(|name| name.trim().is_empty())
+}
+
 /// How well a claim fits the scope, if there is one.
 type Fit = Option<f64>;
 
@@ -355,6 +374,8 @@ fn follow(claims: &[&ClaimRow], fits: &mut [Fit]) {
 /// One evidence item before it competes with those of other families.
 struct Found {
     key: String,
+    /// Whether it has every word of the query (RET-3).
+    has_words: bool,
     score: f64,
     breakdown: BTreeMap<String, f64>,
     payload: JsonMap,
@@ -379,6 +400,7 @@ pub(crate) fn answer(
         query: Some(question.query.clone()).filter(|query| !query.trim().is_empty()),
     };
     let budget = question.max_items;
+    let words = QueryWords::new(&question.query);
     let mut items = Vec::new();
     let mut reports = Vec::new();
     let mut statuses = Vec::new();
@@ -388,10 +410,14 @@ pub(crate) fn answer(
             Reads::Claims(_) | Reads::AllClaims => {
                 let read = question.select(family, claims);
                 let pool = read.len();
-                (rank_claims(read, &similarity, &context), pool, "claims")
+                (
+                    rank_claims(read, &similarity, &words, &context),
+                    pool,
+                    "claims",
+                )
             }
             Reads::Documents => (
-                rank_passages(passages, &context),
+                rank_passages(passages, &words, &context),
                 passages.len(),
                 "reader_candidates",
             ),
@@ -425,10 +451,15 @@ pub(crate) fn answer(
         }
         readers.insert(family.as_str().to_owned(), meta);
 
-        let weight = family.weight(question.intent);
+        let weight = match family {
+            Include::RawGraph if question.is_open => 1.0,
+            family => family.weight(question.intent),
+        };
         items.extend(found.into_iter().take(kept).map(|mut one| {
             one.breakdown.insert("reader_score".to_owned(), one.score);
             one.breakdown.insert("include_weight".to_owned(), weight);
+            let has_words = f64::from(u8::from(one.has_words));
+            one.breakdown.insert("has_every_word".to_owned(), has_words);
             EvidenceItem {
                 include: family.as_str().to_owned(),
                 candidate_key: one.key,
@@ -439,12 +470,17 @@ pub(crate) fn answer(
             }
         }));
     }
+    let has_words = |one: &EvidenceItem| one.breakdown["has_every_word"];
     items.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
+        has_words(b)
+            .total_cmp(&has_words(a))
+            .then_with(|| b.score.total_cmp(&a.score))
             .then_with(|| a.include.cmp(&b.include))
             .then_with(|| a.candidate_key.cmp(&b.candidate_key))
     });
+    // Two families can read one claim (RET-2).
+    let mut seen = HashSet::new();
+    items.retain(|one| seen.insert(one.candidate_key.clone()));
     let available = count_by_family(&question.families, &items);
     items.truncate(budget);
     for item in &mut items {
@@ -499,7 +535,12 @@ pub(crate) fn answer(
         items,
         coverage: reports,
         unsupported_includes: unsupported.collect(),
-        overall_confidence: confidence(statuses).to_owned(),
+        // Nobody expects every family to have something (RET-1).
+        overall_confidence: match question.is_open {
+            true => confidence([coverage(returned.values().sum(), budget)]),
+            false => confidence(statuses),
+        }
+        .to_owned(),
         as_of: question.as_of,
         metadata,
     }
@@ -508,6 +549,7 @@ pub(crate) fn answer(
 fn rank_claims(
     claims: Vec<(&ClaimRow, Fit)>,
     similarity: &impl Fn(&ClaimRow) -> Option<f64>,
+    words: &QueryWords,
     context: &TaskContext,
 ) -> Vec<Found> {
     let candidates = claims.into_iter().map(|(claim, scope_overlap)| Candidate {
@@ -526,13 +568,17 @@ fn rank_claims(
     // A claim that ended and began again is one claim: the better of the two.
     let mut seen = HashSet::new();
     ranked.retain(|one| seen.insert(one.candidate.candidate_key.clone()));
-    ranked
-        .into_iter()
-        .map(|one| found(claim_payload(one.candidate.payload), one))
-        .collect()
+    words_first(ranked.into_iter().map(|one| {
+        let claim = one.candidate.payload;
+        found(claim_payload(claim), words.all_in(&claim_text(claim)), one)
+    }))
 }
 
-fn rank_passages(passages: &[ResourceHit], context: &TaskContext) -> Vec<Found> {
+fn rank_passages(
+    passages: &[ResourceHit],
+    words: &QueryWords,
+    context: &TaskContext,
+) -> Vec<Found> {
     let candidates = passages.iter().map(|hit| {
         let place = hit.lexical_rank.into_iter().chain(hit.semantic_rank).min();
         Candidate {
@@ -549,13 +595,25 @@ fn rank_passages(passages: &[ResourceHit], context: &TaskContext) -> Vec<Found> 
             invalid_at: None,
         }
     });
-    rank_candidates(candidates.collect(), context, DEFAULT_HALF_LIFE_SECS)
-        .into_iter()
-        .map(|one| found(passage_payload(one.candidate.payload), one))
-        .collect()
+    let ranked = rank_candidates(candidates.collect(), context, DEFAULT_HALF_LIFE_SECS);
+    words_first(ranked.into_iter().map(|one| {
+        let hit = one.candidate.payload;
+        let text = format!(
+            "{} {} {} {}",
+            hit.id, hit.section_title, hit.label, hit.snippet
+        );
+        found(passage_payload(hit), words.all_in(&text), one)
+    }))
 }
 
-fn found<T>(payload: JsonMap, ranked: RankedItem<T>) -> Found {
+/// Puts what has every word of the query first, and keeps the order otherwise.
+fn words_first(found: impl Iterator<Item = Found>) -> Vec<Found> {
+    let mut found: Vec<_> = found.collect();
+    found.sort_by_key(|one| !one.has_words);
+    found
+}
+
+fn found<T>(payload: JsonMap, has_words: bool, ranked: RankedItem<T>) -> Found {
     let parts = ranked.breakdown;
     let breakdown = [
         ("strength", parts.strength),
@@ -567,6 +625,7 @@ fn found<T>(payload: JsonMap, ranked: RankedItem<T>) -> Found {
     ];
     Found {
         key: ranked.candidate.candidate_key,
+        has_words,
         score: ranked.score,
         breakdown: breakdown.map(|(name, part)| (name.to_owned(), part)).into(),
         payload,

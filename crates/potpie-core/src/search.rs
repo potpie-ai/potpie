@@ -239,6 +239,34 @@ pub fn word_similarity(query: &str, fact: &str) -> f64 {
     (shared as f64 / all as f64).sqrt()
 }
 
+/// The words of a query, to find the texts that have all of them (RET-3).
+#[derive(Debug, Clone)]
+pub struct QueryWords(HashSet<String>);
+
+impl QueryWords {
+    pub fn new(query: &str) -> Self {
+        Self(
+            whole_words(&query.to_lowercase())
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+
+    /// Whether each word of the query is a word of `text`, in any case. A query
+    /// without words is in no text.
+    pub fn all_in(&self, text: &str) -> bool {
+        let text = text.to_lowercase();
+        let mut missing: HashSet<&str> = self.0.iter().map(String::as_str).collect();
+        !missing.is_empty()
+            && whole_words(&text).any(|word| missing.remove(word) && missing.is_empty())
+    }
+}
+
+fn whole_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|word| !word.is_empty())
+}
+
 /// How many claims a search for `limit` entities considers (FND-4).
 pub const fn pool_size(limit: usize) -> usize {
     let wanted = limit.saturating_mul(10);
@@ -255,6 +283,20 @@ mod tests {
 
     fn parse(query: &str) -> Option<(RecordKind, String)> {
         ExactIdentity::parse(query).map(|one| (one.kind, one.value))
+    }
+
+    /// RET-3: whole words in any order, so `12` is not in `123`.
+    #[test]
+    fn a_query_is_in_a_text_with_all_its_words() {
+        let has = |query: &str, text: &str| QueryWords::new(query).all_in(text);
+        assert!(has("webhook ENG-123", "eng-123: Webhook retries"));
+        assert!(has("PR #12", "fix:pr-12"));
+        assert!(!has("PR #12", "fix:pr-123"));
+        assert!(!has("ENG-123 billing", "ENG-123: webhooks"));
+        assert!(has("café café", "Das CAFÉ"));
+        assert!(!has("get_user", "get user"));
+        assert!(!has("?!", "?!"));
+        assert!(!has("", ""));
     }
 
     /// FND-1.

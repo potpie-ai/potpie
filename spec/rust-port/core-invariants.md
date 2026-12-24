@@ -118,7 +118,7 @@ Two differences are deliberate:
 
 `search` and `resolve` answer from include families, such as `decisions` and `timeline`. Each family names the predicates that it reads. `core/agent_context_port.py`, `application/services/envelope_builder.py` and `application/readers/` are the reference.
 
-- **INC-1 (No Silent Family):** A request names families or takes the default ones of its intent. An unknown intent is `unknown`. A name that is no family comes back in `unsupported_includes`. It is never dropped.
+- **INC-1 (No Silent Family):** A request names families or takes the default ones of its intent. An unknown intent is `unknown`, and reads everything (RET-1). A name that is no family comes back in `unsupported_includes`. It is never dropped.
 - **INC-2 (Coverage):** A family that found `n` of `max_items` items is `empty` for none, `complete` for at least `max_items`, `partial` for at least half, and otherwise `sparse`. The overall confidence is that of the worst family.
 - **INC-3 (One Budget):** All families together return at most `max_items` items. They compete by score times the weight of the family, and equal scores order by family and key. The answer counts what each family left out.
 
@@ -316,3 +316,13 @@ A commit syncs LMDB once, and its drain syncs the vector files once and LMDB onc
 | 20,000 | 1.4 s | 0.9 s | 0.6 ms | 1.9 ms |
 
 Bulk mode leaves the syncs to `sync_pot`. It makes one more claim cost 0.1 ms, but an import in one batch is only a fifth faster, because it syncs once in both modes. Strict is therefore the default for imports too.
+
+## 23. Finding Evidence (`potpie_engine::read`)
+
+An agent that saves something must be able to find it with a plain `search`, without knowing how the engine files it.
+
+- **RET-1 (Everything by Default):** A `search` or `resolve` that names no family and no known intent reads every family except `code`, and also the claims that no family reads. For those, `raw_graph` is the family that the answer names, and a scope narrows them as it narrows decisions. The confidence of such an answer comes from how full the page is, because nobody expects every family to have something.
+- **RET-2 (Once):** One piece of evidence is in an answer once, under the family where it ranks best, also if several families read it.
+- **RET-3 (Exact Words First):** Evidence that contains every word of the query comes before evidence that does not. Inside each of the two groups the score decides. A word is whole, so `PR 12` is not in `PR 123`, and case does not matter. `has_every_word` in the breakdown says to which group an item belongs.
+
+`crates/potpie-engine/tests/recall.rs` records one item of each of the 15 types and asks for a word of each. Before these rules, a plain `search` had 1 of the 15 in first place.

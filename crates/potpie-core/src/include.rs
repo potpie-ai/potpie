@@ -165,6 +165,21 @@ impl Include {
         }
     }
 
+    /// What a request reads that names no family and no intent (RET-1). The last
+    /// one stands for the claims that none of the others reads.
+    pub const EVERYTHING: [Self; 10] = [
+        Self::CodingPreferences,
+        Self::Decisions,
+        Self::Docs,
+        Self::Features,
+        Self::InfraTopology,
+        Self::Owners,
+        Self::PriorBugs,
+        Self::Resources,
+        Self::Timeline,
+        Self::RawGraph,
+    ];
+
     /// The families that a request reads, and the names that are none (INC-1).
     pub fn requested(
         intent: Intent,
@@ -174,7 +189,10 @@ impl Include {
         let excluded = names(exclude);
         let named = names(include);
         if named.is_empty() {
-            let mut families = intent.default_includes().to_vec();
+            let mut families = match intent {
+                Intent::Unknown => Self::EVERYTHING.to_vec(),
+                intent => intent.default_includes().to_vec(),
+            };
             families.retain(|one| !excluded.iter().any(|name| name == one.as_str()));
             return (families, Vec::new());
         }
