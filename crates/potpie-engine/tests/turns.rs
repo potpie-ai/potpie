@@ -2,14 +2,15 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 
-use potpie_engine::{Engine, Stores};
+use potpie_engine::{Engine, ScopedPot, Stores};
 use potpie_protocol::requests::RecordRequest;
-use potpie_protocol::LifecycleState;
-use potpie_store_api::{ClaimIndex, ClaimIndexStatus, Embedder, StoreError};
+use potpie_protocol::{decode_payload, LifecycleState, Operation};
+use potpie_store_api::{ClaimIndex, ClaimIndexStatus, Embedder, LocalStoreOptions, StoreError};
+use potpie_store_lmdb::LmdbStore;
 use potpie_store_memory::{HashEmbedder, MemoryGraphStore, MemoryPlanStore};
-use serde_json::json;
+use serde_json::{json, Value};
 
 /// Says when a write embeds its claim, and waits until it may go on.
 struct Gate {
@@ -196,4 +197,101 @@ async fn another_embedder_takes_over_the_claims_of_the_last_one() {
             embedder
         }
     );
+}
+
+/// Two engines over the same stores, as two processes have them, so that no lock
+/// of an engine keeps their writes apart.
+fn two_engines(stores: impl Fn() -> Stores) -> [Engine; 2] {
+    [Engine::new(stores()), Engine::new(stores())]
+}
+
+fn ask(pot: &ScopedPot, operation: &str, payload: Value) -> Value {
+    let operation = Operation::from_name(operation).unwrap();
+    let payload = decode_payload(operation, &payload.to_string()).unwrap();
+    serde_json::to_value(pot.execute(payload).unwrap()).unwrap()
+}
+
+/// Asks all at once, each of them through the next engine.
+fn ask_together(engines: &[Engine; 2], pot: &str, asks: &[(&str, Value)]) -> Vec<Value> {
+    let start = Barrier::new(asks.len());
+    std::thread::scope(|threads| {
+        let calls: Vec<_> = asks
+            .iter()
+            .enumerate()
+            .map(|(caller, (operation, payload))| {
+                let pot = engines[caller % 2].pot(pot.into(), "test");
+                let start = &start;
+                threads.spawn(move || {
+                    start.wait();
+                    ask(&pot, operation, payload.clone())
+                })
+            })
+            .collect();
+        calls.into_iter().map(|call| call.join().unwrap()).collect()
+    })
+}
+
+/// PLN-3 and PLN-7: of several callers with one key, one writes and says so.
+#[test]
+fn callers_that_race_for_one_key_write_once() {
+    let (graph, plans) = (MemoryGraphStore::new(), MemoryPlanStore::new());
+    let (graph, plans) = (Arc::new(graph), Arc::new(plans));
+    let memory = two_engines(|| Stores {
+        graph: graph.clone(),
+        plans: plans.clone(),
+        embedder: None,
+        inbox: None,
+        resources: None,
+        profile: "memory",
+    });
+    let home = tempfile::tempdir().unwrap();
+    let store = LmdbStore::open(home.path(), LocalStoreOptions::default()).unwrap();
+    let store = Arc::new(store);
+    let lmdb = two_engines(|| Stores {
+        graph: store.clone(),
+        plans: store.clone(),
+        embedder: None,
+        inbox: None,
+        resources: None,
+        profile: "lmdb",
+    });
+
+    for engines in [memory, lmdb] {
+        let revision = |pot: &str| {
+            let graph = &engines[0].stores().graph;
+            graph.current_version(&pot.into()).unwrap().0
+        };
+        for round in 0..8 {
+            let pot = format!("record-{round}");
+            let note = serde_json::to_value(note()).unwrap();
+            let answers = ask_together(&engines, &pot, &vec![("record", note); 4]);
+            let said = |status: &str| answers.iter().filter(|one| one["status"] == status).count();
+            assert_eq!((said("recorded"), said("duplicate")), (1, 3), "{answers:?}");
+            assert_eq!(revision(&pot), 1);
+
+            // Two requests ask for a key whose plan failed. Only the request
+            // that had it gets it again.
+            let pot = format!("retry-{round}");
+            let link = |object: &str, key: Value| {
+                json!({ "mutation": {
+                    "op": "link_entities", "subject": "service:web", "predicate": "DEPENDS_ON",
+                    "object": object, "description": "web calls it", "idempotency_key": key,
+                } })
+            };
+            let (same, other) = (link("service:a", json!("k")), link("service:b", json!("k")));
+            let one = engines[0].pot(pot.as_str().into(), "test");
+            let plan = ask(&one, "propose", same.clone());
+            ask(&one, "mutate", link("service:c", Value::Null));
+            let commit = json!({ "plan_id": plan["plan_id"] });
+            assert_eq!(ask(&one, "commit", commit)["status"], "conflict");
+            let asks = [&same, &other, &same, &other].map(|one| ("mutate", one.clone()));
+            let answers = ask_together(&engines, &pot, &asks);
+            for (caller, answer) in answers.iter().enumerate() {
+                assert_eq!(answer["ok"], caller % 2 == 0, "{answers:?}");
+            }
+            assert_eq!(answers[0]["plan_id"], answers[2]["plan_id"]);
+            assert_ne!(answers[0]["plan_id"], plan["plan_id"]);
+            assert_eq!(revision(&pot), 2);
+        }
+    }
 }

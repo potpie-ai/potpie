@@ -1878,6 +1878,7 @@ mod tests {
     fn lmdb_passes_plan_store_conformance() {
         let (_dir, store) = temp_store();
         conformance::verify_plan_store_contract(&store);
+        conformance::verify_plan_race_contract(&store);
     }
 
     #[test]

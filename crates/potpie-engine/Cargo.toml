@@ -18,7 +18,9 @@ tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+potpie-store-lmdb = { path = "../potpie-store-lmdb" }
 potpie-store-memory = { path = "../potpie-store-memory" }
+tempfile.workspace = true
 
 [lints]
 workspace = true

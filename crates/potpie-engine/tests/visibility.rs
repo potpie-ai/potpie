@@ -300,6 +300,35 @@ fn a_restricted_writer_cannot_overrule_what_they_cannot_read() {
     });
     assert_eq!(get(&reader, "record", record)["status"], "recorded");
 
+    // PLN-9: a request that a hidden source has made already names no plan of
+    // theirs, also when only its key finds that plan.
+    let mut keyed = link("service:web", "service:cdn", &[]);
+    keyed["description"] = json!("a secret detail");
+    keyed["idempotency_key"] = json!("k");
+    let keyed = json!({ "mutation": keyed });
+    let hidden = from(&engine, 2);
+    let theirs = get(&hidden, "propose", keyed.clone());
+    let (before, commits_before) = (commits(&all).len(), commits(&reader).len());
+    for (operation, code) in [
+        ("propose", "scope_restricted"),
+        ("mutate", "scope_restricted"),
+    ] {
+        let refused = get(&reader, operation, keyed.clone());
+        assert_eq!(refused["ok"], false, "{operation}: {refused}");
+        let refused = refused.to_string();
+        assert!(refused.contains(code), "{operation}: {refused}");
+        for told in ["secret", theirs["plan_id"].as_str().unwrap()] {
+            assert!(!refused.contains(told), "{operation}: {refused}");
+        }
+    }
+    assert_eq!(
+        (commits(&all).len(), commits(&reader).len()),
+        (before, commits_before)
+    );
+    let again = get(&hidden, "mutate", keyed);
+    assert_eq!(again["plan_id"], theirs["plan_id"], "{again}");
+    assert_eq!(commits(&all).len(), before + 1);
+
     let other = restricted(&engine, 2);
     let found = get(&other, "graph_slice", json!({})).to_string();
     assert!(found.contains("secret-db"));

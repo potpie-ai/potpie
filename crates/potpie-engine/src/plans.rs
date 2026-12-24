@@ -215,23 +215,58 @@ impl Plans<'_> {
             return Ok(Err(Refusal::invalid(issues, risk)));
         }
 
-        let key = request.idempotency_key.as_deref();
         let fingerprint = Fingerprint(request_fingerprint(request));
         // Looked up before the claims are settled: they can say already what
         // the first attempt wrote.
-        if let Some(key) = key {
-            let owner = self.plans.owner_of(self.pot_id, key);
-            match owner.map_err(store_to_proto)? {
-                Some(owner) if owner.request_fingerprint != fingerprint => {
-                    return Ok(Err(key_reused(key)));
-                }
-                Some(owner) if !owner.status.has_failed() => {
-                    return self.known(owner, issues);
-                }
-                _ => {}
+        if let Some(known) = self.owner(request, &fingerprint, &issues)? {
+            return Ok(known);
+        }
+        let planned = self.plan(ask, start, fingerprint.clone(), risk, issues.clone(), now)?;
+        if planned.is_err() {
+            // The first attempt can have written since the lookup, and be what
+            // the claims now refuse.
+            if let Some(known) = self.owner(request, &fingerprint, &issues)? {
+                return Ok(known);
             }
         }
+        Ok(planned)
+    }
 
+    /// What the plan that has the key of `request` answers. Nothing if the key
+    /// is free.
+    fn owner(
+        &self,
+        request: &SemanticMutationRequest,
+        fingerprint: &Fingerprint,
+        issues: &[Issue],
+    ) -> Result<Option<Result<Planned, Refusal>>, BoundaryError> {
+        let Some(key) = request.idempotency_key.as_deref() else {
+            return Ok(None);
+        };
+        let owner = self.plans.owner_of(self.pot_id, key);
+        match owner.map_err(store_to_proto)? {
+            Some(owner) if owner.request_fingerprint != *fingerprint => {
+                Ok(Some(Err(key_reused(key))))
+            }
+            Some(owner) if !owner.status.has_failed() => {
+                self.known(owner, issues.to_vec()).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Settles a request whose key is free, and stores its plan.
+    fn plan(
+        &self,
+        ask: &Ask<'_>,
+        start: bool,
+        fingerprint: Fingerprint,
+        risk: MutationRisk,
+        mut issues: Vec<Issue>,
+        now: UtcMicros,
+    ) -> Result<Result<Planned, Refusal>, BoundaryError> {
+        let request = &ask.request;
+        let key = request.idempotency_key.as_deref();
         let revision = self.revision()?;
         let expected = request.expected_subgraph_versions.get("_global");
         if let Some(&expected) = expected.filter(|&&expected| expected != revision) {
@@ -281,7 +316,7 @@ impl Plans<'_> {
         // What `settle` ends belongs to the document that the write is about.
         let sees_ends = ask.settle.is_some() || self.sees_ends(&change)?;
         if !sees_ends {
-            return Ok(Err(hidden_end(risk)));
+            return Ok(Err(hidden(HIDDEN_END, risk)));
         }
         self.mark_origin(&mut change).map_err(store_to_proto)?;
         for (one, is_named) in change.invalidations.iter().zip(named) {
@@ -409,9 +444,14 @@ impl Plans<'_> {
         plan: PlanRecord,
         warnings: Vec<Issue>,
     ) -> Result<Result<Planned, Refusal>, BoundaryError> {
+        // `VIS-6`. Only the key is taken, so nothing about the plan is said.
+        if !self.seen.sees_origin(&plan) {
+            let message = "a source that this caller cannot read has made this request already";
+            return Ok(Err(hidden(message, plan.risk)));
+        }
         let change = self.change(&plan)?;
         if !self.sees_ends(&change)? {
-            return Ok(Err(hidden_end(plan.risk)));
+            return Ok(Err(hidden(HIDDEN_END, plan.risk)));
         }
         Ok(Ok(Planned {
             change,
@@ -946,8 +986,9 @@ fn moved(expected: u64, current: u64) -> String {
     )
 }
 
-fn hidden_end(risk: MutationRisk) -> Refusal {
-    let message = "the change would end a claim from a source that this caller cannot read";
+const HIDDEN_END: &str = "the change would end a claim from a source that this caller cannot read";
+
+fn hidden(message: &str, risk: MutationRisk) -> Refusal {
     Refusal {
         next_action: "Ask someone who can read every source of the pot to make the change.",
         ..Refusal::one(SCOPE_RESTRICTED, message.to_owned(), risk)

@@ -1321,6 +1321,7 @@ mod tests {
     fn memory_plan_store_passes_conformance() {
         let plans = MemoryPlanStore::new();
         conformance::verify_plan_store_contract(&plans);
+        conformance::verify_plan_race_contract(&plans);
     }
 
     #[test]

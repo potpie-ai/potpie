@@ -3,13 +3,14 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use potpie_core::claims::{ClaimRow, UtcMicros};
 use potpie_core::inspection::{Overview, Walk};
 use potpie_core::journal::{
     CommitHeader, JournalState, ResourceGuard, RestorePlan, RestorePreview,
 };
+use potpie_core::mutations::MutationBatch;
 use potpie_core::ontology::EntityLabel;
 use potpie_core::snapshot::SnapshotV2;
 use potpie_engine::{Engine, ScopedPot, Stores};
@@ -167,6 +168,85 @@ impl GraphJournal for Flaky {
             pot: &PotId, id: &str, actor: &str, host: &str, now: UtcMicros
         ) -> Result<AppliedRestore, StoreError>;
     }
+}
+
+/// Gives another change than the planned one, once told which.
+#[derive(Default)]
+struct Damaged {
+    plans: MemoryPlanStore,
+    change: Mutex<Option<Option<MutationBatch>>>,
+}
+
+impl PlanStore for Damaged {
+    fn change(&self, pot: &PotId, plan: &PlanId) -> Result<Option<MutationBatch>, StoreError> {
+        match &*self.change.lock().unwrap() {
+            Some(change) => Ok(change.clone()),
+            None => self.plans.change(pot, plan),
+        }
+    }
+
+    fn get(&self, pot: &PotId, plan: &PlanId) -> Result<Option<PlanRecord>, StoreError> {
+        self.plans.get(pot, plan)
+    }
+
+    fn list(&self, pot: &PotId) -> Result<Vec<PlanRecord>, StoreError> {
+        self.plans.list(pot)
+    }
+
+    fn add(
+        &self,
+        plan: &PlanRecord,
+        change: &MutationBatch,
+    ) -> Result<Option<PlanRecord>, StoreError> {
+        self.plans.add(plan, change)
+    }
+
+    fn owner_of(&self, pot: &PotId, key: &str) -> Result<Option<PlanRecord>, StoreError> {
+        self.plans.owner_of(pot, key)
+    }
+
+    fn compare_and_set(&self, from: &PlanRecord, to: &PlanRecord) -> Result<bool, StoreError> {
+        self.plans.compare_and_set(from, to)
+    }
+}
+
+/// PLN-10: an approval means the content that was approved.
+#[test]
+fn a_plan_whose_change_is_not_the_approved_one_is_never_written() {
+    let graph = Arc::new(MemoryGraphStore::new());
+    let plans = Arc::new(Damaged::default());
+    let engine = Engine::new(Stores {
+        graph: graph.clone(),
+        plans: plans.clone(),
+        embedder: None,
+        inbox: None,
+        resources: None,
+        profile: "memory",
+    });
+    let pot = engine.pot("pot".into(), "test");
+    let mut request = uses("service:a");
+    request["approved_by"] = json!("me");
+    let plan = ask(&pot, "propose", request).unwrap();
+    let id = PlanId(plan["plan_id"].as_str().unwrap().to_owned());
+    let stored = plans.get(pot.pot_id(), &id).unwrap().unwrap();
+    assert!(stored.approval.is_some());
+    let commit = || ask(&pot, "commit", json!({ "plan_id": plan["plan_id"] }));
+
+    let mut other = plans.change(pot.pot_id(), &id).unwrap().unwrap();
+    other.edge_upserts[0].to_entity_key = "service:b".to_owned();
+    for damage in [Some(other), None] {
+        *plans.change.lock().unwrap() = Some(damage);
+        assert_eq!(commit().unwrap_err().code, "plan_damaged");
+        assert_eq!(graph.current_version(pot.pot_id()).unwrap().0, 0);
+        assert_eq!(claims(&pot), 0);
+        let receipt = graph
+            .lookup_execution(pot.pot_id(), &stored.mutation_id, &stored.batch_fingerprint)
+            .unwrap();
+        assert!(!matches!(receipt, MutationExecutionLookup::Found(_)));
+    }
+    *plans.change.lock().unwrap() = None;
+    assert_eq!(commit().unwrap()["status"], "committed");
+    assert_eq!(claims(&pot), 1);
 }
 
 fn pot() -> (Arc<Flaky>, ScopedPot) {

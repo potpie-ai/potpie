@@ -296,12 +296,8 @@ pub fn verify_settled_write_contract<S: GraphMutationDoor + ClaimQuery>(store: &
     ));
 }
 
-/// Verify that a stored plan keeps its change, and `IdempotencyKeyV2.tla` for
-/// the plan that owns a key.
-pub fn verify_plan_store_contract<P: PlanStore>(store: &P) {
-    let pot = PotId::from("pot-idem");
-    let change = sample_batch("api", "core", UtcMicros::from_secs(1_700_000_000));
-    let plan = |id: &str, request: &str| PlanRecord {
+fn keyed_plan(pot: &PotId, id: &str, request: &str) -> PlanRecord {
+    PlanRecord {
         plan_id: PlanId::from(id),
         pot_id: pot.clone(),
         mutation_id: MutationId::from(id),
@@ -318,7 +314,78 @@ pub fn verify_plan_store_contract<P: PlanStore>(store: &P) {
         created_at: UtcMicros(1),
         expires_at: UtcMicros(9),
         updated_at: UtcMicros(1),
-    };
+    }
+}
+
+/// Verify `OneOwnerPerKey` of `IdempotencyKeyV2.tla` with callers that ask for
+/// one key at the same time, also when they replace a plan that failed.
+pub fn verify_plan_race_contract<P: PlanStore>(store: &P) {
+    let change = MutationBatch::default();
+    for round in 0..8 {
+        for failed in [None, Some(PlanStatus::Conflict), Some(PlanStatus::Expired)] {
+            let pot = PotId(format!("pot-race-{round}-{failed:?}"));
+            if let Some(status) = failed {
+                let before = keyed_plan(&pot, "before", "a");
+                assert_eq!(store.add(&before, &change).unwrap(), None);
+                let after = PlanRecord {
+                    status,
+                    ..before.clone()
+                };
+                assert!(store.compare_and_set(&before, &after).unwrap());
+            }
+            let asks = ["a", "b", "a", "b", "a", "b"];
+            let start = std::sync::Barrier::new(asks.len());
+            let answers: Vec<_> = std::thread::scope(|threads| {
+                let calls: Vec<_> = asks
+                    .iter()
+                    .enumerate()
+                    .map(|(caller, request)| {
+                        let plan = keyed_plan(&pot, &format!("plan-{caller}"), request);
+                        let (start, change) = (&start, &change);
+                        threads.spawn(move || {
+                            start.wait();
+                            (store.add(&plan, change), plan)
+                        })
+                    })
+                    .collect();
+                calls.into_iter().map(|call| call.join().unwrap()).collect()
+            });
+
+            let owner = store
+                .owner_of(&pot, "k1")
+                .unwrap()
+                .expect("one has the key");
+            for (answer, plan) in &answers {
+                match answer {
+                    Ok(None) => assert_eq!(plan, &owner),
+                    Ok(Some(found)) => {
+                        assert_eq!(found, &owner);
+                        assert_eq!(plan.request_fingerprint, owner.request_fingerprint);
+                    }
+                    Err(StoreError::IdempotencyConflict { .. }) => {
+                        assert_ne!(plan.request_fingerprint, owner.request_fingerprint);
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            }
+            let stored = store.list(&pot).unwrap();
+            assert_eq!(stored.len(), 1 + usize::from(failed.is_some()));
+            let owners = stored.iter().filter(|plan| plan.reserves_idempotency);
+            assert_eq!(owners.count(), 1);
+            if failed.is_some() {
+                // The key stays with the request that had it.
+                assert_eq!(owner.request_fingerprint.as_str(), "a");
+            }
+        }
+    }
+}
+
+/// Verify that a stored plan keeps its change, and `IdempotencyKeyV2.tla` for
+/// the plan that owns a key.
+pub fn verify_plan_store_contract<P: PlanStore>(store: &P) {
+    let pot = PotId::from("pot-idem");
+    let change = sample_batch("api", "core", UtcMicros::from_secs(1_700_000_000));
+    let plan = |id: &str, request: &str| keyed_plan(&pot, id, request);
     let moved = |from: &PlanRecord, status: PlanStatus| {
         let to = PlanRecord {
             status,
