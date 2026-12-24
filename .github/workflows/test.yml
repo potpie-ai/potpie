@@ -658,6 +658,15 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test the workspace
         run: cargo test --workspace --exclude potpie-py --locked
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.10.7"
+      - name: Run the typed Python client against the Rust daemon
+        env:
+          POTPIE_RUST_DAEMON: ${{ github.workspace }}/target/debug/potpie-daemon
+        run: |
+          cargo build -p potpie-daemon --locked
+          uv run pytest -q tests/contracts/test_rust_daemon_client.py
       - name: Build and lint with ONNX Runtime embeddings
         run: >-
           cargo clippy -p potpie-embed-onnx -p potpie-daemon --all-targets --locked
