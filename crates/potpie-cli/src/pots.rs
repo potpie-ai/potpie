@@ -572,6 +572,15 @@ pub async fn repository(session: &Session, typed: &str) -> Result<String, Client
     Ok(location)
 }
 
+/// A typed repository without the credentials that its address can hold.
+pub fn shown_repository(typed: &str) -> String {
+    let typed = typed.trim();
+    if typed.starts_with(['.', '~']) || !typed.contains(['@', ':']) {
+        return typed.to_owned();
+    }
+    public_remote(typed).unwrap_or_else(|| "<redacted>".to_owned())
+}
+
 async fn set_default(session: &Session, pot: &str, repo: String) -> Result<String, ClientError> {
     let request = Payload::HostRepoDefaultSet(RepoDefaultSetRequest { repo });
     let selector = Selector::Explicit(pot.to_owned());

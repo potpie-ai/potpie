@@ -155,7 +155,7 @@ pub async fn run(session: &Session, arguments: SetupArgs) -> Result<Answer, Clie
         "mode": "local",
         "host_mode": host_mode,
         "backend": effective("backend", arguments.backend.as_deref())?,
-        "repo": arguments.repo,
+        "repo": pots::shown_repository(&arguments.repo),
         "pot": pot,
         "agent": arguments.agent,
         "scan": arguments.scan,
@@ -356,7 +356,17 @@ impl Setup<'_> {
         };
         let answer = skills::run(&self.session.home, action)?;
         let changed = answer["changed"].as_array().map_or(0, Vec::len);
-        done(format!("{changed} skills written for {agent}"))
+        let kept = &answer["metadata"]["preserved_user_edits"];
+        let kept: Vec<_> = kept.as_array().into_iter().flatten().collect();
+        let mut detail = format!("{changed} skills written for {agent}");
+        if !kept.is_empty() {
+            let kept: Vec<_> = kept.iter().filter_map(|id| id.as_str()).collect();
+            detail += &format!(
+                "; kept your own files of {}. 'potpie skills install <id> --agent {agent}' replaces them",
+                kept.join(", ")
+            );
+        }
+        done(detail)
     }
 
     /// What setup leaves to the user, because it needs a decision.

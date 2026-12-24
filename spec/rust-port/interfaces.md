@@ -17,13 +17,13 @@ What people, programs and stores can rely on. `README.md` lists the decisions be
 | Rule | What holds |
 | --- | --- |
 | CLI-1 | Every command and flag in `tests/contracts/cli_surface.json` exists. A script for the Python CLI finds it, also when the flag does nothing here. |
-| CLI-2 | With `--json`, stdout has exactly one JSON value. An error outside `graph` is `{code, message, detail, recommended_next_action}`, without a wrapper. Prompts, progress and warnings go to stderr. |
+| CLI-2 | With `--json`, stdout has exactly one JSON value. An error outside `graph` is `{code, message, detail, recommended_next_action}`, without a wrapper. Prompts, progress and warnings go to stderr. No output repeats a stored or typed address with its user, query or fragment, which can hold a key. |
 | CLI-3 | Each `graph` command answers with one envelope: `ok`, `command`, `graph_contract_version`, `pot_id`, `result`, `warnings`, `unsupported`, `recommended_next_action`, and `error` only when `ok` is false. |
 | CLI-4 | `graph bulk apply` cuts its input into the same chunks each time. With `--idempotency-key`, each chunk gets a key of its own from it, so the same command after a failure writes nothing twice. A chunk whose plan conflicts gets a new plan, at most twice, because a conflict wrote nothing. A dry run commits nothing. The command chooses its pot before it reads its input, and stays in it. |
 | CLI-5 | Only this machine reads the code of a checkout, and it sends none of it to a host. An answer without code still counts when the code cannot be read. |
 | CLI-6 | `telemetry` keeps the choice in the file that the Python release reads. An unreadable file counts as a refusal. This CLI sends nothing itself, so its sinks report `disabled`. |
 | CLI-7 | `setup` can run again at any time. It asks nothing, keeps a default pot that the user chose, and exits 3 if a hard step fails. Its first step upgrades a home of a Python release (UPG-1 to UPG-12 in `core-invariants.md`): `--reader` names the Python that reads a FalkorDB or Ladybug graph, and `--restore-backup` goes back. If that step fails, setup writes nothing more. `--dry-run` writes nothing at all, and cannot be combined with `--restore-backup`. |
-| CLI-8 | `skills` replaces an edited skill only when the user asks for it. In the instructions of an agent it changes only its own note. |
+| CLI-8 | A file of a skill belongs to the user unless an install recorded what is in it now, or this build carries the same text. `skills` replaces such a file only when the user names the skill, and never removes one. It removes only empty folders. In the instructions of an agent it changes only its own note. |
 
 These differ from the Python CLI on purpose: `setup` has no wizard, a cancelled prompt exits 1 and not 130, `linear logout` without an account succeeds, and no command loads a `.env` file from the working directory.
 

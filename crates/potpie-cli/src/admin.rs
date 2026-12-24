@@ -253,6 +253,8 @@ pub fn run_config(session: &Session, action: ConfigCmd) -> Result<Value, ClientE
                 );
             }
             store.set(&key, value, pot)?;
+            let mut value = value.to_owned();
+            shown(&key, &mut value);
             Ok(json!({ "key": key, "value": value, "persisted": true, "pot_id": pot }))
         }
         ConfigCmd::Unset { key } => {
@@ -261,7 +263,10 @@ pub fn run_config(session: &Session, action: ConfigCmd) -> Result<Value, ClientE
         }
         ConfigCmd::Explain { key } => {
             let setting = find_setting(&key).ok_or_else(|| unknown(&key))?;
-            let item = store.resolve(&key, pot, None)?;
+            let mut item = store.resolve(&key, pot, None)?;
+            if let Some(value) = &mut item.value {
+                shown(&key, value);
+            }
             Ok(json!({
                 "key": key,
                 "value": item.value,
@@ -275,9 +280,9 @@ pub fn run_config(session: &Session, action: ConfigCmd) -> Result<Value, ClientE
     }
 }
 
-/// Hides a key and the password of an address, which old releases stored among
-/// the settings.
-fn shown(key: &str, value: &mut String) {
+/// Hides a key, and what can hold one in an address: the user, the query and
+/// the fragment.
+pub fn shown(key: &str, value: &mut String) {
     const SECRET: [&str; 7] = [
         "token",
         "secret",
@@ -292,14 +297,21 @@ fn shown(key: &str, value: &mut String) {
         *value = "<redacted>".into();
         return;
     }
-    let Ok(mut url) = url::Url::parse(value) else {
+    if !name.contains("url") && !value.contains("://") || !value.contains(['@', '?', '#']) {
         return;
-    };
-    if !url.username().is_empty() || url.password().is_some() {
-        let _ = url.set_username("");
-        let _ = url.set_password(None);
-        *value = url.as_str().into();
     }
+    let url = url::Url::parse(value).ok().filter(url::Url::has_host);
+    *value = match url {
+        Some(mut url) => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+            url.into()
+        }
+        // Nobody can tell which part of it is secret.
+        None => "<redacted>".into(),
+    };
 }
 
 pub async fn run_backend(session: &Session, action: BackendCmd) -> Result<Value, ClientError> {

@@ -566,3 +566,28 @@ async fn a_large_import_works_and_a_refused_size_is_certain() {
     assert_eq!((code, &refused["code"]), (1, &json!("request_too_large")));
     assert!(refused["detail"].is_null(), "{refused}");
 }
+
+/// CLI-2: people type keys into addresses, and no answer repeats one.
+#[test]
+fn no_answer_repeats_the_key_in_an_address() {
+    let mut user = User::new();
+    let secret = "https://me:hunter2@ledger.example/x?key=hunter2#hunter2";
+    user.environment = vec![("POTPIE_MANAGED_URL", secret.to_owned())];
+    let host = ["host", "set", "http://127.0.0.1:9", "--no-check"];
+    let commands: [&[&str]; 8] = [
+        &["config", "set", "ledger.url", secret],
+        &["config", "get", "ledger.url"],
+        &["config", "explain", "ledger.url"],
+        &["config", "list"],
+        &["ledger", "status"],
+        &["ledger", "use", "self-hosted", secret],
+        &["setup", "--dry-run", "--repo", secret],
+        &host,
+    ];
+    for command in commands {
+        let answer = user.ok(command).to_string();
+        assert!(!answer.contains("hunter2"), "{command:?}: {answer}");
+    }
+    let shadowed = &user.ok(&host)["shadowed_by_env"];
+    assert_eq!(shadowed, "POTPIE_MANAGED_URL");
+}
