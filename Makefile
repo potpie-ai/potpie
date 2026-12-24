@@ -20,19 +20,19 @@ help: ## Show this help
 
 ##@ Native programs
 
-UI_FRONTEND_DIR := potpie/daemon/http/ui/frontend
+UI_DIR := ui
 
-ui-build: ## Build the graph explorer (npm install + vite) into frontend/dist
-	cd $(UI_FRONTEND_DIR) && npm install && npm run build
+ui-build: ## Build the graph explorer (npm install + vite) into ui/dist
+	cd $(UI_DIR) && npm install && npm run build
 
 ui-build-ci: ## Build the graph explorer from package-lock.json
-	cd $(UI_FRONTEND_DIR) && npm ci && npm run build
+	cd $(UI_DIR) && npm ci && npm run build
 
 programs: ui-build-ci ## Build both programs in target/release, with the graph explorer beside them
 	cargo build --release --locked -p potpie-cli -p potpie-daemon \
 	  --features potpie-cli/onnx-runtime,potpie-daemon/onnx-runtime
 	rm -rf target/release/ui
-	cp -R $(UI_FRONTEND_DIR)/dist target/release/ui
+	cp -R $(UI_DIR)/dist target/release/ui
 
 ##@ Tests
 

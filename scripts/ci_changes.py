@@ -17,7 +17,7 @@ RULES = (
     (("docs/*", "assets/*", "tests/docs/*", ".github/ISSUE_TEMPLATE/*"), ()),
     ((".github/workflows/docs-*.yml", ".github/*.md"), ()),
     ((".github/workflows/ledger-image.yml", ".github/workflows/release_*.yml"), ()),
-    (("spec/*", "sdk/*", "potpie/daemon/*"), ("rust",)),
+    (("spec/*", "sdk/*", "ui/*"), ("rust",)),
     (("scripts/*.sh", "scripts/install.ps1", "scripts/test_upgrades.py"), ("rust",)),
     # The Python contract tests start the native programs.
     (("crates/*", "Cargo.toml", "Cargo.lock"), ("rust", "python")),

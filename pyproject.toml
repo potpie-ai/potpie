@@ -36,7 +36,6 @@ Issues = "https://github.com/potpie-ai/potpie/issues"
 packages = ["potpie"]
 exclude = [
     "/potpie/context-engine",
-    "/potpie/daemon",
     "/potpie/integrations",
     "/potpie/parsing",
 ]

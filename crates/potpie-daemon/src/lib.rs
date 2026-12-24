@@ -58,7 +58,7 @@ pub struct DaemonConfig {
     pub tcp_addr: Option<SocketAddr>,
     /// Loopback bind address for `/ui` (default `127.0.0.1:0` for ephemeral port).
     pub ui_addr: SocketAddr,
-    /// Optional built Vite SPA directory (`potpie/daemon/http/ui/frontend/dist`).
+    /// Optional built Vite SPA directory (`ui/dist`).
     pub ui_dist_dir: Option<PathBuf>,
     pub durability: DurabilityMode,
     /// The ledger stream to follow, if there is one.

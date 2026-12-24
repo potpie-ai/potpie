@@ -21,13 +21,13 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: potpie/daemon/http/ui/frontend/package-lock.json
+          cache-dependency-path: ui/package-lock.json
       - run: make ui-build-ci
-      - run: npm --prefix potpie/daemon/http/ui/frontend test
+      - run: npm --prefix ui test
       - uses: actions/upload-artifact@v4
         with:
           name: native-ui
-          path: potpie/daemon/http/ui/frontend/dist
+          path: ui/dist
           if-no-files-found: error
 
   programs:

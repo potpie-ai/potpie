@@ -31,7 +31,7 @@ def _run(*paths: str, full: bool = False) -> set[str]:
         ([".github/CONTRIBUTING.md", ".github/workflows/release_sdk.yml"], set()),
         (["spec/rust-port/tla/x.tla"], {"rust"}),
         (["sdk/python/src/potpie_sdk/_client.py"], {"rust"}),
-        (["potpie/daemon/http/ui/frontend/src/App.tsx"], {"rust"}),
+        (["ui/src/App.tsx"], {"rust"}),
         (["crates/potpie-core/src/lib.rs"], {"rust", "python"}),
         (["tests/contracts/x.json"], {"rust", "python"}),
         (["potpie/runtime/hosting.py", "docs/reference/cli.md"], {"python"}),
