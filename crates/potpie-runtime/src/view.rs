@@ -1018,4 +1018,85 @@ mod tests {
         assert_eq!(partial.effective_request["executed"], false);
         assert_eq!(partial.fallback_context["ok"], true);
     }
+
+    /// SCP-1 to SCP-7, on claims as the engine stores them.
+    #[test]
+    fn a_scope_finds_what_holds_there_and_nothing_else() {
+        let runtime = services();
+        let pot = "pot".into();
+        let record = |request: Value| {
+            let request = serde_json::from_value(request).unwrap();
+            let answer = runtime.execute(&pot, Payload::Record(request), "test");
+            assert!(answer.is_ok(), "{answer:?}");
+        };
+        for (summary, scope) in [
+            ("everywhere", json!({})),
+            ("web rule", json!({ "repo": "github.com/acme/web" })),
+            (
+                "web python",
+                json!({ "repo": "github.com/acme/web", "language": "python" }),
+            ),
+            (
+                "web file",
+                json!({ "repo": "github.com/acme/web", "file_path": "src/a.py" }),
+            ),
+            ("api rule", json!({ "repo": "github.com/acme/api" })),
+            ("project rule", json!({ "project": "core" })),
+        ] {
+            record(json!({
+                "record_type": "preference",
+                "summary": summary,
+                "details": { "policy_kind": "style", "prescription": summary },
+                "scope": scope,
+            }));
+        }
+        let rules = |scope: Value| {
+            let request = json!({ "view": "decisions.preferences_for_scope", "scope": scope });
+            let result = read(&runtime, request);
+            assert!(result.ok && result.warnings.is_empty(), "{result:?}");
+            // The view also shows the place at the other end of each rule.
+            let items = result.items.iter().filter(|item| {
+                let key = item["entity_key"].as_str().unwrap();
+                key.starts_with("preference:")
+            });
+            let found = items.map(|item| item["summary"].as_str());
+            found
+                .map(|one| one.unwrap().to_owned())
+                .collect::<BTreeSet<_>>()
+        };
+        let expect = |names: &[&str]| names.iter().map(|&one| one.to_owned()).collect();
+        assert_eq!(
+            rules(json!({ "repo": "acme/web" })),
+            expect(&["everywhere", "web rule", "web python", "web file"])
+        );
+        assert_eq!(
+            rules(json!({ "repo": "acme/web", "path": "src/b.py", "language": "rust" })),
+            expect(&["everywhere", "web rule"])
+        );
+        assert_eq!(
+            rules(json!({ "project": "core" })),
+            expect(&["everywhere", "project rule"])
+        );
+
+        for (subject, predicate, object) in [
+            ("bug_pattern:slow", "REPRODUCES", "service:a"),
+            ("fix:pool", "RESOLVED", "bug_pattern:slow"),
+            ("activity:check", "VERIFIED", "fix:pool"),
+            ("bug_pattern:other", "REPRODUCES", "service:b"),
+            ("fix:other", "RESOLVED", "bug_pattern:other"),
+        ] {
+            let claim = json!({ "subject": subject, "predicate": predicate, "object": object,
+                "summary": format!("{subject} {object}") });
+            runtime
+                .dispatch(&pot, Operation::Mutate, &claim, "test")
+                .unwrap();
+        }
+        let bugs = json!({ "view": "debugging.prior_occurrences", "scope": { "service": "a" } });
+        let found = read(&runtime, bugs);
+        let found = keys(&found);
+        for key in ["bug_pattern:slow", "fix:pool", "activity:check"] {
+            assert!(found.contains(key), "{key} is not in {found:?}");
+        }
+        assert!(!found.contains("bug_pattern:other") && !found.contains("fix:other"));
+    }
 }

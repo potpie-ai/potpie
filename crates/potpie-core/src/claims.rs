@@ -620,11 +620,16 @@ pub fn apply_claim_to_rows(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    fn sample_row(record_id: &str, object_key: &str, start: i64, end: Option<i64>) -> ClaimRow {
+    pub(crate) fn sample_row(
+        record_id: &str,
+        object_key: &str,
+        start: i64,
+        end: Option<i64>,
+    ) -> ClaimRow {
         let mut props = BTreeMap::new();
         props.insert(
             "source_identity_stable".to_string(),

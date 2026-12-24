@@ -35,6 +35,20 @@ impl RepositoryIdentity {
             key == self.key || (!reference.contains("://") && Some(&key) == self.older_key.as_ref())
         })
     }
+
+    /// Whether a scope that names one can mean the other: they are equal, or
+    /// one is `owner/name` and the other adds only a host (SCP-5).
+    pub fn agrees(&self, other: &Self) -> bool {
+        let adds_host = |long: &str, short: &str| {
+            let host = long
+                .strip_suffix(short)
+                .and_then(|one| one.strip_suffix('/'));
+            short.contains('/') && host.is_some_and(|host| !host.contains('/'))
+        };
+        self.key == other.key
+            || adds_host(&self.key, &other.key)
+            || adds_host(&other.key, &self.key)
+    }
 }
 
 fn normalize(text: &str, keep_default_port: bool) -> Option<String> {

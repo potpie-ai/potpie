@@ -20,6 +20,7 @@ pub mod ranking;
 pub mod record;
 pub mod redaction;
 pub mod repository;
+pub mod scope;
 pub mod search;
 pub mod snapshot;
 pub mod workbench;

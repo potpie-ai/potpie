@@ -4,7 +4,8 @@
 //! in `spec/rust-port/core-invariants.md`. The answer has the shape that
 //! `ReadOrchestrator` gives it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use potpie_core::claims::{ClaimRow, UtcMicros};
 use potpie_core::include::{confidence, coverage, Include, Intent, Reads};
@@ -14,6 +15,7 @@ use potpie_core::ranking::{
     DEFAULT_HALF_LIFE_SECS,
 };
 use potpie_core::redaction::redact;
+use potpie_core::scope::CodeScope;
 use potpie_protocol::requests::{ReadRequest, ResolveRequest, SearchRequest};
 use potpie_protocol::results::{AgentEnvelope, CoverageReport, EvidenceItem, UnsupportedInclude};
 use potpie_protocol::{BoundaryError, JsonMap, Timestamp};
@@ -201,27 +203,49 @@ impl Question {
     /// scope.
     fn select<'a>(&self, family: Include, claims: &'a [ClaimRow]) -> Vec<(&'a ClaimRow, Fit)> {
         let read = claims.iter().filter(|claim| self.reads(family, claim));
-        let anchors = anchors(&self.scope, family);
-        if family == Include::RawGraph {
-            return read.map(|claim| (claim, Some(0.5))).collect();
-        }
-        if anchors.is_empty() {
-            return read.map(|claim| (claim, None)).collect();
-        }
-        let touches = |claim: &ClaimRow| {
-            anchors.contains(&claim.subject_key) || anchors.contains(&claim.object_key)
+        let mut found: Vec<_> = match family {
+            Include::RawGraph => read.map(|claim| (claim, Some(0.5))).collect(),
+            Include::InfraTopology => {
+                let anchors = anchors(&self.scope, family);
+                if anchors.is_empty() {
+                    read.map(|claim| (claim, None)).collect()
+                } else {
+                    let fit = |claim| if touches(claim, &anchors) { 1.0 } else { 0.5 };
+                    let reached = self.walk(&anchors, read.collect()).into_iter();
+                    reached.map(|claim| (claim, Some(fit(claim)))).collect()
+                }
+            }
+            _ => self.fitting(family, read.collect()),
         };
-        if family == Include::InfraTopology {
-            let reached = self.walk(&anchors, read.collect());
-            let fit = |claim| if touches(claim) { 1.0 } else { 0.5 };
-            return reached
-                .into_iter()
-                .map(|claim| (claim, Some(fit(claim))))
-                .collect();
+        // A claim without the citation can still lead to one that has it.
+        found.retain(|(claim, _)| self.is_cited(claim));
+        found
+    }
+
+    /// The claims that hold where the scope asks (SCP-1 to SCP-7).
+    fn fitting<'a>(&self, family: Include, claims: Vec<&'a ClaimRow>) -> Vec<(&'a ClaimRow, Fit)> {
+        let asked = code_scope(&self.scope, family);
+        let mut anchors = anchors(&self.scope, family);
+        if anchors.is_empty() && !asked.names_place() && takes_any_anchor(family) {
+            let anchor = names(&self.scope, "anchor_entity_key").next();
+            anchors.extend(anchor.map(str::to_owned));
         }
-        read.filter(|claim| touches(claim))
-            .map(|claim| (claim, Some(1.0)))
-            .collect()
+        if anchors.is_empty() && asked.is_empty() {
+            return claims.into_iter().map(|claim| (claim, None)).collect();
+        }
+        let fit = |claim: &ClaimRow| {
+            if touches(claim, &anchors) {
+                return Some(1.0);
+            }
+            let by_scope = anchors.is_empty() || asked.names_place();
+            by_scope.then(|| asked.fit(claim)).flatten()
+        };
+        let mut fits: Vec<Fit> = claims.iter().map(|claim| fit(claim)).collect();
+        if family == Include::PriorBugs {
+            follow(&claims, &mut fits);
+        }
+        let found = claims.into_iter().zip(fits);
+        found.filter(|(_, fit)| fit.is_some()).collect()
     }
 
     fn reads(&self, family: Include, claim: &ClaimRow) -> bool {
@@ -240,30 +264,28 @@ impl Question {
                 && self
                     .until
                     .is_none_or(|until| start.is_some_and(|at| at <= until)));
-        let cited = self.source_refs.is_empty()
-            || self.source_refs.iter().any(|one| {
-                claim.source_refs.contains(one) || claim.source_ref.as_ref() == Some(one)
-            });
         of_family
             && in_window
-            && cited
             && self.in_environment(family, claim)
             && (!about_documents || matches!(family, Include::Docs | Include::RawGraph))
     }
 
-    /// Topology belongs to an environment. A rule without one holds in all.
+    fn is_cited(&self, claim: &ClaimRow) -> bool {
+        self.source_refs.is_empty()
+            || self.source_refs.iter().any(|one| {
+                claim.source_refs.contains(one) || claim.source_ref.as_ref() == Some(one)
+            })
+    }
+
+    /// Topology belongs to an environment.
     fn in_environment(&self, family: Include, claim: &ClaimRow) -> bool {
-        let Some(wanted) = names(&self.scope, "environment").next() else {
+        let wanted = names(&self.scope, "environment").next();
+        let Some(wanted) = wanted.filter(|_| family == Include::InfraTopology) else {
             return true;
         };
-        let environment = claim.environment.as_deref().map(str::trim);
-        let same = |name: &str| name.to_lowercase() == wanted.to_lowercase();
-        match (family, environment.filter(|name| !name.is_empty())) {
-            (Include::InfraTopology | Include::CodingPreferences, Some(name)) => same(name),
-            (Include::InfraTopology, None) => {
-                flag(self.scope.get("include_unqualified_environment"))
-            }
-            _ => true,
+        match claim.environment.as_deref().map(str::trim) {
+            None | Some("") => flag(self.scope.get("include_unqualified_environment")),
+            Some(name) => name.to_lowercase() == wanted.to_lowercase(),
         }
     }
 
@@ -300,6 +322,35 @@ impl Question {
 
 /// How well a claim fits the scope, if there is one.
 type Fit = Option<f64>;
+
+fn touches(claim: &ClaimRow, anchors: &[String]) -> bool {
+    anchors.contains(&claim.subject_key) || anchors.contains(&claim.object_key)
+}
+
+/// Adds the claims about the subject of a claim that fits, such as the fix of
+/// a bug and then the check of that fix (SCP-7).
+fn follow(claims: &[&ClaimRow], fits: &mut [Fit]) {
+    let mut about: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (at, claim) in claims.iter().enumerate() {
+        about.entry(&claim.object_key).or_default().push(at);
+    }
+    let mut fitting: Vec<_> = (0..claims.len()).filter(|&at| fits[at].is_some()).collect();
+    // Best first, so that a claim takes the best fit that leads to it.
+    fitting.sort_by(|&a, &b| fits[b].partial_cmp(&fits[a]).unwrap_or(Ordering::Equal));
+    let mut next = VecDeque::from(fitting);
+    while let Some(at) = next.pop_front() {
+        for &other in about
+            .get(claims[at].subject_key.as_str())
+            .into_iter()
+            .flatten()
+        {
+            if fits[other].is_none() {
+                fits[other] = fits[at];
+                next.push_back(other);
+            }
+        }
+    }
+}
 
 /// One evidence item before it competes with those of other families.
 struct Found {
@@ -609,13 +660,13 @@ fn freshness(name: &str) -> FreshnessPreference {
     }
 }
 
-/// The kinds of entity in a scope that choose what `family` reads about.
+/// The kinds of entity in a scope that choose what `family` reads about, next
+/// to the code that `CodeScope` matches.
 fn anchor_kinds(family: Include) -> &'static [&'static str] {
     match family {
-        Include::Decisions => &["service", "repo", "environment", "datastore", "cluster"],
-        Include::InfraTopology | Include::PriorBugs => &["service"],
-        Include::Code | Include::RawGraph | Include::Resources => &[],
-        _ => &["service", "repo"],
+        Include::Decisions => &["environment", "datastore", "cluster"],
+        Include::InfraTopology => &["service"],
+        _ => &[],
     }
 }
 
@@ -625,19 +676,42 @@ fn takes_any_anchor(family: Include) -> bool {
     matches!(family, Decisions | Docs | Features | InfraTopology | Owners)
 }
 
+/// Whether `family` matches this kind of code scope against its claims.
+fn matches_code(family: Include, kind: &str) -> bool {
+    use Include::*;
+    let only_rules = matches!(kind, "audience" | "environment");
+    match family {
+        Code | InfraTopology | RawGraph | Resources => false,
+        CodingPreferences => CodeScope::takes(kind),
+        _ => CodeScope::takes(kind) && !only_rules,
+    }
+}
+
 /// Whether `family` looks at this key of a scope.
 pub(crate) fn applies(family: Include, key: &str) -> bool {
-    let kind = |kind: &&str| key == *kind || key.strip_suffix('s') == Some(kind);
-    anchor_kinds(family).iter().any(kind)
+    let kind = key.strip_suffix('s').unwrap_or(key);
+    anchor_kinds(family).contains(&kind)
+        || matches_code(family, kind)
         || match key {
             "anchor_entity_key" => takes_any_anchor(family),
-            "environment" => {
-                matches!(family, Include::CodingPreferences | Include::InfraTopology)
-            }
-            "include_unqualified_environment" => family == Include::InfraTopology,
+            "environment" | "include_unqualified_environment" => family == Include::InfraTopology,
             "doc" => family == Include::Resources,
             _ => false,
         }
+}
+
+/// The code that a scope asks about.
+fn code_scope(scope: &JsonMap, family: Include) -> CodeScope {
+    let mut asked = CodeScope::default();
+    for key in scope.keys() {
+        let kind = key.strip_suffix('s').unwrap_or(key);
+        if matches_code(family, kind) && (key == kind || !scope.contains_key(kind)) {
+            for name in names(scope, kind) {
+                asked.add(kind, name);
+            }
+        }
+    }
+    asked
 }
 
 /// The entities that a scope names, as keys.
@@ -651,7 +725,7 @@ fn anchors(scope: &JsonMap, family: Include) -> Vec<String> {
             });
         }
     }
-    if keys.is_empty() && takes_any_anchor(family) {
+    if keys.is_empty() && family == Include::InfraTopology {
         keys.extend(names(scope, "anchor_entity_key").next().map(str::to_owned));
     }
     keys

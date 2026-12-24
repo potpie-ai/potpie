@@ -85,7 +85,6 @@ Everything else is Rust's own design: how a reader finds, ranks, groups and limi
 
 These parts are still missing, whatever the design:
 
-- **Views and scopes.** With `--scope repo:...`, a read misses the rules that hold everywhere or for one file. With `--scope service:...`, it finds a bug but not its fix. It does not narrow by a path, a project, a language, a framework or an audience, and says so in `warnings`. Checkpoint 5 closes this.
 - **Exact identifiers.** `resolve` and `read` rank `PR #12` like other text. Checkpoint 5 closes this.
 - **Size of an answer.** An answer has no limit in bytes. Checkpoint 5 adds one.
 - **Code.** The `code` family is empty and says `match_mode: disabled`.

@@ -194,3 +194,19 @@ A claim whose source changed is marked in every view.
 - **HST-2 (Every Filter Counts):** An entry passes every filter of the request. A plan is about the claims that its commit made. It is in the window if it was created or committed in it, and a claim if it started in it.
 - **HST-3 (Known Plans Only):** A filter for a claim, an entity or a subgraph cannot see into a plan that was not committed, because the plan does not record what it would write. The answer then says how many such plans it left out. Checkpoint 3 stores the operations of a plan and removes this rule.
 - **HST-4 (Resume):** With `until` and `until_plan_id` from the last plan of a page, the next page starts at the plan after it. No plan repeats or is lost, even if several have the same time.
+
+## 17. Matching a Scope (`potpie_core::scope`)
+
+A request can name a repository, a service, a project, a path, a language, a framework, an audience and an environment. A claim says where it holds through its two ends and its `code_scope`. `search`, `resolve` and `read` match the two in the same way.
+
+- **SCP-1 (No Contradiction):** A claim is left out if the request and the claim both name a value of one kind and no two of those values agree. A claim that says nothing about a kind is never left out for it.
+- **SCP-2 (Shared Place):** If the request names a repository, a service, a project or a path, a claim must share at least one of them. A rule (`POLICY_APPLIES_TO`) is the exception: it also holds if it names no place, or if only one of the two names a repository, a service or a project.
+- **SCP-3 (Rules for Everything):** A rule on `scope:any` names no place. Neither does a rule on the pot itself, which is where `record` puts a preference without a repository, a service or a project. A rule on something else that is no code place, such as a data store, is left out when the request names a repository, a service or a project.
+- **SCP-4 (Paths by Containment):** Two paths agree if one holds the other, by whole segments and in any case. A pattern counts as the folder before its first wildcard. An explicit `file_path` wins over the path in the key of a code asset, which can be relative to a package.
+- **SCP-5 (Repository Spellings):** Two spellings of one remote agree. `owner/name` agrees with the same repository on any host.
+- **SCP-6 (Fit):** The fit is between 0.5 and 1. It grows with the share of the named kinds on which both agree. An audience and an environment only filter, and an audience of `global` agrees with every audience.
+- **SCP-7 (A Bug and Its Fixes):** If a claim about a bug fits, so do the fixes of that bug and the checks of those fixes, with the fit of the bug.
+
+A stored claim keeps the project only in the key of its end. So a rule that was recorded with a repository and a project holds for the whole repository.
+
+Kani proves SCP-1, SCP-2 and the bounds of SCP-6 for every combination of kinds.
