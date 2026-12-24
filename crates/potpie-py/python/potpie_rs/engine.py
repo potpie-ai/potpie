@@ -230,14 +230,33 @@ class ContextEngine:
             {"include_invalidated": include_invalidated, "limit": limit},
         )
 
-    def mutate(self, payload: Mapping[str, Any]) -> Outcome[dict[str, Any]]:
-        return self.call("mutate", payload)
+    def mutate(self, mutation: Mapping[str, Any]) -> Outcome[dict[str, Any]]:
+        """Plan and commit a mutation in one call."""
+        return self.call("mutate", {"mutation": dict(mutation)})
 
-    def propose(self, payload: Mapping[str, Any]) -> Outcome[dict[str, Any]]:
-        return self.call("propose", payload)
+    def propose(
+        self,
+        mutation: Mapping[str, Any],
+        *,
+        ttl_seconds: int | None = None,
+        approved_by: str | None = None,
+    ) -> Outcome[dict[str, Any]]:
+        """Check a mutation and store its plan."""
+        return self.call(
+            "propose",
+            {
+                "mutation": dict(mutation),
+                "ttl_seconds": ttl_seconds,
+                "approved_by": approved_by,
+            },
+        )
 
-    def commit(self, plan_id: str) -> Outcome[dict[str, Any]]:
-        return self.call("commit", {"plan_id": plan_id})
+    def commit(self, plan_id: str, **options: Any) -> Outcome[dict[str, Any]]:
+        """Write a stored plan. ``options`` are the request's other fields."""
+        return self.call("commit", {"plan_id": plan_id, **options})
+
+    def commit_status(self, plan_id: str) -> Outcome[dict[str, Any]]:
+        return self.call("commit_status", {"plan_id": plan_id})
 
     def commits(self, *, limit: int = 50) -> Outcome[dict[str, Any]]:
         return self.call("commits", {"limit": limit})

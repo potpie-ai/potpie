@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod checks;
 pub mod claims;
 pub mod fts;
 pub mod identity;

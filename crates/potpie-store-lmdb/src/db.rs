@@ -94,6 +94,8 @@ pub struct PotDb {
     pub commit_deltas: Database<U64<BE>, Bytes>,
     pub previews: Database<Str, Bytes>,
     pub plans: Database<Str, Bytes>,
+    /// The frozen change of each plan. It is written once.
+    pub plan_changes: Database<Str, Bytes>,
     pub plan_reservations: Database<Str, Str>,
     /// Co-located Graph V2 staging inbox items (`item_id -> JSON`).
     pub inbox: Database<Str, Bytes>,
@@ -173,6 +175,9 @@ impl PotDb {
         let plans = env
             .create_database(&mut wtxn, Some("plans"))
             .map_err(map_heed_err)?;
+        let plan_changes = env
+            .create_database(&mut wtxn, Some("plan_changes"))
+            .map_err(map_heed_err)?;
         let plan_reservations = env
             .create_database(&mut wtxn, Some("plan_reservations"))
             .map_err(map_heed_err)?;
@@ -199,6 +204,7 @@ impl PotDb {
             commit_deltas,
             previews,
             plans,
+            plan_changes,
             plan_reservations,
             inbox,
             bitmap_cache: RwLock::new(HotBitmapCache::default()),

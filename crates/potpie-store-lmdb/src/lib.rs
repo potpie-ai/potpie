@@ -21,6 +21,7 @@ use heed::{RoTxn, RwTxn};
 use potpie_core::claims::{ClaimRow, UtcMicros};
 use potpie_core::inspection::{Overview, Walk, MAX_NODES};
 use potpie_core::journal::{AccessLevel, CommitReceipt, ResourceGuard, RestoreMode, RestorePlan};
+use potpie_core::mutations::MutationBatch;
 use potpie_core::ontology::EntityLabel;
 use potpie_core::snapshot::{
     normalize_snapshot_v2, validate_snapshot_merge, SnapshotClaim, SnapshotEntity, SnapshotV2,
@@ -33,8 +34,8 @@ use potpie_store_api::{
     GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot, InboxChange,
     InboxFilter, InboxItem, InboxRefusal, InboxStore, LocalStoreOptions, MutationExecutionLookup,
     MutationId, MutationReceipt, MutationResult, PlanId, PlanRecord, PlanStore, PotId,
-    PreparedMutation, ProvenanceContext, ReserveOutcome, Revision, StoreError,
-    StoredRollbackPreview, WriteDisposition,
+    PreparedMutation, ProvenanceContext, Revision, StoreError, StoredRollbackPreview,
+    WriteDisposition,
 };
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -1338,39 +1339,118 @@ impl GraphJournal for LmdbStore {
 // PlanStore (Per-pot co-located, IdempotencyKeyV2.tla atomic reservation)
 // ---------------------------------------------------------------------------
 
+fn decode_plan(bytes: &[u8]) -> Result<PlanRecord, StoreError> {
+    serde_json::from_slice(bytes).map_err(|e| StoreError::Internal(format!("corrupt plan: {e}")))
+}
+
 impl PlanStore for LmdbStore {
     fn get(&self, pot_id: &PotId, plan_id: &PlanId) -> Result<Option<PlanRecord>, StoreError> {
         let db = self.pool.get_or_open(pot_id)?;
-        db.read_txn(|rtxn| match lookup(&db.plans, rtxn, plan_id.as_str())? {
-            Some(bytes) => serde_json::from_slice(bytes)
-                .map(Some)
-                .map_err(|e| StoreError::Internal(format!("corrupt plan: {e}"))),
-            None => Ok(None),
+        db.read_txn(|rtxn| {
+            let found = lookup(&db.plans, rtxn, plan_id.as_str())?;
+            found.map(decode_plan).transpose()
         })
     }
 
     fn list(&self, pot_id: &PotId) -> Result<Vec<PlanRecord>, StoreError> {
         let db = self.pool.get_or_open(pot_id)?;
         db.read_txn(|rtxn| {
-            let mut out = Vec::new();
-            for item in db.plans.iter(rtxn).map_err(map_heed_err)? {
-                let (_, bytes) = item.map_err(map_heed_err)?;
-                let rec: PlanRecord = serde_json::from_slice(bytes)
-                    .map_err(|e| StoreError::Internal(format!("corrupt plan: {e}")))?;
-                out.push(rec);
-            }
-            Ok(out)
+            let plans = db.plans.iter(rtxn).map_err(map_heed_err)?;
+            plans
+                .map(|item| decode_plan(item.map_err(map_heed_err)?.1))
+                .collect()
         })
     }
 
-    fn save(&self, record: &PlanRecord) -> Result<(), StoreError> {
-        let db = self.pool.get_or_open(&record.pot_id)?;
+    fn change(
+        &self,
+        pot_id: &PotId,
+        plan_id: &PlanId,
+    ) -> Result<Option<MutationBatch>, StoreError> {
+        let db = self.pool.get_or_open(pot_id)?;
+        db.read_txn(|rtxn| {
+            let found = lookup(&db.plan_changes, rtxn, plan_id.as_str())?;
+            let read = |bytes| {
+                serde_json::from_slice(bytes)
+                    .map_err(|e| StoreError::Internal(format!("corrupt plan: {e}")))
+            };
+            found.map(read).transpose()
+        })
+    }
+
+    fn add(
+        &self,
+        plan: &PlanRecord,
+        change: &MutationBatch,
+    ) -> Result<Option<PlanRecord>, StoreError> {
+        let db = self.pool.get_or_open(&plan.pot_id)?;
+        let id = plan.plan_id.as_str();
         db.write_txn(|wtxn| {
-            let bytes = serde_json::to_vec(record)
-                .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
+            if let Some(key) = plan.idempotency_key.as_deref() {
+                if !is_key(key) {
+                    let message = "an idempotency key has 1 to 511 bytes".to_owned();
+                    return Err(TxnErr::Store(StoreError::Validation(message)));
+                }
+                let owner = match db
+                    .plan_reservations
+                    .get(wtxn, key)
+                    .map_err(TxnErr::from_heed)?
+                {
+                    Some(owner) => db.plans.get(wtxn, owner).map_err(TxnErr::from_heed)?,
+                    None => None,
+                };
+                let owner = owner.map(decode_plan).transpose().map_err(TxnErr::Store)?;
+                if let Some(mut owner) = owner {
+                    if owner.request_fingerprint != plan.request_fingerprint {
+                        return Err(TxnErr::Store(StoreError::IdempotencyConflict {
+                            key: key.to_owned(),
+                        }));
+                    }
+                    if !owner.status.has_failed() {
+                        return Ok(Some(owner));
+                    }
+                    owner.reserves_idempotency = false;
+                    db.plans
+                        .put(
+                            wtxn,
+                            owner.plan_id.as_str(),
+                            &encode(&owner).map_err(TxnErr::Store)?,
+                        )
+                        .map_err(TxnErr::from_heed)?;
+                }
+                db.plan_reservations
+                    .put(wtxn, key, id)
+                    .map_err(TxnErr::from_heed)?;
+            }
             db.plans
-                .put(wtxn, record.plan_id.as_str(), &bytes)
-                .map_err(TxnErr::from_heed)
+                .put(wtxn, id, &encode(plan).map_err(TxnErr::Store)?)
+                .map_err(TxnErr::from_heed)?;
+            db.plan_changes
+                .put(wtxn, id, &encode(change).map_err(TxnErr::Store)?)
+                .map_err(TxnErr::from_heed)?;
+            Ok(None)
+        })
+    }
+
+    fn owner_of(
+        &self,
+        pot_id: &PotId,
+        idempotency_key: &str,
+    ) -> Result<Option<PlanRecord>, StoreError> {
+        let db = self.pool.get_or_open(pot_id)?;
+        if !is_key(idempotency_key) {
+            return Ok(None);
+        }
+        db.read_txn(|rtxn| {
+            let owner = db
+                .plan_reservations
+                .get(rtxn, idempotency_key)
+                .map_err(map_heed_err)?;
+            let Some(owner) = owner else {
+                return Ok(None);
+            };
+            let plan = db.plans.get(rtxn, owner).map_err(map_heed_err)?;
+            plan.map(decode_plan).transpose()
         })
     }
 
@@ -1380,108 +1460,17 @@ impl PlanStore for LmdbStore {
         replacement: &PlanRecord,
     ) -> Result<bool, StoreError> {
         let db = self.pool.get_or_open(&expected.pot_id)?;
+        let id = expected.plan_id.as_str();
         db.write_txn(|wtxn| {
-            let Some(bytes) = db
-                .plans
-                .get(wtxn, expected.plan_id.as_str())
-                .map_err(TxnErr::from_heed)?
-            else {
-                return Ok(false);
-            };
-            let current: PlanRecord = serde_json::from_slice(bytes)
-                .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
-            if &current != expected {
+            let found = db.plans.get(wtxn, id).map_err(TxnErr::from_heed)?;
+            let current = found.map(decode_plan).transpose().map_err(TxnErr::Store)?;
+            if current.as_ref() != Some(expected) {
                 return Ok(false);
             }
-            let next_bytes = serde_json::to_vec(replacement)
-                .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
             db.plans
-                .put(wtxn, replacement.plan_id.as_str(), &next_bytes)
+                .put(wtxn, id, &encode(replacement).map_err(TxnErr::Store)?)
                 .map_err(TxnErr::from_heed)?;
             Ok(true)
-        })
-    }
-
-    fn get_reservation(
-        &self,
-        pot_id: &PotId,
-        idempotency_key: &str,
-    ) -> Result<Option<PlanRecord>, StoreError> {
-        let db = self.pool.get_or_open(pot_id)?;
-        db.read_txn(|rtxn| {
-            let Some(owner_plan_id) = db
-                .plan_reservations
-                .get(rtxn, idempotency_key)
-                .map_err(map_heed_err)?
-            else {
-                return Ok(None);
-            };
-            let Some(bytes) = db.plans.get(rtxn, owner_plan_id).map_err(map_heed_err)? else {
-                return Ok(None);
-            };
-            let rec: PlanRecord = serde_json::from_slice(bytes)
-                .map_err(|e| StoreError::Internal(format!("corrupt plan: {e}")))?;
-            Ok(Some(rec))
-        })
-    }
-
-    fn reserve_idempotency(
-        &self,
-        record: &PlanRecord,
-        idempotency_key: &str,
-        request_fingerprint: &Fingerprint,
-        retire_failed_owner: bool,
-    ) -> Result<ReserveOutcome, StoreError> {
-        let db = self.pool.get_or_open(&record.pot_id)?;
-        db.write_txn(|wtxn| {
-            if let Some(owner_plan_id) = db
-                .plan_reservations
-                .get(wtxn, idempotency_key)
-                .map_err(TxnErr::from_heed)?
-                .map(str::to_string)
-            {
-                if let Some(bytes) = db
-                    .plans
-                    .get(wtxn, &owner_plan_id)
-                    .map_err(TxnErr::from_heed)?
-                {
-                    let owner: PlanRecord = serde_json::from_slice(bytes)
-                        .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
-                    if owner.request_fingerprint != *request_fingerprint {
-                        return Err(TxnErr::Store(StoreError::IdempotencyConflict {
-                            key: idempotency_key.to_string(),
-                        }));
-                    }
-                    if retire_failed_owner
-                        && owner.status.is_retirable_failure()
-                        && owner.committed_revision.is_none()
-                    {
-                        let mut demoted = owner;
-                        demoted.reserves_idempotency = false;
-                        let demoted_bytes = serde_json::to_vec(&demoted)
-                            .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
-                        db.plans
-                            .put(wtxn, &owner_plan_id, &demoted_bytes)
-                            .map_err(TxnErr::from_heed)?;
-                    } else {
-                        return Ok(ReserveOutcome::ExistingOwner(owner));
-                    }
-                }
-            }
-
-            let mut new_owner = record.clone();
-            new_owner.idempotency_key = Some(idempotency_key.to_string());
-            new_owner.request_fingerprint = request_fingerprint.clone();
-            new_owner.reserves_idempotency = true;
-            let bytes = serde_json::to_vec(&new_owner)
-                .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
-            db.plans
-                .put(wtxn, new_owner.plan_id.as_str(), &bytes)
-                .map_err(TxnErr::from_heed)?;
-            db.plan_reservations
-                .put(wtxn, idempotency_key, new_owner.plan_id.as_str())
-                .map_err(TxnErr::from_heed)?;
-            Ok(ReserveOutcome::Reserved(new_owner))
         })
     }
 }
@@ -1598,9 +1587,9 @@ mod tests {
     }
 
     #[test]
-    fn lmdb_passes_plan_store_idempotency_v2_conformance() {
+    fn lmdb_passes_plan_store_conformance() {
         let (_dir, store) = temp_store();
-        conformance::verify_plan_store_idempotency_v2(&store);
+        conformance::verify_plan_store_contract(&store);
     }
 
     #[test]

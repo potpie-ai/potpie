@@ -399,22 +399,32 @@ enum GraphCmd {
         #[arg(long, default_value_t = 50)]
         limit: i64,
     },
+    /// Check a mutation and store its plan. Nothing is written yet.
     Propose {
+        /// The mutation as JSON. Without it, the command reads stdin.
         #[arg(long)]
-        subject: Option<String>,
+        file: Option<PathBuf>,
+        /// How long the plan stays valid, such as `30m`, `1h` or `2d`.
+        #[arg(long, default_value = "1h", value_parser = parse_duration)]
+        ttl: i64,
+        /// Approve operations of medium or high risk in advance.
         #[arg(long)]
-        predicate: Option<String>,
-        #[arg(long)]
-        object: Option<String>,
-        #[arg(long)]
-        summary: Option<String>,
-        #[arg(long)]
-        idempotency_key: Option<String>,
-        #[arg(long)]
-        file: Option<String>,
+        approved_by: Option<String>,
     },
+    /// Write a stored plan.
     Commit {
         plan_id: String,
+        /// Who approves operations of medium or high risk.
+        #[arg(long)]
+        approved_by: Option<String>,
+        /// Read the written claims back.
+        #[arg(long)]
+        verify: bool,
+        /// Finish a plan that another caller started. This is the default.
+        #[arg(long, overrides_with = "no_recover_stale")]
+        recover_stale: bool,
+        #[arg(long)]
+        no_recover_stale: bool,
     },
     /// What changed in the pot, newest first.
     History {
@@ -881,33 +891,31 @@ async fn run_graph(
                 .await
         }
         GraphCmd::Propose {
-            subject,
-            predicate,
-            object,
-            summary,
-            idempotency_key,
             file,
+            ttl,
+            approved_by,
         } => {
-            let payload = build_mutation_payload(
-                file.as_deref(),
-                subject,
-                predicate,
-                object,
-                summary,
-                None,
-                None,
-                idempotency_key,
-            )?;
+            let payload = serde_json::json!({
+                "mutation": read_json(file.as_deref())?,
+                "ttl_seconds": ttl,
+                "approved_by": approved_by,
+            });
             client.call(Operation::Propose, pot_ref, payload).await
         }
-        GraphCmd::Commit { plan_id } => {
-            client
-                .call(
-                    Operation::Commit,
-                    pot_ref,
-                    serde_json::json!({ "plan_id": plan_id }),
-                )
-                .await
+        GraphCmd::Commit {
+            plan_id,
+            approved_by,
+            verify,
+            recover_stale: _,
+            no_recover_stale,
+        } => {
+            let payload = serde_json::json!({
+                "plan_id": plan_id,
+                "approved_by": approved_by,
+                "verify": verify,
+                "recover_stale": !no_recover_stale,
+            });
+            client.call(Operation::Commit, pot_ref, payload).await
         }
         GraphCmd::History {
             entity,
@@ -1312,59 +1320,29 @@ fn read_text_or_stdin(path: &str) -> Result<String, ClientError> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_mutation_payload(
-    file: Option<&str>,
-    subject: Option<String>,
-    predicate: Option<String>,
-    object: Option<String>,
-    summary: Option<String>,
-    truth: Option<String>,
-    environment: Option<String>,
-    idempotency_key: Option<String>,
-) -> Result<serde_json::Value, ClientError> {
-    if let Some(path) = file {
-        let raw = if path == "-" {
-            let mut buf = String::new();
-            std::io::stdin()
-                .read_to_string(&mut buf)
-                .map_err(|e| ClientError::validation("io_error", e.to_string()))?;
-            buf
-        } else {
-            std::fs::read_to_string(path)
-                .map_err(|e| ClientError::validation("io_error", e.to_string()))?
-        };
-        let mut val: serde_json::Value = serde_json::from_str(&raw)
-            .map_err(|e| ClientError::validation("invalid_json", e.to_string()))?;
-        if let Some(k) = idempotency_key {
-            val["idempotency_key"] = serde_json::json!(k);
-        }
-        return Ok(val);
-    }
+/// Reads a JSON file, or stdin without a path or with `-`.
+fn read_json(path: Option<&Path>) -> Result<serde_json::Value, ClientError> {
+    let text = match path.filter(|path| *path != Path::new("-")) {
+        Some(path) => std::fs::read_to_string(path),
+        None => std::io::read_to_string(std::io::stdin()),
+    };
+    let text = text.map_err(|e| ClientError::validation("io_error", e.to_string()))?;
+    serde_json::from_str(&text).map_err(|e| ClientError::validation("invalid_json", e.to_string()))
+}
 
-    let mut obj = serde_json::Map::new();
-    if let Some(s) = subject {
-        obj.insert("subject".into(), serde_json::json!(s));
-    }
-    if let Some(p) = predicate {
-        obj.insert("predicate".into(), serde_json::json!(p));
-    }
-    if let Some(o) = object {
-        obj.insert("object".into(), serde_json::json!(o));
-    }
-    if let Some(sum) = summary {
-        obj.insert("summary".into(), serde_json::json!(sum));
-    }
-    if let Some(t) = truth {
-        obj.insert("truth".into(), serde_json::json!(t));
-    }
-    if let Some(env) = environment {
-        obj.insert("environment".into(), serde_json::json!(env));
-    }
-    if let Some(k) = idempotency_key {
-        obj.insert("idempotency_key".into(), serde_json::json!(k));
-    }
-    Ok(serde_json::Value::Object(obj))
+/// Seconds, or a number with one of the units `s`, `m`, `h` and `d`.
+fn parse_duration(text: &str) -> Result<i64, String> {
+    let units = [("s", 1), ("m", 60), ("h", 3_600), ("d", 86_400)];
+    let text = text.trim();
+    let unit = units.iter().find(|(name, _)| text.ends_with(name));
+    let (number, seconds) = match unit {
+        Some((name, seconds)) => (text.trim_end_matches(name), *seconds),
+        None => (text, 1),
+    };
+    let number = number.parse::<i64>().ok().filter(|&number| number > 0);
+    number
+        .and_then(|number| number.checked_mul(seconds))
+        .ok_or_else(|| "expected a duration such as 30m, 1h or 2d".to_owned())
 }
 
 /// Warn on WSL2 / Linux if `$CONTEXT_ENGINE_HOME` lives on a Windows 9P/drvfs mount

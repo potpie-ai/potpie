@@ -16,7 +16,7 @@ use potpie_protocol::{BoundaryError, JsonMap};
 use potpie_store_api::PotId;
 use serde_json::{json, Value};
 
-use crate::service::Written;
+use crate::plans::{claim_keys, End, Written};
 
 /// A checked record and the write that saves it.
 pub(crate) struct Prepared {
@@ -86,7 +86,6 @@ pub(crate) fn prepare(pot_id: &PotId, request: &RecordRequest) -> Result<Prepare
                 user: named("user"),
             },
             approved_by: Some(RECORD_APPROVER.to_owned()),
-            allow_review_required: true,
             expected_subgraph_versions: BTreeMap::new(),
         },
         record_id,
@@ -95,17 +94,22 @@ pub(crate) fn prepare(pot_id: &PotId, request: &RecordRequest) -> Result<Prepare
 }
 
 /// The receipt of a write. A refused write is an answer, not an error.
-pub(crate) fn receipt(
-    pot_id: &PotId,
-    prepared: &Prepared,
-    written: Result<Written, BoundaryError>,
-) -> Result<RecordReceipt, BoundaryError> {
-    let (written, refused) = match written {
-        Ok(written) => (Some(written), None),
-        Err(error) if matches!(&*error.code, "validation_error" | "idempotency_conflict") => {
-            (None, Some(error))
+pub(crate) fn receipt(pot_id: &PotId, prepared: &Prepared, written: Written) -> RecordReceipt {
+    let (commit, refused, key_reused) = match written {
+        Written::Ended(commit) => match commit.end {
+            End::Landed { .. } => (Some(commit), None, false),
+            End::Refused { detail, .. } => (None, Some(detail), false),
+        },
+        Written::Refused(refusal) => {
+            let key_reused = refusal.code() == "idempotency_key_reused";
+            (None, Some(refusal.into_detail()), key_reused)
         }
-        Err(error) => return Err(error),
+        // `prepare` approves every record.
+        Written::Waiting(_) => (
+            None,
+            Some("the record waits for approval".to_owned()),
+            false,
+        ),
     };
     let operations = &prepared.request.operations;
     let subgraphs: BTreeSet<_> = operations
@@ -114,9 +118,6 @@ pub(crate) fn receipt(
         .collect();
     // A reused key is refused before the operations are classified, and an
     // invalid operation has no risk.
-    let key_reused = refused
-        .as_ref()
-        .is_some_and(|error| error.code == "idempotency_conflict");
     let risk = operations
         .iter()
         .filter(|_| !key_reused)
@@ -126,39 +127,34 @@ pub(crate) fn receipt(
 
     let mut metadata = JsonMap::new();
     let mut put = |field: &str, value: Value| metadata.insert(field.to_owned(), value);
-    let write = written.as_ref();
-    put("plan_id", json!(write.and_then(|one| one.plan_id.as_ref())));
-    put(
-        "mutation_id",
-        json!(write.and_then(|one| one.mutation_id.as_ref())),
-    );
-    put(
-        "claim_keys",
-        json!(write.map_or(&[][..], |one| &one.claim_keys)),
-    );
+    let write = commit.as_ref();
+    put("plan_id", json!(write.map(|one| &one.plan.plan_id)));
+    put("mutation_id", json!(write.map(|one| &one.plan.mutation_id)));
+    let keys = write.map(|one| claim_keys(&one.change));
+    put("claim_keys", json!(keys.unwrap_or_default()));
     put("graph_contract_version", json!(GRAPH_CONTRACT_VERSION));
     put("ontology_version", json!(ONTOLOGY_VERSION));
     put("subgraph", json!(subgraphs.first()));
     put("subgraphs", json!(subgraphs));
     put("truth", json!(operations.first().and_then(|one| one.truth)));
     put("risk", json!(risk));
-    put("auto_committed", json!(written.is_some()));
+    put("auto_committed", json!(commit.is_some()));
 
-    let (status, applied) = match &written {
-        Some(written) if written.replayed => ("duplicate", 0),
-        Some(_) => ("recorded", operations.len()),
+    let (status, applied) = match &commit {
+        Some(commit) if commit.is_new() => ("recorded", operations.len()),
+        Some(_) => ("duplicate", 0),
         None => ("rejected", 0),
     };
-    Ok(RecordReceipt {
+    RecordReceipt {
         pot_id: pot_id.as_str().to_owned(),
         record_type: prepared.record_type.spec().name.to_owned(),
-        accepted: written.is_some(),
+        accepted: commit.is_some(),
         record_id: Some(prepared.record_id.clone()),
         status: status.to_owned(),
         mutations_applied: applied as i64,
-        detail: refused.map(|error| error.message),
+        detail: refused,
         metadata,
-    })
+    }
 }
 
 fn invalid(message: String) -> BoundaryError {

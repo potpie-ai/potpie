@@ -84,6 +84,10 @@ Check(c) ==
      THEN /\ Swap(c, "expired")
           /\ Tell(c, IF status = seen[c] THEN "expired" ELSE "changed")
           /\ UNCHANGED seen
+     ELSE IF seen[c] = "ready" /\ revision # Expected
+     THEN /\ Swap(c, "conflict")
+          /\ Tell(c, IF status = seen[c] THEN "conflict" ELSE "changed")
+          /\ UNCHANGED seen
      ELSE IF NeedsApproval /\ ~approved
      THEN Tell(c, "refused") /\ UNCHANGED <<status, seen>>
      ELSE IF status = seen[c]

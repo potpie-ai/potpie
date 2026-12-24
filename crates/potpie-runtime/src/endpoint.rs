@@ -802,13 +802,14 @@ mod tests {
             "request_id": "rec-1",
             "operation": "mutate",
             "selector": { "kind": "active", "value": null },
-            "payload": {
+            "payload": { "mutation": {
+                "op": "link_entities",
                 "subject": "service:billing-api",
                 "predicate": "DEPENDS_ON",
                 "object": "service:ledger-db",
-                "summary": "billing-api reads invoice state from ledger-db",
+                "description": "billing-api reads invoice state from ledger-db",
                 "idempotency_key": "idem-billing-1"
-            },
+            } },
             "compatibility_ticket": ticket
         }))
         .unwrap();
@@ -820,15 +821,16 @@ mod tests {
             String::from_utf8_lossy(&rec.body)
         );
         let rec_val = rec.json_value().unwrap();
-        assert_eq!(rec_val["outcome"]["value"]["disposition"], "applied");
-        assert_eq!(rec_val["outcome"]["value"]["revision"], 1);
+        assert_eq!(rec_val["outcome"]["value"]["status"], "applied");
 
         // Retry same idempotency_key replays without advancing revision.
         let rec2 = ep.handle(&rec_body, &headers).await;
         assert_eq!(rec2.status, 200);
         let rec2_val = rec2.json_value().unwrap();
-        assert_eq!(rec2_val["outcome"]["value"]["disposition"], "replayed");
-        assert_eq!(rec2_val["outcome"]["value"]["revision"], 1);
+        assert_eq!(
+            rec2_val["outcome"]["value"]["mutation_id"],
+            rec_val["outcome"]["value"]["mutation_id"]
+        );
 
         // 2. Search retrieves the recorded claim via Sq8/Memory vector + RNK ranking.
         let search_body = serde_json::to_vec(&serde_json::json!({
@@ -857,12 +859,13 @@ mod tests {
             "request_id": "p-1",
             "operation": "propose",
             "selector": { "kind": "active", "value": null },
-            "payload": {
+            "payload": { "mutation": {
+                "op": "link_entities",
                 "subject": "service:checkout",
                 "predicate": "DEPENDS_ON",
                 "object": "service:billing-api",
-                "summary": "checkout calls billing-api"
-            },
+                "description": "checkout calls billing-api"
+            } },
             "compatibility_ticket": ticket
         }))
         .unwrap();
@@ -885,11 +888,11 @@ mod tests {
         let cm = ep.handle(&commit_body, &headers).await;
         assert_eq!(cm.status, 200);
         let cm_val = cm.json_value().unwrap();
-        assert_eq!(cm_val["outcome"]["value"]["revision"], 2);
-        let commit_id = cm_val["outcome"]["value"]["commit_id"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let versions = &cm_val["outcome"]["value"]["new_subgraph_versions"];
+        assert_eq!(versions["_global"], 2);
+        let pot = PotId(ep.pots().active_pot().unwrap().unwrap().pot_id);
+        let commits = ep.runtime().graph().list_commits(&pot, 1).unwrap();
+        let commit_id = commits[0].commit_id.clone();
 
         // 4. Revert preview + apply preview restores graph back to 1 claim.
         let prev_body = serde_json::to_vec(&serde_json::json!({
@@ -1268,7 +1271,7 @@ mod tests {
                 "validation_error",
             ),
             (
-                ask("commit_status", active.clone(), null.clone()),
+                ask("commit_show", active.clone(), null.clone()),
                 200,
                 "validation_error",
             ),

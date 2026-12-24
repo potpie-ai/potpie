@@ -20,7 +20,6 @@ fn write(record: &Record, operations: &[Value]) -> Value {
             ..MutationActor::default()
         },
         approved_by: Some(RECORD_APPROVER.to_owned()),
-        allow_review_required: true,
         expected_subgraph_versions: Default::default(),
     };
     let Ok(batch) = lower_semantic_request(&request, now) else {

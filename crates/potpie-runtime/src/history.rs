@@ -6,6 +6,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 
 use potpie_core::claims::{newest_first, ClaimRow, UtcMicros};
+use potpie_core::mutations::MutationBatch;
 use potpie_core::ontology::ONTOLOGY_VERSION;
 use potpie_core::quality::finding_limit;
 use potpie_protocol::requests::HistoryRequest;
@@ -92,6 +93,34 @@ impl<'a> Filter<'a> {
             && self.until.is_none_or(|until| start <= Some(until))
     }
 
+    /// Whether a change that is not in the graph would touch what the request is
+    /// about (HST-3).
+    fn takes_change(&self, change: &MutationBatch) -> bool {
+        let is = |asked: Option<&str>, has: Option<&str>| asked.is_none() || asked == has;
+        let made = change.edge_upserts.iter().any(|edge| {
+            let text = |field| edge.properties.get(field).and_then(Value::as_str);
+            let ends = [&edge.from_entity_key, &edge.to_entity_key];
+            let has_end = |key| ends.iter().any(|end| *end == key);
+            self.entity.is_none_or(has_end)
+                && is(self.claim, text("claim_key"))
+                && is(self.subgraph, text("subgraph"))
+        });
+        let ended = change.invalidations.iter().any(|one| {
+            let edge = one.target_edge.iter();
+            let mut ends = edge
+                .flat_map(|(_, subject, object)| [subject, object])
+                .chain(&one.target_entity_key);
+            let has_key = |key| one.closed.iter().any(|claim| claim.claim_key == key);
+            self.entity.is_none_or(|key| ends.any(|end| end == key))
+                && self.claim.is_none_or(has_key)
+                && is(self.subgraph, one.subgraph.as_deref())
+        });
+        let only_entity = self.claim.is_none() && self.subgraph.is_none();
+        let mut entities = change.entity_upserts.iter();
+        made || ended
+            || only_entity && entities.any(|one| Some(one.entity_key.as_str()) == self.entity)
+    }
+
     fn takes_plan(&self, plan: &PlanRecord) -> bool {
         self.plan.is_none_or(|id| plan.plan_id.as_str() == id)
             && self.mutation.is_none_or(|id| mutation_id(plan) == Some(id))
@@ -131,13 +160,13 @@ impl Change<'_> {
 
 pub(crate) fn history(
     graph: &(impl ClaimQuery + GraphMutationDoor),
-    plans: &impl PlanStore,
+    store: &impl PlanStore,
     pot_id: &PotId,
     request: &HistoryRequest,
 ) -> Result<GraphHistoryResult, BoundaryError> {
     let limit = finding_limit(request.limit);
     let filter = Filter::new(request);
-    let mut plans = plans.list(pot_id).map_err(store_to_proto)?;
+    let mut plans = store.list(pot_id).map_err(store_to_proto)?;
     plans.retain(|plan| filter.takes_plan(plan));
     if let (Some(until), Some(last)) = (filter.until, name(&request.until_plan_id)) {
         plans.retain(|plan| (time(plan), plan.plan_id.as_str()) < (until, last));
@@ -147,17 +176,26 @@ pub(crate) fn history(
         true => filter.claims(graph, pot_id)?,
         false => Vec::new(),
     };
-    let mut unknown = 0;
     if filter.needs_claims() {
         let ids = claims
             .iter()
             .filter_map(|claim| claim.mutation_id.as_deref());
         let made: HashSet<_> = ids.collect();
-        plans.retain(|plan| {
-            let id = mutation_id(plan);
-            unknown += usize::from(id.is_none());
-            id.is_some_and(|id| made.contains(id))
-        });
+        let mut about = Vec::with_capacity(plans.len());
+        for plan in plans {
+            let is_about = match mutation_id(&plan) {
+                Some(id) => made.contains(id),
+                None => {
+                    let change = store.change(pot_id, &plan.plan_id);
+                    let change = change.map_err(store_to_proto)?;
+                    change.is_some_and(|change| filter.takes_change(&change))
+                }
+            };
+            if is_about {
+                about.push(plan);
+            }
+        }
+        plans = about;
     }
     if filter.plan.is_some() || filter.mutation.is_some() {
         let mut wanted: HashSet<_> = plans.iter().filter_map(mutation_id).collect();
@@ -187,13 +225,7 @@ pub(crate) fn history(
         pot_id: pot_id.as_str().to_owned(),
         filters: filters(request, &filter, limit),
         entries,
-        warnings: match unknown {
-            0 => Vec::new(),
-            count => vec![format!(
-                "{count} uncommitted plans were left out: a plan does not record what it \
-                 would write"
-            )],
-        },
+        warnings: Vec::new(),
         unsupported: Vec::new(),
         detail: nothing.then(|| "no graph history matched the supplied filters".to_owned()),
         recommended_next_action: nothing
@@ -213,9 +245,7 @@ fn name(text: &Option<String>) -> Option<&str> {
 
 fn mutation_id(plan: &PlanRecord) -> Option<&str> {
     // Before its commit, a plan only reserves the ID.
-    let is_committed = plan.status == PlanStatus::Committed;
-    let id = plan.mutation_id.as_ref().filter(|_| is_committed);
-    id.map(|id| id.as_str())
+    (plan.status == PlanStatus::Committed).then(|| plan.mutation_id.as_str())
 }
 
 fn committed_at(plan: &PlanRecord) -> Option<UtcMicros> {
@@ -324,7 +354,8 @@ fn filters(request: &HistoryRequest, filter: &Filter, limit: usize) -> JsonMap {
 
 #[cfg(test)]
 mod tests {
-    use potpie_store_api::{Fingerprint, MutationId, PlanId};
+    use potpie_core::mutations::MutationRisk;
+    use potpie_store_api::{Fingerprint, MutationId, PlanId, ProvenanceContext, Revision};
     use potpie_store_memory::{MemoryGraphStore, MemoryPlanStore};
 
     use super::*;
@@ -336,25 +367,30 @@ mod tests {
         let pot = PotId::from("pot");
         for (id, status, created, updated) in [
             ("a", PlanStatus::Committed, 1, 5),
-            ("b", PlanStatus::Proposed, 5, 5),
-            ("c", PlanStatus::Proposed, 5, 9),
+            ("b", PlanStatus::Validated, 5, 5),
+            ("c", PlanStatus::Validated, 5, 9),
             ("d", PlanStatus::Committed, 3, 5),
             ("e", PlanStatus::Expired, 2, 8),
         ] {
             let plan = PlanRecord {
                 plan_id: PlanId::from(id),
                 pot_id: pot.clone(),
+                mutation_id: MutationId::from(id),
                 idempotency_key: None,
-                request_fingerprint: Fingerprint::from(id),
-                batch_fingerprint: None,
-                status,
                 reserves_idempotency: false,
-                mutation_id: Some(MutationId::from(id)),
+                request_fingerprint: Fingerprint::from(id),
+                batch_fingerprint: Fingerprint::from(id),
+                status,
+                risk: MutationRisk::Low,
+                approval: None,
+                expected_revision: Revision(0),
                 committed_revision: None,
+                provenance: ProvenanceContext::default(),
                 created_at: UtcMicros(created),
+                expires_at: UtcMicros(100),
                 updated_at: UtcMicros(updated),
             };
-            plans.save(&plan).unwrap();
+            plans.add(&plan, &MutationBatch::default()).unwrap();
         }
         let mut request = HistoryRequest {
             limit: 1,

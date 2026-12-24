@@ -110,28 +110,49 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(val["unsupported_includes"][0]["name"], "wishes");
 
     // 5. `graph propose` + `graph commit` + `graph commits`
-    let (code, prop) = run_cli(
-        home,
-        &[
-            "graph",
-            "propose",
-            "--subject",
-            "service:checkout-web",
-            "--predicate",
-            "DEPENDS_ON",
-            "--object",
-            "service:payments-api",
-            "--summary",
-            "checkout-web submits orders to payments-api",
-        ],
-    );
+    let mutation = home.join("mutation.json");
+    let propose = |operation: serde_json::Value, more: &[&str]| {
+        std::fs::write(&mutation, operation.to_string()).unwrap();
+        let file = mutation.to_str().unwrap();
+        run_cli(
+            home,
+            &[&["graph", "propose", "--file", file], more].concat(),
+        )
+    };
+    let calls = serde_json::json!({
+        "op": "link_entities",
+        "subject": "service:checkout-web",
+        "predicate": "DEPENDS_ON",
+        "object": "service:payments-api",
+        "description": "checkout-web submits orders to payments-api",
+    });
+    let (code, prop) = propose(calls.clone(), &["--ttl", "30m"]);
     assert_eq!(code, 0, "{prop}");
     let plan_id = prop["plan_id"].as_str().unwrap().to_string();
 
     let (code, comm) = run_cli(home, &["graph", "commit", &plan_id]);
     assert_eq!(code, 0, "{comm}");
-    assert_eq!(comm["revision"], 2);
-    let commit_id = comm["commit_id"].as_str().unwrap().to_string();
+    assert_eq!(comm["status"], "committed");
+    assert_eq!(comm["new_subgraph_versions"]["_global"], 2);
+    let (code, commits) = run_cli(home, &["graph", "commits"]);
+    assert_eq!(code, 0, "{commits}");
+    let commits = commits["commits"].as_array().unwrap();
+    assert_eq!(commits.len(), 2);
+    let commit_id = commits[0]["commit_id"].as_str().unwrap().to_string();
+
+    // A correction waits until someone approves it.
+    let mut correction = calls;
+    correction["op"] = "retract_claim".into();
+    correction["reason"] = "the call moved".into();
+    let (code, risky) = propose(correction, &[]);
+    assert_eq!(code, 0, "{risky}");
+    assert_eq!(risky["status"], "review_required");
+    let risky = risky["plan_id"].as_str().unwrap();
+    let (code, refused) = run_cli(home, &["graph", "commit", risky]);
+    assert_eq!(code, 1, "{refused}");
+    let (code, unknown) = run_cli(home, &["graph", "commit", "mutation-plan:none"]);
+    assert_eq!(code, 1, "{unknown}");
+    assert_eq!(unknown["status"], "not_found");
 
     let walk = ["graph", "neighborhood", "service:checkout-web"];
     let (code, around) = run_cli(
@@ -169,7 +190,8 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(code, 0, "{history}");
     let kinds = history["entries"].as_array().unwrap().iter();
     let plans = kinds.filter(|entry| entry["kind"] == "plan");
-    assert_eq!(plans.count(), 2, "{history}");
+    // The record, the call, and the correction that nobody approved.
+    assert_eq!(plans.count(), 3, "{history}");
     let one = ["graph", "history", "--plan", &plan_id];
     let (code, history) = run_cli(home, &one);
     assert_eq!(code, 0, "{history}");
@@ -180,10 +202,6 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(health["metrics"]["counts"]["claims"], 4);
     let (code, health) = run_cli(home, &["graph", "quality", "vibes"]);
     assert_eq!(code, 1, "{health}");
-
-    let (code, commits) = run_cli(home, &["graph", "commits"]);
-    assert_eq!(code, 0, "{commits}");
-    assert!(commits["commits"].as_array().unwrap().len() >= 2);
 
     // 6. `graph revert` + `graph apply-preview`
     let (code, prev) = run_cli(home, &["graph", "revert", &commit_id]);
@@ -208,21 +226,15 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert!(ui_val["handoff_url"].as_str().unwrap().contains("?k="));
 
     // 9. Validation error exits with code 1 and exact JSON envelope
-    let (code, val_err) = run_cli(
-        home,
-        &[
-            "graph",
-            "propose",
-            "--subject",
-            "service:a",
-            "--predicate",
-            "NOT_A_REAL_PREDICATE",
-            "--object",
-            "service:b",
-        ],
-    );
+    let wrong = serde_json::json!({
+        "op": "link_entities",
+        "subject": "service:a",
+        "predicate": "NOT_A_REAL_PREDICATE",
+        "object": "service:b",
+    });
+    let (code, val_err) = propose(wrong, &[]);
     assert_eq!(code, 1, "{val_err}");
-    assert_eq!(val_err["code"], "validation_error");
+    assert_eq!(val_err["issues"][0]["code"], "unknown_predicate");
 
     // 10. `doctor` reports healthy daemon and checks filesystem warnings
     let (code, doc) = run_cli(home, &["doctor"]);

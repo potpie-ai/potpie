@@ -14,7 +14,9 @@ use crate::ontology::{EdgeType, EvidenceStrength, TruthClass};
 
 /// UTC timestamp represented as epoch microseconds, eliminating timezone
 /// ambiguity and floating-point drift.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(transparent)]
 pub struct UtcMicros(pub i64);
 

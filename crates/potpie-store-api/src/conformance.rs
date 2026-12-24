@@ -11,7 +11,7 @@ use potpie_core::claims::UtcMicros;
 use potpie_core::identity::claim_record_id;
 use potpie_core::inspection::{Overview, Walk};
 use potpie_core::journal::{ResourceGuard, RestoreMode};
-use potpie_core::mutations::{EdgeUpsert, EntityUpsert, MutationBatch};
+use potpie_core::mutations::{EdgeUpsert, EntityUpsert, MutationBatch, MutationRisk};
 use potpie_core::ontology::EntityLabel;
 use roaring::RoaringBitmap;
 
@@ -20,8 +20,7 @@ use crate::{
     ClaimQuery, ClaimQueryFilter, ClaimSummary, EntityKey, Fingerprint, GraphAnalytics,
     GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot,
     MutationExecutionLookup, MutationId, PlanId, PlanRecord, PlanStatus, PlanStore, PotId,
-    PreparedMutation, ProvenanceContext, ReserveOutcome, Revision, StoreError, VectorIndex,
-    WriteDisposition,
+    PreparedMutation, ProvenanceContext, Revision, StoreError, VectorIndex, WriteDisposition,
 };
 
 fn sample_batch(service_name: &str, team_name: &str, anchor: UtcMicros) -> MutationBatch {
@@ -258,16 +257,17 @@ pub fn verify_settled_write_contract<S: GraphMutationDoor + ClaimQuery>(store: &
     let retraction = MutationBatch {
         invalidations: vec![potpie_core::mutations::InvalidationOp {
             target_entity_key: Some("service:api".into()),
-            target_edge: None,
-            reason: "wrong".into(),
-            superseded_by_key: None,
             valid_to: at(30),
-            replacement_claim_key: None,
-            target_claim_keys: vec![],
-            target_claim_record_ids: vec![],
+            ..Default::default()
         }],
         ..MutationBatch::default()
     };
+    // It leaves alone what it does not mean.
+    let mut elsewhere = retraction.clone();
+    elsewhere.invalidations[0].environment = Some("staging".into());
+    let (_, elsewhere) = settle("s-5", elsewhere, 30).unwrap();
+    let missed = &elsewhere.batch.invalidations[0].target_claim_record_ids;
+    assert!(missed.is_empty());
     let (revision, prepared) = settle("s-5", retraction, 30).unwrap();
     let closed = &prepared.batch.invalidations[0].target_claim_record_ids;
     assert_eq!(closed, &[claim_record_id(pot.as_str(), "s-3", 0)]);
@@ -280,100 +280,89 @@ pub fn verify_settled_write_contract<S: GraphMutationDoor + ClaimQuery>(store: &
     ));
 }
 
-/// Verify `IdempotencyKeyV2.tla` reservation, ownership, and failed-owner retirement contract.
-pub fn verify_plan_store_idempotency_v2<P: PlanStore>(store: &P) {
+/// Verify that a stored plan keeps its change, and `IdempotencyKeyV2.tla` for
+/// the plan that owns a key.
+pub fn verify_plan_store_contract<P: PlanStore>(store: &P) {
     let pot = PotId::from("pot-idem");
-    let now = UtcMicros::from_secs(1_700_000_000);
-    let fp_a = Fingerprint::from("fp-a");
-    let fp_b = Fingerprint::from("fp-b");
-
-    let plan1 = PlanRecord {
-        plan_id: PlanId::from("plan-1"),
+    let change = sample_batch("api", "core", UtcMicros::from_secs(1_700_000_000));
+    let plan = |id: &str, request: &str| PlanRecord {
+        plan_id: PlanId::from(id),
         pot_id: pot.clone(),
+        mutation_id: MutationId::from(id),
         idempotency_key: Some("k1".into()),
-        request_fingerprint: fp_a.clone(),
-        batch_fingerprint: Some(Fingerprint::from("bf-1")),
-        status: PlanStatus::Proposed,
         reserves_idempotency: true,
-        mutation_id: Some(MutationId::from("m1")),
+        request_fingerprint: Fingerprint::from(request),
+        batch_fingerprint: Fingerprint::from("bf-1"),
+        status: PlanStatus::Validated,
+        risk: MutationRisk::Low,
+        approval: None,
+        expected_revision: Revision(0),
         committed_revision: None,
-        created_at: now,
-        updated_at: now,
+        provenance: ProvenanceContext::default(),
+        created_at: UtcMicros(1),
+        expires_at: UtcMicros(9),
+        updated_at: UtcMicros(1),
     };
-
-    // First reservation owns k1.
-    let out1 = store
-        .reserve_idempotency(&plan1, "k1", &fp_a, false)
-        .unwrap();
-    assert!(matches!(out1, ReserveOutcome::Reserved(ref r) if r.plan_id == plan1.plan_id));
-
-    // Same fingerprint returns ExistingOwner (even if caller passes a new plan_id).
-    let plan2 = PlanRecord {
-        plan_id: PlanId::from("plan-2"),
-        ..plan1.clone()
+    let moved = |from: &PlanRecord, status: PlanStatus| {
+        let to = PlanRecord {
+            status,
+            ..from.clone()
+        };
+        assert!(store.compare_and_set(from, &to).unwrap());
+        // The plan is no longer what the caller read.
+        assert!(!store.compare_and_set(from, &to).unwrap());
+        to
     };
-    let out2 = store
-        .reserve_idempotency(&plan2, "k1", &fp_a, false)
-        .unwrap();
-    assert!(matches!(out2, ReserveOutcome::ExistingOwner(ref r) if r.plan_id == plan1.plan_id));
+    let first = plan("plan-1", "a");
+    assert_eq!(store.add(&first, &change).unwrap(), None);
+    assert_eq!(
+        store.get(&pot, &first.plan_id).unwrap(),
+        Some(first.clone())
+    );
 
-    // Different fingerprint fails with IdempotencyConflict.
-    let plan_bad = PlanRecord {
-        plan_id: PlanId::from("plan-bad"),
-        request_fingerprint: fp_b.clone(),
-        ..plan1.clone()
-    };
+    // The same request finds the first plan. Another request may not use its key.
+    let second = plan("plan-2", "a");
+    let other = MutationBatch::default();
+    assert_eq!(store.add(&second, &other).unwrap(), Some(first.clone()));
     assert!(matches!(
-        store.reserve_idempotency(&plan_bad, "k1", &fp_b, true),
+        store.add(&plan("plan-bad", "b"), &other),
         Err(StoreError::IdempotencyConflict { .. })
     ));
+    assert_eq!(store.list(&pot).unwrap(), std::slice::from_ref(&first));
+    assert_eq!(store.change(&pot, &second.plan_id).unwrap(), None);
 
-    // Transition plan1 to Conflict via CAS.
-    let mut plan1_conflict = plan1.clone();
-    plan1_conflict.status = PlanStatus::Conflict;
-    assert!(store.compare_and_set(&plan1, &plan1_conflict).unwrap());
-    // Stale CAS fails.
-    assert!(!store.compare_and_set(&plan1, &plan1_conflict).unwrap());
-
-    // Without retire_failed_owner, existing failed owner is returned as-is.
-    let out_keep = store
-        .reserve_idempotency(&plan2, "k1", &fp_a, false)
-        .unwrap();
-    assert!(matches!(
-        out_keep,
-        ReserveOutcome::ExistingOwner(ref r) if r.plan_id == plan1.plan_id && r.status == PlanStatus::Conflict
-    ));
-
-    // With retire_failed_owner=true (`IdempotencyKeyV2.tla` FailedRequestCanBeRetried),
-    // plan1 is atomically demoted (`reserves_idempotency = false`) and plan2 becomes owner.
-    let out_retry = store
-        .reserve_idempotency(&plan2, "k1", &fp_a, true)
-        .unwrap();
-    assert!(matches!(out_retry, ReserveOutcome::Reserved(ref r) if r.plan_id == plan2.plan_id));
-
-    let reloaded1 = store.get(&pot, &plan1.plan_id).unwrap().unwrap();
-    assert!(!reloaded1.reserves_idempotency);
-    let current_owner = store.get_reservation(&pot, "k1").unwrap().unwrap();
-    assert_eq!(current_owner.plan_id, plan2.plan_id);
-    assert!(current_owner.reserves_idempotency);
-
-    // Once plan2 is Committed, retire_failed_owner=true MUST NOT retire it.
-    let mut plan2_committed = plan2.clone();
-    plan2_committed.status = PlanStatus::Committed;
-    plan2_committed.committed_revision = Some(Revision(1));
-    assert!(store.compare_and_set(&plan2, &plan2_committed).unwrap());
-
-    let plan3 = PlanRecord {
-        plan_id: PlanId::from("plan-3"),
-        ..plan2.clone()
+    // A plan that failed gives its key to the next one.
+    let failed = moved(&first, PlanStatus::Conflict);
+    assert_eq!(store.add(&second, &other).unwrap(), None);
+    let retired = PlanRecord {
+        reserves_idempotency: false,
+        ..failed
     };
-    let out_committed = store
-        .reserve_idempotency(&plan3, "k1", &fp_a, true)
-        .unwrap();
-    assert!(matches!(
-        out_committed,
-        ReserveOutcome::ExistingOwner(ref r) if r.plan_id == plan2.plan_id && r.status == PlanStatus::Committed
-    ));
+    assert_eq!(store.get(&pot, &first.plan_id).unwrap(), Some(retired));
+    // Its change is still the one that was planned.
+    assert_eq!(store.change(&pot, &first.plan_id).unwrap(), Some(change));
+
+    let owner = store.owner_of(&pot, "k1").unwrap();
+    assert_eq!(owner.as_ref(), Some(&second));
+    assert_eq!(store.owner_of(&pot, "k2").unwrap(), None);
+
+    // A plan that landed keeps its key for good.
+    let landed = moved(&second, PlanStatus::Committed);
+    assert_eq!(
+        store.add(&plan("plan-3", "a"), &other).unwrap(),
+        Some(landed)
+    );
+
+    // Without a key, nothing is shared.
+    for id in ["free-1", "free-2"] {
+        let free = PlanRecord {
+            idempotency_key: None,
+            reserves_idempotency: false,
+            ..plan(id, "a")
+        };
+        assert_eq!(store.add(&free, &other).unwrap(), None);
+    }
+    assert_eq!(store.list(&pot).unwrap().len(), 4);
 }
 
 /// Verify Snapshot v2 export/import, inspection BFS/path, and analytics.
@@ -705,18 +694,13 @@ pub fn verify_journal_restore_contract<
     closing
         .invalidations
         .push(potpie_core::mutations::InvalidationOp {
-            target_entity_key: None,
             target_edge: Some((
                 "OWNED_BY".into(),
                 "service:search".into(),
                 "team:infra".into(),
             )),
-            reason: "moved".into(),
-            superseded_by_key: None,
             valid_to: closed_at,
-            replacement_claim_key: None,
-            target_claim_keys: vec![],
-            target_claim_record_ids: vec![],
+            ..Default::default()
         });
     for (id, batch) in [
         ("jm-4", closing),

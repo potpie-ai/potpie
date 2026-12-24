@@ -306,6 +306,12 @@ pub fn catalog() -> &'static Catalog {
     &WORKBENCH.catalog
 }
 
+/// The full contract of one entity type.
+pub(crate) fn entity_type(label: &str) -> Option<&'static JsonMap> {
+    let mut types = WORKBENCH.entity_types.iter();
+    types.find(|one| one["label"] == label)
+}
+
 impl Catalog {
     /// The views of one subgraph, or all of them.
     pub fn views(&self, subgraph: Option<&str>) -> Result<Vec<JsonMap>, UnknownView> {

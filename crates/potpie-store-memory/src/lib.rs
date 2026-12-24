@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, PoisonError, RwLock};
 
 use potpie_core::claims::{ClaimRow, UtcMicros};
 use potpie_core::inspection::{Overview, Walk, MAX_NODES};
@@ -16,6 +16,7 @@ use potpie_core::journal::{
     AccessLevel, CommitReceipt, JournalLimits, JournalState, ResourceGuard, RestoreMode,
     RestorePlan,
 };
+use potpie_core::mutations::MutationBatch;
 use potpie_core::ontology::EntityLabel;
 use potpie_core::snapshot::{
     normalize_snapshot_v2, validate_snapshot_merge, SnapshotClaim, SnapshotEntity, SnapshotV2,
@@ -28,8 +29,8 @@ use potpie_store_api::{
     GraphFreshness, GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot,
     InboxChange, InboxFilter, InboxItem, InboxRefusal, InboxStore, MutationExecutionLookup,
     MutationId, MutationReceipt, MutationResult, PlanId, PlanRecord, PlanStore, PotId,
-    PreparedMutation, ProvenanceContext, ReserveOutcome, Revision, StoreError,
-    StoredRollbackPreview, VectorIndex, WriteDisposition,
+    PreparedMutation, ProvenanceContext, Revision, StoreError, StoredRollbackPreview, VectorIndex,
+    WriteDisposition,
 };
 use roaring::RoaringBitmap;
 use sha2::{Digest, Sha256};
@@ -1012,7 +1013,7 @@ impl GraphJournal for MemoryGraphStore {
 #[derive(Debug, Default)]
 pub struct MemoryPlanStore {
     /// Keyed by `(pot_id, plan_id)`.
-    plans: RwLock<BTreeMap<(String, String), PlanRecord>>,
+    plans: RwLock<BTreeMap<(String, String), (PlanRecord, MutationBatch)>>,
 }
 
 impl MemoryPlanStore {
@@ -1021,37 +1022,80 @@ impl MemoryPlanStore {
     }
 }
 
+fn poisoned<T>(_: PoisonError<T>) -> StoreError {
+    StoreError::Internal("poisoned lock".into())
+}
+
+fn owns(plan: &PlanRecord, pot_id: &PotId, key: &str) -> bool {
+    plan.pot_id == *pot_id
+        && plan.reserves_idempotency
+        && plan.idempotency_key.as_deref() == Some(key)
+}
+
+fn plan_key(pot_id: &PotId, plan_id: &PlanId) -> (String, String) {
+    (pot_id.0.clone(), plan_id.0.clone())
+}
+
 impl PlanStore for MemoryPlanStore {
     fn get(&self, pot_id: &PotId, plan_id: &PlanId) -> Result<Option<PlanRecord>, StoreError> {
-        let guard = self
-            .plans
-            .read()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-        Ok(guard.get(&(pot_id.0.clone(), plan_id.0.clone())).cloned())
+        let plans = self.plans.read().map_err(poisoned)?;
+        let found = plans.get(&plan_key(pot_id, plan_id));
+        Ok(found.map(|(plan, _)| plan.clone()))
     }
 
     fn list(&self, pot_id: &PotId) -> Result<Vec<PlanRecord>, StoreError> {
-        let guard = self
-            .plans
-            .read()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-        Ok(guard
-            .iter()
-            .filter(|((p, _), _)| p == pot_id.as_str())
-            .map(|(_, r)| r.clone())
+        let plans = self.plans.read().map_err(poisoned)?;
+        let plans = plans.values().map(|(plan, _)| plan);
+        Ok(plans
+            .filter(|plan| plan.pot_id == *pot_id)
+            .cloned()
             .collect())
     }
 
-    fn save(&self, record: &PlanRecord) -> Result<(), StoreError> {
-        let mut guard = self
-            .plans
-            .write()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-        guard.insert(
-            (record.pot_id.0.clone(), record.plan_id.0.clone()),
-            record.clone(),
-        );
-        Ok(())
+    fn change(
+        &self,
+        pot_id: &PotId,
+        plan_id: &PlanId,
+    ) -> Result<Option<MutationBatch>, StoreError> {
+        let plans = self.plans.read().map_err(poisoned)?;
+        let found = plans.get(&plan_key(pot_id, plan_id));
+        Ok(found.map(|(_, change)| change.clone()))
+    }
+
+    fn add(
+        &self,
+        plan: &PlanRecord,
+        change: &MutationBatch,
+    ) -> Result<Option<PlanRecord>, StoreError> {
+        let mut plans = self.plans.write().map_err(poisoned)?;
+        if let Some(key) = &plan.idempotency_key {
+            let mut owners = plans.values_mut().map(|(owner, _)| owner);
+            let owner = owners.find(|owner| owns(owner, &plan.pot_id, key));
+            if let Some(owner) = owner {
+                if owner.request_fingerprint != plan.request_fingerprint {
+                    return Err(StoreError::IdempotencyConflict { key: key.clone() });
+                }
+                if !owner.status.has_failed() {
+                    return Ok(Some(owner.clone()));
+                }
+                owner.reserves_idempotency = false;
+            }
+        }
+        let key = plan_key(&plan.pot_id, &plan.plan_id);
+        plans.insert(key, (plan.clone(), change.clone()));
+        Ok(None)
+    }
+
+    fn owner_of(
+        &self,
+        pot_id: &PotId,
+        idempotency_key: &str,
+    ) -> Result<Option<PlanRecord>, StoreError> {
+        let plans = self.plans.read().map_err(poisoned)?;
+        let mut plans = plans.values().map(|(plan, _)| plan);
+        Ok(plans
+            .find(|plan| owns(plan, pot_id, idempotency_key))
+            .cloned())
     }
 
     fn compare_and_set(
@@ -1059,90 +1103,15 @@ impl PlanStore for MemoryPlanStore {
         expected: &PlanRecord,
         replacement: &PlanRecord,
     ) -> Result<bool, StoreError> {
-        let mut guard = self
-            .plans
-            .write()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-        let key = (expected.pot_id.0.clone(), expected.plan_id.0.clone());
-        match guard.get(&key) {
-            Some(curr) if curr == expected => {
-                guard.insert(key, replacement.clone());
+        let mut plans = self.plans.write().map_err(poisoned)?;
+        let found = plans.get_mut(&plan_key(&expected.pot_id, &expected.plan_id));
+        match found {
+            Some((plan, _)) if plan == expected => {
+                plan.clone_from(replacement);
                 Ok(true)
             }
             _ => Ok(false),
         }
-    }
-
-    fn get_reservation(
-        &self,
-        pot_id: &PotId,
-        idempotency_key: &str,
-    ) -> Result<Option<PlanRecord>, StoreError> {
-        let guard = self
-            .plans
-            .read()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-        Ok(guard
-            .values()
-            .find(|r| {
-                r.pot_id == *pot_id
-                    && r.reserves_idempotency
-                    && r.idempotency_key.as_deref() == Some(idempotency_key)
-            })
-            .cloned())
-    }
-
-    fn reserve_idempotency(
-        &self,
-        record: &PlanRecord,
-        idempotency_key: &str,
-        request_fingerprint: &Fingerprint,
-        retire_failed_owner: bool,
-    ) -> Result<ReserveOutcome, StoreError> {
-        let mut guard = self
-            .plans
-            .write()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-
-        // Find current owner of (pot_id, idempotency_key) inside single write lock.
-        let existing_key = guard
-            .iter()
-            .find(|(_, r)| {
-                r.pot_id == record.pot_id
-                    && r.reserves_idempotency
-                    && r.idempotency_key.as_deref() == Some(idempotency_key)
-            })
-            .map(|(k, _)| k.clone());
-
-        if let Some(owner_key) = existing_key {
-            let owner = guard[&owner_key].clone();
-            if owner.request_fingerprint != *request_fingerprint {
-                return Err(StoreError::IdempotencyConflict {
-                    key: idempotency_key.to_string(),
-                });
-            }
-            // IdempotencyKeyV2.tla: atomic retirement of failed, never-applied owner.
-            if retire_failed_owner
-                && owner.status.is_retirable_failure()
-                && owner.committed_revision.is_none()
-            {
-                let mut demoted = owner;
-                demoted.reserves_idempotency = false;
-                guard.insert(owner_key, demoted);
-            } else {
-                return Ok(ReserveOutcome::ExistingOwner(owner));
-            }
-        }
-
-        let mut new_owner = record.clone();
-        new_owner.idempotency_key = Some(idempotency_key.to_string());
-        new_owner.request_fingerprint = request_fingerprint.clone();
-        new_owner.reserves_idempotency = true;
-        guard.insert(
-            (new_owner.pot_id.0.clone(), new_owner.plan_id.0.clone()),
-            new_owner.clone(),
-        );
-        Ok(ReserveOutcome::Reserved(new_owner))
     }
 }
 
@@ -1784,9 +1753,9 @@ mod tests {
     }
 
     #[test]
-    fn memory_plan_store_passes_idempotency_v2_conformance() {
+    fn memory_plan_store_passes_conformance() {
         let plans = MemoryPlanStore::new();
-        conformance::verify_plan_store_idempotency_v2(&plans);
+        conformance::verify_plan_store_contract(&plans);
     }
 
     #[test]

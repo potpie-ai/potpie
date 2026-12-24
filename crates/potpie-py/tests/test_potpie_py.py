@@ -10,7 +10,6 @@ from typing import Any
 
 import potpie_rs
 from potpie_rs import (
-    DomainError,
     EngineLifecycleError,
     Failure,
     OperationEndpoint,
@@ -63,41 +62,42 @@ def test_lmdb_engine_lifecycle_reopen_persistence_and_rollback(tmp_path: Path) -
     # 1. Mutate + idempotent replay
     r1 = engine.mutate(
         {
+            "op": "link_entities",
             "subject": "service:billing-api",
             "predicate": "USES",
             "object": "datastore:invoices-db",
-            "summary": "billing-api writes invoice rows to invoices-db",
+            "description": "billing-api writes invoice rows to invoices-db",
             "idempotency_key": "py-idem-1",
         }
     )
     assert isinstance(r1, Success)
-    assert r1.value["disposition"] == "applied"
-    assert r1.value["revision"] == 1
+    assert r1.value["status"] == "applied"
 
     r2 = engine.mutate(
         {
+            "op": "link_entities",
             "subject": "service:billing-api",
             "predicate": "USES",
             "object": "datastore:invoices-db",
-            "summary": "billing-api writes invoice rows to invoices-db",
+            "description": "billing-api writes invoice rows to invoices-db",
             "idempotency_key": "py-idem-1",
         }
     )
     assert isinstance(r2, Success)
-    assert r2.value["disposition"] == "replayed"
-    assert r2.value["revision"] == 1
+    assert r2.value["mutation_id"] == r1.value["mutation_id"]
 
-    # 2. Invalid ontology endpoint rejected as DomainError
+    # 2. A refused mutation is an answer that says why
     bad = engine.mutate(
         {
+            "op": "link_entities",
             "subject": "service:billing-api",
             "predicate": "DEPENDS_ON",
             "object": "datastore:invoices-db",
         }
     )
-    assert isinstance(bad, Failure)
-    assert isinstance(bad.error, DomainError)
-    assert bad.error.code == "validation_error"
+    assert isinstance(bad, Success)
+    assert bad.value["ok"] is False
+    assert bad.value["issues"][0]["code"] == "invalid_endpoints"
 
     # 3. Search + propose + commit + revert
     sr = engine.search("billing invoices")
@@ -143,10 +143,11 @@ def test_lmdb_engine_lifecycle_reopen_persistence_and_rollback(tmp_path: Path) -
 
     prop = engine.propose(
         {
+            "op": "link_entities",
             "subject": "service:checkout",
             "predicate": "DEPENDS_ON",
             "object": "service:billing-api",
-            "summary": "checkout calls billing-api",
+            "description": "checkout calls billing-api",
         }
     )
     assert isinstance(prop, Success)
@@ -154,8 +155,9 @@ def test_lmdb_engine_lifecycle_reopen_persistence_and_rollback(tmp_path: Path) -
 
     cm = engine.commit(plan_id)
     assert isinstance(cm, Success)
-    assert cm.value["revision"] == 2
-    commit_id = cm.value["commit_id"]
+    assert cm.value["new_subgraph_versions"] == {"_global": 2}
+    assert engine.commit_status(plan_id).value["status"] == "committed"
+    commit_id = engine.commits(limit=1).value["commits"][0]["commit_id"]
 
     prev = engine.revert_preview(commit_id)
     assert isinstance(prev, Success)
@@ -238,10 +240,11 @@ def test_memory_engine_async_and_multithreaded_gil_release() -> None:
         for i in range(10):
             res = engine.mutate(
                 {
+                    "op": "link_entities",
                     "subject": f"service:svc-{i}",
                     "predicate": "DEPENDS_ON",
                     "object": "service:shared-core",
-                    "summary": f"service {i} depends on shared core",
+                    "description": f"service {i} depends on shared core",
                 }
             )
             assert isinstance(res, Success)
@@ -321,10 +324,13 @@ def test_managed_host_operation_endpoint_from_python(tmp_path: Path) -> None:
                 "operation": "mutate",
                 "selector": {"kind": "active", "value": None},
                 "payload": {
-                    "subject": "service:gateway",
-                    "predicate": "DEPENDS_ON",
-                    "object": "service:auth",
-                    "summary": "gateway calls auth",
+                    "mutation": {
+                        "op": "link_entities",
+                        "subject": "service:gateway",
+                        "predicate": "DEPENDS_ON",
+                        "object": "service:auth",
+                        "description": "gateway calls auth",
+                    }
                 },
                 "compatibility_ticket": None,
             }
@@ -332,7 +338,7 @@ def test_managed_host_operation_endpoint_from_python(tmp_path: Path) -> None:
         headers,
     )
     assert rec.status == 200
-    assert rec.json()["outcome"]["value"]["revision"] == 1
+    assert rec.json()["outcome"]["value"]["status"] == "applied"
 
     # Drain cleanly blocks subsequent operations with 503
     ep.drain_and_stop()

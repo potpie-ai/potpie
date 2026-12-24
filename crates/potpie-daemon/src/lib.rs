@@ -494,18 +494,19 @@ mod tests {
                     "request_id": "rec-1",
                     "operation": "mutate",
                     "selector": { "kind": "active", "value": null },
-                    "payload": {
+                    "payload": { "mutation": {
+                        "op": "link_entities",
                         "subject": "service:gateway",
                         "predicate": "DEPENDS_ON",
                         "object": "service:auth",
-                        "summary": "gateway authenticates requests through auth service"
-                    },
+                        "description": "gateway authenticates requests through auth service"
+                    } },
                     "compatibility_ticket": ticket
                 }),
             )
             .await;
             assert_eq!(st, 200, "rec: {rec}");
-            assert_eq!(rec["outcome"]["value"]["revision"], 1);
+            assert_eq!(rec["outcome"]["value"]["status"], "applied");
         }
 
         // 2. UI DNS rebinding guard blocks non-loopback Host header (403).

@@ -20,7 +20,7 @@ use potpie_core::inspection::{Drawn, Overview, Walk};
 use potpie_core::journal::{
     AccessLevel, CommitReceipt, JournalState, ResourceGuard, RestoreMode, RestorePlan,
 };
-use potpie_core::mutations::{batch_fingerprint, MutationBatch};
+use potpie_core::mutations::{batch_fingerprint, MutationBatch, MutationRisk};
 use potpie_core::ontology::EntityLabel;
 use potpie_core::snapshot::SnapshotV2;
 use roaring::RoaringBitmap;
@@ -408,46 +408,70 @@ pub struct StoredRollbackPreview {
     pub plan: RestorePlan,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Where a stored plan stands (`PLN-2` to `PLN-6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanStatus {
-    Proposed,
-    Applying,
+    #[default]
+    Validated,
+    /// Waits for an approval.
+    ReviewRequired,
+    /// A caller has started to write it.
+    Committing,
     Committed,
     Conflict,
     Expired,
-    Rejected,
 }
 
 impl PlanStatus {
-    /// True iff this terminal status represents a failed, never-applied plan
-    /// eligible for atomic owner retirement under `IdempotencyKeyV2.tla`.
-    pub const fn is_retirable_failure(self) -> bool {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Validated => "validated",
+            Self::ReviewRequired => "review_required",
+            Self::Committing => "committing",
+            Self::Committed => "committed",
+            Self::Conflict => "conflict",
+            Self::Expired => "expired",
+        }
+    }
+
+    /// Whether the plan ended without a write. Its idempotency key is then free
+    /// for a new plan (`IdempotencyKeyV2.tla`).
+    pub const fn has_failed(self) -> bool {
         matches!(self, Self::Conflict | Self::Expired)
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanApproval {
+    pub approved_by: String,
+    pub approved_at: UtcMicros,
+}
+
+/// A stored plan. Its change is stored apart from it, because the change never
+/// changes again ([`PlanStore::change`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanRecord {
     pub plan_id: PlanId,
     pub pot_id: PotId,
+    pub mutation_id: MutationId,
     pub idempotency_key: Option<String>,
-    pub request_fingerprint: Fingerprint,
-    pub batch_fingerprint: Option<Fingerprint>,
-    pub status: PlanStatus,
+    /// Whether the plan owns its idempotency key.
     pub reserves_idempotency: bool,
-    pub mutation_id: Option<MutationId>,
+    pub request_fingerprint: Fingerprint,
+    pub batch_fingerprint: Fingerprint,
+    pub status: PlanStatus,
+    pub risk: MutationRisk,
+    pub approval: Option<PlanApproval>,
+    /// The revision of the pot that the change was settled against.
+    pub expected_revision: Revision,
     pub committed_revision: Option<Revision>,
+    /// Who asked for the write, and what the journal says about it.
+    pub provenance: ProvenanceContext,
     pub created_at: UtcMicros,
+    pub expires_at: UtcMicros,
+    /// When the plan was started, or else when its status last changed.
     pub updated_at: UtcMicros,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReserveOutcome {
-    /// Caller's plan became the new owner of `(pot_id, idempotency_key)`.
-    Reserved(PlanRecord),
-    /// An existing owner matched `request_fingerprint` and was returned.
-    ExistingOwner(PlanRecord),
 }
 
 // ---------------------------------------------------------------------------
@@ -581,26 +605,36 @@ pub trait GraphJournal: Send + Sync {
 pub trait PlanStore: Send + Sync {
     fn get(&self, pot_id: &PotId, plan_id: &PlanId) -> Result<Option<PlanRecord>, StoreError>;
     fn list(&self, pot_id: &PotId) -> Result<Vec<PlanRecord>, StoreError>;
-    fn save(&self, record: &PlanRecord) -> Result<(), StoreError>;
-    fn compare_and_set(
+
+    /// The frozen change of a plan (`PLN-1`).
+    fn change(&self, pot_id: &PotId, plan_id: &PlanId)
+        -> Result<Option<MutationBatch>, StoreError>;
+
+    /// Stores a new plan with its change, in one transaction.
+    ///
+    /// If another plan owns the idempotency key, nothing is stored and the owner
+    /// is returned, unless it failed: then the new plan takes the key over
+    /// (`IdempotencyKeyV2.tla`). A key that belongs to another request gives
+    /// `StoreError::IdempotencyConflict`.
+    fn add(
         &self,
-        expected: &PlanRecord,
-        replacement: &PlanRecord,
-    ) -> Result<bool, StoreError>;
-    fn get_reservation(
+        plan: &PlanRecord,
+        change: &MutationBatch,
+    ) -> Result<Option<PlanRecord>, StoreError>;
+
+    /// The plan that owns an idempotency key.
+    fn owner_of(
         &self,
         pot_id: &PotId,
         idempotency_key: &str,
     ) -> Result<Option<PlanRecord>, StoreError>;
 
-    /// Atomic reservation governed by `IdempotencyKeyV2.tla`.
-    fn reserve_idempotency(
+    /// Replaces a plan that is still as `expected`.
+    fn compare_and_set(
         &self,
-        record: &PlanRecord,
-        idempotency_key: &str,
-        request_fingerprint: &Fingerprint,
-        retire_failed_owner: bool,
-    ) -> Result<ReserveOutcome, StoreError>;
+        expected: &PlanRecord,
+        replacement: &PlanRecord,
+    ) -> Result<bool, StoreError>;
 }
 
 pub trait VectorIndex: Send + Sync {

@@ -48,10 +48,13 @@ Timestamps are represented as UTC epoch microseconds (`UtcMicros(i64)`), avoidin
 ## 4. Semantic Mutation Validation & Lowering (`potpie_core::mutations`)
 
 - **MUT-1 (Closed Contract Version):** Only `""` / `None` (defaulting to `"v1.5"`) and `"v1.5"` are accepted; any other version returns `Err(UnsupportedContractVersion)`.
-- **MUT-2 (Evidence Gate):** Any mutation asserting `TruthClass::AuthoritativeFact` or `TruthClass::SourceObservation` MUST carry at least one evidence ref with a `STRONG_AUTHORITY` (`repository_metadata`, `authoritative_code`, `external_system`, `ci_run`, `user_statement`). Low-authority and subjective classes (`agent_claim`, `quality_finding`, `user_decision`, `preference`, `timeline_event`) do not require evidence.
+- **MUT-2 (Evidence Gate):** A claim with truth `authoritative_fact` or `source_observation` is refused without evidence. If none of its evidence has a strong authority (`repository_metadata`, `authoritative_code`, `external_system`, `ci_run`, `user_statement`), the answer warns about it. The other truth classes do not need evidence.
 - **MUT-3 (Entity Prefix Check):** `upsert_entity` / `patch_entity` / `link_entities` / `assert_claim` enforce that an entity's key prefix matches its declared `EntityLabel`'s canonical `key_prefix`.
 - **MUT-4 (Deterministic Fingerprints):** `request_fingerprint` hashes the canonical request payload excluding `expected_subgraph_versions`; `batch_fingerprint` hashes the lowered `MutationBatch`. Identical logical inputs always produce identical 64-hex SHA-256 digests.
 - **MUT-5 (One Entity, One Claim):** A lowered batch holds one entity per canonical key and one claim per claim key, endpoints and source ref. The first operation to set an entity's property wins. The last operation to make a claim wins. An entity never makes a claim about itself.
+- **MUT-6 (Every Problem at Once):** A check names every problem of every operation, with its position in the request. An error refuses the whole request. A warning never does.
+- **MUT-7 (Engine Properties):** A caller cannot write a property that the engine manages: identities, provenance, and the state of an entity type that has states. A state changes only by `transition_state`, along the transitions of the contract.
+- **MUT-8 (Events Are Claims):** An event gives one claim for its actor and one for each target and mention. A merge and a change of state each give one claim, which keeps their reason, and mark the entity itself. A correction ends only the claims that fit its environment, subgraph and source. If it names a predicate, it must fit exactly one open claim or give the record IDs.
 
 ## 5. Uniform Ranker & Weighted RRF (`potpie_core::ranking`)
 
@@ -197,7 +200,7 @@ A claim whose source changed is marked in every view.
 
 - **HST-1 (Newest First):** Plans and claims share one list, newest first, of at most `limit` entries. The limit follows QLT-1. A plan has the time of its commit, or of its creation if it was not committed. A claim has the time when it ended, or else started, or else was observed.
 - **HST-2 (Every Filter Counts):** An entry passes every filter of the request. A plan is about the claims that its commit made. It is in the window if it was created or committed in it, and a claim if it started in it.
-- **HST-3 (Known Plans Only):** A filter for a claim, an entity or a subgraph cannot see into a plan that was not committed, because the plan does not record what it would write. The answer then says how many such plans it left out. Checkpoint 3 stores the operations of a plan and removes this rule.
+- **HST-3 (Planned Changes):** A plan that was not committed is about the entities, claims and subgraphs that its frozen change would write or end. A filter finds it by those.
 - **HST-4 (Resume):** With `until` and `until_plan_id` from the last plan of a page, the next page starts at the plan after it. No plan repeats or is lost, even if several have the same time.
 
 ## 17. Matching a Scope (`potpie_core::scope`)
@@ -224,7 +227,12 @@ Kani proves SCP-1, SCP-2 and the bounds of SCP-6 for every combination of kinds.
 - **PLN-2 (Approval):** A plan of medium or high risk lands only after someone approved it, at `propose` or at `commit`.
 - **PLN-3 (Lands Once):** One transaction in the graph store looks for the receipt of the plan, compares the revision, and writes the change, the new revision and the receipt. A plan therefore lands at most once, for any number of callers and crashes. A caller that finds the receipt gets the answer of the first write.
 - **PLN-4 (Deadline):** The deadline stops a plan that no caller has started. A started plan does not expire, because its change can be in the graph already. Any caller can take over a started plan at once.
-- **PLN-5 (Conflict):** A plan whose pot has a newer revision ends as `conflict`. A plan that ended as `conflict` or `expired` never lands.
+- **PLN-5 (Conflict):** A plan whose pot has a newer revision ends as `conflict`, also when it still waits for an approval. A plan that ended as `conflict` or `expired` never lands.
 - **PLN-6 (Final):** A plan that ended never changes its status again.
+- **PLN-7 (One Request, One Key):** An idempotency key finds the plan of the first request, before anything is settled again. Another request with that key is refused. A plan that ended as `conflict` or `expired` gives its key to the next plan of the same request (`IdempotencyKeyV2.tla`). A request that is refused stores no plan, so its key stays free.
+
+`mutate` and `record` plan again, up to three times, if another write comes first. They store their plan as started, which saves one transaction.
+
+The status and the change of a plan are separate records. The change is written once, so a step of the status costs the same for every size of change.
 
 `tla/DurablePlan.tla` checks PLN-2 to PLN-6 with three callers that can stop at every step. Three weaker versions must fail: a started plan that expires, a revision that is compared before the receipt, and a comparison outside the transaction of the write.

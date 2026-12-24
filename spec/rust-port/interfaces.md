@@ -177,30 +177,16 @@ pub trait GraphJournal: Send + Sync {
 ### Plan, Inbox, Resource, Vector & Embedder Traits
 
 ```rust
-pub enum ReserveOutcome {
-    /// Caller's plan became the new owner of (pot_id, idempotency_key).
-    Reserved(PlanRecord),
-    /// An existing owner matched request_fingerprint and was returned.
-    ExistingOwner(PlanRecord),
-}
-
 pub trait PlanStore: Send + Sync {
     fn get(&self, pot_id: &PotId, plan_id: &PlanId) -> Result<Option<PlanRecord>, StoreError>;
     fn list(&self, pot_id: &PotId) -> Result<Vec<PlanRecord>, StoreError>;
-    fn save(&self, record: &PlanRecord) -> Result<(), StoreError>;
+    /// The frozen change of a plan. It is written once, apart from the status.
+    fn change(&self, pot_id: &PotId, plan_id: &PlanId) -> Result<Option<MutationBatch>, StoreError>;
+    /// Stores a plan with its change, or returns the plan that owns its
+    /// idempotency key. A failed owner gives the key up (IdempotencyKeyV2.tla).
+    fn add(&self, plan: &PlanRecord, change: &MutationBatch) -> Result<Option<PlanRecord>, StoreError>;
+    fn owner_of(&self, pot_id: &PotId, idempotency_key: &str) -> Result<Option<PlanRecord>, StoreError>;
     fn compare_and_set(&self, expected: &PlanRecord, replacement: &PlanRecord) -> Result<bool, StoreError>;
-    fn get_reservation(&self, pot_id: &PotId, idempotency_key: &str) -> Result<Option<PlanRecord>, StoreError>;
-    /// Atomic reservation governed by IdempotencyKeyV2.tla.
-    /// When `retire_failed_owner` is true, an existing owner with the same
-    /// request_fingerprint whose status is `Conflict` or `Expired` (and never landed)
-    /// is atomically demoted (`reserves = false`) as the new record becomes owner.
-    fn reserve_idempotency(
-        &self,
-        record: &PlanRecord,
-        idempotency_key: &str,
-        request_fingerprint: &Fingerprint,
-        retire_failed_owner: bool,
-    ) -> Result<ReserveOutcome, StoreError>;
 }
 
 pub trait InboxStore: Send + Sync {

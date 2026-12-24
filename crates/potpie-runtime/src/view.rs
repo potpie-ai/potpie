@@ -909,7 +909,7 @@ fn has(request: &ReadRequest, key: &str) -> bool {
 mod tests {
     use std::sync::Arc;
 
-    use potpie_protocol::{Operation, OperationResult, Payload};
+    use potpie_protocol::{OperationResult, Payload};
     use potpie_store_memory::{MemoryGraphStore, MemoryPlanStore, MemoryVectorIndex};
 
     use super::*;
@@ -921,6 +921,15 @@ mod tests {
         MemoryVectorIndex,
         DeterministicHashEmbedder,
     >;
+
+    fn mutate(runtime: &Runtime, mutation: Value) {
+        let request = serde_json::from_value(json!({ "mutation": mutation })).unwrap();
+        let answer = runtime.execute(&"pot".into(), Payload::Mutate(request), "test");
+        let Ok(OperationResult::Mutate(result)) = answer else {
+            panic!("the write failed");
+        };
+        assert!(result.ok, "{result:?}");
+    }
 
     /// `a -> b -> c -> d` in production, with `b -> e` in staging.
     fn services() -> Runtime {
@@ -938,15 +947,14 @@ mod tests {
             ("b", "e", "staging"),
         ] {
             let claim = json!({
+                "op": "link_entities",
                 "subject": format!("service:{from}"),
                 "predicate": "DEPENDS_ON",
                 "object": format!("service:{to}"),
                 "environment": environment,
-                "summary": format!("{from} calls {to}"),
+                "description": format!("{from} calls {to}"),
             });
-            runtime
-                .dispatch(&"pot".into(), Operation::Mutate, &claim, "test")
-                .unwrap();
+            mutate(&runtime, claim);
         }
         runtime
     }
@@ -1085,11 +1093,10 @@ mod tests {
             ("bug_pattern:other", "REPRODUCES", "service:b"),
             ("fix:other", "RESOLVED", "bug_pattern:other"),
         ] {
-            let claim = json!({ "subject": subject, "predicate": predicate, "object": object,
-                "summary": format!("{subject} {object}") });
-            runtime
-                .dispatch(&pot, Operation::Mutate, &claim, "test")
-                .unwrap();
+            let claim = json!({ "op": "link_entities", "subject": subject,
+                "predicate": predicate, "object": object,
+                "description": format!("{subject} {object}") });
+            mutate(&runtime, claim);
         }
         let bugs = json!({ "view": "debugging.prior_occurrences", "scope": { "service": "a" } });
         let found = read(&runtime, bugs);

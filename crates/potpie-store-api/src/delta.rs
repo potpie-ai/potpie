@@ -17,7 +17,7 @@ use potpie_core::journal::{
     AccessLevel, CommitReceipt, JournalRecord, JournalRecordKind, JournalState, RecordChange,
     RestoreRecord,
 };
-use potpie_core::mutations::{EdgeUpsert, InvalidationOp, MutationBatch};
+use potpie_core::mutations::{ClosedClaim, EdgeUpsert, InvalidationOp, MutationBatch};
 use potpie_core::ontology::{EntityLabel, EvidenceStrength, TruthClass};
 use potpie_core::settle::{settle, settled_row};
 use potpie_core::snapshot::SnapshotV2;
@@ -106,7 +106,9 @@ pub fn settle_batch<V: ClaimView>(
     let singletons = default_singleton_predicates();
     let mut write = Write::new(view);
     for invalidation in &mut batch.invalidations {
-        invalidation.target_claim_record_ids = write.invalidate(invalidation)?;
+        invalidation.closed = write.invalidate(invalidation)?;
+        let closed = invalidation.closed.iter();
+        invalidation.target_claim_record_ids = closed.map(|one| one.record_id.clone()).collect();
     }
     let mut resolutions = Vec::with_capacity(batch.edge_upserts.len());
     for (index, edge) in batch.edge_upserts.iter().enumerate() {
@@ -372,8 +374,8 @@ impl<'a, V: ClaimView> Write<'a, V> {
         }
     }
 
-    /// Closes the open claims that `target` names, and returns their IDs.
-    fn invalidate(&mut self, target: &InvalidationOp) -> Result<Vec<String>, V::Error> {
+    /// Closes the open claims that `target` names.
+    fn invalidate(&mut self, target: &InvalidationOp) -> Result<Vec<ClosedClaim>, V::Error> {
         let named = if !target.target_claim_record_ids.is_empty() {
             let mut named = Vec::new();
             for record_id in &target.target_claim_record_ids {
@@ -389,6 +391,7 @@ impl<'a, V: ClaimView> Write<'a, V> {
         } else {
             Vec::new()
         };
+        let named = named.into_iter().filter(|claim| is_meant(target, claim));
         let mut closed = Vec::new();
         for stored in named {
             // An earlier operation of the batch may have closed it.
@@ -402,7 +405,12 @@ impl<'a, V: ClaimView> Write<'a, V> {
             let ended =
                 close_claim_at(&claim, target.valid_to, target.valid_to).map_err(lifecycle)?;
             if ended.interval != claim.interval {
-                closed.push(ended.record_id.clone());
+                closed.push(ClosedClaim {
+                    record_id: ended.record_id.clone(),
+                    claim_key: ended.claim_key.clone(),
+                    before: claim.interval,
+                    after: ended.interval,
+                });
                 self.set_claim(ended)?;
             }
         }
@@ -482,6 +490,17 @@ impl<'a, V: ClaimView> Write<'a, V> {
             claims: self.claims.into_values().filter(Change::is_real).collect(),
         }
     }
+}
+
+/// Whether a correction means `claim`, among those that it points at.
+fn is_meant(target: &InvalidationOp, claim: &ClaimRow) -> bool {
+    let fits = |asked: &Option<String>, has: &Option<String>| asked.is_none() || asked == has;
+    let keys = &target.target_claim_keys;
+    (keys.is_empty() || keys.contains(&claim.claim_key))
+        && fits(&target.environment, &claim.environment)
+        && fits(&target.subgraph, &claim.subgraph)
+        && fits(&target.source_system, &claim.source_system)
+        && fits(&target.source_ref, &claim.source_ref)
 }
 
 fn lifecycle(error: ClaimLifecycleError) -> StoreError {

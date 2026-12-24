@@ -824,7 +824,6 @@ where
         &pot_id,
         Operation::Commits,
         &serde_json::json!({ "limit": q.limit.unwrap_or(50) }),
-        "ui",
     ) {
         Ok(val) => Json(val).into_response(),
         Err(e) => proto_to_ui_error(e),
@@ -861,7 +860,6 @@ where
         &pot_id,
         Operation::CommitShow,
         &serde_json::json!({ "commit_id": q.commit_id }),
-        "ui",
     ) {
         Ok(val) => Json(val).into_response(),
         Err(e) => proto_to_ui_error(e),
@@ -892,7 +890,6 @@ where
         &pot_id,
         Operation::JournalStatus,
         &serde_json::json!({}),
-        "ui",
     ) {
         Ok(val) => Json(val).into_response(),
         Err(e) => proto_to_ui_error(e),
@@ -974,7 +971,6 @@ where
         &pot_id,
         op,
         &serde_json::json!({ "target_commit_id": body.target_commit_id }),
-        "ui",
     ) {
         Ok(val) => Json(val).into_response(),
         Err(e) => proto_to_ui_error(e),
