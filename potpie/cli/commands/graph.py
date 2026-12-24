@@ -844,9 +844,7 @@ def timeline_recent(
         read_limit = _service_limit_for_read(
             subgraph="recent_changes",
             view="timeline",
-            format_=_effective_requested_format(
-                subgraph="recent_changes", view="timeline", requested=format_
-            ),
+            format_="events",
             requested_limit=limit,
         )
         result = run_engine_operation(
@@ -881,6 +879,15 @@ def timeline_recent(
                 message=_error_message_from_result(payload),
                 detail=with_adjustments(payload, tuple(adjustments)),
                 next_action=payload.get("recommended_next_action"),
+            )
+        if format_ == "raw" and len(result.items) > limit:
+            # Fetched wide so a time window can find its events; raw prints
+            # every item it is given, so the cut to --limit happens here.
+            note = f"omitted_items={len(result.items) - limit}: use a larger --limit"
+            result = replace(
+                result,
+                items=result.items[:limit],
+                warnings=(*result.warnings, note),
             )
         _emit_read(
             result,

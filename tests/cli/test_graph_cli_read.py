@@ -335,16 +335,21 @@ def test_timeline_recent_passes_project_scope_and_time_window() -> None:
     assert emitted["event_count"] == 2
 
 
-def test_timeline_recent_raw_format_fetches_only_the_requested_limit() -> None:
+def test_timeline_recent_raw_format_cuts_items_to_the_limit() -> None:
     _common.set_json(True)
-    graph_service = _Graph(read_result=_timeline_env())
+    env = _timeline_env()
+    items = tuple({**env.items[0], "entity_key": f"activity:{n}"} for n in range(3))
+    graph_service = _Graph(read_result=replace(env, items=items))
     _common.set_runtime(_Host(graph_service))
 
     result = CliRunner().invoke(graph.timeline_app, ["--format", "raw", "--limit", "1"])
 
     assert result.exit_code == 0
-    # Raw items are printed as fetched, so the fetch itself has to stay within --limit.
-    assert graph_service.read_request.limit == 1
+    # The fetch stays wide: a narrow one can miss the events of a time window.
+    assert graph_service.read_request.limit == 40
+    emitted = json.loads(result.output)
+    assert [item["entity_key"] for item in emitted["items"]] == ["activity:0"]
+    assert emitted["warnings"] == ["omitted_items=2: use a larger --limit"]
 
 
 def test_graph_read_table_format_renders_pipe_table() -> None:
