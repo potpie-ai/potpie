@@ -31,7 +31,7 @@ For exit codes, see [Exit codes](#exit-codes).
 | `potpie search "<query>"` | Look up a known phrase or entity. Options: `--include`, `--intent`, `--scope key:value`, `--limit` (default `12`), `--profile`, `--profile-plan N`. See [Profile a search](#profile-a-search). |
 | `potpie record --type <type> --summary "<text>"` | Write a record. Options: `--detail key=value` (repeatable), `--scope key:value`. |
 | `potpie status` | Show host, pot, backend, and skill readiness. Options: `--intent` (default `feature`), `--harness` (default `claude`). |
-| `potpie timeline recent` | List recent project events. Options: `--window`, `--since`, `--until`, `--service`, `--query`, `--query-threshold`, `--limit`, `--format`, `--detail`, `--relations`. |
+| `potpie timeline recent` | List recent project events. Options: `--window`, `--since`, `--until`, `--service`, `--query`, `--limit`, `--format`, `--detail`, `--relations`. |
 
 For record types, evidence families, and intents, see
 [Records, families, and intents](/products/potpie/reference/records-and-families/).

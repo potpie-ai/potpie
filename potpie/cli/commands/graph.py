@@ -788,10 +788,10 @@ def graph_read(
 @timeline_app.command("recent")
 def timeline_recent(
     query: str = typer.Option(None, "--query"),
-    query_threshold: float = typer.Option(
-        0.70,
+    query_threshold: float | None = typer.Option(
+        None,
         "--query-threshold",
-        help="Minimum semantic similarity for --query matches (0.0-1.0).",
+        help="Not supported by the timeline view; any value is refused.",
     ),
     since: str = typer.Option(None, "--since", help="ISO instant lower bound."),
     until: str = typer.Option(None, "--until", help="ISO instant upper bound."),
@@ -879,6 +879,15 @@ def timeline_recent(
                 message=_error_message_from_result(payload),
                 detail=with_adjustments(payload, tuple(adjustments)),
                 next_action=payload.get("recommended_next_action"),
+            )
+        if format_ == "raw" and len(result.items) > limit:
+            # Fetched wide so a time window can find its events; raw prints
+            # every item it is given, so the cut to --limit happens here.
+            note = f"omitted_items={len(result.items) - limit}: use a larger --limit"
+            result = replace(
+                result,
+                items=result.items[:limit],
+                warnings=(*result.warnings, note),
             )
         _emit_read(
             result,

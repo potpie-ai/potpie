@@ -329,8 +329,27 @@ def test_timeline_recent_passes_project_scope_and_time_window() -> None:
     assert req.scope == {}
     assert req.limit == 40
     assert req.since is not None
+    # The timeline view refuses query_threshold, so it is sent only when asked for.
+    assert req.query_threshold is None
     emitted = json.loads(result.output)
     assert emitted["event_count"] == 2
+
+
+def test_timeline_recent_raw_format_cuts_items_to_the_limit() -> None:
+    _common.set_json(True)
+    env = _timeline_env()
+    items = tuple({**env.items[0], "entity_key": f"activity:{n}"} for n in range(3))
+    graph_service = _Graph(read_result=replace(env, items=items))
+    _common.set_runtime(_Host(graph_service))
+
+    result = CliRunner().invoke(graph.timeline_app, ["--format", "raw", "--limit", "1"])
+
+    assert result.exit_code == 0
+    # The fetch stays wide: a narrow one can miss the events of a time window.
+    assert graph_service.read_request.limit == 40
+    emitted = json.loads(result.output)
+    assert [item["entity_key"] for item in emitted["items"]] == ["activity:0"]
+    assert emitted["warnings"] == ["omitted_items=2: use a larger --limit"]
 
 
 def test_graph_read_table_format_renders_pipe_table() -> None:
