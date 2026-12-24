@@ -1608,7 +1608,7 @@ def test_verification_tells_only_that_a_hidden_writer_changed_the_content(notes)
     assert "their secret" in str(host.runtime.verify_commit(mine, pot_id=POT))
 
 
-def test_verification_does_not_move_with_what_hidden_sources_write():
+def test_verification_does_not_move_with_what_hidden_sources_write(monkeypatch):
     host = _Host()
     # A source the reader may not open knew service:b before their own did.
     host.write(REPO_B, "service:b", subject="service:x", name="b", source_id=2)
@@ -1641,6 +1641,26 @@ def test_verification_does_not_move_with_what_hidden_sources_write():
     changed = verify(None, None)
     assert changed["checked_revision"] > whole["checked_revision"]
     assert changed["quality_counts"] != whole["quality_counts"]
+
+    # Nor does one that writes while the check reads.
+    queries = type(host.runtime.backend.claim_query)
+    find_claims, raced = queries.find_claims, []
+
+    def write_then_find(self, *args, **kwargs):
+        if not raced:
+            raced.append(True)
+            allowed, ids = host.allowed, host.allowed_ids
+            host.allowed = host.allowed_ids = None
+            host.write(REPO_C, "service:v", subject="service:u", source_id=3)
+            host.allowed, host.allowed_ids = allowed, ids
+        return find_claims(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queries, "find_claims", write_then_find)
+        assert verify([REPO_A], [1]) == before and raced
+        # A reader of the whole pot is still told to check again.
+        raced.clear()
+        assert verify(None, None)["outcome"] == "inconclusive" and raced
 
     # Once it renames service:b, that it did is told, and not who knew it.
     host.write(REPO_C, "service:b", subject="service:w", name="c", source_id=3)

@@ -139,7 +139,7 @@ def _verify_ingestion_commit(
     else:
         before_quality, after_quality = None, _QUALITY_NOT_CHECKED
     after_versions = _subgraph_versions(backend, pot_id)
-    if before_versions != after_versions:
+    if whole_pot and before_versions != after_versions:
         return inconclusive_verification(
             plan_id=record.plan_id,
             pot_id=pot_id,
