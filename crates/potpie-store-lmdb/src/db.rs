@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 use heed::byteorder::BE;
 use heed::types::{Bytes, Str, U32, U64};
 use heed::{Database, Env, EnvFlags, EnvOpenOptions, MdbError, RoTxn, RwTxn};
-use potpie_core::identity::{pot_dir_name, MAX_NAME_BYTES};
+use potpie_core::identity::pot_dir_name;
 use potpie_core::journal::{JournalLimits, JournalState};
 use potpie_store_api::{DurabilityMode, LocalStoreOptions, PotId, Revision, StoreError};
 use roaring::RoaringBitmap;
@@ -470,8 +470,10 @@ pub fn map_heed_err(err: heed::Error) -> StoreError {
 }
 
 /// LMDB refuses an empty key and a longer one, so none is stored.
+const MAX_KEY_BYTES: usize = potpie_core::identity::MAX_NAME_BYTES;
+
 pub fn is_key(key: &str) -> bool {
-    !key.is_empty() && key.len() <= MAX_NAME_BYTES
+    !key.is_empty() && key.len() <= MAX_KEY_BYTES
 }
 
 /// The value under `key`, which a caller may have made up.
