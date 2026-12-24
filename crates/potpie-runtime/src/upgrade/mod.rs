@@ -680,8 +680,9 @@ fn settings(home: &Path) -> Result<(), UpgradeError> {
     }
     // It has the model in a form that only the Python release can load.
     settings.remove("embedding_cache");
-    if let Some("qdrant" | "qdrant_edge") = settings.get("resource_index").and_then(Value::as_str) {
-        settings.remove("resource_index");
+    // These name an index and a device that this release does not have.
+    for key in ["resource_index", "embedding_device"] {
+        settings.remove(key);
     }
     if settings != before {
         let bytes = serde_json::to_vec_pretty(&settings)

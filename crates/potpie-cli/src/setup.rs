@@ -286,17 +286,9 @@ impl Setup<'_> {
     async fn start_daemon(&self) -> Outcome {
         let daemon = Daemon::connect(&self.session.home, true).await?;
         let status = daemon.status().await?;
-        let (runs, wanted) = (&status.backend_profile, &self.arguments.backend);
-        if let Some(wanted) = wanted.as_ref().filter(|wanted| *wanted != runs) {
-            return Err(ClientError::unavailable(
-                "backend_mismatch",
-                format!("the daemon runs with the profile '{runs}' and not '{wanted}'"),
-                Some("run 'potpie daemon restart'".to_owned()),
-            ));
-        }
         done(format!(
-            "ready with the profile '{runs}' (pid {})",
-            status.pid
+            "ready with the profile '{}' (pid {})",
+            status.backend_profile, status.pid
         ))
     }
 

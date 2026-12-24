@@ -278,6 +278,26 @@ fn an_upgrade_needs_room_for_four_copies() {
     assert_eq!(refused.code, "disk_full");
 }
 
+/// `config` must not show a store, an index or a device that is not in use.
+#[test]
+fn an_upgrade_leaves_no_setting_that_this_release_ignores() {
+    let dir = home("2.1.0");
+    fs::write(
+        dir.path().join(CONFIG_FILENAME),
+        br#"{"backend":"embedded","embedder":"local","embedding_device":"cuda",
+            "resource_index":"qdrant_hybrid"}"#,
+    )
+    .unwrap();
+    upgrade(dir.path(), None, &no_env).unwrap();
+    let left: Value = read_json(&dir.path().join(CONFIG_FILENAME))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        left,
+        serde_json::json!({"backend": "lmdb", "embedder": "local"})
+    );
+}
+
 /// UPG-3: without the release that wrote a graph, nothing changes.
 #[test]
 fn a_graph_that_nobody_can_read_stops_the_upgrade() {

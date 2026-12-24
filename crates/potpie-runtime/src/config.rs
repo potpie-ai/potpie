@@ -137,10 +137,10 @@ pub const SETTINGS: [SettingSpec; 18] = [
     },
     SettingSpec {
         key: "backend",
-        description: "Graph backend profile: lmdb, memory, or falkordb.",
+        description: "Graph backend profile. This release has one, lmdb.",
         default_value: Some("lmdb"),
         env_var: Some("CONTEXT_ENGINE_BACKEND"),
-        choices: &["lmdb", "memory", "falkordb"],
+        choices: &["lmdb"],
         pot_scoped: false,
     },
     SettingSpec {
@@ -186,10 +186,10 @@ pub const SETTINGS: [SettingSpec; 18] = [
     },
     SettingSpec {
         key: "embedding_device",
-        description: "Where the embedding model runs: auto, cpu, or cuda.",
+        description: "Where the embedding model runs. This release uses the CPU.",
         default_value: Some("auto"),
         env_var: Some("CONTEXT_ENGINE_EMBEDDING_DEVICE"),
-        choices: &["auto", "cpu", "cuda"],
+        choices: &["auto", "cpu"],
         pot_scoped: false,
     },
     SettingSpec {
@@ -221,7 +221,7 @@ pub const SETTINGS: [SettingSpec; 18] = [
         description: "Retrieval index over stored document chunks.",
         default_value: Some("sqlite_fts5"),
         env_var: Some("CONTEXT_ENGINE_RESOURCE_INDEX"),
-        choices: &["sqlite_fts5", "none"],
+        choices: &["sqlite_fts5"],
         pot_scoped: false,
     },
     SettingSpec {
