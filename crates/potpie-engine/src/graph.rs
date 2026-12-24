@@ -17,8 +17,8 @@ use potpie_protocol::BoundaryError;
 use potpie_store_api::delta::Delta;
 use potpie_store_api::restore::{CommitFilter, CommitPage};
 use potpie_store_api::{
-    ClaimQueryFilter, ClaimSummary, EntityKey, GraphSlice, GraphStore, PlanRecord, PotId, Reader,
-    Revision, StoreError,
+    ClaimQueryFilter, ClaimSummary, EntityKey, GraphSlice, GraphStore, Near, PlanRecord, PotId,
+    Reader, Revision, StoreError,
 };
 use serde_json::Value;
 
@@ -47,6 +47,18 @@ impl ScopedGraph<'_> {
     pub fn find_claims(&self, filter: &ClaimQueryFilter) -> Result<Vec<ClaimRow>, BoundaryError> {
         let claims = self.store.find_claims(self.reader, filter);
         self.clean(claims).map_err(store_to_proto)
+    }
+
+    /// The claims, and how close each one is to `near` if that is known.
+    pub fn find_similar_claims(
+        &self,
+        filter: &ClaimQueryFilter,
+        near: &Near<'_>,
+    ) -> Result<Vec<(ClaimRow, Option<f32>)>, BoundaryError> {
+        let found = self.store.find_similar_claims(self.reader, filter, near);
+        let (claims, scores): (Vec<_>, Vec<_>) = found.map_err(store_to_proto)?.into_iter().unzip();
+        let claims = self.clean(Ok(claims)).map_err(store_to_proto)?;
+        Ok(claims.into_iter().zip(scores).collect())
     }
 
     pub fn entity_labels(

@@ -282,19 +282,20 @@ impl Delta {
         for (record_id, undone) in &claims {
             unchanged_since(view.claim(record_id)? == undone.before, record_id)?;
         }
+        let mut scopes: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+        for claim in claims.values().filter_map(|one| one.after.as_ref()) {
+            let ids = scopes.entry(scope(claim)).or_default();
+            ids.insert(claim.record_id.clone());
+        }
+        let checked: Vec<_> = scopes.keys().cloned().collect();
         let mut write = Write {
             view,
             entities,
             claims,
+            scopes,
         };
         write.check_ends()?;
-        let scopes: BTreeSet<_> = write
-            .claims
-            .values()
-            .filter_map(|one| one.after.as_ref())
-            .map(|claim| (claim.subject_key.clone(), claim.predicate.clone()))
-            .collect();
-        for (subject, predicate) in &scopes {
+        for (subject, predicate) in &checked {
             write.check_history(subject, predicate)?;
         }
         Ok(write.finish())
@@ -397,6 +398,8 @@ struct Write<'a, V> {
     view: &'a mut V,
     entities: BTreeMap<String, Change<GraphEntity>>,
     claims: BTreeMap<String, Change<ClaimRow>>,
+    /// The record IDs in `claims`, by subject and predicate.
+    scopes: BTreeMap<(String, String), BTreeSet<String>>,
 }
 
 impl<V: GraphView> Write<'_, V> {
@@ -471,6 +474,7 @@ impl<'a, V: ClaimView> Write<'a, V> {
             view,
             entities: BTreeMap::new(),
             claims: BTreeMap::new(),
+            scopes: BTreeMap::new(),
         }
     }
 
@@ -563,6 +567,8 @@ impl<'a, V: ClaimView> Write<'a, V> {
     }
 
     fn set_claim(&mut self, claim: ClaimRow) -> Result<(), V::Error> {
+        let ids = self.scopes.entry(scope(&claim)).or_default();
+        ids.insert(claim.record_id.clone());
         if let Some(change) = self.claims.get_mut(&claim.record_id) {
             change.after = Some(claim);
             return Ok(());
@@ -579,12 +585,10 @@ impl<'a, V: ClaimView> Write<'a, V> {
     fn history(&mut self, subject: &str, predicate: &str) -> Result<Vec<ClaimRow>, V::Error> {
         let mut history = self.view.claims_from(subject, predicate)?;
         history.retain(|claim| !self.claims.contains_key(&claim.record_id));
-        let written = self.claims.values().filter_map(|one| one.after.as_ref());
-        history.extend(
-            written
-                .filter(|claim| claim.subject_key == subject && claim.predicate == predicate)
-                .cloned(),
-        );
+        let scope = (subject.to_owned(), predicate.to_owned());
+        let ids = self.scopes.get(&scope).into_iter().flatten();
+        let written = ids.filter_map(|id| self.claims.get(id)?.after.as_ref());
+        history.extend(written.cloned());
         Ok(history)
     }
 
@@ -606,6 +610,10 @@ impl<'a, V: ClaimView> Write<'a, V> {
             claims: self.claims.into_values().filter(Change::is_real).collect(),
         }
     }
+}
+
+fn scope(claim: &ClaimRow) -> (String, String) {
+    (claim.subject_key.clone(), claim.predicate.clone())
 }
 
 /// Whether a correction means `claim`, among those that it points at.

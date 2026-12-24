@@ -1,18 +1,12 @@
-//! Per-pot LMDB (`heed`) + `RoaringBitmap` storage backend and pure-Rust
-//! `SQ8` + `f32` rescore vector index for Potpie (`potpie-store-lmdb`).
+//! The local stores: one LMDB environment for each pot, with its claim vectors
+//! in files beside it, and SQLite for documents.
 //!
-//! Built directly from the DGX Spark C5 local storage benchmark results:
-//! - Per-pot LMDB environment with bounded LRU handle eviction (`3 FDs/pot`)
-//!   and automatic `map_size` growth on `MapFull`.
-//! - `RoaringBitmap` secondary indexes with minority-set indexing
-//!   (`_invalidated`, `_retired`) rather than `_active`.
-//! - Co-located per-pot `PlanStore` eliminating cross-pot plan lock contention.
-//! - Pure-Rust flat `SQ8` (`i8`) + top-80 `f32` rescore `VectorIndex` with zero
-//!   C++ dependency.
+//! Several processes can use one home. `spec/rust-port/core-invariants.md`
+//! section 22 has the rules for that.
 
 pub mod db;
 pub mod resources;
-pub mod vector;
+mod vector;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -36,35 +30,40 @@ use potpie_store_api::restore::{
     self, commit_sequence, AppliedRestore, CommitFilter, CommitPage, JournalView, RestoreRequest,
 };
 use potpie_store_api::{
-    AppliedMutation, ClaimQuery, ClaimQueryFilter, ClaimSummary, EntityKey, Fingerprint,
-    GraphAnalytics, GraphCounts, GraphEntity, GraphInspection, GraphJournal, GraphMutationDoor,
-    GraphSlice, GraphSnapshot, InboxChange, InboxFilter, InboxItem, InboxRefusal, InboxStore,
-    LocalStoreOptions, MutationExecutionLookup, MutationId, MutationReceipt, MutationResult,
-    PlanId, PlanRecord, PlanStore, PotId, PreparedMutation, ProvenanceContext, Reader, Revision,
-    StoreError, WriteDisposition,
+    claim_text, AppliedMutation, ClaimIndex, ClaimIndexStatus, ClaimQuery, ClaimQueryFilter,
+    ClaimSummary, Embedder, EntityKey, Fingerprint, GraphAnalytics, GraphCounts, GraphEntity,
+    GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot, InboxChange,
+    InboxFilter, InboxItem, InboxRefusal, InboxStore, LocalStoreOptions, MutationExecutionLookup,
+    MutationId, MutationReceipt, MutationResult, Near, PlanId, PlanRecord, PlanStore, PotId,
+    PreparedMutation, ProvenanceContext, Reader, Revision, StoreError, WriteDisposition,
 };
 use roaring::RoaringBitmap;
 use serde::Serialize;
 
 use crate::db::{
-    bitmap_insert, bitmap_remove, is_key, lookup, map_heed_err, read_bitmap, BitmapBucket, PotDb,
-    PotPool, TxnErr,
+    is_key, lookup, map_heed_err, read_bitmap, write_bitmap, BitmapBucket, PotDb, PotPool, TxnErr,
 };
 pub use crate::resources::SqliteResourceStore;
-pub use crate::vector::Sq8VectorIndex;
+use crate::vector::VectorFiles;
 
 /// Persistent per-pot LMDB store implementing all Potpie graph and plan traits.
 pub struct LmdbStore {
     pool: PotPool,
+    vectors: VectorFiles,
 }
 
 impl LmdbStore {
     pub fn open(root: impl Into<PathBuf>, options: LocalStoreOptions) -> Result<Self, StoreError> {
-        let pool = PotPool::new(root.into(), options)?;
-        Ok(Self { pool })
+        let root = root.into();
+        let vectors = VectorFiles::new(root.clone(), options);
+        let pool = PotPool::new(root, options)?;
+        Ok(Self { pool, vectors })
     }
 
+    /// Makes the writes of a store in bulk mode safe against a power failure.
     pub fn sync_pot(&self, pot_id: &PotId) -> Result<(), StoreError> {
+        // First the vectors, because the marks say what is missing (`IDX-4`).
+        self.vectors.sync(pot_id)?;
         let db = self.pool.get_or_open(pot_id)?;
         db.force_sync()
     }
@@ -217,8 +216,67 @@ fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
     serde_json::to_vec(value).map_err(|error| StoreError::Internal(error.to_string()))
 }
 
-/// Stores one changed claim and moves it only in the indexes whose key changed.
-fn write_claim(db: &PotDb, wtxn: &mut RwTxn<'_>, change: &Change<ClaimRow>) -> Result<(), TxnErr> {
+/// The claims that one commit puts into bitmaps and takes out of them.
+///
+/// A bitmap grows with the pot, so a commit writes each one once, and not once
+/// for each claim.
+#[derive(Default)]
+struct IndexMoves(BTreeMap<(Index, String), [RoaringBitmap; 2]>);
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Index {
+    All,
+    Predicate,
+    Subject,
+    Object,
+    Subgraph,
+    Environment,
+    Minority,
+}
+
+impl IndexMoves {
+    /// Moves a claim from one key of an index to another.
+    fn add(&mut self, index: Index, ordinal: u32, from: Option<&str>, to: Option<&str>) {
+        if from == to {
+            return;
+        }
+        for (side, key) in [from, to].into_iter().enumerate() {
+            if let Some(key) = key {
+                let moves = self.0.entry((index, key.to_owned())).or_default();
+                moves[side].insert(ordinal);
+            }
+        }
+    }
+
+    fn write(self, db: &PotDb, wtxn: &mut RwTxn<'_>) -> Result<(), TxnErr> {
+        for ((index, key), [gone, new]) in self.0 {
+            let index = match index {
+                Index::All => &db.meta,
+                Index::Predicate => &db.idx_predicate,
+                Index::Subject => &db.idx_subject,
+                Index::Object => &db.idx_object,
+                Index::Subgraph => &db.idx_subgraph,
+                Index::Environment => &db.idx_environment,
+                Index::Minority => &db.idx_minority,
+            };
+            let mut bitmap = read_bitmap(index, wtxn, &key)?;
+            bitmap -= gone;
+            bitmap |= new;
+            write_bitmap(index, wtxn, &key, &bitmap)?;
+        }
+        Ok(())
+    }
+}
+
+/// Stores one changed claim, and adds its moves between index keys to `moves`.
+/// If its text changed, its vector is pending from `revision` on (`IDX-1`).
+fn write_claim(
+    db: &PotDb,
+    wtxn: &mut RwTxn<'_>,
+    change: &Change<ClaimRow>,
+    revision: Revision,
+    moves: &mut IndexMoves,
+) -> Result<(), TxnErr> {
     let (before, after) = (change.before.as_ref(), change.after.as_ref());
     let Some(claim) = after.or(before) else {
         return Ok(());
@@ -227,6 +285,11 @@ fn write_claim(db: &PotDb, wtxn: &mut RwTxn<'_>, change: &Change<ClaimRow>) -> R
         Some(ordinal) => ordinal,
         None => db.alloc_ordinal(wtxn)?,
     };
+    if before.map(claim_text) != after.map(claim_text) {
+        db.claim_pending
+            .put(wtxn, &ordinal, &revision.0)
+            .map_err(TxnErr::from_heed)?;
+    }
     match after {
         Some(after) => {
             let bytes = encode(after)?;
@@ -248,29 +311,20 @@ fn write_claim(db: &PotDb, wtxn: &mut RwTxn<'_>, change: &Change<ClaimRow>) -> R
     }
     // The few claims that ended or were retired have an index of their own.
     type Key = for<'a> fn(&'a ClaimRow) -> Option<&'a str>;
-    let indexes: [(_, Key); 8] = [
-        (&db.meta, |_| Some("all_ordinals")),
-        (&db.idx_predicate, |one| Some(&one.predicate)),
-        (&db.idx_subject, |one| Some(&one.subject_key)),
-        (&db.idx_object, |one| Some(&one.object_key)),
-        (&db.idx_subgraph, |one| one.subgraph.as_deref()),
-        (&db.idx_environment, |one| one.environment.as_deref()),
-        (&db.idx_minority, |one| {
+    let indexes: [(Index, Key); 8] = [
+        (Index::All, |_| Some("all_ordinals")),
+        (Index::Predicate, |one| Some(&one.predicate)),
+        (Index::Subject, |one| Some(&one.subject_key)),
+        (Index::Object, |one| Some(&one.object_key)),
+        (Index::Subgraph, |one| one.subgraph.as_deref()),
+        (Index::Environment, |one| one.environment.as_deref()),
+        (Index::Minority, |one| {
             one.interval.end().map(|_| "_invalidated")
         }),
-        (&db.idx_minority, |one| one.retired.then_some("_retired")),
+        (Index::Minority, |one| one.retired.then_some("_retired")),
     ];
     for (index, key) in indexes {
-        let (old, new) = (before.and_then(key), after.and_then(key));
-        if old == new {
-            continue;
-        }
-        if let Some(old) = old {
-            bitmap_remove(index, wtxn, old, ordinal)?;
-        }
-        if let Some(new) = new {
-            bitmap_insert(index, wtxn, new, ordinal)?;
-        }
+        moves.add(index, ordinal, before.and_then(key), after.and_then(key));
     }
     Ok(())
 }
@@ -344,11 +398,13 @@ fn commit(
             (None, None) => {}
         }
     }
-    for change in &delta.claims {
-        write_claim(db, wtxn, change)?;
-    }
     let revision = Revision(db.read_revision(wtxn)?.0 + 1);
     db.write_revision(wtxn, revision)?;
+    let mut moves = IndexMoves::default();
+    for change in &delta.claims {
+        write_claim(db, wtxn, change, revision, &mut moves)?;
+    }
+    moves.write(db, wtxn)?;
 
     let mut journal = db.read_journal_state(wtxn)?;
     let delta_bytes = encode(delta)?;
@@ -522,6 +578,103 @@ impl GraphMutationDoor for LmdbStore {
 // ClaimQuery (RoaringBitmap multi-axis intersections + minority-set subtraction)
 // ---------------------------------------------------------------------------
 
+/// The claims that `filter` finds, with their ordinals, by record ID.
+fn matching_claims(
+    db: &PotDb,
+    rtxn: &RoTxn<'_>,
+    reader: &Reader,
+    filter: &ClaimQueryFilter,
+) -> Result<Vec<(u32, ClaimRow)>, StoreError> {
+    let rev = db.read_revision(rtxn)?;
+    let mut candidates = read_bitmap(&db.meta, rtxn, "all_ordinals")?;
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Subtract rare minority bitmaps first (served from revision-keyed hot cache).
+    if !filter.include_retired {
+        let retired = db.read_cached_bitmap(
+            rtxn,
+            rev,
+            BitmapBucket::Minority,
+            &db.idx_minority,
+            "_retired",
+        )?;
+        candidates -= &*retired;
+    }
+    if filter.active_at.is_none() && !filter.include_invalidated {
+        let invalidated = db.read_cached_bitmap(
+            rtxn,
+            rev,
+            BitmapBucket::Minority,
+            &db.idx_minority,
+            "_invalidated",
+        )?;
+        candidates -= &*invalidated;
+    }
+
+    if let Some(sub) = &filter.subgraph {
+        let bm = db.read_cached_bitmap(rtxn, rev, BitmapBucket::Subgraph, &db.idx_subgraph, sub)?;
+        candidates &= &*bm;
+    }
+    if let Some(env) = &filter.environment {
+        let bm = db.read_cached_bitmap(
+            rtxn,
+            rev,
+            BitmapBucket::Environment,
+            &db.idx_environment,
+            env,
+        )?;
+        candidates &= &*bm;
+    }
+    if !filter.predicates.is_empty() {
+        let mut union = RoaringBitmap::new();
+        for p in &filter.predicates {
+            let bm =
+                db.read_cached_bitmap(rtxn, rev, BitmapBucket::Predicate, &db.idx_predicate, p)?;
+            union |= &*bm;
+        }
+        candidates &= union;
+    }
+    if !filter.subject_keys.is_empty() {
+        let mut union = RoaringBitmap::new();
+        for s in &filter.subject_keys {
+            let bm = db.read_cached_bitmap(rtxn, rev, BitmapBucket::Subject, &db.idx_subject, s)?;
+            union |= &*bm;
+        }
+        candidates &= union;
+    }
+    if !filter.object_keys.is_empty() {
+        let mut union = RoaringBitmap::new();
+        for o in &filter.object_keys {
+            let bm = db.read_cached_bitmap(rtxn, rev, BitmapBucket::Object, &db.idx_object, o)?;
+            union |= &*bm;
+        }
+        candidates &= union;
+    }
+
+    let mut out = Vec::with_capacity(candidates.len().min(256) as usize);
+    for ord in candidates.iter() {
+        if let Some(bytes) = db.claims.get(rtxn, &ord).map_err(map_heed_err)? {
+            let row: ClaimRow = serde_json::from_slice(bytes)
+                .map_err(|e| StoreError::Internal(format!("corrupt claim: {e}")))?;
+            if let Some(at) = filter.active_at {
+                if !filter.include_invalidated && !row.interval.is_active_at(at) {
+                    continue;
+                }
+            }
+            if reader.sees(&row.properties) {
+                out.push((ord, row));
+            }
+        }
+    }
+    out.sort_by(|(_, a), (_, b)| a.record_id.cmp(&b.record_id));
+    if let Some(limit) = filter.limit {
+        out.truncate(limit);
+    }
+    Ok(out)
+}
+
 impl ClaimQuery for LmdbStore {
     fn find_claims(
         &self,
@@ -530,112 +683,8 @@ impl ClaimQuery for LmdbStore {
     ) -> Result<Vec<ClaimRow>, StoreError> {
         let db = self.pool.get_or_open(&reader.pot_id)?;
         db.read_txn(|rtxn| {
-            let rev = db.read_revision(rtxn)?;
-            let mut candidates = read_bitmap(&db.meta, rtxn, "all_ordinals")?;
-            if candidates.is_empty() {
-                return Ok(Vec::new());
-            }
-
-            // Subtract rare minority bitmaps first (served from revision-keyed hot cache).
-            if !filter.include_retired {
-                let retired = db.read_cached_bitmap(
-                    rtxn,
-                    rev,
-                    BitmapBucket::Minority,
-                    &db.idx_minority,
-                    "_retired",
-                )?;
-                candidates -= &*retired;
-            }
-            if filter.active_at.is_none() && !filter.include_invalidated {
-                let invalidated = db.read_cached_bitmap(
-                    rtxn,
-                    rev,
-                    BitmapBucket::Minority,
-                    &db.idx_minority,
-                    "_invalidated",
-                )?;
-                candidates -= &*invalidated;
-            }
-
-            if let Some(sub) = &filter.subgraph {
-                let bm = db.read_cached_bitmap(
-                    rtxn,
-                    rev,
-                    BitmapBucket::Subgraph,
-                    &db.idx_subgraph,
-                    sub,
-                )?;
-                candidates &= &*bm;
-            }
-            if let Some(env) = &filter.environment {
-                let bm = db.read_cached_bitmap(
-                    rtxn,
-                    rev,
-                    BitmapBucket::Environment,
-                    &db.idx_environment,
-                    env,
-                )?;
-                candidates &= &*bm;
-            }
-            if !filter.predicates.is_empty() {
-                let mut union = RoaringBitmap::new();
-                for p in &filter.predicates {
-                    let bm = db.read_cached_bitmap(
-                        rtxn,
-                        rev,
-                        BitmapBucket::Predicate,
-                        &db.idx_predicate,
-                        p,
-                    )?;
-                    union |= &*bm;
-                }
-                candidates &= union;
-            }
-            if !filter.subject_keys.is_empty() {
-                let mut union = RoaringBitmap::new();
-                for s in &filter.subject_keys {
-                    let bm = db.read_cached_bitmap(
-                        rtxn,
-                        rev,
-                        BitmapBucket::Subject,
-                        &db.idx_subject,
-                        s,
-                    )?;
-                    union |= &*bm;
-                }
-                candidates &= union;
-            }
-            if !filter.object_keys.is_empty() {
-                let mut union = RoaringBitmap::new();
-                for o in &filter.object_keys {
-                    let bm =
-                        db.read_cached_bitmap(rtxn, rev, BitmapBucket::Object, &db.idx_object, o)?;
-                    union |= &*bm;
-                }
-                candidates &= union;
-            }
-
-            let mut out = Vec::with_capacity(candidates.len().min(256) as usize);
-            for ord in candidates.iter() {
-                if let Some(bytes) = db.claims.get(rtxn, &ord).map_err(map_heed_err)? {
-                    let row: ClaimRow = serde_json::from_slice(bytes)
-                        .map_err(|e| StoreError::Internal(format!("corrupt claim: {e}")))?;
-                    if let Some(at) = filter.active_at {
-                        if !filter.include_invalidated && !row.interval.is_active_at(at) {
-                            continue;
-                        }
-                    }
-                    if reader.sees(&row.properties) {
-                        out.push(row);
-                    }
-                }
-            }
-            out.sort_by(|a, b| a.record_id.cmp(&b.record_id));
-            if let Some(limit) = filter.limit {
-                out.truncate(limit);
-            }
-            Ok(out)
+            let found = matching_claims(&db, rtxn, reader, filter)?;
+            Ok(found.into_iter().map(|(_, claim)| claim).collect())
         })
     }
 
@@ -688,6 +737,188 @@ impl ClaimQuery for LmdbStore {
             }
             Ok(out)
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ClaimIndex (marks in LMDB, vectors in files)
+// ---------------------------------------------------------------------------
+
+/// How many claims one call to the embedder takes.
+const EMBED_BATCH: usize = 64;
+
+struct Pending {
+    ordinal: u32,
+    /// The revision that made it pending.
+    since: u64,
+    /// `None` if the claim is gone, and its vector should go too.
+    text: Option<String>,
+}
+
+fn pending(db: &PotDb, rtxn: &RoTxn<'_>, limit: usize) -> Result<Vec<Pending>, StoreError> {
+    let marks = db.claim_pending.iter(rtxn).map_err(map_heed_err)?;
+    marks
+        .take(limit)
+        .map(|mark| {
+            let (ordinal, since) = mark.map_err(map_heed_err)?;
+            let stored = db.claims.get(rtxn, &ordinal).map_err(map_heed_err)?;
+            let claim: Option<ClaimRow> = stored.map(decode).transpose()?;
+            Ok(Pending {
+                ordinal,
+                since,
+                text: claim.as_ref().map(claim_text),
+            })
+        })
+        .collect()
+}
+
+impl LmdbStore {
+    /// Brings `batch` up to date, except what changed since it was read, and
+    /// returns how many that were.
+    fn store_vectors(
+        &self,
+        pot_id: &PotId,
+        db: &PotDb,
+        embedder: &dyn Embedder,
+        mut batch: Vec<Pending>,
+    ) -> Result<usize, StoreError> {
+        let texts: Vec<_> = batch.iter().filter_map(|one| one.text.as_deref()).collect();
+        let vectors = match texts.as_slice() {
+            [] => Vec::new(),
+            texts => embedder.embed_batch(texts)?,
+        };
+        if vectors.len() != texts.len() {
+            let message = "the embedder did not return one vector for each text".to_owned();
+            return Err(StoreError::Internal(message));
+        }
+        let mut vectors = vectors.into_iter();
+        let mut vector_of: BTreeMap<u32, Vec<f32>> = batch
+            .iter()
+            .filter(|one| one.text.is_some())
+            .filter_map(|one| Some((one.ordinal, vectors.next()?)))
+            .collect();
+        self.vectors.change(pot_id, |files| {
+            db.read_txn(|rtxn| {
+                let mut same = Vec::with_capacity(batch.len());
+                for one in batch.drain(..) {
+                    let since = db.claim_pending.get(rtxn, &one.ordinal);
+                    if since.map_err(map_heed_err)? == Some(one.since) {
+                        same.push(one);
+                    }
+                }
+                batch = same;
+                Ok(())
+            })?;
+            let mut has_new = false;
+            for one in &batch {
+                match vector_of.remove(&one.ordinal) {
+                    Some(vector) => {
+                        if !has_new {
+                            files.bind(embedder)?;
+                            has_new = true;
+                        }
+                        files.put(one.ordinal, &vector)?;
+                    }
+                    None => files.remove(one.ordinal)?,
+                }
+            }
+            if has_new {
+                files.sync()?;
+            }
+            db.write_txn(|wtxn| {
+                for one in &batch {
+                    let marks = &db.claim_pending;
+                    let since = marks.get(wtxn, &one.ordinal).map_err(TxnErr::from_heed)?;
+                    if since == Some(one.since) {
+                        marks
+                            .delete(wtxn, &one.ordinal)
+                            .map_err(TxnErr::from_heed)?;
+                    }
+                }
+                Ok(batch.len())
+            })
+        })
+    }
+}
+
+impl ClaimIndex for LmdbStore {
+    fn claim_index_status(&self, pot_id: &PotId) -> Result<ClaimIndexStatus, StoreError> {
+        let db = self.pool.get_or_open(pot_id)?;
+        let pending = db.read_txn(|rtxn| db.claim_pending.len(rtxn).map_err(map_heed_err))?;
+        Ok(ClaimIndexStatus {
+            pending: pending as usize,
+            embedder: self.vectors.embedder(pot_id)?,
+        })
+    }
+
+    fn embed_claims(
+        &self,
+        pot_id: &PotId,
+        embedder: &dyn Embedder,
+        budget: usize,
+    ) -> Result<(usize, usize), StoreError> {
+        let db = self.pool.get_or_open(pot_id)?;
+        let (mut tried, mut done) = (0, 0);
+        while tried < budget {
+            let size = EMBED_BATCH.min(budget - tried);
+            let batch = db.read_txn(|rtxn| pending(&db, rtxn, size))?;
+            if batch.is_empty() {
+                break;
+            }
+            tried += batch.len();
+            done += self.store_vectors(pot_id, &db, embedder, batch)?;
+        }
+        let left = db.read_txn(|rtxn| db.claim_pending.len(rtxn).map_err(map_heed_err))?;
+        Ok((done, left as usize))
+    }
+
+    fn rebuild_claim_index(&self, pot_id: &PotId) -> Result<(), StoreError> {
+        let db = self.pool.get_or_open(pot_id)?;
+        // Under the lock of the files, so that no drain clears a mark whose
+        // vector goes (`IDX-8`).
+        self.vectors.change(pot_id, |files| {
+            db.write_txn(|wtxn| {
+                let revision = db.read_revision(wtxn)?;
+                for ordinal in &read_bitmap(&db.meta, wtxn, "all_ordinals")? {
+                    db.claim_pending
+                        .put(wtxn, &ordinal, &revision.0)
+                        .map_err(TxnErr::from_heed)?;
+                }
+                Ok(())
+            })?;
+            files.clear()
+        })
+    }
+
+    fn find_similar_claims(
+        &self,
+        reader: &Reader,
+        filter: &ClaimQueryFilter,
+        near: &Near<'_>,
+    ) -> Result<Vec<(ClaimRow, Option<f32>)>, StoreError> {
+        let db = self.pool.get_or_open(&reader.pot_id)?;
+        let (found, measured) = db.read_txn(|rtxn| {
+            let found = matching_claims(&db, rtxn, reader, filter)?;
+            let mut measured: RoaringBitmap = found.iter().map(|(ordinal, _)| *ordinal).collect();
+            for mark in db.claim_pending.iter(rtxn).map_err(map_heed_err)? {
+                measured.remove(mark.map_err(map_heed_err)?.0);
+            }
+            Ok((found, measured))
+        })?;
+        // After the transaction, because this can wait for a drain (`IDX-6`).
+        let pot_id = &reader.pot_id;
+        let hits = match measured.is_empty() {
+            true => Vec::new(),
+            false => {
+                self.vectors
+                    .search(pot_id, near.embedder_id, near.vector, &measured, near.limit)?
+            }
+        };
+        let similarity: BTreeMap<u32, f32> = hits.into_iter().collect();
+        let found = found.into_iter();
+        Ok(found
+            .map(|(ordinal, claim)| (claim, similarity.get(&ordinal).copied()))
+            .collect())
     }
 }
 
@@ -1344,7 +1575,7 @@ impl InboxStore for LmdbStore {
 mod tests {
     use super::*;
     use potpie_core::mutations::{EdgeUpsert, EntityUpsert, MutationBatch};
-    use potpie_store_api::{conformance, ResourceIndex, VectorIndex};
+    use potpie_store_api::{conformance, ResourceIndex};
     use potpie_store_memory::{HashEmbedder, MemoryGraphStore};
     use proptest::prelude::*;
     use tempfile::TempDir;
@@ -1418,68 +1649,22 @@ mod tests {
     }
 
     #[test]
-    fn sq8_disk_vector_index_passes_conformance_reopen_and_streaming_parity() {
-        let dir = TempDir::new().unwrap();
-        let pot = PotId::from("pot-vec-disk");
-        let dims = 64usize;
-        let count = 400u32;
-
-        // 1. Run standard conformance on disk-backed index.
-        {
-            let idx = Sq8VectorIndex::open(dir.path(), LocalStoreOptions::default()).unwrap();
-            conformance::verify_vector_index_contract(&idx);
-
-            idx.check_or_bind_embedder(&pot, "test:64", dims).unwrap();
-            for id in 0..count {
-                let mut v = vec![0.0_f32; dims];
-                for (d, slot) in v.iter_mut().enumerate() {
-                    let seed = (id as f32 * 0.37) + (d as f32 * 0.13);
-                    *slot = seed.sin() + (seed * 1.7).cos() * 0.5;
-                }
-                idx.upsert(&pot, id, &v).unwrap();
-            }
-        }
-
-        // 2. Reopen in mmap mode (`memory_budget_mb: None`).
-        let mut query = vec![0.0_f32; dims];
-        for (d, slot) in query.iter_mut().enumerate() {
-            *slot = ((d as f32) * 0.21).cos();
-        }
-        let mut all_ids = RoaringBitmap::new();
-        all_ids.insert_range(0..count);
-
-        let mmap_idx = Sq8VectorIndex::open(dir.path(), LocalStoreOptions::default()).unwrap();
-        assert_eq!(
-            mmap_idx.bound_embedder(&pot).unwrap(),
-            Some(("test:64".to_string(), dims))
-        );
-        assert!(matches!(
-            mmap_idx.check_or_bind_embedder(&pot, "other:64", dims),
-            Err(StoreError::EmbedderMismatch { .. })
-        ));
-        let mmap_hits = mmap_idx
-            .search_filtered(&pot, &query, &all_ids, 20)
-            .unwrap();
-        assert!(!mmap_idx.last_scan_used_streaming(&pot));
-        assert_eq!(mmap_hits.len(), 20);
-
-        // 3. Reopen with `memory_budget_mb: Some(0)` to force 4 MiB streaming `pread` scan.
-        let stream_opts = LocalStoreOptions {
-            memory_budget_mb: Some(0),
-            ..LocalStoreOptions::default()
-        };
-        let stream_idx = Sq8VectorIndex::open(dir.path(), stream_opts).unwrap();
-        let stream_hits = stream_idx
-            .search_filtered(&pot, &query, &all_ids, 20)
-            .unwrap();
-        assert!(stream_idx.last_scan_used_streaming(&pot));
-        assert_eq!(mmap_hits, stream_hits);
-    }
-
-    #[test]
     fn lmdb_passes_snapshot_and_query_conformance() {
         let (_dir, store) = temp_store();
         conformance::verify_snapshot_and_query_contract(&store);
+    }
+
+    #[test]
+    fn lmdb_passes_claim_index_conformance() {
+        for memory_budget_mb in [None, Some(0)] {
+            let dir = TempDir::new().unwrap();
+            let options = LocalStoreOptions {
+                memory_budget_mb,
+                ..LocalStoreOptions::default()
+            };
+            let store = LmdbStore::open(dir.path(), options).unwrap();
+            conformance::verify_claim_index_contract(&store);
+        }
     }
 
     #[test]
@@ -1492,12 +1677,6 @@ mod tests {
     fn lmdb_passes_journal_restore_conformance() {
         let (_dir, store) = temp_store();
         conformance::verify_journal_restore_contract(&store);
-    }
-
-    #[test]
-    fn sq8_vector_index_passes_conformance() {
-        let idx = Sq8VectorIndex::new();
-        conformance::verify_vector_index_contract(&idx);
     }
 
     #[test]
@@ -1613,43 +1792,6 @@ reviews: vec![],
             assert_eq!(store.current_version(&pot).unwrap(), Revision(1));
             assert_eq!(store.counts(&Reader::whole(&pot)).unwrap().entity_count, 1);
         }
-    }
-
-    #[test]
-    fn sq8_vector_index_matches_exact_f32_oracle_top20() {
-        use potpie_store_api::VectorIndex;
-        use potpie_store_memory::MemoryVectorIndex;
-
-        let sq8 = Sq8VectorIndex::new();
-        let exact = MemoryVectorIndex::new();
-        let pot = PotId::from("pot-recall");
-        let mut mask = RoaringBitmap::new();
-
-        // Generate 400 deterministic 384-D pseudo-random vectors.
-        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
-        let mut next_f32 = || -> f32 {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let bits = ((state >> 40) as u32) as f32 / (u32::MAX >> 8) as f32;
-            bits * 2.0 - 1.0
-        };
-
-        for id in 1..=400u32 {
-            let vec: Vec<f32> = (0..384).map(|_| next_f32()).collect();
-            sq8.upsert(&pot, id, &vec).unwrap();
-            exact.upsert(&pot, id, &vec).unwrap();
-            if id % 2 == 0 {
-                mask.insert(id);
-            }
-        }
-        let query: Vec<f32> = (0..384).map(|_| next_f32()).collect();
-        let got = sq8.search_filtered(&pot, &query, &mask, 20).unwrap();
-        let want = exact.search_filtered(&pot, &query, &mask, 20).unwrap();
-
-        let got_ids: Vec<u32> = got.iter().map(|(id, _)| *id).collect();
-        let want_ids: Vec<u32> = want.iter().map(|(id, _)| *id).collect();
-        assert_eq!(got_ids, want_ids);
     }
 
     #[derive(Debug, Clone)]

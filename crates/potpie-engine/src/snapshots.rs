@@ -18,7 +18,7 @@ use potpie_protocol::results::{
 use potpie_protocol::{BoundaryError, JsonMap, Timestamp};
 use potpie_store_api::{
     AppliedMutation, Documents, Fingerprint, MutationExecutionLookup, MutationId,
-    ProvenanceContext, Reader, StoreError,
+    ProvenanceContext, StoreError,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -227,13 +227,7 @@ impl ScopedPot {
             warnings.extend(self.embed_all().detail);
         }
         if !is_replay {
-            let claims = graph.claims.iter();
-            let ids: Vec<_> = claims.filter_map(|one| one.record_id.clone()).collect();
-            let made = self
-                .graph()
-                .claims_by_id(&Reader::whole(self.pot_id()), &ids);
-            let indexed = made.and_then(|claims| self.index_claims(&claims));
-            if let Err(error) = indexed {
+            if let Err(error) = self.embed_claims(usize::MAX) {
                 warnings.push(format!("the claims have no vectors yet: {error}"));
             }
         }
@@ -266,8 +260,8 @@ impl ScopedPot {
             .graph()
             .reset_pot(self.pot_id(), id.as_ref(), Some(&provenance));
         let landed = landed.map_err(store_to_proto)?;
-        // A claim without a vector is embedded when it is next read.
-        let cleared = self.stores().vectors.clear_pot(self.pot_id());
+        // Drops the vectors. One that is left behind is never measured.
+        let _ = self.embed_claims(usize::MAX);
 
         let mut answer = ResetContextResult {
             context_id: self.pot_id().0.clone(),
@@ -276,7 +270,7 @@ impl ScopedPot {
             execution: self.execution(&landed).map_err(store_to_proto)?,
             mutation_id,
             resources_status: "not_configured".to_owned(),
-            detail: cleared.err().map(|error| error.to_string()),
+            detail: None,
         };
         if let Some(store) = self.stores().resources.as_deref() {
             // Also on a repeated call: it removes only what the reset meant.

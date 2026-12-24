@@ -32,7 +32,6 @@ use potpie_core::mutations::{batch_fingerprint, MutationBatch, MutationRisk};
 use potpie_core::ontology::EntityLabel;
 use potpie_core::snapshot::SnapshotV2;
 use potpie_core::visibility::{Allowed, Origin};
-use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -181,7 +180,7 @@ pub struct LocalStoreOptions {
     /// Initial memory-map size in bytes for LMDB-backed pots (grown dynamically on MapFull).
     pub initial_map_bytes: usize,
     /// Optional soft/hard RAM budget in MiB for vector scans. When `Some(mb)` and
-    /// a pot's `vectors.sq8` file exceeds `mb * 1024 * 1024` bytes, `Sq8VectorIndex`
+    /// a pot's `vectors.sq8` file exceeds `mb * 1024 * 1024` bytes, a scan
     /// streams fixed 4 MiB chunks via `pread` instead of memory-mapping the file.
     pub memory_budget_mb: Option<usize>,
 }
@@ -494,13 +493,20 @@ pub struct PlanRecord {
 
 /// Everything that one graph store does.
 pub trait GraphStore:
-    GraphMutationDoor + ClaimQuery + GraphInspection + GraphAnalytics + GraphSnapshot + GraphJournal
+    GraphMutationDoor
+    + ClaimQuery
+    + ClaimIndex
+    + GraphInspection
+    + GraphAnalytics
+    + GraphSnapshot
+    + GraphJournal
 {
 }
 
 impl<T> GraphStore for T where
     T: GraphMutationDoor
         + ClaimQuery
+        + ClaimIndex
         + GraphInspection
         + GraphAnalytics
         + GraphSnapshot
@@ -678,32 +684,66 @@ pub trait PlanStore: Send + Sync {
     ) -> Result<bool, StoreError>;
 }
 
-pub trait VectorIndex: Send + Sync {
-    /// Bind this pot's vector index to `(embedder_id, dims)` if unbound, or
-    /// verify it matches the existing binding; returns `StoreError::EmbedderMismatch`
-    /// if a different embedder tries to read or write incompatible vectors.
-    fn check_or_bind_embedder(
+/// How far the vectors of a pot's claims are.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClaimIndexStatus {
+    /// The changed claims whose vectors are not up to date.
+    pub pending: usize,
+    /// The ID and the size of the embedder that the vectors are from.
+    pub embedder: Option<(String, usize)>,
+}
+
+/// What claims are compared with.
+#[derive(Debug, Clone, Copy)]
+pub struct Near<'a> {
+    pub embedder_id: &'a str,
+    pub vector: &'a [f32],
+    /// How many of the closest claims get a similarity.
+    pub limit: usize,
+}
+
+/// The vectors of a pot's claims (`IDX-1` to `IDX-8`).
+///
+/// A write marks what it changes as pending in its own transaction, so a store
+/// needs no call here to stay correct.
+pub trait ClaimIndex: Send + Sync {
+    fn claim_index_status(&self, pot_id: &PotId) -> Result<ClaimIndexStatus, StoreError>;
+
+    /// Brings up to `budget` pending claims up to date, and returns how many it
+    /// did and how many are left.
+    fn embed_claims(
         &self,
         pot_id: &PotId,
-        embedder_id: &str,
-        dims: usize,
-    ) -> Result<(), StoreError>;
+        embedder: &dyn Embedder,
+        budget: usize,
+    ) -> Result<(usize, usize), StoreError>;
 
-    /// Return the persisted `(embedder_id, dims)` bound to `pot_id`, if any.
-    fn bound_embedder(&self, pot_id: &PotId) -> Result<Option<(String, usize)>, StoreError>;
+    /// Marks every claim as pending and forgets the vectors and their embedder.
+    fn rebuild_claim_index(&self, pot_id: &PotId) -> Result<(), StoreError>;
 
-    fn upsert(&self, pot_id: &PotId, id: u32, vector: &[f32]) -> Result<(), StoreError>;
-    fn remove(&self, pot_id: &PotId, id: u32) -> Result<(), StoreError>;
-    /// Wipe all vectors and embedder binding for `pot_id` (used before explicit rebuild).
-    fn clear_pot(&self, pot_id: &PotId) -> Result<(), StoreError>;
-    /// Pre-filtered top-k cosine similarity search over candidate internal IDs.
-    fn search_filtered(
+    /// The claims that [`ClaimQuery::find_claims`] finds, and how close each is
+    /// to `near`. A pending claim has no similarity, and neither has one that is
+    /// not among the closest.
+    fn find_similar_claims(
         &self,
-        pot_id: &PotId,
-        query: &[f32],
-        candidates: &RoaringBitmap,
-        k: usize,
-    ) -> Result<Vec<(u32, f32)>, StoreError>;
+        reader: &Reader,
+        filter: &ClaimQueryFilter,
+        near: &Near<'_>,
+    ) -> Result<Vec<(ClaimRow, Option<f32>)>, StoreError>;
+}
+
+/// The text that the vector of a claim is made from.
+pub fn claim_text(claim: &ClaimRow) -> String {
+    let parts = [
+        Some(claim.subject_key.as_str()),
+        Some(claim.predicate.as_str()),
+        Some(claim.object_key.as_str()),
+        claim.fact.as_deref(),
+        claim.description.as_deref(),
+        claim.environment.as_deref(),
+    ];
+    let parts: Vec<_> = parts.into_iter().flatten().collect();
+    parts.join(" ")
 }
 
 pub trait Embedder: Send + Sync {

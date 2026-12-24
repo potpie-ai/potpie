@@ -18,7 +18,7 @@ Every crate in the Rust workspace is built **spec-first and proof-first**:
 | Python | The package on PyPI becomes a client of the daemon, written in Python only. `potpie-py` is a draft that stays until that client passes. |
 | Distribution | Signed native binaries of `potpie` and `potpie-daemon` for each platform. |
 | Servers | This repository serves one machine. A managed host builds its own server and stores on these crates. |
-| Storage | One LMDB environment for each pot, with SQLite FTS5 for documents and SQ8 vector files. Every store passes the suite in `potpie-store-api`, and the memory store runs it first. |
+| Storage | One LMDB environment for each pot, with its claim vectors in SQ8 files beside it, and SQLite FTS5 for documents. Every store passes the suite in `potpie-store-api`, and the memory store runs it first. |
 | Embeddings | A built-in hash embedder, and ONNX for real ones. |
 
 ## Crates

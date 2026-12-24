@@ -591,7 +591,7 @@ fn respond(status: u16, request_id: &str, body: Vec<u8>) -> EndpointResponse {
 mod tests {
     use super::*;
     use potpie_engine::Stores;
-    use potpie_store_memory::{HashEmbedder, MemoryGraphStore, MemoryPlanStore, MemoryVectorIndex};
+    use potpie_store_memory::{HashEmbedder, MemoryGraphStore, MemoryPlanStore};
     use tempfile::tempdir;
 
     fn test_endpoint() -> (tempfile::TempDir, OperationEndpoint, String) {
@@ -602,7 +602,6 @@ mod tests {
         let engine = Engine::new(Stores {
             graph: Arc::new(MemoryGraphStore::new()),
             plans: Arc::new(MemoryPlanStore::new()),
-            vectors: Arc::new(MemoryVectorIndex::new()),
             embedder: Some(Arc::new(HashEmbedder::default())),
             inbox: None,
             resources: None,

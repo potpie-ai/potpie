@@ -1,44 +1,44 @@
-//! Pure-Rust disk-backed flat `SQ8` (`i8`) + top-80 `f32` rescore `VectorIndex`.
+//! Vectors in files that several processes share (`IDX-3` to `IDX-8`).
 //!
-//! Selected by the DGX Spark C5 local storage benchmarks:
-//! - Stores per-pot vectors on disk in three files under `<root>/<pot_dir>/`:
-//!   - `vectors.sq8`: dense `i8` slots (`slot * dims` bytes, 384 B/vector at 384-D)
-//!   - `vectors.f32`: dense little-endian `f32` slots (`slot * dims * 4` bytes,
-//!     never mapped into RAM; only top-80 coarse candidates are `pread`ed)
-//!   - `vectors.slots`: 4-byte little-endian `u32` slot-to-id table (`u32::MAX` = free)
-//!   - `vectors.meta.json`: atomic metadata (`embedder_id`, `dims`, `slot_count`)
-//! - When `memory_budget_mb` is `None` or `vectors.sq8` fits within the budget,
-//!   coarse scan uses a read-only file-backed `mmap` (OS page cache, zero private
-//!   heap copy). When `vectors.sq8` exceeds `memory_budget_mb`, coarse scan streams
-//!   fixed 4 MiB chunks via `pread` (`read_at`) to strictly bound RAM usage.
-//! - Uses a bounded LRU pool (`max_open_pots`) so open file descriptors and
-//!   mappings stay bounded across many pots.
+//! Each pot has a directory with these files:
+//!
+//! - `vectors.sq8`: one `i8` vector for each slot, for the coarse scan
+//! - `vectors.f32`: the same vectors as `f32`, of which a search reads only the
+//!   best candidates of the scan
+//! - `vectors.slots`: the `u32` ID in each slot, or 0 if the slot is free
+//! - `vectors.meta.json`: the embedder and its size
+//! - `vectors.lock`: the lock of the files, which holds their generation
+//! - `vectors.turn`: the turnstile in front of the lock
+//!
+//! The files never shrink, because another process can have them mapped. With a
+//! `memory_budget_mb` that `vectors.sq8` exceeds, a scan reads chunks of 4 MiB
+//! and maps nothing.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
+#[cfg(not(unix))]
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use memmap2::Mmap;
 use potpie_core::identity::pot_dir_name;
-use potpie_store_api::{LocalStoreOptions, PotId, StoreError, VectorIndex};
+use potpie_store_api::{DurabilityMode, Embedder, LocalStoreOptions, PotId, StoreError};
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
-/// Number of SQ8 coarse candidates re-scored with exact `f32` dot products.
-pub const SQ8_RESCORE_OVERSAMPLE: usize = 80;
+/// How many candidates of the coarse scan are compared exactly.
+const RESCORED: usize = 80;
 
-/// Fixed chunk size (4 MiB) used when streaming `vectors.sq8` over `pread`
-/// under a `memory_budget_mb` cap.
-pub const STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const STREAM_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
-/// Sentinel value stored in `vectors.slots` for tombstoned/free slots.
-const FREE_SLOT_SENTINEL: u32 = u32::MAX;
+/// The ID in a free slot. A block that a power failure left empty reads as free.
+const FREE: u32 = 0;
 
 /// Normalize `v` to unit L2 length and quantize to symmetric `i8` (`[-127, 127]`).
-pub fn normalize_and_quantize_sq8(v: &[f32]) -> (Vec<f32>, Vec<i8>) {
+fn normalize_and_quantize_sq8(v: &[f32]) -> (Vec<f32>, Vec<i8>) {
     let mut norm_sq = 0.0_f64;
     for &x in v {
         let xf = x as f64;
@@ -83,36 +83,6 @@ fn dot_i8_bytes(query_q: &[i8], raw_slot: &[u8]) -> i32 {
 }
 
 #[inline]
-fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
-    let mut acc0 = 0_i32;
-    let mut acc1 = 0_i32;
-    let mut acc2 = 0_i32;
-    let mut acc3 = 0_i32;
-    let (chunks_a, rem_a) = a.as_chunks::<4>();
-    let (chunks_b, rem_b) = b.as_chunks::<4>();
-    for (ca, cb) in chunks_a.iter().zip(chunks_b) {
-        acc0 += (ca[0] as i32) * (cb[0] as i32);
-        acc1 += (ca[1] as i32) * (cb[1] as i32);
-        acc2 += (ca[2] as i32) * (cb[2] as i32);
-        acc3 += (ca[3] as i32) * (cb[3] as i32);
-    }
-    let mut total = acc0 + acc1 + acc2 + acc3;
-    for (&x, &y) in rem_a.iter().zip(rem_b.iter()) {
-        total += (x as i32) * (y as i32);
-    }
-    total
-}
-
-#[inline]
-fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-    let mut acc = 0.0_f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        acc += (x as f64) * (y as f64);
-    }
-    acc as f32
-}
-
-#[inline]
 fn dot_f32_le_bytes(query_unit: &[f32], raw_le: &[u8]) -> f32 {
     let mut acc = 0.0_f64;
     for (&q, chunk) in query_unit.iter().zip(raw_le.as_chunks::<4>().0) {
@@ -122,7 +92,7 @@ fn dot_f32_le_bytes(query_unit: &[f32], raw_le: &[u8]) -> f32 {
     acc as f32
 }
 
-fn read_exact_at(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<(), StoreError> {
+fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> Result<(), StoreError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
@@ -140,6 +110,7 @@ fn read_exact_at(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<(), Sto
     }
     #[cfg(not(unix))]
     {
+        let mut file = file;
         file.seek(SeekFrom::Start(offset))
             .map_err(|e| StoreError::Internal(format!("vector seek: {e}")))?;
         file.read_exact(buf)
@@ -147,7 +118,7 @@ fn read_exact_at(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<(), Sto
     }
 }
 
-fn write_all_at(file: &mut File, offset: u64, data: &[u8]) -> Result<(), StoreError> {
+fn write_all_at(file: &File, offset: u64, data: &[u8]) -> Result<(), StoreError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
@@ -165,6 +136,7 @@ fn write_all_at(file: &mut File, offset: u64, data: &[u8]) -> Result<(), StoreEr
     }
     #[cfg(not(unix))]
     {
+        let mut file = file;
         file.seek(SeekFrom::Start(offset))
             .map_err(|e| StoreError::Internal(format!("vector seek: {e}")))?;
         file.write_all(data)
@@ -172,717 +144,542 @@ fn write_all_at(file: &mut File, offset: u64, data: &[u8]) -> Result<(), StoreEr
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct VectorMeta {
-    embedder_id: Option<String>,
-    dims: usize,
-    slot_count: u32,
+fn io_error(what: &str) -> impl Fn(std::io::Error) -> StoreError + '_ {
+    move |error| StoreError::Internal(format!("vector files: {what}: {error}"))
 }
 
-struct DiskPotVectors {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Binding {
+    embedder_id: String,
+    dims: usize,
+}
+
+/// A file lock that ends with this value, or with the process.
+struct Held(Arc<File>);
+
+impl Held {
+    fn alone(file: &Arc<File>) -> Result<Self, StoreError> {
+        file.lock().map_err(io_error("lock"))?;
+        Ok(Self(file.clone()))
+    }
+
+    fn shared(file: &Arc<File>) -> Result<Self, StoreError> {
+        file.lock_shared().map_err(io_error("lock"))?;
+        Ok(Self(file.clone()))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // Closing the file releases the lock too.
+        let _ = self.0.unlock();
+    }
+}
+
+/// The vectors of one pot. Its methods need the lock of the files.
+pub struct PotVectors {
     dir: PathBuf,
-    meta: VectorMeta,
-    id_to_slot: HashMap<u32, u32>,
-    free_slots: Vec<u32>,
+    binding: Option<Binding>,
+    /// The generation that `binding`, `slot_of`, `free` and `slots` are from.
+    generation: Option<u64>,
+    slot_of: HashMap<u32, u32>,
+    free: Vec<u32>,
+    slots: u32,
     sq8_file: File,
     f32_file: File,
     slots_file: File,
-    /// Lazily created read-only mmap of `vectors.sq8`. Always dropped (`None`)
-    /// before any write/truncation on `sq8_file`.
-    sq8_mmap: Option<Mmap>,
-    sq8_byte_len: u64,
-    last_used: AtomicU64,
-    last_scan_streamed: AtomicBool,
+    lock: Arc<File>,
+    turn: Arc<File>,
+    map: Option<Mmap>,
+    is_changed: bool,
+    durability: DurabilityMode,
+    has_streamed: bool,
+    last_used: u64,
 }
 
-impl DiskPotVectors {
-    fn open(dir: &Path) -> Result<Self, StoreError> {
-        fs::create_dir_all(dir).map_err(|e| {
-            StoreError::Internal(format!("create vector dir {}: {e}", dir.display()))
-        })?;
-
-        let meta_path = dir.join("vectors.meta.json");
-        let meta: VectorMeta = if meta_path.exists() {
-            let raw = fs::read(&meta_path)
-                .map_err(|e| StoreError::Internal(format!("read vector meta: {e}")))?;
-            serde_json::from_slice(&raw)
-                .map_err(|e| StoreError::Internal(format!("corrupt vector meta: {e}")))?
-        } else {
-            VectorMeta::default()
+impl PotVectors {
+    fn open(dir: &Path, durability: DurabilityMode) -> Result<Self, StoreError> {
+        fs::create_dir_all(dir).map_err(io_error("create"))?;
+        let open = |name: &str| {
+            let mut options = OpenOptions::new();
+            options.create(true).truncate(false).read(true).write(true);
+            options.open(dir.join(name)).map_err(io_error(name))
         };
-
-        let mut sq8_file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(dir.join("vectors.sq8"))
-            .map_err(|e| StoreError::Internal(format!("open vectors.sq8: {e}")))?;
-        let f32_file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(dir.join("vectors.f32"))
-            .map_err(|e| StoreError::Internal(format!("open vectors.f32: {e}")))?;
-        let mut slots_file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(dir.join("vectors.slots"))
-            .map_err(|e| StoreError::Internal(format!("open vectors.slots: {e}")))?;
-
-        let sq8_byte_len = sq8_file
-            .metadata()
-            .map_err(|e| StoreError::Internal(format!("stat vectors.sq8: {e}")))?
-            .len();
-
-        // Reconstruct `id_to_slot` and `free_slots` from `vectors.slots`.
-        let mut slots_raw = Vec::new();
-        slots_file
-            .seek(SeekFrom::Start(0))
-            .map_err(|e| StoreError::Internal(format!("seek vectors.slots: {e}")))?;
-        slots_file
-            .read_to_end(&mut slots_raw)
-            .map_err(|e| StoreError::Internal(format!("read vectors.slots: {e}")))?;
-
-        let disk_slots = (slots_raw.len() / 4) as u32;
-        let effective_slots = if meta.slot_count > 0 {
-            meta.slot_count.min(disk_slots)
-        } else {
-            disk_slots
-        };
-        let mut id_to_slot = HashMap::with_capacity(effective_slots as usize);
-        let mut free_slots = Vec::new();
-        for slot in 0..effective_slots {
-            let off = (slot as usize) * 4;
-            let id = u32::from_le_bytes([
-                slots_raw[off],
-                slots_raw[off + 1],
-                slots_raw[off + 2],
-                slots_raw[off + 3],
-            ]);
-            if id == FREE_SLOT_SENTINEL {
-                free_slots.push(slot);
-            } else {
-                id_to_slot.insert(id, slot);
-            }
-        }
-        let mut meta = meta;
-        meta.slot_count = effective_slots;
-
-        // Ensure sq8_file cursor is reset cleanly.
-        let _ = sq8_file.seek(SeekFrom::Start(0));
-
         Ok(Self {
             dir: dir.to_path_buf(),
-            meta,
-            id_to_slot,
-            free_slots,
-            sq8_file,
-            f32_file,
-            slots_file,
-            sq8_mmap: None,
-            sq8_byte_len,
-            last_used: AtomicU64::new(0),
-            last_scan_streamed: AtomicBool::new(false),
+            binding: None,
+            generation: None,
+            slot_of: HashMap::new(),
+            free: Vec::new(),
+            slots: 0,
+            sq8_file: open("vectors.sq8")?,
+            f32_file: open("vectors.f32")?,
+            slots_file: open("vectors.slots")?,
+            lock: Arc::new(open("vectors.lock")?),
+            turn: Arc::new(open("vectors.turn")?),
+            map: None,
+            is_changed: false,
+            durability,
+            has_streamed: false,
+            last_used: 0,
         })
     }
 
-    fn persist_meta(&self) -> Result<(), StoreError> {
-        let tmp = self.dir.join("vectors.meta.json.tmp");
-        let dst = self.dir.join("vectors.meta.json");
-        let bytes = serde_json::to_vec(&self.meta)
-            .map_err(|e| StoreError::Internal(format!("serialize vector meta: {e}")))?;
-        {
-            let mut f = File::create(&tmp)
-                .map_err(|e| StoreError::Internal(format!("create vector meta tmp: {e}")))?;
-            f.write_all(&bytes)
-                .map_err(|e| StoreError::Internal(format!("write vector meta tmp: {e}")))?;
-            f.sync_all()
-                .map_err(|e| StoreError::Internal(format!("sync vector meta tmp: {e}")))?;
+    /// Reads the slots again if another process has changed them (`IDX-5`).
+    fn refresh(&mut self) -> Result<(), StoreError> {
+        let size = self.lock.metadata().map_err(io_error("stat"))?.len();
+        let mut generation = [0; 8];
+        if size >= 8 {
+            read_exact_at(&self.lock, 0, &mut generation)?;
         }
-        fs::rename(&tmp, &dst)
-            .map_err(|e| StoreError::Internal(format!("rename vector meta: {e}")))?;
-        Ok(())
-    }
-
-    fn check_or_bind_embedder(&mut self, embedder_id: &str, dims: usize) -> Result<(), StoreError> {
-        if embedder_id.trim().is_empty() || dims == 0 {
-            return Err(StoreError::Validation(
-                "embedder_id and dims must be non-empty".into(),
-            ));
-        }
-        if let Some(existing) = &self.meta.embedder_id {
-            if existing != embedder_id || (self.meta.dims != 0 && self.meta.dims != dims) {
-                return Err(StoreError::EmbedderMismatch {
-                    expected: existing.clone(),
-                    actual: embedder_id.to_string(),
-                });
-            }
+        let generation = u64::from_le_bytes(generation);
+        if self.generation == Some(generation) {
             return Ok(());
         }
-        if self.meta.dims != 0 && self.meta.dims != dims {
-            return Err(StoreError::EmbedderMismatch {
-                expected: format!("unknown:{}", self.meta.dims),
-                actual: embedder_id.to_string(),
-            });
+        self.map = None;
+        self.binding = match fs::read(self.dir.join("vectors.meta.json")) {
+            Ok(stored) => serde_json::from_slice(&stored)
+                .map_err(|error| StoreError::Internal(format!("corrupt vector meta: {error}")))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(io_error("read the embedder")(error)),
+        };
+        let size = self.slots_file.metadata().map_err(io_error("stat"))?.len();
+        let mut stored = vec![0; size as usize / 4 * 4];
+        read_exact_at(&self.slots_file, 0, &mut stored)?;
+        self.slot_of.clear();
+        self.free.clear();
+        self.slots = 0;
+        for id in stored.as_chunks::<4>().0 {
+            match u32::from_le_bytes(*id) {
+                FREE => self.free.push(self.slots),
+                id => {
+                    self.slot_of.insert(id, self.slots);
+                }
+            }
+            self.slots += 1;
         }
-        self.meta.embedder_id = Some(embedder_id.to_string());
-        self.meta.dims = dims;
-        self.persist_meta()
+        self.generation = Some(generation);
+        Ok(())
     }
 
-    fn upsert(&mut self, id: u32, vector: &[f32]) -> Result<(), StoreError> {
-        if vector.is_empty() {
-            return Err(StoreError::Validation("vector cannot be empty".into()));
+    /// Raises the generation before the first change, so that a process that
+    /// dies halfway leaves nobody with old slots.
+    fn begin(&mut self) -> Result<(), StoreError> {
+        self.map = None;
+        if self.is_changed {
+            return Ok(());
         }
-        if id == FREE_SLOT_SENTINEL {
-            return Err(StoreError::Validation(
-                "vector id u32::MAX is reserved".into(),
-            ));
+        let next = self.generation.unwrap_or(0) + 1;
+        write_all_at(&self.lock, 0, &next.to_le_bytes())?;
+        self.generation = Some(next);
+        self.is_changed = true;
+        Ok(())
+    }
+
+    fn write_binding(&self) -> Result<(), StoreError> {
+        let stored = serde_json::to_vec(&self.binding)
+            .map_err(|error| StoreError::Internal(error.to_string()))?;
+        let new = self.dir.join("vectors.meta.json.tmp");
+        let mut file = File::create(&new).map_err(io_error("write the embedder"))?;
+        file.write_all(&stored)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| fs::rename(&new, self.dir.join("vectors.meta.json")))
+            .map_err(io_error("write the embedder"))
+    }
+
+    /// Refuses the vectors of another embedder (`IDX-8`).
+    fn check(&self, embedder_id: &str, dims: usize) -> Result<(), StoreError> {
+        match &self.binding {
+            Some(own) if own.embedder_id != embedder_id || own.dims != dims => {
+                Err(StoreError::EmbedderMismatch {
+                    expected: format!("{} ({}d)", own.embedder_id, own.dims),
+                    actual: format!("{embedder_id} ({dims}d)"),
+                })
+            }
+            _ => Ok(()),
         }
-        if self.meta.dims != 0 && self.meta.dims != vector.len() {
+    }
+
+    /// Checks the embedder, and makes it the one of the files if they have none.
+    pub fn bind(&mut self, embedder: &dyn Embedder) -> Result<(), StoreError> {
+        let (embedder_id, dims) = (embedder.embedder_id(), embedder.dimensions());
+        if embedder_id.trim().is_empty() || dims == 0 {
+            let message = "an embedder needs an ID and a size".to_owned();
+            return Err(StoreError::Validation(message));
+        }
+        self.check(embedder_id, dims)?;
+        if self.binding.is_none() {
+            self.begin()?;
+            self.binding = Some(Binding {
+                embedder_id: embedder_id.to_owned(),
+                dims,
+            });
+            self.write_binding()?;
+        }
+        Ok(())
+    }
+
+    /// Stores the vector of `id`, which is not 0. The files need an embedder.
+    pub fn put(&mut self, id: u32, vector: &[f32]) -> Result<(), StoreError> {
+        let dims = self.binding.as_ref().map_or(0, |own| own.dims);
+        if id == FREE || dims == 0 || vector.len() != dims {
+            let size = vector.len();
             return Err(StoreError::Validation(format!(
-                "vector dimension mismatch: expected {}, got {}",
-                self.meta.dims,
-                vector.len()
+                "vector {id} has {size} dimensions, and the index has {dims}"
             )));
         }
-
-        let dims_changed = self.meta.dims == 0;
-        self.meta.dims = vector.len();
-        let dims = self.meta.dims;
-        let (unit, q) = normalize_and_quantize_sq8(vector);
-
-        // Drop any active mmap BEFORE writing to `vectors.sq8`.
-        self.sq8_mmap = None;
-
-        let (slot, grew) = if let Some(&existing) = self.id_to_slot.get(&id) {
-            (existing, false)
-        } else if let Some(recycled) = self.free_slots.pop() {
-            (recycled, false)
-        } else {
-            let s = self.meta.slot_count;
-            self.meta.slot_count = self
-                .meta
-                .slot_count
-                .checked_add(1)
-                .ok_or_else(|| StoreError::Internal("vector slot overflow".into()))?;
-            (s, true)
+        self.begin()?;
+        let slot = match self.slot_of.get(&id) {
+            Some(&slot) => slot,
+            None => self.free.pop().unwrap_or(self.slots),
         };
+        let (unit, quantized) = normalize_and_quantize_sq8(vector);
+        let quantized: Vec<u8> = quantized.iter().map(|&one| one as u8).collect();
+        let unit: Vec<u8> = unit.iter().flat_map(|one| one.to_le_bytes()).collect();
+        let start = u64::from(slot) * dims as u64;
+        write_all_at(&self.sq8_file, start, &quantized)?;
+        write_all_at(&self.f32_file, start * 4, &unit)?;
+        write_all_at(&self.slots_file, u64::from(slot) * 4, &id.to_le_bytes())?;
+        self.slots = self.slots.max(slot + 1);
+        self.slot_of.insert(id, slot);
+        Ok(())
+    }
 
-        let sq8_bytes: Vec<u8> = q.iter().map(|&v| v as u8).collect();
-        let sq8_offset = (slot as u64) * (dims as u64);
-        write_all_at(&mut self.sq8_file, sq8_offset, &sq8_bytes)?;
-        let end_sq8 = sq8_offset + (dims as u64);
-        if end_sq8 > self.sq8_byte_len {
-            self.sq8_byte_len = end_sq8;
+    pub fn remove(&mut self, id: u32) -> Result<(), StoreError> {
+        if !self.slot_of.contains_key(&id) {
+            return Ok(());
         }
-
-        let mut f32_bytes = Vec::with_capacity(dims * 4);
-        for &v in &unit {
-            f32_bytes.extend_from_slice(&v.to_le_bytes());
-        }
-        let f32_offset = (slot as u64) * (dims as u64) * 4;
-        write_all_at(&mut self.f32_file, f32_offset, &f32_bytes)?;
-
-        let slot_offset = (slot as u64) * 4;
-        write_all_at(&mut self.slots_file, slot_offset, &id.to_le_bytes())?;
-
-        self.id_to_slot.insert(id, slot);
-
-        if dims_changed || grew {
-            self.persist_meta()?;
+        self.begin()?;
+        if let Some(slot) = self.slot_of.remove(&id) {
+            write_all_at(&self.slots_file, u64::from(slot) * 4, &FREE.to_le_bytes())?;
+            self.free.push(slot);
         }
         Ok(())
     }
 
-    fn remove(&mut self, id: u32) -> Result<(), StoreError> {
-        if let Some(slot) = self.id_to_slot.remove(&id) {
-            self.sq8_mmap = None;
-            let slot_offset = (slot as u64) * 4;
-            write_all_at(
-                &mut self.slots_file,
-                slot_offset,
-                &FREE_SLOT_SENTINEL.to_le_bytes(),
-            )?;
-            self.free_slots.push(slot);
+    /// Frees every slot and forgets the embedder.
+    pub fn clear(&mut self) -> Result<(), StoreError> {
+        self.begin()?;
+        write_all_at(&self.slots_file, 0, &vec![0; self.slots as usize * 4])?;
+        self.slot_of.clear();
+        self.free = (0..self.slots).collect();
+        self.binding = None;
+        self.write_binding()
+    }
+
+    /// Makes the changes safe against a power failure. A caller clears its marks
+    /// only after it (`IDX-4`).
+    pub fn sync(&self) -> Result<(), StoreError> {
+        if self.durability == DurabilityMode::Bulk {
+            return Ok(());
+        }
+        self.sync_always()
+    }
+
+    fn sync_always(&self) -> Result<(), StoreError> {
+        for file in [&self.sq8_file, &self.f32_file, &self.slots_file] {
+            file.sync_data().map_err(io_error("sync"))?;
         }
         Ok(())
     }
 
-    fn clear(&mut self) -> Result<(), StoreError> {
-        self.sq8_mmap = None;
-        self.id_to_slot.clear();
-        self.free_slots.clear();
-        self.meta = VectorMeta::default();
-        self.sq8_byte_len = 0;
-        self.sq8_file
-            .set_len(0)
-            .map_err(|e| StoreError::Internal(format!("truncate vectors.sq8: {e}")))?;
-        self.f32_file
-            .set_len(0)
-            .map_err(|e| StoreError::Internal(format!("truncate vectors.f32: {e}")))?;
-        self.slots_file
-            .set_len(0)
-            .map_err(|e| StoreError::Internal(format!("truncate vectors.slots: {e}")))?;
-        self.persist_meta()
-    }
-
-    fn search_filtered(
+    fn search(
         &mut self,
         query: &[f32],
         candidates: &RoaringBitmap,
         k: usize,
         memory_budget_mb: Option<usize>,
     ) -> Result<Vec<(u32, f32)>, StoreError> {
-        if k == 0 || candidates.is_empty() || query.is_empty() || self.id_to_slot.is_empty() {
+        let mut found: Vec<(u32, u32)> = candidates
+            .iter()
+            .filter_map(|id| Some((*self.slot_of.get(&id)?, id)))
+            .collect();
+        if k == 0 || found.is_empty() {
             return Ok(Vec::new());
         }
-        let dims = self.meta.dims;
-        if dims != query.len() {
-            return Err(StoreError::Validation(format!(
-                "query dimension mismatch: expected {dims}, got {}",
-                query.len()
-            )));
-        }
-
-        let (query_unit, query_q) = normalize_and_quantize_sq8(query);
-        let oversample = k.max(SQ8_RESCORE_OVERSAMPLE);
-
-        // Decide mmap vs streaming 4 MiB pread scan based on `memory_budget_mb`.
-        let use_streaming = match memory_budget_mb {
-            Some(0) => true,
-            Some(mb) => self.sq8_byte_len > (mb as u64).saturating_mul(1024 * 1024),
-            None => false,
-        };
-
-        let mut coarse: Vec<(u32, u32, i32)> =
-            Vec::with_capacity((candidates.len() as usize).min(4096));
-
-        if use_streaming {
-            self.sq8_mmap = None;
-            self.last_scan_streamed.store(true, Ordering::Relaxed);
-
-            // Collect (slot, id) sorted by slot for sequential chunked pread.
-            let mut slot_ids: Vec<(u32, u32)> =
-                Vec::with_capacity((candidates.len() as usize).min(self.id_to_slot.len()));
-            for id in candidates.iter() {
-                if let Some(&slot) = self.id_to_slot.get(&id) {
-                    slot_ids.push((slot, id));
-                }
-            }
-            slot_ids.sort_unstable_by_key(|&(slot, _)| slot);
-
-            if slot_ids.len() <= 256 {
-                // Tiny candidate set: direct per-slot pread avoids reading 4 MiB.
-                let mut slot_buf = vec![0u8; dims];
-                for (slot, id) in slot_ids {
-                    let off = (slot as u64) * (dims as u64);
-                    if off + (dims as u64) <= self.sq8_byte_len {
-                        read_exact_at(&mut self.sq8_file, off, &mut slot_buf)?;
-                        coarse.push((id, slot, dot_i8_bytes(&query_q, &slot_buf)));
-                    }
-                }
-            } else {
-                // Stream in fixed <= 4 MiB chunks aligned to slot boundaries.
-                let slots_per_chunk = (STREAM_CHUNK_BYTES / dims).max(1) as u32;
-                let chunk_bytes = (slots_per_chunk as usize) * dims;
-                let mut buf = vec![0u8; chunk_bytes];
-                let mut idx = 0usize;
-                while idx < slot_ids.len() {
-                    let chunk_start_slot = (slot_ids[idx].0 / slots_per_chunk) * slots_per_chunk;
-                    let chunk_end_slot =
-                        (chunk_start_slot + slots_per_chunk).min(self.meta.slot_count);
-                    let start_byte = (chunk_start_slot as u64) * (dims as u64);
-                    let len_bytes = ((chunk_end_slot - chunk_start_slot) as usize) * dims;
-                    if start_byte + (len_bytes as u64) > self.sq8_byte_len {
-                        break;
-                    }
-                    read_exact_at(&mut self.sq8_file, start_byte, &mut buf[..len_bytes])?;
-                    while idx < slot_ids.len() && slot_ids[idx].0 < chunk_end_slot {
-                        let (slot, id) = slot_ids[idx];
-                        let rel = ((slot - chunk_start_slot) as usize) * dims;
-                        let score = dot_i8_bytes(&query_q, &buf[rel..rel + dims]);
-                        coarse.push((id, slot, score));
-                        idx += 1;
-                    }
-                }
-            }
+        found.sort_unstable();
+        let dims = query.len();
+        let (unit, quantized) = normalize_and_quantize_sq8(query);
+        let size = u64::from(self.slots) * dims as u64;
+        self.has_streamed =
+            memory_budget_mb.is_some_and(|budget| size > budget as u64 * 1024 * 1024);
+        let mut coarse: Vec<(u32, u32, i32)> = if self.has_streamed {
+            self.map = None;
+            self.scan_chunks(&quantized, &found)?
         } else {
-            self.last_scan_streamed.store(false, Ordering::Relaxed);
-            if self.sq8_mmap.is_none() && self.sq8_byte_len > 0 {
-                // SAFETY: `self` is exclusively locked via `Mutex<DiskPotVectors>`,
-                // and every mutation drops `sq8_mmap` before writing `sq8_file`.
-                let mmap = unsafe { Mmap::map(&self.sq8_file) }
-                    .map_err(|e| StoreError::Internal(format!("mmap vectors.sq8: {e}")))?;
-                self.sq8_mmap = Some(mmap);
-            }
-            if let Some(mmap) = &self.sq8_mmap {
-                let slice = &mmap[..];
-                for id in candidates.iter() {
-                    if let Some(&slot) = self.id_to_slot.get(&id) {
-                        let off = (slot as usize) * dims;
-                        if off + dims <= slice.len() {
-                            let score = dot_i8_bytes(&query_q, &slice[off..off + dims]);
-                            coarse.push((id, slot, score));
-                        }
-                    }
-                }
-            }
+            let map = match self.map.take() {
+                Some(map) => map,
+                // SAFETY: the files never shrink, and nobody writes them while
+                // this process holds their lock. It reads the map only then.
+                None => unsafe { Mmap::map(&self.sq8_file) }.map_err(io_error("map"))?,
+            };
+            let map = self.map.insert(map);
+            let score = |&(slot, id): &(u32, u32)| {
+                let start = slot as usize * dims;
+                let stored = map.get(start..start + dims)?;
+                Some((id, slot, dot_i8_bytes(&quantized, stored)))
+            };
+            found.iter().filter_map(score).collect()
+        };
+        let kept = k.max(RESCORED);
+        if coarse.len() > kept {
+            let best_first =
+                |a: &(u32, u32, i32), b: &(u32, u32, i32)| b.2.cmp(&a.2).then(a.0.cmp(&b.0));
+            coarse.select_nth_unstable_by(kept, best_first);
+            coarse.truncate(kept);
         }
-
-        if coarse.len() > oversample {
-            coarse.select_nth_unstable_by(oversample, |a, b| {
-                b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0))
-            });
-            coarse.truncate(oversample);
-        }
-
-        // Stage 2: Exact f32 cosine rescore via `pread` on top-oversample slots.
-        let mut f32_buf = vec![0u8; dims * 4];
-        let mut exact: Vec<(u32, f32)> = Vec::with_capacity(coarse.len());
+        let mut stored = vec![0; dims * 4];
+        let mut exact = Vec::with_capacity(coarse.len());
         for (id, slot, _) in coarse {
-            let off = (slot as u64) * (dims as u64) * 4;
-            read_exact_at(&mut self.f32_file, off, &mut f32_buf)?;
-            exact.push((id, dot_f32_le_bytes(&query_unit, &f32_buf)));
+            let start = u64::from(slot) * dims as u64 * 4;
+            read_exact_at(&self.f32_file, start, &mut stored)?;
+            exact.push((id, dot_f32_le_bytes(&unit, &stored)));
         }
-        exact.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        exact.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         exact.truncate(k);
         Ok(exact)
     }
+
+    /// Scores `found`, which is in the order of the slots, chunk by chunk.
+    fn scan_chunks(
+        &self,
+        query: &[i8],
+        found: &[(u32, u32)],
+    ) -> Result<Vec<(u32, u32, i32)>, StoreError> {
+        let dims = query.len();
+        let per_chunk = (STREAM_CHUNK_BYTES / dims).max(1) as u32;
+        let mut scored = Vec::with_capacity(found.len());
+        let mut chunk = Vec::new();
+        for wanted in found.chunk_by(|a, b| a.0 / per_chunk == b.0 / per_chunk) {
+            // Only the part between the first and the last wanted slot.
+            let (first, last) = (wanted[0].0, wanted[wanted.len() - 1].0);
+            chunk.resize((last - first + 1) as usize * dims, 0);
+            read_exact_at(&self.sq8_file, u64::from(first) * dims as u64, &mut chunk)?;
+            for &(slot, id) in wanted {
+                let start = (slot - first) as usize * dims;
+                let stored = &chunk[start..start + dims];
+                scored.push((id, slot, dot_i8_bytes(query, stored)));
+            }
+        }
+        Ok(scored)
+    }
 }
 
-#[derive(Debug, Clone, Default)]
-struct MemPotVectors {
-    embedder_id: Option<String>,
-    dims: usize,
-    sq8: BTreeMap<u32, Vec<i8>>,
-    f32_norm: BTreeMap<u32, Vec<f32>>,
+type Handle = Arc<Mutex<PotVectors>>;
+
+fn lock(handle: &Handle) -> MutexGuard<'_, PotVectors> {
+    handle.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-struct DiskPool {
+/// The vector files of all pots under one directory.
+///
+/// Its calls wait for other processes. Never call one inside a transaction of a
+/// store (`IDX-6`).
+pub struct VectorFiles {
     root: PathBuf,
     options: LocalStoreOptions,
-    open: Mutex<BTreeMap<String, Arc<Mutex<DiskPotVectors>>>>,
+    open: Mutex<BTreeMap<String, Handle>>,
     clock: AtomicU64,
 }
 
-impl DiskPool {
-    fn new(root: PathBuf, options: LocalStoreOptions) -> Result<Self, StoreError> {
-        fs::create_dir_all(&root)
-            .map_err(|e| StoreError::Internal(format!("create vector root: {e}")))?;
-        Ok(Self {
+impl VectorFiles {
+    pub fn new(root: PathBuf, options: LocalStoreOptions) -> Self {
+        Self {
             root,
             options,
             open: Mutex::new(BTreeMap::new()),
             clock: AtomicU64::new(1),
-        })
+        }
     }
 
-    fn get_or_open(&self, pot_id: &PotId) -> Result<Arc<Mutex<DiskPotVectors>>, StoreError> {
-        let tick = self.clock.fetch_add(1, Ordering::Relaxed);
-        let mut guard = self
-            .open
-            .lock()
-            .map_err(|_| StoreError::Internal("poisoned vector pool lock".into()))?;
-        if let Some(existing) = guard.get(pot_id.as_str()) {
-            if let Ok(pot) = existing.lock() {
-                pot.last_used.store(tick, Ordering::Relaxed);
-            }
-            return Ok(Arc::clone(existing));
+    fn pot(&self, pot_id: &PotId) -> Result<Handle, StoreError> {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(handle) = open.get(pot_id.as_str()) {
+            return Ok(handle.clone());
         }
-
-        let max_open = self.options.max_open_pots.max(1);
-        while guard.len() >= max_open {
-            let victim = guard
-                .iter()
-                .filter(|(_, p)| Arc::strong_count(p) == 1)
-                .min_by_key(|(_, p)| {
-                    p.lock()
-                        .map(|g| g.last_used.load(Ordering::Relaxed))
-                        .unwrap_or(0)
-                })
-                .map(|(k, _)| k.clone());
-            match victim {
-                Some(key) => {
-                    guard.remove(&key);
-                }
-                None => break,
-            }
+        while open.len() >= self.options.max_open_pots.max(1) {
+            // Nobody else can hold a handle that only the pool has.
+            let unused = open.iter().filter(|(_, one)| Arc::strong_count(one) == 1);
+            let oldest = unused.min_by_key(|(_, one)| lock(one).last_used);
+            let Some(key) = oldest.map(|(key, _)| key.clone()) else {
+                break;
+            };
+            open.remove(&key);
         }
-
         let dir = self.root.join(pot_dir_name(pot_id.as_str()));
-        let pot = DiskPotVectors::open(&dir)?;
-        pot.last_used.store(tick, Ordering::Relaxed);
+        let pot = PotVectors::open(&dir, self.options.durability)?;
         let handle = Arc::new(Mutex::new(pot));
-        guard.insert(pot_id.0.clone(), Arc::clone(&handle));
+        open.insert(pot_id.0.clone(), handle.clone());
         Ok(handle)
     }
-}
 
-enum VectorBackend {
-    Memory(RwLock<BTreeMap<String, MemPotVectors>>),
-    Disk(DiskPool),
-}
-
-/// Thread-safe pure-Rust `SQ8` (`i8`) + top-80 `f32` rescore `VectorIndex`.
-///
-/// Use [`Sq8VectorIndex::open`] for persistent disk-backed storage (with mmap +
-/// 4 MiB streaming fallback under `memory_budget_mb`) or [`Sq8VectorIndex::new`]
-/// for ephemeral in-memory storage.
-pub struct Sq8VectorIndex {
-    backend: VectorBackend,
-}
-
-impl Default for Sq8VectorIndex {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Sq8VectorIndex {
-    /// Ephemeral in-memory SQ8 index (for tests and memory-only runtimes).
-    pub fn new() -> Self {
-        Self {
-            backend: VectorBackend::Memory(RwLock::new(BTreeMap::new())),
+    /// Runs `change` while no other thread or process uses the files.
+    pub fn change<T>(
+        &self,
+        pot_id: &PotId,
+        change: impl FnOnce(&mut PotVectors) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let handle = self.pot(pot_id)?;
+        let mut pot = lock(&handle);
+        let turn = Held::alone(&pot.turn)?;
+        let _files = Held::alone(&pot.lock)?;
+        drop(turn);
+        pot.last_used = self.clock.fetch_add(1, Ordering::Relaxed);
+        pot.refresh()?;
+        pot.is_changed = false;
+        let changed = change(&mut pot);
+        if changed.is_err() {
+            // The slots in memory may be ahead of the files.
+            pot.generation = None;
         }
+        changed
     }
 
-    /// Persistent per-pot disk-backed SQ8 index rooted at `root`.
-    pub fn open(root: impl Into<PathBuf>, options: LocalStoreOptions) -> Result<Self, StoreError> {
-        Ok(Self {
-            backend: VectorBackend::Disk(DiskPool::new(root.into(), options)?),
+    fn read<T>(
+        &self,
+        pot_id: &PotId,
+        read: impl FnOnce(&mut PotVectors) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let handle = self.pot(pot_id)?;
+        let mut pot = lock(&handle);
+        let turn = Held::alone(&pot.turn)?;
+        let _files = Held::shared(&pot.lock)?;
+        drop(turn);
+        pot.last_used = self.clock.fetch_add(1, Ordering::Relaxed);
+        pot.refresh()?;
+        read(&mut pot)
+    }
+
+    /// The embedder of the vectors, and its size.
+    pub fn embedder(&self, pot_id: &PotId) -> Result<Option<(String, usize)>, StoreError> {
+        self.read(pot_id, |pot| {
+            let own = pot.binding.as_ref();
+            Ok(own.map(|own| (own.embedder_id.clone(), own.dims)))
         })
     }
 
-    /// Returns whether the most recent `search_filtered` on `pot_id` used the
-    /// bounded 4 MiB `pread` streaming path rather than `mmap`.
-    pub fn last_scan_used_streaming(&self, pot_id: &PotId) -> bool {
-        match &self.backend {
-            VectorBackend::Memory(_) => false,
-            VectorBackend::Disk(pool) => pool
-                .get_or_open(pot_id)
-                .ok()
-                .and_then(|h| {
-                    h.lock()
-                        .ok()
-                        .map(|p| p.last_scan_streamed.load(Ordering::Relaxed))
-                })
-                .unwrap_or(false),
-        }
-    }
-}
-
-impl VectorIndex for Sq8VectorIndex {
-    fn check_or_bind_embedder(
+    /// The `k` candidates that are closest to `query`, best first. One without a
+    /// vector is left out.
+    pub fn search(
         &self,
         pot_id: &PotId,
         embedder_id: &str,
-        dims: usize,
-    ) -> Result<(), StoreError> {
-        match &self.backend {
-            VectorBackend::Memory(pots) => {
-                if embedder_id.trim().is_empty() || dims == 0 {
-                    return Err(StoreError::Validation(
-                        "embedder_id and dims must be non-empty".into(),
-                    ));
-                }
-                let mut guard = pots
-                    .write()
-                    .map_err(|_| StoreError::Internal("poisoned vector lock".into()))?;
-                let pot = guard.entry(pot_id.0.clone()).or_default();
-                if let Some(existing) = &pot.embedder_id {
-                    if existing != embedder_id || (pot.dims != 0 && pot.dims != dims) {
-                        return Err(StoreError::EmbedderMismatch {
-                            expected: existing.clone(),
-                            actual: embedder_id.to_string(),
-                        });
-                    }
-                    return Ok(());
-                }
-                if pot.dims != 0 && pot.dims != dims {
-                    return Err(StoreError::EmbedderMismatch {
-                        expected: format!("unknown:{}", pot.dims),
-                        actual: embedder_id.to_string(),
-                    });
-                }
-                pot.embedder_id = Some(embedder_id.to_string());
-                pot.dims = dims;
-                Ok(())
-            }
-            VectorBackend::Disk(pool) => {
-                let handle = pool.get_or_open(pot_id)?;
-                let mut pot = handle
-                    .lock()
-                    .map_err(|_| StoreError::Internal("poisoned vector pot lock".into()))?;
-                pot.check_or_bind_embedder(embedder_id, dims)
-            }
-        }
-    }
-
-    fn bound_embedder(&self, pot_id: &PotId) -> Result<Option<(String, usize)>, StoreError> {
-        match &self.backend {
-            VectorBackend::Memory(pots) => {
-                let guard = pots
-                    .read()
-                    .map_err(|_| StoreError::Internal("poisoned vector lock".into()))?;
-                Ok(guard
-                    .get(pot_id.as_str())
-                    .and_then(|p| p.embedder_id.as_ref().map(|id| (id.clone(), p.dims))))
-            }
-            VectorBackend::Disk(pool) => {
-                let handle = pool.get_or_open(pot_id)?;
-                let pot = handle
-                    .lock()
-                    .map_err(|_| StoreError::Internal("poisoned vector pot lock".into()))?;
-                Ok(pot
-                    .meta
-                    .embedder_id
-                    .as_ref()
-                    .map(|id| (id.clone(), pot.meta.dims)))
-            }
-        }
-    }
-
-    fn upsert(&self, pot_id: &PotId, id: u32, vector: &[f32]) -> Result<(), StoreError> {
-        match &self.backend {
-            VectorBackend::Memory(pots) => {
-                if vector.is_empty() {
-                    return Err(StoreError::Validation("vector cannot be empty".into()));
-                }
-                let (unit, q) = normalize_and_quantize_sq8(vector);
-                let mut guard = pots
-                    .write()
-                    .map_err(|_| StoreError::Internal("poisoned vector lock".into()))?;
-                let pot = guard.entry(pot_id.0.clone()).or_default();
-                if pot.dims != 0 && pot.dims != vector.len() {
-                    return Err(StoreError::Validation(format!(
-                        "vector dimension mismatch: expected {}, got {}",
-                        pot.dims,
-                        vector.len()
-                    )));
-                }
-                pot.dims = vector.len();
-                pot.sq8.insert(id, q);
-                pot.f32_norm.insert(id, unit);
-                Ok(())
-            }
-            VectorBackend::Disk(pool) => {
-                let handle = pool.get_or_open(pot_id)?;
-                let mut pot = handle
-                    .lock()
-                    .map_err(|_| StoreError::Internal("poisoned vector pot lock".into()))?;
-                pot.upsert(id, vector)
-            }
-        }
-    }
-
-    fn remove(&self, pot_id: &PotId, id: u32) -> Result<(), StoreError> {
-        match &self.backend {
-            VectorBackend::Memory(pots) => {
-                let mut guard = pots
-                    .write()
-                    .map_err(|_| StoreError::Internal("poisoned vector lock".into()))?;
-                if let Some(pot) = guard.get_mut(pot_id.as_str()) {
-                    pot.sq8.remove(&id);
-                    pot.f32_norm.remove(&id);
-                }
-                Ok(())
-            }
-            VectorBackend::Disk(pool) => {
-                let handle = pool.get_or_open(pot_id)?;
-                let mut pot = handle
-                    .lock()
-                    .map_err(|_| StoreError::Internal("poisoned vector pot lock".into()))?;
-                pot.remove(id)
-            }
-        }
-    }
-
-    fn clear_pot(&self, pot_id: &PotId) -> Result<(), StoreError> {
-        match &self.backend {
-            VectorBackend::Memory(pots) => {
-                let mut guard = pots
-                    .write()
-                    .map_err(|_| StoreError::Internal("poisoned vector lock".into()))?;
-                guard.remove(pot_id.as_str());
-                Ok(())
-            }
-            VectorBackend::Disk(pool) => {
-                let handle = pool.get_or_open(pot_id)?;
-                let mut pot = handle
-                    .lock()
-                    .map_err(|_| StoreError::Internal("poisoned vector pot lock".into()))?;
-                pot.clear()
-            }
-        }
-    }
-
-    fn search_filtered(
-        &self,
-        pot_id: &PotId,
         query: &[f32],
         candidates: &RoaringBitmap,
         k: usize,
     ) -> Result<Vec<(u32, f32)>, StoreError> {
-        match &self.backend {
-            VectorBackend::Memory(pots) => {
-                if k == 0 || candidates.is_empty() || query.is_empty() {
-                    return Ok(Vec::new());
-                }
-                let (query_unit, query_q) = normalize_and_quantize_sq8(query);
-                let guard = pots
-                    .read()
-                    .map_err(|_| StoreError::Internal("poisoned vector lock".into()))?;
-                let Some(pot) = guard.get(pot_id.as_str()) else {
-                    return Ok(Vec::new());
-                };
-                if pot.sq8.is_empty() {
-                    return Ok(Vec::new());
-                }
-                if pot.dims != query.len() {
-                    return Err(StoreError::Validation(format!(
-                        "query dimension mismatch: expected {}, got {}",
-                        pot.dims,
-                        query.len()
-                    )));
-                }
+        self.read(pot_id, |pot| {
+            pot.check(embedder_id, query.len())?;
+            pot.search(query, candidates, k, self.options.memory_budget_mb)
+        })
+    }
 
-                let oversample = k.max(SQ8_RESCORE_OVERSAMPLE);
-                let mut coarse: Vec<(u32, i32)> =
-                    Vec::with_capacity((candidates.len() as usize).min(4096));
-                for id in candidates.iter() {
-                    if let Some(qv) = pot.sq8.get(&id) {
-                        coarse.push((id, dot_i8(&query_q, qv)));
-                    }
-                }
-                if coarse.len() > oversample {
-                    coarse.select_nth_unstable_by(oversample, |a, b| {
-                        b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-                    });
-                    coarse.truncate(oversample);
-                }
+    /// Syncs what a store in bulk mode has left unsynced.
+    pub fn sync(&self, pot_id: &PotId) -> Result<(), StoreError> {
+        self.change(pot_id, |pot| pot.sync_always())
+    }
+}
 
-                let mut exact: Vec<(u32, f32)> = coarse
-                    .into_iter()
-                    .filter_map(|(id, _)| {
-                        pot.f32_norm.get(&id).map(|v| (id, dot_f32(&query_unit, v)))
-                    })
-                    .collect();
-                exact.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                exact.truncate(k);
-                Ok(exact)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use potpie_store_memory::HashEmbedder;
+    use tempfile::TempDir;
+
+    fn files(dir: &TempDir, memory_budget_mb: Option<usize>) -> VectorFiles {
+        let options = LocalStoreOptions {
+            memory_budget_mb,
+            ..LocalStoreOptions::default()
+        };
+        VectorFiles::new(dir.path().to_path_buf(), options)
+    }
+
+    fn vector(seed: u32) -> Vec<f32> {
+        let wave = |at: u32| ((seed * 37 + at * 13) as f32 * 0.01).sin();
+        (0..64).map(|at| wave(at) + wave(at * 7 + seed)).collect()
+    }
+
+    fn put(files: &VectorFiles, pot: &PotId, ids: impl IntoIterator<Item = (u32, u32)>) {
+        let embedder = HashEmbedder::new(64);
+        let put = |pot: &mut PotVectors| {
+            pot.bind(&embedder)?;
+            for (id, seed) in ids {
+                pot.put(id, &vector(seed))?;
             }
-            VectorBackend::Disk(pool) => {
-                let handle = pool.get_or_open(pot_id)?;
-                let mut pot = handle
-                    .lock()
-                    .map_err(|_| StoreError::Internal("poisoned vector pot lock".into()))?;
-                pot.search_filtered(query, candidates, k, pool.options.memory_budget_mb)
-            }
+            pot.sync()
+        };
+        files.change(pot, put).unwrap();
+    }
+
+    /// Two values of `VectorFiles` share nothing but the files, as two
+    /// processes do.
+    #[test]
+    fn another_process_sees_every_change() {
+        let dir = TempDir::new().unwrap();
+        let pot = PotId::from("pot");
+        let (one, two) = (files(&dir, None), files(&dir, None));
+        let embedder = HashEmbedder::new(64).embedder_id().to_owned();
+        let best = |files: &VectorFiles, seed: u32, among: &[u32]| {
+            let among = among.iter().copied().collect();
+            let hits = files.search(&pot, &embedder, &vector(seed), &among, 1);
+            hits.unwrap()
+                .first()
+                .map(|&(id, score)| (id, score > 0.999))
+        };
+
+        put(&one, &pot, (1..=9).map(|id| (id, id)));
+        assert_eq!(best(&two, 4, &[3, 4, 5]), Some((4, true)));
+        // It maps the files now. They grow, and a slot gets another vector.
+        put(&one, &pot, [(4, 40), (10, 4)]);
+        assert_eq!(best(&two, 40, &[3, 4]), Some((4, true)));
+        assert_eq!(best(&two, 4, &[4, 10]), Some((10, true)));
+        // A freed slot goes to another claim, in the other process.
+        one.change(&pot, |files| files.remove(3)).unwrap();
+        put(&two, &pot, [(11, 11)]);
+        assert_eq!(best(&one, 11, &[1, 3, 11]), Some((11, true)));
+        assert_eq!(best(&one, 3, &[3]), None);
+        // The files keep their size when they are emptied, because `two` has
+        // them mapped.
+        one.change(&pot, PotVectors::clear).unwrap();
+        assert_eq!(two.embedder(&pot).unwrap(), None);
+        assert_eq!(best(&two, 4, &[4, 10, 11]), None);
+        put(&two, &pot, [(12, 12)]);
+        assert_eq!(best(&one, 12, &[4, 12]), Some((12, true)));
+    }
+
+    #[test]
+    fn a_scan_in_chunks_finds_the_same_as_a_map() {
+        let dir = TempDir::new().unwrap();
+        let pot = PotId::from("pot");
+        put(&files(&dir, None), &pot, (1..=900).map(|id| (id, id)));
+        let embedder = HashEmbedder::new(64).embedder_id().to_owned();
+        let even: RoaringBitmap = (1..=900).filter(|id| id % 2 == 0).collect();
+        let search = |budget, query: &[f32]| {
+            let files = files(&dir, budget);
+            let hits = files.search(&pot, &embedder, query, &even, 20).unwrap();
+            assert_eq!(
+                lock(&files.pot(&pot).unwrap()).has_streamed,
+                budget.is_some()
+            );
+            hits
+        };
+        for seed in [5, 77, 901] {
+            let query = vector(seed);
+            let hits = search(None, &query);
+            assert_eq!(hits, search(Some(0), &query));
+            // The same as an exact comparison with every candidate.
+            let (unit, _) = normalize_and_quantize_sq8(&query);
+            let mut exact: Vec<(u32, f32)> = even
+                .iter()
+                .map(|id| {
+                    let (own, _) = normalize_and_quantize_sq8(&vector(id));
+                    let bytes: Vec<u8> = own.iter().flat_map(|one| one.to_le_bytes()).collect();
+                    (id, dot_f32_le_bytes(&unit, &bytes))
+                })
+                .collect();
+            exact.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            exact.truncate(20);
+            assert_eq!(hits, exact);
         }
     }
 }

@@ -17,7 +17,7 @@ use potpie_protocol::{decode_payload, BoundaryError, Operation, RetryPosture};
 use potpie_store_api::delta::Delta;
 use potpie_store_api::restore::{AppliedRestore, CommitFilter, CommitPage, RestoreRequest};
 use potpie_store_api::*;
-use potpie_store_memory::{MemoryGraphStore, MemoryPlanStore, MemoryVectorIndex};
+use potpie_store_memory::{MemoryGraphStore, MemoryPlanStore};
 use serde_json::{json, Value};
 
 const WORKS: u8 = 0;
@@ -102,6 +102,17 @@ impl ClaimQuery for Flaky {
     }
 }
 
+impl ClaimIndex for Flaky {
+    pass! {
+        claim_index_status(pot: &PotId) -> Result<ClaimIndexStatus, StoreError>;
+        embed_claims(pot: &PotId, embedder: &dyn Embedder, budget: usize)
+            -> Result<(usize, usize), StoreError>;
+        rebuild_claim_index(pot: &PotId) -> Result<(), StoreError>;
+        find_similar_claims(reader: &Reader, filter: &ClaimQueryFilter, near: &Near<'_>)
+            -> Result<Vec<(ClaimRow, Option<f32>)>, StoreError>;
+    }
+}
+
 impl GraphInspection for Flaky {
     pass! {
         neighborhood(reader: &Reader, walk: &Walk) -> Result<GraphSlice, StoreError>;
@@ -153,7 +164,6 @@ fn pot() -> (Arc<Flaky>, ScopedPot) {
     let engine = Engine::new(Stores {
         graph: graph.clone(),
         plans: Arc::new(MemoryPlanStore::new()),
-        vectors: Arc::new(MemoryVectorIndex::new()),
         embedder: None,
         inbox: None,
         resources: None,

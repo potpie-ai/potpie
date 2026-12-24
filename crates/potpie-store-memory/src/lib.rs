@@ -30,14 +30,13 @@ use potpie_store_api::restore::{
     self, commit_sequence, AppliedRestore, CommitFilter, CommitPage, JournalView, RestoreRequest,
 };
 use potpie_store_api::{
-    AppliedMutation, ClaimQuery, ClaimQueryFilter, ClaimSummary, Embedder, EntityKey, Fingerprint,
-    GraphAnalytics, GraphCounts, GraphEntity, GraphInspection, GraphJournal, GraphMutationDoor,
-    GraphSlice, GraphSnapshot, InboxChange, InboxFilter, InboxItem, InboxRefusal, InboxStore,
-    MutationExecutionLookup, MutationId, MutationReceipt, MutationResult, PlanId, PlanRecord,
-    PlanStore, PotId, PreparedMutation, ProvenanceContext, Reader, Revision, StoreError,
-    VectorIndex, WriteDisposition,
+    claim_text, AppliedMutation, ClaimIndex, ClaimIndexStatus, ClaimQuery, ClaimQueryFilter,
+    ClaimSummary, Embedder, EntityKey, Fingerprint, GraphAnalytics, GraphCounts, GraphEntity,
+    GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot, InboxChange,
+    InboxFilter, InboxItem, InboxRefusal, InboxStore, MutationExecutionLookup, MutationId,
+    MutationReceipt, MutationResult, Near, PlanId, PlanRecord, PlanStore, PotId, PreparedMutation,
+    ProvenanceContext, Reader, Revision, StoreError, WriteDisposition,
 };
-use roaring::RoaringBitmap;
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone)]
@@ -52,6 +51,7 @@ struct PotState {
     deltas: Vec<Delta>,
     previews: BTreeMap<String, RestorePreview>,
     next_id: u64,
+    index: ClaimVectors,
 }
 
 impl PotState {
@@ -76,6 +76,7 @@ impl PotState {
             deltas: Vec::new(),
             previews: BTreeMap::new(),
             next_id: 1,
+            index: ClaimVectors::default(),
         }
     }
 
@@ -174,7 +175,14 @@ fn commit(
             (None, None) => {}
         }
     }
+    let revision = state.revision.0 + 1;
     for change in &delta.claims {
+        let text = |claim: &Option<ClaimRow>| claim.as_ref().map(claim_text);
+        if text(&change.before) != text(&change.after) {
+            let changed = change.shown().map(|claim| claim.record_id.clone());
+            let marks = &mut state.index.pending;
+            marks.extend(changed.map(|record_id| (record_id, revision)));
+        }
         match (&change.before, &change.after) {
             (_, Some(claim)) => {
                 state.claims.insert(claim.record_id.clone(), claim.clone());
@@ -185,7 +193,7 @@ fn commit(
             (None, None) => {}
         }
     }
-    state.revision.0 += 1;
+    state.revision.0 = revision;
     let header = delta.header(
         &state.journal,
         provenance,
@@ -964,20 +972,8 @@ impl PlanStore for MemoryPlanStore {
 }
 
 // ---------------------------------------------------------------------------
-// MemoryVectorIndex (Exact pre-filtered cosine similarity reference oracle)
+// ClaimIndex (exact, the reference for the stores on disk)
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Default)]
-pub struct MemoryVectorIndex {
-    vectors: RwLock<BTreeMap<String, BTreeMap<u32, Vec<f32>>>>,
-    bindings: RwLock<BTreeMap<String, (String, usize)>>,
-}
-
-impl MemoryVectorIndex {
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
 
 fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
@@ -1001,95 +997,134 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
-impl VectorIndex for MemoryVectorIndex {
-    fn check_or_bind_embedder(
-        &self,
-        pot_id: &PotId,
-        embedder_id: &str,
-        dims: usize,
-    ) -> Result<(), StoreError> {
-        let mut guard = self
-            .bindings
-            .write()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-        if let Some((existing_id, existing_dims)) = guard.get(pot_id.as_str()) {
-            if existing_id != embedder_id || *existing_dims != dims {
-                return Err(StoreError::EmbedderMismatch {
-                    expected: format!("{existing_id} ({existing_dims}d)"),
+/// The vectors of a pot's claims, by record ID.
+#[derive(Debug, Clone, Default)]
+struct ClaimVectors {
+    /// The revision that made a claim pending (`IDX-1`).
+    pending: BTreeMap<String, u64>,
+    vectors: BTreeMap<String, Vec<f32>>,
+    embedder: Option<(String, usize)>,
+}
+
+impl ClaimVectors {
+    fn check(&self, embedder_id: &str, dims: usize) -> Result<(), StoreError> {
+        match &self.embedder {
+            Some((own, size)) if own != embedder_id || *size != dims => {
+                Err(StoreError::EmbedderMismatch {
+                    expected: format!("{own} ({size}d)"),
                     actual: format!("{embedder_id} ({dims}d)"),
-                });
+                })
             }
-            return Ok(());
+            _ => Ok(()),
         }
-        guard.insert(pot_id.0.clone(), (embedder_id.to_string(), dims));
-        Ok(())
+    }
+}
+
+impl ClaimIndex for MemoryGraphStore {
+    fn claim_index_status(&self, pot_id: &PotId) -> Result<ClaimIndexStatus, StoreError> {
+        self.with_pot_read(pot_id, |state| {
+            let index = state.map(|state| &state.index);
+            Ok(
+                index.map_or_else(ClaimIndexStatus::default, |index| ClaimIndexStatus {
+                    pending: index.pending.len(),
+                    embedder: index.embedder.clone(),
+                }),
+            )
+        })
     }
 
-    fn bound_embedder(&self, pot_id: &PotId) -> Result<Option<(String, usize)>, StoreError> {
-        let guard = self
-            .bindings
-            .read()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-        Ok(guard.get(pot_id.as_str()).cloned())
-    }
-
-    fn clear_pot(&self, pot_id: &PotId) -> Result<(), StoreError> {
-        if let Ok(mut g) = self.vectors.write() {
-            g.remove(pot_id.as_str());
-        }
-        if let Ok(mut g) = self.bindings.write() {
-            g.remove(pot_id.as_str());
-        }
-        Ok(())
-    }
-
-    fn upsert(&self, pot_id: &PotId, id: u32, vector: &[f32]) -> Result<(), StoreError> {
-        let mut guard = self
-            .vectors
-            .write()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-        guard
-            .entry(pot_id.0.clone())
-            .or_default()
-            .insert(id, vector.to_vec());
-        Ok(())
-    }
-
-    fn remove(&self, pot_id: &PotId, id: u32) -> Result<(), StoreError> {
-        let mut guard = self
-            .vectors
-            .write()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-        if let Some(map) = guard.get_mut(pot_id.as_str()) {
-            map.remove(&id);
-        }
-        Ok(())
-    }
-
-    fn search_filtered(
+    fn embed_claims(
         &self,
         pot_id: &PotId,
-        query: &[f32],
-        candidates: &RoaringBitmap,
-        k: usize,
-    ) -> Result<Vec<(u32, f32)>, StoreError> {
-        if k == 0 || candidates.is_empty() {
-            return Ok(Vec::new());
+        embedder: &dyn Embedder,
+        budget: usize,
+    ) -> Result<(usize, usize), StoreError> {
+        let batch: Vec<(String, u64, Option<String>)> = self.with_pot_read(pot_id, |state| {
+            let marks = state.into_iter().flat_map(|state| {
+                let text = |id: &String| state.claims.get(id).map(claim_text);
+                let marks = state.index.pending.iter();
+                marks.map(move |(id, since)| (id.clone(), *since, text(id)))
+            });
+            Ok(marks.take(budget).collect())
+        })?;
+        let texts: Vec<_> = batch.iter().filter_map(|one| one.2.as_deref()).collect();
+        let mut vectors = match texts.as_slice() {
+            [] => Vec::new(),
+            texts => embedder.embed_batch(texts)?,
         }
-        let guard = self
-            .vectors
-            .read()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-        let Some(map) = guard.get(pot_id.as_str()) else {
-            return Ok(Vec::new());
-        };
-        let mut scored: Vec<(u32, f32)> = candidates
-            .iter()
-            .filter_map(|id| map.get(&id).map(|vec| (id, cosine_similarity(query, vec))))
-            .collect();
-        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        scored.truncate(k);
-        Ok(scored)
+        .into_iter();
+        self.with_pot_write(pot_id, |state| {
+            let index = &mut state.index;
+            let mut done = 0;
+            for (id, since, text) in &batch {
+                let vector = text.as_ref().and_then(|_| vectors.next());
+                if index.pending.get(id) != Some(since) {
+                    continue;
+                }
+                match vector {
+                    Some(vector) => {
+                        let (embedder_id, dims) = (embedder.embedder_id(), embedder.dimensions());
+                        index.check(embedder_id, dims)?;
+                        index.embedder = Some((embedder_id.to_owned(), dims));
+                        index.vectors.insert(id.clone(), vector);
+                    }
+                    None => {
+                        index.vectors.remove(id);
+                    }
+                }
+                index.pending.remove(id);
+                done += 1;
+            }
+            Ok((done, index.pending.len()))
+        })
+    }
+
+    fn rebuild_claim_index(&self, pot_id: &PotId) -> Result<(), StoreError> {
+        self.with_pot_write(pot_id, |state| {
+            let claims = state.claims.keys();
+            state.index = ClaimVectors {
+                pending: claims.map(|id| (id.clone(), state.revision.0)).collect(),
+                ..ClaimVectors::default()
+            };
+            Ok(())
+        })
+    }
+
+    fn find_similar_claims(
+        &self,
+        reader: &Reader,
+        filter: &ClaimQueryFilter,
+        near: &Near<'_>,
+    ) -> Result<Vec<(ClaimRow, Option<f32>)>, StoreError> {
+        let found = self.find_claims(reader, filter)?;
+        self.with_pot_read(&reader.pot_id, |state| {
+            let Some(index) = state.map(|state| &state.index) else {
+                return Ok(Vec::new());
+            };
+            if found
+                .iter()
+                .any(|one| !index.pending.contains_key(&one.record_id))
+            {
+                index.check(near.embedder_id, near.vector.len())?;
+            }
+            let mut scored: Vec<(&str, f32)> = found
+                .iter()
+                .map(|claim| claim.record_id.as_str())
+                .filter(|id| !index.pending.contains_key(*id))
+                .filter_map(|id| Some((id, cosine_similarity(near.vector, index.vectors.get(id)?))))
+                .collect();
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+            scored.truncate(near.limit);
+            let scored: BTreeMap<String, f32> = scored
+                .into_iter()
+                .map(|(id, score)| (id.to_owned(), score))
+                .collect();
+            let similarity = |claim: ClaimRow| {
+                let score = scored.get(&claim.record_id).copied();
+                (claim, score)
+            };
+            Ok(found.into_iter().map(similarity).collect())
+        })
     }
 }
 
@@ -1271,9 +1306,8 @@ mod tests {
     }
 
     #[test]
-    fn memory_vector_index_passes_conformance() {
-        let idx = MemoryVectorIndex::new();
-        conformance::verify_vector_index_contract(&idx);
+    fn memory_graph_passes_claim_index_conformance() {
+        conformance::verify_claim_index_contract(&MemoryGraphStore::new());
     }
 
     #[test]

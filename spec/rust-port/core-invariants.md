@@ -304,3 +304,15 @@ A vector has the ordinal of its claim in LMDB, which no other claim ever gets. A
 
 - **MAP-1 (Growth):** A process that needs more room grows the map of the pot. Another process that finds the map larger than its own takes over the new size and runs its transaction again. The caller of either sees no error.
 - **MAP-2 (Cached Bitmaps):** A cached bitmap belongs to the revision of the transaction that reads it. A write that changes a bitmap always changes the revision, so a process never answers from a bitmap that another process has replaced.
+
+### What a write costs
+
+A commit syncs LMDB once, and its drain syncs the vector files once and LMDB once more. A commit writes each bitmap that it changes once, however many claims it has. On the development machine, with the hash embedder and strict durability:
+
+| Claims in the pot | Import in one batch | Embed all of them | One more claim | The same with its vector |
+| --- | --- | --- | --- | --- |
+| 1,000 | 30 ms | 49 ms | 0.9 ms | 1.6 ms |
+| 5,000 | 160 ms | 249 ms | 1.1 ms | 1.8 ms |
+| 20,000 | 1.4 s | 0.9 s | 0.6 ms | 1.9 ms |
+
+Bulk mode leaves the syncs to `sync_pot`. It makes one more claim cost 0.1 ms, but an import in one batch is only a fifth faster, because it syncs once in both modes. Strict is therefore the default for imports too.

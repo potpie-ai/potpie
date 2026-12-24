@@ -6,7 +6,7 @@ use std::sync::Arc;
 use potpie_embed_onnx::{ConfigurableEmbedder, EmbedderMode};
 use potpie_engine::Stores;
 use potpie_store_api::{Embedder, LocalStoreOptions, StoreError};
-use potpie_store_lmdb::{LmdbStore, Sq8VectorIndex, SqliteResourceStore};
+use potpie_store_lmdb::{LmdbStore, SqliteResourceStore};
 
 use crate::config::ConfigStore;
 
@@ -25,7 +25,6 @@ pub fn open_stores(
         graph: store.clone(),
         plans: store.clone(),
         inbox: Some(store),
-        vectors: Arc::new(Sq8VectorIndex::open(home.join("vectors"), options)?),
         resources: Some(Arc::new(SqliteResourceStore::open(
             home.join("resources"),
             options,

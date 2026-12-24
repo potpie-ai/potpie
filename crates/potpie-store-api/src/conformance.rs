@@ -13,20 +13,21 @@ use potpie_core::document::{ResourceId, Source};
 use potpie_core::identity::claim_record_id;
 use potpie_core::inspection::{Overview, Walk};
 use potpie_core::journal::{ResourceGuard, RestoreMode};
-use potpie_core::mutations::{EdgeUpsert, EntityUpsert, MutationBatch, MutationRisk};
+use potpie_core::mutations::{
+    EdgeUpsert, EntityUpsert, InvalidationOp, MutationBatch, MutationRisk,
+};
 use potpie_core::ontology::EntityLabel;
-use roaring::RoaringBitmap;
 
 use potpie_core::visibility::{Allowed, Origin};
 
 use crate::delta::{settle_batch, StoredClaims};
 use crate::restore::{CommitFilter, RestoreRequest};
 use crate::{
-    ClaimQuery, ClaimQueryFilter, ClaimSummary, Documents, Embedder, EntityKey, Fingerprint,
-    GraphAnalytics, GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot,
-    MutationExecutionLookup, MutationId, PlanId, PlanRecord, PlanStatus, PlanStore, PotId,
-    PreparedMutation, ProvenanceContext, Reader, ResourceIndex, ResourceStore, Revision,
-    StoreError, VectorIndex, WriteDisposition,
+    ClaimIndex, ClaimIndexStatus, ClaimQuery, ClaimQueryFilter, ClaimSummary, Documents, Embedder,
+    EntityKey, Fingerprint, GraphAnalytics, GraphInspection, GraphJournal, GraphMutationDoor,
+    GraphSlice, GraphSnapshot, MutationExecutionLookup, MutationId, Near, PlanId, PlanRecord,
+    PlanStatus, PlanStore, PotId, PreparedMutation, ProvenanceContext, Reader, ResourceIndex,
+    ResourceStore, Revision, StoreError, WriteDisposition,
 };
 
 fn sample_batch(service_name: &str, team_name: &str, anchor: UtcMicros) -> MutationBatch {
@@ -950,61 +951,159 @@ pub fn verify_journal_restore_contract<
     );
 }
 
-/// Verify pre-filtered `RoaringBitmap` vector search contract + `embedder_id` guard.
-pub fn verify_vector_index_contract<V: VectorIndex>(index: &V) {
-    let pot = PotId::from("pot-vec");
-    index
-        .check_or_bind_embedder(&pot, "test:embedder:3", 3)
-        .unwrap();
+/// Counts the letters of a text, and first does what a test asks for.
+struct Letters<'a> {
+    id: &'a str,
+    first: &'a (dyn Fn() -> Result<(), StoreError> + Sync),
+}
+
+impl Embedder for Letters<'_> {
+    fn embedder_id(&self) -> &str {
+        self.id
+    }
+
+    fn dimensions(&self) -> usize {
+        26
+    }
+
+    fn embed(&self, text: &str) -> Result<Vec<f32>, StoreError> {
+        (self.first)()?;
+        let mut counts = vec![0.0; 26];
+        for letter in text.bytes().filter(u8::is_ascii_lowercase) {
+            counts[usize::from(letter - b'a')] += 1.0;
+        }
+        Ok(counts)
+    }
+}
+
+/// `IDX-1`, `IDX-3`, `IDX-4` and `IDX-8`: which claims wait for a vector, and
+/// which ones a search measures.
+pub fn verify_claim_index_contract<S>(store: &S)
+where
+    S: GraphMutationDoor + ClaimQuery + ClaimIndex,
+{
+    let at = UtcMicros(1_720_000_000_000_000);
+    let pot = PotId::from("pot-vectors");
+    let write = |service: &str, batch: MutationBatch| {
+        let revision = store.current_version(&pot).unwrap();
+        let prepared = PreparedMutation::from_batch(Some(MutationId::from(service)), batch);
+        store
+            .compare_and_apply(&pot, revision, &prepared, None)
+            .unwrap();
+    };
+    let nothing = || Ok(());
+    let embedder = Letters {
+        id: "letters",
+        first: &nothing,
+    };
+    let every = ClaimQueryFilter {
+        include_invalidated: true,
+        ..Default::default()
+    };
+    let search = |embedder: &Letters<'_>, filter: &ClaimQueryFilter, limit: usize| {
+        let near = Near {
+            embedder_id: embedder.id,
+            vector: &embedder.embed("service:zzz owned").unwrap(),
+            limit,
+        };
+        store.find_similar_claims(&Reader::whole(&pot), filter, &near)
+    };
+    // The services that a search measures, best first.
+    let measured = |filter: &ClaimQueryFilter, limit: usize| {
+        let found = search(&embedder, filter, limit).unwrap();
+        let mut found: Vec<_> = found
+            .into_iter()
+            .filter_map(|(claim, score)| Some((score?, claim.subject_key)))
+            .collect();
+        found.sort_by(|a, b| b.0.total_cmp(&a.0));
+        found.into_iter().map(|(_, key)| key).collect::<Vec<_>>()
+    };
+    let pending = || store.claim_index_status(&pot).unwrap().pending;
+
     assert_eq!(
-        index.bound_embedder(&pot).unwrap(),
-        Some(("test:embedder:3".to_string(), 3))
+        store.claim_index_status(&pot).unwrap(),
+        ClaimIndexStatus::default()
     );
-    // Incompatible embedder must be refused rather than silently mixing vector spaces.
-    assert!(matches!(
-        index.check_or_bind_embedder(&pot, "other:embedder:3", 3),
-        Err(StoreError::EmbedderMismatch { .. })
-    ));
+    for service in ["zzz", "zq", "xk"] {
+        write(service, sample_batch(service, "t", at));
+    }
+    // A search finds what waits, and measures nothing of it.
+    assert_eq!(pending(), 3);
+    assert_eq!(search(&embedder, &every, 9).unwrap().len(), 3);
+    assert_eq!(measured(&every, 9), [""; 0]);
 
-    index.upsert(&pot, 1, &[1.0, 0.0, 0.0]).unwrap();
-    index.upsert(&pot, 2, &[0.8, 0.6, 0.0]).unwrap();
-    index.upsert(&pot, 3, &[0.0, 1.0, 0.0]).unwrap();
+    // A failure leaves the marks, and a budget leaves the rest.
+    let fail = || Err(StoreError::Internal("no model".to_owned()));
+    let failing = Letters {
+        id: "letters",
+        first: &fail,
+    };
+    assert!(store.embed_claims(&pot, &failing, 9).is_err());
+    assert_eq!(pending(), 3);
+    assert_eq!(store.embed_claims(&pot, &embedder, 1).unwrap(), (1, 2));
+    assert_eq!(measured(&every, 9).len(), 1);
+    assert_eq!(store.embed_claims(&pot, &embedder, 9).unwrap(), (2, 0));
+    let own = Some(("letters".to_owned(), 26));
+    assert_eq!(store.claim_index_status(&pot).unwrap().embedder, own);
+    let ranked = ["service:zzz", "service:zq", "service:xk"];
+    assert_eq!(measured(&every, 9), ranked);
+    assert_eq!(measured(&every, 2), ranked[..2]);
+    let two = ClaimQueryFilter {
+        subject_keys: vec!["service:xk".into(), "service:zq".into()],
+        ..every.clone()
+    };
+    assert_eq!(measured(&two, 1), ["service:zq"]);
 
-    let mut mask = RoaringBitmap::new();
-    mask.insert(2);
-    mask.insert(3);
+    // The end of a claim leaves its text, so its vector stays.
+    write(
+        "end",
+        MutationBatch {
+            invalidations: vec![InvalidationOp {
+                target_entity_key: Some("service:zq".into()),
+                valid_to: UtcMicros(at.0 + 1),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    assert_eq!(pending(), 0);
+    assert_eq!(measured(&every, 9), ranked);
+    assert_eq!(
+        measured(&ClaimQueryFilter::default(), 9),
+        ["service:zzz", "service:xk"]
+    );
 
-    // Even though id=1 is an exact match for [1, 0, 0], the bitmap excludes it.
-    let hits = index
-        .search_filtered(&pot, &[1.0, 0.0, 0.0], &mask, 5)
-        .unwrap();
-    assert_eq!(hits.len(), 2);
-    assert_eq!(hits[0].0, 2);
-    assert!((hits[0].1 - 0.8).abs() < 1e-4);
-    assert_eq!(hits[1].0, 3);
-    assert!(hits[1].1.abs() < 1e-4);
+    // Another embedder needs a new index.
+    let other = Letters {
+        id: "other",
+        first: &nothing,
+    };
+    let refused = search(&other, &every, 9).unwrap_err();
+    assert!(matches!(refused, StoreError::EmbedderMismatch { .. }));
+    store.rebuild_claim_index(&pot).unwrap();
+    assert_eq!(pending(), 3);
+    assert_eq!(measured(&every, 9), [""; 0]);
+    assert_eq!(store.embed_claims(&pot, &other, 9).unwrap(), (3, 0));
+    let found = search(&other, &every, 9).unwrap();
+    assert!(found.iter().all(|(_, score)| score.is_some()));
 
-    // Empty mask returns empty without error.
-    let empty = RoaringBitmap::new();
-    assert!(index
-        .search_filtered(&pot, &[1.0, 0.0, 0.0], &empty, 5)
-        .unwrap()
-        .is_empty());
+    // What changes while it is embedded waits for the next time.
+    write("late", sample_batch("late", "t", at));
+    let reset = || store.reset_pot(&pot, None, None).map(drop);
+    let slow = Letters {
+        id: "other",
+        first: &reset,
+    };
+    assert_eq!(store.embed_claims(&pot, &slow, 1).unwrap(), (0, 4));
+    assert_eq!(store.embed_claims(&pot, &other, 9).unwrap(), (4, 0));
+    assert_eq!(search(&other, &every, 9).unwrap().len(), 0);
 
-    // Removal takes effect immediately.
-    index.remove(&pot, 2).unwrap();
-    let after_rm = index
-        .search_filtered(&pot, &[1.0, 0.0, 0.0], &mask, 5)
-        .unwrap();
-    assert_eq!(after_rm.len(), 1);
-    assert_eq!(after_rm[0].0, 3);
-
-    // Explicit clear allows rebinding to a new embedder.
-    index.clear_pot(&pot).unwrap();
-    assert_eq!(index.bound_embedder(&pot).unwrap(), None);
-    index
-        .check_or_bind_embedder(&pot, "other:embedder:3", 3)
-        .unwrap();
+    // A claim that comes back needs its vector again.
+    write("again", sample_batch("zzz", "t", at));
+    assert_eq!(pending(), 1);
+    assert_eq!(store.embed_claims(&pot, &other, 9).unwrap(), (1, 0));
+    let found = search(&other, &every, 9).unwrap();
+    assert!(matches!(found.as_slice(), [(_, Some(score))] if *score > 0.0));
 }
 
 /// Verify that `InboxStore` stores items whole, filters and orders them, and

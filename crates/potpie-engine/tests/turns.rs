@@ -1,12 +1,13 @@
 //! How calls of several callers share one engine.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use potpie_engine::{Engine, Stores};
 use potpie_protocol::requests::RecordRequest;
-use potpie_store_api::{Embedder, StoreError};
-use potpie_store_memory::{MemoryGraphStore, MemoryPlanStore, MemoryVectorIndex};
+use potpie_store_api::{ClaimIndexStatus, Embedder, StoreError};
+use potpie_store_memory::{MemoryGraphStore, MemoryPlanStore};
 use serde_json::json;
 
 /// Says when a write embeds its claim, and waits until it may go on.
@@ -48,7 +49,6 @@ async fn a_started_write_outlives_its_caller_and_holds_back_a_drain() {
     let engine = Engine::new(Stores {
         graph: Arc::new(MemoryGraphStore::new()),
         plans: Arc::new(MemoryPlanStore::new()),
-        vectors: Arc::new(MemoryVectorIndex::new()),
         embedder: Some(Arc::new(Gate {
             entered: Mutex::new(entered),
             open: Mutex::new(open),
@@ -85,9 +85,10 @@ async fn a_started_write_outlives_its_caller_and_holds_back_a_drain() {
     go_on.send(()).unwrap();
     drain.await.unwrap();
     assert_eq!(engine.coordinator().in_flight_count(), 0);
-    let vectors = &engine.stores().vectors;
-    let bound = vectors.bound_embedder(pot.pot_id()).unwrap();
-    assert_eq!(bound, Some(("gate".to_owned(), 1)));
+    let index = engine.stores().graph.claim_index_status(pot.pot_id());
+    let embedder = Some(("gate".to_owned(), 1));
+    let pending = 0;
+    assert_eq!(index.unwrap(), ClaimIndexStatus { pending, embedder });
     assert_eq!(
         engine
             .stores()
@@ -97,4 +98,58 @@ async fn a_started_write_outlives_its_caller_and_holds_back_a_drain() {
             .0,
         1
     );
+}
+
+/// Embeds only while its model is there.
+struct Model(Arc<AtomicBool>);
+
+impl Embedder for Model {
+    fn embedder_id(&self) -> &str {
+        "model"
+    }
+
+    fn dimensions(&self) -> usize {
+        1
+    }
+
+    fn embed(&self, _: &str) -> Result<Vec<f32>, StoreError> {
+        match self.0.load(Ordering::Relaxed) {
+            true => Ok(vec![1.0]),
+            false => Err(StoreError::Internal("the model is gone".to_owned())),
+        }
+    }
+}
+
+/// `IDX-2`: a write that cannot embed has landed and says so. The status names
+/// what waits, and the next write brings it up to date.
+#[tokio::test]
+async fn a_failed_embedding_never_changes_the_answer_of_a_write() {
+    let is_there = Arc::new(AtomicBool::new(false));
+    let engine = Engine::new(Stores {
+        graph: Arc::new(MemoryGraphStore::new()),
+        plans: Arc::new(MemoryPlanStore::new()),
+        embedder: Some(Arc::new(Model(is_there.clone()))),
+        inbox: None,
+        resources: None,
+        profile: "memory",
+    });
+    let pot = engine.pot("pot".into(), "test");
+    let graph = &engine.stores().graph;
+    let pending = || graph.claim_index_status(pot.pot_id()).unwrap().pending;
+
+    let first = pot.record(note()).await.unwrap();
+    assert!(first.accepted, "{first:?}");
+    assert_eq!(graph.current_version(pot.pot_id()).unwrap().0, 1);
+    let waiting = pending();
+    assert!(waiting > 0);
+    let detail = pot.status().await.unwrap().detail;
+    let said = format!("{waiting} claims wait for their vectors");
+    assert_eq!(detail, Some(said));
+
+    is_there.store(true, Ordering::Relaxed);
+    let mut second = note();
+    second.summary = "use ruff".to_owned();
+    assert!(pot.record(second).await.unwrap().accepted);
+    assert_eq!(pending(), 0);
+    assert_eq!(pot.status().await.unwrap().detail, None);
 }

@@ -23,14 +23,11 @@ use potpie_protocol::{
     BoundaryError, ErrorCategory, JsonMap, LifecycleState, Operation, OperationResult,
     OperationSet, Payload, RetryPosture, Safety,
 };
-use potpie_store_api::delta::Change;
 use potpie_store_api::{
-    ClaimQueryFilter, Embedder, GraphCounts, GraphSlice, GraphStore, InboxStore, PlanStore, PotId,
-    Reader, ResourceHit, ResourceIndex, ResourceStore, StoreError, VectorIndex,
+    claim_text, ClaimQueryFilter, Embedder, GraphCounts, GraphSlice, GraphStore, InboxStore, Near,
+    PlanStore, PotId, Reader, ResourceHit, ResourceIndex, ResourceStore, StoreError,
 };
-use roaring::RoaringBitmap;
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use crate::coordinator::{conflict_requirements, OperationCoordinator};
@@ -45,42 +42,13 @@ use crate::{
 /// The least similarity of a claim that contains the query word for word.
 const QUOTED_SIMILARITY: f64 = 0.85;
 const MAX_SIMILAR_CLAIMS: usize = 500;
+/// How many pending claims a write embeds. It can find more than its own if an
+/// earlier embedding failed, and leaves the rest to the next write.
+const EMBED_ON_WRITE: usize = 256;
 
 /// Combined trait object supertrait for local/remote resource stores + indexes.
 pub trait ResourceBackend: ResourceStore + ResourceIndex + Send + Sync {}
 impl<T: ResourceStore + ResourceIndex + Send + Sync> ResourceBackend for T {}
-
-/// Stable 32-bit vector slot ID for a claim row (`claim_key` + `record_id`).
-pub fn claim_vector_id(claim: &ClaimRow) -> u32 {
-    let mut hasher = Sha256::new();
-    hasher.update(claim.claim_key.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(claim.record_id.as_bytes());
-    let d = hasher.finalize();
-    u32::from_le_bytes([d[0], d[1], d[2], d[3]])
-}
-
-fn claim_embedding_text(claim: &ClaimRow) -> String {
-    let mut out = String::with_capacity(128);
-    out.push_str(&claim.subject_key);
-    out.push(' ');
-    out.push_str(&claim.predicate);
-    out.push(' ');
-    out.push_str(&claim.object_key);
-    if let Some(ref fact) = claim.fact {
-        out.push(' ');
-        out.push_str(fact);
-    }
-    if let Some(ref desc) = claim.description {
-        out.push(' ');
-        out.push_str(desc);
-    }
-    if let Some(ref env) = claim.environment {
-        out.push(' ');
-        out.push_str(env);
-    }
-    out
-}
 
 pub fn now_utc_micros() -> UtcMicros {
     let dur = SystemTime::now()
@@ -93,7 +61,6 @@ pub fn now_utc_micros() -> UtcMicros {
 pub struct Stores {
     pub graph: Arc<dyn GraphStore>,
     pub plans: Arc<dyn PlanStore>,
-    pub vectors: Arc<dyn VectorIndex>,
     /// Without one, a query is compared by its words.
     pub embedder: Option<Arc<dyn Embedder>>,
     pub inbox: Option<Arc<dyn InboxStore>>,
@@ -473,7 +440,7 @@ impl ScopedPot {
                 };
                 let approved_by = request.approved_by.as_deref();
                 let commit = writes.commit(plan, approved_by, request.recover_stale)?;
-                self.index_written(&commit)?;
+                self.embed_written(&commit);
                 let verify = request.verify;
                 writes
                     .committed(commit, verify)
@@ -561,8 +528,9 @@ impl ScopedPot {
                     now,
                     &request.preview_id,
                 );
-                if let Ok(applied) = &applied {
-                    self.index_restored(&applied.claims)?;
+                if applied.is_ok() {
+                    // The restore has landed. What fails here stays pending.
+                    let _ = self.embed_claims(usize::MAX);
                 }
                 journal::applied(applied).map(OperationResult::ApplyPreview)
             }
@@ -623,65 +591,21 @@ impl ScopedPot {
         Ok(if is_same { before } else { prepared })
     }
 
-    fn index_pot_claims(&self) -> Result<(), StoreError> {
-        if self.embedder().is_none() {
-            return Ok(());
-        }
-        let every = ClaimQueryFilter {
-            include_invalidated: true,
-            ..Default::default()
-        };
-        let claims = self
-            .graph()
-            .find_claims(&Reader::whole(self.pot_id()), &every)?;
-        self.index_claims(&claims)
-    }
-
-    pub(crate) fn index_claims(&self, claims: &[ClaimRow]) -> Result<(), StoreError> {
+    /// Brings up to `budget` pending claims up to date.
+    pub(crate) fn embed_claims(&self, budget: usize) -> Result<(), StoreError> {
         let Some(embedder) = self.embedder() else {
             return Ok(());
         };
-        self.stores().vectors.check_or_bind_embedder(
-            self.pot_id(),
-            embedder.embedder_id(),
-            embedder.dimensions(),
-        )?;
-        for claim in claims {
-            let text = claim_embedding_text(claim);
-            let vec = embedder.embed(&text)?;
-            self.stores()
-                .vectors
-                .upsert(self.pot_id(), claim_vector_id(claim), &vec)?;
-        }
-        Ok(())
+        let done = self.graph().embed_claims(self.pot_id(), embedder, budget);
+        done.map(drop)
     }
 
-    /// Embeds the claims that a commit wrote. The text of a claim that it only
-    /// ended stays the same.
-    fn index_written(&self, commit: &Commit) -> Result<(), BoundaryError> {
-        let made = &commit.change.claim_resolutions;
-        if self.embedder().is_none() || !commit.landed() || made.is_empty() {
-            return Ok(());
+    /// Embeds what a commit wrote. The commit has landed, so a failure does not
+    /// change its answer: the claims stay pending (`IDX-2`).
+    fn embed_written(&self, commit: &Commit) {
+        if commit.landed() {
+            let _ = self.embed_claims(EMBED_ON_WRITE);
         }
-        let ids: Vec<_> = made.iter().map(|one| one.record_id.clone()).collect();
-        let claims = self
-            .graph()
-            .claims_by_id(&Reader::whole(self.pot_id()), &ids);
-        self.index_claims(&claims.map_err(store_to_proto)?)
-            .map_err(store_to_proto)
-    }
-
-    /// Embeds the claims that a restore brought back or gave another text.
-    fn index_restored(&self, changes: &[Change<ClaimRow>]) -> Result<(), BoundaryError> {
-        let text = |claim: &Option<ClaimRow>| claim.as_ref().map(claim_embedding_text);
-        let changed = changes
-            .iter()
-            .filter(|change| text(&change.before) != text(&change.after));
-        let claims: Vec<_> = changed.filter_map(|change| change.after.clone()).collect();
-        if claims.is_empty() {
-            return Ok(());
-        }
-        self.index_claims(&claims).map_err(store_to_proto)
     }
 
     pub(crate) fn writes(&self) -> Plans<'_> {
@@ -698,7 +622,7 @@ impl ScopedPot {
     pub(crate) fn write(&self, ask: &Ask<'_>) -> Result<Written, BoundaryError> {
         let written = self.writes().write(ask)?;
         if let Written::Ended(commit) = &written {
-            self.index_written(commit)?;
+            self.embed_written(commit);
         }
         Ok(written)
     }
@@ -709,6 +633,17 @@ impl ScopedPot {
             Some(_) => "vector",
             None => "lexical",
         }
+    }
+
+    /// Says how many claims a query finds only by their words until a write
+    /// embeds them.
+    fn pending_claims(&self) -> Result<Option<String>, BoundaryError> {
+        if self.embedder().is_none() || self.is_restricted() {
+            return Ok(None);
+        }
+        let status = self.graph().claim_index_status(self.pot_id());
+        let pending = status.map_err(store_to_proto)?.pending;
+        Ok((pending > 0).then(|| format!("{pending} claims wait for their vectors")))
     }
 
     /// Matches `DefaultGraphService.data_plane_status`.
@@ -740,22 +675,21 @@ impl ScopedPot {
                 ("claim_count".to_owned(), json!(summary.claims)),
             ]),
             match_mode: self.match_mode().to_owned(),
-            detail: None,
+            detail: self.pending_claims()?,
         })
     }
 
     /// Answers a `search` or a `resolve`. It reads the claims and embeds the
     /// query once for all families.
     fn read(&self, question: Question) -> Result<AgentEnvelope, BoundaryError> {
-        let mut claims = match question.claims() {
-            Some(filter) => self.seen().find_claims(&filter)?,
-            None => Vec::new(),
-        };
         let query = question.query.trim();
-        let similar = self.similar_claims(query, &claims, MAX_SIMILAR_CLAIMS)?;
+        let (mut claims, similar) = match question.claims() {
+            Some(filter) => self.similar_claims(&filter, query, MAX_SIMILAR_CLAIMS)?,
+            None => Default::default(),
+        };
         if let Some(least) = question.min_similarity {
             claims.retain(|claim| {
-                let measured = similar.get(&claim_vector_id(claim));
+                let measured = similar.get(&claim.record_id);
                 measured.is_some_and(|&measured| measured >= least)
             });
         }
@@ -766,9 +700,8 @@ impl ScopedPot {
         let passages = passages.map_err(store_to_proto)?;
         let words = query.to_lowercase();
         let similarity = |claim: &ClaimRow| {
-            let measured = similar.get(&claim_vector_id(claim)).copied();
-            let quoted =
-                !words.is_empty() && claim_embedding_text(claim).to_lowercase().contains(&words);
+            let measured = similar.get(&claim.record_id).copied();
+            let quoted = !words.is_empty() && claim_text(claim).to_lowercase().contains(&words);
             if quoted {
                 return Some(measured.unwrap_or_default().max(QUOTED_SIMILARITY));
             }
@@ -837,18 +770,20 @@ impl ScopedPot {
         request: &SearchEntitiesRequest,
     ) -> Result<GraphEntitySearchResult, BoundaryError> {
         let search = entities::Search::new(request);
-        let mut claims = Vec::new();
+        let likeness = search.similarity_query();
+        let (mut claims, mut similar) = (Vec::new(), BTreeMap::new());
         for filter in search.claims(now_utc_micros()) {
-            claims.extend(self.seen().find_claims(&filter)?);
+            // All of them, because the request narrows them down further.
+            let query = likeness.unwrap_or_default();
+            let (found, scores) = self.similar_claims(&filter, query, usize::MAX)?;
+            claims.extend(found);
+            similar.extend(scores);
         }
         claims.retain(|claim| search.wants(claim));
-        let pool = match search.similarity_query() {
-            Some(query) if self.embedder().is_some() => {
-                let near = self.similar_claims(query, &claims, search.pool_size())?;
-                search.pool(claims, |claim| {
-                    near.get(&claim_vector_id(claim)).copied().unwrap_or(0.0)
-                })
-            }
+        let pool = match likeness {
+            Some(_) if self.embedder().is_some() => search.pool(claims, |claim| {
+                similar.get(&claim.record_id).copied().unwrap_or(0.0)
+            }),
             Some(query) => search.pool(claims, |claim| {
                 word_similarity(query, claim.fact.as_deref().unwrap_or_default())
             }),
@@ -866,41 +801,30 @@ impl ScopedPot {
         })
     }
 
-    /// How close the `limit` nearest claims are to the query, by vector ID.
+    /// The claims that `filter` finds, and how close the `limit` nearest of them
+    /// are to the query, by record ID.
     fn similar_claims(
         &self,
+        filter: &ClaimQueryFilter,
         query: &str,
-        claims: &[ClaimRow],
         limit: usize,
-    ) -> Result<BTreeMap<u32, f64>, BoundaryError> {
+    ) -> Result<(Vec<ClaimRow>, BTreeMap<String, f64>), BoundaryError> {
         let Some(embedder) = self.embedder().filter(|_| !query.is_empty()) else {
-            return Ok(BTreeMap::new());
+            return Ok((self.seen().find_claims(filter)?, BTreeMap::new()));
         };
-        if claims.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        self.stores()
-            .vectors
-            .check_or_bind_embedder(self.pot_id(), embedder.embedder_id(), embedder.dimensions())
-            .map_err(store_to_proto)?;
-        let ids: RoaringBitmap = claims.iter().map(claim_vector_id).collect();
-        let vector = embedder.embed(query).map_err(store_to_proto)?;
-        let search = || {
-            self.stores()
-                .vectors
-                .search_filtered(self.pot_id(), &vector, &ids, claims.len().min(limit))
-                .map_err(store_to_proto)
+        let near = Near {
+            embedder_id: embedder.embedder_id(),
+            vector: &embedder.embed(query).map_err(store_to_proto)?,
+            limit,
         };
-        let mut hits = search()?;
-        // An imported or restored claim has no vector yet.
-        if hits.is_empty() {
-            self.index_pot_claims().map_err(store_to_proto)?;
-            hits = search()?;
-        }
-        Ok(hits
-            .into_iter()
-            .map(|(id, score)| (id, f64::from(score).clamp(0.0, 1.0)))
-            .collect())
+        let mut similar = BTreeMap::new();
+        let found = self.seen().find_similar_claims(filter, &near)?;
+        let claims = found.into_iter().map(|(claim, score)| {
+            let score = score.map(|score| f64::from(score).clamp(0.0, 1.0));
+            similar.extend(score.map(|score| (claim.record_id.clone(), score)));
+            claim
+        });
+        Ok((claims.collect(), similar))
     }
 
     fn require_inbox(&self) -> Result<&dyn InboxStore, BoundaryError> {
@@ -1012,12 +936,10 @@ fn unavailable(code: &str, message: impl Into<String>) -> BoundaryError {
 pub(crate) fn memory_pot() -> ScopedPot {
     use potpie_store_memory::{
         HashEmbedder, MemoryGraphStore, MemoryInboxStore, MemoryPlanStore, MemoryResourceStore,
-        MemoryVectorIndex,
     };
     let engine = Engine::new(Stores {
         graph: Arc::new(MemoryGraphStore::new()),
         plans: Arc::new(MemoryPlanStore::new()),
-        vectors: Arc::new(MemoryVectorIndex::new()),
         embedder: Some(Arc::new(HashEmbedder::default())),
         inbox: Some(Arc::new(MemoryInboxStore::new())),
         resources: Some(Arc::new(MemoryResourceStore::new())),

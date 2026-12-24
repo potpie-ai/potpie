@@ -3,7 +3,7 @@
 //! The rules are `DOC-1` to `DOC-9` in `spec/rust-port/core-invariants.md`.
 //! Each text is stored once, from the revision on that it is new in. FTS5 reads
 //! it through a view, and the vectors of its windows are in a separate
-//! [`Sq8VectorIndex`], so that window and claim IDs never meet.
+//! `VectorFiles`, so that window and claim IDs never meet.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -20,12 +20,11 @@ use potpie_core::redaction::redact_text;
 use potpie_store_api::{
     embedding_windows, Documents, DurabilityMode, Embedder, Indexed, LocalStoreOptions, PotId,
     ResourceHit, ResourceIndex, ResourceIndexStatus, ResourceStore, Revision, StoreError,
-    VectorIndex,
 };
 use roaring::RoaringBitmap;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
-use crate::vector::Sq8VectorIndex;
+use crate::vector::VectorFiles;
 
 const RRF_K: f64 = 60.0;
 /// How many windows one call to the embedder takes.
@@ -146,7 +145,7 @@ pub struct SqliteResourceStore {
     options: LocalStoreOptions,
     open: Mutex<BTreeMap<String, Arc<Mutex<PotSqlite>>>>,
     clock: AtomicU64,
-    vectors: Sq8VectorIndex,
+    vectors: VectorFiles,
 }
 
 impl SqliteResourceStore {
@@ -154,7 +153,7 @@ impl SqliteResourceStore {
         let root = root.into();
         fs::create_dir_all(&root)
             .map_err(|e| StoreError::Internal(format!("create resource root: {e}")))?;
-        let vectors = Sq8VectorIndex::open(root.join("_resource_vectors"), options)?;
+        let vectors = VectorFiles::new(root.join("_resource_vectors"), options);
         Ok(Self {
             root,
             options,
@@ -205,23 +204,36 @@ impl SqliteResourceStore {
     }
 
     /// Changes a pot in one transaction, and then drops the vectors of the
-    /// windows that `change` says are gone. A vector that is left behind after a
-    /// crash is harmless, because no window gets its ID again.
+    /// windows that `change` says are gone. A vector that is left behind is
+    /// harmless, because no window gets its ID again.
     fn write<T>(
         &self,
         pot_id: &PotId,
         change: impl FnOnce(&Transaction<'_>, &mut Vec<u32>) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
+        let (answer, gone) = self.commit(pot_id, change)?;
+        if !gone.is_empty() {
+            // The write has landed, whatever happens to the vectors.
+            let _ = self.vectors.change(pot_id, |files| {
+                gone.iter().try_for_each(|&window| files.remove(window))
+            });
+        }
+        Ok(answer)
+    }
+
+    /// Changes a pot, and returns the windows that are gone.
+    fn commit<T>(
+        &self,
+        pot_id: &PotId,
+        change: impl FnOnce(&Transaction<'_>, &mut Vec<u32>) -> Result<T, StoreError>,
+    ) -> Result<(T, Vec<u32>), StoreError> {
         let handle = self.get_or_open(pot_id)?;
         let mut pot = lock(&handle);
         let mut gone = Vec::new();
         let txn = pot.conn.transaction().map_err(map_sql_err)?;
         let answer = change(&txn, &mut gone)?;
         txn.commit().map_err(map_sql_err)?;
-        for window in gone {
-            self.vectors.remove(pot_id, window)?;
-        }
-        Ok(answer)
+        Ok((answer, gone))
     }
 
     fn read<T>(
@@ -658,36 +670,45 @@ impl SqliteResourceStore {
         })
     }
 
-    /// The chunks whose windows are nearest to the query, best first.
+    /// The windows that are nearest to the query, best first. It must not run
+    /// inside [`Self::read`], because it can wait for a drain (`IDX-6`).
     fn nearest(
         &self,
         pot_id: &PotId,
-        conn: &Connection,
-        vector: &[f32],
+        embedder: &dyn Embedder,
+        query: &str,
         docs: Option<&str>,
         limit: usize,
-    ) -> Result<Vec<(i64, f64)>, StoreError> {
+    ) -> Result<Vec<(u32, f32)>, StoreError> {
         let sql = "SELECT window_id FROM windows JOIN chunks USING (chunk_id)
                    WHERE embedded = 1
                      AND (?1 IS NULL OR slug IN (SELECT value FROM json_each(?1)))";
-        let windows = rows(conn, sql, [docs], |row| row.get::<_, u32>(0))?;
-        let windows: RoaringBitmap = windows.into_iter().collect();
+        let windows = self.read(pot_id, |conn| {
+            rows(conn, sql, [docs], |row| row.get::<_, u32>(0))
+        })?;
+        // Only a pot with vectors needs the query as one.
         if windows.is_empty() {
             return Ok(Vec::new());
         }
-        let near = self
-            .vectors
-            .search_filtered(pot_id, vector, &windows, limit)?;
-        let mut found: Vec<(i64, f64)> = Vec::new();
-        for (window, similarity) in near {
-            let sql = "SELECT chunk_id FROM windows WHERE window_id = ?1";
-            let chunk = rows(conn, sql, [window], |row| row.get(0))?.pop();
-            if let Some(chunk) = chunk.filter(|chunk| found.iter().all(|(one, _)| one != chunk)) {
-                found.push((chunk, f64::from(similarity)));
-            }
-        }
-        Ok(found)
+        let windows: RoaringBitmap = windows.into_iter().collect();
+        let query = embedder.embed(query)?;
+        let embedder_id = embedder.embedder_id();
+        self.vectors
+            .search(pot_id, embedder_id, &query, &windows, limit)
     }
+}
+
+/// The chunks of `windows`, each with its best similarity, in the same order.
+fn chunks_of(conn: &Connection, windows: &[(u32, f32)]) -> Result<Vec<(i64, f64)>, StoreError> {
+    let mut found: Vec<(i64, f64)> = Vec::new();
+    for (window, similarity) in windows {
+        let sql = "SELECT chunk_id FROM windows WHERE window_id = ?1";
+        let chunk = rows(conn, sql, [window], |row| row.get(0))?.pop();
+        if let Some(chunk) = chunk.filter(|chunk| found.iter().all(|(one, _)| one != chunk)) {
+            found.push((chunk, f64::from(*similarity)));
+        }
+    }
+    Ok(found)
 }
 
 impl ResourceIndex for SqliteResourceStore {
@@ -702,7 +723,7 @@ impl ResourceIndex for SqliteResourceStore {
                 embedder: None,
             })
         })?;
-        status.embedder = self.vectors.bound_embedder(pot_id)?;
+        status.embedder = self.vectors.embedder(pot_id)?;
         Ok(status)
     }
 
@@ -719,16 +740,15 @@ impl ResourceIndex for SqliteResourceStore {
             if batch.is_empty() {
                 break;
             }
-            self.vectors.check_or_bind_embedder(
-                pot_id,
-                embedder.embedder_id(),
-                embedder.dimensions(),
-            )?;
             let texts: Vec<_> = batch.iter().map(|(_, text)| text.as_str()).collect();
             let vectors = embedder.embed_batch(&texts)?;
-            for ((window, _), vector) in batch.iter().zip(&vectors) {
-                self.vectors.upsert(pot_id, *window, vector)?;
-            }
+            self.vectors.change(pot_id, |files| {
+                files.bind(embedder)?;
+                for ((window, _), vector) in batch.iter().zip(&vectors) {
+                    files.put(*window, vector)?;
+                }
+                files.sync()
+            })?;
             self.write(pot_id, |txn, gone| {
                 for (window, _) in &batch {
                     let sql = "UPDATE windows SET embedded = 1 WHERE window_id = ?1";
@@ -750,7 +770,7 @@ impl ResourceIndex for SqliteResourceStore {
         pot_id: &PotId,
         doc: Option<&str>,
     ) -> Result<Vec<(String, Indexed)>, StoreError> {
-        let rebuilt = self.write(pot_id, |txn, gone| {
+        let rebuild = |txn: &Transaction<'_>, gone: &mut Vec<u32>| {
             let slugs = match doc {
                 Some(doc) => vec![doc.to_owned()],
                 None => live(txn)?,
@@ -763,12 +783,17 @@ impl ResourceIndex for SqliteResourceStore {
                 }
             }
             Ok(rebuilt)
-        })?;
-        // Every window is pending now, so another embedder may take over.
-        if doc.is_none() {
-            self.vectors.clear_pot(pot_id)?;
+        };
+        if doc.is_some() {
+            return self.write(pot_id, rebuild);
         }
-        Ok(rebuilt)
+        // Every window is pending after it, so another embedder may take over.
+        // Nobody can add a vector in between, because the files are locked.
+        self.vectors.change(pot_id, |files| {
+            let (rebuilt, _) = self.commit(pot_id, rebuild)?;
+            files.clear()?;
+            Ok(rebuilt)
+        })
     }
 
     fn search_resources(
@@ -784,16 +809,11 @@ impl ResourceIndex for SqliteResourceStore {
         }
         let docs = docs.map(|docs| serde_json::json!(docs).to_string());
         let docs = docs.as_deref();
-        // Only a pot with vectors needs the query as one.
-        let vector = match embedder {
-            Some(embedder) if self.vectors.bound_embedder(pot_id)?.is_some() => {
-                let (id, size) = (embedder.embedder_id(), embedder.dimensions());
-                self.vectors.check_or_bind_embedder(pot_id, id, size)?;
-                Some(embedder.embed(query)?)
-            }
-            _ => None,
-        };
         let pool = limit.saturating_mul(4).max(20);
+        let near = match embedder {
+            Some(embedder) => self.nearest(pot_id, embedder, query, docs, pool)?,
+            None => Vec::new(),
+        };
         self.read(pot_id, |conn| {
             let mut found: HashMap<i64, Candidate> = HashMap::new();
             if let Some(words) = build_fts5_match_expression(query) {
@@ -810,13 +830,10 @@ impl ResourceIndex for SqliteResourceStore {
                     candidate.snippet = Some(snippet);
                 }
             }
-            if let Some(vector) = &vector {
-                let near = self.nearest(pot_id, conn, vector, docs, pool)?;
-                for (place, (chunk, similarity)) in near.into_iter().enumerate() {
-                    let candidate = found.entry(chunk).or_default();
-                    candidate.semantic_rank = Some(place + 1);
-                    candidate.similarity = Some(similarity);
-                }
+            for (place, (chunk, similarity)) in chunks_of(conn, &near)?.into_iter().enumerate() {
+                let candidate = found.entry(chunk).or_default();
+                candidate.semantic_rank = Some(place + 1);
+                candidate.similarity = Some(similarity);
             }
             let mut found: Vec<_> = found.into_iter().collect();
             found.sort_by(|(a, x), (b, y)| y.score().total_cmp(&x.score()).then(a.cmp(b)));

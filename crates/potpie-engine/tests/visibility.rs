@@ -11,7 +11,6 @@ use potpie_engine::{Actor, Engine, ScopedPot, Stores};
 use potpie_protocol::{decode_payload, Operation};
 use potpie_store_memory::{
     HashEmbedder, MemoryGraphStore, MemoryInboxStore, MemoryPlanStore, MemoryResourceStore,
-    MemoryVectorIndex,
 };
 use serde_json::{json, Value};
 
@@ -21,7 +20,6 @@ fn engine() -> Engine {
     Engine::new(Stores {
         graph: Arc::new(MemoryGraphStore::new()),
         plans: Arc::new(MemoryPlanStore::new()),
-        vectors: Arc::new(MemoryVectorIndex::new()),
         embedder: Some(Arc::new(HashEmbedder::default())),
         inbox: Some(Arc::new(MemoryInboxStore::new())),
         resources: Some(Arc::new(MemoryResourceStore::new())),

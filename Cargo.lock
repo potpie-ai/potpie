@@ -2283,11 +2283,9 @@ dependencies = [
  "potpie-protocol",
  "potpie-store-api",
  "potpie-store-memory",
- "roaring",
  "serde",
  "serde_json",
  "sha1",
- "sha2 0.10.9",
  "thiserror",
  "tokio",
  "uuid",
@@ -2348,7 +2346,6 @@ name = "potpie-store-api"
 version = "0.1.0"
 dependencies = [
  "potpie-core",
- "roaring",
  "serde",
  "serde_json",
  "thiserror",
@@ -2377,7 +2374,6 @@ version = "0.1.0"
 dependencies = [
  "potpie-core",
  "potpie-store-api",
- "roaring",
  "serde",
  "serde_json",
  "sha2 0.10.9",

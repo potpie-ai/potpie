@@ -31,7 +31,7 @@ use potpie_runtime::local::{
 use potpie_runtime::protocol::draft_catalog_fingerprint;
 use potpie_store_api::{DurabilityMode, PotId};
 use potpie_store_memory::{
-    MemoryGraphStore, MemoryInboxStore, MemoryPlanStore, MemoryResourceStore, MemoryVectorIndex,
+    MemoryGraphStore, MemoryInboxStore, MemoryPlanStore, MemoryResourceStore,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -129,7 +129,6 @@ impl NativeEngine {
         let engine = Engine::new(Stores {
             graph: Arc::new(MemoryGraphStore::new()),
             plans: Arc::new(MemoryPlanStore::new()),
-            vectors: Arc::new(MemoryVectorIndex::new()),
             embedder: Some(Arc::new(ConfigurableEmbedder::local_hash())),
             inbox: Some(Arc::new(MemoryInboxStore::new())),
             resources: Some(Arc::new(MemoryResourceStore::new())),
