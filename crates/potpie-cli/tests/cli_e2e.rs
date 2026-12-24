@@ -385,6 +385,22 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert!(!home.join("discovery.json").exists());
 }
 
+/// As in `potpie config list | head -1`.
+#[test]
+fn a_reader_that_stops_early_is_no_failure() {
+    let home = tempdir().unwrap();
+    for json in [&[][..], &["--json"]] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let mut potpie = Command::new(potpie_bin());
+        potpie.arg("--home").arg(home.path()).args(json);
+        let ran = potpie.args(["config", "list"]).stdout(writer).output();
+        let ran = ran.unwrap();
+        assert_eq!(ran.status.code(), Some(0), "{ran:?}");
+        assert!(ran.stderr.is_empty(), "{ran:?}");
+    }
+}
+
 fn git(folder: &Path, args: &[&str]) {
     let done = Command::new("git")
         .arg("-C")

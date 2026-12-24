@@ -20,7 +20,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::config::{atomic_write_file, LocalPotCatalog, LocalStateError, CONFIG_FILENAME};
+use crate::config::{
+    atomic_write_file, open_lock, LocalPotCatalog, LocalStateError, CONFIG_FILENAME,
+};
 pub use sources::Env;
 use sources::Graph;
 
@@ -294,8 +296,7 @@ fn remove(path: &Path) -> Result<(), UpgradeError> {
 
 /// Takes the lock of a file, which the Python releases take in the same way.
 fn lock(path: &Path, wait: Duration) -> Result<File, UpgradeError> {
-    let opened = File::options().create(true).append(true).open(path);
-    let file = opened.map_err(|error| io(path, error))?;
+    let file = open_lock(path).map_err(|error| io(path, error))?;
     let end = Instant::now() + wait;
     loop {
         match file.try_lock() {

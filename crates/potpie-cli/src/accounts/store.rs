@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use potpie_protocol::JsonMap;
-use potpie_runtime::config::atomic_write_file;
+use potpie_runtime::config::{atomic_write_file, open_lock};
 use serde_json::Value;
 
 use crate::client::ClientError;
@@ -108,10 +108,7 @@ impl Store {
     ) -> Result<T, ClientError> {
         let lock_path = self.folder.join("credentials.json.lock");
         let lock = fs::create_dir_all(&self.folder)
-            .and_then(|()| {
-                let mut options = fs::File::options();
-                options.create(true).append(true).open(&lock_path)
-            })
+            .and_then(|()| open_lock(&lock_path))
             .and_then(|file| file.lock().map(|()| file));
         let _lock = lock.map_err(|error| failed(&lock_path, &error.to_string()))?;
         let before = self.load()?;

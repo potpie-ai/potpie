@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 use crate::client::{log_path, wrong_answer, ClientError, Daemon};
 use crate::hosts::{Managed, Origin};
+use crate::say;
 use crate::session::{current_remote, to_json, working_folder, Session};
 
 /// How often `daemon logs --follow` looks for new lines.
@@ -460,10 +461,12 @@ async fn follow_log(
     mut end: u64,
 ) -> Result<(), ClientError> {
     let print = |line: &str| match session.json {
-        true => println!("{}", json!({ "line": line })),
-        false => println!("{line}"),
+        true => say(json!({ "line": line })),
+        false => say(line),
     };
-    lines.iter().for_each(|line| print(line));
+    if !lines.iter().all(|line| print(line)) {
+        return Ok(());
+    }
     let mut rest: Vec<u8> = Vec::new();
     loop {
         tokio::select! {
@@ -485,7 +488,9 @@ async fn follow_log(
         end += read.map_err(|e| log_error(&e))? as u64;
         while let Some(at) = rest.iter().position(|byte| *byte == b'\n') {
             let line: Vec<u8> = rest.drain(..=at).collect();
-            print(String::from_utf8_lossy(&line).trim_end());
+            if !print(String::from_utf8_lossy(&line).trim_end()) {
+                return Ok(());
+            }
         }
     }
 }

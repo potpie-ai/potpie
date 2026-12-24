@@ -59,6 +59,13 @@ pub fn default_home() -> PathBuf {
     env::home_dir().unwrap_or_default().join(".potpie")
 }
 
+/// Opens a lock file, and makes it if there is none. Windows locks a file only
+/// for a process that can read it or write over it, so appending is not enough.
+pub fn open_lock(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::File::options();
+    options.read(true).append(true).create(true).open(path)
+}
+
 /// Atomically write bytes to `path` via sibling temp file + `sync_all` + rename,
 /// setting `0600` permissions on Unix when `private` is true.
 pub fn atomic_write_file(path: &Path, bytes: &[u8], private: bool) -> Result<(), LocalStateError> {
@@ -598,12 +605,7 @@ impl LocalPotCatalog {
         let path = fs::canonicalize(self.path()).unwrap_or_else(|_| self.path());
         let lock_path = path.with_extension("json.lock");
         let _lock = fs::create_dir_all(&self.home)
-            .and_then(|()| {
-                fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&lock_path)
-            })
+            .and_then(|()| open_lock(&lock_path))
             .and_then(|file| file.lock().map(|()| file))
             .map_err(|source| LocalStateError::Io {
                 path: lock_path,

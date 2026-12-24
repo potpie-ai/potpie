@@ -77,7 +77,7 @@ jobs:
       - name: Pack
         run: |
           suffix=''
-          if [[ '${{ matrix.target }}' == windows-* ]]; then suffix=.exe; fi
+          if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
           cp "target/release/potpie$suffix" "target/release/potpie-daemon$suffix" LICENSE package/
           name='potpie-${{ matrix.target }}'
           if [ -n "$suffix" ]; then

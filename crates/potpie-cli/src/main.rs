@@ -27,7 +27,7 @@ mod skills;
 mod telemetry;
 
 use std::ffi::OsString;
-use std::io::IsTerminal;
+use std::io::{ErrorKind, IsTerminal, Write};
 use std::path::PathBuf;
 
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -296,7 +296,7 @@ async fn main() {
             let message = message.trim_start_matches("error: ").trim_end();
             let error = ClientError::validation("usage_error", message)
                 .next("run the command with --help for usage");
-            println!("{}", error.to_json());
+            say(error.to_json());
             std::process::exit(EXIT_VALIDATION);
         }
         Err(error) if error.use_stderr() => {
@@ -336,20 +336,33 @@ fn command_name(matches: &ArgMatches) -> String {
     names.join(".")
 }
 
+/// Prints a line. `false` if nobody reads the output any more, as after
+/// `| head -1`. That is no failure of the command.
+pub fn say(line: impl std::fmt::Display) -> bool {
+    match writeln!(std::io::stdout(), "{line}") {
+        Ok(()) => true,
+        Err(error) if error.kind() == ErrorKind::BrokenPipe => false,
+        Err(error) => {
+            eprintln!("cannot write the output: {error}");
+            std::process::exit(EXIT_UNAVAILABLE);
+        }
+    }
+}
+
 /// Prints an answer: one JSON document, or lines for a person.
 fn print(json: bool, answer: &Answer) {
     if json {
         // A command that printed its answer itself has none left.
         if !answer.json.is_null() {
-            println!("{}", answer.json);
+            say(&answer.json);
         }
         return;
     }
     match answer.shown.as_ref().unwrap_or(&answer.json) {
         serde_json::Value::Null => {}
-        shown if answer.is_machine() => println!("{shown}"),
-        serde_json::Value::Array(rows) => rows.iter().for_each(|row| println!("{row}")),
-        shown => println!("{}", render(shown)),
+        shown if answer.is_machine() => drop(say(shown)),
+        serde_json::Value::Array(rows) => drop(rows.iter().all(say)),
+        shown => drop(say(render(shown))),
     }
     for note in &answer.notes {
         eprintln!("{note}");
