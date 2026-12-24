@@ -433,7 +433,7 @@ pub fn unknown_documents<'a>(
     Ok(found)
 }
 
-fn names(folder: &Path) -> Result<Vec<String>, UpgradeError> {
+pub fn names(folder: &Path) -> Result<Vec<String>, UpgradeError> {
     if !folder.is_dir() {
         return Ok(Vec::new());
     }

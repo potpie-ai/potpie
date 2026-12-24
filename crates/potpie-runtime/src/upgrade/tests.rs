@@ -316,3 +316,166 @@ fn a_graph_that_nobody_can_read_stops_the_upgrade() {
     assert_eq!(files(dir.path()), before);
     assert!(matches!(find(dir.path()).unwrap(), Found::Old(3)));
 }
+
+/// UPG-10: the settings of an upgraded home can lose `format.json`.
+#[test]
+fn a_home_without_its_marker_keeps_its_new_stores() {
+    for (release, pot) in [("2.0.0", POT_1), ("2.1.0", POT_3)] {
+        let dir = home(release);
+        let marker = dir.path().join(FORMAT_FILE);
+        let old_marker = fs::read(&marker).ok();
+        upgrade(dir.path(), None, &no_env).unwrap();
+        let new_marker = fs::read(&marker).unwrap();
+        let payload = serde_json::json!({ "summary": "Something new" });
+        ask(dir.path(), pot, "inbox_add", payload);
+        let count = || {
+            let whole = ask(dir.path(), pot, "data_plane_status", serde_json::json!({}));
+            whole["counts"].clone()
+        };
+        let before = count();
+
+        // Lost, and replaced with one that is older than the stores.
+        for stale in [None, old_marker] {
+            match stale {
+                Some(old) => fs::write(&marker, old).unwrap(),
+                None => fs::remove_file(&marker).unwrap(),
+            }
+            for refused in [
+                upgrade(dir.path(), None, &no_env).unwrap_err(),
+                restore(dir.path()).unwrap_err(),
+                stores_folder(dir.path()).unwrap_err(),
+            ] {
+                assert_eq!(refused.code, "home_format_lost", "{release}");
+            }
+            fs::write(&marker, &new_marker).unwrap();
+            assert_eq!(count(), before, "{release}");
+        }
+    }
+}
+
+/// UPG-4: an upgrade that stops between its stores and its marker starts again.
+#[test]
+fn stores_that_were_never_used_are_made_again() {
+    let dir = home("2.1.0");
+    let home = &fs::canonicalize(dir.path()).unwrap();
+    drop(Attempt::convert(home, 3, None, &no_env).unwrap());
+    fs::rename(home.join(PARTIAL), home.join(STORES)).unwrap();
+    let report = upgrade(home, None, &no_env).unwrap().unwrap();
+    assert_eq!(report.claims, 9);
+}
+
+/// UPG-8: a damaged backup never replaces the new stores.
+#[test]
+fn a_restore_needs_every_file_of_the_backup() {
+    type Damage = fn(&Path);
+    let damages: [(&str, Damage); 4] = [
+        ("missing", |file| fs::remove_file(file).unwrap()),
+        ("cut", |file| fs::write(file, b"{").unwrap()),
+        ("a folder", |file| {
+            fs::remove_file(file).unwrap();
+            fs::create_dir(file).unwrap();
+        }),
+        ("other", |file| {
+            let mut bytes = fs::read(file).unwrap();
+            bytes.push(b'\n');
+            fs::write(file, bytes).unwrap();
+        }),
+    ];
+    for name in ["graph.json", "graph_inbox.json", "pots.json", FORMAT_FILE] {
+        for (what, damage) in damages {
+            let dir = home("2.1.0");
+            let backup = upgrade(dir.path(), None, &no_env).unwrap().unwrap().backup;
+            damage(&backup.join(name));
+            let before = files(dir.path());
+            let refused = restore(dir.path()).unwrap_err();
+            assert_eq!(refused.code, "backup_damaged", "{name} is {what}");
+            assert_eq!(files(dir.path()), before, "{name} is {what}");
+            assert!(stores_folder(dir.path()).is_ok());
+        }
+    }
+}
+
+/// UPG-8: a restore that stopped goes on, and still checks what it moved.
+#[test]
+fn a_restore_that_stopped_goes_on() {
+    let expected = files(home("2.1.0").path()).into_keys();
+    let expected: BTreeSet<_> = expected.collect();
+    for moved in 0..=OLD.len() {
+        let dir = home("2.1.0");
+        let backup = upgrade(dir.path(), None, &no_env).unwrap().unwrap().backup;
+        let Found::Current(mut marker) = find(dir.path()).unwrap() else {
+            panic!("it was upgraded");
+        };
+        marker.upgrade.as_mut().unwrap().restoring = true;
+        marker.write(dir.path()).unwrap();
+        for (name, ..) in &OLD[..moved] {
+            let (here, there) = (dir.path().join(name), backup.join(name));
+            if there.exists() {
+                remove(&here).unwrap();
+                fs::rename(there, here).unwrap();
+            }
+        }
+        assert_eq!(
+            stores_folder(dir.path()).unwrap_err().code,
+            "restore_unfinished"
+        );
+        let graph = dir.path().join("graph.json");
+        if graph.is_file() {
+            let whole = fs::read(&graph).unwrap();
+            fs::write(&graph, b"{").unwrap();
+            assert_eq!(restore(dir.path()).unwrap_err().code, "backup_damaged");
+            fs::write(&graph, whole).unwrap();
+        }
+        restore(dir.path()).unwrap();
+        let found: BTreeSet<_> = files(dir.path()).into_keys().collect();
+        assert_eq!(found, expected, "after {moved}");
+    }
+}
+
+/// UPG-8: the stores say which pots there are, also without the catalog.
+#[test]
+fn a_restore_sees_a_pot_that_the_catalog_lost() {
+    let dir = home("2.1.0");
+    upgrade(dir.path(), None, &no_env).unwrap();
+    let catalog = LocalPotCatalog::new(dir.path());
+    let before = fs::read(catalog.path()).unwrap();
+    let (fresh, _) = catalog.create("fresh", true).unwrap();
+    let payload = serde_json::json!({ "summary": "Something new" });
+    ask(dir.path(), &fresh.pot_id, "inbox_add", payload);
+    assert_eq!(restore(dir.path()).unwrap_err().code, "home_has_new_writes");
+
+    let known = fs::read(catalog.path()).unwrap();
+    for lost in [None, Some(Vec::new()), Some(before)] {
+        match lost {
+            Some(bytes) => fs::write(catalog.path(), bytes).unwrap(),
+            None => fs::remove_file(catalog.path()).unwrap(),
+        }
+        let refused = restore(dir.path()).unwrap_err();
+        assert_eq!(refused.code, "catalog_incomplete");
+    }
+    fs::write(catalog.path(), known).unwrap();
+    let items = ask(
+        dir.path(),
+        &fresh.pot_id,
+        "inbox_list",
+        serde_json::json!({}),
+    );
+    assert!(items.to_string().contains("Something new"), "{items}");
+}
+
+/// UPG-11: the pots of the new home do not stay beside the old graph.
+#[test]
+fn a_restore_puts_the_pots_and_settings_of_the_old_home_back() {
+    let dir = home("2.1.0");
+    let before = files(dir.path());
+    upgrade(dir.path(), None, &no_env).unwrap();
+    let catalog = LocalPotCatalog::new(dir.path());
+    catalog.create("added", true).unwrap();
+    let changed = fs::read(catalog.path()).unwrap();
+
+    let restored = restore(dir.path()).unwrap();
+    assert_eq!(files(dir.path()), before);
+    let kept = restored.set_aside.iter();
+    let kept: Vec<_> = kept.map(|path| fs::read(path).unwrap()).collect();
+    assert!(kept.contains(&changed), "{:?}", restored.set_aside);
+}

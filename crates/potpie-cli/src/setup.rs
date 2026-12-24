@@ -117,9 +117,14 @@ fn mode(typed: &str) -> &str {
 
 pub async fn run(session: &Session, arguments: SetupArgs) -> Result<Answer, ClientError> {
     if arguments.restore_backup {
-        let format = upgrade::restore(&session.home)?;
+        let restored = upgrade::restore(&session.home)?;
         let next = "use the release that wrote it; this one upgrades it again with 'potpie setup'";
-        return Ok(json!({ "restored_format": format, "next_steps": [next] }).into());
+        return Ok(json!({
+            "restored_format": restored.format,
+            "set_aside": restored.set_aside,
+            "next_steps": [next],
+        })
+        .into());
     }
     let config = ConfigStore::new(&session.home);
     // A wrong value must not stop halfway.
