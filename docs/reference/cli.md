@@ -14,9 +14,10 @@ Put global options before the command, as in `potpie --json status`.
 | Option | Effect |
 | --- | --- |
 | `--json` | Print machine-readable JSON, including for errors. |
-| `--verbose`, `-v` | Print full tracebacks for errors. |
+| `--verbose`, `-v` | Print more details. |
 | `--host local\|managed` | Run this command against one host without changing the active host. |
-| `--version` | Print the Potpie, engine, and Python versions, then exit. |
+| `--home <dir>` | Use another Potpie home directory for this command. |
+| `--version` | Print the version, then exit. |
 | `--help` | Show help for any command or group. |
 
 Most commands that read or write a graph accept `--pot <ref>`. A `<ref>` is a
@@ -41,84 +42,14 @@ Document scope requires `--include resources` alone because the summary reader d
 
 ### Profile a search
 
-```bash
-potpie search "checkout dependencies" --profile
-potpie --json search "checkout dependencies" --include infra_topology --scope service:checkout --profile
-```
-
-`--profile` runs the normal search once. The first example shows which readers ran;
-the service scope in the second makes topology walk outgoing and incoming edges.
-Each hop reports its starting frontier, new edges, duplicates, and next frontier.
-Compare a statement's `rows_returned` with its parent lookup's `rows_after_filter`
-and `rows_kept` (after the limit). These are records delivered, not disk reads.
-
-In JSON, `metadata.search_profile` has a schema `version`, engine wall time,
-ordered `spans` linked by `id`/`parent_id`, and parameterized `templates` keyed
-by each statement's `template_id`. `start_ms` is relative to the search start.
-Statement `duration_ms` includes the driver fetching results; `db_ms` is nested
-server-reported time when the driver supplies a positive measurement. Do not
-sum parent and child times. Compare a lookup's requested `filters` with its
-Cypher statement's `bindings`. Only non-null inputs referenced by the query
-appear. The marker `true` means a scalar was supplied, even if its value was
-`false`. A number gives the list length. This can show that a filter ran in
-Python rather than in the database. The trace includes retrieval modes and
-fallback reasons, not bound values, embeddings or result text. The **rest of
-the search response still contains evidence**.
-
-The statement count covers instrumented retrieval calls (FalkorDB,
-Ladybug snapshot reads, SQLite passage reads and Qdrant search pages), not
-connection setup, health checks, or transactions. In-memory lookups aren't DB
-statements; custom adapters that don't instrument their calls won't report
-them. Ladybug snapshot spans omit row counts because a snapshot can span
-multiple pots. At most 128 spans are retained; `dropped_spans` reports truncation
-and `statement_count` still includes later calls. The profile is returned to the
-caller separately from the evidence byte budget. It isn't persisted. Plain
-`--profile` does not run `EXPLAIN` or replay a query.
-
-To inspect one expensive read, find its `#N` in the profile, then repeat the
-**same search and options** with `--profile-plan N` (which implies `--profile`):
-
-```bash
-potpie search "checkout dependencies" --include infra_topology --scope service:checkout --profile
-potpie search "checkout dependencies" --include infra_topology --scope service:checkout --profile-plan 5
-```
-
-`5` means the **fifth retrieval statement in this invocation**, not span ID 5
-or all uses of the fifth query template. The number can change with the data,
-reader or fallback path. Verify the selected operation and its parent in the
-returned trace. The diagnostic runs **after** the answer and search timings are
-final. Its own `duration_ms` is extra latency, outside the search wall time and
-statement count.
-
-- **FalkorDB / FalkorDBLite:** `GRAPH.PROFILE` **executes the selected read again**
-  with its original parameters. The operator tree shows records produced and DB
-  time per operator (`kind: replayed_actual`). For example, compare traversal
-  rows with filter output to see work hidden by a small result set. These are
-  replay measurements, not disk reads or timings from the original query;
-  caches and concurrent writes can affect them. A costly read can be costly twice.
-- **SQLite passage index (including the SQLite part of hybrid search):**
-  `EXPLAIN QUERY PLAN` shows access paths such as a virtual-table scan, primary-key
-  lookup or temporary sort (`kind: estimated`). It does not execute the read
-  again and has no actual operator row counts or timings.
-- **Other reads:** no native plan is collected for Ladybug or a Qdrant
-  search page. The standard managed-host policy refuses `--profile-plan`:
-  DB operators can count rows before a pot filter. Use ordinary `--profile` there.
-
-JSON adds `metadata.search_profile.db_plan` only on request. `statement_number`
-is one-based; `span_id` links to the retained statement. An `ok` plan contains
-up to 64 operators in tree order (`depth`; `truncated` if more were omitted).
-Unknown operator labels are generalized; raw plan text, arguments and bound
-values are never returned in the profile. `not_found` means the statement did
-not run; `not_retained` means its detail exceeded the trace budget. An
-unsupported read, failed read, or failed diagnostic reports `unsupported`,
-`statement_failed`, or `unavailable` without dropping the local search answer.
+`--profile` adds a trace of the search to the answer, and `--profile-plan N` adds the plan of one of its statements. A managed host can support them. The local daemon does not trace its searches, and answers with `profile_unavailable` and exit code `2`.
 
 ## Setup and diagnostics
 
 | Command | Purpose |
 | --- | --- |
-| `potpie setup` | Provision config, storage, backend, default pot, daemon, repository source, and skills. Safe to run again. Options: `--repo` (default `.`), `--pot` (default `default`), `--agent` (default `claude`), `--backend`, `--embeddings`, `--embedding-model`, `--daemon/--in-process`, `--dry-run`, `--yes`. |
-| `potpie doctor` | Diagnose the daemon, CLI install, backend, Event Ledger, repository default pot, and document index. |
+| `potpie setup` | Prepare the settings, embedding model, pot, daemon, repository source, and skills, and convert the data of a Python release. Asks nothing, and is safe to run again. Options: `--repo` (default `.`), `--pot`, `--agent` (default `claude`), `--embeddings auto\|onnx\|local\|none`, `--embedding-model`, `--in-process`, `--dry-run`, `--reader`, `--restore-backup`. |
+| `potpie doctor` | Diagnose the daemon, graph storage, active pot, repository default pot, and document parser. |
 | `potpie ui` | Open the graph explorer. Options: `--pot`, `--no-open`. |
 | `potpie config list\|get\|set\|unset\|explain` | Read and write `config.json` and per-pot settings (`--pot`), and explain where a value comes from. See [Config keys in the configuration reference](/products/potpie/reference/configuration/#config-keys). |
 | `potpie telemetry status\|enable\|disable` | Show or change the telemetry setting. See [Telemetry and privacy](/products/potpie/reference/telemetry/). |
@@ -222,12 +153,12 @@ See [Add documents](/products/potpie/guides/documents/).
 | Command | Purpose |
 | --- | --- |
 | `potpie daemon start\|stop\|restart` | Control the local daemon. |
-| `potpie daemon status` | Exit `0` when the daemon is ready and compatible with this CLI, `2` otherwise. A daemon from another version reports `stale: true` and exits `2` (`daemon_incompatible`) when incompatible. Commands start a missing daemon and replace an incompatible one from an older version. Run `potpie daemon restart` to replace any other. |
+| `potpie daemon status` | Exit `0` when the daemon is ready, `2` otherwise. |
 | `potpie daemon logs` | Show the end of the daemon log. Options: `--tail` (default `200`), `--follow`, `--since`. |
-| `potpie backend list` | List graph backend profiles. `*` marks the active profile. |
-| `potpie backend status` | Show the active profile and its capabilities. |
+| `potpie backend list` | Show the graph storage profiles and the active one. |
+| `potpie backend status` | Show whether the graph storage is ready. |
 | `potpie backend doctor` | Check backend readiness for the active pot. |
-| `potpie backend use <profile>` | Print the `CONTEXT_ENGINE_BACKEND` setting for a profile. It doesn't save the choice. |
+| `potpie backend use <profile>` | Save the graph storage profile. The only one is `lmdb`. |
 
 See [Graph backends in the configuration reference](/products/potpie/reference/configuration/#graph-backends).
 
@@ -258,7 +189,7 @@ Skills use these commands to read and write the graph directly.
 | `potpie graph rebuild-commits` | Rebuild the commit listing index. Admin only. |
 | `potpie graph inbox add\|list\|show\|claim\|mark-applied\|mark-rejected\|close` | Manage pending graph work. |
 | `potpie graph quality <report>` | Read-only reports: `summary`, `duplicate-candidates`, `stale-facts`, `conflicting-claims`, `orphan-entities`, `low-confidence`, `entity-label-drift`, `projection-drift`. |
-| `potpie graph export <file>` | Write a pot snapshot. Options: `--overwrite`, `--graph-only`. `--overwrite` replaces a folder only when it is empty or holds just an earlier snapshot. |
+| `potpie graph export <file>` | Write a pot snapshot to a JSON file. Options: `--overwrite`, `--graph-only`. |
 | `potpie graph import <file>` | Merge a snapshot into a pot. Options: `--graph-only`, `--mutation-id`, `--yes`. See [Confirm destructive commands](#confirm-destructive-commands). |
 | `potpie graph repair` | Rebuild derived graph data. Options: `--semantic-index`, `--entity-summaries`, `--entity-labels`, `--all`, `--yes`. |
 | `potpie graph nudge --event <event> --session <id>` | Decide whether to inject context, prompt a write, or do nothing for a session event. |
@@ -297,9 +228,8 @@ Every `potpie` command exits with one of these codes:
 | `3` | Degraded. The command finished, but some steps failed, for example a step of `potpie setup`. |
 | `4` | Authentication is required or the host rejected the credentials. |
 
-Usage errors are the exception. Without `--json`, an unknown command, an
-unknown option, or a bad argument value prints the usage message and exits
-`2`. With `--json`, the same error is reported as `usage_error` and exits `1`.
+An unknown command, an unknown option, or a bad argument value prints the usage
+message and exits `1`.
 
 ## JSON errors
 
@@ -308,9 +238,3 @@ With `--json`, an error is a JSON object with the keys `code`, `message`, `detai
 ```json
 {"code": "pot_not_found", "message": "No pot matching 'nosuchpot'.", "detail": null, "recommended_next_action": "run 'potpie pot list'"}
 ```
-
-## Cloud
-
-`potpie --help` lists `potpie cloud` under "Coming soon". The `cloud login`,
-`cloud status`, `cloud push`, `cloud pull`, and `cloud skills sync` commands are
-in development.
