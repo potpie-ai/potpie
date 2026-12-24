@@ -844,7 +844,9 @@ def timeline_recent(
         read_limit = _service_limit_for_read(
             subgraph="recent_changes",
             view="timeline",
-            format_="events",
+            format_=_effective_requested_format(
+                subgraph="recent_changes", view="timeline", requested=format_
+            ),
             requested_limit=limit,
         )
         result = run_engine_operation(

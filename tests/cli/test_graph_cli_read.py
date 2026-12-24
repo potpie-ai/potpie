@@ -335,6 +335,18 @@ def test_timeline_recent_passes_project_scope_and_time_window() -> None:
     assert emitted["event_count"] == 2
 
 
+def test_timeline_recent_raw_format_fetches_only_the_requested_limit() -> None:
+    _common.set_json(True)
+    graph_service = _Graph(read_result=_timeline_env())
+    _common.set_runtime(_Host(graph_service))
+
+    result = CliRunner().invoke(graph.timeline_app, ["--format", "raw", "--limit", "1"])
+
+    assert result.exit_code == 0
+    # Raw items are printed as fetched, so the fetch itself has to stay within --limit.
+    assert graph_service.read_request.limit == 1
+
+
 def test_graph_read_table_format_renders_pipe_table() -> None:
     output = _invoke_timeline_read_text("--format", "table", "--limit", "2")
     assert "occurred_at |" in output
