@@ -106,7 +106,9 @@ def _verify_ingestion_commit(
     # Findings and revisions over the whole pot move with what any source writes.
     whole_pot = not documents_hidden(allowed)
     # A reader of part of the pot is not told that someone wrote during the
-    # check: it reads again, until nothing is written in between.
+    # check: it reads again, until nothing is written in between or what it
+    # checks reads the same twice.
+    previous = None
     for _ in range(1 if whole_pot else _MAX_READS):
         query_time = datetime.now(timezone.utc)
         before_versions = _subgraph_versions(backend, pot_id)
@@ -146,9 +148,10 @@ def _verify_ingestion_commit(
         else:
             before_quality, after_quality = None, _QUALITY_NOT_CHECKED
         after_versions = _subgraph_versions(backend, pot_id)
-        if before_versions == after_versions:
+        if before_versions == after_versions or content == previous:
             break
-    if before_versions != after_versions:
+        previous = content
+    else:
         return inconclusive_verification(
             plan_id=record.plan_id,
             pot_id=pot_id,

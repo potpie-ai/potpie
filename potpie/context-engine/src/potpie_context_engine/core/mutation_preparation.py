@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import Any
 
 from potpie_context_engine.core.graph_contract import (
@@ -91,6 +92,16 @@ def propose_mutation(
     conflict = _version_conflict(expected_versions, current_versions)
     expires_at = now + timedelta(
         seconds=max(1, int(ttl_seconds or self.default_plan_ttl_seconds))
+    )
+    retry = partial(
+        propose_mutation,
+        self,
+        payload,
+        pot_id=pot_id,
+        ttl_seconds=ttl_seconds,
+        approved_by=approved_by,
+        provenance_context=provenance_context,
+        resolve_operations=resolve_operations,
     )
     payload_with_pot = deepcopy(dict(payload))
     payload_with_pot["pot_id"] = pot_id
@@ -192,11 +203,12 @@ def propose_mutation(
             current_subgraph_versions=current_versions,
             detail=str(exc),
         )
-        record, _ = _persist_preparation(self, record, idempotency_key)
-        return _proposal_from_record(
+        return _save_proposal(
+            self,
             record,
-            ok=False,
+            idempotency_key,
             recommended_next_action="Fix the mutation JSON and use a new idempotency_key.",
+            retry=retry,
         )
 
     semantic_plan = self.validator(request)
@@ -374,11 +386,29 @@ def propose_mutation(
         approval=approval,
         detail=detail,
     )
+    return _save_proposal(
+        self, record, idempotency_key, recommended_next_action=recommended, retry=retry
+    )
+
+
+def _save_proposal(
+    self: MutationWorkflow,
+    record: GraphMutationPlanRecord,
+    key: str,
+    *,
+    recommended_next_action: str | None,
+    retry: Callable[[], GraphMutationProposal],
+) -> GraphMutationProposal:
+    """Save a plan under its key and answer with the plan that holds the key.
+
+    When a plan the caller may not see took the key since it was looked up,
+    ``retry`` proposes again, and finds it.
+    """
     try:
-        stored, inserted = _persist_preparation(self, record, idempotency_key)
+        stored, inserted = _persist_preparation(self, record, key)
     except ValueError as exc:
         holder = _plan_for_idempotency_key(
-            self.plan_store, pot_id=pot_id, idempotency_key=idempotency_key
+            self.plan_store, pot_id=record.pot_id, idempotency_key=key
         )
         if holder is None or not _hidden_from_writer(self, holder):
             return _proposal_from_record(
@@ -390,18 +420,9 @@ def propose_mutation(
                 ok=False,
                 recommended_next_action="Use a new idempotency_key for different content.",
             )
-        stored, inserted = holder, False
+        return retry()
     if not inserted and _hidden_from_writer(self, stored):
-        # A plan the caller may not see took the key since it was looked up.
-        return propose_mutation(
-            self,
-            payload,
-            pot_id=pot_id,
-            ttl_seconds=ttl_seconds,
-            approved_by=approved_by,
-            provenance_context=provenance_context,
-            resolve_operations=resolve_operations,
-        )
+        return retry()
     return _proposal_from_record(
         stored,
         ok=stored.status
@@ -409,7 +430,7 @@ def propose_mutation(
             GraphMutationPlanStatus.validated.value,
             GraphMutationPlanStatus.review_required.value,
         },
-        recommended_next_action=recommended
+        recommended_next_action=recommended_next_action
         if inserted
         else "Reuse the existing plan_id; conflict or expiry requires a new idempotency_key.",
     )

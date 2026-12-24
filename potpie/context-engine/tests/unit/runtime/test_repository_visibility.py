@@ -1520,13 +1520,15 @@ class _RacedPlans(InMemoryGraphPlanStore):
         return None
 
 
-def test_a_key_taken_by_a_hidden_plan_during_a_proposal_is_not_told():
+@pytest.mark.parametrize("readable", [True, False])
+def test_a_key_taken_by_a_hidden_plan_during_a_proposal_is_not_told(readable):
     host = _Host(plan_store=_RacedPlans())
 
     def propose(who: str, name: str):
         host.author, host.viewer = NoteAuthor(who), who
+        operation = _link(name) if readable else name
         return host.runtime.propose(
-            {"operations": [_link(name)], "idempotency_key": "k"}, pot_id=POT
+            {"operations": [operation], "idempotency_key": "k"}, pot_id=POT
         )
 
     bobs = propose("bob", "b")
@@ -1534,7 +1536,7 @@ def test_a_key_taken_by_a_hidden_plan_during_a_proposal_is_not_told():
         host.stores[1].miss = True
         mine = propose(who, name)
         assert not host.stores[1].miss
-        assert mine.ok and bobs.plan_id not in str(mine.to_dict())
+        assert mine.ok is readable and bobs.plan_id not in str(mine.to_dict())
 
 
 def test_a_hidden_plan_under_a_callers_own_key_is_not_told_either():
@@ -1642,22 +1644,24 @@ def test_verification_does_not_move_with_what_hidden_sources_write(monkeypatch):
     assert changed["checked_revision"] > whole["checked_revision"]
     assert changed["quality_counts"] != whole["quality_counts"]
 
-    # Nor does one that writes while the check reads.
+    # Nor does one that writes every time the check reads.
     queries = type(host.runtime.backend.claim_query)
-    find_claims, raced = queries.find_claims, []
+    find_claims, raced, writing = queries.find_claims, [], []
 
     def write_then_find(self, *args, **kwargs):
-        if not raced:
-            raced.append(True)
+        if not writing:
+            writing.append(True)
             allowed, ids = host.allowed, host.allowed_ids
             host.allowed = host.allowed_ids = None
             host.write(REPO_C, "service:v", subject="service:u", source_id=3)
             host.allowed, host.allowed_ids = allowed, ids
+            writing.clear()
+            raced.append(True)
         return find_claims(self, *args, **kwargs)
 
     with monkeypatch.context() as patch:
         patch.setattr(queries, "find_claims", write_then_find)
-        assert verify([REPO_A], [1]) == before and raced
+        assert verify([REPO_A], [1]) == before and len(raced) > 1
         # A reader of the whole pot is still told to check again.
         raced.clear()
         assert verify(None, None)["outcome"] == "inconclusive" and raced
