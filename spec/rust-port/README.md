@@ -15,7 +15,7 @@ Every crate in the Rust workspace is built **spec-first and proof-first**:
 | --- | --- |
 | CLI | Keep the live commands, flags, exit codes 0 to 4 and `--json` envelopes. Leave out what was never implemented: the `cloud` group and the `postgres`, `chroma` and `hosted` profiles. |
 | Embedding | A Rust agent links `potpie-engine`, without a daemon, HTTP or Python. |
-| Python | The package on PyPI becomes a client of the daemon, written in Python only. `potpie-py` is a draft that stays until that client passes. |
+| Python | `sdk/python` is `potpie-sdk`, a client of the daemon or a managed host, written in Python only. |
 | Distribution | Signed native binaries of `potpie` and `potpie-daemon` for each platform. |
 | Servers | This repository serves one machine. A managed host builds its own server and stores on these crates. |
 | Storage | One LMDB environment for each pot, with its claim vectors in SQ8 files beside it, and SQLite FTS5 for documents. Every store passes the suite in `potpie-store-api`, and the memory store runs it first. |

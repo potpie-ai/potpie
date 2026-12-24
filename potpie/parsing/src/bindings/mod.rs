@@ -9,19 +9,6 @@ create_exception!(parsing_rs, GitRepositoryNotFoundError, PyException);
 create_exception!(parsing_rs, GitRefNotFoundError, PyException);
 create_exception!(parsing_rs, GitParseError, PyException);
 
-/// Attach the `parsing_rs` PyO3 module as a submodule of a parent extension module
-/// (used by `potpie-py` to bundle `potpie-parsing` inside one unified `abi3-py312` wheel).
-pub fn register_parsing_submodule(
-    parent: &pyo3::Bound<'_, pyo3::types::PyModule>,
-    name: &str,
-) -> pyo3::PyResult<()> {
-    use pyo3::prelude::*;
-    let py = parent.py();
-    let sub = pyo3::wrap_pymodule!(self::parsing_rs)(py);
-    parent.add(name, sub)?;
-    Ok(())
-}
-
 #[pyo3::prelude::pymodule]
 pub mod parsing_rs {
     use pyo3::prelude::*;

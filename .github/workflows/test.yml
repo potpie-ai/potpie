@@ -661,7 +661,7 @@ jobs:
       - name: Test the workspace
         run: |
           cargo build -p potpie-daemon --locked
-          cargo test --workspace --exclude potpie-py --locked
+          cargo test --workspace --locked
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.10.7"
@@ -669,6 +669,13 @@ jobs:
         env:
           POTPIE_RUST_DAEMON: ${{ github.workspace }}/target/debug/potpie-daemon
         run: uv run pytest -q tests/contracts/test_rust_daemon_client.py
+      - name: Test the Python SDK on the oldest and newest Python
+        run: |
+          cargo build -p potpie-cli --locked
+          for python in 3.10 3.14; do
+            uv run --no-project --isolated --python "$python" --with pytest --with ./sdk/python \
+              python -m pytest -q -c /dev/null --rootdir sdk/python sdk/python/tests
+          done
       - name: Build and lint with ONNX Runtime embeddings
         run: >-
           cargo clippy -p potpie-embed-onnx -p potpie-daemon --all-targets --locked
@@ -710,30 +717,6 @@ jobs:
           }
           upgrade
           upgrade --old-daemon-running
-
-  rust-wheel:
-    name: Draft PyO3 wheel
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
-        with:
-          toolchain: "1.100.1"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Build, install and test the wheel
-        run: |
-          python -m venv "$RUNNER_TEMP/wheel"
-          "$RUNNER_TEMP/wheel/bin/pip" install maturin==1.16.0 pytest
-          "$RUNNER_TEMP/wheel/bin/maturin" build --locked \
-            --manifest-path crates/potpie-py/Cargo.toml --out "$RUNNER_TEMP/dist"
-          "$RUNNER_TEMP/wheel/bin/pip" install "$RUNNER_TEMP"/dist/*.whl
-          "$RUNNER_TEMP/wheel/bin/python" -m pytest -c /dev/null --rootdir crates/potpie-py crates/potpie-py/tests
 
   specs:
     name: TLA+ models
@@ -782,7 +765,7 @@ jobs:
     needs: [changes, pre-commit, build-distributions, build-parsing, artifact-smoke,
       test-root, engine, test-parsing, test-windows,
       test-native-arm-linux, test-native-arm-windows, upgrades,
-      rust, rust-wheel, native, native-upgrades, specs, kani]
+      rust, native, native-upgrades, specs, kani]
     runs-on: ubuntu-latest
     steps:
       - name: Fail when a needed job failed or was cancelled
