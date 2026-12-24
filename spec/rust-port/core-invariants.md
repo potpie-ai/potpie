@@ -162,3 +162,13 @@ Three differences from the reference are deliberate:
 Kani proves the bounds of QLT-1 for every limit, and that the outcome of QLT-3 does not depend on the order of the two claims. Random comparison with the reference covers the reports.
 
 Two differences from the reference are deliberate. The reference reports `projection-drift` for a claim that is due to end later, because it leaves that claim out on one side of the comparison. The Rust stores draw the graph from the claims themselves, so this report checks only the types of both ends. The reference also reads a subgraph name with the space around it, and finds nothing. Rust trims the name.
+
+## 14. Hidden Credentials (`potpie_core::redaction`)
+
+A claim can carry the settings or the payload that someone pasted into a record. `core/resource_projection.py` is the reference.
+
+- **RED-1 (Hidden Value):** In an answer to `search`, `resolve` or `read`, `[redacted]` replaces the value of every field whose name is a credential's, at any depth. The name has `token`, `password`, `passwd`, `secret`, `cookie`, `api_key` or `private_key` as whole words, in any case and in `snake_case`, `kebab-case` or `camelCase`.
+- **RED-2 (JSON in Text):** The same holds for JSON inside a text, even if the text holds only a fragment of it.
+- **RED-3 (Untouched Prose):** Any other text is unchanged, so documentation about tokens stays readable. The stored claim never changes. JSON that fills a whole text is written again without spaces if it held a credential.
+
+The rules match the reference on 60,000 random texts.

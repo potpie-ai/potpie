@@ -13,6 +13,7 @@ use potpie_core::ranking::{
     rank_candidates, Candidate, CoverageStatus, FreshnessPreference, RankedItem, TaskContext,
     DEFAULT_HALF_LIFE_SECS,
 };
+use potpie_core::redaction::redact;
 use potpie_protocol::requests::{ResolveRequest, SearchRequest};
 use potpie_protocol::results::{AgentEnvelope, CoverageReport, EvidenceItem, UnsupportedInclude};
 use potpie_protocol::{BoundaryError, JsonMap, Timestamp};
@@ -261,6 +262,9 @@ pub(crate) fn answer(
     });
     let available = count_by_family(&question.families, &items);
     items.truncate(budget);
+    for item in &mut items {
+        redact(&mut item.payload);
+    }
     let returned = count_by_family(&question.families, &items);
 
     let mut omitted = JsonMap::new();
