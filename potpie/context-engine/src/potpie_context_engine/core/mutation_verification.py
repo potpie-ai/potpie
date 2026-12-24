@@ -25,6 +25,8 @@ from .repository_visibility import documents_hidden
 
 _LOG = logging.getLogger(__name__)
 
+_MAX_READS = 5
+
 _QUALITY_NOT_CHECKED: Mapping[str, Any] = {
     "status": "not_checked",
     "unsupported": (),
@@ -101,45 +103,52 @@ def _verify_ingestion_commit(
     quality_snapshot: Callable[..., Mapping[str, Any]],
     allowed: AllowedSources | None,
 ) -> GraphIngestionVerificationResult:
-    query_time = datetime.now(timezone.utc)
-    before_versions = _subgraph_versions(backend, pot_id)
-    if (
-        record.execution is not None
-        and before_versions["_global"] < record.execution.version_after
-    ):
-        return inconclusive_verification(
-            plan_id=record.plan_id,
-            pot_id=pot_id,
-            detail="current revision contradicts the authoritative execution receipt",
-        )
-    claim_keys = _claim_keys_from_record(record)
-    content = claim_content_readback(
-        backend,
-        pot_id=pot_id,
-        record=record,
-        query_time=query_time,
-        allowed=allowed,
-    )
-    if "protocols" in definition.extensions:
-        from .protocol_validation import protocol_content_readback
-
-        protocol = protocol_content_readback(backend, pot_id=pot_id, record=record)
-        content["mismatches"] = tuple(content.get("mismatches", ())) + tuple(
-            protocol.get("mismatches", ())
-        )
-        content["checked_protocol_entities"] = tuple(
-            protocol.get("checked_entities", ())
-        )
-        if content["mismatches"]:
-            content["outcome"] = "mismatched"
     # Findings and revisions over the whole pot move with what any source writes.
     whole_pot = not documents_hidden(allowed)
-    if whole_pot:
-        after_quality = quality_snapshot(backend, pot_id=pot_id, definition=definition)
-    else:
-        before_quality, after_quality = None, _QUALITY_NOT_CHECKED
-    after_versions = _subgraph_versions(backend, pot_id)
-    if whole_pot and before_versions != after_versions:
+    # A reader of part of the pot is not told that someone wrote during the
+    # check: it reads again, until nothing is written in between.
+    for _ in range(1 if whole_pot else _MAX_READS):
+        query_time = datetime.now(timezone.utc)
+        before_versions = _subgraph_versions(backend, pot_id)
+        if (
+            record.execution is not None
+            and before_versions["_global"] < record.execution.version_after
+        ):
+            return inconclusive_verification(
+                plan_id=record.plan_id,
+                pot_id=pot_id,
+                detail="current revision contradicts the authoritative execution receipt",
+            )
+        claim_keys = _claim_keys_from_record(record)
+        content = claim_content_readback(
+            backend,
+            pot_id=pot_id,
+            record=record,
+            query_time=query_time,
+            allowed=allowed,
+        )
+        if "protocols" in definition.extensions:
+            from .protocol_validation import protocol_content_readback
+
+            protocol = protocol_content_readback(backend, pot_id=pot_id, record=record)
+            content["mismatches"] = tuple(content.get("mismatches", ())) + tuple(
+                protocol.get("mismatches", ())
+            )
+            content["checked_protocol_entities"] = tuple(
+                protocol.get("checked_entities", ())
+            )
+            if content["mismatches"]:
+                content["outcome"] = "mismatched"
+        if whole_pot:
+            after_quality = quality_snapshot(
+                backend, pot_id=pot_id, definition=definition
+            )
+        else:
+            before_quality, after_quality = None, _QUALITY_NOT_CHECKED
+        after_versions = _subgraph_versions(backend, pot_id)
+        if before_versions == after_versions:
+            break
+    if before_versions != after_versions:
         return inconclusive_verification(
             plan_id=record.plan_id,
             pot_id=pot_id,

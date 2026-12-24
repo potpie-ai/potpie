@@ -1669,6 +1669,49 @@ def test_verification_does_not_move_with_what_hidden_sources_write(monkeypatch):
     assert REPO_B not in str(renamed) and REPO_C not in str(renamed)
 
 
+def test_verification_never_mixes_what_was_stored_before_and_after_a_write(
+    monkeypatch,
+):
+    host = _Host()
+    host.source, host.source_id = REPO_A, 1
+
+    def write(subject: str, b: str, c: str) -> str:
+        links = [_link(b), _link(c)]
+        links[1]["object"] = {**links[1]["object"], "key": "service:c"}
+        for link in links:
+            link["subject"] = {"key": subject, "type": "Service"}
+        plan = host.runtime.propose({"operations": links}, pot_id=POT)
+        assert plan.ok and host.runtime.commit(plan.plan_id, pot_id=POT).ok
+        return plan.plan_id
+
+    mine = write("service:a", "b0", "c0")
+    write("service:x", "b0", "c1")
+    queries = type(host.runtime.backend.claim_query)
+    entity_properties = queries.entity_properties
+    # Written between the reads of service:b and service:c.
+    pending = [("service:y", "b1", "c0")]
+
+    def read_then_write(self, *, pot_id, entity_key):
+        read = entity_properties(self, pot_id=pot_id, entity_key=entity_key)
+        if entity_key == "service:b" and pending:
+            names = pending.pop()
+            allowed, ids = host.allowed, host.allowed_ids
+            host.allowed = host.allowed_ids = None
+            write(*names)
+            host.allowed, host.allowed_ids = allowed, ids
+        return read
+
+    monkeypatch.setattr(queries, "entity_properties", read_then_write)
+    host.allowed, host.allowed_ids = [REPO_A], [1]
+    # service:b read before it, and service:c after it, are as the plan left them.
+    result = host.runtime.verify_commit(mine, pot_id=POT)
+    assert not pending and result.outcome == "mismatched"
+    # While the writes do not stop, nothing is established.
+    pending += [("service:y", f"b{n}", "c0") for n in range(100)]
+    result = host.runtime.verify_commit(mine, pot_id=POT)
+    assert not result.ok and result.outcome == "inconclusive" and pending
+
+
 async def test_commit_details_withhold_another_authors_previous_note(tmp_path):
     host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
     host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
