@@ -295,7 +295,7 @@ def upgrade(old: Path, new: Path, case: Upgrade) -> list[str]:
     with _hidden(case.home / "pots.json"):
         refused("a restore without the catalog", "catalog_incomplete", *_RESTORE)
     with _hidden(case.home / "format.json"):
-        refused("setup without the marker", "home_format_lost", *setup)
+        refused("setup without the marker", "is lost or older than its data", *setup)
     found = case.search(new, "new: search after the refusals")
     case.check("new: still has both", "alpha" in found and "beta" in found, "(lost)")
     case.run_quietly(new, "new: daemon stop", "daemon", "stop", stdin="")
