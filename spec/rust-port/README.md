@@ -25,6 +25,7 @@ Approved by `dsantra92` before Phase 0:
 ## Specification Index
 
 - `interfaces.md` — Public CLI, Python SDK, wire protocol, config/home layout, and `potpie-store-api` Rust trait contracts.
+- `protocol.md`: The frozen v3 wire contract, its serving rules, and the recorded reference decisions behind them.
 - `core-invariants.md` — Formal algebraic and edge-case invariants for `potpie-core` (mapped 1:1 to Kani harnesses and `proptest` properties).
 - `tla/IdempotencyKeyV2.tla` — Resolves the two open findings in `spec/graph-write/IdempotencyKey.tla` (`FailedRequestCanBeRetried` for content-derived keys and `RecordedOnce` via `WriteDisposition::Applied | Replayed`).
 - `tla/OperationCoordinator.tla` — Deadlock freedom, mutual exclusion, writer progress, and graceful shutdown drain for `OperationCoordinator`.

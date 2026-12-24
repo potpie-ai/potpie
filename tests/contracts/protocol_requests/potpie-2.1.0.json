@@ -1,0 +1,2086 @@
+{
+ "operation_catalog_fingerprint": "56c78985c175f30d68e0a2a92b6517bb0baf809646d59292304cb480c1d51b0b",
+ "protocol_version": 3,
+ "release": "2.1.0",
+ "requests": [
+  {
+   "operation": "daemon.handshake",
+   "payload": {
+    "client_operation_catalog_fingerprint": "56c78985c175f30d68e0a2a92b6517bb0baf809646d59292304cb480c1d51b0b",
+    "client_protocol_max": 3,
+    "client_protocol_min": 3,
+    "expected_instance_id": null
+   },
+   "protocol_version": 3,
+   "request_id": "handshake"
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "operation": "daemon.shutdown",
+   "payload": {
+    "reason": "client_requested"
+   },
+   "protocol_version": 3,
+   "request_id": "shutdown"
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "operation": "daemon.status",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "status"
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "resolve",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "resolve:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "resolve",
+   "payload": {
+    "as_of": "2026-01-02 03:04:05.678901+00:00",
+    "code": true,
+    "code_roots": [
+     "code_roots-value"
+    ],
+    "exclude": [
+     "exclude-value"
+    ],
+    "freshness_preference": "freshness_preference-value",
+    "include": [
+     "include-value"
+    ],
+    "include_invalidated": true,
+    "intent": "intent-value",
+    "max_items": 7,
+    "metadata": {
+     "key": {
+      "nested": [
+       1,
+       "two",
+       null
+      ]
+     }
+    },
+    "mode": "mode-value",
+    "scope": {
+     "key": {
+      "nested": [
+       1,
+       "two",
+       null
+      ]
+     }
+    },
+    "since": "2026-01-02 03:04:05.678901+00:00",
+    "source_policy": "source_policy-value",
+    "task": "task-value",
+    "until": "2026-01-02 03:04:05.678901+00:00"
+   },
+   "protocol_version": 3,
+   "request_id": "resolve:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "search",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "search:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "search",
+   "payload": {
+    "code": true,
+    "code_roots": [
+     "code_roots-value"
+    ],
+    "include": [
+     "include-value"
+    ],
+    "intent": "intent-value",
+    "max_items": 7,
+    "metadata": {
+     "key": {
+      "nested": [
+       1,
+       "two",
+       null
+      ]
+     }
+    },
+    "mode": "mode-value",
+    "profile": true,
+    "profile_plan": 7,
+    "query": "query-value",
+    "scope": {
+     "key": {
+      "nested": [
+       1,
+       "two",
+       null
+      ]
+     }
+    },
+    "source_policy": "source_policy-value"
+   },
+   "protocol_version": 3,
+   "request_id": "search:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "record",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "record:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "record",
+   "payload": {
+    "details": {
+     "key": {
+      "nested": [
+       1,
+       "two",
+       null
+      ]
+     }
+    },
+    "idempotency_key": "idempotency_key-value",
+    "metadata": {
+     "key": {
+      "nested": [
+       1,
+       "two",
+       null
+      ]
+     }
+    },
+    "record_type": "record_type-value",
+    "scope": {
+     "key": {
+      "nested": [
+       1,
+       "two",
+       null
+      ]
+     }
+    },
+    "source_refs": [
+     "source_refs-value"
+    ],
+    "summary": "summary-value"
+   },
+   "protocol_version": 3,
+   "request_id": "record:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "data_plane_status",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "data_plane_status:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "data_plane_status",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "data_plane_status:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "catalog",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "catalog:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "catalog",
+   "payload": {
+    "subgraph": "subgraph-value",
+    "task": "task-value"
+   },
+   "protocol_version": 3,
+   "request_id": "catalog:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "describe",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "describe:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "describe",
+   "payload": {
+    "include_examples": true,
+    "subgraph": "subgraph-value",
+    "view": "view-value"
+   },
+   "protocol_version": 3,
+   "request_id": "describe:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "read",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "read:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "read",
+   "payload": {
+    "as_of": "2026-01-02 03:04:05.678901+00:00",
+    "depth": 7,
+    "detail": "detail-value",
+    "direction": "direction-value",
+    "environment": "environment-value",
+    "freshness_preference": "freshness_preference-value",
+    "include_invalidated": true,
+    "limit": 7,
+    "query": "query-value",
+    "query_threshold": 0.25,
+    "relations": "relations-value",
+    "scope": {
+     "key": {
+      "nested": [
+       1,
+       "two",
+       null
+      ]
+     }
+    },
+    "since": "2026-01-02 03:04:05.678901+00:00",
+    "source_refs": [
+     "source_refs-value"
+    ],
+    "subgraph": "subgraph-value",
+    "until": "2026-01-02 03:04:05.678901+00:00",
+    "view": "view-value"
+   },
+   "protocol_version": 3,
+   "request_id": "read:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "search_entities",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "search_entities:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "search_entities",
+   "payload": {
+    "environment": "environment-value",
+    "external_id": "external_id-value",
+    "limit": 7,
+    "predicate": "predicate-value",
+    "query": "query-value",
+    "scope": {
+     "key": {
+      "nested": [
+       1,
+       "two",
+       null
+      ]
+     }
+    },
+    "since": "2026-01-02 03:04:05.678901+00:00",
+    "source_family": "source_family-value",
+    "source_refs": [
+     "source_refs-value"
+    ],
+    "source_system": "source_system-value",
+    "subgraph": "subgraph-value",
+    "supporting_claims": 7,
+    "truth": "truth-value",
+    "type": "type-value",
+    "until": "2026-01-02 03:04:05.678901+00:00"
+   },
+   "protocol_version": 3,
+   "request_id": "search_entities:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "mutate",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "mutate:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "mutate",
+   "payload": {
+    "mutation": {
+     "key": {
+      "nested": [
+       1,
+       "two",
+       null
+      ]
+     }
+    }
+   },
+   "protocol_version": 3,
+   "request_id": "mutate:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "neighborhood",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "neighborhood:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "neighborhood",
+   "payload": {
+    "depth": 7,
+    "direction": "direction-value",
+    "entity_key": "entity_key-value",
+    "limit": 7,
+    "predicates": [
+     "predicates-value"
+    ]
+   },
+   "protocol_version": 3,
+   "request_id": "neighborhood:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "inspect",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "inspect:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "inspect",
+   "payload": {
+    "depth": 7,
+    "direction": "direction-value",
+    "entity_key": "entity_key-value",
+    "limit": 7,
+    "predicates": [
+     "predicates-value"
+    ]
+   },
+   "protocol_version": 3,
+   "request_id": "inspect:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "graph_slice",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "graph_slice:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "graph_slice",
+   "payload": {
+    "include_invalidated": true,
+    "limit": 7
+   },
+   "protocol_version": 3,
+   "request_id": "graph_slice:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "export_snapshot",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "export_snapshot:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "export_snapshot",
+   "payload": {
+    "destination": "destination-value",
+    "include_resources": false,
+    "version": 7
+   },
+   "protocol_version": 3,
+   "request_id": "export_snapshot:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": {
+    "confirmed": true,
+    "operation": "import_snapshot",
+    "request_id": "import_snapshot:defaults",
+    "selector": {
+     "kind": "active",
+     "value": null
+    }
+   },
+   "operation": "import_snapshot",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "import_snapshot:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": {
+    "confirmed": true,
+    "operation": "import_snapshot",
+    "request_id": "import_snapshot:filled",
+    "selector": {
+     "kind": "explicit",
+     "value": "pot-1"
+    }
+   },
+   "operation": "import_snapshot",
+   "payload": {
+    "mutation_id": "mutation_id-value",
+    "payload": {
+     "key": {
+      "nested": [
+       1,
+       "two",
+       null
+      ]
+     }
+    },
+    "source": "source-value",
+    "version": 7
+   },
+   "protocol_version": 3,
+   "request_id": "import_snapshot:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": {
+    "confirmed": true,
+    "operation": "repair",
+    "request_id": "repair:defaults",
+    "selector": {
+     "kind": "active",
+     "value": null
+    }
+   },
+   "operation": "repair",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "repair:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": {
+    "confirmed": true,
+    "operation": "repair",
+    "request_id": "repair:filled",
+    "selector": {
+     "kind": "explicit",
+     "value": "pot-1"
+    }
+   },
+   "operation": "repair",
+   "payload": {
+    "targets": [
+     "targets-value"
+    ]
+   },
+   "protocol_version": 3,
+   "request_id": "repair:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": {
+    "confirmed": true,
+    "operation": "reset_context",
+    "request_id": "reset_context:defaults",
+    "selector": {
+     "kind": "active",
+     "value": null
+    }
+   },
+   "operation": "reset_context",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "reset_context:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": {
+    "confirmed": true,
+    "operation": "reset_context",
+    "request_id": "reset_context:filled",
+    "selector": {
+     "kind": "explicit",
+     "value": "pot-1"
+    }
+   },
+   "operation": "reset_context",
+   "payload": {
+    "mutation_id": "mutation_id-value"
+   },
+   "protocol_version": 3,
+   "request_id": "reset_context:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "propose",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "propose:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "propose",
+   "payload": {
+    "approved_by": "approved_by-value",
+    "mutation": {
+     "key": {
+      "nested": [
+       1,
+       "two",
+       null
+      ]
+     }
+    },
+    "ttl_seconds": 7
+   },
+   "protocol_version": 3,
+   "request_id": "propose:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "commit",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "commit:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "commit",
+   "payload": {
+    "approved_by": "approved_by-value",
+    "defer_verification": true,
+    "plan_id": "plan_id-value",
+    "recover_stale": false,
+    "verify": true
+   },
+   "protocol_version": 3,
+   "request_id": "commit:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "history",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "history:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "history",
+   "payload": {
+    "claim_key": "claim_key-value",
+    "entity_key": "entity_key-value",
+    "include_claims": false,
+    "limit": 7,
+    "mutation_id": "mutation_id-value",
+    "plan_id": "plan_id-value",
+    "since": "2026-01-02 03:04:05.678901+00:00",
+    "subgraph": "subgraph-value",
+    "until": "2026-01-02 03:04:05.678901+00:00",
+    "until_plan_id": "until_plan_id-value"
+   },
+   "protocol_version": 3,
+   "request_id": "history:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "quality",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "quality:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "quality",
+   "payload": {
+    "confidence_threshold": 0.25,
+    "limit": 7,
+    "report": "report-value",
+    "subgraph": "subgraph-value"
+   },
+   "protocol_version": 3,
+   "request_id": "quality:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "inbox_add",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "inbox_add:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "inbox_add",
+   "payload": {
+    "created_by": {
+     "key": {
+      "nested": [
+       1,
+       "two",
+       null
+      ]
+     }
+    },
+    "details": "details-value",
+    "evidence": [
+     "evidence-value"
+    ],
+    "source_refs": [
+     "source_refs-value"
+    ],
+    "summary": "summary-value",
+    "suspected_subgraphs": [
+     "suspected_subgraphs-value"
+    ]
+   },
+   "protocol_version": 3,
+   "request_id": "inbox_add:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "inbox_list",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "inbox_list:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "inbox_list",
+   "payload": {
+    "claimed_by": "claimed_by-value",
+    "limit": 7,
+    "since": "2026-01-02 03:04:05.678901+00:00",
+    "source_ref": "source_ref-value",
+    "status": [
+     "status-value"
+    ],
+    "suspected_subgraph": "suspected_subgraph-value",
+    "until": "2026-01-02 03:04:05.678901+00:00"
+   },
+   "protocol_version": 3,
+   "request_id": "inbox_list:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "inbox_show",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "inbox_show:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "inbox_show",
+   "payload": {
+    "item_id": "item_id-value"
+   },
+   "protocol_version": 3,
+   "request_id": "inbox_show:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "inbox_claim",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "inbox_claim:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "inbox_claim",
+   "payload": {
+    "claimed_by": "claimed_by-value",
+    "item_id": "item_id-value"
+   },
+   "protocol_version": 3,
+   "request_id": "inbox_claim:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "inbox_mark_applied",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "inbox_mark_applied:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "inbox_mark_applied",
+   "payload": {
+    "closed_by": "closed_by-value",
+    "item_id": "item_id-value",
+    "linked_mutation_id": "linked_mutation_id-value",
+    "linked_plan_id": "linked_plan_id-value"
+   },
+   "protocol_version": 3,
+   "request_id": "inbox_mark_applied:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "inbox_mark_rejected",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "inbox_mark_rejected:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "inbox_mark_rejected",
+   "payload": {
+    "closed_by": "closed_by-value",
+    "item_id": "item_id-value",
+    "rejection_reason": "rejection_reason-value"
+   },
+   "protocol_version": 3,
+   "request_id": "inbox_mark_rejected:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "inbox_close",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "inbox_close:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "inbox_close",
+   "payload": {
+    "closed_by": "closed_by-value",
+    "item_id": "item_id-value",
+    "linked_mutation_id": "linked_mutation_id-value",
+    "linked_plan_id": "linked_plan_id-value",
+    "rejection_reason": "rejection_reason-value"
+   },
+   "protocol_version": 3,
+   "request_id": "inbox_close:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "submit_event",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "submit_event:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "submit_event",
+   "payload": {
+    "action": "action-value",
+    "actor": {
+     "auth_method": "system",
+     "client_name": "client_name-value",
+     "surface": "system",
+     "user_id": "user_id-value"
+    },
+    "artifact_refs": [
+     "artifact_refs-value"
+    ],
+    "dedup_key": "dedup_key-value",
+    "event_id": "event_id-value",
+    "event_type": "event_type-value",
+    "idempotency_key": "idempotency_key-value",
+    "ingestion_kind": "ingestion_kind-value",
+    "metadata": {
+     "key": {
+      "nested": [
+       1,
+       "two",
+       null
+      ]
+     }
+    },
+    "occurred_at": "2026-01-02 03:04:05.678901+00:00",
+    "payload": {
+     "key": {
+      "nested": [
+       1,
+       "two",
+       null
+      ]
+     }
+    },
+    "provider": "provider-value",
+    "provider_host": "provider_host-value",
+    "repo_name": "repo_name-value",
+    "source_channel": "source_channel-value",
+    "source_event_id": "source_event_id-value",
+    "source_id": "source_id-value",
+    "source_system": "source_system-value",
+    "timeout_seconds": 0.25,
+    "wait": true
+   },
+   "protocol_version": 3,
+   "request_id": "submit_event:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "submit_artifact",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "submit_artifact:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "submit_artifact",
+   "payload": {
+    "actor": {
+     "auth_method": "system",
+     "client_name": "client_name-value",
+     "surface": "system",
+     "user_id": "user_id-value"
+    },
+    "artifact": {
+     "key": {
+      "nested": [
+       1,
+       "two",
+       null
+      ]
+     }
+    },
+    "artifact_id": "artifact_id-value",
+    "artifact_type": "artifact_type-value",
+    "idempotency_key": "idempotency_key-value",
+    "metadata": {
+     "key": {
+      "nested": [
+       1,
+       "two",
+       null
+      ]
+     }
+    },
+    "occurred_at": "2026-01-02 03:04:05.678901+00:00",
+    "provider": "provider-value",
+    "provider_host": "provider_host-value",
+    "repo_name": "repo_name-value",
+    "source_channel": "source_channel-value",
+    "source_ref": "source_ref-value",
+    "source_system": "source_system-value",
+    "timeout_seconds": 0.25,
+    "wait": true
+   },
+   "protocol_version": 3,
+   "request_id": "submit_artifact:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "processing_status",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "processing_status:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "processing_status",
+   "payload": {
+    "event_id": "event_id-value"
+   },
+   "protocol_version": 3,
+   "request_id": "processing_status:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "nudge",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "nudge:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "nudge",
+   "payload": {
+    "event": "event-value",
+    "limit": 7,
+    "path": "path-value",
+    "query": "query-value",
+    "scope": {
+     "key": {
+      "nested": [
+       1,
+       "two",
+       null
+      ]
+     }
+    },
+    "session_id": "session_id-value"
+   },
+   "protocol_version": 3,
+   "request_id": "nudge:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "resource_import",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "resource_import:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "resource_import",
+   "payload": {
+    "allow_degraded": true,
+    "doc": "doc-value",
+    "files": {
+     "key": "files-value"
+    },
+    "source_kind": "source_kind-value",
+    "source_ref": "source_ref-value"
+   },
+   "protocol_version": 3,
+   "request_id": "resource_import:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "resource_get",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "resource_get:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "resource_get",
+   "payload": {
+    "resource_ids": [
+     "resource_ids-value"
+    ],
+    "with_neighbors": true
+   },
+   "protocol_version": 3,
+   "request_id": "resource_get:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "resource_list",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "resource_list:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "resource_list",
+   "payload": {
+    "doc": "doc-value",
+    "section": "section-value"
+   },
+   "protocol_version": 3,
+   "request_id": "resource_list:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": {
+    "confirmed": true,
+    "operation": "resource_rm",
+    "request_id": "resource_rm:defaults",
+    "selector": {
+     "kind": "active",
+     "value": null
+    }
+   },
+   "operation": "resource_rm",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "resource_rm:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": {
+    "confirmed": true,
+    "operation": "resource_rm",
+    "request_id": "resource_rm:filled",
+    "selector": {
+     "kind": "explicit",
+     "value": "pot-1"
+    }
+   },
+   "operation": "resource_rm",
+   "payload": {
+    "doc": "doc-value"
+   },
+   "protocol_version": 3,
+   "request_id": "resource_rm:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "resource_status",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "resource_status:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "resource_status",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "resource_status:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "resource_index_status",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "resource_index_status:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "resource_index_status",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "resource_index_status:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "resource_index_build",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "resource_index_build:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "resource_index_build",
+   "payload": {
+    "doc": "doc-value",
+    "wait": true
+   },
+   "protocol_version": 3,
+   "request_id": "resource_index_build:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "resource_index_rebuild",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "resource_index_rebuild:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "resource_index_rebuild",
+   "payload": {
+    "doc": "doc-value"
+   },
+   "protocol_version": 3,
+   "request_id": "resource_index_rebuild:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "commit_status",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "commit_status:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "commit_status",
+   "payload": {
+    "plan_id": "plan_id-value"
+   },
+   "protocol_version": 3,
+   "request_id": "commit_status:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "verify_commit",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "verify_commit:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "verify_commit",
+   "payload": {
+    "plan_id": "plan_id-value"
+   },
+   "protocol_version": 3,
+   "request_id": "verify_commit:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "journal_status",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "journal_status:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "journal_status",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "journal_status:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "commits",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "commits:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "commits",
+   "payload": {
+    "actor": "actor-value",
+    "cursor": "cursor-value",
+    "limit": 7,
+    "logical_key": "logical_key-value",
+    "origin": "origin-value"
+   },
+   "protocol_version": 3,
+   "request_id": "commits:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "commit_show",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "commit_show:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "commit_show",
+   "payload": {
+    "commit_id": "commit_id-value",
+    "limit": 7,
+    "offset": 7
+   },
+   "protocol_version": 3,
+   "request_id": "commit_show:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "revert_preview",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "revert_preview:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "revert_preview",
+   "payload": {
+    "commit_id": "commit_id-value",
+    "expected_head": "expected_head-value"
+   },
+   "protocol_version": 3,
+   "request_id": "revert_preview:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "rollback_preview",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "rollback_preview:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "rollback_preview",
+   "payload": {
+    "expected_head": "expected_head-value",
+    "target_commit_id": "target_commit_id-value"
+   },
+   "protocol_version": 3,
+   "request_id": "rollback_preview:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": {
+    "confirmed": true,
+    "operation": "apply_preview",
+    "request_id": "apply_preview:defaults",
+    "selector": {
+     "kind": "active",
+     "value": null
+    }
+   },
+   "operation": "apply_preview",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "apply_preview:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": {
+    "confirmed": true,
+    "operation": "apply_preview",
+    "request_id": "apply_preview:filled",
+    "selector": {
+     "kind": "explicit",
+     "value": "pot-1"
+    }
+   },
+   "operation": "apply_preview",
+   "payload": {
+    "preview_id": "preview_id-value"
+   },
+   "protocol_version": 3,
+   "request_id": "apply_preview:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "disable_rollback",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "disable_rollback:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "disable_rollback",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "disable_rollback:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "rebuild_commits",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "rebuild_commits:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "rebuild_commits",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "rebuild_commits:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "search",
+   "payload": {
+    "query": "ledger"
+   },
+   "protocol_version": 3,
+   "request_id": "search:repository",
+   "selector": {
+    "kind": "repository",
+    "value": "github.com/acme/api"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.pot_list",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "host.pot_list:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.pot_list",
+   "payload": {
+    "include_archived": true,
+    "include_status": true,
+    "repo": "repo-value"
+   },
+   "protocol_version": 3,
+   "request_id": "host.pot_list:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.pot_create",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "host.pot_create:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.pot_create",
+   "payload": {
+    "name": "name-value",
+    "repo": "repo-value",
+    "use": true
+   },
+   "protocol_version": 3,
+   "request_id": "host.pot_create:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.pot_use",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "host.pot_use:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.pot_use",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "host.pot_use:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.repo_default_set",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "host.repo_default_set:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.repo_default_set",
+   "payload": {
+    "repo": "repo-value"
+   },
+   "protocol_version": 3,
+   "request_id": "host.repo_default_set:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.repo_default_clear",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "host.repo_default_clear:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.repo_default_clear",
+   "payload": {
+    "repo": "repo-value"
+   },
+   "protocol_version": 3,
+   "request_id": "host.repo_default_clear:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.pot_status",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "host.pot_status:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.pot_status",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "host.pot_status:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.source_list",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "host.source_list:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.source_list",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "host.source_list:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.source_add",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "host.source_add:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.source_add",
+   "payload": {
+    "kind": "kind-value",
+    "location": "location-value",
+    "name": "name-value"
+   },
+   "protocol_version": 3,
+   "request_id": "host.source_add:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.source_remove",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "host.source_remove:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.source_remove",
+   "payload": {
+    "source_id": "source_id-value"
+   },
+   "protocol_version": 3,
+   "request_id": "host.source_remove:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.whoami",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "host.whoami:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.whoami",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "host.whoami:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.grant_list",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "host.grant_list:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.grant_list",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "host.grant_list:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.grant_set",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "host.grant_set:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.grant_set",
+   "payload": {
+    "actor_id": "actor_id-value",
+    "role": "role-value"
+   },
+   "protocol_version": 3,
+   "request_id": "host.grant_set:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.grant_revoke",
+   "payload": {},
+   "protocol_version": 3,
+   "request_id": "host.grant_revoke:defaults",
+   "selector": {
+    "kind": "active",
+    "value": null
+   }
+  },
+  {
+   "compatibility_ticket": "captured-ticket",
+   "destructive_intent": null,
+   "operation": "host.grant_revoke",
+   "payload": {
+    "actor_id": "actor_id-value"
+   },
+   "protocol_version": 3,
+   "request_id": "host.grant_revoke:filled",
+   "selector": {
+    "kind": "explicit",
+    "value": "pot-1"
+   }
+  }
+ ]
+}
