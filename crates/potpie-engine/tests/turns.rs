@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use potpie_engine::{Engine, Stores};
 use potpie_protocol::requests::RecordRequest;
+use potpie_protocol::LifecycleState;
 use potpie_store_api::{ClaimIndex, ClaimIndexStatus, Embedder, StoreError};
 use potpie_store_memory::{HashEmbedder, MemoryGraphStore, MemoryPlanStore};
 use serde_json::json;
@@ -70,13 +71,13 @@ async fn a_started_write_outlives_its_caller_and_holds_back_a_drain() {
     caller.abort();
     assert!(caller.await.unwrap_err().is_cancelled());
 
-    // A reader of the same pot waits, and is refused when the engine drains.
+    // The drain refuses new calls. A call from before it would wait for the write.
     assert_eq!(engine.coordinator().in_flight_count(), 1);
     let drain = tokio::spawn({
         let engine = engine.clone();
         async move { engine.coordinator().drain_and_stop().await }
     });
-    while pot.status().await.is_ok() {
+    while engine.coordinator().lifecycle_state() != LifecycleState::Draining {
         tokio::task::yield_now().await;
     }
     assert_eq!(pot.status().await.unwrap_err().code, "daemon_draining");
