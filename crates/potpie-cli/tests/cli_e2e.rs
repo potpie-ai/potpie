@@ -154,6 +154,16 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(code, 0, "{found}");
     assert_eq!(found["match_status"], "possible_matches");
 
+    let view = ["graph", "read", "--view", "decisions.active_decisions"];
+    let scoped = ["--scope", "service:checkout-web", "--limit", "1"];
+    let (code, read) = run_cli(home, &[&view[..], &scoped].concat());
+    assert_eq!(code, 0, "{read}");
+    assert_eq!(read["items"].as_array().unwrap().len(), 1);
+    // The view needs a scope or a query, so this read never ran.
+    let (code, read) = run_cli(home, &view);
+    assert_eq!(code, 1, "{read}");
+    assert_eq!(read["status"], "missing_required_scope");
+
     let (code, health) = run_cli(home, &["graph", "quality"]);
     assert_eq!(code, 0, "{health}");
     assert_eq!(health["metrics"]["counts"]["claims"], 4);

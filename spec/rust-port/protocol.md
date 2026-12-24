@@ -68,7 +68,7 @@ A request that uses any of these is refused. It is never read as another value.
 
 The runtime, the daemon, the CLI and the draft wheel use the crate's envelope, selectors, confirmations, statuses, tickets and refusals. Two parts of the contract are still open:
 
-- **Payloads and results.** `catalog`, `data_plane_status`, `describe`, `graph_slice`, `inspect`, `neighborhood`, `quality`, `record`, `resolve`, `search`, `search_entities` and the seven `inbox_*` operations use their typed payload and result. For the other 24, `EngineRuntime` still reads and writes its own shapes, so the endpoint registers them as untyped ones. `TYPED` in `crates/potpie-runtime/src/protocol.rs` is the list. The endpoint publishes its own catalog fingerprint until every operation is on it. A released client therefore gets a control ticket and can only read the daemon's status and stop it.
+- **Payloads and results.** `catalog`, `data_plane_status`, `describe`, `graph_slice`, `inspect`, `neighborhood`, `quality`, `read`, `record`, `resolve`, `search`, `search_entities` and the seven `inbox_*` operations use their typed payload and result. For the other 23, `EngineRuntime` still reads and writes its own shapes, so the endpoint registers them as untyped ones. `TYPED` in `crates/potpie-runtime/src/protocol.rs` is the list. The endpoint publishes its own catalog fingerprint until every operation is on it. A released client therefore gets a control ticket and can only read the daemon's status and stop it.
 - **Host operations.** The local daemon answers `operation_unknown` to every `host.*` operation, as the reference does. Managed hosts serve them.
 
 `data_plane_status` answers as the reference does.
@@ -87,6 +87,14 @@ The runtime, the daemon, the CLI and the draft wheel use the crate's envelope, s
 - **Exact identifiers.** The reference answers `PR #12` with that pull request or with `no_exact_match`. The draft ranks it like other text.
 - **Hints and limits.** `follow_up_commands`, `details`, `best_relevance`, `search_profile` and the 32 KB cap on the answer are missing.
 - **Code.** The `code` family is empty and says `match_mode: disabled`, as in a reference host without a code index.
+
+`read` answers as the reference does (VW-1 to VW-6). It finds and ranks its items as `resolve` does, so the parts above are also open in a view. These are the ones that a reader of a view sees most:
+
+- **Rules for a scope.** The reference finds the shared rules and the rules for a file with `--scope repo:...`. The draft finds only the rules that name the repository or the service itself.
+- **Activities.** The reference shows an activity once, with its own time. The draft shows each of its claims, by the time of the claim.
+- **A bug and its fix.** With `--scope service:...`, the reference goes from the service to the bug and then to its fix. The draft stops at the bug.
+- **Other parts of a scope.** The draft does not narrow by a path, a project, a language, a framework or an audience. It says so in `warnings`.
+- **A threshold for passages.** The draft's index only orders passages, so a threshold gives a partial read.
 
 `searched_families` leaves out a name that is no family. The reference lists it there and in `unsupported_includes`.
 

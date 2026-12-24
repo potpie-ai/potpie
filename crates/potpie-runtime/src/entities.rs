@@ -396,7 +396,7 @@ fn source_family(claim: &ClaimRow) -> Option<String> {
 }
 
 /// An entity's type by its key, or else the types it is stored with.
-fn display_labels(key: &str, stored: Option<&Vec<EntityLabel>>) -> Vec<&'static str> {
+pub(crate) fn display_labels(key: &str, stored: Option<&Vec<EntityLabel>>) -> Vec<&'static str> {
     if let Some(label) = entity_key_prefix(key).and_then(EntityLabel::from_prefix) {
         return vec![label.spec().name];
     }

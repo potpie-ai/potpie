@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+use crate::include::Include;
 use crate::ontology::ONTOLOGY_VERSION;
 
 type JsonMap = Map<String, Value>;
@@ -45,14 +46,37 @@ struct Subgraph {
 }
 
 /// One view of a subgraph.
-struct View {
+#[derive(Deserialize)]
+pub struct View {
     /// `<subgraph>.<view>`.
-    name: String,
-    subgraph: String,
+    pub name: String,
+    pub subgraph: String,
     view: String,
     /// The context family that `search` and `resolve` read it by.
+    #[serde(rename = "v1_include")]
     include: String,
+    pub backed: bool,
+    pub result_shape: String,
+    pub inline_relations: Vec<String>,
+    /// In the order of their names.
+    pub supported_filters: Vec<String>,
+    pub required_scope: Vec<String>,
+    pub required_any_scope: Vec<String>,
+    #[serde(skip)]
     contract: JsonMap,
+}
+
+impl View {
+    fn new(contract: JsonMap) -> Self {
+        let mut view: Self = serde_json::from_value(Value::Object(contract.clone()))
+            .expect("workbench.json is part of the build, and a test reads it");
+        view.supported_filters.sort_unstable();
+        Self { contract, ..view }
+    }
+
+    pub fn family(&self) -> Include {
+        Include::from_name(&self.include).expect("a test compares the families with the views")
+    }
 }
 
 /// What `catalog` lists.
@@ -173,13 +197,7 @@ impl Workbench {
             views: document
                 .views
                 .into_iter()
-                .map(|view| View {
-                    name: text(&view.contract, "name"),
-                    subgraph: text(&view.contract, "subgraph"),
-                    view: text(&view.contract, "view"),
-                    include: text(&view.contract, "v1_include"),
-                    contract: view.contract,
-                })
+                .map(|view| View::new(view.contract))
                 .collect(),
             subgraphs: document.subgraphs,
             entity_types: unlisted(document.entity_types),
@@ -311,6 +329,69 @@ impl Catalog {
     }
 }
 
+/// The view to read, by any of its exact spellings (VW-1).
+///
+/// `view` is a name in the subgraph, or `<subgraph>.<view>`.
+pub fn view(subgraph: &str, view: &str) -> Result<&'static View, UnknownView> {
+    let workbench = &*WORKBENCH;
+    let (mut group, mut name) = (subgraph.trim(), view.trim());
+    if let Some((named_group, rest)) = name.split_once('.') {
+        if !group.is_empty() && !group.eq_ignore_ascii_case(named_group.trim()) {
+            return Err(UnknownView {
+                message: format!(
+                    "--view '{name}' names subgraph '{named_group}' but --subgraph is \
+                     '{group}'; pass one or make them agree"
+                ),
+                did_you_mean: None,
+                next_action: Some(format!(
+                    "potpie graph read --subgraph {named_group} --view {rest}"
+                )),
+            });
+        }
+        (group, name) = (named_group.trim(), rest.trim());
+    }
+    let views = &workbench.views;
+    if let Some(known) = views
+        .iter()
+        .find(|one| one.subgraph.eq_ignore_ascii_case(group))
+    {
+        group = &known.subgraph;
+    }
+    if let Some(view) = views
+        .iter()
+        .find(|one| one.subgraph == group && one.view.eq_ignore_ascii_case(name))
+    {
+        return Ok(view);
+    }
+    let is_spelling = |guess: &Guess| {
+        let View {
+            name: full,
+            subgraph,
+            view,
+            include,
+            ..
+        } = guess.view;
+        [group, name].into_iter().all(|token| {
+            token.is_empty()
+                || [full, subgraph, view, include]
+                    .into_iter()
+                    .any(|one| one.eq_ignore_ascii_case(token))
+        })
+    };
+    if let Some(guess) = workbench
+        .guess(group, name)
+        .filter(|guess| !name.is_empty() && is_spelling(guess))
+    {
+        return Ok(guess.view);
+    }
+    let known = sorted_list(views.iter().map(|one| one.name.as_str()));
+    Err(UnknownView::new(
+        format!("unknown graph view '{group}.{name}'. Known views: {known}."),
+        workbench.guess(subgraph.trim(), view.trim()),
+        Guess::read_command,
+    ))
+}
+
 /// The contract of a subgraph, or of one of its views.
 ///
 /// `view` is a name in the subgraph, or `<subgraph>.<view>`.
@@ -427,7 +508,6 @@ pub fn describe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::include::Include;
     use crate::ontology::{EdgeType, EntityLabel};
 
     /// WB-1: the contract and the tables that writes are checked against.
@@ -474,6 +554,24 @@ mod tests {
             .collect();
         views.sort_unstable();
         assert_eq!(views, Include::ALL.map(|one| (one.as_str(), one.view())));
+    }
+
+    /// VW-1.
+    #[test]
+    fn a_view_answers_to_its_exact_spellings_only() {
+        let name = |subgraph, one| view(subgraph, one).map(|found| found.name.as_str());
+        let documents = Ok("knowledge.document_context");
+        assert_eq!(name(" Knowledge", "DOCUMENT_context"), documents);
+        assert_eq!(name("", "knowledge.document_context"), documents);
+        assert_eq!(name("knowledge", "docs"), documents);
+        assert_eq!(name("", "x.y").unwrap_err().next_action, None);
+
+        // `timeline` is a family, but its view is in another subgraph.
+        let elsewhere = name("knowledge", "timeline").unwrap_err();
+        let command = "potpie graph read --subgraph recent_changes --view timeline";
+        assert_eq!(elsewhere.next_action.as_deref(), Some(command));
+        let conflict = name("features", "recent_changes.timeline").unwrap_err();
+        assert_eq!(conflict.next_action.as_deref(), Some(command));
     }
 
     /// WB-2.

@@ -172,3 +172,16 @@ A claim can carry the settings or the payload that someone pasted into a record.
 - **RED-3 (Untouched Prose):** Any other text is unchanged, so documentation about tokens stays readable. The stored claim never changes. JSON that fills a whole text is written again without spaces if it held a credential.
 
 The rules match the reference on 60,000 random texts.
+
+## 15. Reading a View (`potpie_runtime::view`)
+
+`read` answers from one named view, which reads one family. `GraphService.read` is the reference. The contract of a view says which filters it takes and which it needs.
+
+- **VW-1 (Exact Selector):** A view answers to its own name in any case, to `<subgraph>.<view>`, and to the name of its family if every name in the request fits that one view. A qualified name that disagrees with the subgraph is refused. Any other name is refused as in WB-2.
+- **VW-2 (Bounds):** A limit below one, a threshold outside 0 to 1, a start after the end, and an unknown detail or relation level are refused.
+- **VW-3 (No Ignored Filter):** A read runs only if the view takes every filter in the request and has the scope that it needs. Otherwise the answer has `ok: false` and the status `unsupported_filter` or `missing_required_scope`, and names what the view takes. It is never an empty page, which would look like a miss.
+- **VW-4 (Partial Read):** Two filters are the exception, if the request also has a query or a scope: a similarity threshold that the view cannot measure, and a time window on earlier bugs. The answer then has the status `partial` and no items. What the read finds without the filter is in `fallback_context`, with a label that says so.
+- **VW-5 (Entities First):** A view with inline relations returns entities, best first. Each has the relations that the read found, and a claim shows under both its ends. The page holds at most `limit` entities.
+- **VW-6 (Bounded Walk):** `infra_topology` walks from its anchors along claims in the asked direction, two steps by default and at most four. It leaves out claims of another environment before it takes a step, so no path runs through one.
+
+Random comparison with the reference covers the selectors, the refusals, the partial reads and the walk. Two differences are deliberate. A claim whose source changed is marked in every view, where the reference loses the mark in `raw_graph` and `infra_topology`. A refusal lists the filters that a view takes next to every filter that it does not. `protocol.md` lists what waits for checkpoint 5.

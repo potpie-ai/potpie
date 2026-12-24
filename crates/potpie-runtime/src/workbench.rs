@@ -45,7 +45,7 @@ pub(crate) fn describe(request: &DescribeRequest) -> Result<DescribeResult, Boun
         .map_err(refusal)
 }
 
-fn refusal(unknown: UnknownView) -> BoundaryError {
+pub(crate) fn refusal(unknown: UnknownView) -> BoundaryError {
     let detail = unknown
         .did_you_mean
         .map(|view| json!({ "did_you_mean": view }));

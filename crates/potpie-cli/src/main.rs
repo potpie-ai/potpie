@@ -314,14 +314,38 @@ enum GraphCmd {
         examples: bool,
     },
     Read {
+        /// A subgraph, such as `debugging`.
+        #[arg(long, default_value = "")]
+        subgraph: String,
+        /// A view of the subgraph, such as `prior_occurrences`.
         #[arg(long)]
-        subgraph: Option<String>,
-        #[arg(long, default_value = "all")]
         view: String,
         #[arg(long)]
-        environment: Option<String>,
+        query: Option<String>,
+        /// The least similarity to the query, from 0 to 1.
         #[arg(long)]
-        limit: Option<u64>,
+        query_threshold: Option<f64>,
+        /// `key:value[,key:value]`, such as `service:web`.
+        #[arg(long)]
+        scope: Option<String>,
+        /// Only claims that start at or after this ISO time.
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(long)]
+        environment: Option<String>,
+        /// Only claims that cite this source. Repeat it for more.
+        #[arg(long = "source-ref")]
+        source_refs: Vec<String>,
+        /// How many claims away from the scope to look.
+        #[arg(long)]
+        depth: Option<i64>,
+        /// `out`, `in` or `both`.
+        #[arg(long)]
+        direction: Option<String>,
+        #[arg(long, default_value_t = 12)]
+        limit: i64,
     },
     /// Find the key of an entity before a write.
     SearchEntities {
@@ -745,7 +769,15 @@ async fn run_graph(
         GraphCmd::Read {
             subgraph,
             view,
+            query,
+            query_threshold,
+            scope,
+            since,
+            until,
             environment,
+            source_refs,
+            depth,
+            direction,
             limit,
         } => {
             client
@@ -755,7 +787,15 @@ async fn run_graph(
                     serde_json::json!({
                         "subgraph": subgraph,
                         "view": view,
+                        "query": query,
+                        "query_threshold": query_threshold,
+                        "scope": parse_scope(scope.as_deref())?,
+                        "since": since,
+                        "until": until,
                         "environment": environment,
+                        "source_refs": source_refs,
+                        "depth": depth,
+                        "direction": direction,
                         "limit": limit,
                     }),
                 )

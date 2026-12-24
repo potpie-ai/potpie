@@ -4,7 +4,7 @@
 //! in `spec/rust-port/core-invariants.md`. The answer has the shape that
 //! `ReadOrchestrator` gives it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use potpie_core::claims::{ClaimRow, UtcMicros};
 use potpie_core::include::{confidence, coverage, Include, Intent, Reads};
@@ -14,7 +14,7 @@ use potpie_core::ranking::{
     DEFAULT_HALF_LIFE_SECS,
 };
 use potpie_core::redaction::redact;
-use potpie_protocol::requests::{ResolveRequest, SearchRequest};
+use potpie_protocol::requests::{ReadRequest, ResolveRequest, SearchRequest};
 use potpie_protocol::results::{AgentEnvelope, CoverageReport, EvidenceItem, UnsupportedInclude};
 use potpie_protocol::{BoundaryError, JsonMap, Timestamp};
 use potpie_store_api::{ClaimQueryFilter, PotId, ResourceHit};
@@ -25,6 +25,11 @@ use crate::service::now_utc_micros;
 const KNOWLEDGE_SUBGRAPH: &str = "knowledge";
 /// How slowly the score of a passage falls with its place among the hits.
 const RANK_DECAY: f64 = 10.0;
+/// How far a walk through the infrastructure goes (VW-6).
+const DEFAULT_STEPS: i64 = 2;
+const MAX_STEPS: i64 = 4;
+/// How many passages compete for a page that takes only one document.
+const DOCUMENT_POOL: usize = 1_000;
 
 /// One question about a pot.
 pub(crate) struct Question {
@@ -32,8 +37,12 @@ pub(crate) struct Question {
     pub query: String,
     families: Vec<Include>,
     unknown: Vec<String>,
-    /// Only claims about one of these entities, unless there are none.
-    anchors: Vec<String>,
+    scope: JsonMap,
+    walk: Walk,
+    /// Only claims that cite one of these, unless there are none.
+    source_refs: Vec<String>,
+    /// Only claims at least this close to the query, by the embedder's measure.
+    pub min_similarity: Option<f64>,
     as_of: Option<Timestamp>,
     since: Option<UtcMicros>,
     until: Option<UtcMicros>,
@@ -41,6 +50,26 @@ pub(crate) struct Question {
     include_invalidated: bool,
     freshness: FreshnessPreference,
     metadata: JsonMap,
+}
+
+/// How `infra_topology` moves from its anchors.
+struct Walk {
+    steps: i64,
+    outward: bool,
+    inward: bool,
+}
+
+impl Walk {
+    fn new(depth: Option<i64>, direction: Option<&str>) -> Self {
+        let direction = direction.unwrap_or("both").to_lowercase();
+        Self {
+            steps: depth
+                .filter(|&steps| steps > 0)
+                .map_or(DEFAULT_STEPS, |steps| steps.min(MAX_STEPS)),
+            outward: matches!(direction.as_str(), "out" | "both"),
+            inward: matches!(direction.as_str(), "in" | "both"),
+        }
+    }
 }
 
 impl Question {
@@ -60,7 +89,10 @@ impl Question {
             query: request.query,
             families,
             unknown,
-            anchors: anchors(&request.scope),
+            scope: request.scope,
+            walk: Walk::new(None, None),
+            source_refs: Vec::new(),
+            min_similarity: None,
             as_of: None,
             since: None,
             until: None,
@@ -84,23 +116,58 @@ impl Question {
             query: request.task.unwrap_or_default(),
             families,
             unknown,
-            anchors: anchors(&request.scope),
+            scope: request.scope,
+            walk: Walk::new(None, None),
+            source_refs: Vec::new(),
+            min_similarity: None,
             as_of: request.as_of,
             since: request.since.map(micros),
             until: request.until.map(micros),
             max_items: request.max_items.max(0) as usize,
             include_invalidated: request.include_invalidated,
-            freshness: match request.freshness_preference.as_str() {
-                "fresh" => FreshnessPreference::Fresh,
-                "historical" => FreshnessPreference::Historical,
-                _ => FreshnessPreference::Balanced,
-            },
+            freshness: freshness(&request.freshness_preference),
             metadata,
         }
     }
 
-    pub fn reads_documents(&self) -> bool {
-        self.families.contains(&Include::Resources) && !self.query.trim().is_empty()
+    /// Asks one family, for a `read` that its view accepts.
+    pub fn view(family: Include, request: &ReadRequest) -> Self {
+        let micros = |time: Timestamp| UtcMicros(time.utc_micros());
+        let mut scope = request.scope.clone();
+        if let Some(environment) = &request.environment {
+            scope.insert("environment".to_owned(), json!(environment));
+        }
+        Self {
+            intent: Intent::from_name(None),
+            query: request.query.clone().unwrap_or_default(),
+            families: vec![family],
+            unknown: Vec::new(),
+            scope,
+            walk: Walk::new(request.depth, request.direction.as_deref()),
+            source_refs: request.source_refs.clone(),
+            min_similarity: request.query_threshold,
+            as_of: request.as_of,
+            since: request.since.map(micros),
+            until: request.until.map(micros),
+            max_items: request.limit.max(0) as usize,
+            include_invalidated: request.include_invalidated,
+            freshness: freshness(&request.freshness_preference),
+            metadata: JsonMap::new(),
+        }
+    }
+
+    /// How many passages to look for, or nothing if no family reads them.
+    pub fn passages(&self) -> Option<usize> {
+        let reads = self.families.contains(&Include::Resources) && !self.query.trim().is_empty();
+        reads.then(|| match self.document() {
+            Some(_) => DOCUMENT_POOL.max(self.max_items),
+            None => self.max_items,
+        })
+    }
+
+    /// The one document whose passages to read.
+    pub fn document(&self) -> Option<&str> {
+        names(&self.scope, "doc").next()
     }
 
     /// Selects every claim that one of the families reads, or nothing.
@@ -130,9 +197,36 @@ impl Question {
         })
     }
 
-    fn reads_claim(&self, family: Include, claim: &ClaimRow) -> bool {
-        let reads = match family.reads() {
-            Reads::AllClaims => return true,
+    /// The claims that `family` answers with, and how well each fits the
+    /// scope.
+    fn select<'a>(&self, family: Include, claims: &'a [ClaimRow]) -> Vec<(&'a ClaimRow, Fit)> {
+        let read = claims.iter().filter(|claim| self.reads(family, claim));
+        let anchors = anchors(&self.scope, family);
+        if family == Include::RawGraph {
+            return read.map(|claim| (claim, Some(0.5))).collect();
+        }
+        if anchors.is_empty() {
+            return read.map(|claim| (claim, None)).collect();
+        }
+        let touches = |claim: &ClaimRow| {
+            anchors.contains(&claim.subject_key) || anchors.contains(&claim.object_key)
+        };
+        if family == Include::InfraTopology {
+            let reached = self.walk(&anchors, read.collect());
+            let fit = |claim| if touches(claim) { 1.0 } else { 0.5 };
+            return reached
+                .into_iter()
+                .map(|claim| (claim, Some(fit(claim))))
+                .collect();
+        }
+        read.filter(|claim| touches(claim))
+            .map(|claim| (claim, Some(1.0)))
+            .collect()
+    }
+
+    fn reads(&self, family: Include, claim: &ClaimRow) -> bool {
+        let of_family = match family.reads() {
+            Reads::AllClaims => true,
             Reads::Claims(predicates) => predicates.contains(&claim.predicate.as_str()),
             Reads::Documents | Reads::Code => false,
         };
@@ -146,14 +240,66 @@ impl Question {
                 && self
                     .until
                     .is_none_or(|until| start.is_some_and(|at| at <= until)));
-        let anchored = self.anchors.is_empty()
-            || self
-                .anchors
-                .iter()
-                .any(|key| *key == claim.subject_key || *key == claim.object_key);
-        reads && in_window && anchored && (!about_documents || family == Include::Docs)
+        let cited = self.source_refs.is_empty()
+            || self.source_refs.iter().any(|one| {
+                claim.source_refs.contains(one) || claim.source_ref.as_ref() == Some(one)
+            });
+        of_family
+            && in_window
+            && cited
+            && self.in_environment(family, claim)
+            && (!about_documents || matches!(family, Include::Docs | Include::RawGraph))
+    }
+
+    /// Topology belongs to an environment. A rule without one holds in all.
+    fn in_environment(&self, family: Include, claim: &ClaimRow) -> bool {
+        let Some(wanted) = names(&self.scope, "environment").next() else {
+            return true;
+        };
+        let environment = claim.environment.as_deref().map(str::trim);
+        let same = |name: &str| name.to_lowercase() == wanted.to_lowercase();
+        match (family, environment.filter(|name| !name.is_empty())) {
+            (Include::InfraTopology | Include::CodingPreferences, Some(name)) => same(name),
+            (Include::InfraTopology, None) => {
+                flag(self.scope.get("include_unqualified_environment"))
+            }
+            _ => true,
+        }
+    }
+
+    /// The claims on every path of at most `steps` claims from an anchor
+    /// (VW-6).
+    fn walk<'a>(&self, anchors: &[String], claims: Vec<&'a ClaimRow>) -> Vec<&'a ClaimRow> {
+        let mut leaving: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (at, claim) in claims.iter().enumerate() {
+            if self.walk.outward {
+                leaving.entry(&claim.subject_key).or_default().push(at);
+            }
+            if self.walk.inward {
+                leaving.entry(&claim.object_key).or_default().push(at);
+            }
+        }
+        let mut visited: HashSet<&str> = anchors.iter().map(String::as_str).collect();
+        let mut frontier: Vec<&str> = visited.iter().copied().collect();
+        let mut reached = BTreeSet::new();
+        for _ in 0..self.walk.steps {
+            let mut next = Vec::new();
+            for &at in frontier.iter().filter_map(|key| leaving.get(key)).flatten() {
+                reached.insert(at);
+                for key in [claims[at].subject_key.as_str(), &claims[at].object_key] {
+                    if visited.insert(key) {
+                        next.push(key);
+                    }
+                }
+            }
+            frontier = next;
+        }
+        reached.into_iter().map(|at| claims[at]).collect()
     }
 }
+
+/// How well a claim fits the scope, if there is one.
+type Fit = Option<f64>;
 
 /// One evidence item before it competes with those of other families.
 struct Found {
@@ -189,21 +335,9 @@ pub(crate) fn answer(
     for &family in &question.families {
         let (found, pool, unit) = match family.reads() {
             Reads::Claims(_) | Reads::AllClaims => {
-                let read: Vec<_> = claims
-                    .iter()
-                    .filter(|claim| question.reads_claim(family, claim))
-                    .collect();
-                let scope = match family {
-                    Include::RawGraph => Some(0.5),
-                    _ if question.anchors.is_empty() => None,
-                    _ => Some(1.0),
-                };
+                let read = question.select(family, claims);
                 let pool = read.len();
-                (
-                    rank_claims(read, scope, &similarity, &context),
-                    pool,
-                    "claims",
-                )
+                (rank_claims(read, &similarity, &context), pool, "claims")
             }
             Reads::Documents => (
                 rank_passages(passages, &context),
@@ -321,12 +455,11 @@ pub(crate) fn answer(
 }
 
 fn rank_claims(
-    claims: Vec<&ClaimRow>,
-    scope_overlap: Option<f64>,
+    claims: Vec<(&ClaimRow, Fit)>,
     similarity: &impl Fn(&ClaimRow) -> Option<f64>,
     context: &TaskContext,
 ) -> Vec<Found> {
-    let candidates = claims.into_iter().map(|claim| Candidate {
+    let candidates = claims.into_iter().map(|(claim, scope_overlap)| Candidate {
         candidate_key: claim.claim_key.clone(),
         payload: claim,
         strength: Some(claim.evidence_strength),
@@ -340,7 +473,7 @@ fn rank_claims(
     });
     let mut ranked = rank_candidates(candidates.collect(), context, DEFAULT_HALF_LIFE_SECS);
     // A claim that ended and began again is one claim: the better of the two.
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     ranked.retain(|one| seen.insert(one.candidate.candidate_key.clone()));
     ranked
         .into_iter()
@@ -441,7 +574,7 @@ fn passage_payload(hit: &ResourceHit) -> JsonMap {
     ])
 }
 
-fn fields<const N: usize>(fields: [(&str, Value); N]) -> JsonMap {
+pub(crate) fn fields<const N: usize>(fields: [(&str, Value); N]) -> JsonMap {
     fields
         .map(|(name, value)| (name.to_owned(), value))
         .into_iter()
@@ -468,29 +601,83 @@ const fn status_name(status: CoverageStatus) -> &'static str {
     }
 }
 
-/// The entities that a scope names, as keys.
-fn anchors(scope: &JsonMap) -> Vec<String> {
-    const KINDS: [&str; 5] = ["service", "repo", "environment", "datastore", "cluster"];
-    let mut keys = Vec::new();
-    for kind in KINDS {
-        let many = scope.get(&format!("{kind}s"));
-        let values = match many.or_else(|| scope.get(kind)) {
-            Some(Value::Array(values)) => &values[..],
-            Some(value) => std::slice::from_ref(value),
-            None => &[],
-        };
-        for value in values.iter().filter_map(Value::as_str).map(str::trim) {
-            if value.contains(':') {
-                keys.push(value.to_owned());
-            } else if !value.is_empty() {
-                keys.push(format!("{kind}:{}", value.to_lowercase()));
+fn freshness(name: &str) -> FreshnessPreference {
+    match name {
+        "fresh" => FreshnessPreference::Fresh,
+        "historical" => FreshnessPreference::Historical,
+        _ => FreshnessPreference::Balanced,
+    }
+}
+
+/// The kinds of entity in a scope that choose what `family` reads about.
+fn anchor_kinds(family: Include) -> &'static [&'static str] {
+    match family {
+        Include::Decisions => &["service", "repo", "environment", "datastore", "cluster"],
+        Include::InfraTopology | Include::PriorBugs => &["service"],
+        Include::Code | Include::RawGraph | Include::Resources => &[],
+        _ => &["service", "repo"],
+    }
+}
+
+/// Whether a scope can name an entity of any kind for `family`.
+fn takes_any_anchor(family: Include) -> bool {
+    use Include::*;
+    matches!(family, Decisions | Docs | Features | InfraTopology | Owners)
+}
+
+/// Whether `family` looks at this key of a scope.
+pub(crate) fn applies(family: Include, key: &str) -> bool {
+    let kind = |kind: &&str| key == *kind || key.strip_suffix('s') == Some(kind);
+    anchor_kinds(family).iter().any(kind)
+        || match key {
+            "anchor_entity_key" => takes_any_anchor(family),
+            "environment" => {
+                matches!(family, Include::CodingPreferences | Include::InfraTopology)
             }
+            "include_unqualified_environment" => family == Include::InfraTopology,
+            "doc" => family == Include::Resources,
+            _ => false,
+        }
+}
+
+/// The entities that a scope names, as keys.
+fn anchors(scope: &JsonMap, family: Include) -> Vec<String> {
+    let mut keys = Vec::new();
+    for kind in anchor_kinds(family) {
+        for name in names(scope, kind) {
+            keys.push(match name.contains(':') {
+                true => name.to_owned(),
+                false => format!("{kind}:{}", name.to_lowercase()),
+            });
         }
     }
-    if keys.is_empty() {
-        let anchor = scope.get("anchor_entity_key").and_then(Value::as_str);
-        let anchor = anchor.map(str::trim).filter(|key| !key.is_empty());
-        keys.extend(anchor.map(str::to_owned));
+    if keys.is_empty() && takes_any_anchor(family) {
+        keys.extend(names(scope, "anchor_entity_key").next().map(str::to_owned));
     }
     keys
+}
+
+/// The names in a scope under `kind`, or under its plural.
+fn names<'a>(scope: &'a JsonMap, kind: &str) -> impl Iterator<Item = &'a str> {
+    let many = scope.get(&format!("{kind}s"));
+    let values = match many.or_else(|| scope.get(kind)) {
+        Some(Value::Array(values)) => &values[..],
+        Some(value) => std::slice::from_ref(value),
+        None => &[],
+    };
+    let names = values.iter().filter_map(Value::as_str).map(str::trim);
+    names.filter(|name| !name.is_empty())
+}
+
+fn flag(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(set)) => *set,
+        Some(Value::String(text)) => {
+            matches!(
+                text.trim().to_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        }
+        _ => false,
+    }
 }

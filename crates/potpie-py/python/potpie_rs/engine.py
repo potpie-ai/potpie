@@ -182,6 +182,12 @@ class ContextEngine:
             },
         )
 
+    def read(
+        self, view: str, *, subgraph: str = "", **filters: Any
+    ) -> Outcome[dict[str, Any]]:
+        """Read a view. ``filters`` are the request's other fields."""
+        return self.call("read", {"subgraph": subgraph, "view": view, **filters})
+
     def search_entities(self, query: str, **filters: Any) -> Outcome[dict[str, Any]]:
         """Find the key of an entity. ``filters`` are the request's other fields."""
         return self.call("search_entities", {"query": query, **filters})

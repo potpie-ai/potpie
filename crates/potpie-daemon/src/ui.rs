@@ -25,11 +25,14 @@ use potpie_core::identity::entity_key_prefix;
 use potpie_core::inspection::{Overview, Walk};
 use potpie_core::journal::RestoreMode;
 use potpie_core::ontology::EntityLabel;
-use potpie_protocol::requests::{CatalogRequest, DataPlaneStatusRequest, SearchEntitiesRequest};
+use potpie_protocol::requests::{
+    CatalogRequest, DataPlaneStatusRequest, ReadRequest, SearchEntitiesRequest,
+};
 use potpie_protocol::{BoundaryError, Operation, OperationResult, Payload};
 use potpie_runtime::config::{LocalPotCatalog, LocalStateError};
 use potpie_runtime::endpoint::{constant_time_eq, OperationEndpoint};
 use potpie_runtime::service::now_utc_micros;
+use potpie_runtime::view::document;
 use potpie_store_api::{
     ClaimQuery, Embedder, GraphAnalytics, GraphInspection, GraphJournal, GraphMutationDoor,
     GraphSnapshot, PlanStore, PotId, VectorIndex,
@@ -731,8 +734,13 @@ where
 struct UiReadQuery {
     subgraph: String,
     view: String,
+    query: Option<String>,
+    /// `key:value[,key:value]`.
+    scope: Option<String>,
     environment: Option<String>,
-    limit: Option<u64>,
+    depth: Option<i64>,
+    direction: Option<String>,
+    limit: Option<i64>,
     pot: Option<String>,
 }
 
@@ -756,18 +764,32 @@ where
         Ok(id) => id,
         Err(r) => return r,
     };
-    let payload = serde_json::json!({
-        "subgraph": q.subgraph,
-        "view": q.view,
-        "environment": q.environment,
-        "limit": q.limit.unwrap_or(12),
-    });
+    let scope = q.scope.as_deref().unwrap_or_default().split(',');
+    let scope = scope
+        .filter_map(|pair| pair.split_once(':'))
+        .map(|(key, value)| (key.trim(), value.trim()))
+        .filter(|(key, value)| !key.is_empty() && !value.is_empty())
+        .map(|(key, value)| (key.to_owned(), value.into()));
+    let request = ReadRequest {
+        subgraph: q.subgraph,
+        view: q.view,
+        query: q.query,
+        scope: scope.collect(),
+        environment: q.environment,
+        depth: q.depth,
+        direction: q.direction,
+        limit: q.limit.unwrap_or(12).min(100),
+        detail: "full".to_owned(),
+        relations: "full".to_owned(),
+        ..Default::default()
+    };
     match state
         .endpoint
         .runtime()
-        .dispatch(&pot_id, Operation::Read, &payload, "ui")
+        .execute(&pot_id, Payload::Read(request), "ui")
     {
-        Ok(val) => Json(val).into_response(),
+        Ok(OperationResult::Read(result)) => Json(document(&result)).into_response(),
+        Ok(_) => unreachable!("a read answers with its own result"),
         Err(e) => proto_to_ui_error(e),
     }
 }

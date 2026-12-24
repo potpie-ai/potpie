@@ -26,4 +26,5 @@ mod read;
 mod record;
 mod selection;
 pub mod service;
+pub mod view;
 mod workbench;

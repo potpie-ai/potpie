@@ -20,8 +20,10 @@ use potpie_core::ontology::{
 use potpie_core::search::word_similarity;
 use potpie_core::snapshot::{normalize_snapshot_v2, validate_snapshot_merge};
 use potpie_embed_onnx::{ConfigurableEmbedder, EmbedderMode};
-use potpie_protocol::requests::{NeighborhoodRequest, SearchEntitiesRequest};
-use potpie_protocol::results::{AgentEnvelope, DataPlaneStatus, GraphEntitySearchResult};
+use potpie_protocol::requests::{NeighborhoodRequest, ReadRequest, SearchEntitiesRequest};
+use potpie_protocol::results::{
+    AgentEnvelope, DataPlaneStatus, GraphEntitySearchResult, GraphReadResult,
+};
 use potpie_protocol::{
     BoundaryError, Call, ErrorCategory, JsonMap, Operation, OperationResult, Payload,
     ResponseValue, RetryPosture,
@@ -39,7 +41,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::ConfigStore;
 use crate::read::Question;
-use crate::{entities, inbox, inspection, quality, read, record, workbench};
+use crate::{entities, inbox, inspection, quality, read, record, view, workbench};
 
 /// The least similarity of a claim that contains the query word for word.
 const QUOTED_SIMILARITY: f64 = 0.85;
@@ -402,6 +404,7 @@ where
             Payload::Resolve(request) => self
                 .read(pot_id, Question::resolve(request))
                 .map(OperationResult::Resolve),
+            Payload::Read(request) => self.read_view(pot_id, request).map(OperationResult::Read),
             Payload::Record(request) => {
                 let prepared = record::prepare(pot_id, &request)?;
                 let written = self.write(pot_id, &prepared.request, None, "record", actor_id);
@@ -456,7 +459,6 @@ where
             Operation::Commit => self.op_commit(pot_id, payload),
             Operation::CommitStatus => self.op_commit_status(pot_id, payload),
             Operation::History => self.op_history(pot_id, payload),
-            Operation::Read => self.op_read(pot_id, payload),
             Operation::ExportSnapshot => self.op_export_snapshot(pot_id),
             Operation::ImportSnapshot => self.op_import_snapshot(pot_id, payload),
             Operation::ResetContext => self.op_reset_context(pot_id, payload),
@@ -977,18 +979,27 @@ where
     /// Answers a `search` or a `resolve`. It reads the claims and embeds the
     /// query once for all families.
     fn read(&self, pot_id: &PotId, question: Question) -> Result<AgentEnvelope, BoundaryError> {
-        let claims = match question.claims(pot_id) {
+        let mut claims = match question.claims(pot_id) {
             Some(filter) => self.graph.find_claims(&filter).map_err(store_to_proto)?,
             None => Vec::new(),
         };
         let query = question.query.trim();
         let similar = self.similar_claims(pot_id, query, &claims, MAX_SIMILAR_CLAIMS)?;
-        let passages = match &self.resources {
-            Some(resources) if question.reads_documents() => resources
-                .search_resources(pot_id, query, self.embedder_dyn(), question.max_items)
+        if let Some(least) = question.min_similarity {
+            claims.retain(|claim| {
+                let measured = similar.get(&claim_vector_id(claim));
+                measured.is_some_and(|&measured| measured >= least)
+            });
+        }
+        let mut passages = match (&self.resources, question.passages()) {
+            (Some(resources), Some(limit)) => resources
+                .search_resources(pot_id, query, self.embedder_dyn(), limit)
                 .map_err(store_to_proto)?,
             _ => Vec::new(),
         };
+        if let Some(document) = question.document() {
+            passages.retain(|hit| hit.doc_slug == document);
+        }
         let words = query.to_lowercase();
         let similarity = |claim: &ClaimRow| {
             let measured = similar.get(&claim_vector_id(claim)).copied();
@@ -1002,6 +1013,28 @@ where
         Ok(read::answer(
             pot_id, question, &claims, similarity, &passages,
         ))
+    }
+
+    fn read_view(
+        &self,
+        pot_id: &PotId,
+        request: ReadRequest,
+    ) -> Result<GraphReadResult, BoundaryError> {
+        let reading = match view::plan(request, self.match_mode())? {
+            view::Plan::Read(reading) => reading,
+            view::Plan::Refused(refused) => {
+                let claims = self.graph.claim_count(pot_id).map_err(store_to_proto)?;
+                return Ok(GraphReadResult {
+                    match_mode: self.match_mode().to_owned(),
+                    subgraph_versions: BTreeMap::from([("_global".to_owned(), claims as i64)]),
+                    ..refused
+                });
+            }
+        };
+        let question = Question::view(reading.family(), &reading.request);
+        let found = self.read(pot_id, question)?;
+        let status = self.data_plane_status(pot_id)?;
+        reading.answer(&*self.graph, pot_id, found, status)
     }
 
     fn search_entities(
@@ -1080,47 +1113,6 @@ where
             .into_iter()
             .map(|(id, score)| (id, f64::from(score).clamp(0.0, 1.0)))
             .collect())
-    }
-
-    fn op_read(
-        &self,
-        pot_id: &PotId,
-        payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let subgraph = payload
-            .get("subgraph")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
-        let environment = payload
-            .get("environment")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
-        let include_invalidated = payload
-            .get("include_invalidated")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        let limit = payload
-            .get("limit")
-            .and_then(serde_json::Value::as_u64)
-            .map(|n| n as usize);
-
-        let filter = ClaimQueryFilter {
-            pot_id: pot_id.as_str().to_string(),
-            subgraph: subgraph.clone(),
-            environment,
-            include_invalidated,
-            include_retired: false,
-            limit,
-            ..Default::default()
-        };
-        let slice = self.graph.slice(&filter).map_err(store_to_proto)?;
-        Ok(serde_json::json!({
-            "pot_id": pot_id.as_str(),
-            "subgraph": subgraph,
-            "view": payload.get("view").and_then(serde_json::Value::as_str).unwrap_or("all"),
-            "entities": slice.entities,
-            "claims": slice.claims,
-        }))
     }
 
     fn op_export_snapshot(&self, pot_id: &PotId) -> Result<serde_json::Value, BoundaryError> {
