@@ -111,7 +111,7 @@ impl Plans<'_> {
         let replaced = replaced.flat_map(|one| &one.superseded_record_ids);
         for id in replaced.chain(closed.map(|one| &one.record_id)) {
             match stored.get(id.as_str()) {
-                Some(claim) if claim.interval.end().is_some() => {}
+                Some(claim) if claim.interval.invalid_at.is_some() => {}
                 Some(claim) => drop(read.differing.insert(claim.claim_key.clone())),
                 None => drop(read.differing.insert(id.clone())),
             }

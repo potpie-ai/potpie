@@ -105,7 +105,7 @@ pub fn settle_batch<V: ClaimView>(
     let singletons = default_singleton_predicates();
     let mut write = Write::new(view);
     for invalidation in &mut batch.invalidations {
-        invalidation.closed = write.invalidate(invalidation)?;
+        invalidation.closed = write.invalidate(invalidation, Some(now))?;
         let closed = invalidation.closed.iter();
         invalidation.target_claim_record_ids = closed.map(|one| one.record_id.clone()).collect();
     }
@@ -184,7 +184,7 @@ impl Delta {
         }
         let mut claims_closed = 0;
         for invalidation in &batch.invalidations {
-            claims_closed += write.invalidate(invalidation)?.len();
+            claims_closed += write.invalidate(invalidation, None)?.len();
         }
         for mark in &batch.reviews {
             write.ask_for_review(mark)?;
@@ -482,8 +482,16 @@ impl<'a, V: ClaimView> Write<'a, V> {
         }
     }
 
-    /// Closes the open claims that `target` names.
-    fn invalidate(&mut self, target: &InvalidationOp) -> Result<Vec<ClosedClaim>, V::Error> {
+    /// Closes the open claims that `target` names. An end that is still ahead
+    /// moves forward, and one that has come stays (`CLM-9`).
+    ///
+    /// `now` is the time of a write that is being settled. A write that is
+    /// applied has none, and trusts `target.closed` instead.
+    fn invalidate(
+        &mut self,
+        target: &InvalidationOp,
+        now: Option<UtcMicros>,
+    ) -> Result<Vec<ClosedClaim>, V::Error> {
         let named = if !target.target_claim_record_ids.is_empty() {
             let mut named = Vec::new();
             for record_id in &target.target_claim_record_ids {
@@ -507,9 +515,17 @@ impl<'a, V: ClaimView> Write<'a, V> {
                 Some(change) => change.after.clone().unwrap_or(stored),
                 None => stored,
             };
-            if claim.interval.end().is_some() {
+            let is_over = claim.interval.invalid_at.is_some_and(|end| match now {
+                Some(now) => end <= now,
+                None => !target
+                    .closed
+                    .iter()
+                    .any(|one| one.record_id == claim.record_id),
+            });
+            if is_over {
                 continue;
             }
+            // This leaves a claim alone that ends at or before `valid_to`.
             let ended =
                 close_claim_at(&claim, target.valid_to, target.valid_to).map_err(lifecycle)?;
             if ended.interval != claim.interval {
@@ -525,14 +541,12 @@ impl<'a, V: ClaimView> Write<'a, V> {
         Ok(closed)
     }
 
-    /// Marks a claim that is still open (`DOC-5`).
+    /// Marks a claim (`DOC-5`). The caller chose it among those that are open at
+    /// this revision.
     fn ask_for_review(&mut self, mark: &ReviewMark) -> Result<(), V::Error> {
         let Some(mut claim) = self.claim(&mark.record_id)? else {
             return Ok(());
         };
-        if claim.interval.end().is_some() {
-            return Ok(());
-        }
         claim.properties.extend([
             ("evidence_review_required".to_owned(), json!(true)),
             ("evidence_review_reason".to_owned(), json!(mark.reason)),

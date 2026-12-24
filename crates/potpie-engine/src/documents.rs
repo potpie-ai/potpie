@@ -31,7 +31,7 @@ use potpie_store_api::{
 };
 use serde_json::{json, Value};
 
-use crate::engine::{scope_restricted, store_to_proto, ResourceBackend, ScopedPot};
+use crate::engine::{now_utc_micros, scope_restricted, store_to_proto, ResourceBackend, ScopedPot};
 use crate::graph::ScopedGraph;
 use crate::plans::{claim_keys, Ask, End, Written};
 use crate::read::fields;
@@ -247,16 +247,26 @@ struct Review<'a> {
 }
 
 impl Cleanup<'_> {
-    fn open(&self, narrow: impl Fn(&mut ClaimQueryFilter)) -> Result<Vec<ClaimRow>, StoreError> {
-        let mut filter = ClaimQueryFilter::default();
+    /// The claims that have not ended at `now`, also those that have not begun.
+    fn open(
+        &self,
+        now: UtcMicros,
+        narrow: impl Fn(&mut ClaimQueryFilter),
+    ) -> Result<Vec<ClaimRow>, StoreError> {
+        let mut filter = ClaimQueryFilter {
+            include_invalidated: true,
+            ..Default::default()
+        };
         narrow(&mut filter);
-        self.graph.find_claims(&self.reader, &filter)
+        let mut claims = self.graph.find_claims(&self.reader, &filter)?;
+        claims.retain(|claim| claim.interval.end().is_none_or(|end| end > now));
+        Ok(claims)
     }
 
     /// Adds to `change` the end of the structure that the store had before, and
     /// of every claim about a section that is gone.
     fn add_to(&self, change: &mut MutationBatch, now: UtcMicros) -> Result<(), StoreError> {
-        let mut ended = self.open(|filter| {
+        let mut ended = self.open(now, |filter| {
             filter.predicates = vec![SECTION_OF.to_owned()];
             filter.object_keys = vec![document_key(self.doc)];
         })?;
@@ -264,15 +274,15 @@ impl Cleanup<'_> {
         let gone: BTreeSet<_> = sections.filter(|key| !self.stays.contains(key)).collect();
         if !gone.is_empty() {
             let gone: Vec<_> = gone.into_iter().collect();
-            ended.extend(self.open(|filter| filter.subject_keys.clone_from(&gone))?);
-            ended.extend(self.open(|filter| filter.object_keys.clone_from(&gone))?);
+            ended.extend(self.open(now, |filter| filter.subject_keys.clone_from(&gone))?);
+            ended.extend(self.open(now, |filter| filter.object_keys.clone_from(&gone))?);
         }
         // A claim about the future cannot end before it starts.
         ended.retain(|one| one.interval.valid_at.is_none_or(|start| start < now));
         let ended: BTreeSet<_> = ended.into_iter().map(|claim| claim.record_id).collect();
 
         if let Some(review) = &self.review {
-            let cited = self.open(|_| {})?.into_iter().filter(|claim| {
+            let cited = self.open(now, |_| {})?.into_iter().filter(|claim| {
                 claim.predicate != SECTION_OF
                     && !ended.contains(&claim.record_id)
                     && review.is_cited_by(claim, self.doc)
@@ -479,6 +489,7 @@ impl ScopedPot {
         let scopes = self.seen().find_claims(&ClaimQueryFilter {
             predicates: vec!["DOCUMENTS".to_owned()],
             subject_keys: about,
+            active_at: Some(now_utc_micros()),
             ..Default::default()
         })?;
         Ok(ResourceImportResult {
@@ -1025,7 +1036,19 @@ mod tests {
 
     /// Writes a claim that cites a chunk, and returns its key.
     fn cite(runtime: &ScopedPot, service: &str, chunk: &str) -> String {
+        cite_between(runtime, service, chunk, None, None)
+    }
+
+    fn cite_between(
+        runtime: &ScopedPot,
+        service: &str,
+        chunk: &str,
+        from: Option<&str>,
+        until: Option<&str>,
+    ) -> String {
         let mutation = json!({
+            "valid_from": from,
+            "valid_until": until,
             "op": "link_entities",
             "subject": format!("service:{service}"),
             "predicate": "DEPENDS_ON",
@@ -1071,6 +1094,13 @@ mod tests {
         let on_a = cite(&runtime, "x", "potpie://res/guide/a/0000@rev1");
         let on_b = cite(&runtime, "y", "potpie://res/guide/b/0000@rev1");
         let on_c = cite(&runtime, "z", "potpie://res/guide/c/0000@rev1");
+        // Only a claim that is over needs no second look.
+        let b = "potpie://res/guide/b/0000@rev1";
+        let far = Some("2099-01-01T00:00:00Z");
+        let ends_later = cite_between(&runtime, "ends-later", b, None, far);
+        let starts_later = cite_between(&runtime, "starts-later", b, far, None);
+        let (from, until) = ("2020-01-01T00:00:00Z", "2021-01-01T00:00:00Z");
+        cite_between(&runtime, "over", b, Some(from), Some(until));
 
         let version = runtime.graph().current_version(runtime.pot_id()).unwrap();
         let same = import(&runtime, &[("a", "one"), ("b", "two"), ("c", "three")]);
@@ -1085,7 +1115,8 @@ mod tests {
         assert_eq!(second.manifest.revision, 2);
         assert_eq!(second.manifest.sections_removed, ["c"]);
         let marked: BTreeSet<_> = second.review_required_claim_keys.iter().collect();
-        assert_eq!(marked, BTreeSet::from([&on_b, &on_c]));
+        let open = BTreeSet::from([&on_b, &on_c, &ends_later, &starts_later]);
+        assert_eq!(marked, open);
         assert!(!marked.contains(&on_a));
         assert_eq!(second.manifest.pending_review_reason, None);
         let sections = ["docsection:guide:a", "docsection:guide:b"];

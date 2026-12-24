@@ -32,7 +32,7 @@ use potpie_store_api::restore::{
     self, commit_sequence, AppliedRestore, CommitFilter, CommitPage, JournalView, RestoreRequest,
 };
 use potpie_store_api::{
-    claim_text, AppliedMutation, Candidates, ClaimIndex, ClaimIndexStatus, ClaimQuery,
+    claim_text, AppliedMutation, Candidates, ClaimFacts, ClaimIndex, ClaimIndexStatus, ClaimQuery,
     ClaimQueryFilter, ClaimSummary, Embedder, EntityKey, Fingerprint, GraphAnalytics, GraphCounts,
     GraphEntity, GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot,
     InboxChange, InboxFilter, InboxItem, InboxRefusal, InboxStore, LocalStoreOptions, Lookup,
@@ -716,8 +716,8 @@ impl GraphMutationDoor for LmdbStore {
 // ClaimQuery (RoaringBitmap multi-axis intersections + minority-set subtraction)
 // ---------------------------------------------------------------------------
 
-/// The claims that `filter` allows, as far as the bitmaps can tell. Only the
-/// claim itself shows whether it holds at `active_at`, and who may see it.
+/// The claims that `filter` allows, as far as the indexes can tell. Only the
+/// claim itself shows whether it has begun at `active_at`, and who may see it.
 fn allowed_claims(
     db: &PotDb,
     rtxn: &RoTxn<'_>,
@@ -739,16 +739,6 @@ fn allowed_claims(
             "_retired",
         )?;
         candidates -= &*retired;
-    }
-    if filter.active_at.is_none() && !filter.include_invalidated {
-        let invalidated = db.read_cached_bitmap(
-            rtxn,
-            rev,
-            BitmapBucket::Minority,
-            &db.idx_minority,
-            "_invalidated",
-        )?;
-        candidates -= &*invalidated;
     }
 
     if let Some(sub) = &filter.subgraph {
@@ -790,6 +780,25 @@ fn allowed_claims(
         }
         candidates &= union;
     }
+    if !filter.include_invalidated {
+        // The index holds every claim with an end, also one that is still ahead.
+        let with_end = db.read_cached_bitmap(
+            rtxn,
+            rev,
+            BitmapBucket::Minority,
+            &db.idx_minority,
+            "_invalidated",
+        )?;
+        for ordinal in &candidates & &*with_end {
+            if let Some(bytes) = db.claims.get(rtxn, &ordinal).map_err(map_heed_err)? {
+                let claim: ClaimFacts<'_> = serde_json::from_slice(bytes)
+                    .map_err(|e| StoreError::Internal(format!("corrupt claim {ordinal}: {e}")))?;
+                if !filter.allows(claim.interval) {
+                    candidates.remove(ordinal);
+                }
+            }
+        }
+    }
 
     Ok(candidates)
 }
@@ -808,12 +817,7 @@ fn read_allowed(
         if let Some(bytes) = db.claims.get(rtxn, &ord).map_err(map_heed_err)? {
             let row: ClaimRow = serde_json::from_slice(bytes)
                 .map_err(|e| StoreError::Internal(format!("corrupt claim: {e}")))?;
-            if let Some(at) = filter.active_at {
-                if !filter.include_invalidated && !row.interval.is_active_at(at) {
-                    continue;
-                }
-            }
-            if reader.sees(&row.properties) {
+            if filter.allows(row.interval) && reader.sees(&row.properties) {
                 out.push((ord, row));
             }
         }
@@ -1122,9 +1126,10 @@ impl ClaimIndex for LmdbStore {
             for mark in db.claim_pending.iter(rtxn).map_err(map_heed_err)? {
                 waiting.insert(mark.map_err(map_heed_err)?.0);
             }
-            Ok(Some((picked, allowed - waiting)))
+            let measured = &allowed - waiting;
+            Ok(Some((picked, measured, allowed, db.read_revision(rtxn)?)))
         })?;
-        let Some((mut picked, measured)) = picked else {
+        let Some((mut picked, measured, allowed, revision)) = picked else {
             let claims = match &lookup.near {
                 Some(near) => {
                     let every = Near {
@@ -1153,7 +1158,10 @@ impl ClaimIndex for LmdbStore {
             picked.extend(similarity.keys());
         }
         db.read_txn(|rtxn| {
-            let allowed = allowed_claims(&db, rtxn, filter)?;
+            let allowed = match db.read_revision(rtxn)? == revision {
+                true => allowed,
+                false => allowed_claims(&db, rtxn, filter)?,
+            };
             picked &= &allowed;
             // A claim that changed since does not have the similarity it had.
             for ordinal in &picked {

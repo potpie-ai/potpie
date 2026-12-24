@@ -294,6 +294,48 @@ pub fn verify_settled_write_contract<S: GraphMutationDoor + ClaimQuery>(store: &
         store.compare_and_apply(&pot, revision, &prepared, None),
         Err(StoreError::VersionConflict { .. })
     ));
+
+    // CLM-9: an end counts once it has come.
+    let mut lasting = sample_batch("lease", "core", at(100));
+    let properties = &mut lasting.edge_upserts[0].properties;
+    properties.insert(
+        "valid_until".into(),
+        serde_json::json!(at(200).to_iso8601()),
+    );
+    write("s-7", lasting, 100).unwrap();
+    let held = |active_at: Option<i64>| {
+        let filter = ClaimQueryFilter {
+            subject_keys: vec!["service:lease".into()],
+            active_at: active_at.map(at),
+            ..Default::default()
+        };
+        let claims = store.find_claims(&Reader::whole(&pot), &filter).unwrap();
+        claims.len()
+    };
+    assert_eq!([99, 100, 199, 200].map(|now| held(Some(now))), [0, 1, 1, 0]);
+    assert_eq!(held(None), 1);
+
+    let retract = |id: &str, end: i64, now: i64| {
+        let batch = MutationBatch {
+            invalidations: vec![InvalidationOp {
+                target_entity_key: Some("service:lease".into()),
+                valid_to: at(end),
+                ..Default::default()
+            }],
+            ..MutationBatch::default()
+        };
+        write(id, batch, now).unwrap().result.claims_closed
+    };
+    // A retraction moves an end that is still ahead forward, and only forward.
+    assert_eq!(retract("s-8", 250, 110), 0);
+    assert_eq!(retract("s-9", 180, 110), 1);
+    assert_eq!([179, 180].map(|now| held(Some(now))), [1, 0]);
+    assert_eq!(held(None), 0);
+    assert_eq!(retract("s-10", 150, 120), 1);
+    assert_eq!([149, 150].map(|now| held(Some(now))), [1, 0]);
+    // An end that has come stays where it is.
+    assert_eq!(retract("s-11", 130, 160), 0);
+    assert_eq!(held(Some(149)), 1);
 }
 
 /// Verify that a stored plan keeps its change, and `IdempotencyKeyV2.tla` for
@@ -1145,7 +1187,10 @@ where
     write("many", many);
     write("last", say("last", "a plain door"));
 
-    let filter = ClaimQueryFilter::default();
+    let filter = ClaimQueryFilter {
+        active_at: Some(UtcMicros(at.0 + 1)),
+        ..Default::default()
+    };
     let ask = |reader: &Reader, words: &str, near: &str| {
         let words = QueryWords::new(words);
         let vector = embedder.embed(near).unwrap();
