@@ -122,7 +122,9 @@ def test_lmdb_engine_lifecycle_reopen_persistence_and_rollback(tmp_path: Path) -
     ]
     assert around.value["edges"][0]["predicate"] == "USES"
     assert engine.graph_slice().value["edges"] == around.value["edges"]
-    view = engine.read("infra_topology.service_neighborhood", scope={"service": "billing-api"})
+    view = engine.read(
+        "infra_topology.service_neighborhood", scope={"service": "billing-api"}
+    )
     assert isinstance(view, Success)
     assert {item["entity_key"] for item in view.value["items"]} == {
         "datastore:invoices-db",
