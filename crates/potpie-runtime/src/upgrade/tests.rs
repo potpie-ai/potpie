@@ -237,6 +237,12 @@ fn a_restore_gives_the_old_home_until_there_is_a_new_write() {
         let before = files(dir.path());
         assert_eq!(restore(dir.path()).unwrap_err().code, "no_backup");
         upgrade(dir.path(), None, &no_env).unwrap();
+        // A plan alone, as a dry run leaves it, is no write.
+        let planned = serde_json::json!({ "mutation": {
+            "op": "link_entities", "subject": "service:a", "predicate": "DEPENDS_ON",
+            "object": "service:b", "description": "a calls b",
+        } });
+        assert_eq!(ask(dir.path(), pot, "propose", planned)["ok"], true);
         restore(dir.path()).unwrap();
         assert_eq!(files(dir.path()), before, "{release}");
 

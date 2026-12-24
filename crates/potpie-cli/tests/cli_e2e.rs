@@ -298,7 +298,10 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert!(doc["warnings"].is_array());
 
     // 11. `graph disable-rollback` stops every later restore.
-    let (code, dis) = run_cli(home, &["graph", "disable-rollback"]);
+    assert_eq!(run_cli(home, &["graph", "disable-rollback"]).0, 1);
+    let (_, status) = run_cli(home, &["graph", "journal-status"]);
+    assert_eq!(status["capability"]["rollback_supported"], true, "{status}");
+    let (code, dis) = run_cli(home, &["graph", "disable-rollback", "--yes"]);
     assert_eq!(code, 0, "{dis}");
     assert_eq!(dis["state"]["rollback_enabled"], false);
     let (code, denied) = run_cli(home, &undo);

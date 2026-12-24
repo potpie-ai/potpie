@@ -368,7 +368,10 @@ pub enum GraphCmd {
         yes: bool,
     },
     /// Turn rollback off for good. The journal still records every commit.
-    DisableRollback,
+    DisableRollback {
+        #[arg(long, short)]
+        yes: bool,
+    },
     /// Find claims and entities that need attention.
     Quality {
         #[command(subcommand)]
@@ -853,11 +856,11 @@ async fn run(
             };
             let bytes = serde_json::to_vec_pretty(&snapshot.payload)
                 .map_err(|e| ClientError::validation("encode_error", e.to_string()))?;
-            // A failure leaves the file from before as it was.
-            let partial = PathBuf::from(format!("{}.partial", file.display()));
-            std::fs::write(&partial, bytes)
-                .and_then(|()| std::fs::rename(&partial, &file))
-                .map_err(|e| ClientError::validation("io_error", e.to_string()))?;
+            // Another program can have made the file during the export.
+            crate::publish(&file, &bytes, overwrite).map_err(|e| {
+                let message = format!("cannot write {}: {e}", file.display());
+                ClientError::validation("io_error", message)
+            })?;
             Ok(snapshot_answer(
                 &file,
                 &snapshot.format_version,
@@ -989,7 +992,11 @@ async fn run(
                 )
                 .await
         }
-        GraphCmd::DisableRollback => {
+        GraphCmd::DisableRollback { yes } => {
+            let pot = crate::pots::pot_id(session, session.selector().await?).await?;
+            let what = format!("nobody can roll back a commit of the pot {pot} after this");
+            confirm(session, yes, "--yes", &what)?;
+            let session = &session.pinned(pot)?;
             session
                 .call(Operation::DisableRollback, serde_json::json!({}))
                 .await

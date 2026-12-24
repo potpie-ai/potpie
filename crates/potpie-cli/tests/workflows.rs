@@ -617,3 +617,50 @@ async fn setup_never_stores_settings_that_stop_the_daemon() {
     assert_eq!((code, &refused["code"]), (1, &json!("validation_error")));
     daemon.shutdown().await;
 }
+
+/// CLI-4: a dry run takes no key, and no command replaces a file unasked.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dry_run_and_an_export_leave_other_files_and_keys_alone() {
+    let user = User::new();
+    let daemon = user.daemon().await;
+    let work = user.path("work");
+    let write = |name: &str| {
+        let operation = json!({
+            "op": "upsert_entity",
+            "subject": { "key": format!("service:{name}"), "type": "Service", "name": name },
+        });
+        let input = json!({ "operations": [operation] }).to_string();
+        std::fs::write(work.join("input.json"), &input).unwrap();
+        input
+    };
+    let bulk = |more: &[&str]| {
+        let apply = ["graph", "bulk", "apply", "--file", "input.json"];
+        user.run(&[&apply[..], &["--idempotency-key", "k"], more].concat())
+    };
+    let input = write("a");
+    std::os::unix::fs::symlink("input.json", work.join("alias.json")).unwrap();
+    for manifest in ["input.json", "../work/input.json", "alias.json"] {
+        let (code, refused) = bulk(&["--dry-run", "--manifest", manifest]);
+        assert_eq!(code, 1, "{refused}");
+        let left = std::fs::read_to_string(work.join("input.json")).unwrap();
+        assert_eq!(left, input);
+    }
+    let (code, checked) = bulk(&["--dry-run", "--manifest", "report.json"]);
+    assert_eq!(code, 0, "{checked}");
+    // Other input under the same key. Only a commit takes the key.
+    write("b");
+    let (code, done) = bulk(&["--manifest", "report.json"]);
+    assert_eq!(code, 0, "{done}");
+    let report = std::fs::read(work.join("report.json")).unwrap();
+    let report: Value = serde_json::from_slice(&report).unwrap();
+    assert_eq!(report["chunks_committed"], 1, "{report}");
+
+    std::fs::write(work.join("other.json.partial"), "mine").unwrap();
+    user.ok(&["graph", "export", "other.json"]);
+    let partial = std::fs::read_to_string(work.join("other.json.partial"));
+    assert_eq!(partial.unwrap(), "mine");
+    assert_ne!(user.run(&["graph", "export", "other.json"]).0, 0);
+    user.ok(&["graph", "export", "other.json", "--overwrite"]);
+    daemon.shutdown().await;
+}

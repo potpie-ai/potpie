@@ -30,7 +30,7 @@ mod telemetry;
 
 use std::ffi::OsString;
 use std::io::{ErrorKind, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use potpie_protocol::requests::RecordRequest;
@@ -560,6 +560,30 @@ fn confirm(session: &Session, given: bool, flag: &str, effect: &str) -> Result<(
         "destructive_confirmation_declined",
         "Destructive operation was not confirmed.",
     ))
+}
+
+/// Puts a whole file in its place at once, so that a failure leaves what was
+/// there. Without `replace`, a file that is there stays and this fails.
+fn publish(path: &Path, bytes: &[u8], replace: bool) -> std::io::Result<()> {
+    let found = path.metadata().ok();
+    if replace && found.as_ref().is_some_and(|found| !found.is_file()) {
+        // A pipe or a device has no content to keep.
+        return std::fs::write(path, bytes);
+    }
+    // A link stays a link.
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let folder = target.parent().filter(|one| !one.as_os_str().is_empty());
+    let mut file = tempfile::NamedTempFile::new_in(folder.unwrap_or(Path::new(".")))?;
+    file.write_all(bytes)?;
+    if let Some(found) = found {
+        file.as_file().set_permissions(found.permissions())?;
+    }
+    file.as_file().sync_all()?;
+    let placed = match replace {
+        true => file.persist(&target),
+        false => file.persist_noclobber(&target),
+    };
+    placed.map(drop).map_err(|failed| failed.error)
 }
 
 /// Reads `key=value` entries. A repeated key becomes a list.

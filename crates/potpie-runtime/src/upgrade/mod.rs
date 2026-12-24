@@ -988,8 +988,8 @@ fn refuse_new_writes(home: &Path, backup: &Path, switched: &Switched) -> Result<
         let now = content(&graphs, &texts, &pot_id)?;
         let is_same = match switched.start.get(&id) {
             Some(start) => *start == now,
-            // A new pot. Nothing is in it if it has no revision and no plan.
-            None => graphs.whole(&pot_id)?.is_empty() && texts.export(&pot_id)?.is_empty(),
+            // A new pot.
+            None => graphs.whole(&pot_id)?.is_unwritten() && texts.export(&pot_id)?.is_empty(),
         };
         if !is_same {
             let message = format!("pot {id} has new writes, which the old home does not have");
