@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from typing import Any
@@ -17,6 +18,12 @@ from potpie.daemon.http.ui.router import (
     _node_type,
     _parse_scope,
     _slice_to_graph,
+)
+from potpie_context_engine.adapters.outbound.graph.backends.stub_backend import (
+    StubGraphBackend,
+)
+from potpie_context_engine.application.services.graph_service import (
+    DefaultGraphService,
 )
 from potpie_context_engine.core.ports.graph.inspection import (
     GraphEdge,
@@ -180,6 +187,63 @@ def test_pots_api_includes_counts_for_selector() -> None:
     assert body["pots"][0]["counts"]["claims"] == 0
     assert body["pots"][1]["source_count"] == 1
     assert body["pots"][1]["counts"] == {"claims": 82, "entities": 46}
+
+
+def test_pots_api_omits_counts_a_pot_could_not_read() -> None:
+    class Pot:
+        def __init__(self, pot_id, name, active=False):
+            self.pot_id = pot_id
+            self.name = name
+            self.active = active
+
+    class Pots:
+        def list_pots(self):
+            return [Pot("p1", "empty", True), Pot("p2", "broken")]
+
+        def active_pot(self):
+            return None
+
+        def list_sources(self, *, pot_id):
+            return []
+
+    class Status:
+        def __init__(self, counts):
+            self.counts = counts
+
+    class Graph:
+        def data_plane_status(self, pot_id):
+            if pot_id == "p2":
+                raise RuntimeError("status unavailable")
+            return Status({"claims": 0})
+
+    client = _client(pots=Pots(), graph=Graph(), backend=object())
+
+    body = client.get("/ui/api/pots").json()
+
+    empty, broken = body["pots"]
+    assert empty["counts"] == {"claims": 0}
+    assert "counts" not in broken
+    assert body["counts_complete"] is False
+
+
+def test_pots_api_omits_counts_the_backend_cannot_provide() -> None:
+    class Pots:
+        def list_pots(self):
+            return [SimpleNamespace(pot_id="p1", name="alpha", active=True)]
+
+        def active_pot(self):
+            return None
+
+        def list_sources(self, *, pot_id):
+            return []
+
+    backend = StubGraphBackend("chroma")
+    client = _client(pots=Pots(), graph=DefaultGraphService(backend), backend=backend)
+
+    body = client.get("/ui/api/pots").json()
+
+    assert "counts" not in body["pots"][0]
+    assert body["counts_complete"] is False
 
 
 def test_ui_session_beacon_records_usage_without_sensitive_payload(

@@ -287,9 +287,11 @@ def build_ui_api_router(
                         "origin": origin,
                         "active": is_active,
                     }
-                    if p.pot_id in counts:
-                        row.update(counts[p.pot_id])
-                    else:
+                    row.update(counts.get(p.pot_id, {}))
+                    if not row.get("counts"):
+                        # A backend that cannot count reports {}; a counted
+                        # pot always has keys, even when it is empty.
+                        row.pop("counts", None)
                         counts_complete = False
                     rows.append(row)
                     # Each host keeps its own pointer; the one that counts as
