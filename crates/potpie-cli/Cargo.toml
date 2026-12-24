@@ -40,6 +40,9 @@ url.workspace = true
 uuid.workspace = true
 zip = { version = "9.5", default-features = false, features = ["deflate"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
+
 [dev-dependencies]
 potpie-daemon = { path = "../potpie-daemon" }
 

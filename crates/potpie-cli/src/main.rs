@@ -5,7 +5,9 @@
 //! validation, `2` unavailable, `3` degraded, `4` auth), and the structured
 //! `--json` error envelope (`code`, `message`, `detail`, `recommended_next_action`).
 
-#![forbid(unsafe_code)]
+// Windows needs one call that is not in the standard library.
+#![cfg_attr(not(windows), forbid(unsafe_code))]
+#![cfg_attr(windows, deny(unsafe_code))]
 
 mod accounts;
 mod admin;

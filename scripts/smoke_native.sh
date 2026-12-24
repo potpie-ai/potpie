@@ -69,5 +69,6 @@ install
 found="$(potpie --json search 'invoices in Postgres')"
 expect 'Keep invoices' "$found" <<<"$found"
 potpie daemon stop
-rm -rf "$work"
+# Windows keeps the files of a daemon that is still ending.
+rm -rf "$work" || true
 echo "ok"

@@ -664,6 +664,7 @@ fn spawn_daemon_process(home: &Path) -> Result<(), ClientError> {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
         let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
         std::os::windows::process::CommandExt::creation_flags(&mut command, flags);
+        keep_own_streams();
     }
     command
         .arg("--home")
@@ -680,6 +681,26 @@ fn spawn_daemon_process(home: &Path) -> Result<(), ClientError> {
             )
         })?;
     Ok(())
+}
+
+/// Keeps the input and output of this process from the daemon. A new process on
+/// Windows gets every handle that can be inherited, and whoever reads our output
+/// through a pipe would then wait until the daemon ends.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn keep_own_streams() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    let streams = [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ];
+    for stream in streams {
+        // SAFETY: the call only changes a flag of a handle that this process
+        // owns. It fails without harm if there is no such stream.
+        unsafe { SetHandleInformation(stream, HANDLE_FLAG_INHERIT, 0) };
+    }
 }
 
 /// `potpie-daemon` next to this program, or on `PATH`.
