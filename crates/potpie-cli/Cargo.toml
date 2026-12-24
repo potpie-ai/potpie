@@ -9,9 +9,14 @@ license.workspace = true
 name = "potpie"
 path = "src/main.rs"
 
+[features]
+default = []
+onnx-runtime = ["potpie-runtime/onnx-runtime"]
+
 [dependencies]
 base64 = "0.22"
 clap.workspace = true
+flate2 = "1"
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
@@ -28,10 +33,12 @@ rpassword = "7"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tar = { version = "0.4", default-features = false }
 tempfile.workspace = true
 tokio.workspace = true
 url.workspace = true
 uuid.workspace = true
+zip = { version = "9.5", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 potpie-daemon = { path = "../potpie-daemon" }

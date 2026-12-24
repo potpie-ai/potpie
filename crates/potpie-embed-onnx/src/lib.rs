@@ -2,10 +2,9 @@
 //!
 //! Runs `sentence-transformers/all-MiniLM-L6-v2` (384-D) on CPU using
 //! attention-masked mean pooling + unit L2 normalization, reading local model
-//! files (`model.onnx` + `tokenizer.json`) from:
-//! 1. An explicit cache directory
-//! 2. `CONTEXT_ENGINE_EMBEDDING_CACHE`
-//! 3. `~/.potpie/models/onnx`
+//! files (`model.onnx` + `tokenizer.json`) and the ONNX Runtime library from a
+//! folder that the caller names. It never downloads anything (EMB-1 in
+//! `spec/rust-port/core-invariants.md`).
 //!
 //! Pure-Rust model discovery, pooling/normalization, and `embedder` mode
 //! resolution (`auto | onnx | local | none`) are always compiled with zero C++
@@ -81,34 +80,15 @@ pub fn is_calibrated_model(model_id: &str) -> bool {
     canonical_model_id(model_id) == DEFAULT_ONNX_MODEL_ID
 }
 
-/// Resolve the local ONNX model cache directory:
-/// explicit path -> `CONTEXT_ENGINE_EMBEDDING_CACHE` -> `~/.potpie/models/onnx`.
-pub fn resolve_cache_dir(explicit: Option<&Path>) -> PathBuf {
-    if let Some(dir) = explicit {
-        return dir.to_path_buf();
-    }
-    if let Ok(val) = env::var("CONTEXT_ENGINE_EMBEDDING_CACHE") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    if let Ok(home) = env::var("POTPIE_HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("models").join("onnx");
-        }
-    }
-    if let Ok(home) = env::var("HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed)
-                .join(".potpie")
-                .join("models")
-                .join("onnx");
-        }
-    }
-    PathBuf::from(".potpie").join("models").join("onnx")
+/// The release of ONNX Runtime that `potpie setup` installs.
+pub const ORT_VERSION: &str = "1.23.2";
+
+/// Where `potpie setup` puts the library of ONNX Runtime (EMB-3).
+pub fn runtime_library(cache_dir: &Path) -> PathBuf {
+    use env::consts::{DLL_PREFIX, DLL_SUFFIX};
+    cache_dir
+        .join(format!("onnxruntime-{ORT_VERSION}"))
+        .join(format!("{DLL_PREFIX}onnxruntime{DLL_SUFFIX}"))
 }
 
 /// Discovered local ONNX model artifacts.
@@ -250,16 +230,16 @@ pub fn mean_pool_and_l2_normalize(
 #[derive(Debug, Clone)]
 pub struct OnnxEmbedderConfig {
     pub model_id: String,
-    pub cache_dir: Option<PathBuf>,
+    pub cache_dir: PathBuf,
     pub max_seq_len: usize,
     pub intra_threads: usize,
 }
 
-impl Default for OnnxEmbedderConfig {
-    fn default() -> Self {
+impl OnnxEmbedderConfig {
+    pub fn new(model_id: &str, cache_dir: &Path) -> Self {
         Self {
-            model_id: DEFAULT_ONNX_MODEL_ID.to_string(),
-            cache_dir: None,
+            model_id: canonical_model_id(model_id),
+            cache_dir: cache_dir.to_owned(),
             max_seq_len: DEFAULT_MAX_SEQ_LEN,
             intra_threads: 4,
         }
@@ -297,7 +277,7 @@ impl OnnxEmbedder {
 
     #[cfg(feature = "onnx-runtime")]
     pub fn load(config: OnnxEmbedderConfig) -> Result<Self, StoreError> {
-        let cache_dir = resolve_cache_dir(config.cache_dir.as_deref());
+        let cache_dir = config.cache_dir;
         let canonical = canonical_model_id(&config.model_id);
         let files = discover_model_files(&cache_dir, &canonical).ok_or_else(|| {
             StoreError::Validation(format!(
@@ -306,14 +286,23 @@ impl OnnxEmbedder {
             ))
         })?;
 
-        let tokenizer = tokenizers::from_file(&files.tokenizer_path).map_err(|e| {
+        let tokenizer = load_tokenizer(&files.tokenizer_path).map_err(|e| {
             StoreError::Internal(format!(
                 "load tokenizer {}: {e}",
                 files.tokenizer_path.display()
             ))
         })?;
 
-        let env = ort::init()
+        // `ort` panics if it has to look for a library and finds none, and the
+        // search path of Windows has an old one.
+        let library = match env::var_os("ORT_DYLIB_PATH") {
+            Some(path) if !path.is_empty() => PathBuf::from(path),
+            _ => runtime_library(&cache_dir),
+        };
+        let env = ort::init_from(&library)
+            .map_err(|e| {
+                StoreError::Validation(format!("ONNX Runtime {}: {e}", library.display()))
+            })?
             .build()
             .map_err(|e| StoreError::Internal(format!("ort init environment: {e}")))?;
 
@@ -348,14 +337,22 @@ impl OnnxEmbedder {
 
     #[cfg(not(feature = "onnx-runtime"))]
     pub fn load(config: OnnxEmbedderConfig) -> Result<Self, StoreError> {
-        let cache_dir = resolve_cache_dir(config.cache_dir.as_deref());
         let canonical = canonical_model_id(&config.model_id);
-        let _ = discover_model_files(&cache_dir, &canonical);
         Err(StoreError::Validation(format!(
             "ONNX embedder {canonical:?} requires the `onnx-runtime` Cargo feature \
              (or set embedder=local / embedder=auto to use built-in 384-D HashEmbedder)"
         )))
     }
+}
+
+/// The file asks for 128 tokens, cut or filled up. That loses half of a long
+/// passage and makes a short claim cost four times as much.
+#[cfg(feature = "onnx-runtime")]
+fn load_tokenizer(path: &Path) -> tokenizers::Result<tokenizers::Tokenizer> {
+    let mut settings: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+    settings["truncation"] = serde_json::Value::Null;
+    settings["padding"] = serde_json::Value::Null;
+    tokenizers::from_bytes(serde_json::to_vec(&settings)?)
 }
 
 #[cfg(feature = "onnx-runtime")]
@@ -411,6 +408,10 @@ impl Embedder for OnnxEmbedder {
                 input_ids[base + i] = ids[i] as i64;
                 attention_mask[base + i] = mask.map_or(1_i64, |m| m[i] as i64);
                 token_type_ids[base + i] = types.map_or(0_i64, |ty| ty[i] as i64);
+            }
+            // The model expects its end mark on a text that was cut, too.
+            if let (true, Some(end)) = (ids.len() > len, ids.last()) {
+                input_ids[base + len - 1] = *end as i64;
             }
         }
 
@@ -512,13 +513,10 @@ impl ConfigurableEmbedder {
     pub fn resolve(
         mode: EmbedderMode,
         model_id: Option<&str>,
-        cache_dir: Option<&Path>,
+        cache_dir: &Path,
     ) -> Result<Option<Self>, StoreError> {
-        let cfg = OnnxEmbedderConfig {
-            model_id: canonical_model_id(model_id.unwrap_or(DEFAULT_ONNX_MODEL_ID)),
-            cache_dir: cache_dir.map(|p| p.to_path_buf()),
-            ..OnnxEmbedderConfig::default()
-        };
+        let model_id = model_id.unwrap_or(DEFAULT_ONNX_MODEL_ID);
+        let cfg = OnnxEmbedderConfig::new(model_id, cache_dir);
         match mode {
             EmbedderMode::None => Ok(None),
             EmbedderMode::Local => Ok(Some(Self::local_hash())),
@@ -620,24 +618,22 @@ mod tests {
     #[test]
     fn embedder_mode_resolution_honors_auto_local_none_and_onnx() {
         let dir = TempDir::new().unwrap();
-        let none =
-            ConfigurableEmbedder::resolve(EmbedderMode::None, None, Some(dir.path())).unwrap();
+        let none = ConfigurableEmbedder::resolve(EmbedderMode::None, None, dir.path()).unwrap();
         assert!(none.is_none());
 
-        let local = ConfigurableEmbedder::resolve(EmbedderMode::Local, None, Some(dir.path()))
+        let local = ConfigurableEmbedder::resolve(EmbedderMode::Local, None, dir.path())
             .unwrap()
             .unwrap();
         assert_eq!(local.embedder_id(), "hash:v1:384");
         assert_eq!(local.dimensions(), 384);
 
-        let auto = ConfigurableEmbedder::resolve(EmbedderMode::Auto, None, Some(dir.path()))
+        let auto = ConfigurableEmbedder::resolve(EmbedderMode::Auto, None, dir.path())
             .unwrap()
             .unwrap();
         assert_eq!(auto.embedder_id(), "hash:v1:384");
 
         // Explicit `onnx` fails clearly when model/runtime is absent.
-        let err =
-            ConfigurableEmbedder::resolve(EmbedderMode::Onnx, None, Some(dir.path())).unwrap_err();
+        let err = ConfigurableEmbedder::resolve(EmbedderMode::Onnx, None, dir.path()).unwrap_err();
         assert!(matches!(err, StoreError::Validation(_)));
     }
 }

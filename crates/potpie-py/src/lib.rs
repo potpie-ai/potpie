@@ -28,7 +28,7 @@ use potpie_runtime::endpoint::{
     CompatibilityPolicy, HostIdentity, OperationEndpoint, ShutdownSignal,
 };
 use potpie_runtime::local::{
-    build_embedder_from_config, local_store_options_from_config, open_stores,
+    build_embedder_from_config, embedding_cache, local_store_options_from_config, open_stores,
 };
 use potpie_store_api::{DurabilityMode, PotId};
 use potpie_store_memory::{
@@ -104,8 +104,10 @@ impl NativeEngine {
                 opts.memory_budget_mb = memory_budget_mb;
             }
             let emb = match embedder_mode_override {
-                Some(mode) => ConfigurableEmbedder::resolve(mode, None, None)
-                    .map_err(|e| format!("failed to initialize embedder: {e}"))?,
+                Some(mode) => {
+                    ConfigurableEmbedder::resolve(mode, None, &embedding_cache(&cfg_store))
+                        .map_err(|e| format!("failed to initialize embedder: {e}"))?
+                }
                 None => build_embedder_from_config(&cfg_store)
                     .map_err(|e| format!("failed to initialize embedder: {e}"))?,
             };

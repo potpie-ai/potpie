@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use potpie_engine::{Engine, Stores};
 use potpie_protocol::requests::RecordRequest;
-use potpie_store_api::{ClaimIndexStatus, Embedder, StoreError};
-use potpie_store_memory::{MemoryGraphStore, MemoryPlanStore};
+use potpie_store_api::{ClaimIndex, ClaimIndexStatus, Embedder, StoreError};
+use potpie_store_memory::{HashEmbedder, MemoryGraphStore, MemoryPlanStore};
 use serde_json::json;
 
 /// Says when a write embeds its claim, and waits until it may go on.
@@ -152,4 +152,47 @@ async fn a_failed_embedding_never_changes_the_answer_of_a_write() {
     assert!(pot.record(second).await.unwrap().accepted);
     assert_eq!(pending(), 0);
     assert_eq!(pot.status().await.unwrap().detail, None);
+}
+
+/// `IDX-9`.
+#[tokio::test]
+async fn another_embedder_takes_over_the_claims_of_the_last_one() {
+    let graph = Arc::new(MemoryGraphStore::new());
+    let with = |embedder: Arc<dyn Embedder>| {
+        let engine = Engine::new(Stores {
+            graph: graph.clone(),
+            plans: Arc::new(MemoryPlanStore::new()),
+            embedder: Some(embedder),
+            inbox: None,
+            resources: None,
+            profile: "memory",
+        });
+        engine.pot("pot".into(), "test")
+    };
+    let first = with(Arc::new(HashEmbedder::default()));
+    first.record(note()).await.unwrap();
+    let mut other = note();
+    other.summary = "use ruff".to_owned();
+    first.record(other).await.unwrap();
+    let status = || graph.claim_index_status(first.pot_id()).unwrap();
+    let before = status();
+    first.take_over_vectors().unwrap();
+    assert_eq!(status(), before);
+
+    let second = with(Arc::new(Model(Arc::new(AtomicBool::new(true)))));
+    assert!(second.catch_up(1).is_ok_and(|more| !more));
+    second.take_over_vectors().unwrap();
+    let waiting = status().pending;
+    assert!(waiting >= 2 && status().embedder.is_none());
+    assert!(second.catch_up(1).unwrap());
+    assert_eq!(status().pending, waiting - 1);
+    while second.catch_up(1).unwrap() {}
+    let embedder = Some(("model".to_owned(), 1));
+    assert_eq!(
+        status(),
+        ClaimIndexStatus {
+            pending: 0,
+            embedder
+        }
+    );
 }

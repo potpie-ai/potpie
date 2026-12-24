@@ -1,6 +1,6 @@
 //! The stores of a Potpie home.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use potpie_embed_onnx::{ConfigurableEmbedder, EmbedderMode};
@@ -52,12 +52,15 @@ pub fn build_embedder_from_config(
         .resolve("embedding_model", None, None)
         .ok()
         .and_then(|r| r.value);
-    let cache = config
-        .resolve("embedding_cache", None, None)
-        .ok()
-        .and_then(|r| r.value)
-        .map(std::path::PathBuf::from);
-    ConfigurableEmbedder::resolve(mode, model.as_deref(), cache.as_deref())
+    ConfigurableEmbedder::resolve(mode, model.as_deref(), &embedding_cache(config))
+}
+
+/// Where the files of the embedding model are.
+pub fn embedding_cache(config: &ConfigStore) -> PathBuf {
+    let chosen = config.resolve("embedding_cache", None, None).ok();
+    let chosen = chosen.and_then(|found| found.value);
+    let beside = || config.path().with_file_name("models").join("onnx");
+    chosen.map_or_else(beside, PathBuf::from)
 }
 
 /// Resolve `LocalStoreOptions` from `ConfigStore` (including optional

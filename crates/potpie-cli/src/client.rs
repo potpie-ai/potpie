@@ -610,7 +610,18 @@ fn spawn_daemon_process(home: &Path) -> Result<(), ClientError> {
         )
     })?;
     let program = find_daemon_binary().unwrap_or_else(|| "potpie-daemon".into());
-    std::process::Command::new(&program)
+    let mut command = std::process::Command::new(&program);
+    // The daemon outlives this terminal, and Ctrl-C is not for it.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    #[cfg(windows)]
+    {
+        const DETACHED_PROCESS: u32 = 0x8;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+        let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+        std::os::windows::process::CommandExt::creation_flags(&mut command, flags);
+    }
+    command
         .arg("--home")
         .arg(home)
         .stdin(Stdio::null())
@@ -629,12 +640,20 @@ fn spawn_daemon_process(home: &Path) -> Result<(), ClientError> {
 
 /// `potpie-daemon` next to this program, or on `PATH`.
 pub fn find_daemon_binary() -> Option<PathBuf> {
+    // A link on PATH can lead to the folder that has both programs.
+    let own = std::env::current_exe().and_then(std::fs::canonicalize);
     let name = format!("potpie-daemon{}", std::env::consts::EXE_SUFFIX);
-    let own = std::env::current_exe().ok();
-    let own = own.and_then(|exe| Some(exe.parent()?.to_owned()));
+    let beside = own.ok().map(|own| own.with_file_name(name));
+    beside
+        .filter(|program| program.is_file())
+        .or_else(|| on_path("potpie-daemon"))
+        .and_then(|program| std::fs::canonicalize(program).ok())
+}
+
+/// The program that a terminal starts by that name.
+pub fn on_path(name: &str) -> Option<PathBuf> {
+    let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let path = std::env::var_os("PATH").unwrap_or_default();
-    own.into_iter()
-        .chain(std::env::split_paths(&path))
-        .map(|folder| folder.join(&name))
-        .find(|program| program.is_file())
+    let found = std::env::split_paths(&path).map(|folder| folder.join(&name));
+    found.into_iter().find(|program| program.is_file())
 }

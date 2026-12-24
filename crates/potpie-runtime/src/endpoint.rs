@@ -980,7 +980,7 @@ mod tests {
         let catalog = LocalPotCatalog::new(home);
         catalog.create("default", true).unwrap();
 
-        let embedder = ConfigurableEmbedder::resolve(EmbedderMode::Local, None, None).unwrap();
+        let embedder = ConfigurableEmbedder::resolve(EmbedderMode::Local, None, home).unwrap();
         let options = LocalStoreOptions::default();
         let stores = crate::local::open_stores(home, options, embedder).unwrap();
         let token = "tok-full-ops".to_string();

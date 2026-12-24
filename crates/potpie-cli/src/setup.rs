@@ -5,14 +5,17 @@ use std::path::PathBuf;
 
 use clap::Args;
 use potpie_core::repository::RepositoryIdentity;
-use potpie_embed_onnx::{ConfigurableEmbedder, EmbedderMode};
+use potpie_embed_onnx::{
+    ConfigurableEmbedder, EmbedderMode, OnnxEmbedder, OnnxEmbedderConfig, DEFAULT_ONNX_MODEL_ID,
+};
 use potpie_runtime::config::{find_setting, ConfigStore};
-use potpie_runtime::local::build_embedder_from_config;
+use potpie_runtime::local::{build_embedder_from_config, embedding_cache};
 use potpie_runtime::upgrade;
+use potpie_store_api::Embedder;
 use serde_json::{json, Value};
 
 use crate::answer::Answer;
-use crate::client::{find_daemon_binary, ClientError, Daemon};
+use crate::client::{find_daemon_binary, on_path, ClientError, Daemon};
 use crate::session::{current_remote, working_folder, Session};
 use crate::skills::{self, Place, SkillsCmd};
 use crate::{accounts, pots};
@@ -85,8 +88,12 @@ const STEPS: [(&str, &str, bool); 8] = [
         true,
     ),
     ("config", "write the settings", true),
-    ("installer", "find potpie-daemon", true),
-    ("embeddings.model", "load the embedding model", false),
+    ("installer", "find potpie-daemon and what PATH starts", true),
+    (
+        "embeddings.model",
+        "fetch and load the embedding model",
+        false,
+    ),
     ("pot.default", "create the pot and make it active", true),
     ("daemon", "start the daemon, which opens the stores", true),
     ("source", "register the repository in the pot", false),
@@ -199,15 +206,8 @@ impl Setup<'_> {
                 "migrator.migrate" => self.upgrade_home(),
                 "config" => self.write_settings(config),
                 "installer" | "daemon" if !starts => skipped("setup starts no daemon"),
-                "installer" => match find_daemon_binary() {
-                    Some(path) => done(path.display().to_string()),
-                    None => Err(ClientError::unavailable(
-                        "daemon_not_installed",
-                        "potpie-daemon is neither next to potpie nor on PATH",
-                        None,
-                    )),
-                },
-                "embeddings.model" => load_model(config),
+                "installer" => check_programs(),
+                "embeddings.model" => prepare_model(config).await,
                 "pot.default" => self.create_pot(),
                 "daemon" => self.start_daemon().await,
                 "source" => self.register_repository().await,
@@ -360,18 +360,68 @@ impl Setup<'_> {
     }
 }
 
-/// Loads the model as the daemon will, so that a missing file shows here.
-fn load_model(config: &ConfigStore) -> Outcome {
+/// Finds the daemon, and says if a terminal starts another release (UPG-9).
+fn check_programs() -> Outcome {
+    let Some(daemon) = find_daemon_binary() else {
+        return Err(ClientError::unavailable(
+            "daemon_not_installed",
+            "potpie-daemon is neither next to potpie nor on PATH",
+            None,
+        ));
+    };
+    let mut detail = daemon.display().to_string();
+    let own = std::env::current_exe().and_then(std::fs::canonicalize).ok();
+    for (name, wanted) in [("potpie", own), ("potpie-daemon", Some(daemon))] {
+        let found = on_path(name);
+        let is_same = found.as_deref().map(std::fs::canonicalize).transpose();
+        if is_same.is_ok_and(|found| found == wanted) {
+            continue;
+        }
+        detail += &match found {
+            Some(other) => format!(
+                ". On PATH, {name} is {}. Remove that one, such as with 'uv tool uninstall potpie'",
+                other.display()
+            ),
+            None => format!(". {name} is not on PATH"),
+        };
+    }
+    done(detail)
+}
+
+/// Fetches the model and loads it as the daemon will, so that a problem shows
+/// here.
+async fn prepare_model(config: &ConfigStore) -> Outcome {
     let wanted = config.resolve("embedder", None, None)?.value;
     let wanted = wanted.as_deref().and_then(EmbedderMode::parse);
     if matches!(wanted, Some(EmbedderMode::None | EmbedderMode::Local)) {
         return skipped("this embedding mode needs no model");
     }
-    let loaded = build_embedder_from_config(config).map_err(|error| {
-        ClientError::unavailable("embedding_model_unavailable", error.to_string(), None)
-    })?;
-    match loaded {
-        Some(ConfigurableEmbedder::Onnx(_)) => done("the ONNX model is ready"),
-        _ => skipped("no ONNX model is installed, so the built-in hashing embedder is used"),
+    let model = config.resolve("embedding_model", None, None)?.value;
+    let model = model.as_deref().unwrap_or(DEFAULT_ONNX_MODEL_ID);
+    let cache = embedding_cache(config);
+    let is_new = OnnxEmbedder::is_runtime_compiled() && crate::model::fetch(&cache, model).await?;
+    let unavailable =
+        |error: String| ClientError::unavailable("embedding_model_unavailable", error, None);
+    let loaded = build_embedder_from_config(config);
+    match loaded.map_err(|error| unavailable(error.to_string()))? {
+        Some(ConfigurableEmbedder::Onnx(one)) => {
+            one.embed("ready")
+                .map_err(|error| unavailable(error.to_string()))?;
+            let cache = cache.display();
+            done(match is_new {
+                true => format!("fetched the ONNX model to {cache}. A daemon that already runs needs 'potpie daemon restart' to use it"),
+                false => format!("the ONNX model in {cache} is ready"),
+            })
+        }
+        _ if OnnxEmbedder::is_runtime_compiled() => {
+            // `auto` hides why. Setup is the place to say it.
+            let config = OnnxEmbedderConfig::new(model, &cache);
+            let why = OnnxEmbedder::load(config).err();
+            let why = why.map_or(String::new(), |error| format!(": {error}"));
+            Err(unavailable(format!(
+                "the built-in hashing embedder is used{why}"
+            )))
+        }
+        _ => skipped("this build has no ONNX Runtime, so the built-in hashing embedder is used"),
     }
 }

@@ -636,6 +636,45 @@ impl ScopedPot {
         done.map(drop)
     }
 
+    /// Forgets the vectors that another embedder made, and marks what needs new
+    /// ones (`IDX-9`). It embeds nothing.
+    pub fn take_over_vectors(&self) -> Result<(), StoreError> {
+        let Some(embedder) = self.embedder() else {
+            return Ok(());
+        };
+        let own = (embedder.embedder_id(), embedder.dimensions());
+        let is_other = |bound: Option<(String, usize)>| {
+            bound.is_some_and(|(id, size)| (id.as_str(), size) != own)
+        };
+        let pot_id = self.pot_id();
+        if is_other(self.graph().claim_index_status(pot_id)?.embedder) {
+            self.graph().rebuild_claim_index(pot_id)?;
+        }
+        if let Some(documents) = self.stores().resources.as_deref() {
+            if is_other(documents.resource_index_status(pot_id)?.embedder) {
+                documents.rebuild_resource_index(pot_id, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Embeds up to `budget` claims and as many passages that wait for a
+    /// vector. Says whether another call can do more.
+    pub fn catch_up(&self, budget: usize) -> Result<bool, StoreError> {
+        let Some(embedder) = self.embedder() else {
+            return Ok(false);
+        };
+        let pot_id = self.pot_id();
+        let claims = self.graph().embed_claims(pot_id, embedder, budget)?;
+        let passages = match self.stores().resources.as_deref() {
+            Some(documents) => documents.embed_pending(pot_id, embedder, budget)?,
+            None => (0, 0),
+        };
+        Ok([claims, passages]
+            .iter()
+            .any(|(done, left)| *done > 0 && *left > 0))
+    }
+
     /// Embeds what a commit wrote. The commit has landed, so a failure does not
     /// change its answer: the claims stay pending (`IDX-2`).
     fn embed_written(&self, commit: &Commit) {

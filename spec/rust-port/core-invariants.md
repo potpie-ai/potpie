@@ -295,6 +295,7 @@ The claims of a pot are in LMDB. Their vectors are in files beside it, because a
 - **IDX-6 (Lock Order):** Nobody waits for the file lock inside an LMDB transaction. A drain that holds the file lock may have to grow the map, and growing waits for the readers of its process.
 - **IDX-7 (Turnstile):** A search passes a second lock before it shares the files, and a waiting drain holds that lock. Searches that overlap can therefore not keep a drain waiting forever.
 - **IDX-8 (One Embedder):** The files name their embedder. Another embedder is refused until the index is made again, which marks every claim before it empties the files.
+- **IDX-9 (Catching Up):** A daemon that starts with another embedder makes the index of each pot again before it is ready, by marking and without embedding. After that it embeds, in small steps beside the searches, whatever waits from that, from an upgrade or from a crash. Until then a claim is found by its words.
 
 A vector has the ordinal of its claim in LMDB, which no other claim ever gets. A vector that is left behind is therefore never measured.
 
@@ -427,7 +428,17 @@ Python releases wrote homes in format 1, 2 and 3. The native release writes form
 - **UPG-6 (Complete or Refused):** Pot and record IDs, revisions, ended, retired and parallel claims, receipts, plans with their idempotency keys, inbox items, and every revision of a document are kept. The upgrade counts and hashes them on both sides, and a difference stops it. A home with journal entries is refused, because no release could make them and the upgrade cannot convert them. Vectors and other indexes are made again.
 - **UPG-7 (Old Plans):** A plan with a receipt is committed, and a retry with its key finds it, because its fingerprint is worked out again from the stored request. Any other plan becomes a `conflict`: its frozen change cannot be proven here, so its key is free and the caller asks for a new proposal.
 - **UPG-8 (Going Back):** `potpie setup --restore-backup` puts the old home back, `format.json` last. It refuses once the new stores have a write, because the old ones do not have it. After that a problem is repaired in the new home.
+- **UPG-9 (Which Program):** A native install leaves the programs of an older release alone, because their Python can be the only reader of an old graph. `setup` says which `potpie` and `potpie-daemon` a terminal starts, and how to remove an older one.
 
 A home can hold the data of several backends. The upgrade converts the one that its settings name. The others go to the backup, and the answer names each that has data.
 
 `tla/HomeUpgrade.tla` checks UPG-4, UPG-5 and UPG-8 with an old writer that takes no lock, an upgrade that stops at every step, and power failures. Four weaker versions must fail: a switch before the sync, a switch without the comparison, old stores that move before the switch, and a restore after a new write.
+
+## 30. Embedding Model Files (`potpie_embed_onnx`, `potpie-cli/src/model.rs`)
+
+The built-in hashing embedder needs no file. Real embeddings need the library of ONNX Runtime and the files of `all-MiniLM-L6-v2`, together about 110 MB. They are in `<home>/models/onnx`, or in the folder that `embedding_cache` names.
+
+- **EMB-1 (Only Setup):** Only `potpie setup` downloads them, unless the mode is `local` or `none`. The daemon and all other commands never use the network for a model.
+- **EMB-2 (Pinned):** The program contains the address, the size and the SHA-256 of each file. A file gets its name only after its content matches. Setup checks them again on each run and replaces a damaged one. Another `embedding_model` has no pinned files, so the user puts them there.
+- **EMB-3 (Which Library):** ONNX Runtime comes from `ORT_DYLIB_PATH` or from the pinned file, and never from the search path of the system. Windows has an old one there.
+- **EMB-4 (Without Files):** `auto` goes on with hashing, and setup says why. `onnx` refuses to start.

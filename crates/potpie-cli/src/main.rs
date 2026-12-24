@@ -17,6 +17,7 @@ mod documents;
 mod graph;
 mod hosts;
 mod ledger;
+mod model;
 mod pots;
 mod reading;
 mod resources;

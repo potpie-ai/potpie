@@ -285,15 +285,12 @@ fn installed_pythons() -> Vec<PathBuf> {
         true => ("Scripts", "python.exe"),
         false => ("bin", "python"),
     };
-    let home = variable("HOME")
-        .or(variable("USERPROFILE"))
-        .map(PathBuf::from);
     let mut tools: Vec<PathBuf> = variable("UV_TOOL_DIR")
         .map(PathBuf::from)
         .into_iter()
         .collect();
     tools.extend(variable("APPDATA").map(|data| PathBuf::from(data).join("uv/tools")));
-    if let Some(home) = home {
+    if let Some(home) = std::env::home_dir() {
         for place in [
             ".local/share/uv/tools",
             ".local/share/pipx/venvs",

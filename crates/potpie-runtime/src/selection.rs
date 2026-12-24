@@ -222,7 +222,7 @@ fn default_pot<'a>(
 fn local_key(value: &str) -> Option<String> {
     let path = match value.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-            PathBuf::from(std::env::var_os("HOME")?).join(rest.trim_start_matches('/'))
+            std::env::home_dir()?.join(rest.trim_start_matches('/'))
         }
         _ => std::path::absolute(value).ok()?,
     };

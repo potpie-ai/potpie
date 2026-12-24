@@ -16,6 +16,7 @@ pub mod ui;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -26,7 +27,7 @@ use axum::routing::post;
 use axum::Router;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use potpie_engine::Engine;
+use potpie_engine::{Engine, ScopedPot};
 use potpie_protocol::LifecycleState;
 use potpie_runtime::config::{
     generate_bearer_token, remove_daemon_records, select_uds_path, write_daemon_records,
@@ -91,6 +92,8 @@ pub struct RunningDaemon {
     ui_task: tokio::task::JoinHandle<()>,
     uds_path: Option<PathBuf>,
     following: Option<Following>,
+    stop_embedding: Arc<AtomicBool>,
+    embedding: tokio::task::JoinHandle<()>,
     /// Tells an upgrade that the stores are open (`UPG-2`).
     _in_use: std::fs::File,
 }
@@ -132,6 +135,16 @@ impl RunningDaemon {
             }
             is_there
         });
+
+        let live = pots.list_pots().unwrap_or_default();
+        let live = live.into_iter().filter(|pot| !pot.archived);
+        let live: Vec<_> = live
+            .map(|pot| engine.pot(pot.pot_id.as_str().into(), "daemon"))
+            .collect();
+        for pot in &live {
+            pot.take_over_vectors()
+                .map_err(|e| format!("failed to prepare the vectors: {e}"))?;
+        }
 
         let shutdown_signal = Arc::new(ShutdownSignal::new());
 
@@ -277,6 +290,10 @@ impl RunningDaemon {
             Following::start(config.home.clone(), stream, pot)
         });
 
+        let is_stopping = Arc::new(AtomicBool::new(false));
+        let stop_embedding = Arc::clone(&is_stopping);
+        let embedding = tokio::task::spawn_blocking(move || embed_waiting(&live, &is_stopping));
+
         Ok(Self {
             instance_id,
             home: config.home,
@@ -292,6 +309,8 @@ impl RunningDaemon {
             ui_task,
             uds_path,
             following,
+            stop_embedding,
+            embedding,
             _in_use: in_use,
         })
     }
@@ -309,6 +328,8 @@ impl RunningDaemon {
         if let Some(following) = self.following.take() {
             following.stop().await;
         }
+        self.stop_embedding.store(true, Ordering::Relaxed);
+        let _ = self.embedding.await;
         self.engine.coordinator().drain_and_stop().await;
         if let Some(tx) = self.ops_stop.take() {
             let _ = tx.send(());
@@ -322,6 +343,27 @@ impl RunningDaemon {
             let _ = std::fs::remove_file(sock);
         }
         remove_daemon_records(&self.home, &self.instance_id);
+    }
+}
+
+/// Embeds what an upgrade, a crash or another embedder left (`IDX-9`). Searches
+/// go on meanwhile, so each step is small.
+fn embed_waiting(pots: &[ScopedPot], is_stopping: &AtomicBool) {
+    for pot in pots {
+        loop {
+            if is_stopping.load(Ordering::Relaxed) {
+                return;
+            }
+            match pot.catch_up(32) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => {
+                    let id = pot.pot_id().as_str();
+                    eprintln!("potpie-daemon left claims of {id} without vectors: {error}");
+                    break;
+                }
+            }
+        }
     }
 }
 

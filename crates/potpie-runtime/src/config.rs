@@ -56,10 +56,7 @@ pub fn default_home() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    if let Ok(home) = env::var("HOME") {
-        return PathBuf::from(home).join(".potpie");
-    }
-    PathBuf::from(".potpie")
+    env::home_dir().unwrap_or_default().join(".potpie")
 }
 
 /// Atomically write bytes to `path` via sibling temp file + `sync_all` + rename,

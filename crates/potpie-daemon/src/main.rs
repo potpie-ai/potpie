@@ -30,13 +30,21 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     ui_port: u16,
 
-    /// Path to built Vite frontend assets (`dist/`).
+    /// The built pages of the graph explorer. Without it, the folder `ui` next
+    /// to this program.
     #[arg(long)]
     ui_dist: Option<PathBuf>,
 
     /// Durability mode for LMDB (`strict` or `bulk`).
     #[arg(long, default_value = "strict")]
     durability: String,
+}
+
+/// Where a release has the pages.
+fn installed_ui() -> Option<PathBuf> {
+    let program = std::env::current_exe().and_then(std::fs::canonicalize);
+    let folder = program.ok()?.with_file_name("ui");
+    folder.join("index.html").is_file().then_some(folder)
 }
 
 #[tokio::main]
@@ -57,7 +65,7 @@ async fn main() {
         home,
         tcp_addr: args.tcp,
         ui_addr: SocketAddr::from(([127, 0, 0, 1], args.ui_port)),
-        ui_dist_dir: args.ui_dist,
+        ui_dist_dir: args.ui_dist.or_else(installed_ui),
         durability,
         ledger,
     };
