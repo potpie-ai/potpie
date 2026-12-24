@@ -66,7 +66,7 @@ fn read_documents(archive: Value) -> Result<Documents, BoundaryError> {
     read_snapshot_files(&archive.files).map_err(|error| store_to_proto(error.into()))
 }
 
-fn provenance(actor: &str, message: &str, now: UtcMicros) -> ProvenanceContext {
+pub(crate) fn provenance(actor: &str, message: &str, now: UtcMicros) -> ProvenanceContext {
     ProvenanceContext {
         actor_user_id: Some(actor.to_owned()),
         message: Some(message.to_owned()),

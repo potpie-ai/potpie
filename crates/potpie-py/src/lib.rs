@@ -20,7 +20,9 @@ use potpie_core::ontology::{
 };
 use potpie_embed_onnx::{ConfigurableEmbedder, EmbedderMode};
 use potpie_engine::{Engine, Stores};
-use potpie_protocol::{decode_payload, BoundaryError, ErrorCategory, Operation, PROTOCOL_VERSION};
+use potpie_protocol::{
+    decode_payload, BoundaryError, ErrorCategory, Operation, CATALOG_FINGERPRINT, PROTOCOL_VERSION,
+};
 use potpie_runtime::config::{ConfigStore, LocalPotCatalog, LocalStateError};
 use potpie_runtime::endpoint::{
     CompatibilityPolicy, HostIdentity, OperationEndpoint, ShutdownSignal,
@@ -28,7 +30,6 @@ use potpie_runtime::endpoint::{
 use potpie_runtime::local::{
     build_embedder_from_config, local_store_options_from_config, open_stores,
 };
-use potpie_runtime::protocol::draft_catalog_fingerprint;
 use potpie_store_api::{DurabilityMode, PotId};
 use potpie_store_memory::{
     MemoryGraphStore, MemoryInboxStore, MemoryPlanStore, MemoryResourceStore,
@@ -461,7 +462,7 @@ fn py_make_claim_key(
 
 #[pyfunction]
 fn py_operation_catalog_fingerprint() -> String {
-    draft_catalog_fingerprint()
+    CATALOG_FINGERPRINT.to_owned()
 }
 
 #[pyfunction]

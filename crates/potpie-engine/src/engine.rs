@@ -20,8 +20,8 @@ use potpie_protocol::results::{
     AgentEnvelope, DataPlaneStatus, GraphEntitySearchResult, GraphReadResult, RecordReceipt,
 };
 use potpie_protocol::{
-    BoundaryError, ErrorCategory, JsonMap, LifecycleState, Operation, OperationResult,
-    OperationSet, Payload, RetryPosture, Safety,
+    BoundaryError, ErrorCategory, JsonMap, LifecycleState, Operation, OperationResult, Payload,
+    RetryPosture, Safety,
 };
 use potpie_store_api::{
     claim_text, Candidates, ClaimQueryFilter, Embedder, GraphCounts, GraphSlice, GraphStore,
@@ -33,6 +33,7 @@ use tokio::sync::Semaphore;
 
 use crate::coordinator::{conflict_requirements, OperationCoordinator};
 use crate::graph::ScopedGraph;
+use crate::nudge::Told;
 use crate::plans::{self, Ask, Commit, Plans, Written};
 use crate::read::Question;
 use crate::record::Prepared;
@@ -92,6 +93,7 @@ struct Shared {
     coordinator: OperationCoordinator,
     /// One permit for each operation that runs on a blocking thread.
     slots: Semaphore,
+    told: Told,
 }
 
 impl Engine {
@@ -108,6 +110,7 @@ impl Engine {
                 stores,
                 coordinator: OperationCoordinator::new(state),
                 slots: Semaphore::new(cores * 2),
+                told: Told::default(),
             }),
         }
     }
@@ -280,6 +283,11 @@ impl ScopedPot {
         }
     }
 
+    /// Who was nudged about what.
+    pub(crate) fn told(&self) -> &Told {
+        &self.engine.shared.told
+    }
+
     pub(crate) fn actor(&self) -> &str {
         &self.actor.id
     }
@@ -299,6 +307,8 @@ impl ScopedPot {
                 | Operation::RollbackPreview
                 | Operation::ApplyPreview
                 | Operation::DisableRollback
+                | Operation::RebuildCommits
+                | Operation::Repair
                 | Operation::ResourceIndexStatus
                 | Operation::ResourceIndexBuild
                 | Operation::ResourceIndexRebuild
@@ -480,7 +490,12 @@ impl ScopedPot {
                     .map(OperationResult::History)
             }
             Payload::Quality(request) => {
-                quality::quality(&self.seen(), &request).map(OperationResult::Quality)
+                // Nobody can check the part of an index that they do not see.
+                let broken = || match self.is_restricted() {
+                    true => Ok(None),
+                    false => self.broken_indexes().map(Some),
+                };
+                quality::quality(&self.seen(), &request, broken).map(OperationResult::Quality)
             }
             Payload::SearchEntities(request) => self
                 .search_entities(&request)
@@ -576,6 +591,18 @@ impl ScopedPot {
             Payload::ResourceIndexRebuild(request) => self
                 .rebuild_index(request.doc.as_deref())
                 .map(OperationResult::ResourceIndexRebuild),
+            Payload::VerifyCommit(request) => self
+                .writes()
+                .verify(&request.plan_id)
+                .map(OperationResult::VerifyCommit),
+            Payload::RebuildCommits(_) => {
+                journal::rebuild(self.graph(), self.pot_id()).map(OperationResult::RebuildCommits)
+            }
+            Payload::Repair(request) => self.repair(request.targets).map(OperationResult::Repair),
+            Payload::Nudge(request) => self.nudge(request).map(OperationResult::Nudge),
+            Payload::SubmitEvent(_) | Payload::SubmitArtifact(_) | Payload::ProcessingStatus(_) => {
+                Err(not_ingesting())
+            }
             other => Err(unregistered(other.operation().as_str())),
         }
     }
@@ -802,7 +829,7 @@ impl ScopedPot {
         Ok(found)
     }
 
-    fn read_view(&self, request: ReadRequest) -> Result<GraphReadResult, BoundaryError> {
+    pub(crate) fn read_view(&self, request: ReadRequest) -> Result<GraphReadResult, BoundaryError> {
         let reading = match view::plan(request, self.match_mode())? {
             view::Plan::Read(reading) => reading,
             view::Plan::Refused(refused) => {
@@ -962,20 +989,14 @@ pub fn store_to_proto(err: StoreError) -> BoundaryError {
     }
 }
 
-const NOT_IMPLEMENTED: OperationSet = OperationSet::EMPTY
-    .with(Operation::Repair)
-    .with(Operation::VerifyCommit)
-    .with(Operation::RebuildCommits)
-    .with(Operation::Nudge)
-    .with(Operation::SubmitEvent)
-    .with(Operation::SubmitArtifact)
-    .with(Operation::ProcessingStatus);
-
-/// The operations that [`ScopedPot::execute`] answers.
-pub fn implemented() -> impl Iterator<Item = Operation> {
-    OperationSet::ENGINE
-        .iter()
-        .filter(|operation| !NOT_IMPLEMENTED.contains(*operation))
+/// A host that turns events into claims answers these itself.
+fn not_ingesting() -> BoundaryError {
+    BoundaryError::new(
+        ErrorCategory::Dependency,
+        "unavailable",
+        "this host does not process events",
+    )
+    .next_action("Record what the event says with `potpie record`, or use a managed host.")
 }
 
 fn unregistered(operation: &str) -> BoundaryError {

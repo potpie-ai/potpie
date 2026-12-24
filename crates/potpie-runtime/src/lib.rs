@@ -5,12 +5,10 @@
 //! - `local`: the stores of a home.
 //! - `endpoint`: `POST /v1/operations` without a transport. It authenticates,
 //!   decodes, selects the pot and calls `potpie-engine`.
-//! - `protocol`: what this build serves of the wire protocol.
 
 #![forbid(unsafe_code)]
 
 pub mod config;
 pub mod endpoint;
 pub mod local;
-pub mod protocol;
 mod selection;

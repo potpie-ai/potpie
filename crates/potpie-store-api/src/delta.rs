@@ -12,7 +12,7 @@ use potpie_core::claims::{
     validate_incarnation_history, ClaimInterval, ClaimLifecycleError, ClaimRow,
     ClaimWriteResolution, UtcMicros,
 };
-use potpie_core::identity::{claim_record_id, sha256_hex};
+use potpie_core::identity::{claim_record_id, entity_key_prefix, sha256_hex};
 use potpie_core::journal::{
     changed_fields, AccessLevel, CommitHeader, JournalError, JournalRecord, JournalRecordKind,
     JournalState, RecordChange, RestoreRecord, INVALID_JOURNAL,
@@ -460,6 +460,10 @@ impl<V: GraphView> Write<'_, V> {
             if !entity.labels.contains(label) {
                 entity.labels.push(*label);
             }
+        }
+        // The key says what an entity is (`FIX-2`).
+        if let Some(label) = entity_key_prefix(key).and_then(EntityLabel::from_prefix) {
+            entity.labels = vec![label];
         }
         entity.properties.extend(upsert.properties.clone());
         change.after = Some(entity);

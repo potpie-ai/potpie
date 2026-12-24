@@ -13,7 +13,6 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use potpie_engine::engine::implemented;
 use potpie_engine::{workbench, Engine};
 use potpie_store_api::PotId;
 use sha2::{Digest, Sha256};
@@ -22,13 +21,12 @@ use tokio::sync::Notify;
 use potpie_protocol::{
     decode_request, encode_failure, encode_success, http_status, is_confirmed, request_identity,
     BoundaryError, Call, Control, DaemonBuild, DaemonStatusResult, ErrorCategory, HandshakePayload,
-    HandshakeResult, Operation, OperationRequest, OperationResult, Payload, RequestBody,
-    ResponseValue, RetryPosture, Selector, Served, ShutdownResult, TicketScope,
-    DEFAULT_MAX_REQUEST_BYTES, PROTOCOL_RANGE, PROTOCOL_VERSION,
+    HandshakeResult, Operation, OperationRequest, OperationResult, OperationSet, Payload,
+    RequestBody, ResponseValue, RetryPosture, Selector, Served, ShutdownResult, TicketScope,
+    CATALOG_FINGERPRINT, DEFAULT_MAX_REQUEST_BYTES, PROTOCOL_RANGE, PROTOCOL_VERSION,
 };
 
 use crate::config::LocalPotCatalog;
-use crate::protocol::{draft_catalog_fingerprint, served};
 use crate::selection::{catalog_unavailable, select};
 
 pub const STATELESS_TICKET: &str = "stateless";
@@ -132,7 +130,7 @@ impl CompatibilityPolicy {
         secret[16..].copy_from_slice(u2.as_bytes());
         Self::PerBoot {
             instance_id: instance_id.into(),
-            catalog_fingerprint: draft_catalog_fingerprint(),
+            catalog_fingerprint: CATALOG_FINGERPRINT.to_owned(),
             secret,
         }
     }
@@ -306,7 +304,7 @@ impl OperationEndpoint {
             compatibility,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             shutdown_signal,
-            served: served(),
+            served: Served::catalog(OperationSet::ENGINE),
         }
     }
 
@@ -482,7 +480,7 @@ impl OperationEndpoint {
             instance_id: self.identity.host_id.clone(),
             lifecycle_state: self.engine.coordinator().lifecycle_state(),
             capabilities: self.capabilities(),
-            operation_catalog_fingerprint: draft_catalog_fingerprint(),
+            operation_catalog_fingerprint: CATALOG_FINGERPRINT.to_owned(),
             compatibility_ticket: self.compatibility.issue_ticket(payload),
         })
     }
@@ -493,7 +491,8 @@ impl OperationEndpoint {
             .into_iter()
             .filter(|control| *control != Control::Shutdown || self.compatibility.serves_shutdown())
             .map(Control::as_str);
-        let mut names: Vec<String> = implemented()
+        let mut names: Vec<String> = OperationSet::ENGINE
+            .iter()
             .map(Operation::as_str)
             .chain(controls)
             .map(str::to_owned)
@@ -736,7 +735,7 @@ mod tests {
             "payload": {
                 "client_protocol_min": PROTOCOL_VERSION,
                 "client_protocol_max": PROTOCOL_VERSION, "expected_instance_id": null,
-                "client_operation_catalog_fingerprint": draft_catalog_fingerprint()
+                "client_operation_catalog_fingerprint": CATALOG_FINGERPRINT
             }
         }))
         .unwrap();
@@ -1036,7 +1035,7 @@ mod tests {
                     "payload": {
                         "client_protocol_min": PROTOCOL_VERSION,
                         "client_protocol_max": PROTOCOL_VERSION, "expected_instance_id": null,
-                        "client_operation_catalog_fingerprint": draft_catalog_fingerprint()
+                        "client_operation_catalog_fingerprint": CATALOG_FINGERPRINT
                     }
                 }))
                 .unwrap(),
@@ -1283,6 +1282,11 @@ mod tests {
             ),
             (
                 ask("nudge", active.clone(), null.clone()),
+                200,
+                "validation_error",
+            ),
+            (
+                ask("nudged", active.clone(), null.clone()),
                 400,
                 "operation_unknown",
             ),

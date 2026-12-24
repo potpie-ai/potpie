@@ -345,3 +345,26 @@ A plain `search` with the hash embedder, a release build and strict durability, 
 `crates/potpie-runtime/tests/retrieval.rs` asks 30 questions of 4,000 claims and compares the first five items with those of an engine that reads every claim. It found 149 of 150. The claims are synthetic, so this says little about real pots.
 
 `crates/potpie-engine/tests/recall.rs` records one item of each of the 15 types and asks for a word of each. Before these rules, a plain `search` had 1 of the 15 in first place.
+
+## 24. Repair (`potpie_engine::repair`)
+
+- **FIX-1 (Indexes):** `check_indexes` makes every index of a pot again from its claims, in one transaction, and counts the keys that differ. A repair replaces exactly those and moves the revision on, because a cached bitmap belongs to its revision (MAP-2). It changes no claim, so it is no commit. The `integrity` report runs the same check and writes nothing.
+- **FIX-2 (Types):** The prefix of a key says what an entity is. A write to an entity leaves only that type on it. A repair writes to each entity that has another one, as one commit that can be undone.
+- **FIX-3 (Summaries):** A reader makes a missing name or summary from what is stored (INS-5), and the store keeps only what someone wrote. There is nothing to repair, and the count is 0.
+- **FIX-4 (Vectors):** A repair embeds every claim that waits. If the caller names `semantic_index`, or if the vectors are from another embedder, it makes all of them again. A failure is a finding in the answer, because everything else is repaired.
+
+A repair without targets does all four. An unknown target is refused.
+
+## 25. Checking a Commit (`potpie_engine::verify`)
+
+- **VFY-1 (Never Writes the Plan):** `verify_commit` looks for the receipt first. A plan without one is `not_committed`, and the check does not try to commit it.
+- **VFY-2 (Matching, Changed Later or Wrong):** The check reads every record that the frozen change names: the claims it wrote, the ones it ended, and its entities. If all of them are as the plan left them, the outcome is `matching`. If one differs and the pot has moved on, a later commit did that, and the outcome is `superseded_retracted`. If the pot has not moved on, nothing can explain the difference, and the outcome is `mismatched`. That is the only outcome of a completed check that is not `ok`.
+- **VFY-3 (One Revision):** The revision is the same before and after the read. If another write comes in between, the check starts again, and after three times it is `inconclusive`.
+- **VFY-4 (With the Commit):** `commit` with `verify` runs the same check and returns it with its answer. A check that fails to run never changes whether the commit landed.
+
+## 26. Nudges (`potpie_core::nudge`, `potpie_engine::nudge`)
+
+- **NDG-1 (Fixed Policy):** An event has one action: it reads at most two views, or it says one instruction. No model decides. An unknown event is silent and `ok: false`.
+- **NDG-2 (A Read Like Any Other):** A nudge reads through `read`, with the same scope rules, limits and visibility. A view that does not take the scope adds nothing.
+- **NDG-3 (Told Once):** One session of one actor hears about a claim once. The engine remembers the 256 sessions that were used last, in memory. After a restart it can say something a second time, which costs a line and loses nothing.
+- **NDG-4 (Bounded):** A nudge names 1 to 50 items, and its first line says where they come from.

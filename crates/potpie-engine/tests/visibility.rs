@@ -6,9 +6,8 @@
 use std::sync::Arc;
 
 use potpie_core::visibility::{Allowed, Origin};
-use potpie_engine::engine::implemented;
 use potpie_engine::{Actor, Engine, ScopedPot, Stores};
-use potpie_protocol::{decode_payload, Operation};
+use potpie_protocol::{decode_payload, Operation, OperationSet};
 use potpie_store_memory::{
     HashEmbedder, MemoryGraphStore, MemoryInboxStore, MemoryPlanStore, MemoryResourceStore,
 };
@@ -148,6 +147,12 @@ fn no_answer_tells_a_restricted_reader_about_a_hidden_source() {
             json!({ "resource_ids": ["potpie://res/guide/a/0000@rev1"] }),
         ),
         ("inbox_add", json!({ "summary": "mine" })),
+        ("quality", json!({ "report": "integrity" })),
+        (
+            "nudge",
+            json!({ "event": "pre-deploy", "session_id": "s", "scope": web }),
+        ),
+        ("verify_commit", json!({ "plan_id": plan })),
     ];
     for (operation, payload) in &asked {
         let answer = get(&reader, operation, payload.clone()).to_string();
@@ -221,6 +226,8 @@ fn no_answer_tells_a_restricted_reader_about_a_hidden_source() {
         ),
         ("apply_preview", json!({ "preview_id": "x" })),
         ("disable_rollback", json!({})),
+        ("rebuild_commits", json!({})),
+        ("repair", json!({})),
         ("resource_index_status", json!({})),
         ("resource_index_build", json!({})),
         ("resource_index_rebuild", json!({})),
@@ -238,8 +245,20 @@ fn no_answer_tells_a_restricted_reader_about_a_hidden_source() {
         assert_eq!(refused, Err("scope_restricted".to_owned()), "{operation}");
         covered.push(operation);
     }
+    // A laptop does not process events.
+    let artifact = json!({ "source_system": "x", "artifact_type": "y", "artifact_id": "z" });
+    let event = json!({ "source_system": "x", "event_type": "y", "action": "z", "source_id": "1" });
+    for (operation, payload) in [
+        ("submit_event", event),
+        ("submit_artifact", artifact),
+        ("processing_status", json!({ "event_id": "x" })),
+    ] {
+        let refused = ask(&all, operation, payload);
+        assert_eq!(refused, Err("unavailable".to_owned()), "{operation}");
+        covered.push(operation);
+    }
     // A new operation needs a decision here.
-    for operation in implemented() {
+    for operation in OperationSet::ENGINE.iter() {
         assert!(covered.contains(&operation.as_str()), "{operation:?}");
     }
 }

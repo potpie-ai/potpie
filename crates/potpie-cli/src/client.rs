@@ -12,9 +12,9 @@ use potpie_protocol::{
     decode_payload, decode_response, BoundaryError, Call, DaemonStatusResult, DestructiveIntent,
     ErrorCategory, HandshakePayload, Operation, OperationRequest, OperationResult, Payload,
     Request as WireRequest, RequestBody, ResponseValue, Selector, ShutdownResult,
+    CATALOG_FINGERPRINT,
 };
 use potpie_runtime::config::{read_daemon_connection, DaemonDiscovery, LocalStateError};
-use potpie_runtime::protocol::draft_catalog_fingerprint;
 
 #[derive(Debug)]
 pub struct ClientError {
@@ -131,7 +131,7 @@ impl DaemonClient {
 
         let handshake = RequestBody::Handshake(HandshakePayload {
             expected_instance_id: Some(discovery.instance_id.clone()),
-            client_operation_catalog_fingerprint: draft_catalog_fingerprint(),
+            client_operation_catalog_fingerprint: CATALOG_FINGERPRINT.to_owned(),
             ..Default::default()
         });
         let ResponseValue::Handshake(answer) = exchange(&discovery, &token, handshake).await?

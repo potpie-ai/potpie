@@ -587,6 +587,19 @@ impl GraphInspection for MemoryGraphStore {
 }
 
 impl GraphAnalytics for MemoryGraphStore {
+    fn all_labels(&self, pot_id: &PotId) -> Result<Vec<(EntityKey, Vec<EntityLabel>)>, StoreError> {
+        self.with_pot_read(pot_id, |state| {
+            let entities = state.into_iter().flat_map(|state| state.entities.values());
+            let labels = entities.map(|one| (one.key.clone(), one.labels.clone()));
+            Ok(labels.collect())
+        })
+    }
+
+    /// It finds everything in the claims themselves.
+    fn check_indexes(&self, _: &PotId, _: bool) -> Result<BTreeMap<String, usize>, StoreError> {
+        Ok(BTreeMap::new())
+    }
+
     fn claim_summary(&self, reader: &Reader) -> Result<ClaimSummary, StoreError> {
         self.with_pot_read(&reader.pot_id, |state| {
             let claims = state.into_iter().flat_map(|state| state.claims.values());

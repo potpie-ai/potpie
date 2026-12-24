@@ -124,6 +124,8 @@ impl GraphInspection for Flaky {
 
 impl GraphAnalytics for Flaky {
     pass! {
+        all_labels(pot: &PotId) -> Result<Vec<(EntityKey, Vec<EntityLabel>)>, StoreError>;
+        check_indexes(pot: &PotId, repair: bool) -> Result<BTreeMap<String, usize>, StoreError>;
         counts(reader: &Reader) -> Result<GraphCounts, StoreError>;
         claim_summary(reader: &Reader) -> Result<ClaimSummary, StoreError>;
     }

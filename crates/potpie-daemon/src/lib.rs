@@ -357,8 +357,7 @@ mod tests {
     use super::*;
     use http_body_util::{BodyExt, Full};
     use hyper::Request;
-    use potpie_protocol::PROTOCOL_VERSION;
-    use potpie_runtime::protocol::draft_catalog_fingerprint;
+    use potpie_protocol::{CATALOG_FINGERPRINT, PROTOCOL_VERSION};
     use tempfile::tempdir;
 
     async fn http_tcp(
@@ -447,7 +446,7 @@ mod tests {
                         "client_protocol_min": PROTOCOL_VERSION,
                         "client_protocol_max": PROTOCOL_VERSION,
                         "expected_instance_id": null,
-                        "client_operation_catalog_fingerprint": draft_catalog_fingerprint()
+                        "client_operation_catalog_fingerprint": CATALOG_FINGERPRINT
                     }
                 }),
             )

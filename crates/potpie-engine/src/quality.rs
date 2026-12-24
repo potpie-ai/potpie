@@ -24,7 +24,6 @@ const REVIEW: &str = "Review findings, then use graph propose/commit for semanti
     fact corrections or graph inbox add for uncertain work.";
 const RUN_REPORT: &str = "Run the affected `graph quality <report>` command for details, then \
     use graph propose/commit for semantic corrections or graph inbox add for uncertain work.";
-const CHECK_BACKEND: &str = "Use graph status to inspect backend capabilities.";
 
 type Labels = BTreeMap<EntityKey, Vec<EntityLabel>>;
 type Properties = BTreeMap<EntityKey, BTreeMap<String, Value>>;
@@ -51,6 +50,7 @@ struct Found {
 pub(crate) fn quality(
     graph: &ScopedGraph<'_>,
     request: &QualityRequest,
+    broken_indexes: impl FnOnce() -> Result<Option<Vec<(String, usize)>>, BoundaryError>,
 ) -> Result<GraphQualityResult, BoundaryError> {
     let refuse = |message| BoundaryError::domain("validation_error", message);
     if request.report.trim().is_empty() {
@@ -87,18 +87,33 @@ pub(crate) fn quality(
         ontology_version: ONTOLOGY_VERSION.to_owned(),
     };
     if report == Report::Integrity {
-        answer.unsupported = vec![fields([
-            ("name", json!("analytics.integrity")),
-            ("reason", json!("not_implemented")),
-            (
-                "detail",
-                json!("this backend checks its whole pot on every write"),
-            ),
-        ])];
-        answer.metrics = fields([("issues", json!(0))]);
-        answer.status = "partial".to_owned();
-        answer.detail = Some("integrity has incomplete coverage on the active backend".to_owned());
-        answer.recommended_next_action = Some(CHECK_BACKEND.to_owned());
+        let Some(broken) = broken_indexes()? else {
+            answer.unsupported = vec![fields([
+                ("name", json!("analytics.integrity")),
+                ("reason", json!("scope_restricted")),
+                (
+                    "detail",
+                    json!("this check needs access to every source of the pot"),
+                ),
+            ])];
+            answer.status = "partial".to_owned();
+            return Ok(answer);
+        };
+        let issues: usize = broken.iter().map(|(_, count)| count).sum();
+        answer.metrics = fields([("issues", json!(issues))]);
+        let findings = broken.into_iter().map(|(index, count)| {
+            let summary = format!("{count} keys of the index of {index} differ from the claims");
+            GraphQualityFinding {
+                suggested_action: action(
+                    "operator_repair",
+                    "graph repair",
+                    "Make the index again from the claims.",
+                ),
+                ..finding("integrity", "error", summary, &[], &[], None)
+            }
+        });
+        answer.findings = findings.collect();
+        status(&answer.findings).clone_into(&mut answer.status);
         return Ok(answer);
     }
 

@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use heed::byteorder::BE;
-use heed::types::{Bytes, U64};
+use heed::types::{Bytes, Str, U64};
 use heed::{Database, RoTxn, RwTxn};
 use potpie_core::claims::{ClaimRow, UtcMicros};
 use potpie_core::inspection::{Overview, Walk, MAX_NODES};
@@ -237,6 +237,147 @@ enum Index {
     Word,
 }
 
+impl Index {
+    const ALL: [Self; 8] = [
+        Self::All,
+        Self::Predicate,
+        Self::Subject,
+        Self::Object,
+        Self::Subgraph,
+        Self::Environment,
+        Self::Minority,
+        Self::Word,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::All => "claims",
+            Self::Predicate => "predicates",
+            Self::Subject => "subjects",
+            Self::Object => "objects",
+            Self::Subgraph => "subgraphs",
+            Self::Environment => "environments",
+            Self::Minority => "ended claims",
+            Self::Word => "words",
+        }
+    }
+
+    fn table(self, db: &PotDb) -> &Database<Str, Bytes> {
+        match self {
+            Self::All => &db.meta,
+            Self::Predicate => &db.idx_predicate,
+            Self::Subject => &db.idx_subject,
+            Self::Object => &db.idx_object,
+            Self::Subgraph => &db.idx_subgraph,
+            Self::Environment => &db.idx_environment,
+            Self::Minority => &db.idx_minority,
+            Self::Word => &db.idx_word,
+        }
+    }
+}
+
+const ALL_CLAIMS: &str = "all_ordinals";
+
+/// The keys under which the indexes list a claim, except its words. The few
+/// claims that ended or were retired have an index of their own.
+fn index_keys(claim: &ClaimRow) -> [(Index, Option<&str>); 8] {
+    let ended = claim.interval.end().map(|_| "_invalidated");
+    [
+        (Index::All, Some(ALL_CLAIMS)),
+        (Index::Predicate, Some(&claim.predicate)),
+        (Index::Subject, Some(&claim.subject_key)),
+        (Index::Object, Some(&claim.object_key)),
+        (Index::Subgraph, claim.subgraph.as_deref()),
+        (Index::Environment, claim.environment.as_deref()),
+        (Index::Minority, ended),
+        (Index::Minority, claim.retired.then_some("_retired")),
+    ]
+}
+
+/// What is wrong with the indexes of a pot, and what should be there (`FIX-1`).
+#[derive(Default)]
+struct Broken {
+    bitmaps: Vec<(Index, String, RoaringBitmap)>,
+    record_ids: Vec<(String, Option<u32>)>,
+}
+
+impl Broken {
+    fn find(db: &PotDb, txn: &RoTxn<'_>) -> Result<Self, StoreError> {
+        let mut wanted: BTreeMap<(Index, String), RoaringBitmap> = BTreeMap::new();
+        let mut ordinals = BTreeMap::new();
+        for item in db.claims.iter(txn).map_err(map_heed_err)? {
+            let (ordinal, bytes) = item.map_err(map_heed_err)?;
+            let claim: ClaimRow = decode(bytes)?;
+            let words = QueryWords::new(&claim_text(&claim));
+            let words = words.iter().map(|word| (Index::Word, Some(word)));
+            for (index, key) in index_keys(&claim).into_iter().chain(words) {
+                if let Some(key) = key.filter(|key| is_key(key)) {
+                    let claims = wanted.entry((index, key.to_owned())).or_default();
+                    claims.insert(ordinal);
+                }
+            }
+            ordinals.insert(claim.record_id, ordinal);
+        }
+        let mut broken = Self::default();
+        for index in Index::ALL {
+            for item in index.table(db).iter(txn).map_err(map_heed_err)? {
+                let (key, bytes) = item.map_err(map_heed_err)?;
+                if index == Index::All && key != ALL_CLAIMS {
+                    continue;
+                }
+                let key = (index, key.to_owned());
+                let claims = wanted.remove(&key).unwrap_or_default();
+                let stored = RoaringBitmap::deserialize_from(bytes);
+                if stored.is_ok_and(|stored| stored == claims) {
+                    continue;
+                }
+                broken.bitmaps.push((key.0, key.1, claims));
+            }
+        }
+        let missing = wanted.into_iter();
+        let missing = missing.map(|((index, key), claims)| (index, key, claims));
+        broken.bitmaps.extend(missing);
+        for item in db.claim_by_record_id.iter(txn).map_err(map_heed_err)? {
+            let (id, ordinal) = item.map_err(map_heed_err)?;
+            let wanted = ordinals.remove(id);
+            if wanted != Some(ordinal) {
+                broken.record_ids.push((id.to_owned(), wanted));
+            }
+        }
+        let missing = ordinals.into_iter().map(|(id, at)| (id, Some(at)));
+        broken.record_ids.extend(missing);
+        Ok(broken)
+    }
+
+    fn count(&self) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        for (index, ..) in &self.bitmaps {
+            *counts.entry(index.name().to_owned()).or_default() += 1;
+        }
+        if !self.record_ids.is_empty() {
+            counts.insert("record IDs".to_owned(), self.record_ids.len());
+        }
+        counts
+    }
+
+    fn repair(&self, db: &PotDb, wtxn: &mut RwTxn<'_>) -> Result<(), TxnErr> {
+        for (index, key, claims) in &self.bitmaps {
+            write_bitmap(index.table(db), wtxn, key, claims)?;
+        }
+        for (id, ordinal) in &self.record_ids {
+            let table = &db.claim_by_record_id;
+            match ordinal {
+                Some(ordinal) => table.put(wtxn, id, ordinal),
+                None => table.delete(wtxn, id).map(drop),
+            }
+            .map_err(TxnErr::from_heed)?;
+        }
+        // A cached bitmap belongs to its revision (`MAP-2`).
+        let revision = Revision(db.read_revision(wtxn)?.0 + 1);
+        db.write_revision(wtxn, revision)
+    }
+}
+
 impl IndexMoves {
     /// Moves a claim from one key of an index to another.
     fn add(&mut self, index: Index, ordinal: u32, from: Option<&str>, to: Option<&str>) {
@@ -253,16 +394,7 @@ impl IndexMoves {
 
     fn write(self, db: &PotDb, wtxn: &mut RwTxn<'_>) -> Result<(), TxnErr> {
         for ((index, key), [gone, new]) in self.0 {
-            let index = match index {
-                Index::All => &db.meta,
-                Index::Predicate => &db.idx_predicate,
-                Index::Subject => &db.idx_subject,
-                Index::Object => &db.idx_object,
-                Index::Subgraph => &db.idx_subgraph,
-                Index::Environment => &db.idx_environment,
-                Index::Minority => &db.idx_minority,
-                Index::Word => &db.idx_word,
-            };
+            let index = index.table(db);
             let mut bitmap = read_bitmap(index, wtxn, &key)?;
             bitmap -= gone;
             bitmap |= new;
@@ -322,22 +454,14 @@ fn write_claim(
                 .map_err(TxnErr::from_heed)?;
         }
     }
-    // The few claims that ended or were retired have an index of their own.
-    type Key = for<'a> fn(&'a ClaimRow) -> Option<&'a str>;
-    let indexes: [(Index, Key); 8] = [
-        (Index::All, |_| Some("all_ordinals")),
-        (Index::Predicate, |one| Some(&one.predicate)),
-        (Index::Subject, |one| Some(&one.subject_key)),
-        (Index::Object, |one| Some(&one.object_key)),
-        (Index::Subgraph, |one| one.subgraph.as_deref()),
-        (Index::Environment, |one| one.environment.as_deref()),
-        (Index::Minority, |one| {
-            one.interval.end().map(|_| "_invalidated")
-        }),
-        (Index::Minority, |one| one.retired.then_some("_retired")),
-    ];
-    for (index, key) in indexes {
-        moves.add(index, ordinal, before.and_then(key), after.and_then(key));
+    let (old, new) = (before.map(index_keys), after.map(index_keys));
+    let index_of = |keys: &Option<[(Index, Option<_>); 8]>, at: usize| keys.map(|keys| keys[at]);
+    for at in 0..8 {
+        let (old, new) = (index_of(&old, at), index_of(&new, at));
+        if let Some((index, _)) = old.or(new) {
+            let key = |one: Option<(Index, Option<_>)>| one.and_then(|(_, key)| key);
+            moves.add(index, ordinal, key(old), key(new));
+        }
     }
     Ok(())
 }
@@ -1166,6 +1290,36 @@ impl GraphInspection for LmdbStore {
 // ---------------------------------------------------------------------------
 
 impl GraphAnalytics for LmdbStore {
+    fn all_labels(&self, pot_id: &PotId) -> Result<Vec<(EntityKey, Vec<EntityLabel>)>, StoreError> {
+        let db = self.pool.get_or_open(pot_id)?;
+        db.read_txn(|rtxn| {
+            let entities = db.entities.iter(rtxn).map_err(map_heed_err)?;
+            let labels = entities.map(|item| {
+                let (_, bytes) = item.map_err(map_heed_err)?;
+                let entity: GraphEntity = decode(bytes)?;
+                Ok((entity.key, entity.labels))
+            });
+            labels.collect()
+        })
+    }
+
+    fn check_indexes(
+        &self,
+        pot_id: &PotId,
+        repair: bool,
+    ) -> Result<BTreeMap<String, usize>, StoreError> {
+        let db = self.pool.get_or_open(pot_id)?;
+        let counts = db.read_txn(|rtxn| Ok(Broken::find(&db, rtxn)?.count()))?;
+        if !repair || counts.is_empty() {
+            return Ok(counts);
+        }
+        db.write_txn(|wtxn| {
+            let broken = Broken::find(&db, wtxn)?;
+            broken.repair(&db, wtxn)?;
+            Ok(broken.count())
+        })
+    }
+
     fn claim_summary(&self, reader: &Reader) -> Result<ClaimSummary, StoreError> {
         let db = self.pool.get_or_open(&reader.pot_id)?;
         db.read_txn(|rtxn| {
@@ -1791,6 +1945,53 @@ mod tests {
             let store = LmdbStore::open(dir.path(), options).unwrap();
             conformance::verify_claim_index_contract(&store);
         }
+    }
+
+    /// FIX-1: a write keeps every index true, and a repair makes damaged ones
+    /// again.
+    #[test]
+    fn a_repair_makes_only_damaged_indexes_again() {
+        let (_dir, store) = temp_store();
+        conformance::verify_settled_write_contract(&store);
+        conformance::verify_candidates_contract(&store);
+        for pot in ["pot-settled", "pot-candidates"] {
+            let sound = store.check_indexes(&PotId::from(pot), true).unwrap();
+            assert_eq!(sound, BTreeMap::new());
+        }
+
+        let pot = PotId::from("pot-candidates");
+        let revision = store.current_version(&pot).unwrap();
+        let every = ClaimQueryFilter {
+            predicates: vec!["OWNED_BY".into()],
+            ..Default::default()
+        };
+        let find = || store.find_claims(&Reader::whole(&pot), &every).unwrap();
+        let before = find();
+        assert!(before.len() > 40);
+        let db = store.pool.get_or_open(&pot).unwrap();
+        db.write_txn(|wtxn| {
+            let gone = db.idx_predicate.delete(wtxn, "OWNED_BY");
+            gone.map_err(TxnErr::from_heed)?;
+            db.idx_word.clear(wtxn).map_err(TxnErr::from_heed)?;
+            let ghost = RoaringBitmap::from_iter([9_999]);
+            write_bitmap(&db.idx_subject, wtxn, "service:ghost", &ghost)?;
+            let ids = &db.claim_by_record_id;
+            ids.delete(wtxn, &before[0].record_id)
+                .map_err(TxnErr::from_heed)?;
+            ids.put(wtxn, "ghost", &7).map_err(TxnErr::from_heed)
+        })
+        .unwrap();
+        let found = store.check_indexes(&pot, false).unwrap();
+        assert_eq!(found["predicates"], 1);
+        assert_eq!(found["subjects"], 1);
+        assert_eq!(found["record IDs"], 2);
+        assert!(found["words"] > 3);
+        assert_eq!(store.current_version(&pot).unwrap(), revision);
+
+        assert_eq!(store.check_indexes(&pot, true).unwrap(), found);
+        assert_eq!(store.check_indexes(&pot, false).unwrap(), BTreeMap::new());
+        assert!(store.current_version(&pot).unwrap() > revision);
+        assert_eq!(find(), before);
     }
 
     #[test]

@@ -16,6 +16,7 @@ pub mod include;
 pub mod inspection;
 pub mod journal;
 pub mod mutations;
+pub mod nudge;
 pub mod ontology;
 pub mod quality;
 pub mod ranking;

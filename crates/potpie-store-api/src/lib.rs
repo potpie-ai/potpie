@@ -592,6 +592,16 @@ pub trait GraphInspection: Send + Sync {
 
 pub trait GraphAnalytics: Send + Sync {
     fn counts(&self, reader: &Reader) -> Result<GraphCounts, StoreError>;
+    /// The labels of every entity, for a repair (`FIX-2`).
+    fn all_labels(&self, pot_id: &PotId) -> Result<Vec<(EntityKey, Vec<EntityLabel>)>, StoreError>;
+    /// Compares every index with the claims, in one transaction, and returns
+    /// how many of its keys differ. With `repair` it also makes those again
+    /// (`FIX-1`).
+    fn check_indexes(
+        &self,
+        pot_id: &PotId,
+        repair: bool,
+    ) -> Result<BTreeMap<String, usize>, StoreError>;
     /// Sums up the claims of a pot where they are stored.
     fn claim_summary(&self, reader: &Reader) -> Result<ClaimSummary, StoreError>;
 }

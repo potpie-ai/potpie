@@ -87,6 +87,16 @@ pub(crate) fn disable_rollback(graph: &dyn GraphStore, pot_id: &PotId) -> Answer
     answer(shown, INVALID_JOURNAL)
 }
 
+/// A listing reads the journal itself, so there is no index to make again.
+pub(crate) fn rebuild(graph: &dyn GraphStore, pot_id: &PotId) -> Answer {
+    let state = graph.journal_status(pot_id);
+    let shown = state.map(|state| {
+        let max_page_size = state.limits.max_page_size.min(200);
+        json!({ "ok": true, "coverage": coverage(&state, max_page_size) })
+    });
+    answer(shown, INVALID_JOURNAL)
+}
+
 /// Where a listing goes on, and what it lists (JRN-8).
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Cursor {

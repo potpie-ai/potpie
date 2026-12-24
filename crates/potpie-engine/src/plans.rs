@@ -444,7 +444,7 @@ impl Plans<'_> {
         })
     }
 
-    fn revision(&self) -> Result<u64, BoundaryError> {
+    pub fn revision(&self) -> Result<u64, BoundaryError> {
         let revision = self.graph.current_version(self.pot_id);
         revision.map(|revision| revision.0).map_err(store_to_proto)
     }
@@ -752,6 +752,10 @@ impl Plans<'_> {
         commit: Commit,
         verify: bool,
     ) -> Result<GraphMutationCommitResult, BoundaryError> {
+        let verification = match verify && commit.landed() {
+            true => Some(self.verified(&commit)?),
+            false => None,
+        };
         let Commit { plan, change, end } = commit;
         let (ok, detail, next_action) = match end {
             End::Landed { before: true } => (true, Some("plan was already committed".into()), None),
@@ -781,7 +785,11 @@ impl Plans<'_> {
             diff: diff(&change),
             claim_keys: claim_keys(&change),
             approval: approval(&plan),
-            verification: None,
+            verification_state: match &verification {
+                Some(verification) => verification.state.clone(),
+                None => "not_requested".to_owned(),
+            },
+            verification,
             detail,
             recommended_next_action: next_action,
             graph_contract_version: GRAPH_CONTRACT_VERSION.to_owned(),
@@ -797,10 +805,6 @@ impl Plans<'_> {
                 schema_version: 2,
                 fingerprint_version: 1,
             }),
-            verification_state: match ok && verify {
-                true => "deferred".to_owned(),
-                false => "not_requested".to_owned(),
-            },
         })
     }
 

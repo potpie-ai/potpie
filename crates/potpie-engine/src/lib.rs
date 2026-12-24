@@ -20,11 +20,14 @@ mod history;
 mod inbox;
 mod inspection;
 mod journal;
+mod nudge;
 mod plans;
 mod quality;
 mod read;
 mod record;
+mod repair;
 mod snapshots;
+mod verify;
 pub mod view;
 pub mod workbench;
 

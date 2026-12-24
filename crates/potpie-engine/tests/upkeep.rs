@@ -1,0 +1,151 @@
+//! Nudges, the check of a commit, and repairs (`NDG`, `VFY` and `FIX`).
+
+use std::sync::Arc;
+
+use potpie_core::snapshot::SnapshotV2;
+use potpie_engine::{Engine, ScopedPot, Stores};
+use potpie_protocol::{decode_payload, Operation};
+use potpie_store_api::{GraphSnapshot, PotId, Revision};
+use potpie_store_memory::{HashEmbedder, MemoryGraphStore, MemoryPlanStore};
+use serde_json::{json, Value};
+
+fn pot_with(graph: MemoryGraphStore) -> ScopedPot {
+    let engine = Engine::new(Stores {
+        graph: Arc::new(graph),
+        plans: Arc::new(MemoryPlanStore::new()),
+        embedder: Some(Arc::new(HashEmbedder::default())),
+        inbox: None,
+        resources: None,
+        profile: "memory",
+    });
+    engine.pot("pot".into(), "test")
+}
+
+fn ask(pot: &ScopedPot, operation: &str, payload: Value) -> Value {
+    let operation = Operation::from_name(operation).unwrap();
+    let payload = decode_payload(operation, &payload.to_string()).unwrap();
+    serde_json::to_value(pot.execute(payload).unwrap()).unwrap()
+}
+
+fn rule(pot: &ScopedPot, text: &str) {
+    let record = json!({
+        "record_type": "preference", "summary": text, "source_refs": ["pr-7"],
+        "details": { "policy_kind": "tooling", "prescription": text },
+    });
+    assert_eq!(ask(pot, "record", record)["accepted"], true);
+}
+
+fn owner(team: &str) -> Value {
+    json!({ "op": "assert_claim", "subject": "service:web", "predicate": "OWNED_BY",
+        "object": format!("team:{team}"), "truth": "user_decision",
+        "description": format!("{team} owns web") })
+}
+
+/// NDG-1 to NDG-4.
+#[test]
+fn a_nudge_tells_each_session_once() {
+    let pot = pot_with(MemoryGraphStore::new());
+    let nudge = |event: &str, session: &str| {
+        let payload = json!({ "event": event, "session_id": session, "path": "src/a.py" });
+        ask(&pot, "nudge", payload)
+    };
+    assert_eq!(nudge("pre-edit", "one")["silent"], true);
+    rule(&pot, "use uv for packages");
+    let told = nudge("pre-edit", "one");
+    assert_eq!(told["silent"], false, "{told}");
+    let text = told["inject_context"].as_str().unwrap();
+    assert_eq!(text.matches("use uv for packages").count(), 1, "{text}");
+    assert!(text.contains("src=pr-7"), "{text}");
+    assert_eq!(nudge("pre_edit", "one")["silent"], true);
+    assert_eq!(nudge("pre_edit", "two")["silent"], false);
+
+    let said = nudge("stop", "one");
+    assert_eq!(
+        (&said["silent"], &said["views_read"]),
+        (&json!(false), &json!([]))
+    );
+    assert!(said["instruction"].as_str().unwrap().contains("Record"));
+    let unknown = nudge("lunch", "one");
+    assert_eq!(
+        (&unknown["ok"], &unknown["silent"]),
+        (&json!(false), &json!(true))
+    );
+}
+
+/// VFY-1, VFY-2 and VFY-4.
+#[test]
+fn a_check_tells_a_later_change_from_a_plan_that_never_landed() {
+    let pot = pot_with(MemoryGraphStore::new());
+    let propose = |mutation: Value| {
+        let plan = ask(&pot, "propose", json!({ "mutation": mutation }));
+        assert_eq!(plan["ok"], true, "{plan}");
+        plan["plan_id"].as_str().unwrap().to_owned()
+    };
+    let check = |plan: &str| ask(&pot, "verify_commit", json!({ "plan_id": plan }));
+    assert_eq!(check("mutation-plan:none")["status"], "not_committed");
+    let plan = propose(owner("a"));
+    let early = check(&plan);
+    assert_eq!(
+        (&early["ok"], &early["status"]),
+        (&json!(false), &json!("not_committed"))
+    );
+
+    let commit = json!({ "plan_id": plan, "verify": true, "approved_by": "me" });
+    let committed = ask(&pot, "commit", commit);
+    assert_eq!(committed["verification_state"], "completed", "{committed}");
+    assert_eq!(committed["verification"]["outcome"], "matching");
+    assert_eq!(committed["verification"]["readback_count"], 1);
+
+    // Another write about something else leaves it as it was.
+    rule(&pot, "use uv");
+    assert_eq!(check(&plan)["status"], "ok");
+    // A retraction ends the claim.
+    let mut retraction = owner("a");
+    retraction["op"] = json!("retract_claim");
+    let next = propose(retraction);
+    let commit = json!({ "plan_id": next, "approved_by": "me" });
+    assert_eq!(ask(&pot, "commit", commit)["ok"], true);
+    let later = check(&plan);
+    assert_eq!(
+        (&later["ok"], &later["outcome"]),
+        (&json!(true), &json!("superseded_retracted"))
+    );
+    assert_eq!(check(&next)["outcome"], "matching");
+}
+
+/// FIX-2 and FIX-4.
+#[test]
+fn a_repair_gives_entities_the_type_of_their_key() {
+    let graph = MemoryGraphStore::new();
+    let snapshot: SnapshotV2 = serde_json::from_value(json!({
+        "format_version": "2", "pot_id": "pot", "claims": [],
+        "entities": [
+            { "key": "service:web", "labels": ["Team", "Service"], "properties": {} },
+            { "key": "team:a", "labels": ["Team"], "properties": {} },
+        ],
+    }))
+    .unwrap();
+    let id = PotId::from("pot");
+    graph
+        .import_snapshot(&id, &snapshot, Revision(0), None, None)
+        .unwrap();
+    let pot = pot_with(graph);
+    rule(&pot, "use uv");
+    let repaired = ask(&pot, "repair", json!({}));
+    assert_eq!(repaired["repaired"]["entity_labels"], 1, "{repaired}");
+    assert_eq!(repaired["repaired"]["semantic_index"], 0);
+    assert_eq!(repaired["ok"], true);
+    let commits = ask(&pot, "commits", json!({}));
+    assert_eq!(commits["document"]["headers"][0]["origin"], "repair");
+
+    let again = ask(&pot, "repair", json!({ "targets": ["entity-labels"] }));
+    assert_eq!(again["repaired"], json!({ "entity_labels": 0 }));
+    let named = ask(&pot, "repair", json!({ "targets": ["semantic_index"] }));
+    assert!(
+        named["repaired"]["semantic_index"].as_i64() > Some(0),
+        "{named}"
+    );
+    let payload = json!({ "targets": ["everything"] }).to_string();
+    let payload = decode_payload(Operation::Repair, &payload).unwrap();
+    assert_eq!(pot.execute(payload).unwrap_err().code, "validation_error");
+}
