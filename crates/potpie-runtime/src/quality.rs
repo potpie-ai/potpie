@@ -806,7 +806,7 @@ fn python_text(text: &str) -> String {
     quoted
 }
 
-fn fields<const N: usize>(fields: [(&str, Value); N]) -> JsonMap {
+pub(crate) fn fields<const N: usize>(fields: [(&str, Value); N]) -> JsonMap {
     let fields = fields.map(|(name, value)| (name.to_owned(), value));
     fields.into_iter().collect()
 }

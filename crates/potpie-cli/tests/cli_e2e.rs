@@ -164,6 +164,17 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(code, 1, "{read}");
     assert_eq!(read["status"], "missing_required_scope");
 
+    let changes = ["graph", "history", "--entity", "service:payments-api"];
+    let (code, history) = run_cli(home, &changes);
+    assert_eq!(code, 0, "{history}");
+    let kinds = history["entries"].as_array().unwrap().iter();
+    let plans = kinds.filter(|entry| entry["kind"] == "plan");
+    assert_eq!(plans.count(), 2, "{history}");
+    let one = ["graph", "history", "--plan", &plan_id];
+    let (code, history) = run_cli(home, &one);
+    assert_eq!(code, 0, "{history}");
+    assert_eq!(history["entries"].as_array().unwrap().len(), 2, "{history}");
+
     let (code, health) = run_cli(home, &["graph", "quality"]);
     assert_eq!(code, 0, "{health}");
     assert_eq!(health["metrics"]["counts"]["claims"], 4);

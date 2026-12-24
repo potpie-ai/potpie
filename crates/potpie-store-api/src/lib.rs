@@ -528,8 +528,6 @@ pub trait GraphInspection: Send + Sync {
 pub trait GraphAnalytics: Send + Sync {
     fn counts(&self, pot_id: &PotId) -> Result<GraphCounts, StoreError>;
     fn freshness(&self, pot_id: &PotId) -> Result<GraphFreshness, StoreError>;
-    /// How many claims of a pot are not retired.
-    fn claim_count(&self, pot_id: &PotId) -> Result<u64, StoreError>;
     /// Sums up the claims of a pot where they are stored.
     fn claim_summary(&self, pot_id: &PotId) -> Result<ClaimSummary, StoreError>;
 }

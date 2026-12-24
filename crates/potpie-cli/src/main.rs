@@ -416,9 +416,26 @@ enum GraphCmd {
     Commit {
         plan_id: String,
     },
+    /// What changed in the pot, newest first.
     History {
+        /// The key of an entity, such as `service:web`.
+        #[arg(long)]
+        entity: Option<String>,
+        #[arg(long)]
+        claim: Option<String>,
+        #[arg(long)]
+        subgraph: Option<String>,
+        #[arg(long)]
+        plan: Option<String>,
+        #[arg(long)]
+        mutation: Option<String>,
+        /// Only changes at or after this ISO time.
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
         #[arg(long, default_value_t = 50)]
-        limit: u64,
+        limit: i64,
     },
     Export {
         #[arg(long)]
@@ -892,12 +909,30 @@ async fn run_graph(
                 )
                 .await
         }
-        GraphCmd::History { limit } => {
+        GraphCmd::History {
+            entity,
+            claim,
+            subgraph,
+            plan,
+            mutation,
+            since,
+            until,
+            limit,
+        } => {
             client
                 .call(
                     Operation::History,
                     pot_ref,
-                    serde_json::json!({ "limit": limit }),
+                    serde_json::json!({
+                        "entity_key": entity,
+                        "claim_key": claim,
+                        "subgraph": subgraph,
+                        "plan_id": plan,
+                        "mutation_id": mutation,
+                        "since": since,
+                        "until": until,
+                        "limit": limit,
+                    }),
                 )
                 .await
         }

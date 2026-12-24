@@ -326,7 +326,6 @@ pub fn verify_snapshot_and_query_contract<
     assert_eq!(counts.entity_count, 3);
     assert_eq!(counts.active_claim_count, 2);
     let summary = store.claim_summary(&pot_a).unwrap();
-    assert_eq!(store.claim_count(&pot_a).unwrap(), summary.claims);
     let start = Some(t1);
     assert_eq!(
         summary,

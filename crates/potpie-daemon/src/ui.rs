@@ -26,7 +26,7 @@ use potpie_core::inspection::{Overview, Walk};
 use potpie_core::journal::RestoreMode;
 use potpie_core::ontology::EntityLabel;
 use potpie_protocol::requests::{
-    CatalogRequest, DataPlaneStatusRequest, ReadRequest, SearchEntitiesRequest,
+    CatalogRequest, DataPlaneStatusRequest, HistoryRequest, ReadRequest, SearchEntitiesRequest,
 };
 use potpie_protocol::{BoundaryError, Operation, OperationResult, Payload};
 use potpie_runtime::config::{LocalPotCatalog, LocalStateError};
@@ -919,13 +919,18 @@ where
         Ok(id) => id,
         Err(r) => return r,
     };
-    match state.endpoint.runtime().dispatch(
-        &pot_id,
-        Operation::History,
-        &serde_json::json!({ "limit": q.limit.unwrap_or(50) }),
-        "ui",
-    ) {
-        Ok(val) => Json(val).into_response(),
+    let request = HistoryRequest {
+        limit: q.limit.unwrap_or(50).min(200) as i64,
+        include_claims: false,
+        ..Default::default()
+    };
+    match state
+        .endpoint
+        .runtime()
+        .execute(&pot_id, Payload::History(request), "ui")
+    {
+        Ok(OperationResult::History(result)) => Json(result).into_response(),
+        Ok(_) => unreachable!("a history answers with its own result"),
         Err(e) => proto_to_ui_error(e),
     }
 }

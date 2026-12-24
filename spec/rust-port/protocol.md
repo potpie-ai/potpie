@@ -68,43 +68,32 @@ A request that uses any of these is refused. It is never read as another value.
 
 The runtime, the daemon, the CLI and the draft wheel use the crate's envelope, selectors, confirmations, statuses, tickets and refusals. Two parts of the contract are still open:
 
-- **Payloads and results.** `catalog`, `data_plane_status`, `describe`, `graph_slice`, `inspect`, `neighborhood`, `quality`, `read`, `record`, `resolve`, `search`, `search_entities` and the seven `inbox_*` operations use their typed payload and result. For the other 23, `EngineRuntime` still reads and writes its own shapes, so the endpoint registers them as untyped ones. `TYPED` in `crates/potpie-runtime/src/protocol.rs` is the list. The endpoint publishes its own catalog fingerprint until every operation is on it. A released client therefore gets a control ticket and can only read the daemon's status and stop it.
+- **Payloads and results.** `catalog`, `data_plane_status`, `describe`, `graph_slice`, `history`, `inspect`, `neighborhood`, `quality`, `read`, `record`, `resolve`, `search`, `search_entities` and the seven `inbox_*` operations use their typed payload and result. For the other 22, `EngineRuntime` still reads and writes its own shapes, so the endpoint registers them as untyped ones. `TYPED` in `crates/potpie-runtime/src/protocol.rs` is the list. The endpoint publishes its own catalog fingerprint until every operation is on it. A released client therefore gets a control ticket and can only read the daemon's status and stop it.
 - **Host operations.** The local daemon answers `operation_unknown` to every `host.*` operation, as the reference does. Managed hosts serve them.
 
-`data_plane_status` answers as the reference does.
-
-`catalog` and `describe` answer as the reference does (WB-1, WB-2). `describe` reads no pot, so it needs no selected one.
-
-`neighborhood`, `inspect` and `graph_slice` return the same entities and claims as the reference (INS-1 to INS-5). The reference's stores differ in which stored fields an edge shows. The draft shows every field of the claim, as FalkorDB does, with lists and objects as JSON values and not as text. FalkorDB also lists `Entity` among the labels of every node. The draft leaves it out, as the in-memory reference does.
-
-`quality` answers as the reference does (QLT-1 to QLT-5), with the differences that the invariants list. Its `integrity` report is `partial`, as with the in-memory reference: the stores check a pot when they write and have no separate check yet. That check belongs with `repair`, in checkpoint 6.
-
-`search_entities` answers as the reference does (FND-1 to FND-5), with the three differences that the invariants list. With an embedder it scores a claim by the stored vectors, and checkpoint 5 replaces those.
-
-`resolve` and `search` answer in the reference's envelope, with the same families, coverage and budget (INC-1 to INC-3). Checkpoint 5 replaces how a family finds and ranks its items, so these parts wait for it:
-
-- **Rules of one family.** The reference shows one bug for several claims, follows a decision to its siblings, and drops weak matches from `docs` and `resources`. The draft ranks every claim that a family reads, in the same way.
-- **Exact identifiers.** The reference answers `PR #12` with that pull request or with `no_exact_match`. The draft ranks it like other text.
-- **Hints and limits.** `follow_up_commands`, `details`, `best_relevance`, `search_profile` and the 32 KB cap on the answer are missing.
-- **Code.** The `code` family is empty and says `match_mode: disabled`, as in a reference host without a code index.
-
-`read` answers as the reference does (VW-1 to VW-6). It finds and ranks its items as `resolve` does, so the parts above are also open in a view. These are the ones that a reader of a view sees most:
-
-- **Rules for a scope.** The reference finds the shared rules and the rules for a file with `--scope repo:...`. The draft finds only the rules that name the repository or the service itself.
-- **Activities.** The reference shows an activity once, with its own time. The draft shows each of its claims, by the time of the claim.
-- **A bug and its fix.** With `--scope service:...`, the reference goes from the service to the bug and then to its fix. The draft stops at the bug.
-- **Other parts of a scope.** The draft does not narrow by a path, a project, a language, a framework or an audience. It says so in `warnings`.
-- **A threshold for passages.** The draft's index only orders passages, so a threshold gives a partial read.
-
-`searched_families` leaves out a name that is no family. The reference lists it there and in `unsupported_includes`.
-
-`record` answers as the reference does, with these gaps. Checkpoint 3 closes them, because each one is a choice that a durable plan has to freeze:
-
-- **A claim that is already stored.** The reference extends the stored claim when a new record makes the same claim from the same source. The draft stores refuse it with `overlapping logical claim history for scope`.
-- **Records from before 2.1.0.** The reference also looks for the older record ID, which left out the details. The draft does not, so it can save such a record a second time.
-- **A plan that expired or lost a race.** The reference plans the write again under a derived key. The draft refuses it.
-
 `potpie-protocol::CATALOG_FINGERPRINT` replaces the draft fingerprint when every operation uses its typed payload and result.
+
+## What has to match the Python engine
+
+Three things are contracts, and Rust keeps them:
+
+- **The wire.** Operation names, payload and result types, error categories, statuses, selectors, tickets and confirmations. Released clients and managed hosts depend on them.
+- **Stored data.** The snapshot format, entity keys, claim keys and record IDs, and the files in a user's home. A pot from an older release has to load, and a repeated record has to find the first one.
+- **The CLI and the SDK.** Commands, flags, exit codes, and the values that scripts read.
+
+Everything else is Rust's own design: how a reader finds, ranks, groups and limits its items, which free-form metadata an answer carries, and how a store works inside. The invariants in `core-invariants.md` describe that behavior for its own sake. Another answer from the Python engine is not a defect. Checkpoint 5 designs retrieval from questions that agents ask, and measures it, rather than from the Python readers.
+
+These parts are still missing, whatever the design:
+
+- **Views and scopes.** With `--scope repo:...`, a read misses the rules that hold everywhere or for one file. With `--scope service:...`, it finds a bug but not its fix. It does not narrow by a path, a project, a language, a framework or an audience, and says so in `warnings`. Checkpoint 5 closes this.
+- **Exact identifiers.** `resolve` and `read` rank `PR #12` like other text. Checkpoint 5 closes this.
+- **Size of an answer.** An answer has no limit in bytes. Checkpoint 5 adds one.
+- **Code.** The `code` family is empty and says `match_mode: disabled`.
+- **Integrity.** The `integrity` report of `quality` is `partial`. The check belongs with `repair`, in checkpoint 6.
+- **Plans.** A plan does not store its operations, so `history` shows only its status, times and mutation. Checkpoint 3 stores them.
+- **A repeated claim.** A new record that makes a stored claim again from the same source is refused with `overlapping logical claim history for scope`. Checkpoint 3 extends the stored claim.
+- **Records from before 2.1.0.** Their IDs left out the details, so the draft can save one a second time. Checkpoint 3 looks for both IDs.
+- **A plan that expired or lost a race.** The draft refuses it. Checkpoint 3 plans the write again.
 
 ## Evidence
 

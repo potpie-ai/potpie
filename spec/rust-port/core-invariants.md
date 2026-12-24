@@ -175,7 +175,7 @@ The rules match the reference on 60,000 random texts.
 
 ## 15. Reading a View (`potpie_runtime::view`)
 
-`read` answers from one named view, which reads one family. `GraphService.read` is the reference. The contract of a view says which filters it takes and which it needs.
+`read` answers from one named view, which reads one family. The contract of a view says which filters it takes and which it needs.
 
 - **VW-1 (Exact Selector):** A view answers to its own name in any case, to `<subgraph>.<view>`, and to the name of its family if every name in the request fits that one view. A qualified name that disagrees with the subgraph is refused. Any other name is refused as in WB-2.
 - **VW-2 (Bounds):** A limit below one, a threshold outside 0 to 1, a start after the end, and an unknown detail or relation level are refused.
@@ -184,4 +184,13 @@ The rules match the reference on 60,000 random texts.
 - **VW-5 (Entities First):** A view with inline relations returns entities, best first. Each has the relations that the read found, and a claim shows under both its ends. The page holds at most `limit` entities.
 - **VW-6 (Bounded Walk):** `infra_topology` walks from its anchors along claims in the asked direction, two steps by default and at most four. It leaves out claims of another environment before it takes a step, so no path runs through one.
 
-Random comparison with the reference covers the selectors, the refusals, the partial reads and the walk. Two differences are deliberate. A claim whose source changed is marked in every view, where the reference loses the mark in `raw_graph` and `infra_topology`. A refusal lists the filters that a view takes next to every filter that it does not. `protocol.md` lists what waits for checkpoint 5.
+A claim whose source changed is marked in every view.
+
+## 16. History (`potpie_runtime::history`)
+
+`history` lists what changed in a pot: the plans of writes, and the claims. The wire types are the contract. The rules are Potpie's own.
+
+- **HST-1 (Newest First):** Plans and claims share one list, newest first, of at most `limit` entries. The limit follows QLT-1. A plan has the time of its commit, or of its creation if it was not committed. A claim has the time when it ended, or else started, or else was observed.
+- **HST-2 (Every Filter Counts):** An entry passes every filter of the request. A plan is about the claims that its commit made. It is in the window if it was created or committed in it, and a claim if it started in it.
+- **HST-3 (Known Plans Only):** A filter for a claim, an entity or a subgraph cannot see into a plan that was not committed, because the plan does not record what it would write. The answer then says how many such plans it left out. Checkpoint 3 stores the operations of a plan and removes this rule.
+- **HST-4 (Resume):** With `until` and `until_plan_id` from the last plan of a page, the next page starts at the plan after it. No plan repeats or is lost, even if several have the same time.

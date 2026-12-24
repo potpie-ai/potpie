@@ -198,6 +198,10 @@ class ContextEngine:
         """Find claims and entities that need attention."""
         return self.call("quality", {"report": report, **filters})
 
+    def history(self, **filters: Any) -> Outcome[dict[str, Any]]:
+        """List what changed, newest first. ``filters`` are the request's fields."""
+        return self.call("history", filters)
+
     def neighborhood(
         self,
         entity_key: str,

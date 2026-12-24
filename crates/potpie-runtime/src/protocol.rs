@@ -26,6 +26,7 @@ pub const TYPED: OperationSet = OperationSet::EMPTY
     .with(Operation::DataPlaneStatus)
     .with(Operation::Describe)
     .with(Operation::GraphSlice)
+    .with(Operation::History)
     .with(Operation::InboxAdd)
     .with(Operation::InboxClaim)
     .with(Operation::InboxClose)

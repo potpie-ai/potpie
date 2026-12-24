@@ -11,7 +11,7 @@ use potpie_core::ontology::{EntityLabel, GRAPH_CONTRACT_VERSION, ONTOLOGY_VERSIO
 use potpie_core::redaction::redact;
 use potpie_core::workbench::{self, View};
 use potpie_protocol::requests::ReadRequest;
-use potpie_protocol::results::{AgentEnvelope, DataPlaneStatus, EvidenceItem, GraphReadResult};
+use potpie_protocol::results::{AgentEnvelope, EvidenceItem, GraphReadResult};
 use potpie_protocol::{BoundaryError, JsonMap, Timestamp};
 use potpie_store_api::{ClaimQuery, EntityKey, PotId};
 use serde_json::{json, Value};
@@ -181,7 +181,6 @@ pub(crate) fn plan(request: ReadRequest, match_mode: &str) -> Result<Plan, Bound
                 ("as_of", Value::Null),
                 ("latest_observed_at", Value::Null),
                 ("source_refs_count", json!(0)),
-                ("backend", json!({})),
             ]),
             quality: fields([("status", json!("unsupported")), ("reason", json!(status))]),
             unsupported: items,
@@ -219,7 +218,8 @@ impl Reading {
         graph: &impl ClaimQuery,
         pot_id: &PotId,
         found: AgentEnvelope,
-        status: DataPlaneStatus,
+        match_mode: &str,
+        subgraph_versions: BTreeMap<String, i64>,
     ) -> Result<GraphReadResult, BoundaryError> {
         let view = self.view;
         let report = &found.coverage[0];
@@ -237,7 +237,8 @@ impl Reading {
         let match_mode = metadata
             .get("match_mode")
             .and_then(Value::as_str)
-            .map_or(status.match_mode, str::to_owned);
+            .unwrap_or(match_mode)
+            .to_owned();
 
         let shown = Shown::new(view, &found.items);
         let mut read_shape = view.result_shape.clone();
@@ -304,13 +305,11 @@ impl Reading {
             ("as_of", iso(found.as_of)),
             ("latest_observed_at", json!(latest)),
             ("source_refs_count", json!(source_refs.len())),
-            ("backend", json!(status.freshness)),
         ]);
         let quality = fields([
             ("status", json!(if healthy { "ok" } else { "watch" })),
             ("coverage_statuses", json!([report.status])),
             ("confidence", json!(found.overall_confidence)),
-            ("backend", json!(status.quality)),
         ]);
         let result = GraphReadResult {
             coverage: vec![coverage],
@@ -323,10 +322,7 @@ impl Reading {
             inline_relation_count: relation_count as i64,
             as_of: found.as_of,
             effective_request: effective(pot_id, &self.request),
-            subgraph_versions: BTreeMap::from([(
-                "_global".to_owned(),
-                status.counts.get("claims").copied().unwrap_or_default(),
-            )]),
+            subgraph_versions,
             items,
             ..blank(view, self.detail.clone(), self.relations.clone())
         };

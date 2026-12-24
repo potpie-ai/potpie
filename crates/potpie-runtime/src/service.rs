@@ -41,7 +41,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::ConfigStore;
 use crate::read::Question;
-use crate::{entities, inbox, inspection, quality, read, record, view, workbench};
+use crate::{entities, history, inbox, inspection, quality, read, record, view, workbench};
 
 /// The least similarity of a claim that contains the query word for word.
 const QUOTED_SIMILARITY: f64 = 0.85;
@@ -420,6 +420,10 @@ where
                 inspection::neighborhood(&*self.graph, pot_id, &request)
                     .map(OperationResult::Neighborhood)
             }
+            Payload::History(request) => {
+                history::history(&*self.graph, &*self.plans, pot_id, &request)
+                    .map(OperationResult::History)
+            }
             Payload::Quality(request) => {
                 quality::quality(&*self.graph, pot_id, &request).map(OperationResult::Quality)
             }
@@ -458,7 +462,6 @@ where
             Operation::Propose => self.op_propose(pot_id, payload, actor_id),
             Operation::Commit => self.op_commit(pot_id, payload),
             Operation::CommitStatus => self.op_commit_status(pot_id, payload),
-            Operation::History => self.op_history(pot_id, payload),
             Operation::ExportSnapshot => self.op_export_snapshot(pot_id),
             Operation::ImportSnapshot => self.op_import_snapshot(pot_id, payload),
             Operation::ResetContext => self.op_reset_context(pot_id, payload),
@@ -957,25 +960,6 @@ where
         Ok(serde_json::to_value(record).unwrap_or_default())
     }
 
-    fn op_history(
-        &self,
-        pot_id: &PotId,
-        payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let limit = payload
-            .get("limit")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(50) as usize;
-        let mut records = self.plans.list(pot_id).map_err(store_to_proto)?;
-        records.sort_by_key(|record| std::cmp::Reverse(record.created_at));
-        records.truncate(limit);
-        Ok(serde_json::json!({
-            "pot_id": pot_id.as_str(),
-            "plans": records,
-            "total": records.len(),
-        }))
-    }
-
     /// Answers a `search` or a `resolve`. It reads the claims and embeds the
     /// query once for all families.
     fn read(&self, pot_id: &PotId, question: Question) -> Result<AgentEnvelope, BoundaryError> {
@@ -1023,18 +1007,23 @@ where
         let reading = match view::plan(request, self.match_mode())? {
             view::Plan::Read(reading) => reading,
             view::Plan::Refused(refused) => {
-                let claims = self.graph.claim_count(pot_id).map_err(store_to_proto)?;
                 return Ok(GraphReadResult {
                     match_mode: self.match_mode().to_owned(),
-                    subgraph_versions: BTreeMap::from([("_global".to_owned(), claims as i64)]),
+                    subgraph_versions: self.versions(pot_id)?,
                     ..refused
                 });
             }
         };
         let question = Question::view(reading.family(), &reading.request);
         let found = self.read(pot_id, question)?;
-        let status = self.data_plane_status(pot_id)?;
-        reading.answer(&*self.graph, pot_id, found, status)
+        let versions = self.versions(pot_id)?;
+        reading.answer(&*self.graph, pot_id, found, self.match_mode(), versions)
+    }
+
+    /// The revision that a write has to expect.
+    fn versions(&self, pot_id: &PotId) -> Result<BTreeMap<String, i64>, BoundaryError> {
+        let revision = self.graph.current_version(pot_id).map_err(store_to_proto)?;
+        Ok(BTreeMap::from([("_global".to_owned(), revision.0 as i64)]))
     }
 
     fn search_entities(
@@ -1069,12 +1058,11 @@ where
             .graph
             .entity_properties_many(pot_id, &keys)
             .map_err(store_to_proto)?;
-        let claims = self.graph.claim_count(pot_id).map_err(store_to_proto)?;
         Ok(GraphEntitySearchResult {
             match_mode: self.match_mode().to_owned(),
             graph_contract_version: GRAPH_CONTRACT_VERSION.to_owned(),
             ontology_version: ONTOLOGY_VERSION.to_owned(),
-            subgraph_versions: BTreeMap::from([("_global".to_owned(), claims as i64)]),
+            subgraph_versions: self.versions(pot_id)?,
             ..search.answer(&pool, &labels, &properties)
         })
     }

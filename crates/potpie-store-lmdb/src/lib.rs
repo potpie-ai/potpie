@@ -1220,15 +1220,6 @@ impl GraphInspection for LmdbStore {
 // ---------------------------------------------------------------------------
 
 impl GraphAnalytics for LmdbStore {
-    fn claim_count(&self, pot_id: &PotId) -> Result<u64, StoreError> {
-        let db = self.pool.get_or_open(pot_id)?;
-        db.read_txn(|rtxn| {
-            let all = read_bitmap(&db.meta, rtxn, "all_ordinals")?;
-            let retired = read_bitmap(&db.idx_minority, rtxn, "_retired")?;
-            Ok(all.len() - all.intersection_len(&retired))
-        })
-    }
-
     fn claim_summary(&self, pot_id: &PotId) -> Result<ClaimSummary, StoreError> {
         let db = self.pool.get_or_open(pot_id)?;
         db.read_txn(|rtxn| {
@@ -2489,7 +2480,6 @@ mod tests {
                 }
                 prop_assert_eq!(mem.counts(&pot).unwrap(), lmdb.counts(&pot).unwrap());
                 prop_assert_eq!(mem.claim_summary(&pot).unwrap(), lmdb.claim_summary(&pot).unwrap());
-                prop_assert_eq!(mem.claim_count(&pot).unwrap(), lmdb.claim_count(&pot).unwrap());
             }
         }
     }
