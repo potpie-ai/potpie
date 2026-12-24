@@ -13,6 +13,7 @@ use potpie_core::mutations::{
     MutationBatch, MutationRisk, SemanticMutation, SemanticMutationRequest,
 };
 use potpie_core::ontology::{GRAPH_CONTRACT_VERSION, ONTOLOGY_VERSION};
+use potpie_core::visibility::{self, Origin};
 use potpie_protocol::results::{
     ClaimClosureResolution, ClaimInterval, ClaimTarget, ExecutionMetadata, GraphMutationApproval,
     GraphMutationCommitResult, GraphMutationDiff, GraphMutationProposal, SemanticMutationResult,
@@ -21,14 +22,15 @@ use potpie_protocol::results::{
 use potpie_protocol::{BoundaryError, JsonMap, Timestamp};
 use potpie_store_api::delta::{settle_batch, StoredClaims};
 use potpie_store_api::{
-    ClaimQuery, Fingerprint, GraphMutationDoor, MutationExecutionLookup, MutationId, PlanApproval,
-    PlanId, PlanRecord, PlanStatus, PlanStore, PotId, PreparedMutation, ProvenanceContext,
+    EntityKey, Fingerprint, GraphStore, MutationExecutionLookup, MutationId, PlanApproval, PlanId,
+    PlanRecord, PlanStatus, PlanStore, PotId, PreparedMutation, ProvenanceContext, Reader,
     StoreError, WriteDisposition,
 };
 use serde_json::{json, Value};
 
+use crate::engine::{now_utc_micros, store_to_proto, SCOPE_RESTRICTED};
+use crate::graph::ScopedGraph;
 use crate::read::fields;
-use crate::service::{now_utc_micros, store_to_proto};
 
 /// How long a plan waits for its commit, in seconds.
 const PLAN_LIFE: i64 = 3_600;
@@ -174,13 +176,17 @@ fn named(name: Option<&str>) -> Option<String> {
 }
 
 /// The writes of one pot.
-pub(crate) struct Plans<'a, G, P> {
-    pub graph: &'a G,
-    pub plans: &'a P,
+pub(crate) struct Plans<'a> {
+    /// What whoever asks sees (`VIS-6`, `VIS-8`).
+    pub seen: ScopedGraph<'a>,
+    pub graph: &'a dyn GraphStore,
+    pub plans: &'a dyn PlanStore,
     pub pot_id: &'a PotId,
+    /// Where the writes come from (`VIS-1`).
+    pub origin: Option<&'a Origin>,
 }
 
-impl<G: GraphMutationDoor + ClaimQuery, P: PlanStore> Plans<'_, G, P> {
+impl Plans<'_> {
     /// Checks and settles a request, and stores its plan (`PLN-1`).
     ///
     /// With `start`, a plan that needs nothing more is stored as started, which
@@ -213,7 +219,7 @@ impl<G: GraphMutationDoor + ClaimQuery, P: PlanStore> Plans<'_, G, P> {
                     return Ok(Err(key_reused(key)));
                 }
                 Some(owner) if !owner.status.has_failed() => {
-                    return self.known(owner, issues).map(Ok);
+                    return self.known(owner, issues);
                 }
                 _ => {}
             }
@@ -249,17 +255,28 @@ impl<G: GraphMutationDoor + ClaimQuery, P: PlanStore> Plans<'_, G, P> {
             .collect();
         let mut stored = StoredClaims {
             graph: self.graph,
-            pot_id: self.pot_id,
+            reader: Reader::whole(self.pot_id),
         };
         match settle_batch(&mut stored, self.pot_id, &mutation_id, &mut change, now) {
             Ok(()) => {}
             Err(StoreError::Lifecycle(message) | StoreError::Validation(message)) => {
+                // The message can name a hidden claim.
+                let message = match self.seen.reader.allowed {
+                    Some(_) => "the change does not fit the claims of the pot".to_owned(),
+                    None => message,
+                };
                 let code = "claim_lifecycle_conflict";
                 issues.push(Issue::error(code, message, None));
                 return Ok(Err(Refusal::invalid(issues, risk)));
             }
             Err(error) => return Err(store_to_proto(error)),
         }
+        // What `settle` ends belongs to the document that the write is about.
+        let sees_ends = ask.settle.is_some() || self.sees_ends(&change)?;
+        if !sees_ends {
+            return Ok(Err(hidden_end(risk)));
+        }
+        self.mark_origin(&mut change).map_err(store_to_proto)?;
         for (one, is_named) in change.invalidations.iter().zip(named) {
             // `MUT-8`.
             if let Some((predicate, subject, object)) = &one.target_edge {
@@ -310,6 +327,7 @@ impl<G: GraphMutationDoor + ClaimQuery, P: PlanStore> Plans<'_, G, P> {
                 actor_surface: request.created_by.surface.clone(),
                 message: Some(ask.message.to_owned()),
                 origin: Some("mutation".to_owned()),
+                from: self.origin.cloned(),
                 ..Default::default()
             },
             created_at: now,
@@ -323,7 +341,7 @@ impl<G: GraphMutationDoor + ClaimQuery, P: PlanStore> Plans<'_, G, P> {
                 warnings: issues,
                 is_known: false,
             })),
-            Ok(Some(owner)) => self.known(owner, issues).map(Ok),
+            Ok(Some(owner)) => self.known(owner, issues),
             Err(StoreError::IdempotencyConflict { key }) => Ok(Err(key_reused(&key))),
             Err(StoreError::Validation(message)) => {
                 let code = "invalid_mutation_payload";
@@ -333,20 +351,81 @@ impl<G: GraphMutationDoor + ClaimQuery, P: PlanStore> Plans<'_, G, P> {
         }
     }
 
-    fn known(&self, plan: PlanRecord, warnings: Vec<Issue>) -> Result<Planned, BoundaryError> {
-        Ok(Planned {
-            change: self.change(&plan)?,
+    /// Says on each record that the change writes where it comes from.
+    fn mark_origin(&self, change: &mut MutationBatch) -> Result<(), StoreError> {
+        let Some(origin) = self.origin else {
+            // Only a host can name sources, and never a payload.
+            let entities = change.entity_upserts.iter_mut();
+            let entities = entities.map(|one| &mut one.properties);
+            let edges = change
+                .edge_upserts
+                .iter_mut()
+                .map(|one| &mut one.properties);
+            for properties in entities.chain(edges) {
+                properties.remove(visibility::SOURCES);
+                properties.remove(visibility::REPOSITORIES);
+            }
+            return Ok(());
+        };
+        let whole = Reader::whole(self.pot_id);
+        let keys = change.entity_upserts.iter();
+        let keys: Vec<_> = keys.map(|one| EntityKey(one.entity_key.clone())).collect();
+        let entities = self.graph.entity_properties_many(&whole, &keys)?;
+        for (one, key) in change.entity_upserts.iter_mut().zip(&keys) {
+            origin.mark(&mut one.properties, entities.get(key));
+        }
+        let extended = change.claim_resolutions.iter().filter(|one| one.existing);
+        let ids: Vec<_> = extended.map(|one| one.record_id.clone()).collect();
+        let claims = self.graph.claims_by_id(&whole, &ids)?;
+        let claims: BTreeMap<_, _> = claims
+            .iter()
+            .map(|claim| (claim.record_id.as_str(), &claim.properties))
+            .collect();
+        for (edge, settled) in change
+            .edge_upserts
+            .iter_mut()
+            .zip(&change.claim_resolutions)
+        {
+            let stored = claims.get(settled.record_id.as_str()).copied();
+            origin.mark(&mut edge.properties, stored);
+        }
+        Ok(())
+    }
+
+    fn sees_ends(&self, change: &MutationBatch) -> Result<bool, BoundaryError> {
+        self.seen.sees_ends(change).map_err(store_to_proto)
+    }
+
+    /// The plan that an earlier request with the same key and content made.
+    fn known(
+        &self,
+        plan: PlanRecord,
+        warnings: Vec<Issue>,
+    ) -> Result<Result<Planned, Refusal>, BoundaryError> {
+        let change = self.change(&plan)?;
+        if !self.sees_ends(&change)? {
+            return Ok(Err(hidden_end(plan.risk)));
+        }
+        Ok(Ok(Planned {
+            change,
             plan,
             warnings,
             is_known: true,
-        })
+        }))
     }
 
+    /// A plan that whoever asks sees (`VIS-6`).
     pub fn find(&self, plan_id: &str) -> Result<Option<PlanRecord>, BoundaryError> {
         let plan_id = PlanId(plan_id.trim().to_owned());
-        self.plans
-            .get(self.pot_id, &plan_id)
-            .map_err(store_to_proto)
+        let plan = self.plans.get(self.pot_id, &plan_id);
+        let plan = plan.map_err(store_to_proto)?;
+        let Some(plan) = plan.filter(|plan| self.seen.sees_origin(plan)) else {
+            return Ok(None);
+        };
+        if self.seen.reader.allowed.is_some() && !self.sees_ends(&self.change(&plan)?)? {
+            return Ok(None);
+        }
+        Ok(Some(plan))
     }
 
     fn change(&self, plan: &PlanRecord) -> Result<MutationBatch, BoundaryError> {
@@ -812,6 +891,14 @@ fn moved(expected: u64, current: u64) -> String {
     )
 }
 
+fn hidden_end(risk: MutationRisk) -> Refusal {
+    let message = "the change would end a claim from a source that this caller cannot read";
+    Refusal {
+        next_action: "Ask someone who can read every source of the pot to make the change.",
+        ..Refusal::one(SCOPE_RESTRICTED, message.to_owned(), risk)
+    }
+}
+
 fn key_reused(key: &str) -> Refusal {
     let message =
         format!("idempotency_key '{key}' already belongs to a request with other content");
@@ -939,7 +1026,7 @@ fn diff(change: &MutationBatch) -> GraphMutationDiff {
 
 #[cfg(test)]
 mod tests {
-    use potpie_store_api::ClaimQueryFilter;
+    use potpie_store_api::{ClaimQuery, ClaimQueryFilter};
     use potpie_store_memory::{MemoryGraphStore, MemoryPlanStore};
 
     use super::*;
@@ -948,6 +1035,7 @@ mod tests {
         graph: MemoryGraphStore,
         plans: MemoryPlanStore,
         id: PotId,
+        whole: Reader,
     }
 
     impl Pot {
@@ -956,14 +1044,20 @@ mod tests {
                 graph: MemoryGraphStore::new(),
                 plans: MemoryPlanStore::new(),
                 id: "pot".into(),
+                whole: Reader::whole(&"pot".into()),
             }
         }
 
-        fn writes(&self) -> Plans<'_, MemoryGraphStore, MemoryPlanStore> {
+        fn writes(&self) -> Plans<'_> {
             Plans {
+                seen: ScopedGraph {
+                    store: &self.graph,
+                    reader: &self.whole,
+                },
                 graph: &self.graph,
                 plans: &self.plans,
                 pot_id: &self.id,
+                origin: None,
             }
         }
 
@@ -992,11 +1086,9 @@ mod tests {
         }
 
         fn open_claims(&self) -> Vec<String> {
-            let filter = ClaimQueryFilter {
-                pot_id: self.id.0.clone(),
-                ..Default::default()
-            };
-            let claims = self.graph.find_claims(&filter).unwrap();
+            let whole = Reader::whole(&self.id);
+            let claims = self.graph.find_claims(&whole, &ClaimQueryFilter::default());
+            let claims = claims.unwrap();
             claims.into_iter().map(|claim| claim.object_key).collect()
         }
 

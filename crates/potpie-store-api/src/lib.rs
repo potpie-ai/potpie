@@ -13,6 +13,7 @@ pub mod restore;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use delta::Delta;
 use restore::{AppliedRestore, CommitFilter, CommitPage, RestoreRequest};
@@ -30,6 +31,7 @@ use potpie_core::journal::{
 use potpie_core::mutations::{batch_fingerprint, MutationBatch, MutationRisk};
 use potpie_core::ontology::EntityLabel;
 use potpie_core::snapshot::SnapshotV2;
+use potpie_core::visibility::{Allowed, Origin};
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -264,13 +266,41 @@ pub struct ProvenanceContext {
     pub actor_surface: Option<String>,
     pub message: Option<String>,
     pub origin: Option<String>,
+    /// The source that the write comes from (`VIS-1`). Nothing if the host
+    /// keeps no sources.
+    #[serde(default)]
+    pub from: Option<Origin>,
     pub required_access: Option<AccessLevel>,
     pub committed_at: Option<UtcMicros>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Whose view of a pot a read takes. Every store applies it to each record
+/// that it reads (`VIS-4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reader {
+    pub pot_id: PotId,
+    /// The sources that the reader may see, or nothing for everything.
+    pub allowed: Option<Arc<Allowed>>,
+}
+
+impl Reader {
+    /// Whoever sees the whole pot, such as a write that checks its claims.
+    pub fn whole(pot_id: &PotId) -> Self {
+        Self {
+            pot_id: pot_id.clone(),
+            allowed: None,
+        }
+    }
+
+    /// Whether the reader sees the record with these properties (`VIS-2`).
+    pub fn sees(&self, properties: &BTreeMap<String, serde_json::Value>) -> bool {
+        let allowed = self.allowed.as_ref();
+        allowed.is_none_or(|allowed| allowed.shows(properties))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClaimQueryFilter {
-    pub pot_id: String,
     pub subgraph: Option<String>,
     pub predicates: Vec<String>,
     pub subject_keys: Vec<String>,
@@ -324,14 +354,6 @@ pub struct GraphCounts {
     pub claims_by_predicate: BTreeMap<String, usize>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GraphFreshness {
-    pub revision: Revision,
-    pub oldest_active_claim: Option<UtcMicros>,
-    pub newest_active_claim: Option<UtcMicros>,
-    pub newest_observed_at: Option<UtcMicros>,
-}
-
 /// The claims of one pot, without the retired ones.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClaimSummary {
@@ -358,6 +380,18 @@ pub struct ClaimFacts<'a> {
     pub object_key: Cow<'a, str>,
     pub interval: ClaimInterval,
     pub retired: bool,
+}
+
+impl<'a> From<&'a ClaimRow> for ClaimFacts<'a> {
+    fn from(claim: &'a ClaimRow) -> Self {
+        Self {
+            subject_key: (&claim.subject_key).into(),
+            predicate: (&claim.predicate).into(),
+            object_key: (&claim.object_key).into(),
+            interval: claim.interval,
+            retired: claim.retired,
+        }
+    }
 }
 
 impl ClaimSummary {
@@ -455,8 +489,24 @@ pub struct PlanRecord {
 }
 
 // ---------------------------------------------------------------------------
-// Storage Traits (C5)
+// Storage Traits
 // ---------------------------------------------------------------------------
+
+/// Everything that one graph store does.
+pub trait GraphStore:
+    GraphMutationDoor + ClaimQuery + GraphInspection + GraphAnalytics + GraphSnapshot + GraphJournal
+{
+}
+
+impl<T> GraphStore for T where
+    T: GraphMutationDoor
+        + ClaimQuery
+        + GraphInspection
+        + GraphAnalytics
+        + GraphSnapshot
+        + GraphJournal
+{
+}
 
 pub trait GraphMutationDoor: Send + Sync {
     fn current_version(&self, pot_id: &PotId) -> Result<Revision, StoreError>;
@@ -497,25 +547,29 @@ pub trait GraphMutationDoor: Send + Sync {
 }
 
 pub trait ClaimQuery: Send + Sync {
-    fn find_claims(&self, filter: &ClaimQueryFilter) -> Result<Vec<ClaimRow>, StoreError>;
+    fn find_claims(
+        &self,
+        reader: &Reader,
+        filter: &ClaimQueryFilter,
+    ) -> Result<Vec<ClaimRow>, StoreError>;
 
     /// The claims with these record IDs, also the ended and the retired ones.
     /// An ID that the pot does not have is left out.
     fn claims_by_id(
         &self,
-        pot_id: &PotId,
+        reader: &Reader,
         record_ids: &[String],
     ) -> Result<Vec<ClaimRow>, StoreError>;
 
     fn entity_labels(
         &self,
-        pot_id: &PotId,
+        reader: &Reader,
         keys: &[EntityKey],
     ) -> Result<BTreeMap<EntityKey, Vec<EntityLabel>>, StoreError>;
 
     fn entity_properties_many(
         &self,
-        pot_id: &PotId,
+        reader: &Reader,
         keys: &[EntityKey],
     ) -> Result<BTreeMap<EntityKey, BTreeMap<String, serde_json::Value>>, StoreError>;
 }
@@ -523,27 +577,16 @@ pub trait ClaimQuery: Send + Sync {
 pub trait GraphInspection: Send + Sync {
     /// The entities and claims that a walk reaches. An entity that the pot
     /// does not have gives an empty slice.
-    fn neighborhood(&self, pot_id: &PotId, walk: &Walk) -> Result<GraphSlice, StoreError>;
+    fn neighborhood(&self, reader: &Reader, walk: &Walk) -> Result<GraphSlice, StoreError>;
 
     /// The whole pot, up to the bounds of `INS-2`.
-    fn overview(&self, pot_id: &PotId, view: &Overview) -> Result<GraphSlice, StoreError>;
-
-    fn slice(&self, filter: &ClaimQueryFilter) -> Result<GraphSlice, StoreError>;
-
-    fn path(
-        &self,
-        pot_id: &PotId,
-        from: &EntityKey,
-        to: &EntityKey,
-        max_depth: u8,
-    ) -> Result<Option<GraphSlice>, StoreError>;
+    fn overview(&self, reader: &Reader, view: &Overview) -> Result<GraphSlice, StoreError>;
 }
 
 pub trait GraphAnalytics: Send + Sync {
-    fn counts(&self, pot_id: &PotId) -> Result<GraphCounts, StoreError>;
-    fn freshness(&self, pot_id: &PotId) -> Result<GraphFreshness, StoreError>;
+    fn counts(&self, reader: &Reader) -> Result<GraphCounts, StoreError>;
     /// Sums up the claims of a pot where they are stored.
-    fn claim_summary(&self, pot_id: &PotId) -> Result<ClaimSummary, StoreError>;
+    fn claim_summary(&self, reader: &Reader) -> Result<ClaimSummary, StoreError>;
 }
 
 pub trait GraphSnapshot: Send + Sync {
@@ -965,11 +1008,12 @@ pub trait ResourceIndex: Send + Sync {
         doc: Option<&str>,
     ) -> Result<Vec<(String, Indexed)>, StoreError>;
 
+    /// The passages closest to `query`, in all documents or in `docs`.
     fn search_resources(
         &self,
         pot_id: &PotId,
         query: &str,
-        doc: Option<&str>,
+        docs: Option<&[String]>,
         embedder: Option<&dyn Embedder>,
         limit: usize,
     ) -> Result<Vec<ResourceHit>, StoreError>;

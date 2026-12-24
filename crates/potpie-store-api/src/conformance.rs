@@ -5,7 +5,8 @@
 //! with the Phase 0 TLA+ models (`GraphWrite`, `IdempotencyKeyV2`,
 //! `JournalRestore`) and query/snapshot/vector contracts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use potpie_core::claims::UtcMicros;
 use potpie_core::document::{ResourceId, Source};
@@ -16,14 +17,16 @@ use potpie_core::mutations::{EdgeUpsert, EntityUpsert, MutationBatch, MutationRi
 use potpie_core::ontology::EntityLabel;
 use roaring::RoaringBitmap;
 
+use potpie_core::visibility::{Allowed, Origin};
+
 use crate::delta::{settle_batch, StoredClaims};
 use crate::restore::{CommitFilter, RestoreRequest};
 use crate::{
     ClaimQuery, ClaimQueryFilter, ClaimSummary, Documents, Embedder, EntityKey, Fingerprint,
     GraphAnalytics, GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot,
     MutationExecutionLookup, MutationId, PlanId, PlanRecord, PlanStatus, PlanStore, PotId,
-    PreparedMutation, ProvenanceContext, ResourceIndex, ResourceStore, Revision, StoreError,
-    VectorIndex, WriteDisposition,
+    PreparedMutation, ProvenanceContext, Reader, ResourceIndex, ResourceStore, Revision,
+    StoreError, VectorIndex, WriteDisposition,
 };
 
 fn sample_batch(service_name: &str, team_name: &str, anchor: UtcMicros) -> MutationBatch {
@@ -172,10 +175,7 @@ pub fn verify_mutation_door_contract<S: GraphMutationDoor + GraphJournal + Claim
     assert_eq!(reset_res.revision, Revision(2));
 
     let live_claims = store
-        .find_claims(&ClaimQueryFilter {
-            pot_id: pot.0.clone(),
-            ..Default::default()
-        })
+        .find_claims(&Reader::whole(&pot), &ClaimQueryFilter::default())
         .unwrap();
     assert!(live_claims.is_empty());
 
@@ -198,7 +198,7 @@ pub fn verify_settled_write_contract<S: GraphMutationDoor + ClaimQuery>(store: &
         let mutation_id = MutationId::from(id);
         let mut claims = StoredClaims {
             graph: store,
-            pot_id: &pot,
+            reader: Reader::whole(&pot),
         };
         settle_batch(&mut claims, &pot, &mutation_id, &mut batch, at(now))?;
         assert_eq!(store.current_version(&pot).unwrap(), revision);
@@ -213,12 +213,14 @@ pub fn verify_settled_write_contract<S: GraphMutationDoor + ClaimQuery>(store: &
     };
     let owners = || {
         let mut owners: Vec<_> = store
-            .find_claims(&ClaimQueryFilter {
-                pot_id: pot.0.clone(),
-                subject_keys: vec!["service:api".into()],
-                include_invalidated: true,
-                ..Default::default()
-            })
+            .find_claims(
+                &Reader::whole(&pot),
+                &ClaimQueryFilter {
+                    subject_keys: vec!["service:api".into()],
+                    include_invalidated: true,
+                    ..Default::default()
+                },
+            )
             .unwrap()
             .into_iter()
             .map(|claim| {
@@ -239,7 +241,9 @@ pub fn verify_settled_write_contract<S: GraphMutationDoor + ClaimQuery>(store: &
     write("s-2", sample_batch("api", "core", at(10)), 10).unwrap();
     assert_eq!(owners(), [("team:core".to_owned(), Some(at(0)), None)]);
     let missing = "no-such-record".to_owned();
-    let stored = store.claims_by_id(&pot, &[missing, first.clone()]).unwrap();
+    let stored = store
+        .claims_by_id(&Reader::whole(&pot), &[missing, first.clone()])
+        .unwrap();
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].mutation_id.as_deref(), Some("s-2"));
 
@@ -250,7 +254,13 @@ pub fn verify_settled_write_contract<S: GraphMutationDoor + ClaimQuery>(store: &
         ("team:infra".to_owned(), Some(at(20)), None),
     ];
     assert_eq!(owners(), handed_over);
-    assert_eq!(store.claims_by_id(&pot, &[first]).unwrap().len(), 1);
+    assert_eq!(
+        store
+            .claims_by_id(&Reader::whole(&pot), &[first])
+            .unwrap()
+            .len(),
+        1
+    );
 
     // A third owner from the same moment has no place in that history.
     let refused = write("s-4", sample_batch("api", "data", at(20)), 20);
@@ -411,10 +421,10 @@ pub fn verify_snapshot_and_query_contract<
         .unwrap();
 
     // Counts & freshness
-    let counts = store.counts(&pot_a).unwrap();
+    let counts = store.counts(&Reader::whole(&pot_a)).unwrap();
     assert_eq!(counts.entity_count, 3);
     assert_eq!(counts.active_claim_count, 2);
-    let summary = store.claim_summary(&pot_a).unwrap();
+    let summary = store.claim_summary(&Reader::whole(&pot_a)).unwrap();
     let start = Some(t1);
     assert_eq!(
         summary,
@@ -428,49 +438,48 @@ pub fn verify_snapshot_and_query_contract<
             newest: start,
         }
     );
-    let fresh = store.freshness(&pot_a).unwrap();
-    assert_eq!(fresh.revision, Revision(1));
 
     // Neighborhood depth 1 vs depth 2
     let hop1 = store
-        .neighborhood(&pot_a, &Walk::new("service:web", 1, "both", &[], 50, t1))
+        .neighborhood(
+            &Reader::whole(&pot_a),
+            &Walk::new("service:web", 1, "both", &[], 50, t1),
+        )
         .unwrap();
     assert_eq!(hop1.entities.len(), 2);
     let hop2 = store
-        .neighborhood(&pot_a, &Walk::new("service:web", 2, "both", &[], 50, t1))
+        .neighborhood(
+            &Reader::whole(&pot_a),
+            &Walk::new("service:web", 2, "both", &[], 50, t1),
+        )
         .unwrap();
     assert_eq!(hop2.entities.len(), 3);
 
     // A key that no store can hold finds nothing, and is no failure.
     for key in [String::new(), "x".repeat(4096)] {
         let filter = ClaimQueryFilter {
-            pot_id: pot_a.as_str().to_owned(),
             subject_keys: vec![key.clone()],
             ..Default::default()
         };
-        assert!(store.find_claims(&filter).unwrap().is_empty());
+        assert!(store
+            .find_claims(&Reader::whole(&pot_a), &filter)
+            .unwrap()
+            .is_empty());
         let walk = Walk::new(&key, 1, "both", &[], 50, t1);
         assert_eq!(
-            store.neighborhood(&pot_a, &walk).unwrap(),
+            store.neighborhood(&Reader::whole(&pot_a), &walk).unwrap(),
             GraphSlice::default()
         );
         let keys = [EntityKey(key)];
-        assert!(store.entity_labels(&pot_a, &keys).unwrap().is_empty());
-        let properties = store.entity_properties_many(&pot_a, &keys).unwrap();
+        assert!(store
+            .entity_labels(&Reader::whole(&pot_a), &keys)
+            .unwrap()
+            .is_empty());
+        let properties = store
+            .entity_properties_many(&Reader::whole(&pot_a), &keys)
+            .unwrap();
         assert!(properties.is_empty());
     }
-
-    // Shortest path service:web -> team:core
-    let found = store
-        .path(
-            &pot_a,
-            &EntityKey::from("service:web"),
-            &EntityKey::from("team:core"),
-            4,
-        )
-        .unwrap();
-    assert!(found.is_some());
-    assert_eq!(found.unwrap().claims.len(), 2);
 
     // Export Snapshot v2 from pot_a and import into pot_b
     let exported = store.export_snapshot(&pot_a).unwrap();
@@ -482,8 +491,17 @@ pub fn verify_snapshot_and_query_contract<
         .import_snapshot(&pot_b, &exported, Revision(0), None, None)
         .unwrap();
     assert_eq!(imported.disposition, WriteDisposition::Applied);
-    assert_eq!(store.counts(&pot_b).unwrap().entity_count, 3);
-    assert_eq!(store.counts(&pot_b).unwrap().active_claim_count, 2);
+    assert_eq!(
+        store.counts(&Reader::whole(&pot_b)).unwrap().entity_count,
+        3
+    );
+    assert_eq!(
+        store
+            .counts(&Reader::whole(&pot_b))
+            .unwrap()
+            .active_claim_count,
+        2
+    );
 
     // A repeated import finds its receipt, also after the pot has moved on.
     let pot_c = PotId::from("pot-snap-c");
@@ -588,7 +606,8 @@ pub fn verify_inspection_contract<S: GraphMutationDoor + GraphInspection>(store:
     let walk = |root: &str, depth, direction: &str, predicates: &[&str], limit| {
         let predicates: Vec<_> = predicates.iter().map(|&one| one.to_owned()).collect();
         let walk = Walk::new(&service(root), depth, direction, &predicates, limit, now);
-        let (nodes, edges, truncated) = shown(store.neighborhood(&pot, &walk).unwrap());
+        let (nodes, edges, truncated) =
+            shown(store.neighborhood(&Reader::whole(&pot), &walk).unwrap());
         format!("{nodes} | {edges} | {truncated}")
     };
     // `past` ended at this very moment, and `planned` has not begun.
@@ -620,7 +639,7 @@ pub fn verify_inspection_contract<S: GraphMutationDoor + GraphInspection>(store:
 
     let whole = |ended, limit| {
         let view = Overview::new(ended, limit, now);
-        let (nodes, edges, truncated) = shown(store.overview(&pot, &view).unwrap());
+        let (nodes, edges, truncated) = shown(store.overview(&Reader::whole(&pot), &view).unwrap());
         assert_eq!(nodes, "a alone b c d e f past planned core guide");
         format!("{edges} | {truncated}")
     };
@@ -686,7 +705,7 @@ pub fn verify_journal_restore_contract<
     }
     let at = |seconds: i64| UtcMicros::from_secs(1_700_000_000 + seconds);
     let counts = || {
-        let counts = store.counts(&pot).unwrap();
+        let counts = store.counts(&Reader::whole(&pot)).unwrap();
         (counts.entity_count, counts.active_claim_count)
     };
 
@@ -791,12 +810,11 @@ pub fn verify_journal_restore_contract<
     // A rollback over a commit that closed a claim, changed an entity and added
     // records gives back exactly the pot of the target, also in its indexes.
     let open = ClaimQueryFilter {
-        pot_id: pot.0.clone(),
         predicates: vec!["OWNED_BY".into()],
         ..Default::default()
     };
     let exported = store.export_snapshot(&pot).unwrap();
-    let open_claims = store.find_claims(&open).unwrap();
+    let open_claims = store.find_claims(&Reader::whole(&pot), &open).unwrap();
     let target = head();
     let mut closing = sample_batch("ledger", "payments", at(400));
     closing.entity_upserts.push(EntityUpsert {
@@ -820,12 +838,18 @@ pub fn verify_journal_restore_contract<
     // The first owner cannot come back beside the new one.
     let reopened = preview("p-0", &closed, RestoreMode::Revert);
     assert!(matches!(reopened, Err(StoreError::Lifecycle(_))));
-    assert_ne!(store.find_claims(&open).unwrap(), open_claims);
+    assert_ne!(
+        store.find_claims(&Reader::whole(&pot), &open).unwrap(),
+        open_claims
+    );
     let (shown, _) = preview("p-7", &target, RestoreMode::Rollback).unwrap();
     assert_eq!(shown.target_commit_ids.len(), 2);
     apply("p-7").unwrap();
     assert_eq!(store.export_snapshot(&pot).unwrap(), exported);
-    assert_eq!(store.find_claims(&open).unwrap(), open_claims);
+    assert_eq!(
+        store.find_claims(&Reader::whole(&pot), &open).unwrap(),
+        open_claims
+    );
 
     // The journal shows a changed record by its fields.
     let (header, delta) = store.get_commit(&pot, &closed).unwrap().unwrap();
@@ -1189,7 +1213,8 @@ pub fn verify_resource_store_and_index_contract<R: ResourceStore + ResourceIndex
     assert_eq!(hits[0].source_ref.as_deref(), Some("docs/limits.md"));
     assert!(hits[0].lexical_rank == Some(1) && hits[0].similarity.is_some());
     assert!(find(&other, "ERR_QUOTA_EXCEEDED").is_empty());
-    let elsewhere = store.search_resources(&pot, query, Some("none"), Some(embedder), 5);
+    let elsewhere =
+        store.search_resources(&pot, query, Some(&["none".to_owned()]), Some(embedder), 5);
     assert!(elsewhere.unwrap().is_empty());
     // The index never sees a credential.
     assert!(find(&pot, "hunter2secret").is_empty());
@@ -1275,4 +1300,138 @@ pub fn verify_resource_store_and_index_contract<R: ResourceStore + ResourceIndex
     assert_eq!((status.documents, status.chunks, status.windows), (1, 2, 2));
     assert_eq!((status.pending, status.embedder), (2, None));
     assert_eq!(find(&pot, "ERR_LIMIT").len(), 1);
+}
+
+/// `VIS-2` and `VIS-4`: a restricted reader gets the answers of a pot that
+/// never had the hidden records.
+pub fn verify_visibility_contract<S>(store: &S)
+where
+    S: GraphMutationDoor + ClaimQuery + GraphInspection + GraphAnalytics,
+{
+    let at = UtcMicros(1_720_000_000_000_000);
+    let (full, part) = (PotId::from("pot-all"), PotId::from("pot-part"));
+    let write = |pot: &PotId, service: &str, team: &str, source: i64| {
+        let origin = Origin::new(Some(source), None).unwrap();
+        let mut batch = sample_batch(service, team, at);
+        for one in &mut batch.entity_upserts {
+            origin.mark(&mut one.properties, None);
+        }
+        for one in &mut batch.edge_upserts {
+            origin.mark(&mut one.properties, None);
+        }
+        let id = MutationId(format!("{service}-{team}"));
+        let revision = store.current_version(pot).unwrap();
+        let prepared = PreparedMutation::from_batch(Some(id), batch);
+        store
+            .compare_and_apply(pot, revision, &prepared, None)
+            .unwrap();
+    };
+    // The hidden records come first in every order that a cut can use.
+    for source in [2, 1] {
+        for number in 0..3 {
+            let (service, team) = (format!("s{source}{number}"), format!("t{source}"));
+            write(&full, &service, &team, 3 - source);
+            if source == 2 {
+                write(&part, &service, &team, 1);
+            }
+        }
+    }
+
+    let allowed = Allowed::only(vec![1], &[]).unwrap();
+    let reader = |pot: &PotId, allowed: Option<Allowed>| Reader {
+        pot_id: pot.clone(),
+        allowed: allowed.map(Arc::new),
+    };
+    let restricted = reader(&full, Some(allowed));
+    let whole = Reader::whole(&part);
+    let nobody = reader(&full, Some(Allowed::only(vec![], &[]).unwrap()));
+
+    let find = |reader: &Reader, limit: Option<usize>| {
+        let filter = ClaimQueryFilter {
+            limit,
+            ..Default::default()
+        };
+        let claims = store.find_claims(reader, &filter).unwrap();
+        let mut subjects: Vec<_> = claims.into_iter().map(|one| one.subject_key).collect();
+        subjects.sort();
+        subjects
+    };
+    let subjects = ["service:s20", "service:s21", "service:s22"];
+    assert_eq!(find(&restricted, None), subjects);
+    assert_eq!(find(&restricted, Some(3)), subjects);
+    assert_eq!(find(&restricted, Some(1)).len(), 1);
+    assert_eq!(find(&nobody, None), [""; 0]);
+    assert_eq!(
+        find(&Reader::whole(&full), None).len(),
+        6,
+        "the hidden claims are stored"
+    );
+
+    let drawn = |slice: GraphSlice| {
+        let entities: BTreeSet<_> = slice.entities.into_iter().map(|one| one.key).collect();
+        let claims = slice.claims.into_iter();
+        let claims: BTreeSet<_> = claims
+            .map(|one| (one.subject_key, one.object_key))
+            .collect();
+        (entities, claims, slice.truncated)
+    };
+    for limit in [2, 3] {
+        let overview = |reader: &Reader| {
+            let view = Overview::new(false, Some(limit), at);
+            drawn(store.overview(reader, &view).unwrap())
+        };
+        assert_eq!(overview(&restricted), overview(&whole), "limit {limit}");
+        assert_eq!(overview(&restricted).2, limit == 2);
+        let walk = |reader: &Reader, root: &str| {
+            let walk = Walk::new(root, 2, "both", &[], limit, at);
+            drawn(store.neighborhood(reader, &walk).unwrap())
+        };
+        assert_eq!(walk(&restricted, "team:t2"), walk(&whole, "team:t2"));
+        assert_eq!(walk(&restricted, "team:t1").0.len(), 0);
+        assert_eq!(walk(&nobody, "team:t2").0.len(), 0);
+    }
+    assert_eq!(
+        store.counts(&restricted).unwrap(),
+        store.counts(&whole).unwrap()
+    );
+    assert_eq!(
+        store.claim_summary(&restricted).unwrap(),
+        store.claim_summary(&whole).unwrap()
+    );
+    let keys = ["service:s10", "service:s20"].map(EntityKey::from);
+    let labels = store.entity_labels(&restricted, &keys).unwrap();
+    assert!(labels.keys().eq([&keys[1]]));
+    let properties = store.entity_properties_many(&restricted, &keys).unwrap();
+    assert!(properties.keys().eq([&keys[1]]));
+    let all = ClaimQueryFilter::default();
+    let all = store.find_claims(&Reader::whole(&full), &all).unwrap();
+    let ids: Vec<_> = all.into_iter().map(|one| one.record_id).collect();
+    assert_eq!(store.claims_by_id(&restricted, &ids).unwrap().len(), 3);
+
+    // A record that a hidden source also knows is hidden, unless it is known
+    // outside of all sources too.
+    let hidden = Origin::new(Some(2), None).unwrap();
+    for (origin, shown) in [(&hidden, false), (&Origin::default(), true)] {
+        let key = EntityKey::from("team:t2");
+        let stored = store
+            .entity_properties_many(&Reader::whole(&full), std::slice::from_ref(&key))
+            .unwrap();
+        let mut team = EntityUpsert {
+            entity_key: key.0.clone(),
+            labels: vec![EntityLabel::Team],
+            properties: BTreeMap::new(),
+        };
+        origin.mark(&mut team.properties, stored.get(&key));
+        let batch = MutationBatch {
+            entity_upserts: vec![team],
+            ..Default::default()
+        };
+        let revision = store.current_version(&full).unwrap();
+        let prepared = PreparedMutation::from_batch(None, batch);
+        store
+            .compare_and_apply(&full, revision, &prepared, None)
+            .unwrap();
+        let seen = store.entity_labels(&restricted, &[key]).unwrap();
+        assert_eq!(!seen.is_empty(), shown);
+    }
 }

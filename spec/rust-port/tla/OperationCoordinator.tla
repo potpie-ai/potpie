@@ -1,6 +1,6 @@
 ------------------------- MODULE OperationCoordinator -------------------------
 (***************************************************************************)
-(* Phase 0 Rust-port specification for potpie-runtime OperationCoordinator *)
+(* Phase 0 Rust-port specification for potpie-engine OperationCoordinator *)
 (* and graceful daemon shutdown drain.                                     *)
 (*                                                                         *)
 (* Operations acquire read/write locks on one or two ConflictKeys in strict*)

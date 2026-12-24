@@ -26,4 +26,5 @@ pub mod scope;
 pub mod search;
 pub mod settle;
 pub mod snapshot;
+pub mod visibility;
 pub mod workbench;

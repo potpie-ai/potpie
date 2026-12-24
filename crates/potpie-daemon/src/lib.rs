@@ -25,29 +25,24 @@ use axum::routing::post;
 use axum::Router;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use potpie_embed_onnx::ConfigurableEmbedder;
+use potpie_engine::Engine;
 use potpie_protocol::LifecycleState;
 use potpie_runtime::config::{
     generate_bearer_token, remove_daemon_records, select_uds_path, write_daemon_records,
     ConfigStore, DaemonDiscovery, DiscoveryTransport, LocalPotCatalog,
 };
-use potpie_runtime::coordinator::OperationCoordinator;
 use potpie_runtime::endpoint::{
     CompatibilityPolicy, HostIdentity, OperationEndpoint, ShutdownSignal,
 };
-use potpie_runtime::service::{
-    build_embedder_from_config, local_store_options_from_config, EngineRuntime,
+use potpie_runtime::local::{
+    build_embedder_from_config, local_store_options_from_config, open_stores,
 };
 use potpie_store_api::DurabilityMode;
-use potpie_store_lmdb::{LmdbStore, Sq8VectorIndex, SqliteResourceStore};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tower::Service;
 
 use crate::ui::{build_ui_router, UiAuth, UiState};
-
-pub type DefaultEndpoint =
-    OperationEndpoint<LmdbStore, LmdbStore, Sq8VectorIndex, ConfigurableEmbedder>;
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -82,7 +77,7 @@ pub struct RunningDaemon {
     pub ui_url: String,
     pub ui_addr: SocketAddr,
     pub shutdown_signal: Arc<ShutdownSignal>,
-    coordinator: Arc<OperationCoordinator>,
+    engine: Engine,
     ops_stop: Option<oneshot::Sender<()>>,
     ui_stop: Option<oneshot::Sender<()>>,
     ops_task: tokio::task::JoinHandle<()>,
@@ -103,32 +98,11 @@ impl RunningDaemon {
         let cfg_store = ConfigStore::new(&config.home);
         let mut store_opts = local_store_options_from_config(&cfg_store);
         store_opts.durability = config.durability;
-        let store = Arc::new(
-            LmdbStore::open(config.home.join("graphs"), store_opts)
-                .map_err(|e| format!("failed to open LmdbStore: {e}"))?,
-        );
-        let vectors = Arc::new(
-            Sq8VectorIndex::open(config.home.join("vectors"), store_opts)
-                .map_err(|e| format!("failed to open Sq8VectorIndex: {e}"))?,
-        );
-        let resources = Arc::new(
-            SqliteResourceStore::open(config.home.join("resources"), store_opts)
-                .map_err(|e| format!("failed to open SqliteResourceStore: {e}"))?,
-        );
         let embedder = build_embedder_from_config(&cfg_store)
-            .map_err(|e| format!("failed to initialize embedder: {e}"))?
-            .map(Arc::new);
-        let runtime = Arc::new(
-            EngineRuntime::with_optional_embedder(
-                Arc::clone(&store),
-                Arc::clone(&store),
-                vectors,
-                embedder,
-                "lmdb",
-            )
-            .with_inbox(store)
-            .with_resources(resources),
-        );
+            .map_err(|e| format!("failed to initialize embedder: {e}"))?;
+        let stores = open_stores(&config.home, store_opts, embedder)
+            .map_err(|e| format!("failed to open the stores: {e}"))?;
+        let engine = Engine::starting(stores, LifecycleState::Starting);
 
         let pots = LocalPotCatalog::new(&config.home);
         // Ensure a default pot exists if catalog is completely empty so first-run works immediately.
@@ -136,7 +110,6 @@ impl RunningDaemon {
             let _ = pots.create("default", true);
         }
 
-        let coordinator = Arc::new(OperationCoordinator::new(LifecycleState::Starting));
         let shutdown_signal = Arc::new(ShutdownSignal::new());
 
         // Bind UI listener first so its actual port is known for HostIdentity and same-origin guard.
@@ -158,9 +131,8 @@ impl RunningDaemon {
         };
 
         let endpoint = Arc::new(OperationEndpoint::new(
-            runtime,
+            engine.clone(),
             pots,
-            Arc::clone(&coordinator),
             identity,
             &token,
             CompatibilityPolicy::per_boot(&instance_id),
@@ -266,7 +238,7 @@ impl RunningDaemon {
             }
         };
 
-        coordinator.set_ready();
+        engine.coordinator().set_ready();
 
         let discovery = DaemonDiscovery::new(
             &config.home,
@@ -285,7 +257,7 @@ impl RunningDaemon {
             ui_url,
             ui_addr: ui_bound_addr,
             shutdown_signal,
-            coordinator,
+            engine,
             ops_stop: Some(ops_stop_tx),
             ui_stop: Some(ui_stop_tx),
             ops_task,
@@ -304,7 +276,7 @@ impl RunningDaemon {
     /// Trigger graceful drain (`OperationCoordinator::drain_and_stop`), stop
     /// HTTP/UDS listeners, and clean up owned daemon records.
     pub async fn shutdown(mut self) {
-        self.coordinator.drain_and_stop().await;
+        self.engine.coordinator().drain_and_stop().await;
         if let Some(tx) = self.ops_stop.take() {
             let _ = tx.send(());
         }
@@ -321,7 +293,7 @@ impl RunningDaemon {
 }
 
 async fn handle_operations(
-    State(endpoint): State<Arc<DefaultEndpoint>>,
+    State(endpoint): State<Arc<OperationEndpoint>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {

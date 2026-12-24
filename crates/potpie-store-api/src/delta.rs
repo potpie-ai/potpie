@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 
 use crate::{
     ClaimQuery, ClaimQueryFilter, EntityKey, GraphEntity, MutationId, MutationResult, PotId,
-    ProvenanceContext, StoreError,
+    ProvenanceContext, Reader, StoreError,
 };
 
 /// The live claims of one pot.
@@ -48,31 +48,30 @@ pub trait GraphView: ClaimView {
 }
 
 /// The claims of a pot, read outside a write.
-pub struct StoredClaims<'a, G> {
+pub struct StoredClaims<'a, G: ?Sized> {
     pub graph: &'a G,
-    pub pot_id: &'a PotId,
+    pub reader: Reader,
 }
 
-impl<G: ClaimQuery> StoredClaims<'_, G> {
+impl<G: ClaimQuery + ?Sized> StoredClaims<'_, G> {
     fn find(&self, narrow: impl Fn(&mut ClaimQueryFilter)) -> Result<Vec<ClaimRow>, StoreError> {
         let mut filter = ClaimQueryFilter {
-            pot_id: self.pot_id.0.clone(),
             include_invalidated: true,
             include_retired: true,
             ..ClaimQueryFilter::default()
         };
         narrow(&mut filter);
-        self.graph.find_claims(&filter)
+        self.graph.find_claims(&self.reader, &filter)
     }
 }
 
-impl<G: ClaimQuery> ClaimView for StoredClaims<'_, G> {
+impl<G: ClaimQuery + ?Sized> ClaimView for StoredClaims<'_, G> {
     type Error = StoreError;
 
     fn claim(&mut self, record_id: &str) -> Result<Option<ClaimRow>, StoreError> {
         let mut found = self
             .graph
-            .claims_by_id(self.pot_id, &[record_id.to_owned()])?;
+            .claims_by_id(&self.reader, &[record_id.to_owned()])?;
         Ok(found.pop())
     }
 

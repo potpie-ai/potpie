@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-onnx-runtime = ["potpie-runtime/onnx-runtime", "potpie-embed-onnx/onnx-runtime"]
+onnx-runtime = ["potpie-runtime/onnx-runtime"]
 
 [dependencies]
 axum.workspace = true
@@ -21,11 +21,10 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 potpie-core = { path = "../potpie-core" }
-potpie-embed-onnx = { path = "../potpie-embed-onnx" }
+potpie-engine = { path = "../potpie-engine" }
 potpie-protocol = { path = "../potpie-protocol" }
 potpie-runtime = { path = "../potpie-runtime" }
 potpie-store-api = { path = "../potpie-store-api" }
-potpie-store-lmdb = { path = "../potpie-store-lmdb" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

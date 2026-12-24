@@ -16,7 +16,7 @@ use potpie_store_api::{
     InboxChange, InboxFilter, InboxItem, InboxRefusal, InboxStatus, InboxStep, InboxStore, PotId,
 };
 
-use crate::service::{now_utc_micros, store_to_proto};
+use crate::engine::{now_utc_micros, store_to_proto};
 
 const WORKBENCH_CONTRACT_VERSION: &str = "v2";
 /// How long one worker owns a claimed item before another may take over.

@@ -1,4 +1,4 @@
-"""High-level Python ContextEngine and OperationEndpoint backed by Rust (C2/C4)."""
+"""High-level Python ContextEngine and OperationEndpoint backed by Rust."""
 
 from __future__ import annotations
 

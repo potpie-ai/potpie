@@ -20,10 +20,10 @@ onnx-runtime = ["potpie-runtime/onnx-runtime", "potpie-embed-onnx/onnx-runtime"]
 parsing_rs = { path = "../../potpie/parsing", default-features = false }
 potpie-core = { path = "../potpie-core" }
 potpie-embed-onnx = { path = "../potpie-embed-onnx" }
+potpie-engine = { path = "../potpie-engine" }
 potpie-protocol = { path = "../potpie-protocol" }
 potpie-runtime = { path = "../potpie-runtime" }
 potpie-store-api = { path = "../potpie-store-api" }
-potpie-store-lmdb = { path = "../potpie-store-lmdb" }
 potpie-store-memory = { path = "../potpie-store-memory" }
 pyo3 = { version = "0.29.0", default-features = false, features = ["macros"] }
 serde.workspace = true

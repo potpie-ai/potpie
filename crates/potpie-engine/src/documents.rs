@@ -27,14 +27,14 @@ use potpie_protocol::results::{
 };
 use potpie_protocol::{BoundaryError, JsonMap};
 use potpie_store_api::{
-    ClaimQuery, ClaimQueryFilter, Embedder, GraphAnalytics, GraphInspection, GraphJournal,
-    GraphMutationDoor, GraphSnapshot, Indexed, PlanStore, PotId, StoreError, VectorIndex,
+    ClaimQueryFilter, Embedder, GraphStore, Indexed, PotId, Reader, StoreError,
 };
 use serde_json::{json, Value};
 
+use crate::engine::{scope_restricted, store_to_proto, ResourceBackend, ScopedPot};
+use crate::graph::ScopedGraph;
 use crate::plans::{claim_keys, Ask, End, Written};
 use crate::read::fields;
-use crate::service::{store_to_proto, EngineRuntime, ResourceBackend};
 
 const MAX_IDS: usize = 128;
 /// How many windows one pass over the pending ones embeds.
@@ -229,9 +229,10 @@ fn request(
 }
 
 /// The claims that a write about a document ends and marks.
-struct Cleanup<'a, G> {
-    graph: &'a G,
-    pot_id: &'a PotId,
+struct Cleanup<'a> {
+    graph: &'a dyn GraphStore,
+    /// Sees the whole pot: a document takes all of its structure with it.
+    reader: Reader,
     doc: &'a str,
     /// The sections that the document has now.
     stays: BTreeSet<String>,
@@ -245,14 +246,11 @@ struct Review<'a> {
     reason: String,
 }
 
-impl<G: ClaimQuery> Cleanup<'_, G> {
+impl Cleanup<'_> {
     fn open(&self, narrow: impl Fn(&mut ClaimQueryFilter)) -> Result<Vec<ClaimRow>, StoreError> {
-        let mut filter = ClaimQueryFilter {
-            pot_id: self.pot_id.0.clone(),
-            ..Default::default()
-        };
+        let mut filter = ClaimQueryFilter::default();
         narrow(&mut filter);
-        self.graph.find_claims(&filter)
+        self.graph.find_claims(&self.reader, &filter)
     }
 
     /// Adds to `change` the end of the structure that the store had before, and
@@ -322,21 +320,9 @@ struct GraphHalf {
     had_landed: bool,
 }
 
-impl<G, P, V, E> EngineRuntime<G, P, V, E>
-where
-    G: GraphMutationDoor
-        + ClaimQuery
-        + GraphInspection
-        + GraphAnalytics
-        + GraphSnapshot
-        + GraphJournal
-        + 'static,
-    P: PlanStore + 'static,
-    V: VectorIndex + 'static,
-    E: Embedder + 'static,
-{
+impl ScopedPot {
     pub(crate) fn require_documents(&self) -> Result<&dyn ResourceBackend, BoundaryError> {
-        self.resources().map(|one| &**one).ok_or_else(|| {
+        self.stores().resources.as_deref().ok_or_else(|| {
             BoundaryError::domain(
                 "not_implemented",
                 "this runtime does not compose a document resource store",
@@ -348,10 +334,9 @@ where
     /// Writes the graph half of a call about a document.
     fn write_structure(
         &self,
-        pot_id: &PotId,
         actor: &str,
         request: SemanticMutationRequest,
-        cleanup: &Cleanup<'_, G>,
+        cleanup: &Cleanup<'_>,
     ) -> Result<GraphHalf, BoundaryError> {
         let settle = |change: &mut MutationBatch, now| cleanup.add_to(change, now);
         let message = request.created_by.harness.clone().unwrap_or_default();
@@ -362,19 +347,18 @@ where
             message: &message,
             settle: Some(&settle),
         };
-        let written = self.write(pot_id, &ask)?;
+        let written = self.write(&ask)?;
         let (mut marked, mut keys, mut had_landed) = (Vec::new(), Vec::new(), false);
         if let Written::Ended(commit) = &written {
             if let End::Landed { before } = commit.end {
                 let reviews = commit.change.reviews.iter();
-                marked = reviews.map(|mark| mark.claim_key.clone()).collect();
+                let ids: Vec<_> = reviews.map(|mark| mark.record_id.clone()).collect();
+                marked = self.seen_keys(&ids)?;
                 keys = claim_keys(&commit.change);
                 had_landed = before;
             }
         }
-        let mut result = self
-            .writes(pot_id)
-            .mutated(&ask.request.operations, written);
+        let mut result = self.writes().mutated(&ask.request.operations, written);
         result.review_required_claim_keys.clone_from(&marked);
         let failed = !result.ok && cleanup.review.is_some();
         let errors = failed.then(|| result.detail.clone().unwrap_or_default());
@@ -387,19 +371,22 @@ where
         })
     }
 
+    /// The keys of those claims that the reader sees.
+    fn seen_keys(&self, record_ids: &[String]) -> Result<Vec<String>, BoundaryError> {
+        let claims = self.graph().claims_by_id(self.seen().reader, record_ids);
+        let claims = claims.map_err(store_to_proto)?.into_iter();
+        Ok(claims.map(|claim| claim.claim_key).collect())
+    }
+
     /// Which of these claims are not open.
-    fn not_open(
-        &self,
-        pot_id: &PotId,
-        doc: &str,
-        keys: &[String],
-    ) -> Result<Vec<String>, BoundaryError> {
-        let open = self.graph().find_claims(&ClaimQueryFilter {
-            pot_id: pot_id.0.clone(),
+    fn not_open(&self, doc: &str, keys: &[String]) -> Result<Vec<String>, BoundaryError> {
+        let sections = ClaimQueryFilter {
             predicates: vec![SECTION_OF.to_owned()],
             object_keys: vec![document_key(doc)],
             ..Default::default()
-        });
+        };
+        let whole = Reader::whole(self.pot_id());
+        let open = self.graph().find_claims(&whole, &sections);
         let open: BTreeSet<_> = open
             .map_err(store_to_proto)?
             .into_iter()
@@ -411,7 +398,6 @@ where
 
     pub(crate) fn import_document(
         &self,
-        pot_id: &PotId,
         request_in: ResourceImportRequest,
         actor: &str,
     ) -> Result<ResourceImportResult, BoundaryError> {
@@ -419,20 +405,28 @@ where
         let doc = required(&request_in.doc)?;
         let source = Source::read(&request_in.files, request_in.allow_degraded);
         let mut source = source.map_err(refused)?;
+        let seen = self.seen().seen_documents(vec![doc.to_owned()]);
+        if seen.map_err(store_to_proto)?.is_empty() {
+            let stored = store.manifest(self.pot_id(), doc, None);
+            if stored.map_err(store_to_proto)?.is_some() {
+                let message = "a document with this name exists, and this caller cannot read it";
+                return Err(scope_restricted(message));
+            }
+        }
         let named = |text: Option<String>| text.filter(|text| !text.trim().is_empty());
         source.source_ref = named(request_in.source_ref).or(source.source_ref);
         source.source_kind = named(request_in.source_kind).or(source.source_kind);
 
         let at = self
             .graph()
-            .current_version(pot_id)
+            .current_version(self.pot_id())
             .map_err(store_to_proto)?;
         let (imported, indexed) = store
-            .import(pot_id, doc, source, at)
+            .import(self.pot_id(), doc, source, at)
             .map_err(store_to_proto)?;
         let manifest = &imported.revision.manifest;
         let mut index = index_report(doc.to_owned(), manifest.sections.len(), &indexed);
-        let embedded = self.embed_all(pot_id);
+        let embedded = self.embed_all();
         index.pending_embeddings = embedded.remaining;
         index.detail = embedded.detail;
 
@@ -440,8 +434,8 @@ where
         let stays = stays.map(|one| section_key(doc, &one.slug)).collect();
         let pending = manifest.pending_review_reason.clone();
         let cleanup = Cleanup {
-            graph: &**self.graph(),
-            pot_id,
+            graph: self.graph(),
+            reader: Reader::whole(self.pot_id()),
             doc,
             stays,
             review: pending.map(|reason| Review {
@@ -455,20 +449,26 @@ where
             }),
         };
         let key = format!("resource-import:{doc}:{}", manifest.revision);
-        let ask = |key| request(pot_id, import_operations(manifest), key, "resource_import");
-        let mut graph = self.write_structure(pot_id, actor, ask(key.clone()), &cleanup)?;
-        let mut missing = self.not_open(pot_id, doc, &graph.keys)?;
+        let ask = |key| {
+            request(
+                self.pot_id(),
+                import_operations(manifest),
+                key,
+                "resource_import",
+            )
+        };
+        let mut graph = self.write_structure(actor, ask(key.clone()), &cleanup)?;
+        let mut missing = self.not_open(doc, &graph.keys)?;
         if graph.had_landed && !missing.is_empty() {
             // Something took the claims back since, such as a rollback.
-            graph =
-                self.write_structure(pot_id, actor, ask(format!("{key}@{}", at.0)), &cleanup)?;
-            missing = self.not_open(pot_id, doc, &graph.keys)?;
+            graph = self.write_structure(actor, ask(format!("{key}@{}", at.0)), &cleanup)?;
+            missing = self.not_open(doc, &graph.keys)?;
         }
 
-        let mut shown = document_manifest(pot_id, &imported);
+        let mut shown = document_manifest(self.pot_id(), &imported);
         if graph.result.ok && cleanup.review.is_some() {
             store
-                .reviewed(pot_id, doc, manifest.revision)
+                .reviewed(self.pot_id(), doc, manifest.revision)
                 .map_err(store_to_proto)?;
             shown.pending_review_refs.clear();
             shown.pending_review_sections.clear();
@@ -476,15 +476,16 @@ where
         }
         let mut about: Vec<_> = cleanup.stays.iter().cloned().collect();
         about.push(document_key(doc));
-        let scopes = cleanup.open(|filter| {
-            filter.predicates = vec!["DOCUMENTS".to_owned()];
-            filter.subject_keys.clone_from(&about);
-        });
+        let scopes = self.seen().find_claims(&ClaimQueryFilter {
+            predicates: vec!["DOCUMENTS".to_owned()],
+            subject_keys: about,
+            ..Default::default()
+        })?;
         Ok(ResourceImportResult {
             manifest: shown,
             graph: Some(graph.result),
             missing_claim_keys: missing,
-            scope_claim_count: Some(scopes.map_err(store_to_proto)?.len() as i64),
+            scope_claim_count: Some(scopes.len() as i64),
             index: Some(index),
             review_required_claim_keys: graph.marked,
             review_marker_errors: graph.errors,
@@ -493,13 +494,12 @@ where
 
     pub(crate) fn delete_document(
         &self,
-        pot_id: &PotId,
         doc: &str,
         actor: &str,
     ) -> Result<ResourceDeleteResult, BoundaryError> {
         let store = self.require_documents()?;
         let doc = required(doc)?;
-        let manifest = store.manifest(pot_id, doc, None).map_err(store_to_proto)?;
+        let manifest = seen_manifest(&self.seen(), store, doc, None).map_err(store_to_proto)?;
         let Some(manifest) = manifest else {
             return Ok(ResourceDeleteResult {
                 removed: false,
@@ -518,8 +518,8 @@ where
         let mut refs = manifest.pending_review_refs.clone();
         refs.extend(chunks.map(|(section, chunk)| manifest.id(section, chunk).to_string()));
         let cleanup = Cleanup {
-            graph: &**self.graph(),
-            pot_id,
+            graph: self.graph(),
+            reader: Reader::whole(self.pot_id()),
             doc,
             stays: BTreeSet::new(),
             review: Some(Review {
@@ -538,12 +538,14 @@ where
             },
         }));
         let key = format!("resource-delete:{doc}:{}", manifest.revision);
-        let ask = request(pot_id, vec![gone], key, "resource_rm");
-        let graph = self.write_structure(pot_id, actor, ask, &cleanup)?;
+        let ask = request(self.pot_id(), vec![gone], key, "resource_rm");
+        let graph = self.write_structure(actor, ask, &cleanup)?;
         let removed = graph.result.ok && {
-            let at = self.graph().current_version(pot_id);
+            let at = self.graph().current_version(self.pot_id());
             let at = at.map_err(store_to_proto)?;
-            store.remove(pot_id, doc, at).map_err(store_to_proto)?
+            store
+                .remove(self.pot_id(), doc, at)
+                .map_err(store_to_proto)?
         };
         Ok(ResourceDeleteResult {
             removed,
@@ -555,12 +557,11 @@ where
 
     pub(crate) fn list_sections(
         &self,
-        pot_id: &PotId,
         request: &ResourceListRequest,
     ) -> Result<ResourceListResult, BoundaryError> {
         let store = self.require_documents()?;
         let doc = required(&request.doc)?;
-        let manifest = store.manifest(pot_id, doc, None).map_err(store_to_proto)?;
+        let manifest = seen_manifest(&self.seen(), store, doc, None).map_err(store_to_proto)?;
         let manifest = manifest.ok_or_else(|| refused(no_document(doc)))?;
         let sections = match &request.section {
             None => manifest.sections.iter().collect(),
@@ -585,7 +586,6 @@ where
 
     pub(crate) fn get_chunks(
         &self,
-        pot_id: &PotId,
         request: &ResourceGetRequest,
     ) -> Result<ResourceBatchResult, BoundaryError> {
         let store = self.require_documents()?;
@@ -604,7 +604,7 @@ where
         }
         let mut manifests = Manifests {
             store,
-            pot_id,
+            seen: self.seen(),
             read: BTreeMap::new(),
         };
         // Each chunk once, in the order that the IDs ask for it.
@@ -628,7 +628,7 @@ where
                 }
                 Err(Missed::Refused(error)) => {
                     "error".clone_into(&mut outcome.status);
-                    outcome.errors.push(read_error(pot_id, asked, error));
+                    outcome.errors.push(read_error(self.pot_id(), asked, error));
                 }
                 Err(Missed::Failed(error)) => return Err(store_to_proto(error)),
             }
@@ -636,7 +636,7 @@ where
         }
 
         let ids: Vec<_> = wanted.iter().map(|(id, _)| id.clone()).collect();
-        let texts = store.texts(pot_id, &ids).map_err(store_to_proto)?;
+        let texts = store.texts(self.pot_id(), &ids).map_err(store_to_proto)?;
         let failed = outcomes.iter().any(|one| !one.errors.is_empty());
         let mut chunks = Vec::with_capacity(wanted.len());
         for ((id, mut chunk), text) in wanted.into_iter().zip(texts) {
@@ -664,10 +664,7 @@ where
         })
     }
 
-    pub(crate) fn store_status(
-        &self,
-        pot_id: &PotId,
-    ) -> Result<ResourceStoreStatus, BoundaryError> {
+    pub(crate) fn store_status(&self) -> Result<ResourceStoreStatus, BoundaryError> {
         let store = self.require_documents()?;
         let location = store.location();
         let kind = if location.is_some() {
@@ -675,7 +672,8 @@ where
         } else {
             "memory"
         };
-        let documents = store.documents(pot_id);
+        let documents = store.documents(self.pot_id());
+        let documents = documents.and_then(|documents| self.seen().seen_documents(documents));
         Ok(ResourceStoreStatus {
             kind: kind.to_owned(),
             ready: documents.is_ok(),
@@ -685,16 +683,13 @@ where
         })
     }
 
-    pub(crate) fn index_status(
-        &self,
-        pot_id: &PotId,
-    ) -> Result<ResourceIndexStatus, BoundaryError> {
+    pub(crate) fn index_status(&self) -> Result<ResourceIndexStatus, BoundaryError> {
         let store = self.require_documents()?;
-        let found = store.resource_index_status(pot_id);
+        let found = store.resource_index_status(self.pot_id());
         let detail = found.as_ref().err().map(ToString::to_string);
         let ready = found.is_ok();
         let found = found.unwrap_or_default();
-        let embeds = self.embedder_dyn();
+        let embeds = self.embedder();
         let mut capabilities = vec!["lexical", "snippets", "incremental"];
         if embeds.is_some() {
             capabilities.splice(1..1, ["semantic", "hybrid"]);
@@ -727,26 +722,24 @@ where
 
     pub(crate) fn build_index(
         &self,
-        pot_id: &PotId,
         request: &ResourceIndexBuildRequest,
     ) -> Result<DrainReport, BoundaryError> {
         if request.doc.as_deref().is_some_and(|doc| !doc.is_empty()) {
-            self.make_index(pot_id, request.doc.as_deref())?;
+            self.make_index(request.doc.as_deref())?;
         }
         Ok(match request.wait {
-            true => self.embed_all(pot_id),
-            false => self.embed(pot_id, EMBED_BUDGET),
+            true => self.embed_all(),
+            false => self.embed(EMBED_BUDGET),
         })
     }
 
     /// Makes the index again. The vectors follow with `resource index build`.
     pub(crate) fn rebuild_index(
         &self,
-        pot_id: &PotId,
         doc: Option<&str>,
     ) -> Result<ResourceIndexRebuildResult, BoundaryError> {
-        let mut reports = self.make_index(pot_id, doc)?;
-        let left = self.embed_all(pot_id);
+        let mut reports = self.make_index(doc)?;
+        let left = self.embed_all();
         for report in &mut reports {
             report.detail.clone_from(&left.detail);
             if left.remaining == 0 {
@@ -756,34 +749,32 @@ where
         Ok(ResourceIndexRebuildResult { reports })
     }
 
-    fn make_index(
-        &self,
-        pot_id: &PotId,
-        doc: Option<&str>,
-    ) -> Result<Vec<IndexReport>, BoundaryError> {
+    fn make_index(&self, doc: Option<&str>) -> Result<Vec<IndexReport>, BoundaryError> {
         let store = self.require_documents()?;
         let doc = doc.map(str::trim).filter(|doc| !doc.is_empty());
-        let rebuilt = store.rebuild_resource_index(pot_id, doc);
+        let rebuilt = store.rebuild_resource_index(self.pot_id(), doc);
         let rebuilt = rebuilt.map_err(store_to_proto)?;
         if let (Some(doc), true) = (doc, rebuilt.is_empty()) {
             return Err(refused(no_document(doc)));
         }
         let mut reports = Vec::with_capacity(rebuilt.len());
         for (doc, indexed) in rebuilt {
-            let manifest = store.manifest(pot_id, &doc, None).map_err(store_to_proto)?;
+            let manifest = store
+                .manifest(self.pot_id(), &doc, None)
+                .map_err(store_to_proto)?;
             let sections = manifest.map_or(0, |manifest| manifest.sections.len());
             reports.push(index_report(doc, sections, &indexed));
         }
         Ok(reports)
     }
 
-    pub(crate) fn embed_all(&self, pot_id: &PotId) -> DrainReport {
-        self.embed(pot_id, usize::MAX)
+    pub(crate) fn embed_all(&self) -> DrainReport {
+        self.embed(usize::MAX)
     }
 
     /// Embeds pending windows. A failure is part of the report, because the
     /// texts and the word index do not need the vectors (`DOC-9`).
-    fn embed(&self, pot_id: &PotId, budget: usize) -> DrainReport {
+    fn embed(&self, budget: usize) -> DrainReport {
         let started = Instant::now();
         let mut report = DrainReport {
             profile: PROFILE.to_owned(),
@@ -794,18 +785,18 @@ where
             detail: None,
             processed: 0,
         };
-        let Some(store) = self.resources() else {
+        let Some(store) = self.stores().resources.as_deref() else {
             return report;
         };
-        let Some(embedder) = self.embedder_dyn() else {
-            let status = store.resource_index_status(pot_id);
+        let Some(embedder) = self.embedder() else {
+            let status = store.resource_index_status(self.pot_id());
             report.remaining = status.map_or(0, |status| status.pending as i64);
             report.detail = Some("no embedder is configured, so search matches words only".into());
             return report;
         };
         while (report.embedded as usize) < budget {
             let left = budget - report.embedded as usize;
-            match store.embed_pending(pot_id, embedder, left.min(EMBED_BUDGET)) {
+            match store.embed_pending(self.pot_id(), embedder, left.min(EMBED_BUDGET)) {
                 Ok((embedded, remaining)) => {
                     report.embedded += embedded as i64;
                     report.remaining = remaining as i64;
@@ -815,7 +806,7 @@ where
                     }
                 }
                 Err(error) => {
-                    let status = store.resource_index_status(pot_id);
+                    let status = store.resource_index_status(self.pot_id());
                     report.remaining = status.map_or(0, |status| status.pending as i64);
                     report.detail = Some(format!("embedding stopped: {error}"));
                     break;
@@ -828,10 +819,23 @@ where
     }
 }
 
+/// A manifest, if the reader sees its document (`VIS-5`).
+fn seen_manifest(
+    seen: &ScopedGraph<'_>,
+    store: &dyn ResourceBackend,
+    doc: &str,
+    revision: Option<u32>,
+) -> Result<Option<Manifest>, StoreError> {
+    if seen.seen_documents(vec![doc.to_owned()])?.is_empty() {
+        return Ok(None);
+    }
+    store.manifest(seen.pot_id(), doc, revision)
+}
+
 /// The manifests that a batch of reads needs, each read once.
 struct Manifests<'a> {
     store: &'a dyn ResourceBackend,
-    pot_id: &'a PotId,
+    seen: ScopedGraph<'a>,
     read: BTreeMap<(String, Option<u32>), Option<Manifest>>,
 }
 
@@ -858,7 +862,7 @@ impl Manifests<'_> {
     fn load(&mut self, doc: &str, revision: Option<u32>) -> Result<(), Missed> {
         let key = (doc.to_owned(), revision);
         if !self.read.contains_key(&key) {
-            let found = self.store.manifest(self.pot_id, doc, revision);
+            let found = seen_manifest(&self.seen, self.store, doc, revision);
             self.read.insert(key, found.map_err(Missed::Failed)?);
         }
         Ok(())
@@ -986,41 +990,14 @@ fn read_error(pot_id: &PotId, asked: &str, error: DocumentError) -> JsonMap {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use potpie_protocol::requests::ExportSnapshotRequest;
     use potpie_protocol::{OperationResult, Payload};
-    use potpie_store_memory::{
-        MemoryGraphStore, MemoryPlanStore, MemoryResourceStore, MemoryVectorIndex,
-    };
 
     use super::*;
-    use crate::service::DeterministicHashEmbedder;
-
-    type Runtime = EngineRuntime<
-        MemoryGraphStore,
-        MemoryPlanStore,
-        MemoryVectorIndex,
-        DeterministicHashEmbedder,
-    >;
-
-    fn runtime() -> Runtime {
-        EngineRuntime::new(
-            Arc::new(MemoryGraphStore::new()),
-            Arc::new(MemoryPlanStore::new()),
-            Arc::new(MemoryVectorIndex::new()),
-            Arc::new(DeterministicHashEmbedder::default()),
-            "memory",
-        )
-        .with_resources(Arc::new(MemoryResourceStore::new()))
-    }
-
-    fn pot() -> PotId {
-        "pot".into()
-    }
+    use crate::engine::memory_pot;
 
     /// Imports a document whose sections have one chunk each.
-    fn import(runtime: &Runtime, sections: &[(&str, &str)]) -> ResourceImportResult {
+    fn import(runtime: &ScopedPot, sections: &[(&str, &str)]) -> ResourceImportResult {
         let rows = sections.iter().map(|(slug, _)| {
             json!({
                 "slug": slug, "title": slug, "summary": format!("about {slug}"),
@@ -1039,7 +1016,7 @@ mod tests {
             files,
             ..Default::default()
         };
-        let result = runtime.import_document(&pot(), request, "test").unwrap();
+        let result = runtime.import_document(request, "test").unwrap();
         let graph = result.graph.as_ref().unwrap();
         assert!(graph.ok, "{graph:?}");
         assert_eq!(result.missing_claim_keys, [""; 0]);
@@ -1047,7 +1024,7 @@ mod tests {
     }
 
     /// Writes a claim that cites a chunk, and returns its key.
-    fn cite(runtime: &Runtime, service: &str, chunk: &str) -> String {
+    fn cite(runtime: &ScopedPot, service: &str, chunk: &str) -> String {
         let mutation = json!({
             "op": "link_entities",
             "subject": format!("service:{service}"),
@@ -1058,7 +1035,7 @@ mod tests {
             "description": format!("{service} calls the database"),
         });
         let request = serde_json::from_value(json!({ "mutation": mutation })).unwrap();
-        let answer = runtime.execute(&pot(), Payload::Mutate(request), "test");
+        let answer = runtime.execute(Payload::Mutate(request));
         let Ok(OperationResult::Mutate(result)) = answer else {
             panic!("the write failed");
         };
@@ -1066,40 +1043,42 @@ mod tests {
         result.claim_keys[0].clone()
     }
 
-    fn open_sections(runtime: &Runtime) -> Vec<String> {
+    fn open_sections(runtime: &ScopedPot) -> Vec<String> {
         let filter = ClaimQueryFilter {
-            pot_id: "pot".to_owned(),
             predicates: vec![SECTION_OF.to_owned()],
             ..Default::default()
         };
-        let claims = runtime.graph().find_claims(&filter).unwrap();
+        let claims = runtime.seen().find_claims(&filter).unwrap();
         let mut keys: Vec<_> = claims.into_iter().map(|one| one.subject_key).collect();
         keys.sort();
         keys
     }
 
-    fn get(runtime: &Runtime, ids: &[&str]) -> ResourceBatchResult {
+    fn get(runtime: &ScopedPot, ids: &[&str]) -> ResourceBatchResult {
         let request = ResourceGetRequest {
             resource_ids: ids.iter().map(|&id| id.to_owned()).collect(),
             with_neighbors: false,
         };
-        runtime.get_chunks(&pot(), &request).unwrap()
+        runtime.get_chunks(&request).unwrap()
     }
 
     /// DOC-3, DOC-5 and DOC-7.
     #[test]
     fn an_import_replaces_the_structure_and_marks_only_what_cites_a_change() {
-        let runtime = runtime();
+        let runtime = memory_pot();
         let first = import(&runtime, &[("a", "one"), ("b", "two"), ("c", "three")]);
         assert_eq!(first.manifest.revision, 1);
         let on_a = cite(&runtime, "x", "potpie://res/guide/a/0000@rev1");
         let on_b = cite(&runtime, "y", "potpie://res/guide/b/0000@rev1");
         let on_c = cite(&runtime, "z", "potpie://res/guide/c/0000@rev1");
 
-        let version = runtime.graph().current_version(&pot()).unwrap();
+        let version = runtime.graph().current_version(runtime.pot_id()).unwrap();
         let same = import(&runtime, &[("a", "one"), ("b", "two"), ("c", "three")]);
         assert_eq!(same.manifest.revision, 1);
-        assert_eq!(runtime.graph().current_version(&pot()).unwrap(), version);
+        assert_eq!(
+            runtime.graph().current_version(runtime.pot_id()).unwrap(),
+            version
+        );
 
         // `b` changes and `c` goes away.
         let second = import(&runtime, &[("a", "one"), ("b", "2")]);
@@ -1112,10 +1091,10 @@ mod tests {
         let sections = ["docsection:guide:a", "docsection:guide:b"];
         assert_eq!(open_sections(&runtime), sections);
 
-        let gone = runtime.delete_document(&pot(), "guide", "test").unwrap();
+        let gone = runtime.delete_document("guide", "test").unwrap();
         assert!(gone.removed);
         assert_eq!(open_sections(&runtime), [""; 0]);
-        let again = runtime.delete_document(&pot(), "guide", "test").unwrap();
+        let again = runtime.delete_document("guide", "test").unwrap();
         assert!(!again.removed && again.graph.is_none());
         // DOC-4.
         assert_eq!(import(&runtime, &[("a", "one")]).manifest.revision, 3);
@@ -1125,7 +1104,7 @@ mod tests {
     /// DOC-1: one bad ID does not take the others with it.
     #[test]
     fn a_batch_reads_what_it_can_and_names_what_it_cannot() {
-        let runtime = runtime();
+        let runtime = memory_pot();
         import(&runtime, &[("a", "one")]);
         let plain = "potpie://res/guide/a/0000";
         assert_eq!(get(&runtime, &[plain]).chunks[0].resource_id, plain);
@@ -1145,16 +1124,16 @@ mod tests {
     /// DOC-7 and DOC-8.
     #[test]
     fn a_late_retry_of_a_reset_or_an_import_leaves_newer_documents_alone() {
-        let runtime = runtime();
+        let runtime = memory_pot();
         import(&runtime, &[("a", "one")]);
         let export = ExportSnapshotRequest {
             version: 2,
             ..Default::default()
         };
-        let export = runtime.export_snapshot(&pot(), &export).unwrap();
+        let export = runtime.export_snapshot(&export).unwrap();
         let reset = || {
             let id = Some("reset-1".to_owned());
-            runtime.reset_context(&pot(), id, "test").unwrap()
+            runtime.reset_context(id, "test").unwrap()
         };
         assert_eq!(reset().resources_purged, Some(true));
         assert_eq!(open_sections(&runtime), [""; 0]);
@@ -1164,7 +1143,7 @@ mod tests {
                 "version": 2, "payload": export.payload, "mutation_id": "restore-1",
             });
             let request = serde_json::from_value(request).unwrap();
-            runtime.import_snapshot(&pot(), request, "test").unwrap()
+            runtime.import_snapshot(request, "test").unwrap()
         };
         restore();
         let chunk = "potpie://res/guide/a/0000@rev1";
@@ -1175,20 +1154,23 @@ mod tests {
         assert_eq!(get(&runtime, &[chunk]).status, "success");
         assert_eq!(open_sections(&runtime), ["docsection:guide:a"]);
 
-        runtime.delete_document(&pot(), "guide", "test").unwrap();
-        let version = runtime.graph().current_version(&pot()).unwrap();
+        runtime.delete_document("guide", "test").unwrap();
+        let version = runtime.graph().current_version(runtime.pot_id()).unwrap();
         restore();
-        assert_eq!(runtime.graph().current_version(&pot()).unwrap(), version);
+        assert_eq!(
+            runtime.graph().current_version(runtime.pot_id()).unwrap(),
+            version
+        );
         assert_eq!(get(&runtime, &[chunk]).status, "error");
     }
 
     #[test]
     fn an_import_repairs_a_structure_that_a_rollback_took_back() {
-        let runtime = runtime();
+        let runtime = memory_pot();
         let ask = |operation: &str, payload: Value| {
             let operation = potpie_protocol::Operation::from_name(operation).unwrap();
             let payload = potpie_protocol::decode_payload(operation, &payload.to_string());
-            let answer = runtime.execute(&pot(), payload.unwrap(), "test").unwrap();
+            let answer = runtime.execute(payload.unwrap()).unwrap();
             serde_json::to_value(answer).unwrap()["document"].take()
         };
         cite(&runtime, "x", "pr-1");

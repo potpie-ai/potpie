@@ -23,7 +23,7 @@ use potpie_protocol::{BoundaryError, JsonMap, Timestamp};
 use potpie_store_api::{ClaimQueryFilter, PotId, ResourceHit};
 use serde_json::{json, Value};
 
-use crate::service::now_utc_micros;
+use crate::engine::now_utc_micros;
 
 const KNOWLEDGE_SUBGRAPH: &str = "knowledge";
 /// How slowly the score of a passage falls with its place among the hits.
@@ -174,7 +174,7 @@ impl Question {
     }
 
     /// Selects every claim that one of the families reads, or nothing.
-    pub fn claims(&self, pot_id: &PotId) -> Option<ClaimQueryFilter> {
+    pub fn claims(&self) -> Option<ClaimQueryFilter> {
         let mut predicates = Vec::new();
         let mut all = false;
         for family in &self.families {
@@ -192,7 +192,6 @@ impl Question {
         predicates.sort_unstable();
         predicates.dedup();
         Some(ClaimQueryFilter {
-            pot_id: pot_id.as_str().to_owned(),
             predicates,
             active_at: self.as_of.map(|time| UtcMicros(time.utc_micros())),
             include_invalidated: self.include_invalidated,

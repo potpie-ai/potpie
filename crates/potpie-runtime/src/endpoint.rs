@@ -6,17 +6,16 @@
 //! 2. Constant-time bearer authentication from headers alone (`401`)
 //! 3. Strict wire request decoding (`400`, rejecting unknown fields)
 //! 4. Compatibility ticket verification & daemon control (`handshake`, `status`, `shutdown`)
-//! 5. `OperationCoordinator` lifecycle/drain gate (`503 daemon_draining`) and ordered locking
-//! 6. Pot selection (SEL-1 to SEL-6) + `EngineRuntime` dispatch
+//! 5. Pot selection (SEL-1 to SEL-6) and confirmation
+//! 6. `potpie-engine`, which waits for its turn and refuses while it drains (`503`)
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use potpie_store_api::{
-    ClaimQuery, Embedder, GraphAnalytics, GraphInspection, GraphJournal, GraphMutationDoor,
-    GraphSnapshot, PlanStore, PotId, VectorIndex,
-};
+use potpie_engine::engine::implemented;
+use potpie_engine::{workbench, Engine};
+use potpie_store_api::PotId;
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
@@ -29,11 +28,8 @@ use potpie_protocol::{
 };
 
 use crate::config::LocalPotCatalog;
-use crate::coordinator::OperationCoordinator;
-use crate::protocol::{conflict_requirements, draft_catalog_fingerprint, implemented, served};
+use crate::protocol::{draft_catalog_fingerprint, served};
 use crate::selection::{catalog_unavailable, select};
-use crate::service::EngineRuntime;
-use crate::workbench;
 
 pub const STATELESS_TICKET: &str = "stateless";
 pub const HOST_CONTROL_REFUSED: &str = "host_control_refused";
@@ -280,10 +276,9 @@ impl ShutdownSignal {
 }
 
 /// Transport-neutral typed operation endpoint.
-pub struct OperationEndpoint<G, P, V, E> {
-    runtime: Arc<EngineRuntime<G, P, V, E>>,
+pub struct OperationEndpoint {
+    engine: Engine,
     pots: LocalPotCatalog,
-    coordinator: Arc<OperationCoordinator>,
     identity: HostIdentity,
     expected_auth_header: String,
     actor_id: String,
@@ -293,33 +288,18 @@ pub struct OperationEndpoint<G, P, V, E> {
     served: Served,
 }
 
-impl<G, P, V, E> OperationEndpoint<G, P, V, E>
-where
-    G: GraphMutationDoor
-        + ClaimQuery
-        + GraphInspection
-        + GraphAnalytics
-        + GraphSnapshot
-        + GraphJournal
-        + 'static,
-    P: PlanStore + 'static,
-    V: VectorIndex + 'static,
-    E: Embedder + 'static,
-{
-    #[allow(clippy::too_many_arguments)]
+impl OperationEndpoint {
     pub fn new(
-        runtime: Arc<EngineRuntime<G, P, V, E>>,
+        engine: Engine,
         pots: LocalPotCatalog,
-        coordinator: Arc<OperationCoordinator>,
         identity: HostIdentity,
         bearer_token: &str,
         compatibility: CompatibilityPolicy,
         shutdown_signal: Arc<ShutdownSignal>,
     ) -> Self {
         Self {
-            runtime,
+            engine,
             pots,
-            coordinator,
             identity,
             expected_auth_header: format!("Bearer {bearer_token}"),
             actor_id: "local-daemon".to_string(),
@@ -339,16 +319,12 @@ where
         &self.identity
     }
 
-    pub fn coordinator(&self) -> &Arc<OperationCoordinator> {
-        &self.coordinator
-    }
-
     pub fn pots(&self) -> &LocalPotCatalog {
         &self.pots
     }
 
-    pub fn runtime(&self) -> &Arc<EngineRuntime<G, P, V, E>> {
-        &self.runtime
+    pub fn engine(&self) -> &Engine {
+        &self.engine
     }
 
     /// Answers one request body. `headers` has lower-case names.
@@ -445,7 +421,7 @@ where
                 Ok(ResponseValue::Status(DaemonStatusResult {
                     instance_id: self.identity.host_id.clone(),
                     pid: i64::from(self.identity.pid),
-                    lifecycle_state: self.coordinator.lifecycle_state(),
+                    lifecycle_state: self.engine.coordinator().lifecycle_state(),
                     backend_profile: self.identity.backend_profile.clone(),
                     ui_url: self.identity.ui_url.clone(),
                     version: self.identity.version.clone(),
@@ -504,7 +480,7 @@ where
             protocol_min: PROTOCOL_RANGE.min(),
             protocol_max: PROTOCOL_RANGE.max(),
             instance_id: self.identity.host_id.clone(),
-            lifecycle_state: self.coordinator.lifecycle_state(),
+            lifecycle_state: self.engine.coordinator().lifecycle_state(),
             capabilities: self.capabilities(),
             operation_catalog_fingerprint: draft_catalog_fingerprint(),
             compatibility_ticket: self.compatibility.issue_ticket(payload),
@@ -532,15 +508,14 @@ where
         request: OperationRequest,
     ) -> Result<ResponseValue, (u16, BoundaryError)> {
         let failed = |error: BoundaryError| (http_status(error.category), error);
-        let operation = match &request.call {
-            Call::Catalog(payload) => Some(payload.operation()),
-            // `served` registers an untyped operation by its catalog name.
-            Call::Extension { name, .. } => Operation::from_name(name),
-        }
-        .ok_or_else(|| failed(internal(request_id)))?;
+        // `served` registers no operation without a type.
+        let Call::Catalog(payload) = request.call else {
+            return Err(failed(internal(request_id)));
+        };
+        let operation = payload.operation();
 
         // The contract is the same for every pot, so this selects none.
-        if let Call::Catalog(Payload::Describe(request)) = &request.call {
+        if let Payload::Describe(request) = &payload {
             return workbench::describe(request)
                 .map(|contract| ResponseValue::Operation(OperationResult::Describe(contract)))
                 .map_err(failed);
@@ -560,25 +535,14 @@ where
             )));
         }
 
-        let locks = conflict_requirements(operation, pot_id.as_str());
-        let _permit = self.coordinator.acquire(&locks).await.map_err(|_| {
-            failed(
-                BoundaryError::new(
-                    ErrorCategory::ProtocolTransport,
-                    "daemon_draining",
-                    "daemon is not accepting new operations",
-                )
-                .retry(RetryPosture::Safe),
-            )
-        })?;
-
-        // Store work blocks, so it runs off the async workers.
-        let runtime = Arc::clone(&self.runtime);
-        let actor_id = self.actor_id.clone();
-        tokio::task::spawn_blocking(move || runtime.call(&pot_id, request.call, &actor_id))
-            .await
-            .map_err(|_| failed(internal(request_id)))?
-            .map_err(failed)
+        let pot = self.engine.pot(pot_id, self.actor_id.as_str());
+        let answer = pot.call(payload).await;
+        answer
+            .map(ResponseValue::Operation)
+            .map_err(|error| match error.category {
+                ErrorCategory::DaemonInternal => failed(internal(request_id)),
+                _ => failed(error),
+            })
     }
 
     fn select(&self, selector: &Selector, operation: Operation) -> Result<PotId, BoundaryError> {
@@ -626,34 +590,24 @@ fn respond(status: u16, request_id: &str, body: Vec<u8>) -> EndpointResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use potpie_protocol::LifecycleState;
-    use potpie_store_memory::{MemoryGraphStore, MemoryPlanStore, MemoryVectorIndex};
+    use potpie_engine::Stores;
+    use potpie_store_memory::{HashEmbedder, MemoryGraphStore, MemoryPlanStore, MemoryVectorIndex};
     use tempfile::tempdir;
 
-    use crate::service::DeterministicHashEmbedder;
-
-    fn test_endpoint() -> (
-        tempfile::TempDir,
-        OperationEndpoint<
-            MemoryGraphStore,
-            MemoryPlanStore,
-            MemoryVectorIndex,
-            DeterministicHashEmbedder,
-        >,
-        String,
-    ) {
+    fn test_endpoint() -> (tempfile::TempDir, OperationEndpoint, String) {
         let dir = tempdir().unwrap();
         let pots = LocalPotCatalog::new(dir.path());
         pots.create("default", true).unwrap();
 
-        let runtime = Arc::new(EngineRuntime::new(
-            Arc::new(MemoryGraphStore::new()),
-            Arc::new(MemoryPlanStore::new()),
-            Arc::new(MemoryVectorIndex::new()),
-            Arc::new(DeterministicHashEmbedder::default()),
-            "memory",
-        ));
-        let coord = Arc::new(OperationCoordinator::new(LifecycleState::Ready));
+        let engine = Engine::new(Stores {
+            graph: Arc::new(MemoryGraphStore::new()),
+            plans: Arc::new(MemoryPlanStore::new()),
+            vectors: Arc::new(MemoryVectorIndex::new()),
+            embedder: Some(Arc::new(HashEmbedder::default())),
+            inbox: None,
+            resources: None,
+            profile: "memory",
+        });
         let token = "a".repeat(64);
         let identity = HostIdentity {
             host_id: "inst-test-1".to_string(),
@@ -664,9 +618,8 @@ mod tests {
             ui_url: "http://127.0.0.1:0/ui".to_string(),
         };
         let ep = OperationEndpoint::new(
-            runtime,
+            engine,
             pots,
-            coord,
             identity,
             &token,
             CompatibilityPolicy::per_boot("inst-test-1"),
@@ -891,7 +844,13 @@ mod tests {
         let versions = &cm_val["outcome"]["value"]["new_subgraph_versions"];
         assert_eq!(versions["_global"], 2);
         let pot = PotId(ep.pots().active_pot().unwrap().unwrap().pot_id);
-        let commit_id = ep.runtime().graph().journal_status(&pot).unwrap().head;
+        let commit_id = ep
+            .engine()
+            .stores()
+            .graph
+            .journal_status(&pot)
+            .unwrap()
+            .head;
 
         // 4. Revert preview + apply preview restores graph back to 1 claim.
         let prev_body = serde_json::to_vec(&serde_json::json!({
@@ -958,6 +917,67 @@ mod tests {
         assert_eq!(counts["claims"], 1);
     }
 
+    /// The four calls of an agent, as a Rust host makes them and as a client
+    /// of the daemon does.
+    #[tokio::test]
+    async fn a_direct_call_and_a_request_get_the_same_answer() {
+        /// Without what depends on the time of the call.
+        fn timeless(mut answer: serde_json::Value) -> serde_json::Value {
+            let items = answer.get_mut("items").and_then(|one| one.as_array_mut());
+            for item in items.into_iter().flatten() {
+                item["score"].take();
+                item["breakdown"].take();
+            }
+            answer
+        }
+        let (_dir, ep, token) = test_endpoint();
+        let ep = OperationEndpoint {
+            compatibility: CompatibilityPolicy::Stateless,
+            ..ep
+        };
+        let pot = PotId(ep.pots().active_pot().unwrap().unwrap().pot_id);
+        let pot = ep.engine().pot(pot, "local-daemon");
+        let note = serde_json::json!({
+            "record_type": "preference", "summary": "use uv for Python",
+            "details": { "policy_kind": "tooling", "prescription": "use uv for Python" },
+        });
+        let first = Payload::Record(serde_json::from_value(note.clone()).unwrap());
+        pot.call(first).await.unwrap();
+        for (operation, payload) in [
+            ("record", note),
+            ("search", serde_json::json!({ "query": "uv" })),
+            ("resolve", serde_json::json!({ "task": "set up Python" })),
+            ("data_plane_status", serde_json::json!({})),
+            ("search", serde_json::json!({ "query": " " })),
+        ] {
+            let body = serde_json::json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "request_id": "r-1",
+                "operation": operation,
+                "selector": { "kind": "active", "value": null },
+                "payload": payload,
+                "destructive_intent": null,
+                "compatibility_ticket": null
+            });
+            let body = serde_json::to_vec(&body).unwrap();
+            let answer = ep.handle(&body, &auth_headers(&token)).await;
+            let answer = answer.json_value().unwrap()["outcome"].take();
+            let known = Operation::from_name(operation).unwrap();
+            let payload = potpie_protocol::decode_payload(known, &payload.to_string());
+            match pot.call(payload.unwrap()).await {
+                Ok(direct) => {
+                    let direct = serde_json::to_value(direct).unwrap();
+                    assert_eq!(
+                        timeless(direct),
+                        timeless(answer["value"].clone()),
+                        "{answer}"
+                    );
+                }
+                Err(direct) => assert_eq!(answer["error"]["code"], direct.code),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn unknown_envelope_field_returns_400() {
         let (_dir, ep, token) = test_endpoint();
@@ -982,37 +1002,19 @@ mod tests {
     async fn full_inbox_and_resource_lifecycle_over_lmdb_and_sqlite_fts5() {
         use potpie_embed_onnx::{ConfigurableEmbedder, EmbedderMode};
         use potpie_store_api::LocalStoreOptions;
-        use potpie_store_lmdb::{LmdbStore, Sq8VectorIndex, SqliteResourceStore};
 
         let dir = tempdir().unwrap();
         let home = dir.path();
         let catalog = LocalPotCatalog::new(home);
         catalog.create("default", true).unwrap();
 
-        let opts = LocalStoreOptions::default();
-        let lmdb = Arc::new(LmdbStore::open(home.join("graphs"), opts).unwrap());
-        let vectors = Arc::new(Sq8VectorIndex::open(home.join("vectors"), opts).unwrap());
-        let resources = Arc::new(SqliteResourceStore::open(home.join("resources"), opts).unwrap());
-        let embedder = ConfigurableEmbedder::resolve(EmbedderMode::Local, None, None)
-            .unwrap()
-            .map(Arc::new);
-
-        let runtime = Arc::new(
-            EngineRuntime::with_optional_embedder(
-                Arc::clone(&lmdb),
-                Arc::clone(&lmdb),
-                vectors,
-                embedder,
-                "lmdb",
-            )
-            .with_inbox(lmdb)
-            .with_resources(resources),
-        );
+        let embedder = ConfigurableEmbedder::resolve(EmbedderMode::Local, None, None).unwrap();
+        let options = LocalStoreOptions::default();
+        let stores = crate::local::open_stores(home, options, embedder).unwrap();
         let token = "tok-full-ops".to_string();
         let ep = OperationEndpoint::new(
-            runtime,
+            Engine::new(stores),
             LocalPotCatalog::new(home),
-            Arc::new(OperationCoordinator::new(LifecycleState::Ready)),
             HostIdentity {
                 host_id: "inst-full".to_string(),
                 pid: std::process::id(),

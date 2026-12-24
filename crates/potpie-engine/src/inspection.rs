@@ -10,18 +10,15 @@ use potpie_core::mutations::display_properties;
 use potpie_protocol::requests::{GraphSliceRequest, NeighborhoodRequest};
 use potpie_protocol::results::{GraphEdge, GraphNode, GraphSlice};
 use potpie_protocol::{BoundaryError, JsonMap};
-use potpie_store_api::{GraphEntity, GraphInspection, PotId};
+use potpie_store_api::{GraphEntity, PotId};
 use serde_json::{json, Value};
 
-use crate::service::{now_utc_micros, store_to_proto};
+use crate::engine::now_utc_micros;
+use crate::graph::ScopedGraph;
 
 type Outcome = Result<GraphSlice, BoundaryError>;
 
-pub(crate) fn neighborhood(
-    graph: &impl GraphInspection,
-    pot_id: &PotId,
-    request: &NeighborhoodRequest,
-) -> Outcome {
+pub(crate) fn neighborhood(graph: &ScopedGraph<'_>, request: &NeighborhoodRequest) -> Outcome {
     if request.entity_key.trim().is_empty() {
         let message = "entity_key is required";
         return Err(BoundaryError::domain("validation_error", message));
@@ -34,18 +31,14 @@ pub(crate) fn neighborhood(
         request.limit,
         now_utc_micros(),
     );
-    let slice = graph.neighborhood(pot_id, &walk).map_err(store_to_proto)?;
-    Ok(wire_slice(pot_id, slice))
+    let slice = graph.neighborhood(&walk)?;
+    Ok(wire_slice(graph.pot_id(), slice))
 }
 
-pub(crate) fn whole(
-    graph: &impl GraphInspection,
-    pot_id: &PotId,
-    request: &GraphSliceRequest,
-) -> Outcome {
+pub(crate) fn whole(graph: &ScopedGraph<'_>, request: &GraphSliceRequest) -> Outcome {
     let view = Overview::new(request.include_invalidated, request.limit, now_utc_micros());
-    let slice = graph.overview(pot_id, &view).map_err(store_to_proto)?;
-    Ok(wire_slice(pot_id, slice))
+    let slice = graph.overview(&view)?;
+    Ok(wire_slice(graph.pot_id(), slice))
 }
 
 fn wire_slice(pot_id: &PotId, slice: potpie_store_api::GraphSlice) -> GraphSlice {

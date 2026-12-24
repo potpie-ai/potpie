@@ -33,7 +33,7 @@ pub(crate) fn catalog(
     })
 }
 
-pub(crate) fn describe(request: &DescribeRequest) -> Result<DescribeResult, BoundaryError> {
+pub fn describe(request: &DescribeRequest) -> Result<DescribeResult, BoundaryError> {
     if request.subgraph.trim().is_empty() {
         let message = "subgraph is required";
         return Err(BoundaryError::domain("validation_error", message));

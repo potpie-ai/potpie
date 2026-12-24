@@ -664,12 +664,13 @@ impl SqliteResourceStore {
         pot_id: &PotId,
         conn: &Connection,
         vector: &[f32],
-        doc: Option<&str>,
+        docs: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(i64, f64)>, StoreError> {
         let sql = "SELECT window_id FROM windows JOIN chunks USING (chunk_id)
-                   WHERE embedded = 1 AND (?1 IS NULL OR slug = ?1)";
-        let windows = rows(conn, sql, [doc], |row| row.get::<_, u32>(0))?;
+                   WHERE embedded = 1
+                     AND (?1 IS NULL OR slug IN (SELECT value FROM json_each(?1)))";
+        let windows = rows(conn, sql, [docs], |row| row.get::<_, u32>(0))?;
         let windows: RoaringBitmap = windows.into_iter().collect();
         if windows.is_empty() {
             return Ok(Vec::new());
@@ -774,13 +775,15 @@ impl ResourceIndex for SqliteResourceStore {
         &self,
         pot_id: &PotId,
         query: &str,
-        doc: Option<&str>,
+        docs: Option<&[String]>,
         embedder: Option<&dyn Embedder>,
         limit: usize,
     ) -> Result<Vec<ResourceHit>, StoreError> {
         if limit == 0 || query.trim().is_empty() {
             return Ok(Vec::new());
         }
+        let docs = docs.map(|docs| serde_json::json!(docs).to_string());
+        let docs = docs.as_deref();
         // Only a pot with vectors needs the query as one.
         let vector = match embedder {
             Some(embedder) if self.vectors.bound_embedder(pot_id)?.is_some() => {
@@ -796,9 +799,9 @@ impl ResourceIndex for SqliteResourceStore {
             if let Some(words) = build_fts5_match_expression(query) {
                 let sql = "SELECT words.rowid, snippet(words, 2, '', '', '...', 24)
                            FROM words JOIN chunks ON chunk_id = words.rowid
-                           WHERE words MATCH ?1 AND (?2 IS NULL OR slug = ?2)
+                           WHERE words MATCH ?1 AND (?2 IS NULL OR slug IN (SELECT value FROM json_each(?2)))
                            ORDER BY bm25(words, 2.0, 1.5, 1.0), words.rowid LIMIT ?3";
-                let hits = rows(conn, sql, params![words, doc, pool as i64], |row| {
+                let hits = rows(conn, sql, params![words, docs, pool as i64], |row| {
                     Ok((row.get(0)?, row.get(1)?))
                 })?;
                 for (place, (chunk, snippet)) in hits.into_iter().enumerate() {
@@ -808,7 +811,7 @@ impl ResourceIndex for SqliteResourceStore {
                 }
             }
             if let Some(vector) = &vector {
-                let near = self.nearest(pot_id, conn, vector, doc, pool)?;
+                let near = self.nearest(pot_id, conn, vector, docs, pool)?;
                 for (place, (chunk, similarity)) in near.into_iter().enumerate() {
                     let candidate = found.entry(chunk).or_default();
                     candidate.semantic_rank = Some(place + 1);

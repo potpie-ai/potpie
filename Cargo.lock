@@ -2251,11 +2251,10 @@ dependencies = [
  "hyper",
  "hyper-util",
  "potpie-core",
- "potpie-embed-onnx",
+ "potpie-engine",
  "potpie-protocol",
  "potpie-runtime",
  "potpie-store-api",
- "potpie-store-lmdb",
  "serde",
  "serde_json",
  "tempfile",
@@ -2276,6 +2275,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "potpie-engine"
+version = "0.1.0"
+dependencies = [
+ "indexmap",
+ "potpie-core",
+ "potpie-protocol",
+ "potpie-store-api",
+ "potpie-store-memory",
+ "roaring",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "potpie-protocol"
 version = "0.1.0"
 dependencies = [
@@ -2292,10 +2310,10 @@ dependencies = [
  "parsing_rs",
  "potpie-core",
  "potpie-embed-onnx",
+ "potpie-engine",
  "potpie-protocol",
  "potpie-runtime",
  "potpie-store-api",
- "potpie-store-lmdb",
  "potpie-store-memory",
  "pyo3",
  "serde",
@@ -2311,14 +2329,13 @@ dependencies = [
  "indexmap",
  "potpie-core",
  "potpie-embed-onnx",
+ "potpie-engine",
  "potpie-protocol",
  "potpie-store-api",
  "potpie-store-lmdb",
  "potpie-store-memory",
- "roaring",
  "serde",
  "serde_json",
- "sha1",
  "sha2 0.10.9",
  "tempfile",
  "thiserror",

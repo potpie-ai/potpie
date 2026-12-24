@@ -25,6 +25,9 @@ use potpie_core::identity::entity_key_prefix;
 use potpie_core::inspection::{Overview, Walk};
 use potpie_core::journal::RestoreMode;
 use potpie_core::ontology::EntityLabel;
+use potpie_engine::engine::now_utc_micros;
+use potpie_engine::view::document;
+use potpie_engine::ScopedPot;
 use potpie_protocol::requests::{
     CatalogRequest, CommitShowRequest, CommitsRequest, DataPlaneStatusRequest, HistoryRequest,
     JournalStatusRequest, ReadRequest, RevertPreviewRequest, RollbackPreviewRequest,
@@ -33,12 +36,7 @@ use potpie_protocol::requests::{
 use potpie_protocol::{BoundaryError, OperationResult, Payload};
 use potpie_runtime::config::{LocalPotCatalog, LocalStateError};
 use potpie_runtime::endpoint::{constant_time_eq, OperationEndpoint};
-use potpie_runtime::service::now_utc_micros;
-use potpie_runtime::view::document;
-use potpie_store_api::{
-    ClaimQuery, Embedder, GraphAnalytics, GraphInspection, GraphJournal, GraphMutationDoor,
-    GraphSnapshot, PlanStore, PotId, VectorIndex,
-};
+use potpie_store_api::PotId;
 use serde::Deserialize;
 
 pub const HANDOFF_TTL: Duration = Duration::from_secs(120);
@@ -257,62 +255,47 @@ fn parse_authority_port(scheme: &str, authority: &str) -> Option<u16> {
     }
 }
 
-pub struct UiState<G, P, V, E> {
-    pub endpoint: Arc<OperationEndpoint<G, P, V, E>>,
+#[derive(Clone)]
+pub struct UiState {
+    pub endpoint: Arc<OperationEndpoint>,
     pub auth: Arc<UiAuth>,
     pub bound_port: u16,
     pub dist_dir: Option<PathBuf>,
 }
 
-impl<G, P, V, E> Clone for UiState<G, P, V, E> {
-    fn clone(&self) -> Self {
-        Self {
-            endpoint: Arc::clone(&self.endpoint),
-            auth: Arc::clone(&self.auth),
-            bound_port: self.bound_port,
-            dist_dir: self.dist_dir.clone(),
-        }
+impl UiState {
+    /// The page shows everything to the owner of the machine.
+    fn pot(&self, pot_id: &PotId) -> ScopedPot {
+        self.endpoint.engine().pot(pot_id.clone(), "ui")
     }
 }
 
-pub fn build_ui_router<G, P, V, E>(state: UiState<G, P, V, E>) -> Router
-where
-    G: GraphMutationDoor
-        + ClaimQuery
-        + GraphInspection
-        + GraphAnalytics
-        + GraphSnapshot
-        + GraphJournal
-        + 'static,
-    P: PlanStore + 'static,
-    V: VectorIndex + 'static,
-    E: Embedder + 'static,
-{
+pub fn build_ui_router(state: UiState) -> Router {
     let api_router = Router::new()
-        .route("/handoff", post(ui_handoff::<G, P, V, E>))
-        .route("/pots", get(ui_pots::<G, P, V, E>))
-        .route("/status", get(ui_status::<G, P, V, E>))
-        .route("/catalog", get(ui_catalog::<G, P, V, E>))
-        .route("/search", get(ui_search::<G, P, V, E>))
-        .route("/graph", get(ui_graph::<G, P, V, E>))
-        .route("/neighborhood", get(ui_neighborhood::<G, P, V, E>))
-        .route("/read", get(ui_read::<G, P, V, E>))
-        .route("/commits", get(ui_commits::<G, P, V, E>))
-        .route("/commit", get(ui_commit_show::<G, P, V, E>))
-        .route("/journal", get(ui_journal::<G, P, V, E>))
-        .route("/mutation-history", get(ui_mutation_history::<G, P, V, E>))
-        .route("/rollback/preview", post(ui_rollback_preview::<G, P, V, E>))
+        .route("/handoff", post(ui_handoff))
+        .route("/pots", get(ui_pots))
+        .route("/status", get(ui_status))
+        .route("/catalog", get(ui_catalog))
+        .route("/search", get(ui_search))
+        .route("/graph", get(ui_graph))
+        .route("/neighborhood", get(ui_neighborhood))
+        .route("/read", get(ui_read))
+        .route("/commits", get(ui_commits))
+        .route("/commit", get(ui_commit_show))
+        .route("/journal", get(ui_journal))
+        .route("/mutation-history", get(ui_mutation_history))
+        .route("/rollback/preview", post(ui_rollback_preview))
         .route("/telemetry/session", post(ui_telemetry_session))
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            require_api_auth_and_origin::<G, P, V, E>,
+            require_api_auth_and_origin,
         ));
 
     Router::new()
         .route("/", get(|| async { Redirect::temporary("/ui") }))
-        .route("/ui", get(ui_shell::<G, P, V, E>))
-        .route("/ui/", get(ui_shell::<G, P, V, E>))
-        .route("/ui/assets/{*path}", get(ui_asset::<G, P, V, E>))
+        .route("/ui", get(ui_shell))
+        .route("/ui/", get(ui_shell))
+        .route("/ui/assets/{*path}", get(ui_asset))
         .nest("/ui/api", api_router)
         .layer(middleware::from_fn(loopback_host_guard))
         .with_state(state)
@@ -332,8 +315,8 @@ async fn loopback_host_guard(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-async fn require_api_auth_and_origin<G, P, V, E>(
-    State(state): State<UiState<G, P, V, E>>,
+async fn require_api_auth_and_origin(
+    State(state): State<UiState>,
     req: Request,
     next: Next,
 ) -> Response {
@@ -355,10 +338,7 @@ struct ShellQuery {
     k: Option<String>,
 }
 
-async fn ui_shell<G, P, V, E>(
-    State(state): State<UiState<G, P, V, E>>,
-    Query(q): Query<ShellQuery>,
-) -> Response {
+async fn ui_shell(State(state): State<UiState>, Query(q): Query<ShellQuery>) -> Response {
     if let Some(code) = q.k.as_deref() {
         if let Some(session) = state.auth.redeem_code(code) {
             let mut resp = Redirect::to("/ui").into_response();
@@ -396,8 +376,8 @@ async fn ui_shell<G, P, V, E>(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-async fn ui_asset<G, P, V, E>(
-    State(state): State<UiState<G, P, V, E>>,
+async fn ui_asset(
+    State(state): State<UiState>,
     axum::extract::Path(rel): axum::extract::Path<String>,
 ) -> Response {
     let Some(ref dist) = state.dist_dir else {
@@ -435,10 +415,7 @@ async fn ui_asset<G, P, V, E>(
     }
 }
 
-async fn ui_handoff<G, P, V, E>(
-    State(state): State<UiState<G, P, V, E>>,
-    headers: HeaderMap,
-) -> Response {
+async fn ui_handoff(State(state): State<UiState>, headers: HeaderMap) -> Response {
     if !state.auth.has_bearer(&headers) {
         let mut resp = json_error(
             StatusCode::UNAUTHORIZED,
@@ -479,19 +456,7 @@ fn proto_to_ui_error(err: BoundaryError) -> Response {
     (status, Json(serde_json::json!({ "detail": err }))).into_response()
 }
 
-async fn ui_pots<G, P, V, E>(State(state): State<UiState<G, P, V, E>>) -> Response
-where
-    G: GraphMutationDoor
-        + ClaimQuery
-        + GraphInspection
-        + GraphAnalytics
-        + GraphSnapshot
-        + GraphJournal
-        + 'static,
-    P: PlanStore + 'static,
-    V: VectorIndex + 'static,
-    E: Embedder + 'static,
-{
+async fn ui_pots(State(state): State<UiState>) -> Response {
     let listed = match state.endpoint.pots().list_pots() {
         Ok(l) => l,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -499,12 +464,8 @@ where
     let mut rows = Vec::new();
     let mut active = serde_json::Value::Null;
     for p in listed.into_iter().filter(|p| !p.archived) {
-        let counts = state
-            .endpoint
-            .runtime()
-            .graph()
-            .counts(&PotId(p.pot_id.clone()))
-            .ok();
+        let pot = state.pot(&PotId(p.pot_id.clone()));
+        let counts = pot.counts().await.ok();
         let mut row = serde_json::json!({
             "id": p.pot_id,
             "name": p.name,
@@ -535,28 +496,13 @@ struct PotQuery {
     pot: Option<String>,
 }
 
-async fn ui_status<G, P, V, E>(
-    State(state): State<UiState<G, P, V, E>>,
-    Query(q): Query<PotQuery>,
-) -> Response
-where
-    G: GraphMutationDoor
-        + ClaimQuery
-        + GraphInspection
-        + GraphAnalytics
-        + GraphSnapshot
-        + GraphJournal
-        + 'static,
-    P: PlanStore + 'static,
-    V: VectorIndex + 'static,
-    E: Embedder + 'static,
-{
+async fn ui_status(State(state): State<UiState>, Query(q): Query<PotQuery>) -> Response {
     let pot_id = match resolve_ui_pot(state.endpoint.pots(), q.pot.as_deref()) {
         Ok(id) => id,
         Err(r) => return r,
     };
     let request = Payload::DataPlaneStatus(DataPlaneStatusRequest {});
-    match state.endpoint.runtime().execute(&pot_id, request, "ui") {
+    match state.pot(&pot_id).call(request).await {
         Ok(OperationResult::DataPlaneStatus(status)) => Json(serde_json::json!({
             "pot_id": status.pot_id,
             "origin": "local",
@@ -570,28 +516,13 @@ where
     }
 }
 
-async fn ui_catalog<G, P, V, E>(
-    State(state): State<UiState<G, P, V, E>>,
-    Query(q): Query<PotQuery>,
-) -> Response
-where
-    G: GraphMutationDoor
-        + ClaimQuery
-        + GraphInspection
-        + GraphAnalytics
-        + GraphSnapshot
-        + GraphJournal
-        + 'static,
-    P: PlanStore + 'static,
-    V: VectorIndex + 'static,
-    E: Embedder + 'static,
-{
+async fn ui_catalog(State(state): State<UiState>, Query(q): Query<PotQuery>) -> Response {
     let pot_id = match resolve_ui_pot(state.endpoint.pots(), q.pot.as_deref()) {
         Ok(id) => id,
         Err(r) => return r,
     };
     let request = Payload::Catalog(CatalogRequest::default());
-    match state.endpoint.runtime().execute(&pot_id, request, "ui") {
+    match state.pot(&pot_id).call(request).await {
         Ok(catalog) => Json(catalog).into_response(),
         Err(e) => proto_to_ui_error(e),
     }
@@ -613,22 +544,7 @@ struct UiSearchQuery {
     pot: Option<String>,
 }
 
-async fn ui_search<G, P, V, E>(
-    State(state): State<UiState<G, P, V, E>>,
-    Query(q): Query<UiSearchQuery>,
-) -> Response
-where
-    G: GraphMutationDoor
-        + ClaimQuery
-        + GraphInspection
-        + GraphAnalytics
-        + GraphSnapshot
-        + GraphJournal
-        + 'static,
-    P: PlanStore + 'static,
-    V: VectorIndex + 'static,
-    E: Embedder + 'static,
-{
+async fn ui_search(State(state): State<UiState>, Query(q): Query<UiSearchQuery>) -> Response {
     let pot_id = match resolve_ui_pot(state.endpoint.pots(), q.pot.as_deref()) {
         Ok(id) => id,
         Err(r) => return r,
@@ -652,7 +568,7 @@ where
         supporting_claims: 5,
         ..Default::default()
     });
-    match state.endpoint.runtime().execute(&pot_id, request, "ui") {
+    match state.pot(&pot_id).call(request).await {
         Ok(found) => Json(found).into_response(),
         Err(e) => proto_to_ui_error(e),
     }
@@ -664,32 +580,22 @@ struct UiGraphQuery {
     include_invalid: Option<bool>,
 }
 
-async fn ui_graph<G, P, V, E>(
-    State(state): State<UiState<G, P, V, E>>,
-    Query(q): Query<UiGraphQuery>,
-) -> Response
-where
-    G: GraphMutationDoor
-        + ClaimQuery
-        + GraphInspection
-        + GraphAnalytics
-        + GraphSnapshot
-        + GraphJournal
-        + 'static,
-    P: PlanStore + 'static,
-    V: VectorIndex + 'static,
-    E: Embedder + 'static,
-{
+async fn ui_graph(State(state): State<UiState>, Query(q): Query<UiGraphQuery>) -> Response {
     let pot_id = match resolve_ui_pot(state.endpoint.pots(), q.pot.as_deref()) {
         Ok(id) => id,
         Err(r) => return r,
     };
-    let slice = match state.endpoint.runtime().graph().overview(
-        &pot_id,
-        &Overview::new(q.include_invalid.unwrap_or(false), None, now_utc_micros()),
-    ) {
+    let slice = match state
+        .pot(&pot_id)
+        .overview(Overview::new(
+            q.include_invalid.unwrap_or(false),
+            None,
+            now_utc_micros(),
+        ))
+        .await
+    {
         Ok(s) => s,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => return proto_to_ui_error(e),
     };
     Json(slice_to_explorer_graph(&pot_id, &slice)).into_response()
 }
@@ -701,33 +607,29 @@ struct UiNeighborhoodQuery {
     pot: Option<String>,
 }
 
-async fn ui_neighborhood<G, P, V, E>(
-    State(state): State<UiState<G, P, V, E>>,
+async fn ui_neighborhood(
+    State(state): State<UiState>,
     Query(q): Query<UiNeighborhoodQuery>,
-) -> Response
-where
-    G: GraphMutationDoor
-        + ClaimQuery
-        + GraphInspection
-        + GraphAnalytics
-        + GraphSnapshot
-        + GraphJournal
-        + 'static,
-    P: PlanStore + 'static,
-    V: VectorIndex + 'static,
-    E: Embedder + 'static,
-{
+) -> Response {
     let pot_id = match resolve_ui_pot(state.endpoint.pots(), q.pot.as_deref()) {
         Ok(id) => id,
         Err(r) => return r,
     };
     let depth = i64::from(q.depth.unwrap_or(1));
-    let slice = match state.endpoint.runtime().graph().neighborhood(
-        &pot_id,
-        &Walk::new(&q.key, depth, "both", &[], i64::MAX, now_utc_micros()),
-    ) {
+    let slice = match state
+        .pot(&pot_id)
+        .neighborhood(Walk::new(
+            &q.key,
+            depth,
+            "both",
+            &[],
+            i64::MAX,
+            now_utc_micros(),
+        ))
+        .await
+    {
         Ok(s) => s,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => return proto_to_ui_error(e),
     };
     Json(slice_to_explorer_graph(&pot_id, &slice)).into_response()
 }
@@ -746,22 +648,7 @@ struct UiReadQuery {
     pot: Option<String>,
 }
 
-async fn ui_read<G, P, V, E>(
-    State(state): State<UiState<G, P, V, E>>,
-    Query(q): Query<UiReadQuery>,
-) -> Response
-where
-    G: GraphMutationDoor
-        + ClaimQuery
-        + GraphInspection
-        + GraphAnalytics
-        + GraphSnapshot
-        + GraphJournal
-        + 'static,
-    P: PlanStore + 'static,
-    V: VectorIndex + 'static,
-    E: Embedder + 'static,
-{
+async fn ui_read(State(state): State<UiState>, Query(q): Query<UiReadQuery>) -> Response {
     let pot_id = match resolve_ui_pot(state.endpoint.pots(), q.pot.as_deref()) {
         Ok(id) => id,
         Err(r) => return r,
@@ -785,11 +672,7 @@ where
         relations: "full".to_owned(),
         ..Default::default()
     };
-    match state
-        .endpoint
-        .runtime()
-        .execute(&pot_id, Payload::Read(request), "ui")
-    {
+    match state.pot(&pot_id).call(Payload::Read(request)).await {
         Ok(OperationResult::Read(result)) => Json(document(&result)).into_response(),
         Ok(_) => unreachable!("a read answers with its own result"),
         Err(e) => proto_to_ui_error(e),
@@ -803,22 +686,7 @@ struct UiCommitsQuery {
     cursor: Option<String>,
 }
 
-async fn ui_commits<G, P, V, E>(
-    State(state): State<UiState<G, P, V, E>>,
-    Query(q): Query<UiCommitsQuery>,
-) -> Response
-where
-    G: GraphMutationDoor
-        + ClaimQuery
-        + GraphInspection
-        + GraphAnalytics
-        + GraphSnapshot
-        + GraphJournal
-        + 'static,
-    P: PlanStore + 'static,
-    V: VectorIndex + 'static,
-    E: Embedder + 'static,
-{
+async fn ui_commits(State(state): State<UiState>, Query(q): Query<UiCommitsQuery>) -> Response {
     let pot_id = match resolve_ui_pot(state.endpoint.pots(), q.pot.as_deref()) {
         Ok(id) => id,
         Err(r) => return r,
@@ -828,11 +696,7 @@ where
         cursor: q.cursor,
         ..Default::default()
     };
-    match state
-        .endpoint
-        .runtime()
-        .execute(&pot_id, Payload::Commits(request), "ui")
-    {
+    match state.pot(&pot_id).call(Payload::Commits(request)).await {
         Ok(OperationResult::Commits(result)) => Json(result.document).into_response(),
         Ok(_) => unreachable!("a journal operation answers with its own result"),
         Err(e) => proto_to_ui_error(e),
@@ -845,22 +709,10 @@ struct UiCommitShowQuery {
     pot: Option<String>,
 }
 
-async fn ui_commit_show<G, P, V, E>(
-    State(state): State<UiState<G, P, V, E>>,
+async fn ui_commit_show(
+    State(state): State<UiState>,
     Query(q): Query<UiCommitShowQuery>,
-) -> Response
-where
-    G: GraphMutationDoor
-        + ClaimQuery
-        + GraphInspection
-        + GraphAnalytics
-        + GraphSnapshot
-        + GraphJournal
-        + 'static,
-    P: PlanStore + 'static,
-    V: VectorIndex + 'static,
-    E: Embedder + 'static,
-{
+) -> Response {
     let pot_id = match resolve_ui_pot(state.endpoint.pots(), q.pot.as_deref()) {
         Ok(id) => id,
         Err(r) => return r,
@@ -869,64 +721,33 @@ where
         commit_id: q.commit_id,
         ..Default::default()
     };
-    match state
-        .endpoint
-        .runtime()
-        .execute(&pot_id, Payload::CommitShow(request), "ui")
-    {
+    match state.pot(&pot_id).call(Payload::CommitShow(request)).await {
         Ok(OperationResult::CommitShow(result)) => Json(result.document).into_response(),
         Ok(_) => unreachable!("a journal operation answers with its own result"),
         Err(e) => proto_to_ui_error(e),
     }
 }
 
-async fn ui_journal<G, P, V, E>(
-    State(state): State<UiState<G, P, V, E>>,
-    Query(q): Query<PotQuery>,
-) -> Response
-where
-    G: GraphMutationDoor
-        + ClaimQuery
-        + GraphInspection
-        + GraphAnalytics
-        + GraphSnapshot
-        + GraphJournal
-        + 'static,
-    P: PlanStore + 'static,
-    V: VectorIndex + 'static,
-    E: Embedder + 'static,
-{
+async fn ui_journal(State(state): State<UiState>, Query(q): Query<PotQuery>) -> Response {
     let pot_id = match resolve_ui_pot(state.endpoint.pots(), q.pot.as_deref()) {
         Ok(id) => id,
         Err(r) => return r,
     };
-    match state.endpoint.runtime().execute(
-        &pot_id,
-        Payload::JournalStatus(JournalStatusRequest {}),
-        "ui",
-    ) {
+    match state
+        .pot(&pot_id)
+        .call(Payload::JournalStatus(JournalStatusRequest {}))
+        .await
+    {
         Ok(OperationResult::JournalStatus(result)) => Json(result.document).into_response(),
         Ok(_) => unreachable!("a journal operation answers with its own result"),
         Err(e) => proto_to_ui_error(e),
     }
 }
 
-async fn ui_mutation_history<G, P, V, E>(
-    State(state): State<UiState<G, P, V, E>>,
+async fn ui_mutation_history(
+    State(state): State<UiState>,
     Query(q): Query<UiCommitsQuery>,
-) -> Response
-where
-    G: GraphMutationDoor
-        + ClaimQuery
-        + GraphInspection
-        + GraphAnalytics
-        + GraphSnapshot
-        + GraphJournal
-        + 'static,
-    P: PlanStore + 'static,
-    V: VectorIndex + 'static,
-    E: Embedder + 'static,
-{
+) -> Response {
     let pot_id = match resolve_ui_pot(state.endpoint.pots(), q.pot.as_deref()) {
         Ok(id) => id,
         Err(r) => return r,
@@ -936,11 +757,7 @@ where
         include_claims: false,
         ..Default::default()
     };
-    match state
-        .endpoint
-        .runtime()
-        .execute(&pot_id, Payload::History(request), "ui")
-    {
+    match state.pot(&pot_id).call(Payload::History(request)).await {
         Ok(OperationResult::History(result)) => Json(result).into_response(),
         Ok(_) => unreachable!("a history answers with its own result"),
         Err(e) => proto_to_ui_error(e),
@@ -956,22 +773,10 @@ struct UiPreviewBody {
     pot: Option<String>,
 }
 
-async fn ui_rollback_preview<G, P, V, E>(
-    State(state): State<UiState<G, P, V, E>>,
+async fn ui_rollback_preview(
+    State(state): State<UiState>,
     Json(body): Json<UiPreviewBody>,
-) -> Response
-where
-    G: GraphMutationDoor
-        + ClaimQuery
-        + GraphInspection
-        + GraphAnalytics
-        + GraphSnapshot
-        + GraphJournal
-        + 'static,
-    P: PlanStore + 'static,
-    V: VectorIndex + 'static,
-    E: Embedder + 'static,
-{
+) -> Response {
     let pot_id = match resolve_ui_pot(state.endpoint.pots(), body.pot.as_deref()) {
         Ok(id) => id,
         Err(r) => return r,
@@ -987,7 +792,7 @@ where
             expected_head,
         }),
     };
-    match state.endpoint.runtime().execute(&pot_id, payload, "ui") {
+    match state.pot(&pot_id).call(payload).await {
         Ok(OperationResult::RevertPreview(result) | OperationResult::RollbackPreview(result)) => {
             Json(result.document).into_response()
         }

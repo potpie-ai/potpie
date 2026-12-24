@@ -12,13 +12,12 @@ use potpie_core::quality::finding_limit;
 use potpie_protocol::requests::HistoryRequest;
 use potpie_protocol::results::{GraphHistoryEntry, GraphHistoryResult};
 use potpie_protocol::{BoundaryError, JsonMap, Timestamp};
-use potpie_store_api::{
-    ClaimQuery, ClaimQueryFilter, GraphMutationDoor, PlanRecord, PlanStatus, PlanStore, PotId,
-};
+use potpie_store_api::{ClaimQueryFilter, PlanRecord, PlanStatus, PlanStore};
 use serde_json::{json, Value};
 
+use crate::engine::store_to_proto;
+use crate::graph::ScopedGraph;
 use crate::read::fields;
-use crate::service::store_to_proto;
 
 /// What a request asks for, with blank names left out.
 struct Filter<'a> {
@@ -52,18 +51,13 @@ impl<'a> Filter<'a> {
 
     /// The claims to look at. The stores index both ends of a claim and its
     /// subgraph.
-    fn claims(
-        &self,
-        graph: &impl ClaimQuery,
-        pot_id: &PotId,
-    ) -> Result<Vec<ClaimRow>, BoundaryError> {
+    fn claims(&self, graph: &ScopedGraph<'_>) -> Result<Vec<ClaimRow>, BoundaryError> {
         let all = ClaimQueryFilter {
-            pot_id: pot_id.as_str().to_owned(),
             subgraph: self.subgraph.map(str::to_owned),
             include_invalidated: true,
             ..Default::default()
         };
-        let find = |filter| graph.find_claims(&filter).map_err(store_to_proto);
+        let find = |filter| graph.find_claims(&filter);
         let mut claims = match self.entity {
             None => find(all)?,
             Some(key) => {
@@ -159,21 +153,35 @@ impl Change<'_> {
 }
 
 pub(crate) fn history(
-    graph: &(impl ClaimQuery + GraphMutationDoor),
-    store: &impl PlanStore,
-    pot_id: &PotId,
+    graph: &ScopedGraph<'_>,
+    store: &dyn PlanStore,
     request: &HistoryRequest,
 ) -> Result<GraphHistoryResult, BoundaryError> {
     let limit = finding_limit(request.limit);
+    let pot_id = graph.pot_id();
     let filter = Filter::new(request);
     let mut plans = store.list(pot_id).map_err(store_to_proto)?;
-    plans.retain(|plan| filter.takes_plan(plan));
+    plans.retain(|plan| graph.sees_origin(plan) && filter.takes_plan(plan));
+    if graph.reader.allowed.is_some() {
+        let mut seen = Vec::with_capacity(plans.len());
+        for plan in plans {
+            let change = store
+                .change(pot_id, &plan.plan_id)
+                .map_err(store_to_proto)?;
+            // Without its change, nobody can tell what a plan ends.
+            let Some(change) = change else { continue };
+            if graph.sees_ends(&change).map_err(store_to_proto)? {
+                seen.push(plan);
+            }
+        }
+        plans = seen;
+    }
     if let (Some(until), Some(last)) = (filter.until, name(&request.until_plan_id)) {
         plans.retain(|plan| (time(plan), plan.plan_id.as_str()) < (until, last));
     }
 
     let mut claims = match request.include_claims || filter.needs_claims() {
-        true => filter.claims(graph, pot_id)?,
+        true => filter.claims(graph)?,
         false => Vec::new(),
     };
     if filter.needs_claims() {
@@ -219,7 +227,7 @@ pub(crate) fn history(
     let entries: Vec<_> = changes.iter().map(Change::entry).collect();
 
     let nothing = entries.is_empty();
-    let revision = graph.current_version(pot_id).map_err(store_to_proto)?;
+    let revision = graph.revision()?;
     Ok(GraphHistoryResult {
         ok: true,
         pot_id: pot_id.as_str().to_owned(),
@@ -355,7 +363,9 @@ fn filters(request: &HistoryRequest, filter: &Filter, limit: usize) -> JsonMap {
 #[cfg(test)]
 mod tests {
     use potpie_core::mutations::MutationRisk;
-    use potpie_store_api::{Fingerprint, MutationId, PlanId, ProvenanceContext, Revision};
+    use potpie_store_api::{
+        Fingerprint, MutationId, PlanId, PotId, ProvenanceContext, Reader, Revision,
+    };
     use potpie_store_memory::{MemoryGraphStore, MemoryPlanStore};
 
     use super::*;
@@ -365,6 +375,11 @@ mod tests {
     fn pages_of_plans_neither_repeat_nor_skip() {
         let (graph, plans) = (MemoryGraphStore::new(), MemoryPlanStore::new());
         let pot = PotId::from("pot");
+        let reader = Reader::whole(&pot);
+        let graph = ScopedGraph {
+            store: &graph,
+            reader: &reader,
+        };
         for (id, status, created, updated) in [
             ("a", PlanStatus::Committed, 1, 5),
             ("b", PlanStatus::Validated, 5, 5),
@@ -397,11 +412,7 @@ mod tests {
             ..Default::default()
         };
         let mut read = Vec::new();
-        while let Some(last) = history(&graph, &plans, &pot, &request)
-            .unwrap()
-            .entries
-            .pop()
-        {
+        while let Some(last) = history(&graph, &plans, &request).unwrap().entries.pop() {
             read.push(last.id.clone());
             request.until = last.occurred_at;
             request.until_plan_id = Some(last.id);

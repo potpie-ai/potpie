@@ -14,11 +14,12 @@ use potpie_protocol::results::GraphJournalResult;
 use potpie_protocol::BoundaryError;
 use potpie_store_api::delta::{record_change, Delta};
 use potpie_store_api::restore::{AppliedRestore, CommitFilter, RestoreRequest};
-use potpie_store_api::{GraphJournal, PotId, StoreError};
+use potpie_store_api::{GraphStore, PotId, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::service::store_to_proto;
+use crate::engine::store_to_proto;
+use crate::graph::ScopedGraph;
 
 /// Names this runtime as the owner of its previews. They are stored with the pot.
 const HOST: &str = "local";
@@ -62,7 +63,7 @@ fn header(commit: &CommitHeader) -> Value {
     header
 }
 
-pub(crate) fn status(graph: &impl GraphJournal, pot_id: &PotId) -> Answer {
+pub(crate) fn status(graph: &dyn GraphStore, pot_id: &PotId) -> Answer {
     let state = graph.journal_status(pot_id);
     let shown = state.map(|state| {
         json!({
@@ -80,7 +81,7 @@ pub(crate) fn status(graph: &impl GraphJournal, pot_id: &PotId) -> Answer {
     answer(shown, INVALID_JOURNAL)
 }
 
-pub(crate) fn disable_rollback(graph: &impl GraphJournal, pot_id: &PotId) -> Answer {
+pub(crate) fn disable_rollback(graph: &dyn GraphStore, pot_id: &PotId) -> Answer {
     let state = graph.disable_rollback(pot_id);
     let shown =
         state.map(|state| json!({ "ok": true, "state": state, "journal_capture_enabled": true }));
@@ -115,20 +116,13 @@ impl Cursor {
     }
 }
 
-pub(crate) fn commits(
-    graph: &impl GraphJournal,
-    pot_id: &PotId,
-    request: &CommitsRequest,
-) -> Answer {
-    answer(list(graph, pot_id, request), "invalid_history")
+pub(crate) fn commits(graph: &ScopedGraph<'_>, request: &CommitsRequest) -> Answer {
+    answer(list(graph, request), "invalid_history")
 }
 
-fn list(
-    graph: &impl GraphJournal,
-    pot_id: &PotId,
-    request: &CommitsRequest,
-) -> Result<Value, StoreError> {
-    let state = graph.journal_status(pot_id)?;
+fn list(graph: &ScopedGraph<'_>, request: &CommitsRequest) -> Result<Value, StoreError> {
+    let pot_id = graph.pot_id();
+    let state = graph.store.journal_status(pot_id)?;
     let max_page_size = state.limits.max_page_size.min(200);
     let limit = usize::try_from(request.limit).unwrap_or(0);
     if !(1..=max_page_size).contains(&limit) {
@@ -153,16 +147,13 @@ fn list(
         let message = "invalid commit cursor or filter/pot/generation mismatch";
         cursor = given.ok_or_else(|| invalid(message))?;
     }
-    let page = graph.list_commits(
-        pot_id,
-        &CommitFilter {
-            before: Some(cursor.before),
-            actor: request.actor.as_deref(),
-            origin: request.origin.as_deref(),
-            logical_key: request.logical_key.as_deref(),
-            limit,
-        },
-    )?;
+    let page = graph.commits(&CommitFilter {
+        before: Some(cursor.before),
+        actor: request.actor.as_deref(),
+        origin: request.origin.as_deref(),
+        logical_key: request.logical_key.as_deref(),
+        limit,
+    })?;
     let mut next_before = page.next_before;
     let mut headers = Vec::with_capacity(page.commits.len());
     let mut bytes = 0;
@@ -203,28 +194,20 @@ fn coverage(state: &JournalState, max_page_size: usize) -> Value {
     })
 }
 
-pub(crate) fn commit_show(
-    graph: &impl GraphJournal,
-    pot_id: &PotId,
-    request: &CommitShowRequest,
-) -> Answer {
-    answer(detail(graph, pot_id, request), "invalid_detail")
+pub(crate) fn commit_show(graph: &ScopedGraph<'_>, request: &CommitShowRequest) -> Answer {
+    answer(detail(graph, request), "invalid_detail")
 }
 
-fn detail(
-    graph: &impl GraphJournal,
-    pot_id: &PotId,
-    request: &CommitShowRequest,
-) -> Result<Value, StoreError> {
+fn detail(graph: &ScopedGraph<'_>, request: &CommitShowRequest) -> Result<Value, StoreError> {
     let limit = usize::try_from(request.limit).unwrap_or(0);
     let offset = usize::try_from(request.offset);
     let (Ok(offset), 1..=200) = (offset, limit) else {
         return Err(invalid("invalid detail pagination"));
     };
-    let found = graph.get_commit(pot_id, &request.commit_id)?;
+    let found = graph.commit(&request.commit_id)?;
     let (commit, delta) =
         found.ok_or_else(|| invalid("commit is unavailable or outside coverage"))?;
-    let changes = delta.changes(pot_id, offset, limit);
+    let changes = delta.changes(graph.pot_id(), offset, limit);
     let end = offset.saturating_add(limit);
     let shown = json!({
         "ok": true,
@@ -264,7 +247,7 @@ fn claim_context(delta: &Delta, offset: usize, limit: usize) -> Vec<Value> {
 }
 
 pub(crate) fn preview(
-    graph: &impl GraphJournal,
+    graph: &dyn GraphStore,
     pot_id: &PotId,
     actor: &str,
     now: UtcMicros,
@@ -291,7 +274,7 @@ pub(crate) fn preview(
 }
 
 fn show_preview(
-    graph: &impl GraphJournal,
+    graph: &dyn GraphStore,
     pot_id: &PotId,
     request: &RestoreRequest<'_>,
 ) -> Result<Value, StoreError> {
@@ -329,7 +312,7 @@ fn show_preview(
 }
 
 pub(crate) fn apply(
-    graph: &impl GraphJournal,
+    graph: &dyn GraphStore,
     pot_id: &PotId,
     actor: &str,
     now: UtcMicros,

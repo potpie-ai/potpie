@@ -1,4 +1,4 @@
-//! Native Rust `potpie` CLI binary (C1).
+//! Native Rust `potpie` CLI binary.
 //!
 //! Preserves the live people-facing CLI surface, global flags (`--json`,
 //! `--verbose`, `--pot`, `--home`, `--version`), exit codes (`0` ok, `1`

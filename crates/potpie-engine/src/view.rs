@@ -13,12 +13,12 @@ use potpie_core::workbench::{self, View};
 use potpie_protocol::requests::ReadRequest;
 use potpie_protocol::results::{AgentEnvelope, EvidenceItem, GraphReadResult};
 use potpie_protocol::{BoundaryError, JsonMap, Timestamp};
-use potpie_store_api::{ClaimQuery, EntityKey, PotId};
+use potpie_store_api::{EntityKey, PotId};
 use serde_json::{json, Value};
 
 use crate::entities::display_labels;
+use crate::graph::ScopedGraph;
 use crate::read::{applies, fields};
-use crate::service::store_to_proto;
 use crate::workbench::refusal;
 
 const MAX_RELATED_KEYS: usize = 10;
@@ -215,13 +215,13 @@ impl Reading {
     /// Shows what the read found as the view describes it.
     pub fn answer(
         self,
-        graph: &impl ClaimQuery,
-        pot_id: &PotId,
+        graph: &ScopedGraph<'_>,
         found: AgentEnvelope,
         match_mode: &str,
         subgraph_versions: BTreeMap<String, i64>,
     ) -> Result<GraphReadResult, BoundaryError> {
         let view = self.view;
+        let pot_id = graph.pot_id();
         let report = &found.coverage[0];
         let mut coverage = fields([
             ("view", json!(view.name)),
@@ -260,7 +260,7 @@ impl Reading {
             if omitted > 0 {
                 metadata.insert("completeness".to_owned(), json!("truncated"));
             }
-            shown.items(graph, pot_id, limit)?
+            shown.items(graph, limit)?
         };
         items.iter_mut().for_each(redact);
 
@@ -459,18 +459,11 @@ impl<'a> Shown<'a> {
         }
     }
 
-    fn items(
-        self,
-        graph: &impl ClaimQuery,
-        pot_id: &PotId,
-        limit: usize,
-    ) -> Result<Vec<JsonMap>, BoundaryError> {
+    fn items(self, graph: &ScopedGraph<'_>, limit: usize) -> Result<Vec<JsonMap>, BoundaryError> {
         let page = &self.entities[..self.entities.len().min(limit)];
         let keys: Vec<_> = page.iter().map(|one| EntityKey::from(one.key)).collect();
-        let labels = graph.entity_labels(pot_id, &keys).map_err(store_to_proto)?;
-        let properties = graph
-            .entity_properties_many(pot_id, &keys)
-            .map_err(store_to_proto)?;
+        let labels = graph.entity_labels(&keys)?;
+        let properties = graph.entity_properties(&keys)?;
         let items = page.iter().zip(&keys).map(|(entity, key)| {
             let summary = match properties.get(key) {
                 Some(stored) => display_properties(entity.key, stored)["summary"].clone(),
@@ -907,24 +900,14 @@ fn has(request: &ReadRequest, key: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use potpie_protocol::{OperationResult, Payload};
-    use potpie_store_memory::{MemoryGraphStore, MemoryPlanStore, MemoryVectorIndex};
 
     use super::*;
-    use crate::service::{DeterministicHashEmbedder, EngineRuntime};
+    use crate::engine::{memory_pot, ScopedPot};
 
-    type Runtime = EngineRuntime<
-        MemoryGraphStore,
-        MemoryPlanStore,
-        MemoryVectorIndex,
-        DeterministicHashEmbedder,
-    >;
-
-    fn mutate(runtime: &Runtime, mutation: Value) {
+    fn mutate(runtime: &ScopedPot, mutation: Value) {
         let request = serde_json::from_value(json!({ "mutation": mutation })).unwrap();
-        let answer = runtime.execute(&"pot".into(), Payload::Mutate(request), "test");
+        let answer = runtime.execute(Payload::Mutate(request));
         let Ok(OperationResult::Mutate(result)) = answer else {
             panic!("the write failed");
         };
@@ -932,14 +915,8 @@ mod tests {
     }
 
     /// `a -> b -> c -> d` in production, with `b -> e` in staging.
-    fn services() -> Runtime {
-        let runtime = EngineRuntime::new(
-            Arc::new(MemoryGraphStore::new()),
-            Arc::new(MemoryPlanStore::new()),
-            Arc::new(MemoryVectorIndex::new()),
-            Arc::new(DeterministicHashEmbedder::default()),
-            "memory",
-        );
+    fn services() -> ScopedPot {
+        let runtime = memory_pot();
         for (from, to, environment) in [
             ("a", "b", "prod"),
             ("b", "c", "prod"),
@@ -959,9 +936,9 @@ mod tests {
         runtime
     }
 
-    fn read(runtime: &Runtime, request: Value) -> GraphReadResult {
+    fn read(runtime: &ScopedPot, request: Value) -> GraphReadResult {
         let request = serde_json::from_value(request).unwrap();
-        let answer = runtime.execute(&"pot".into(), Payload::Read(request), "test");
+        let answer = runtime.execute(Payload::Read(request));
         let Ok(OperationResult::Read(result)) = answer else {
             panic!("the read failed");
         };
@@ -1031,10 +1008,9 @@ mod tests {
     #[test]
     fn a_scope_finds_what_holds_there_and_nothing_else() {
         let runtime = services();
-        let pot = "pot".into();
         let record = |request: Value| {
             let request = serde_json::from_value(request).unwrap();
-            let answer = runtime.execute(&pot, Payload::Record(request), "test");
+            let answer = runtime.execute(Payload::Record(request));
             assert!(answer.is_ok(), "{answer:?}");
         };
         for (summary, scope) in [

@@ -17,15 +17,14 @@ use potpie_protocol::results::{
 };
 use potpie_protocol::{BoundaryError, JsonMap, Timestamp};
 use potpie_store_api::{
-    AppliedMutation, ClaimQuery, Documents, Embedder, Fingerprint, GraphAnalytics, GraphInspection,
-    GraphJournal, GraphMutationDoor, GraphSnapshot, MutationExecutionLookup, MutationId, PlanStore,
-    PotId, ProvenanceContext, StoreError, VectorIndex,
+    AppliedMutation, Documents, Fingerprint, MutationExecutionLookup, MutationId,
+    ProvenanceContext, Reader, StoreError,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::engine::{now_utc_micros, store_to_proto, ScopedPot};
 use crate::read::fields;
-use crate::service::{now_utc_micros, store_to_proto, EngineRuntime};
 
 const DOCUMENTS_VERSION: &str = "1";
 const RESET: &str = "reset_pot";
@@ -77,22 +76,9 @@ fn provenance(actor: &str, message: &str, now: UtcMicros) -> ProvenanceContext {
     }
 }
 
-impl<G, P, V, E> EngineRuntime<G, P, V, E>
-where
-    G: GraphMutationDoor
-        + ClaimQuery
-        + GraphInspection
-        + GraphAnalytics
-        + GraphSnapshot
-        + GraphJournal
-        + 'static,
-    P: PlanStore + 'static,
-    V: VectorIndex + 'static,
-    E: Embedder + 'static,
-{
+impl ScopedPot {
     pub(crate) fn export_snapshot(
         &self,
-        pot_id: &PotId,
         request: &ExportSnapshotRequest,
     ) -> Result<ExportSnapshotResult, BoundaryError> {
         let inline = is_inline(request.version)?;
@@ -107,16 +93,16 @@ where
             return Err(invalid("destination is required"));
         }
         // A store without documents has none to leave out.
-        let documents = match self.resources() {
+        let documents = match self.stores().resources.as_deref() {
             Some(store) if inline && request.include_resources => {
-                Some(store.export(pot_id).map_err(store_to_proto)?)
+                Some(store.export(self.pot_id()).map_err(store_to_proto)?)
             }
             _ => None,
         };
-        let graph = self.graph().export_snapshot(pot_id);
+        let graph = self.graph().export_snapshot(self.pot_id());
         let graph = graph.map_err(store_to_proto)?;
         let mut answer = ExportSnapshotResult {
-            pot_id: pot_id.0.clone(),
+            pot_id: self.pot_id().0.clone(),
             location: destination.to_owned(),
             format_version: graph.format_version.clone(),
             entity_count: graph.entities.len() as i64,
@@ -154,7 +140,6 @@ where
 
     pub(crate) fn import_snapshot(
         &self,
-        pot_id: &PotId,
         request: ImportSnapshotRequest,
         actor: &str,
     ) -> Result<SnapshotManifest, BoundaryError> {
@@ -190,7 +175,7 @@ where
             .remove("resources")
             .map(read_documents)
             .transpose()?;
-        let graph = normalize_snapshot_v2(&Value::Object(payload), pot_id.as_str())
+        let graph = normalize_snapshot_v2(&Value::Object(payload), self.pot_id().as_str())
             .map_err(|error| invalid(error.to_string()))?;
         let store = match &documents {
             Some(_) => Some(self.require_documents()?),
@@ -209,7 +194,9 @@ where
         let execution = mutation_id.as_ref().map(|id| (id, &fingerprint));
         let is_replay = match execution {
             Some((id, fingerprint)) => {
-                let found = self.graph().lookup_execution(pot_id, id, fingerprint);
+                let found = self
+                    .graph()
+                    .lookup_execution(self.pot_id(), id, fingerprint);
                 let found = found.map_err(store_to_proto)?;
                 matches!(found, MutationExecutionLookup::Found(_))
             }
@@ -218,13 +205,13 @@ where
         if let (Some(store), Some(documents), false) = (store, &documents, is_replay) {
             // A conflict must leave the graph alone.
             store
-                .check_publish(pot_id, documents)
+                .check_publish(self.pot_id(), documents)
                 .map_err(store_to_proto)?;
         }
         let now = now_utc_micros();
-        let revision = self.graph().current_version(pot_id);
+        let revision = self.graph().current_version(self.pot_id());
         let landed = self.graph().import_snapshot(
-            pot_id,
+            self.pot_id(),
             &graph,
             revision.map_err(store_to_proto)?,
             execution,
@@ -235,15 +222,17 @@ where
         let mut warnings = Vec::new();
         if let (Some(store), Some(documents)) = (store, &documents) {
             store
-                .publish(pot_id, documents, landed.revision)
+                .publish(self.pot_id(), documents, landed.revision)
                 .map_err(store_to_proto)?;
-            warnings.extend(self.embed_all(pot_id).detail);
+            warnings.extend(self.embed_all().detail);
         }
         if !is_replay {
             let claims = graph.claims.iter();
             let ids: Vec<_> = claims.filter_map(|one| one.record_id.clone()).collect();
-            let made = self.graph().claims_by_id(pot_id, &ids);
-            let indexed = made.and_then(|claims| self.index_claims(pot_id, &claims));
+            let made = self
+                .graph()
+                .claims_by_id(&Reader::whole(self.pot_id()), &ids);
+            let indexed = made.and_then(|claims| self.index_claims(&claims));
             if let Err(error) = indexed {
                 warnings.push(format!("the claims have no vectors yet: {error}"));
             }
@@ -256,7 +245,7 @@ where
             metadata.insert("mutation_id".to_owned(), json!(id));
         }
         Ok(SnapshotManifest {
-            pot_id: pot_id.0.clone(),
+            pot_id: self.pot_id().0.clone(),
             location: source.to_owned(),
             format_version: graph.format_version.clone(),
             entity_count: graph.entities.len() as i64,
@@ -267,7 +256,6 @@ where
 
     pub(crate) fn reset_context(
         &self,
-        pot_id: &PotId,
         mutation_id: Option<String>,
         actor: &str,
     ) -> Result<ResetContextResult, BoundaryError> {
@@ -276,23 +264,23 @@ where
         let provenance = provenance(actor, "reset", now_utc_micros());
         let landed = self
             .graph()
-            .reset_pot(pot_id, id.as_ref(), Some(&provenance));
+            .reset_pot(self.pot_id(), id.as_ref(), Some(&provenance));
         let landed = landed.map_err(store_to_proto)?;
         // A claim without a vector is embedded when it is next read.
-        let cleared = self.vectors().clear_pot(pot_id);
+        let cleared = self.stores().vectors.clear_pot(self.pot_id());
 
         let mut answer = ResetContextResult {
-            context_id: pot_id.0.clone(),
+            context_id: self.pot_id().0.clone(),
             reset: true,
             resources_purged: None,
-            execution: self.execution(pot_id, &landed).map_err(store_to_proto)?,
+            execution: self.execution(&landed).map_err(store_to_proto)?,
             mutation_id,
             resources_status: "not_configured".to_owned(),
             detail: cleared.err().map(|error| error.to_string()),
         };
-        if let Some(store) = self.resources() {
+        if let Some(store) = self.stores().resources.as_deref() {
             // Also on a repeated call: it removes only what the reset meant.
-            match store.purge(pot_id, landed.revision) {
+            match store.purge(self.pot_id(), landed.revision) {
                 Ok(purged) => {
                     answer.resources_purged = Some(purged > 0);
                     "completed".clone_into(&mut answer.resources_status);
@@ -310,18 +298,14 @@ where
         Ok(answer)
     }
 
-    fn execution(
-        &self,
-        pot_id: &PotId,
-        landed: &AppliedMutation,
-    ) -> Result<Option<ExecutionMetadata>, StoreError> {
+    fn execution(&self, landed: &AppliedMutation) -> Result<Option<ExecutionMetadata>, StoreError> {
         let Some(commit_id) = &landed.result.commit_id else {
             return Ok(None);
         };
-        let commit = self.graph().get_commit(pot_id, commit_id)?;
+        let commit = self.graph().get_commit(self.pot_id(), commit_id)?;
         let time = commit.map(|(header, _)| header.committed_at.0);
         Ok(Some(ExecutionMetadata {
-            pot_id: pot_id.0.clone(),
+            pot_id: self.pot_id().0.clone(),
             applied_at: time
                 .and_then(Timestamp::from_utc_micros)
                 .unwrap_or_else(Timestamp::now),

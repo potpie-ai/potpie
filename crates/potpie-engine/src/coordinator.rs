@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use potpie_protocol::LifecycleState;
+use potpie_protocol::{LifecycleState, Operation, Safety};
 use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -182,6 +182,23 @@ impl OperationCoordinator {
                 .entry(key)
                 .or_insert_with(|| Arc::new(RwLock::new(()))),
         )
+    }
+}
+
+/// The locks one operation takes for one pot.
+pub fn conflict_requirements(operation: Operation, pot_id: &str) -> Vec<(ConflictKey, LockMode)> {
+    let spec = operation.spec();
+    let pot = |mode| (ConflictKey::Context(pot_id.to_owned()), mode);
+    match (spec.safety, spec.resource) {
+        (Safety::ContextRead, _) => vec![pot(LockMode::Read)],
+        (Safety::ContextReadResourceWrite, Some(resource)) => vec![
+            pot(LockMode::Read),
+            (
+                ConflictKey::Resource(format!("{}:{pot_id}", resource.kind)),
+                LockMode::Write,
+            ),
+        ],
+        _ => vec![pot(LockMode::Write)],
     }
 }
 

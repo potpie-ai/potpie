@@ -3,7 +3,7 @@
 //! Enforces `#![forbid(unsafe_code)]`, releases the Python GIL (`py.detach`)
 //! around every storage, ranking, endpoint, and runtime call, and mounts
 //! `parsing_rs` as the `_native.parsing` submodule so Potpie ships ONE compiled
-//! Rust wheel (`C3`).
+//! Rust wheel.
 
 #![forbid(unsafe_code)]
 
@@ -19,21 +19,17 @@ use potpie_core::ontology::{
     EdgeType, EntityLabel, RecordType, GRAPH_CONTRACT_VERSION, ONTOLOGY_VERSION,
 };
 use potpie_embed_onnx::{ConfigurableEmbedder, EmbedderMode};
-use potpie_protocol::{
-    decode_payload, BoundaryError, Call, ErrorCategory, LifecycleState, Operation, ResponseValue,
-    PROTOCOL_VERSION,
-};
+use potpie_engine::{Engine, Stores};
+use potpie_protocol::{decode_payload, BoundaryError, ErrorCategory, Operation, PROTOCOL_VERSION};
 use potpie_runtime::config::{ConfigStore, LocalPotCatalog, LocalStateError};
-use potpie_runtime::coordinator::OperationCoordinator;
 use potpie_runtime::endpoint::{
     CompatibilityPolicy, HostIdentity, OperationEndpoint, ShutdownSignal,
 };
-use potpie_runtime::protocol::draft_catalog_fingerprint;
-use potpie_runtime::service::{
-    build_embedder_from_config, local_store_options_from_config, EngineRuntime,
+use potpie_runtime::local::{
+    build_embedder_from_config, local_store_options_from_config, open_stores,
 };
+use potpie_runtime::protocol::draft_catalog_fingerprint;
 use potpie_store_api::{DurabilityMode, PotId};
-use potpie_store_lmdb::{LmdbStore, Sq8VectorIndex, SqliteResourceStore};
 use potpie_store_memory::{
     MemoryGraphStore, MemoryInboxStore, MemoryPlanStore, MemoryResourceStore, MemoryVectorIndex,
 };
@@ -41,45 +37,13 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
-enum RuntimeBackend {
-    Lmdb {
-        runtime: Arc<EngineRuntime<LmdbStore, LmdbStore, Sq8VectorIndex, ConfigurableEmbedder>>,
-        pots: LocalPotCatalog,
-    },
-    Memory {
-        runtime: Arc<
-            EngineRuntime<
-                MemoryGraphStore,
-                MemoryPlanStore,
-                MemoryVectorIndex,
-                ConfigurableEmbedder,
-            >,
-        >,
-    },
+struct RuntimeBackend {
+    engine: Engine,
+    /// Nothing for an engine in memory.
+    pots: Option<LocalPotCatalog>,
 }
 
-impl RuntimeBackend {
-    fn call(
-        &self,
-        pot_id: &PotId,
-        call: Call,
-        actor_id: &str,
-    ) -> Result<ResponseValue, BoundaryError> {
-        match self {
-            Self::Lmdb { runtime, .. } => runtime.call(pot_id, call, actor_id),
-            Self::Memory { runtime } => runtime.call(pot_id, call, actor_id),
-        }
-    }
-
-    fn backend_profile(&self) -> &'static str {
-        match self {
-            Self::Lmdb { .. } => "lmdb",
-            Self::Memory { .. } => "memory",
-        }
-    }
-}
-
-/// High-level Rust Context Engine exposed to Python with GIL release (`C2`).
+/// High-level Rust Context Engine exposed to Python with GIL release.
 ///
 /// Storage backends remain closed Rust traits (`potpie-store-api`), so Rust
 /// never re-enters the Python GIL inside atomic LMDB / claim-closure sections.
@@ -138,42 +102,22 @@ impl NativeEngine {
             if memory_budget_mb.is_some() {
                 opts.memory_budget_mb = memory_budget_mb;
             }
-            let store = Arc::new(
-                LmdbStore::open(home.join("graphs"), opts)
-                    .map_err(|e| format!("failed to open LmdbStore: {e}"))?,
-            );
-            let vectors = Arc::new(
-                Sq8VectorIndex::open(home.join("vectors"), opts)
-                    .map_err(|e| format!("failed to open Sq8VectorIndex: {e}"))?,
-            );
-            let resources = Arc::new(
-                SqliteResourceStore::open(home.join("resources"), opts)
-                    .map_err(|e| format!("failed to open SqliteResourceStore: {e}"))?,
-            );
             let emb = match embedder_mode_override {
                 Some(mode) => ConfigurableEmbedder::resolve(mode, None, None)
                     .map_err(|e| format!("failed to initialize embedder: {e}"))?,
                 None => build_embedder_from_config(&cfg_store)
                     .map_err(|e| format!("failed to initialize embedder: {e}"))?,
-            }
-            .map(Arc::new);
-            let runtime = Arc::new(
-                EngineRuntime::with_optional_embedder(
-                    Arc::clone(&store),
-                    Arc::clone(&store),
-                    vectors,
-                    emb,
-                    "lmdb",
-                )
-                .with_inbox(store)
-                .with_resources(resources),
-            );
-            let pots = LocalPotCatalog::new(&home);
-            Ok(RuntimeBackend::Lmdb { runtime, pots })
+            };
+            let stores = open_stores(&home, opts, emb)
+                .map_err(|e| format!("failed to open the stores: {e}"))?;
+            Ok(RuntimeBackend {
+                engine: Engine::new(stores),
+                pots: Some(LocalPotCatalog::new(&home)),
+            })
         });
         let backend = backend.map_err(PyRuntimeError::new_err)?;
         Ok(Self {
-            profile: backend.backend_profile(),
+            profile: backend.engine.stores().profile,
             backend: RwLock::new(Some(Arc::new(backend))),
             home: Some(home_str),
         })
@@ -182,20 +126,18 @@ impl NativeEngine {
     /// Create an ephemeral in-memory reference oracle engine (`potpie-store-memory`).
     #[staticmethod]
     fn in_memory() -> Self {
-        let runtime = Arc::new(
-            EngineRuntime::with_optional_embedder(
-                Arc::new(MemoryGraphStore::new()),
-                Arc::new(MemoryPlanStore::new()),
-                Arc::new(MemoryVectorIndex::new()),
-                Some(Arc::new(ConfigurableEmbedder::local_hash())),
-                "memory",
-            )
-            .with_inbox(Arc::new(MemoryInboxStore::new()))
-            .with_resources(Arc::new(MemoryResourceStore::new())),
-        );
-        let backend = RuntimeBackend::Memory { runtime };
+        let engine = Engine::new(Stores {
+            graph: Arc::new(MemoryGraphStore::new()),
+            plans: Arc::new(MemoryPlanStore::new()),
+            vectors: Arc::new(MemoryVectorIndex::new()),
+            embedder: Some(Arc::new(ConfigurableEmbedder::local_hash())),
+            inbox: Some(Arc::new(MemoryInboxStore::new())),
+            resources: Some(Arc::new(MemoryResourceStore::new())),
+            profile: "memory",
+        });
+        let backend = RuntimeBackend { engine, pots: None };
         Self {
-            profile: backend.backend_profile(),
+            profile: backend.engine.stores().profile,
             backend: RwLock::new(Some(Arc::new(backend))),
             home: None,
         }
@@ -253,8 +195,9 @@ impl NativeEngine {
         let payload_owned = payload_json.to_string();
         let actor_owned = actor_id.to_string();
         let result = py.detach(move || {
-            let call = decode_payload(op, &payload_owned).map(Call::Catalog);
-            match call.and_then(|call| backend.call(&PotId(pot_id), call, &actor_owned)) {
+            let pot = backend.engine.pot(PotId(pot_id), actor_owned.as_str());
+            let payload = decode_payload(op, &payload_owned);
+            match payload.and_then(|payload| pot.execute(payload)) {
                 Ok(val) => (true, serde_json::to_string(&val).unwrap_or_default()),
                 Err(err) => (false, serde_json::to_string(&err).unwrap_or_default()),
             }
@@ -268,8 +211,8 @@ impl NativeEngine {
         let Some(backend) = self.active_backend() else {
             return Err(PyRuntimeError::new_err("context engine has been closed"));
         };
-        py.detach(move || match backend.as_ref() {
-            RuntimeBackend::Lmdb { pots, .. } => {
+        py.detach(move || match &backend.pots {
+            Some(pots) => {
                 let (summary, created) = pots.create(&name, set_active).map_err(local_err_msg)?;
                 serde_json::to_string(&serde_json::json!({
                     "pot": summary,
@@ -277,9 +220,7 @@ impl NativeEngine {
                 }))
                 .map_err(|e| e.to_string())
             }
-            RuntimeBackend::Memory { .. } => {
-                Err("pot catalog is only available on persistent LMDB engines".to_string())
-            }
+            None => Err("pot catalog is only available on persistent LMDB engines".to_string()),
         })
         .map_err(PyValueError::new_err)
     }
@@ -289,12 +230,12 @@ impl NativeEngine {
         let Some(backend) = self.active_backend() else {
             return Err(PyRuntimeError::new_err("context engine has been closed"));
         };
-        py.detach(move || match backend.as_ref() {
-            RuntimeBackend::Lmdb { pots, .. } => {
+        py.detach(move || match &backend.pots {
+            Some(pots) => {
                 let list = pots.list_pots().map_err(local_err_msg)?;
                 serde_json::to_string(&list).map_err(|e| e.to_string())
             }
-            RuntimeBackend::Memory { .. } => Ok("[]".to_string()),
+            None => Ok("[]".to_string()),
         })
         .map_err(PyValueError::new_err)
     }
@@ -304,14 +245,12 @@ impl NativeEngine {
         let Some(backend) = self.active_backend() else {
             return Err(PyRuntimeError::new_err("context engine has been closed"));
         };
-        py.detach(move || match backend.as_ref() {
-            RuntimeBackend::Lmdb { pots, .. } => {
+        py.detach(move || match &backend.pots {
+            Some(pots) => {
                 let summary = pots.use_pot(&pot_ref).map_err(local_err_msg)?;
                 serde_json::to_string(&summary).map_err(|e| e.to_string())
             }
-            RuntimeBackend::Memory { .. } => {
-                Err("pot catalog is only available on persistent LMDB engines".to_string())
-            }
+            None => Err("pot catalog is only available on persistent LMDB engines".to_string()),
         })
         .map_err(PyValueError::new_err)
     }
@@ -321,14 +260,12 @@ impl NativeEngine {
         let Some(backend) = self.active_backend() else {
             return Err(PyRuntimeError::new_err("context engine has been closed"));
         };
-        py.detach(move || match backend.as_ref() {
-            RuntimeBackend::Lmdb { pots, .. } => {
+        py.detach(move || match &backend.pots {
+            Some(pots) => {
                 let summary = pots.archive(&pot_ref).map_err(local_err_msg)?;
                 serde_json::to_string(&summary).map_err(|e| e.to_string())
             }
-            RuntimeBackend::Memory { .. } => {
-                Err("pot catalog is only available on persistent LMDB engines".to_string())
-            }
+            None => Err("pot catalog is only available on persistent LMDB engines".to_string()),
         })
         .map_err(PyValueError::new_err)
     }
@@ -341,10 +278,10 @@ impl NativeEngine {
 }
 
 /// Transport-neutral `POST /v1/operations` endpoint for Python embedding hosts
-/// (FastAPI / Starlette / aiohttp), implementing C2 and C4 with GIL release.
+/// (FastAPI / Starlette / aiohttp), with GIL release.
 #[pyclass(name = "NativeEndpoint")]
 pub struct NativeEndpoint {
-    endpoint: Arc<OperationEndpoint<LmdbStore, LmdbStore, Sq8VectorIndex, ConfigurableEmbedder>>,
+    endpoint: Arc<OperationEndpoint>,
     rt: Arc<tokio::runtime::Runtime>,
 }
 
@@ -375,34 +312,11 @@ impl NativeEndpoint {
                 .map_err(|e| format!("failed to create home dir {}: {e}", home.display()))?;
             let cfg_store = ConfigStore::new(&home);
             let opts = local_store_options_from_config(&cfg_store);
-            let store = Arc::new(
-                LmdbStore::open(home.join("graphs"), opts)
-                    .map_err(|e| format!("failed to open LmdbStore: {e}"))?,
-            );
-            let vectors = Arc::new(
-                Sq8VectorIndex::open(home.join("vectors"), opts)
-                    .map_err(|e| format!("failed to open Sq8VectorIndex: {e}"))?,
-            );
-            let resources = Arc::new(
-                SqliteResourceStore::open(home.join("resources"), opts)
-                    .map_err(|e| format!("failed to open SqliteResourceStore: {e}"))?,
-            );
             let emb = build_embedder_from_config(&cfg_store)
-                .map_err(|e| format!("failed to initialize embedder: {e}"))?
-                .map(Arc::new);
-            let runtime = Arc::new(
-                EngineRuntime::with_optional_embedder(
-                    Arc::clone(&store),
-                    Arc::clone(&store),
-                    vectors,
-                    emb,
-                    "lmdb",
-                )
-                .with_inbox(store)
-                .with_resources(resources),
-            );
+                .map_err(|e| format!("failed to initialize embedder: {e}"))?;
+            let stores = open_stores(&home, opts, emb)
+                .map_err(|e| format!("failed to open the stores: {e}"))?;
             let pots = LocalPotCatalog::new(&home);
-            let coord = Arc::new(OperationCoordinator::new(LifecycleState::Ready));
             let identity = HostIdentity {
                 host_id: host_id.clone(),
                 pid: std::process::id(),
@@ -417,9 +331,8 @@ impl NativeEndpoint {
                 CompatibilityPolicy::per_boot(&host_id)
             };
             let mut ep = OperationEndpoint::new(
-                runtime,
+                Engine::new(stores),
                 pots,
-                coord,
                 identity,
                 &bearer_token,
                 policy,
@@ -464,9 +377,9 @@ impl NativeEndpoint {
 
     /// Gracefully drain in-flight operations and stop accepting new requests.
     fn drain_and_stop(&self, py: Python<'_>) {
-        let coord = Arc::clone(self.endpoint.coordinator());
+        let engine = self.endpoint.engine().clone();
         let rt = Arc::clone(&self.rt);
-        py.detach(move || rt.block_on(coord.drain_and_stop()));
+        py.detach(move || rt.block_on(engine.coordinator().drain_and_stop()));
     }
 }
 
@@ -598,7 +511,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_operation_catalog_fingerprint, m)?)?;
     m.add_function(wrap_pyfunction!(py_ontology_catalog_json, m)?)?;
 
-    // Mount the full `parsing_rs` module inside this single compiled extension (C3).
+    // Mount the full `parsing_rs` module inside this single compiled extension.
     parsing_rs::register_parsing_submodule(m, "parsing")?;
     Ok(())
 }

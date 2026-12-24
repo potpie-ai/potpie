@@ -12,13 +12,12 @@ use potpie_core::quality::{exclusive_family, finding_limit, scan_limit, Conflict
 use potpie_protocol::requests::QualityRequest;
 use potpie_protocol::results::{GraphQualityFinding, GraphQualityResult};
 use potpie_protocol::{BoundaryError, JsonMap};
-use potpie_store_api::{
-    ClaimFacts, ClaimQuery, ClaimQueryFilter, ClaimSummary, EntityKey, GraphMutationDoor, PotId,
-};
+use potpie_store_api::{ClaimFacts, ClaimQueryFilter, ClaimSummary, EntityKey};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 
-use crate::service::{now_utc_micros, store_to_proto};
+use crate::engine::{now_utc_micros, store_to_proto};
+use crate::graph::ScopedGraph;
 
 const LOW_CONFIDENCE: f64 = 0.5;
 const REVIEW: &str = "Review findings, then use graph propose/commit for semantic \
@@ -50,8 +49,7 @@ struct Found {
 }
 
 pub(crate) fn quality(
-    graph: &(impl ClaimQuery + GraphMutationDoor),
-    pot_id: &PotId,
+    graph: &ScopedGraph<'_>,
     request: &QualityRequest,
 ) -> Result<GraphQualityResult, BoundaryError> {
     let refuse = |message| BoundaryError::domain("validation_error", message);
@@ -60,6 +58,7 @@ pub(crate) fn quality(
     }
     let report = Report::parse(&request.report).map_err(refuse)?;
     let limit = finding_limit(request.limit);
+    let pot_id = graph.pot_id();
     let subgraph = request.subgraph.as_deref().map(str::trim);
     let subgraph = subgraph.filter(|name| !name.is_empty());
     let mut filters = fields([("report", json!(report.as_str())), ("limit", json!(limit))]);
@@ -70,7 +69,7 @@ pub(crate) fn quality(
         let threshold = json!(request.confidence_threshold);
         filters.insert("confidence_threshold".to_owned(), threshold);
     }
-    let revision = graph.current_version(pot_id).map_err(store_to_proto)?;
+    let revision = graph.revision()?;
     let mut answer = GraphQualityResult {
         ok: true,
         pot_id: pot_id.as_str().to_owned(),
@@ -109,16 +108,13 @@ pub(crate) fn quality(
         Report::Summary | Report::StaleFacts | Report::OrphanEntities
     );
     let summary = report == Report::Summary;
-    let mut claims = graph
-        .find_claims(&ClaimQueryFilter {
-            pot_id: pot_id.as_str().to_owned(),
-            // The summary counts the whole pot from the same read.
-            subgraph: subgraph.filter(|_| !summary).map(str::to_owned),
-            active_at: (!ended).then_some(now),
-            include_invalidated: ended,
-            ..Default::default()
-        })
-        .map_err(store_to_proto)?;
+    let mut claims = graph.find_claims(&ClaimQueryFilter {
+        // The summary counts the whole pot from the same read.
+        subgraph: subgraph.filter(|_| !summary).map(str::to_owned),
+        active_at: (!ended).then_some(now),
+        include_invalidated: ended,
+        ..Default::default()
+    })?;
     let counts = match summary {
         true => Some(ClaimSummary::of(claims.iter().map(facts)).map_err(store_to_proto)?),
         false => None,
@@ -138,13 +134,11 @@ pub(crate) fn quality(
         Report::ProjectionDrift,
         Report::EntityLabelDrift,
     ]) {
-        true => graph.entity_labels(pot_id, &keys).map_err(store_to_proto)?,
+        true => graph.entity_labels(&keys)?,
         false => Labels::new(),
     };
     let properties = match reads(&[Report::DuplicateCandidates]) {
-        true => graph
-            .entity_properties_many(pot_id, &keys)
-            .map_err(store_to_proto)?,
+        true => graph.entity_properties(&keys)?,
         false => Properties::new(),
     };
     let scan = Scan {

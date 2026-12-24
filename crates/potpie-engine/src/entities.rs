@@ -15,7 +15,7 @@ use potpie_core::search::{pool_size, repositories, texts, ExactIdentity, RecordK
 use potpie_protocol::requests::SearchEntitiesRequest;
 use potpie_protocol::results::{GraphEntityCandidate, GraphEntitySearchResult};
 use potpie_protocol::JsonMap;
-use potpie_store_api::{ClaimQueryFilter, EntityKey, PotId};
+use potpie_store_api::{ClaimQueryFilter, EntityKey};
 use serde_json::{json, Value};
 
 type Properties = BTreeMap<String, Value>;
@@ -78,9 +78,8 @@ impl<'a> Search<'a> {
     }
 
     /// The reads that together select every claim to look at.
-    pub fn claims(&self, pot_id: &PotId, now: UtcMicros) -> Vec<ClaimQueryFilter> {
+    pub fn claims(&self, now: UtcMicros) -> Vec<ClaimQueryFilter> {
         let filter = ClaimQueryFilter {
-            pot_id: pot_id.as_str().to_owned(),
             subgraph: given(&self.request.subgraph).map(str::to_owned),
             predicates: self.predicate.iter().map(|name| name.to_string()).collect(),
             active_at: Some(now),

@@ -26,6 +26,13 @@ impl RepositoryIdentity {
         &self.key
     }
 
+    /// Every name under which a release stored this repository.
+    pub fn spellings(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(&self.key)
+            .chain(&self.older_key)
+            .map(String::as_str)
+    }
+
     /// Whether the stored `reference` names this repository.
     ///
     /// A URL says which scheme it means, so only its current key counts. A bare

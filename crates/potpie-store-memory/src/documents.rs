@@ -359,7 +359,7 @@ impl ResourceIndex for MemoryResourceStore {
         &self,
         pot_id: &PotId,
         query: &str,
-        doc: Option<&str>,
+        docs: Option<&[String]>,
         embedder: Option<&dyn Embedder>,
         limit: usize,
     ) -> Result<Vec<ResourceHit>, StoreError> {
@@ -379,7 +379,7 @@ impl ResourceIndex for MemoryResourceStore {
             let mut hits = Vec::new();
             for (slug, document) in pot
                 .live()
-                .filter(|(slug, _)| doc.is_none_or(|doc| *slug == doc))
+                .filter(|(slug, _)| docs.is_none_or(|docs| docs.contains(slug)))
             {
                 let Some(current) = document.revisions.last() else {
                     continue;

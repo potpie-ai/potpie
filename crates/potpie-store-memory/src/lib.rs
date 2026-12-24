@@ -11,7 +11,7 @@ mod documents;
 
 pub use documents::MemoryResourceStore;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError, RwLock};
 
 use potpie_core::claims::{ClaimRow, UtcMicros};
@@ -30,12 +30,12 @@ use potpie_store_api::restore::{
     self, commit_sequence, AppliedRestore, CommitFilter, CommitPage, JournalView, RestoreRequest,
 };
 use potpie_store_api::{
-    AppliedMutation, ClaimFacts, ClaimQuery, ClaimQueryFilter, ClaimSummary, Embedder, EntityKey,
-    Fingerprint, GraphAnalytics, GraphCounts, GraphEntity, GraphFreshness, GraphInspection,
-    GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot, InboxChange, InboxFilter,
-    InboxItem, InboxRefusal, InboxStore, MutationExecutionLookup, MutationId, MutationReceipt,
-    MutationResult, PlanId, PlanRecord, PlanStore, PotId, PreparedMutation, ProvenanceContext,
-    Revision, StoreError, VectorIndex, WriteDisposition,
+    AppliedMutation, ClaimQuery, ClaimQueryFilter, ClaimSummary, Embedder, EntityKey, Fingerprint,
+    GraphAnalytics, GraphCounts, GraphEntity, GraphInspection, GraphJournal, GraphMutationDoor,
+    GraphSlice, GraphSnapshot, InboxChange, InboxFilter, InboxItem, InboxRefusal, InboxStore,
+    MutationExecutionLookup, MutationId, MutationReceipt, MutationResult, PlanId, PlanRecord,
+    PlanStore, PotId, PreparedMutation, ProvenanceContext, Reader, Revision, StoreError,
+    VectorIndex, WriteDisposition,
 };
 use roaring::RoaringBitmap;
 use sha2::{Digest, Sha256};
@@ -409,16 +409,19 @@ impl GraphMutationDoor for MemoryGraphStore {
 }
 
 impl ClaimQuery for MemoryGraphStore {
-    fn find_claims(&self, filter: &ClaimQueryFilter) -> Result<Vec<ClaimRow>, StoreError> {
-        let pot = PotId(filter.pot_id.clone());
-        self.with_pot_read(&pot, |state| {
+    fn find_claims(
+        &self,
+        reader: &Reader,
+        filter: &ClaimQueryFilter,
+    ) -> Result<Vec<ClaimRow>, StoreError> {
+        self.with_pot_read(&reader.pot_id, |state| {
             let Some(st) = state else {
                 return Ok(Vec::new());
             };
             let mut out: Vec<ClaimRow> = st
                 .claims
                 .values()
-                .filter(|c| matches_filter(c, filter))
+                .filter(|c| matches_filter(c, filter) && reader.sees(&c.properties))
                 .cloned()
                 .collect();
             out.sort_by(|a, b| a.record_id.cmp(&b.record_id));
@@ -431,28 +434,30 @@ impl ClaimQuery for MemoryGraphStore {
 
     fn claims_by_id(
         &self,
-        pot_id: &PotId,
+        reader: &Reader,
         record_ids: &[String],
     ) -> Result<Vec<ClaimRow>, StoreError> {
-        self.with_pot_read(pot_id, |state| {
+        self.with_pot_read(&reader.pot_id, |state| {
             let claims = state.map(|state| &state.claims);
-            let found = record_ids.iter().filter_map(|id| claims?.get(id).cloned());
-            Ok(found.collect())
+            let found = record_ids.iter().filter_map(|id| claims?.get(id));
+            let seen = found.filter(|claim| reader.sees(&claim.properties));
+            Ok(seen.cloned().collect())
         })
     }
 
     fn entity_labels(
         &self,
-        pot_id: &PotId,
+        reader: &Reader,
         keys: &[EntityKey],
     ) -> Result<BTreeMap<EntityKey, Vec<EntityLabel>>, StoreError> {
-        self.with_pot_read(pot_id, |state| {
+        self.with_pot_read(&reader.pot_id, |state| {
             let mut out = BTreeMap::new();
             let Some(st) = state else {
                 return Ok(out);
             };
             for key in keys {
-                if let Some(ent) = st.entities.get(key.as_str()) {
+                let found = st.entities.get(key.as_str());
+                if let Some(ent) = found.filter(|one| reader.sees(&one.properties)) {
                     out.insert(key.clone(), ent.labels.clone());
                 }
             }
@@ -462,16 +467,17 @@ impl ClaimQuery for MemoryGraphStore {
 
     fn entity_properties_many(
         &self,
-        pot_id: &PotId,
+        reader: &Reader,
         keys: &[EntityKey],
     ) -> Result<BTreeMap<EntityKey, BTreeMap<String, serde_json::Value>>, StoreError> {
-        self.with_pot_read(pot_id, |state| {
+        self.with_pot_read(&reader.pot_id, |state| {
             let mut out = BTreeMap::new();
             let Some(st) = state else {
                 return Ok(out);
             };
             for key in keys {
-                if let Some(ent) = st.entities.get(key.as_str()) {
+                let found = st.entities.get(key.as_str());
+                if let Some(ent) = found.filter(|one| reader.sees(&one.properties)) {
                     out.insert(key.clone(), ent.properties.clone());
                 }
             }
@@ -514,9 +520,11 @@ fn matches_filter(claim: &ClaimRow, filter: &ClaimQueryFilter) -> bool {
 }
 
 impl GraphInspection for MemoryGraphStore {
-    fn neighborhood(&self, pot_id: &PotId, walk: &Walk) -> Result<GraphSlice, StoreError> {
-        self.with_pot_read(pot_id, |state| {
-            let Some(st) = state.filter(|st| st.entities.contains_key(&walk.root)) else {
+    fn neighborhood(&self, reader: &Reader, walk: &Walk) -> Result<GraphSlice, StoreError> {
+        self.with_pot_read(&reader.pot_id, |state| {
+            let sees = |one: &&GraphEntity| reader.sees(&one.properties);
+            let has_root = |st: &&PotState| st.entities.get(&walk.root).filter(sees).is_some();
+            let Some(st) = state.filter(has_root) else {
                 return Ok(GraphSlice::default());
             };
             let mut returned = BTreeSet::new();
@@ -524,29 +532,36 @@ impl GraphInspection for MemoryGraphStore {
                 let touching = st.claims.values().filter(|claim| {
                     (walk.outward && frontier.contains(&claim.subject_key)
                         || walk.inward && frontier.contains(&claim.object_key))
+                        && reader.sees(&claim.properties)
                         && returned.insert(claim.record_id.as_str())
                 });
                 Ok::<_, StoreError>(touching.cloned().collect())
             })?;
-            let entities = keys.iter().filter_map(|key| st.entities.get(key).cloned());
+            let entities = keys.iter().filter_map(|key| st.entities.get(key));
+            let entities = entities.filter(sees).cloned();
             Ok(GraphSlice::new(entities.collect(), drawn))
         })
     }
 
-    fn overview(&self, pot_id: &PotId, view: &Overview) -> Result<GraphSlice, StoreError> {
-        self.with_pot_read(pot_id, |state| {
+    fn overview(&self, reader: &Reader, view: &Overview) -> Result<GraphSlice, StoreError> {
+        self.with_pot_read(&reader.pot_id, |state| {
             let Some(st) = state else {
                 return Ok(GraphSlice::default());
             };
-            let (last, first): (Vec<_>, Vec<_>) = st
-                .entities
-                .keys()
+            let entities = st.entities.iter();
+            let (last, first): (Vec<_>, Vec<_>) = entities
+                .filter(|(_, one)| reader.sees(&one.properties))
+                .map(|(key, _)| key)
                 .partition(|key| Overview::comes_last(key));
             let mut keys: Vec<&str> = first.into_iter().chain(last).map(String::as_str).collect();
             let cut = keys.len() > MAX_NODES;
             keys.truncate(MAX_NODES);
             let mut by_subject: BTreeMap<&str, Vec<&ClaimRow>> = BTreeMap::new();
-            for claim in st.claims.values() {
+            for claim in st
+                .claims
+                .values()
+                .filter(|one| reader.sees(&one.properties))
+            {
                 by_subject
                     .entry(&claim.subject_key)
                     .or_default()
@@ -561,191 +576,54 @@ impl GraphInspection for MemoryGraphStore {
             Ok(GraphSlice::new(entities.collect(), drawn))
         })
     }
-
-    fn slice(&self, filter: &ClaimQueryFilter) -> Result<GraphSlice, StoreError> {
-        let claims = self.find_claims(filter)?;
-        let pot = PotId(filter.pot_id.clone());
-        self.with_pot_read(&pot, |state| {
-            let Some(st) = state else {
-                return Ok(GraphSlice::default());
-            };
-            let mut keys: BTreeSet<&str> = BTreeSet::new();
-            for c in &claims {
-                keys.insert(&c.subject_key);
-                keys.insert(&c.object_key);
-            }
-            let entities = keys
-                .into_iter()
-                .filter_map(|k| st.entities.get(k).cloned())
-                .collect();
-            Ok(GraphSlice {
-                entities,
-                claims,
-                truncated: false,
-            })
-        })
-    }
-
-    fn path(
-        &self,
-        pot_id: &PotId,
-        from: &EntityKey,
-        to: &EntityKey,
-        max_depth: u8,
-    ) -> Result<Option<GraphSlice>, StoreError> {
-        self.with_pot_read(pot_id, |state| {
-            let Some(st) = state else {
-                return Ok(None);
-            };
-            if !st.entities.contains_key(from.as_str()) || !st.entities.contains_key(to.as_str()) {
-                return Ok(None);
-            }
-            if from == to {
-                return Ok(Some(GraphSlice {
-                    entities: vec![st.entities[from.as_str()].clone()],
-                    claims: vec![],
-                    truncated: false,
-                }));
-            }
-
-            let bound = max_depth.min(4);
-            let mut visited: BTreeSet<String> = BTreeSet::new();
-            let mut parent: BTreeMap<String, (String, String)> = BTreeMap::new();
-            let mut queue: VecDeque<(String, u8)> = VecDeque::new();
-            visited.insert(from.0.clone());
-            queue.push_back((from.0.clone(), 0));
-
-            let mut found = false;
-            while let Some((curr, d)) = queue.pop_front() {
-                if d >= bound {
-                    continue;
-                }
-                for claim in st.claims.values() {
-                    if claim.retired || claim.interval.end().is_some() {
-                        continue;
-                    }
-                    let next_key = if claim.subject_key == curr {
-                        Some(&claim.object_key)
-                    } else if claim.object_key == curr {
-                        Some(&claim.subject_key)
-                    } else {
-                        None
-                    };
-                    if let Some(nk) = next_key {
-                        if visited.insert(nk.clone()) {
-                            parent.insert(nk.clone(), (curr.clone(), claim.record_id.clone()));
-                            if nk == to.as_str() {
-                                found = true;
-                                break;
-                            }
-                            queue.push_back((nk.clone(), d + 1));
-                        }
-                    }
-                }
-                if found {
-                    break;
-                }
-            }
-
-            if !found {
-                return Ok(None);
-            }
-
-            let mut path_entities = Vec::new();
-            let mut path_claims = Vec::new();
-            let mut cursor = to.0.clone();
-            if let Some(ent) = st.entities.get(&cursor) {
-                path_entities.push(ent.clone());
-            }
-            while let Some((prev, claim_id)) = parent.get(&cursor) {
-                if let Some(c) = st.claims.get(claim_id) {
-                    path_claims.push(c.clone());
-                }
-                if let Some(ent) = st.entities.get(prev) {
-                    path_entities.push(ent.clone());
-                }
-                cursor = prev.clone();
-            }
-            path_entities.reverse();
-            path_claims.reverse();
-            Ok(Some(GraphSlice {
-                entities: path_entities,
-                claims: path_claims,
-                truncated: false,
-            }))
-        })
-    }
 }
 
 impl GraphAnalytics for MemoryGraphStore {
-    fn claim_summary(&self, pot_id: &PotId) -> Result<ClaimSummary, StoreError> {
-        self.with_pot_read(pot_id, |state| {
+    fn claim_summary(&self, reader: &Reader) -> Result<ClaimSummary, StoreError> {
+        self.with_pot_read(&reader.pot_id, |state| {
             let claims = state.into_iter().flat_map(|state| state.claims.values());
-            ClaimSummary::of(claims.map(|claim| {
-                Ok(ClaimFacts {
-                    subject_key: (&claim.subject_key).into(),
-                    predicate: (&claim.predicate).into(),
-                    object_key: (&claim.object_key).into(),
-                    interval: claim.interval,
-                    retired: claim.retired,
-                })
-            }))
+            let seen = claims.filter(|claim| reader.sees(&claim.properties));
+            ClaimSummary::of(seen.map(|claim| Ok(claim.into())))
         })
     }
 
-    fn counts(&self, pot_id: &PotId) -> Result<GraphCounts, StoreError> {
-        self.with_pot_read(pot_id, |state| {
+    fn counts(&self, reader: &Reader) -> Result<GraphCounts, StoreError> {
+        self.with_pot_read(&reader.pot_id, |state| {
             let Some(st) = state else {
                 return Ok(GraphCounts::default());
             };
             let mut by_label: BTreeMap<String, usize> = BTreeMap::new();
-            for ent in st.entities.values() {
+            let seen = st
+                .entities
+                .values()
+                .filter(|one| reader.sees(&one.properties));
+            let mut entity_count = 0;
+            for ent in seen {
+                entity_count += 1;
                 for lbl in &ent.labels {
                     *by_label.entry(lbl.spec().name.to_string()).or_insert(0) += 1;
                 }
             }
             let mut by_pred: BTreeMap<String, usize> = BTreeMap::new();
             let mut active = 0usize;
-            for c in st.claims.values() {
+            let mut total = 0usize;
+            for c in st
+                .claims
+                .values()
+                .filter(|one| reader.sees(&one.properties))
+            {
+                total += 1;
                 *by_pred.entry(c.predicate.clone()).or_insert(0) += 1;
                 if !c.retired && c.interval.end().is_none() {
                     active += 1;
                 }
             }
             Ok(GraphCounts {
-                entity_count: st.entities.len(),
+                entity_count,
                 active_claim_count: active,
-                total_claim_count: st.claims.len(),
+                total_claim_count: total,
                 entities_by_label: by_label,
                 claims_by_predicate: by_pred,
-            })
-        })
-    }
-
-    fn freshness(&self, pot_id: &PotId) -> Result<GraphFreshness, StoreError> {
-        self.with_pot_read(pot_id, |state| {
-            let Some(st) = state else {
-                return Ok(GraphFreshness::default());
-            };
-            let mut oldest: Option<UtcMicros> = None;
-            let mut newest: Option<UtcMicros> = None;
-            let mut newest_obs: Option<UtcMicros> = None;
-            for c in st.claims.values() {
-                if !c.retired && c.interval.end().is_none() {
-                    if let Some(v) = c.interval.valid_at {
-                        oldest = Some(oldest.map_or(v, |o| o.min(v)));
-                        newest = Some(newest.map_or(v, |n| n.max(v)));
-                    }
-                }
-                if let Some(obs) = c.observed_at {
-                    newest_obs = Some(newest_obs.map_or(obs, |n| n.max(obs)));
-                }
-            }
-            Ok(GraphFreshness {
-                revision: st.revision,
-                oldest_active_claim: oldest,
-                newest_active_claim: newest,
-                newest_observed_at: newest_obs,
             })
         })
     }
@@ -1216,7 +1094,7 @@ impl VectorIndex for MemoryVectorIndex {
 }
 
 // ---------------------------------------------------------------------------
-// HashEmbedder (C6 built-in zero-dependency deterministic embedder)
+// HashEmbedder (built-in zero-dependency deterministic embedder)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -1378,6 +1256,12 @@ mod tests {
     fn memory_graph_passes_snapshot_and_query_conformance() {
         let store = MemoryGraphStore::new();
         conformance::verify_snapshot_and_query_contract(&store);
+    }
+
+    #[test]
+    fn memory_graph_passes_visibility_conformance() {
+        let store = MemoryGraphStore::new();
+        conformance::verify_visibility_contract(&store);
     }
 
     #[test]

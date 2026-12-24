@@ -1,6 +1,6 @@
-# Potpie Public & Internal Interface Specifications (Phase 0)
+# Potpie Interfaces
 
-This specification freezes the public people-facing surfaces (C1–C6) and the internal Rust storage trait boundary (`potpie-store-api`) before implementation begins.
+What people, programs and stores can rely on. `README.md` lists the decisions behind it.
 
 ## 1. CLI Contract (`potpie`, `potpie-daemon`)
 
@@ -35,7 +35,7 @@ This specification freezes the public people-facing surfaces (C1–C6) and the i
 - Resources & code: `resource discover|parse|import|get|list|rm|index status|build|rebuild`, `code outline|symbols|search`
 - Control plane: `pot`, `source`, `host`, `daemon`, `backend` (implemented profiles only), `skills`, `ledger`, `ui`, `telemetry`
 - Auth: `login`, `logout`, `auth`, `github`, `gitlab`, `linear`, `jira`, `confluence`, `gitbucket`
-- Pruned per C1: unimplemented `cloud` placeholder group and stub backend profiles (`postgres`, `chroma`, `hosted`).
+- Left out: the unimplemented `cloud` placeholder group and stub backend profiles (`postgres`, `chroma`, `hosted`).
 
 ## 2. Wire Protocol & Local HTTP Surfaces
 
@@ -67,149 +67,25 @@ This specification freezes the public people-facing surfaces (C1–C6) and the i
   - `format.json` (home data format version + backup metadata)
 - Portable snapshot format: **Snapshot v2** (`format_version: "2"`, deterministic sorted entities and claims with physical `record_id` incarnation identities).
 
-## 4. Python SDK & PyPI Packaging (`potpie-py`)
-
-- Built with `maturin` and `pyo3/abi3-py312` (one wheel per OS/arch for Python 3.12, 3.13, 3.14+).
-- Wheel bundles native `potpie` and `potpie-daemon` executables plus the compiled PyO3 module unifying `potpie_context_engine` and `potpie_parsing`.
-- Every Rust call releases the Python GIL (`py.allow_threads` / async runtime bridge).
-- Public Python surface:
-  - `potpie_context_engine`: `ContextEngine`, `ContextIdentity`, `EngineConfig`, `Outcome` (`Success` / `Failure`), `DomainError`, `DependencyError`, `EngineLifecycleError`, `DEFAULT_GRAPH_DEFINITION`, `create_engine`.
-  - `potpie_context_engine.api`: frozen request/result DTOs, `AgentContextService`, `GraphWorkbenchService`, `DefaultGraphService`, `ResourceFacade`, `RankingService`, ontology catalog helpers.
-  - `potpie.runtime.hosting`: `OperationEndpoint`, `OperationCoordinator`, `ContextResourceManager`, plus Python callback hooks for managed-host `RequestAuthenticator`, `ActorPotCatalog`, `OperationAuthorizer`, `HostOperationHandler`, and `HostExtension`.
-  - `potpie_parsing`: unchanged native parsing API + Python `Parser` plugin registry.
-
-## 5. Internal Rust Storage Trait Contract (`potpie-store-api`)
-
-All storage implementations (`potpie-store-memory`, `potpie-store-lmdb`, `potpie-store-sqlite`, `potpie-store-redb`, `potpie-store-falkordb`) implement these narrow traits and MUST pass the shared conformance test suite in `potpie-store-api`.
-
-### Core Write Door & Receipt Types
+## 4. Engine (`potpie-engine`)
 
 ```rust
-pub enum WriteDisposition {
-    /// This call's transaction actually wrote the batch and bumped revision.
-    Applied,
-    /// An existing durable receipt matched (pot_id, mutation_id, batch_fingerprint);
-    /// no graph write occurred and revision was unchanged.
-    Replayed,
-}
-
-pub struct AppliedMutation {
-    pub disposition: WriteDisposition,
-    pub revision: Revision,
-    pub result: MutationResult,
-}
-
-pub trait GraphMutationDoor: Send + Sync {
-    fn current_version(&self, pot_id: &PotId) -> Result<Revision, StoreError>;
-
-    fn lookup_execution(
-        &self,
-        pot_id: &PotId,
-        mutation_id: &MutationId,
-        batch_fingerprint: &Fingerprint,
-    ) -> Result<MutationExecutionLookup, StoreError>;
-
-    /// Atomic boundary governed by GraphWrite.tla:
-    /// 1. Check receipt for (pot_id, mutation_id).
-    ///    - Same fingerprint => return AppliedMutation { disposition: Replayed, .. }
-    ///    - Different fingerprint => Err(StoreError::MutationExecutionReuse)
-    /// 2. Check current_version == expected_version.
-    ///    - Mismatch => Err(StoreError::VersionConflict { expected, actual })
-    /// 3. Apply entities + exact frozen claim closures + new incarnations,
-    ///    increment revision by 1 (if batch has work), persist durable receipt,
-    ///    and publish journal entry in ONE atomic transaction.
-    fn compare_and_apply(
-        &self,
-        pot_id: &PotId,
-        expected_version: Revision,
-        prepared: &PreparedMutation,
-        provenance: Option<&ProvenanceContext>,
-    ) -> Result<AppliedMutation, StoreError>;
-
-    /// Refuses if an active journal capture / resource guard exists.
-    /// Otherwise checks receipt first, wipes live entities and claims,
-    /// increments revision by 1, and preserves all prior receipts.
-    fn reset_pot(
-        &self,
-        pot_id: &PotId,
-        mutation_id: Option<&MutationId>,
-    ) -> Result<AppliedMutation, StoreError>;
-}
+let engine = Engine::new(stores);
+let pot = engine.pot(pot_id, actor).only(allowed);
+let answer = pot.resolve(request).await?;
 ```
 
-### Query, Inspection, Analytics, Snapshot & Journal Traits
+- The host authenticates the caller, chooses the pot and names the allowed sources. The engine knows no current user and no active pot.
+- `only` can only take sources away (`VIS-3`).
+- `resolve`, `search`, `record`, `status` and `call` are async. A call waits for the locks of its operation, then for one of a fixed number of slots, and then runs on a blocking thread.
+- A call that has started runs to its end, also if its caller goes away. A drain refuses new calls with `daemon_draining` and waits for the started ones.
+- The daemon calls the same `ScopedPot` for each request that it decodes, so a direct call and a request get the same answer.
 
-```rust
-pub trait ClaimQuery: Send + Sync {
-    fn find_claims(&self, filter: &ClaimQueryFilter) -> Result<Vec<ClaimRow>, StoreError>;
-    fn entity_labels(&self, pot_id: &PotId, keys: &[EntityKey]) -> Result<BTreeMap<EntityKey, Vec<EntityLabel>>, StoreError>;
-    fn entity_properties_many(&self, pot_id: &PotId, keys: &[EntityKey]) -> Result<BTreeMap<EntityKey, BTreeMap<String, serde_json::Value>>, StoreError>;
-}
+## 5. Stores (`potpie-store-api`)
 
-pub trait GraphInspection: Send + Sync {
-    fn neighborhood(&self, pot_id: &PotId, walk: &Walk) -> Result<GraphSlice, StoreError>;
-    fn overview(&self, pot_id: &PotId, view: &Overview) -> Result<GraphSlice, StoreError>;
-    fn slice(&self, filter: &ClaimQueryFilter) -> Result<GraphSlice, StoreError>;
-    fn path(&self, pot_id: &PotId, from: &EntityKey, to: &EntityKey, max_depth: u8) -> Result<Option<GraphSlice>, StoreError>;
-}
+The traits in `crates/potpie-store-api/src/lib.rs` are the contract, and `conformance.rs` is its test. These rules hold for every store:
 
-pub trait GraphAnalytics: Send + Sync {
-    fn counts(&self, pot_id: &PotId) -> Result<GraphCounts, StoreError>;
-    fn freshness(&self, pot_id: &PotId) -> Result<GraphFreshness, StoreError>;
-    /// Sums up the claims of a pot where they are stored.
-    fn claim_summary(&self, pot_id: &PotId) -> Result<ClaimSummary, StoreError>;
-}
-
-pub trait GraphSnapshot: Send + Sync {
-    fn export_snapshot(&self, pot_id: &PotId) -> Result<SnapshotV2, StoreError>;
-    fn import_snapshot(&self, pot_id: &PotId, snapshot: &SnapshotV2, expected_version: Revision) -> Result<AppliedMutation, StoreError>;
-}
-
-pub trait GraphJournal: Send + Sync {
-    fn journal_status(&self, pot_id: &PotId) -> Result<JournalState, StoreError>;
-    fn is_durable(&self) -> bool;
-    fn disable_rollback(&self, pot_id: &PotId) -> Result<JournalState, StoreError>;
-    fn set_resource_guard(&self, pot_id: &PotId, guard: Option<ResourceGuard>) -> Result<(), StoreError>;
-    fn list_commits(&self, pot_id: &PotId, filter: &CommitFilter) -> Result<CommitPage, StoreError>;
-    fn get_commit(&self, pot_id: &PotId, commit_id: &str) -> Result<Option<(CommitHeader, Delta)>, StoreError>;
-    fn create_restore_preview(&self, pot_id: &PotId, request: &RestoreRequest) -> Result<(RestorePreview, RestorePlan), StoreError>;
-    fn apply_restore_preview(&self, pot_id: &PotId, preview_id: &str, actor: &str, host: &str, now: UtcMicros) -> Result<AppliedRestore, StoreError>;
-}
-```
-
-### Plan, Inbox, Resource, Vector & Embedder Traits
-
-```rust
-pub trait PlanStore: Send + Sync {
-    fn get(&self, pot_id: &PotId, plan_id: &PlanId) -> Result<Option<PlanRecord>, StoreError>;
-    fn list(&self, pot_id: &PotId) -> Result<Vec<PlanRecord>, StoreError>;
-    /// The frozen change of a plan. It is written once, apart from the status.
-    fn change(&self, pot_id: &PotId, plan_id: &PlanId) -> Result<Option<MutationBatch>, StoreError>;
-    /// Stores a plan with its change, or returns the plan that owns its
-    /// idempotency key. A failed owner gives the key up (IdempotencyKeyV2.tla).
-    fn add(&self, plan: &PlanRecord, change: &MutationBatch) -> Result<Option<PlanRecord>, StoreError>;
-    fn owner_of(&self, pot_id: &PotId, idempotency_key: &str) -> Result<Option<PlanRecord>, StoreError>;
-    fn compare_and_set(&self, expected: &PlanRecord, replacement: &PlanRecord) -> Result<bool, StoreError>;
-}
-
-pub trait InboxStore: Send + Sync {
-    fn add_inbox_item(&self, item: &InboxItem) -> Result<(), StoreError>;
-    fn get_inbox_item(&self, pot_id: &PotId, item_id: &str) -> Result<Option<InboxItem>, StoreError>;
-    fn list_inbox_items(&self, pot_id: &PotId, filter: &InboxFilter, limit: usize) -> Result<Vec<InboxItem>, StoreError>;
-    /// Claims or closes an item by INB-1 to INB-4, in one transaction.
-    fn change_inbox_item(&self, pot_id: &PotId, item_id: &str, change: &InboxChange) -> Result<Option<(InboxItem, Option<InboxRefusal>)>, StoreError>;
-}
-
-pub trait VectorIndex: Send + Sync {
-    fn upsert(&self, pot_id: &PotId, id: u32, vector: &[f32]) -> Result<(), StoreError>;
-    fn remove(&self, pot_id: &PotId, id: u32) -> Result<(), StoreError>;
-    /// Pre-filtered top-k similarity search over candidate internal IDs.
-    fn search_filtered(&self, pot_id: &PotId, query: &[f32], candidates: &roaring::RoaringBitmap, k: usize) -> Result<Vec<(u32, f32)>, StoreError>;
-}
-
-pub trait Embedder: Send + Sync {
-    fn dimensions(&self) -> usize;
-    fn embed(&self, text: &str) -> Result<Vec<f32>, StoreError>;
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, StoreError>;
-}
-```
+- **A write is one transaction.** `compare_and_apply` looks for a receipt, then compares the revision, then writes the records, the receipt and the journal entry together (`GraphWrite.tla`).
+- **A read takes a `Reader`.** The store leaves out what the reader does not see before it applies a limit, follows a step or counts (`VIS-4`).
+- **A read is one batch with a bound.** It takes all its keys, or one filter or walk with a limit, in one call. The engine never reads record by record, so a remote store needs one round trip for each call.
+- **The traits are synchronous.** LMDB and SQLite block, and the engine already runs each operation on a blocking thread with a bounded number of slots. A store with an async client waits for it on that thread. This keeps one version of each operation, which the memory store can test without an async runtime.

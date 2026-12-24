@@ -187,7 +187,7 @@ A claim can carry the settings or the payload that someone pasted into a record.
 
 The rules match the reference on 60,000 random texts.
 
-## 15. Reading a View (`potpie_runtime::view`)
+## 15. Reading a View (`potpie_engine::view`)
 
 `read` answers from one named view, which reads one family. The contract of a view says which filters it takes and which it needs.
 
@@ -200,7 +200,7 @@ The rules match the reference on 60,000 random texts.
 
 A claim whose source changed is marked in every view.
 
-## 16. History (`potpie_runtime::history`)
+## 16. History (`potpie_engine::history`)
 
 `history` lists what changed in a pot: the plans of writes, and the claims. The wire types are the contract. The rules are Potpie's own.
 
@@ -225,7 +225,7 @@ A stored claim keeps the project only in the key of its end. So a rule that was 
 
 Kani proves SCP-1, SCP-2 and the bounds of SCP-6 for every combination of kinds.
 
-## 18. Durable Plans (`potpie_runtime::plans`)
+## 18. Durable Plans (`potpie_engine::plans`)
 
 `propose` stores a plan, and `commit` writes it. `mutate` does both in one call. A plan holds its frozen change and the revision of the pot that the change was made against.
 
@@ -254,7 +254,7 @@ A document is a set of sections, and a section is a list of numbered chunks of t
 - **DOC-5 (Review):** If a new revision changes or removes a section, the graph write of that import marks every open claim that cites a chunk of the section. The claim stays open. A stored revision names the sections that still wait for this, so an import that was interrupted marks them when it is repeated.
 - **DOC-6 (Checked Snapshot):** A snapshot of documents is stored only if each file belongs to a manifest and each manifest has its files, for every revision. A document that is stored already must be identical.
 
-## 20. Two Stores, One Call (`potpie_runtime::documents`)
+## 20. Two Stores, One Call (`potpie_engine::documents`)
 
 The texts and the graph are in two stores that share no transaction.
 
@@ -263,3 +263,18 @@ The texts and the graph are in two stores that share no transaction.
 - **DOC-9 (Index in the Same Write):** The word index changes in the transaction that stores the texts, so a search never misses a stored text and never finds a deleted one. Only changed chunks are indexed again. Vectors follow after it. A window without a vector is pending, and a failure to embed never fails an import.
 
 `tla/DocumentHalf.tla` checks DOC-7 and DOC-8 with two resets, two snapshot imports and a caller that can stop between the halves. Three weaker versions must fail: a retry that compares no revision, one that also acts on documents of its own revision, and one that stamps only what it changes.
+
+## 21. Readers and Sources (`potpie_core::visibility`)
+
+A host can fill a pot from several repositories, or from other sources that it numbers, and let a reader see only some of them. The laptop has one reader who sees everything, so there the checks cost nothing. The properties `prov_sources` and `prov_repositories` are stored data from Python releases.
+
+- **VIS-1 (Every Writer Is Kept):** A write by a host that names its origin adds the origin to every entity and claim that it writes. The list replaces whatever the payload says. A write without an origin adds `NONE`, which means known outside of all sources. So does the first write to a record that was stored before origins were kept.
+- **VIS-2 (Shown):** A restricted reader sees a record if it is marked `NONE`, or if every source that it keeps is allowed. A record without any source is from before origins were kept, and is shown. A record whose sources cannot be read is hidden. An empty allow-list allows no source.
+- **VIS-3 (Only Narrower):** Two restrictions together allow exactly what each of them allows. No request can widen what its host allows.
+- **VIS-4 (Inside the Store):** The store applies VIS-2 before a limit, on every step of a walk, and to every count. A cut page is a page of visible records, and a hidden record never makes an answer `truncated`. Vectors are compared only for claims that passed.
+- **VIS-5 (Documents):** A restricted reader sees a document if they see its `Document` entity. A document without one is hidden, and so is every chunk ID of it in a shown claim or entity, also in the raw properties. A hidden document reads as one that is not stored. An import cannot take the name of a hidden document, and is refused with `scope_restricted`.
+- **VIS-6 (History):** A restricted reader sees a commit only if allowed sources alone knew each record that it changed, before and after it. They see a plan if its origin is allowed and they see every claim that it ends. A hidden plan reads as one that does not exist. The revision and the head of the pot are always shown, because a write has to expect them.
+- **VIS-7 (Whole Pot):** An export, an import, a reset, a restore and its preview, the end of rollback, and the index of the documents act on records of every source. An inbox item names no source, so nobody can tell who may read it. All of these are refused for a restricted reader with `scope_restricted`. Adding an inbox item is allowed.
+- **VIS-8 (Writes):** A write is checked against all claims, because a hidden claim can conflict with it or be the same claim. A write that would end a hidden claim is refused with `scope_restricted`, because nobody should overrule what they cannot read. The refusal names no hidden record. A document's own structure is the exception: an import or a delete ends all of it (DOC-3), and its answer names only claims that the reader sees.
+
+The conformance suite in `potpie-store-api` runs VIS-4 against each store: the answer for a restricted reader must equal the answer from a pot that never had the hidden records.

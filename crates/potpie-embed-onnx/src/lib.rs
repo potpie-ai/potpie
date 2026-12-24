@@ -1,4 +1,4 @@
-//! Native Rust ONNX embedder (`potpie-embed-onnx`) for Potpie (C6).
+//! Native Rust ONNX embedder (`potpie-embed-onnx`) for Potpie.
 //!
 //! Runs `sentence-transformers/all-MiniLM-L6-v2` (384-D) on CPU using
 //! attention-masked mean pooling + unit L2 normalization, reading local model

@@ -1,4 +1,4 @@
-"""Unified native ``potpie-parsing`` shim exported from the single ``potpie_rs._native`` binary (C3)."""
+"""Unified native ``potpie-parsing`` shim exported from the single ``potpie_rs._native`` binary."""
 
 from __future__ import annotations
 
