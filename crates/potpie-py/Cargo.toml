@@ -20,6 +20,7 @@ onnx-runtime = ["potpie-runtime/onnx-runtime", "potpie-embed-onnx/onnx-runtime"]
 parsing_rs = { path = "../../potpie/parsing", default-features = false }
 potpie-core = { path = "../potpie-core" }
 potpie-embed-onnx = { path = "../potpie-embed-onnx" }
+potpie-protocol = { path = "../potpie-protocol" }
 potpie-runtime = { path = "../potpie-runtime" }
 potpie-store-api = { path = "../potpie-store-api" }
 potpie-store-lmdb = { path = "../potpie-store-lmdb" }

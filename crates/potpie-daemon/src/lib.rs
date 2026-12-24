@@ -26,11 +26,12 @@ use axum::Router;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use potpie_embed_onnx::ConfigurableEmbedder;
+use potpie_protocol::LifecycleState;
 use potpie_runtime::config::{
     generate_bearer_token, remove_daemon_records, select_uds_path, write_daemon_records,
     ConfigStore, DaemonDiscovery, DiscoveryTransport, LocalPotCatalog,
 };
-use potpie_runtime::coordinator::{LifecycleState, OperationCoordinator};
+use potpie_runtime::coordinator::OperationCoordinator;
 use potpie_runtime::endpoint::{
     CompatibilityPolicy, HostIdentity, OperationEndpoint, ShutdownSignal,
 };
@@ -384,7 +385,8 @@ mod tests {
     use super::*;
     use http_body_util::{BodyExt, Full};
     use hyper::Request;
-    use potpie_runtime::protocol::{operation_catalog_fingerprint, PROTOCOL_VERSION};
+    use potpie_protocol::PROTOCOL_VERSION;
+    use potpie_runtime::protocol::draft_catalog_fingerprint;
     use tempfile::tempdir;
 
     async fn http_tcp(
@@ -472,7 +474,8 @@ mod tests {
                     "payload": {
                         "client_protocol_min": PROTOCOL_VERSION,
                         "client_protocol_max": PROTOCOL_VERSION,
-                        "client_operation_catalog_fingerprint": operation_catalog_fingerprint()
+                        "expected_instance_id": null,
+                        "client_operation_catalog_fingerprint": draft_catalog_fingerprint()
                     }
                 }),
             )
@@ -490,7 +493,7 @@ mod tests {
                     "protocol_version": PROTOCOL_VERSION,
                     "request_id": "rec-1",
                     "operation": "record",
-                    "selector": { "kind": "active", "value": "" },
+                    "selector": { "kind": "active", "value": null },
                     "payload": {
                         "subject": "service:gateway",
                         "predicate": "DEPENDS_ON",

@@ -8,11 +8,13 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
-use potpie_runtime::config::{read_daemon_connection, DaemonDiscovery, LocalStateError};
-use potpie_runtime::protocol::{
-    operation_catalog_fingerprint, ContextSelector, EngineOperation, ProtocolError,
-    PROTOCOL_VERSION,
+use potpie_protocol::{
+    decode_response, BoundaryError, Call, DaemonStatusResult, DestructiveIntent, ErrorCategory,
+    HandshakePayload, JsonMap, Operation, OperationRequest, Request as WireRequest, RequestBody,
+    ResponseValue, Selector, ShutdownResult,
 };
+use potpie_runtime::config::{read_daemon_connection, DaemonDiscovery, LocalStateError};
+use potpie_runtime::protocol::draft_catalog_fingerprint;
 
 #[derive(Debug)]
 pub struct ClientError {
@@ -58,19 +60,18 @@ impl ClientError {
         }
     }
 
-    pub fn from_protocol(err: ProtocolError) -> Self {
-        let exit_code = match err.category.as_str() {
-            "authentication" | "authorization" => 4,
-            "engine_lifecycle" => 2,
-            _ => match err.code.as_str() {
-                "daemon_unavailable" | "daemon_draining" | "daemon_stopped" | "internal_error" => 2,
-                _ => 1,
-            },
+    pub fn from_protocol(err: BoundaryError) -> Self {
+        let exit_code = match err.category {
+            ErrorCategory::Authentication | ErrorCategory::Authorization => 4,
+            ErrorCategory::EngineLifecycle
+            | ErrorCategory::ProtocolTransport
+            | ErrorCategory::DaemonInternal => 2,
+            _ => 1,
         };
         let detail = if err.details.is_empty() {
             None
         } else {
-            Some(serde_json::to_value(&err.details).unwrap_or(serde_json::Value::Null))
+            Some(serde_json::Value::Object(err.details))
         };
         Self {
             code: err.code,
@@ -128,30 +129,16 @@ impl DaemonClient {
             other => ClientError::unavailable("local_state_unreadable", other.to_string(), None),
         })?;
 
-        let hs_req = serde_json::json!({
-            "protocol_version": PROTOCOL_VERSION,
-            "request_id": format!("req-{}", uuid::Uuid::new_v4().simple()),
-            "operation": "daemon.handshake",
-            "payload": {
-                "client_protocol_min": PROTOCOL_VERSION,
-                "client_protocol_max": PROTOCOL_VERSION,
-                "expected_instance_id": discovery.instance_id,
-                "client_operation_catalog_fingerprint": operation_catalog_fingerprint(),
-            }
+        let handshake = RequestBody::Handshake(HandshakePayload {
+            expected_instance_id: Some(discovery.instance_id.clone()),
+            client_operation_catalog_fingerprint: draft_catalog_fingerprint(),
+            ..Default::default()
         });
-        let resp = send_wire(&discovery, &token, &hs_req).await?;
-        let val = unwrap_outcome(resp)?;
-        let ticket = val
-            .get("compatibility_ticket")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| {
-                ClientError::unavailable(
-                    "handshake_malformed",
-                    "daemon handshake omitted compatibility_ticket",
-                    None,
-                )
-            })?
-            .to_string();
+        let ResponseValue::Handshake(answer) = exchange(&discovery, &token, handshake).await?
+        else {
+            return Err(wrong_answer());
+        };
+        let ticket = answer.compatibility_ticket;
 
         Ok(Self {
             discovery,
@@ -160,53 +147,81 @@ impl DaemonClient {
         })
     }
 
-    pub async fn daemon_status(&self) -> Result<serde_json::Value, ClientError> {
-        let req = serde_json::json!({
-            "protocol_version": PROTOCOL_VERSION,
-            "request_id": format!("req-{}", uuid::Uuid::new_v4().simple()),
-            "operation": "daemon.status",
-            "payload": {},
-            "compatibility_ticket": self.ticket,
-        });
-        unwrap_outcome(send_wire(&self.discovery, &self.token, &req).await?)
+    pub async fn daemon_status(&self) -> Result<DaemonStatusResult, ClientError> {
+        let body = RequestBody::Status {
+            compatibility_ticket: Some(self.ticket.clone()),
+        };
+        match exchange(&self.discovery, &self.token, body).await? {
+            ResponseValue::Status(status) => Ok(status),
+            _ => Err(wrong_answer()),
+        }
     }
 
-    pub async fn daemon_shutdown(&self, reason: &str) -> Result<serde_json::Value, ClientError> {
-        let req = serde_json::json!({
-            "protocol_version": PROTOCOL_VERSION,
-            "request_id": format!("req-{}", uuid::Uuid::new_v4().simple()),
-            "operation": "daemon.shutdown",
-            "payload": { "reason": reason },
-            "compatibility_ticket": self.ticket,
-        });
-        unwrap_outcome(send_wire(&self.discovery, &self.token, &req).await?)
+    pub async fn daemon_shutdown(&self, reason: &str) -> Result<ShutdownResult, ClientError> {
+        let body = RequestBody::Shutdown {
+            reason: reason.to_owned(),
+            compatibility_ticket: Some(self.ticket.clone()),
+        };
+        match exchange(&self.discovery, &self.token, body).await? {
+            ResponseValue::Shutdown(result) => Ok(result),
+            _ => Err(wrong_answer()),
+        }
     }
 
+    /// Runs an operation. The daemon refuses a destructive one, which needs
+    /// [`Self::call_confirmed`].
     pub async fn call(
         &self,
-        op: EngineOperation,
+        operation: Operation,
         pot: Option<&str>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, ClientError> {
-        let selector = match pot {
-            Some(p) if !p.trim().is_empty() => ContextSelector {
-                kind: "pot_name".to_string(),
-                value: p.trim().to_string(),
-            },
-            _ => ContextSelector {
-                kind: "active".to_string(),
-                value: String::new(),
-            },
+        self.send(operation, pot, payload, false).await
+    }
+
+    /// Runs a destructive operation that the user has confirmed.
+    pub async fn call_confirmed(
+        &self,
+        operation: Operation,
+        pot: Option<&str>,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, ClientError> {
+        self.send(operation, pot, payload, true).await
+    }
+
+    async fn send(
+        &self,
+        operation: Operation,
+        pot: Option<&str>,
+        payload: serde_json::Value,
+        confirmed: bool,
+    ) -> Result<serde_json::Value, ClientError> {
+        let selector = match pot.map(str::trim).filter(|name| !name.is_empty()) {
+            Some(name) => Selector::Explicit(name.to_owned()),
+            None => Selector::Active,
         };
-        let req = serde_json::json!({
-            "protocol_version": PROTOCOL_VERSION,
-            "request_id": format!("req-{}", uuid::Uuid::new_v4().simple()),
-            "operation": op.as_str(),
-            "selector": selector,
-            "payload": payload,
-            "compatibility_ticket": self.ticket,
+        let payload: JsonMap = serde_json::from_value(payload)
+            .map_err(|e| ClientError::validation("invalid_json", e.to_string()))?;
+        let request_id = new_request_id();
+        let body = RequestBody::Operation(OperationRequest {
+            destructive_intent: confirmed.then(|| DestructiveIntent {
+                confirmed,
+                operation: operation.as_str().to_owned(),
+                selector: selector.clone(),
+                request_id: request_id.clone(),
+            }),
+            selector,
+            call: Call::Extension {
+                name: operation.as_str().to_owned(),
+                payload,
+            },
+            compatibility_ticket: Some(self.ticket.clone()),
         });
-        unwrap_outcome(send_wire(&self.discovery, &self.token, &req).await?)
+        let request = WireRequest::new(request_id, body);
+        match send_request(&self.discovery, &self.token, &request).await? {
+            ResponseValue::Extension(value) => Ok(value),
+            _ => Err(wrong_answer()),
+        }
     }
 
     /// Mint a single-use UI handoff code via `POST /ui/api/handoff`.
@@ -271,12 +286,32 @@ impl DaemonClient {
     }
 }
 
-async fn send_wire(
+fn new_request_id() -> String {
+    format!("req-{}", uuid::Uuid::new_v4().simple())
+}
+
+fn wrong_answer() -> ClientError {
+    ClientError::unavailable(
+        "response_malformed",
+        "the daemon answered a different request",
+        None,
+    )
+}
+
+async fn exchange(
     discovery: &DaemonDiscovery,
     token: &str,
-    body_val: &serde_json::Value,
-) -> Result<serde_json::Value, ClientError> {
-    let bytes = serde_json::to_vec(body_val)
+    body: RequestBody,
+) -> Result<ResponseValue, ClientError> {
+    send_request(discovery, token, &WireRequest::new(new_request_id(), body)).await
+}
+
+async fn send_request(
+    discovery: &DaemonDiscovery,
+    token: &str,
+    request: &WireRequest,
+) -> Result<ResponseValue, ClientError> {
+    let bytes = serde_json::to_vec(request)
         .map_err(|e| ClientError::validation("encode_error", e.to_string()))?;
 
     let req = Request::builder()
@@ -352,39 +387,12 @@ async fn send_wire(
         .map_err(|e| ClientError::unavailable("transport_error", e.to_string(), None))?
         .to_bytes();
 
-    serde_json::from_slice(&body).map_err(|e| {
-        ClientError::unavailable(
-            "response_malformed",
-            format!("invalid JSON from daemon: {e}"),
-            None,
-        )
-    })
-}
-
-fn unwrap_outcome(resp: serde_json::Value) -> Result<serde_json::Value, ClientError> {
-    let outcome = resp.get("outcome").ok_or_else(|| {
-        ClientError::unavailable(
-            "response_malformed",
-            "daemon response missing outcome",
-            None,
-        )
-    })?;
-    if outcome.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
-        return Ok(outcome
-            .get("value")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null));
+    let response = decode_response(&body, request)
+        .map_err(|error| ClientError::unavailable(error.code, error.message, None))?;
+    if response.request_id != request.request_id {
+        return Err(wrong_answer());
     }
-    if let Some(err_val) = outcome.get("error") {
-        if let Ok(proto_err) = serde_json::from_value::<ProtocolError>(err_val.clone()) {
-            return Err(ClientError::from_protocol(proto_err));
-        }
-    }
-    Err(ClientError::unavailable(
-        "daemon_error",
-        format!("daemon returned failure: {outcome}"),
-        None,
-    ))
+    response.outcome.map_err(ClientError::from_protocol)
 }
 
 /// Locate and spawn `potpie-daemon` detached with `--home <home>`.

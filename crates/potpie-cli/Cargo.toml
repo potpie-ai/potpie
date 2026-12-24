@@ -16,6 +16,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 potpie-core = { path = "../potpie-core" }
+potpie-protocol = { path = "../potpie-protocol" }
 potpie-runtime = { path = "../potpie-runtime" }
 potpie-store-api = { path = "../potpie-store-api" }
 serde.workspace = true

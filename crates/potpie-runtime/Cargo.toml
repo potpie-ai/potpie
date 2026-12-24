@@ -12,6 +12,7 @@ onnx-runtime = ["potpie-embed-onnx/onnx-runtime"]
 [dependencies]
 potpie-core = { path = "../potpie-core" }
 potpie-embed-onnx = { path = "../potpie-embed-onnx" }
+potpie-protocol = { path = "../potpie-protocol" }
 potpie-store-api = { path = "../potpie-store-api" }
 roaring.workspace = true
 serde.workspace = true

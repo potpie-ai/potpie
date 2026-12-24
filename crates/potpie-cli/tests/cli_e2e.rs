@@ -139,7 +139,10 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(code, 0, "{prev}");
     let preview_id = prev["preview_id"].as_str().unwrap().to_string();
 
-    let (code, applied) = run_cli(home, &["graph", "apply-preview", &preview_id]);
+    let (code, refused) = run_cli(home, &["graph", "apply-preview", &preview_id]);
+    assert_eq!(code, 1, "{refused}");
+
+    let (code, applied) = run_cli(home, &["graph", "apply-preview", &preview_id, "--yes"]);
     assert_eq!(code, 0, "{applied}");
     assert_eq!(applied["ok"], true);
 

@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::protocol::{PROTOCOL_MAX_VERSION, PROTOCOL_MIN_VERSION};
+use potpie_protocol::PROTOCOL_RANGE;
 
 pub const DISCOVERY_SCHEMA_VERSION: u32 = 1;
 pub const DISCOVERY_FILENAME: &str = "discovery.json";
@@ -718,8 +718,8 @@ pub struct DiscoveryTransport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveryProtocol {
-    pub min: u32,
-    pub max: u32,
+    pub min: i64,
+    pub max: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -747,8 +747,8 @@ impl DaemonDiscovery {
             pid,
             transport,
             protocol: DiscoveryProtocol {
-                min: PROTOCOL_MIN_VERSION,
-                max: PROTOCOL_MAX_VERSION,
+                min: PROTOCOL_RANGE.min(),
+                max: PROTOCOL_RANGE.max(),
             },
             authentication: DiscoveryAuthentication {
                 scheme: AUTHENTICATION_SCHEME.to_string(),

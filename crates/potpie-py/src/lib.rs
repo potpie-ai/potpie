@@ -19,14 +19,13 @@ use potpie_core::ontology::{
     EdgeType, EntityLabel, RecordType, GRAPH_CONTRACT_VERSION, ONTOLOGY_VERSION,
 };
 use potpie_embed_onnx::{ConfigurableEmbedder, EmbedderMode};
+use potpie_protocol::{BoundaryError, ErrorCategory, LifecycleState, Operation, PROTOCOL_VERSION};
 use potpie_runtime::config::{ConfigStore, LocalPotCatalog, LocalStateError};
-use potpie_runtime::coordinator::{LifecycleState, OperationCoordinator};
+use potpie_runtime::coordinator::OperationCoordinator;
 use potpie_runtime::endpoint::{
     CompatibilityPolicy, HostIdentity, OperationEndpoint, ShutdownSignal,
 };
-use potpie_runtime::protocol::{
-    operation_catalog_fingerprint, EngineOperation, ProtocolError, PROTOCOL_VERSION,
-};
+use potpie_runtime::protocol::draft_catalog_fingerprint;
 use potpie_runtime::service::{
     build_embedder_from_config, local_store_options_from_config, EngineRuntime,
 };
@@ -60,10 +59,10 @@ impl RuntimeBackend {
     fn dispatch(
         &self,
         pot_id: &PotId,
-        op: EngineOperation,
+        op: Operation,
         payload: &serde_json::Value,
         actor_id: &str,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         match self {
             Self::Lmdb { runtime, .. } => runtime.dispatch(pot_id, op, payload, actor_id),
             Self::Memory { runtime } => runtime.dispatch(pot_id, op, payload, actor_id),
@@ -217,7 +216,7 @@ impl NativeEngine {
         py.detach(move || drop(dropped));
     }
 
-    /// Dispatch any `EngineOperation` by name with JSON payload, releasing the GIL.
+    /// Dispatch any `Operation` by name with JSON payload, releasing the GIL.
     ///
     /// Returns `(ok, json_str)`:
     /// - `(True, value_json)` on success
@@ -232,19 +231,17 @@ impl NativeEngine {
         actor_id: &str,
     ) -> PyResult<(bool, String)> {
         let Some(backend) = self.active_backend() else {
-            let err = ProtocolError {
-                code: "engine_closed".to_string(),
-                message: "context engine has been closed".to_string(),
-                details: BTreeMap::new(),
-                recommended_next_action: Some("create a new engine instance".to_string()),
-                retry_posture: "not_applicable".to_string(),
-                category: "engine_lifecycle".to_string(),
-            };
+            let err = BoundaryError::new(
+                ErrorCategory::EngineLifecycle,
+                "engine_closed",
+                "context engine has been closed",
+            )
+            .next_action("create a new engine instance");
             return Ok((false, serde_json::to_string(&err).unwrap_or_default()));
         };
 
-        let Some(op) = EngineOperation::from_name(&operation) else {
-            let err = ProtocolError::domain(
+        let Some(op) = Operation::from_name(&operation) else {
+            let err = BoundaryError::domain(
                 "operation_unknown",
                 format!("unknown engine operation '{operation}'"),
             );
@@ -257,7 +254,7 @@ impl NativeEngine {
             let payload: serde_json::Value = match serde_json::from_str(&payload_owned) {
                 Ok(v) => v,
                 Err(e) => {
-                    let err = ProtocolError::domain(
+                    let err = BoundaryError::domain(
                         "validation_error",
                         format!("invalid JSON payload: {e}"),
                     );
@@ -559,7 +556,7 @@ fn py_make_claim_key(
 
 #[pyfunction]
 fn py_operation_catalog_fingerprint() -> String {
-    operation_catalog_fingerprint()
+    draft_catalog_fingerprint()
 }
 
 #[pyfunction]

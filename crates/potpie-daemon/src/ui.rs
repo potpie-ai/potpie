@@ -24,9 +24,9 @@ use axum::{Json, Router};
 use potpie_core::identity::entity_key_prefix;
 use potpie_core::journal::RestoreMode;
 use potpie_core::ontology::EntityLabel;
+use potpie_protocol::{BoundaryError, Operation};
 use potpie_runtime::config::{LocalPotCatalog, LocalStateError};
 use potpie_runtime::endpoint::{constant_time_eq, OperationEndpoint};
-use potpie_runtime::protocol::{EngineOperation, ProtocolError};
 use potpie_store_api::{
     ClaimQuery, ClaimQueryFilter, Embedder, GraphAnalytics, GraphInspection, GraphJournal,
     GraphMutationDoor, GraphSnapshot, PlanStore, PotId, VectorIndex,
@@ -460,13 +460,12 @@ fn resolve_ui_pot(pots: &LocalPotCatalog, pot: Option<&str>) -> Result<PotId, Re
     }
 }
 
-fn proto_to_ui_error(err: ProtocolError) -> Response {
+fn proto_to_ui_error(err: BoundaryError) -> Response {
     let status = match err.code.as_str() {
         "pot_not_found" | "entity_not_found" | "commit_not_found" | "not_found" => {
             StatusCode::NOT_FOUND
         }
         "validation_error" => StatusCode::BAD_REQUEST,
-        "not_implemented" => StatusCode::NOT_IMPLEMENTED,
         _ => StatusCode::CONFLICT,
     };
     (status, Json(serde_json::json!({ "detail": err }))).into_response()
@@ -550,7 +549,7 @@ where
     };
     match state.endpoint.runtime().dispatch(
         &pot_id,
-        EngineOperation::DataPlaneStatus,
+        Operation::DataPlaneStatus,
         &serde_json::json!({}),
         "ui",
     ) {
@@ -584,7 +583,7 @@ where
     };
     match state.endpoint.runtime().dispatch(
         &pot_id,
-        EngineOperation::Catalog,
+        Operation::Catalog,
         &serde_json::json!({}),
         "ui",
     ) {
@@ -629,12 +628,11 @@ where
         "predicate": q.predicate,
         "limit": q.limit.unwrap_or(15),
     });
-    match state.endpoint.runtime().dispatch(
-        &pot_id,
-        EngineOperation::SearchEntities,
-        &payload,
-        "ui",
-    ) {
+    match state
+        .endpoint
+        .runtime()
+        .dispatch(&pot_id, Operation::SearchEntities, &payload, "ui")
+    {
         Ok(val) => Json(val).into_response(),
         Err(e) => proto_to_ui_error(e),
     }
@@ -755,7 +753,7 @@ where
     match state
         .endpoint
         .runtime()
-        .dispatch(&pot_id, EngineOperation::Read, &payload, "ui")
+        .dispatch(&pot_id, Operation::Read, &payload, "ui")
     {
         Ok(val) => Json(val).into_response(),
         Err(e) => proto_to_ui_error(e),
@@ -790,7 +788,7 @@ where
     };
     match state.endpoint.runtime().dispatch(
         &pot_id,
-        EngineOperation::Commits,
+        Operation::Commits,
         &serde_json::json!({ "limit": q.limit.unwrap_or(50) }),
         "ui",
     ) {
@@ -827,7 +825,7 @@ where
     };
     match state.endpoint.runtime().dispatch(
         &pot_id,
-        EngineOperation::CommitShow,
+        Operation::CommitShow,
         &serde_json::json!({ "commit_id": q.commit_id }),
         "ui",
     ) {
@@ -858,7 +856,7 @@ where
     };
     match state.endpoint.runtime().dispatch(
         &pot_id,
-        EngineOperation::JournalStatus,
+        Operation::JournalStatus,
         &serde_json::json!({}),
         "ui",
     ) {
@@ -889,7 +887,7 @@ where
     };
     match state.endpoint.runtime().dispatch(
         &pot_id,
-        EngineOperation::History,
+        Operation::History,
         &serde_json::json!({ "limit": q.limit.unwrap_or(50) }),
         "ui",
     ) {
@@ -930,8 +928,8 @@ where
         Err(r) => return r,
     };
     let op = match body.mode {
-        RestoreMode::Revert => EngineOperation::RevertPreview,
-        RestoreMode::Rollback => EngineOperation::RollbackPreview,
+        RestoreMode::Revert => Operation::RevertPreview,
+        RestoreMode::Rollback => Operation::RollbackPreview,
     };
     match state.endpoint.runtime().dispatch(
         &pot_id,

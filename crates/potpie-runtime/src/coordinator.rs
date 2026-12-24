@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use potpie_protocol::LifecycleState;
 use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -32,36 +32,8 @@ pub enum LockMode {
     Write,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LifecycleState {
-    Starting,
-    Ready,
-    Draining,
-    Failed,
-    Stopped,
-}
-
-impl LifecycleState {
-    fn to_u8(self) -> u8 {
-        match self {
-            Self::Starting => 0,
-            Self::Ready => 1,
-            Self::Draining => 2,
-            Self::Failed => 3,
-            Self::Stopped => 4,
-        }
-    }
-
-    fn from_u8(v: u8) -> Self {
-        match v {
-            0 => Self::Starting,
-            1 => Self::Ready,
-            2 => Self::Draining,
-            3 => Self::Failed,
-            _ => Self::Stopped,
-        }
-    }
+fn state_from_u8(value: u8) -> LifecycleState {
+    LifecycleState::ALL[usize::from(value)]
 }
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
@@ -108,19 +80,19 @@ impl OperationCoordinator {
     pub fn new(initial_state: LifecycleState) -> Self {
         Self {
             locks: Mutex::new(BTreeMap::new()),
-            state: AtomicU8::new(initial_state.to_u8()),
+            state: AtomicU8::new(initial_state as u8),
             in_flight: Arc::new(AtomicUsize::new(0)),
             drain_notify: Arc::new(Notify::new()),
         }
     }
 
     pub fn lifecycle_state(&self) -> LifecycleState {
-        LifecycleState::from_u8(self.state.load(Ordering::Acquire))
+        state_from_u8(self.state.load(Ordering::Acquire))
     }
 
     pub fn set_ready(&self) {
         self.state
-            .store(LifecycleState::Ready.to_u8(), Ordering::Release);
+            .store(LifecycleState::Ready as u8, Ordering::Release);
     }
 
     pub fn in_flight_count(&self) -> usize {
@@ -191,7 +163,7 @@ impl OperationCoordinator {
     /// every active `OperationPermit` has been dropped (`CloseOnlyWhenEmpty`).
     pub async fn drain_and_stop(&self) {
         self.state
-            .store(LifecycleState::Draining.to_u8(), Ordering::Release);
+            .store(LifecycleState::Draining as u8, Ordering::Release);
         loop {
             let notified = self.drain_notify.notified();
             if self.in_flight.load(Ordering::Acquire) == 0 {
@@ -200,7 +172,7 @@ impl OperationCoordinator {
             notified.await;
         }
         self.state
-            .store(LifecycleState::Stopped.to_u8(), Ordering::Release);
+            .store(LifecycleState::Stopped as u8, Ordering::Release);
     }
 
     async fn lock_for(&self, key: ConflictKey) -> Arc<RwLock<()>> {

@@ -203,6 +203,7 @@ def test_managed_host_operation_endpoint_from_python(tmp_path: Path) -> None:
                 "request_id": "r-sd",
                 "operation": "daemon.shutdown",
                 "payload": {"reason": "test"},
+                "compatibility_ticket": None,
             }
         ).encode(),
         headers,
@@ -217,13 +218,14 @@ def test_managed_host_operation_endpoint_from_python(tmp_path: Path) -> None:
                 "protocol_version": 3,
                 "request_id": "r-rec",
                 "operation": "record",
-                "selector": {"kind": "active", "value": ""},
+                "selector": {"kind": "active", "value": None},
                 "payload": {
                     "subject": "service:gateway",
                     "predicate": "DEPENDS_ON",
                     "object": "service:auth",
                     "summary": "gateway calls auth",
                 },
+                "compatibility_ticket": None,
             }
         ).encode(),
         headers,
@@ -239,8 +241,9 @@ def test_managed_host_operation_endpoint_from_python(tmp_path: Path) -> None:
                 "protocol_version": 3,
                 "request_id": "r-after",
                 "operation": "catalog",
-                "selector": {"kind": "active", "value": ""},
+                "selector": {"kind": "active", "value": None},
                 "payload": {},
+                "compatibility_ticket": None,
             }
         ).encode(),
         headers,

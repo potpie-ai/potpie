@@ -89,6 +89,14 @@ impl BoundaryError {
         Self::new(ErrorCategory::Protocol, code, message)
     }
 
+    pub fn domain(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(ErrorCategory::Domain, code, message)
+    }
+
+    pub fn selection(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(ErrorCategory::Selection, code, message)
+    }
+
     #[must_use]
     pub fn detail(mut self, key: &str, value: impl Into<Value>) -> Self {
         self.details.insert(key.to_owned(), value.into());

@@ -20,14 +20,16 @@ use potpie_store_api::{
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
-use crate::config::{LocalPotCatalog, LocalStateError};
-use crate::coordinator::{CoordinatorError, LifecycleState, OperationCoordinator};
-use crate::protocol::{
-    decode_request, operation_catalog_fingerprint, ContextSelector, DaemonBuild,
-    DaemonControlOperation, DaemonStatusResult, DecodedRequest, EngineOperation, HandshakePayload,
-    HandshakeResult, ProtocolError, ProtocolResponse, ShutdownResult, DEFAULT_MAX_REQUEST_BYTES,
-    PROTOCOL_MAX_VERSION, PROTOCOL_MIN_VERSION, PROTOCOL_VERSION, REQUEST_TOO_LARGE,
+use potpie_protocol::{
+    decode_request, encode_failure, encode_success, http_status, is_confirmed, request_identity,
+    BoundaryError, Call, Control, DaemonBuild, DaemonStatusResult, ErrorCategory, HandshakePayload,
+    HandshakeResult, Operation, OperationRequest, RequestBody, RetryPosture, Selector, Served,
+    ShutdownResult, TicketScope, DEFAULT_MAX_REQUEST_BYTES, PROTOCOL_RANGE, PROTOCOL_VERSION,
 };
+
+use crate::config::{LocalPotCatalog, LocalStateError};
+use crate::coordinator::OperationCoordinator;
+use crate::protocol::{conflict_requirements, draft_catalog_fingerprint, implemented, served};
 use crate::service::EngineRuntime;
 
 pub const STATELESS_TICKET: &str = "stateless";
@@ -103,26 +105,10 @@ impl EndpointResponse {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TicketScope {
-    Full,
-    Control,
-}
-
-impl TicketScope {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Full => "full",
-            Self::Control => "control",
-        }
-    }
-
-    fn from_str_opt(s: &str) -> Option<Self> {
-        match s {
-            "full" => Some(Self::Full),
-            "control" => Some(Self::Control),
-            _ => None,
-        }
+const fn scope_name(scope: TicketScope) -> &'static str {
+    match scope {
+        TicketScope::Full => "full",
+        TicketScope::Control => "control",
     }
 }
 
@@ -147,7 +133,7 @@ impl CompatibilityPolicy {
         secret[16..].copy_from_slice(u2.as_bytes());
         Self::PerBoot {
             instance_id: instance_id.into(),
-            catalog_fingerprint: operation_catalog_fingerprint(),
+            catalog_fingerprint: draft_catalog_fingerprint(),
             secret,
         }
     }
@@ -164,19 +150,17 @@ impl CompatibilityPolicy {
                 catalog_fingerprint,
                 secret,
             } => {
-                let scope = if payload.client_operation_catalog_fingerprint == *catalog_fingerprint
-                {
-                    TicketScope::Full
-                } else {
-                    TicketScope::Control
-                };
+                let scope = TicketScope::for_catalogs(
+                    &payload.client_operation_catalog_fingerprint,
+                    catalog_fingerprint,
+                );
                 let nonce = uuid::Uuid::new_v4().simple().to_string();
                 let msg = format!(
                     "{instance_id}:{PROTOCOL_VERSION}:{catalog_fingerprint}:{}:{nonce}",
-                    scope.as_str()
+                    scope_name(scope)
                 );
                 let sig = hmac_sha256_hex(secret, msg.as_bytes());
-                format!("{}.{nonce}.{sig}", scope.as_str())
+                format!("{}.{nonce}.{sig}", scope_name(scope))
             }
         }
     }
@@ -194,10 +178,12 @@ impl CompatibilityPolicy {
                 let scope_str = parts.next()?;
                 let nonce = parts.next()?;
                 let sig = parts.next()?;
-                let scope = TicketScope::from_str_opt(scope_str)?;
+                let scope = [TicketScope::Full, TicketScope::Control]
+                    .into_iter()
+                    .find(|scope| scope_name(*scope) == scope_str)?;
                 let msg = format!(
                     "{instance_id}:{PROTOCOL_VERSION}:{catalog_fingerprint}:{}:{nonce}",
-                    scope.as_str()
+                    scope_name(scope)
                 );
                 let expected = hmac_sha256_hex(secret, msg.as_bytes());
                 if constant_time_eq(sig.as_bytes(), expected.as_bytes()) {
@@ -209,50 +195,51 @@ impl CompatibilityPolicy {
         }
     }
 
-    pub fn check(
+    /// Refuses a request whose ticket does not allow it, with an HTTP status.
+    /// `control` is `None` for an engine operation.
+    fn check(
         &self,
-        is_control_op: bool,
-        is_shutdown: bool,
-        op_name: &str,
+        control: Option<Control>,
+        operation: &str,
         ticket: Option<&str>,
-    ) -> Result<(), (u16, ProtocolError)> {
-        if let Self::Stateless = self {
-            if is_shutdown {
-                let mut err = ProtocolError::auth(
+    ) -> Result<(), (u16, BoundaryError)> {
+        if matches!(self, Self::Stateless) {
+            if control == Some(Control::Shutdown) {
+                let error = BoundaryError::new(
+                    ErrorCategory::Authorization,
                     HOST_CONTROL_REFUSED,
                     "this host is not stopped through the protocol",
                 );
-                err.category = "authorization".to_string();
-                err.details
-                    .insert("operation".into(), serde_json::json!(op_name));
-                return Err((403, err));
+                return Err((403, error.detail("operation", operation)));
             }
             return Ok(());
         }
-
         let Some(scope) = self.verify_ticket(ticket) else {
-            let mut err = ProtocolError::protocol(
+            let error = BoundaryError::protocol(
                 "compatibility_ticket_invalid",
                 "a ticket from a compatible handshake is required before this operation",
             );
-            err.recommended_next_action = Some("perform an authenticated handshake".to_string());
-            err.retry_posture = "safe".to_string();
-            return Err((409, err));
+            return Err((
+                409,
+                error
+                    .next_action("perform an authenticated handshake")
+                    .retry(RetryPosture::Safe),
+            ));
         };
-
-        if scope == TicketScope::Full || is_control_op {
+        if scope.allows(control) {
             return Ok(());
         }
-
-        let mut err = ProtocolError::protocol(
+        let error = BoundaryError::protocol(
             "operation_catalog_mismatch",
-            "this daemon serves a different operation catalog; its ticket allows only daemon status and shutdown",
+            "this daemon serves a different operation catalog; its ticket allows only daemon \
+             status and shutdown",
         );
-        err.details
-            .insert("operation".into(), serde_json::json!(op_name));
-        err.recommended_next_action =
-            Some("restart the daemon with 'potpie daemon restart'".to_string());
-        Err((409, err))
+        Err((
+            409,
+            error
+                .detail("operation", operation)
+                .next_action("restart the daemon with 'potpie daemon restart'"),
+        ))
     }
 }
 
@@ -300,6 +287,7 @@ pub struct OperationEndpoint<G, P, V, E> {
     compatibility: CompatibilityPolicy,
     max_request_bytes: usize,
     shutdown_signal: Arc<ShutdownSignal>,
+    served: Served,
 }
 
 impl<G, P, V, E> OperationEndpoint<G, P, V, E>
@@ -335,6 +323,7 @@ where
             compatibility,
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             shutdown_signal,
+            served: served(),
         }
     }
 
@@ -359,430 +348,315 @@ where
         &self.runtime
     }
 
-    /// Execute one raw HTTP request (`body`, lowercase `headers`) through the 6-stage pipeline.
+    /// Answers one request body. `headers` has lower-case names.
+    ///
+    /// The order is part of the contract: size, authentication from the headers
+    /// alone, decoding, protocol version, ticket, pot, confirmation, locks.
     pub async fn handle(
         &self,
         body: &[u8],
         headers: &BTreeMap<String, String>,
     ) -> EndpointResponse {
-        // Stage 1: Request payload size limit (413 request_too_large).
         if body.len() > self.max_request_bytes {
-            let mut err = ProtocolError::protocol(
-                REQUEST_TOO_LARGE,
-                format!(
-                    "request body exceeds limit of {} bytes",
-                    self.max_request_bytes
-                ),
-            );
-            err.details.insert(
-                "max_request_bytes".into(),
-                serde_json::json!(self.max_request_bytes),
-            );
-            return encode_response(
-                413,
-                ProtocolResponse::failure(PROTOCOL_VERSION, String::new(), err),
-            );
+            let error = BoundaryError::protocol(
+                "request_too_large",
+                "the request body exceeds this host's limit",
+            )
+            .detail("max_bytes", self.max_request_bytes)
+            .next_action("send less per request (for example fewer files per resource import)");
+            return refuse_unread(413, (None, None), &error);
         }
 
-        // Stage 2: Authenticate from headers alone BEFORE full decode.
-        // Only peek `protocol_version` and `request_id` if auth fails so the 401 correlates.
-        let auth_val = headers
-            .get("authorization")
-            .map(String::as_str)
-            .unwrap_or("");
-        if !constant_time_eq(auth_val.as_bytes(), self.expected_auth_header.as_bytes()) {
-            let (pv, rid) = peek_envelope_correlation(body);
-            let mut resp = encode_response(
-                401,
-                ProtocolResponse::failure(
-                    pv,
-                    rid,
-                    ProtocolError::auth(
-                        "daemon_authentication_failed",
-                        "daemon authentication failed",
-                    ),
-                ),
+        let supplied = headers.get("authorization").map_or("", String::as_str);
+        if !constant_time_eq(supplied.as_bytes(), self.expected_auth_header.as_bytes()) {
+            let error = BoundaryError::new(
+                ErrorCategory::Authentication,
+                "daemon_authentication_failed",
+                "daemon authentication failed",
             );
-            resp.headers
-                .insert("www-authenticate".to_string(), "Bearer".to_string());
-            return resp;
+            let mut response = refuse_unread(401, request_identity(body), &error);
+            response
+                .headers
+                .insert("www-authenticate".to_owned(), "Bearer".to_owned());
+            return response;
         }
 
-        // Stage 3: Strict JSON parsing & wire decoding.
-        let doc: serde_json::Value = match serde_json::from_slice(body) {
-            Ok(v) => v,
-            Err(e) => {
-                return encode_response(
-                    400,
-                    ProtocolResponse::failure(
-                        PROTOCOL_VERSION,
-                        String::new(),
-                        ProtocolError::protocol(
-                            "request_envelope_malformed",
-                            format!("request body is not valid JSON: {e}"),
-                        ),
-                    ),
-                );
-            }
+        let request = match decode_request(body, &self.served) {
+            Ok(request) => request,
+            Err(error) => return refuse_unread(400, request_identity(body), &error),
         };
-
-        let decoded = match decode_request(&doc) {
-            Ok(req) => req,
-            Err((pv, rid, err)) => {
-                return encode_response(400, ProtocolResponse::failure(pv, rid, err));
-            }
+        let answer = if PROTOCOL_RANGE.contains(request.protocol_version) {
+            let operation = request.operation().to_owned();
+            self.execute(&request.request_id, &operation, request.body)
+                .await
+        } else {
+            let error = BoundaryError::protocol(
+                "protocol_version_incompatible",
+                "request protocol version is incompatible",
+            )
+            .detail("supported_min", PROTOCOL_RANGE.min())
+            .detail("supported_max", PROTOCOL_RANGE.max())
+            .next_action("install compatible Potpie versions");
+            Err((409, error))
         };
+        let (version, request_id) = (request.protocol_version, request.request_id.as_str());
+        match answer {
+            Ok(value) => match encode_success(version, request_id, &value) {
+                Ok(body) => respond(200, request_id, body),
+                Err(_) => {
+                    let error = BoundaryError::new(
+                        ErrorCategory::DaemonInternal,
+                        "daemon_response_encoding_failed",
+                        "the daemon could not encode the operation response",
+                    )
+                    .detail("request_id", request_id);
+                    respond(500, request_id, encode_failure(version, request_id, &error))
+                }
+            },
+            Err((status, error)) => respond(
+                status,
+                request_id,
+                encode_failure(version, request_id, &error),
+            ),
+        }
+    }
 
-        // Stage 4: Compatibility & daemon control operations.
-        match decoded {
-            DecodedRequest::Handshake {
-                protocol_version,
-                request_id,
-                payload,
-            } => {
-                if payload.client_protocol_max < PROTOCOL_MIN_VERSION
-                    || payload.client_protocol_min > PROTOCOL_MAX_VERSION
-                {
-                    return encode_response(
-                        409,
-                        ProtocolResponse::failure(
-                            protocol_version,
-                            request_id,
-                            ProtocolError::protocol(
-                                "protocol_version_unsupported",
-                                format!(
-                                    "client protocol range {}..={} does not overlap server {}",
-                                    payload.client_protocol_min,
-                                    payload.client_protocol_max,
-                                    PROTOCOL_VERSION
-                                ),
-                            ),
-                        ),
-                    );
-                }
-                if let Some(ref expected) = payload.expected_instance_id {
-                    if expected != &self.identity.host_id {
-                        return encode_response(
-                            409,
-                            ProtocolResponse::failure(
-                                protocol_version,
-                                request_id,
-                                ProtocolError::protocol(
-                                    "daemon_instance_mismatch",
-                                    format!(
-                                        "expected instance '{}', connected to '{}'",
-                                        expected, self.identity.host_id
-                                    ),
-                                ),
-                            ),
-                        );
-                    }
-                }
-                let ticket = self.compatibility.issue_ticket(&payload);
-                let result = HandshakeResult {
-                    protocol_min: PROTOCOL_MIN_VERSION,
-                    protocol_max: PROTOCOL_MAX_VERSION,
-                    instance_id: self.identity.host_id.clone(),
-                    lifecycle_state: self.coordinator.lifecycle_state(),
-                    capabilities: vec![
-                        "typed_operations".to_string(),
-                        "journal_restore".to_string(),
-                        "sq8_vector_search".to_string(),
-                    ],
-                    operation_catalog_fingerprint: operation_catalog_fingerprint(),
-                    compatibility_ticket: ticket,
-                };
-                encode_response(
-                    200,
-                    ProtocolResponse::success(
-                        protocol_version,
-                        request_id,
-                        serde_json::to_value(result).unwrap_or_default(),
-                    ),
-                )
-            }
-            DecodedRequest::DaemonStatus {
-                protocol_version,
-                request_id,
+    async fn execute(
+        &self,
+        request_id: &str,
+        operation: &str,
+        body: RequestBody,
+    ) -> Result<serde_json::Value, (u16, BoundaryError)> {
+        match body {
+            RequestBody::Handshake(payload) => json(self.handshake(&payload)?),
+            RequestBody::Status {
                 compatibility_ticket,
             } => {
-                if let Err((status, err)) = self.compatibility.check(
-                    true,
-                    false,
-                    DaemonControlOperation::Status.as_str(),
+                self.compatibility.check(
+                    Some(Control::Status),
+                    operation,
                     compatibility_ticket.as_deref(),
-                ) {
-                    return encode_response(
-                        status,
-                        ProtocolResponse::failure(protocol_version, request_id, err),
-                    );
-                }
-                let result = DaemonStatusResult {
+                )?;
+                json(DaemonStatusResult {
                     instance_id: self.identity.host_id.clone(),
-                    pid: self.identity.pid,
+                    pid: i64::from(self.identity.pid),
                     lifecycle_state: self.coordinator.lifecycle_state(),
                     backend_profile: self.identity.backend_profile.clone(),
                     ui_url: self.identity.ui_url.clone(),
                     version: self.identity.version.clone(),
                     build: self.identity.build.clone(),
-                };
-                encode_response(
-                    200,
-                    ProtocolResponse::success(
-                        protocol_version,
-                        request_id,
-                        serde_json::to_value(result).unwrap_or_default(),
-                    ),
-                )
+                })
             }
-            DecodedRequest::Shutdown {
-                protocol_version,
-                request_id,
-                payload: _payload,
+            RequestBody::Shutdown {
                 compatibility_ticket,
+                ..
             } => {
-                if let Err((status, err)) = self.compatibility.check(
-                    true,
-                    true,
-                    DaemonControlOperation::Shutdown.as_str(),
+                self.compatibility.check(
+                    Some(Control::Shutdown),
+                    operation,
                     compatibility_ticket.as_deref(),
-                ) {
-                    return encode_response(
-                        status,
-                        ProtocolResponse::failure(protocol_version, request_id, err),
-                    );
-                }
+                )?;
                 self.shutdown_signal.trigger();
-                let result = ShutdownResult { accepted: true };
-                encode_response(
-                    200,
-                    ProtocolResponse::success(
-                        protocol_version,
-                        request_id,
-                        serde_json::to_value(result).unwrap_or_default(),
-                    ),
-                )
+                json(ShutdownResult { accepted: true })
             }
-            DecodedRequest::Engine {
-                protocol_version,
-                request_id,
-                operation,
-                selector,
-                payload,
-                compatibility_ticket,
-            } => {
-                if let Err((status, err)) = self.compatibility.check(
-                    false,
-                    false,
-                    operation.as_str(),
-                    compatibility_ticket.as_deref(),
-                ) {
-                    return encode_response(
-                        status,
-                        ProtocolResponse::failure(protocol_version, request_id, err),
-                    );
-                }
-
-                // Stage 5 & 6: Resolve pot selector, acquire OperationCoordinator permit, dispatch.
-                self.handle_engine_op(protocol_version, request_id, operation, selector, payload)
-                    .await
+            RequestBody::Operation(request) => {
+                self.compatibility.check(
+                    None,
+                    operation,
+                    request.compatibility_ticket.as_deref(),
+                )?;
+                self.run(request_id, request).await
             }
         }
     }
 
-    async fn handle_engine_op(
+    fn handshake(
         &self,
-        protocol_version: u32,
-        request_id: String,
-        operation: EngineOperation,
-        selector: ContextSelector,
-        payload: serde_json::Value,
-    ) -> EndpointResponse {
-        let pot_id = match self.resolve_selector(&selector) {
-            Ok(id) => id,
-            Err((status, err)) => {
-                return encode_response(
-                    status,
-                    ProtocolResponse::failure(protocol_version, request_id, err),
-                );
-            }
-        };
+        payload: &HandshakePayload,
+    ) -> Result<HandshakeResult, (u16, BoundaryError)> {
+        if !payload
+            .range()
+            .is_some_and(|client| client.overlaps(PROTOCOL_RANGE))
+        {
+            let error = BoundaryError::protocol(
+                "protocol_version_incompatible",
+                "client and daemon protocol ranges do not overlap",
+            );
+            return Err((409, error.next_action("install compatible Potpie versions")));
+        }
+        if payload
+            .expected_instance_id
+            .as_ref()
+            .is_some_and(|expected| *expected != self.identity.host_id)
+        {
+            let error = BoundaryError::protocol(
+                "daemon_instance_mismatch",
+                "daemon instance identity does not match the request",
+            );
+            return Err((409, error.next_action("refresh discovery and reconnect")));
+        }
+        Ok(HandshakeResult {
+            protocol_min: PROTOCOL_RANGE.min(),
+            protocol_max: PROTOCOL_RANGE.max(),
+            instance_id: self.identity.host_id.clone(),
+            lifecycle_state: self.coordinator.lifecycle_state(),
+            capabilities: self.capabilities(),
+            operation_catalog_fingerprint: draft_catalog_fingerprint(),
+            compatibility_ticket: self.compatibility.issue_ticket(payload),
+        })
+    }
 
-        let reqs = operation.conflict_requirements(pot_id.as_str());
-        let _permit = match self.coordinator.acquire(&reqs).await {
-            Ok(p) => p,
-            Err(CoordinatorError::Draining) => {
-                return encode_response(
-                    503,
-                    ProtocolResponse::failure(
-                        protocol_version,
-                        request_id,
-                        ProtocolError::unavailable(
-                            "daemon_draining",
-                            "daemon is draining and cannot accept new operations",
-                        ),
-                    ),
-                );
-            }
-            Err(CoordinatorError::NotReady(st)) => {
-                let code = if st == LifecycleState::Stopped {
-                    "daemon_stopped"
-                } else {
-                    "daemon_not_ready"
-                };
-                return encode_response(
-                    503,
-                    ProtocolResponse::failure(
-                        protocol_version,
-                        request_id,
-                        ProtocolError::unavailable(
-                            code,
-                            format!("daemon is not ready (state: {st:?})"),
-                        ),
-                    ),
-                );
-            }
-        };
+    /// The name of everything this endpoint serves, sorted.
+    fn capabilities(&self) -> Vec<String> {
+        let controls = [Control::Handshake, Control::Status, Control::Shutdown]
+            .into_iter()
+            .filter(|control| *control != Control::Shutdown || self.compatibility.serves_shutdown())
+            .map(Control::as_str);
+        let mut names: Vec<String> = implemented()
+            .map(Operation::as_str)
+            .chain(controls)
+            .map(str::to_owned)
+            .collect();
+        names.sort_unstable();
+        names
+    }
 
-        // Run synchronous store work on blocking pool so async runtime stays responsive.
+    async fn run(
+        &self,
+        request_id: &str,
+        request: OperationRequest,
+    ) -> Result<serde_json::Value, (u16, BoundaryError)> {
+        let failed = |error: BoundaryError| (http_status(error.category), error);
+        // `served` registers every implemented operation by name.
+        let Call::Extension { name, payload } = request.call else {
+            return Err(failed(internal(request_id)));
+        };
+        let operation = Operation::from_name(&name).ok_or_else(|| failed(internal(request_id)))?;
+
+        let pot_id = self.resolve_selector(&request.selector).map_err(failed)?;
+        if !is_confirmed(
+            operation,
+            &request.selector,
+            request_id,
+            request.destructive_intent.as_ref(),
+        ) {
+            return Err(failed(BoundaryError::new(
+                ErrorCategory::Authorization,
+                "destructive_intent_invalid",
+                "destructive intent does not match the authorized request",
+            )));
+        }
+
+        let locks = conflict_requirements(operation, pot_id.as_str());
+        let _permit = self.coordinator.acquire(&locks).await.map_err(|_| {
+            failed(
+                BoundaryError::new(
+                    ErrorCategory::ProtocolTransport,
+                    "daemon_draining",
+                    "daemon is not accepting new operations",
+                )
+                .retry(RetryPosture::Safe),
+            )
+        })?;
+
+        // Store work blocks, so it runs off the async workers.
         let runtime = Arc::clone(&self.runtime);
         let actor_id = self.actor_id.clone();
-        let pot_id_clone = pot_id.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            runtime.dispatch(&pot_id_clone, operation, &payload, &actor_id)
+        tokio::task::spawn_blocking(move || {
+            runtime.dispatch(
+                &pot_id,
+                operation,
+                &serde_json::Value::Object(payload),
+                &actor_id,
+            )
         })
-        .await;
-
-        match res {
-            Ok(Ok(val)) => encode_response(
-                200,
-                ProtocolResponse::success(protocol_version, request_id, val),
-            ),
-            Ok(Err(err)) => {
-                let status = http_status_for_error(&err);
-                encode_response(
-                    status,
-                    ProtocolResponse::failure(protocol_version, request_id, err),
-                )
-            }
-            Err(join_err) => encode_response(
-                500,
-                ProtocolResponse::failure(
-                    protocol_version,
-                    request_id,
-                    ProtocolError::unavailable(
-                        "internal_error",
-                        format!("operation worker panicked: {join_err}"),
-                    ),
-                ),
-            ),
-        }
+        .await
+        .map_err(|_| failed(internal(request_id)))?
+        .map_err(failed)
     }
 
-    pub fn resolve_selector(
-        &self,
-        selector: &ContextSelector,
-    ) -> Result<PotId, (u16, ProtocolError)> {
-        let pot_ref = match selector.kind.as_str() {
-            "active" => None,
-            "pot_id" | "pot_name" => Some(selector.value.as_str()),
-            other => {
-                return Err((
-                    400,
-                    ProtocolError::protocol(
-                        "request_envelope_malformed",
-                        format!("unknown selector kind '{other}'"),
-                    ),
-                ));
+    fn resolve_selector(&self, selector: &Selector) -> Result<PotId, BoundaryError> {
+        let pot_ref = match selector {
+            Selector::Active => None,
+            Selector::Explicit(value) => Some(value.as_str()),
+            // The active pot may not be the repository's, so using it instead
+            // could write to the wrong pot.
+            Selector::Repository(_) => {
+                return Err(BoundaryError::selection(
+                    "context_selection_unavailable",
+                    "this daemon cannot select a pot by repository yet",
+                )
+                .next_action("name the pot with '--pot <id-or-name>'"))
             }
         };
-
         match self.pots.resolve_live_pot(pot_ref) {
-            Ok(rec) => Ok(PotId(rec.pot_id)),
-            Err(LocalStateError::PotArchived(name)) => Err((
-                409,
-                ProtocolError::selection(
-                    "pot_archived",
-                    format!("pot '{name}' is archived and cannot be selected"),
-                ),
+            Ok(record) => Ok(PotId(record.pot_id)),
+            Err(LocalStateError::PotArchived(name)) => Err(BoundaryError::selection(
+                "pot_archived",
+                format!("Pot '{name}' is archived, so it cannot be used as a target."),
             )),
-            Err(LocalStateError::PotNotFound(name)) => Err((
-                404,
-                ProtocolError::selection("pot_not_found", format!("no pot matching '{name}'")),
-            )),
-            Err(LocalStateError::NoActivePot) => Err((
-                409,
-                ProtocolError::selection(
-                    "no_active_pot",
-                    "no active pot; run 'potpie pot create <name>' or pass --pot",
-                ),
-            )),
-            Err(e) => Err((
-                500,
-                ProtocolError::unavailable("local_state_unreadable", e.to_string()),
-            )),
+            Err(LocalStateError::PotNotFound(name)) => Err(BoundaryError::selection(
+                "pot_not_found",
+                format!("No pot matching '{name}'."),
+            )
+            .next_action("run 'potpie pot list'")),
+            Err(LocalStateError::NoActivePot) => {
+                Err(BoundaryError::selection("no_active_pot", "No active pot.")
+                    .next_action("create a pot with 'potpie pot create <name>'"))
+            }
+            Err(_) => Err(BoundaryError::selection(
+                "context_selection_unavailable",
+                "Potpie could not read the pot catalog.",
+            )
+            .retry(RetryPosture::Safe)),
         }
     }
 }
 
-fn http_status_for_error(err: &ProtocolError) -> u16 {
-    match err.code.as_str() {
-        "pot_not_found" | "entity_not_found" | "plan_not_found" | "commit_not_found"
-        | "not_found" => 404,
-        "validation_error" | "request_envelope_malformed" | "request_fields_unsupported" => 400,
-        "not_implemented" => 501,
-        "version_conflict"
-        | "idempotency_conflict"
-        | "mutation_execution_reuse"
-        | "plan_conflict"
-        | "plan_state_invalid"
-        | "plan_expired"
-        | "preview_stale"
-        | "rollback_disabled"
-        | "resource_guard_active"
-        | "snapshot_merge_conflict"
-        | "pot_archived"
-        | "no_active_pot" => 409,
-        _ => match err.category.as_str() {
-            "authentication" => 401,
-            "authorization" => 403,
-            "engine_lifecycle" => 503,
-            _ => 422,
-        },
-    }
+fn internal(request_id: &str) -> BoundaryError {
+    BoundaryError::new(
+        ErrorCategory::DaemonInternal,
+        "daemon_internal_failure",
+        "the daemon failed to process the request",
+    )
+    .detail("request_id", request_id)
+    .next_action("inspect daemon logs")
 }
 
-fn peek_envelope_correlation(body: &[u8]) -> (u32, String) {
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(body)
-    else {
-        return (PROTOCOL_VERSION, String::new());
-    };
-    let pv = map
-        .get("protocol_version")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(PROTOCOL_VERSION as u64) as u32;
-    let rid = map
-        .get("request_id")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    (pv, rid)
+fn json<T: serde::Serialize>(value: T) -> Result<serde_json::Value, (u16, BoundaryError)> {
+    serde_json::to_value(value).map_err(|_| (500, internal("")))
 }
 
-fn encode_response(status: u16, resp: ProtocolResponse) -> EndpointResponse {
-    let body = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
-    let mut headers = BTreeMap::new();
-    headers.insert("content-type".to_string(), "application/json".to_string());
+/// Refuses a request that was not decoded, with whatever identity it had.
+fn refuse_unread(
+    status: u16,
+    (version, request_id): (Option<i64>, Option<String>),
+    error: &BoundaryError,
+) -> EndpointResponse {
+    let request_id = request_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let version = version.unwrap_or(PROTOCOL_VERSION);
+    respond(
+        status,
+        &request_id,
+        encode_failure(version, &request_id, error),
+    )
+}
+
+fn respond(status: u16, request_id: &str, body: Vec<u8>) -> EndpointResponse {
     EndpointResponse {
         status,
         body,
-        headers,
+        headers: BTreeMap::from([
+            ("content-type".to_owned(), "application/json".to_owned()),
+            ("x-request-id".to_owned(), request_id.to_owned()),
+        ]),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use potpie_protocol::LifecycleState;
     use potpie_store_memory::{MemoryGraphStore, MemoryPlanStore, MemoryVectorIndex};
     use tempfile::tempdir;
 
@@ -870,7 +744,7 @@ mod tests {
         let resp = ep.handle(&[b'x'; 65], &BTreeMap::new()).await;
         assert_eq!(resp.status, 413);
         let json = resp.json_value().unwrap();
-        assert_eq!(json["outcome"]["error"]["code"], REQUEST_TOO_LARGE);
+        assert_eq!(json["outcome"]["error"]["code"], "request_too_large");
     }
 
     #[tokio::test]
@@ -885,7 +759,7 @@ mod tests {
             "operation": "daemon.handshake",
             "payload": {
                 "client_protocol_min": PROTOCOL_VERSION,
-                "client_protocol_max": PROTOCOL_VERSION,
+                "client_protocol_max": PROTOCOL_VERSION, "expected_instance_id": null,
                 "client_operation_catalog_fingerprint": "old-build-fp"
             }
         }))
@@ -915,7 +789,7 @@ mod tests {
             "protocol_version": PROTOCOL_VERSION,
             "request_id": "cat-1",
             "operation": "catalog",
-            "selector": { "kind": "active", "value": "" },
+            "selector": { "kind": "active", "value": null },
             "payload": {},
             "compatibility_ticket": ticket
         }))
@@ -939,8 +813,8 @@ mod tests {
             "operation": "daemon.handshake",
             "payload": {
                 "client_protocol_min": PROTOCOL_VERSION,
-                "client_protocol_max": PROTOCOL_VERSION,
-                "client_operation_catalog_fingerprint": operation_catalog_fingerprint()
+                "client_protocol_max": PROTOCOL_VERSION, "expected_instance_id": null,
+                "client_operation_catalog_fingerprint": draft_catalog_fingerprint()
             }
         }))
         .unwrap();
@@ -957,7 +831,7 @@ mod tests {
             "protocol_version": PROTOCOL_VERSION,
             "request_id": "rec-1",
             "operation": "record",
-            "selector": { "kind": "active", "value": "" },
+            "selector": { "kind": "active", "value": null },
             "payload": {
                 "subject": "service:billing-api",
                 "predicate": "DEPENDS_ON",
@@ -991,7 +865,7 @@ mod tests {
             "protocol_version": PROTOCOL_VERSION,
             "request_id": "s-1",
             "operation": "search",
-            "selector": { "kind": "active", "value": "" },
+            "selector": { "kind": "active", "value": null },
             "payload": { "query": "billing invoice ledger", "limit": 5 },
             "compatibility_ticket": ticket
         }))
@@ -1012,7 +886,7 @@ mod tests {
             "protocol_version": PROTOCOL_VERSION,
             "request_id": "p-1",
             "operation": "propose",
-            "selector": { "kind": "active", "value": "" },
+            "selector": { "kind": "active", "value": null },
             "payload": {
                 "subject": "service:checkout",
                 "predicate": "DEPENDS_ON",
@@ -1033,7 +907,7 @@ mod tests {
             "protocol_version": PROTOCOL_VERSION,
             "request_id": "c-1",
             "operation": "commit",
-            "selector": { "kind": "active", "value": "" },
+            "selector": { "kind": "active", "value": null },
             "payload": { "plan_id": plan_id },
             "compatibility_ticket": ticket
         }))
@@ -1052,7 +926,7 @@ mod tests {
             "protocol_version": PROTOCOL_VERSION,
             "request_id": "rp-1",
             "operation": "revert_preview",
-            "selector": { "kind": "active", "value": "" },
+            "selector": { "kind": "active", "value": null },
             "payload": { "target_commit_id": commit_id },
             "compatibility_ticket": ticket
         }))
@@ -1073,8 +947,14 @@ mod tests {
             "protocol_version": PROTOCOL_VERSION,
             "request_id": "ap-1",
             "operation": "apply_preview",
-            "selector": { "kind": "active", "value": "" },
+            "selector": { "kind": "active", "value": null },
             "payload": { "preview_id": preview_id },
+            "destructive_intent": {
+                "confirmed": true,
+                "operation": "apply_preview",
+                "selector": { "kind": "active", "value": null },
+                "request_id": "ap-1"
+            },
             "compatibility_ticket": ticket
         }))
         .unwrap();
@@ -1092,7 +972,7 @@ mod tests {
                     "protocol_version": PROTOCOL_VERSION,
                     "request_id": "dp-1",
                     "operation": "data_plane_status",
-                    "selector": { "kind": "active", "value": "" },
+                    "selector": { "kind": "active", "value": null },
                     "payload": {},
                     "compatibility_ticket": ticket
                 }))
@@ -1106,7 +986,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_envelope_field_returns_400_request_fields_unsupported() {
+    async fn unknown_envelope_field_returns_400() {
         let (_dir, ep, token) = test_endpoint();
         let body = serde_json::to_vec(&serde_json::json!({
             "protocol_version": PROTOCOL_VERSION,
@@ -1121,7 +1001,7 @@ mod tests {
         let json = resp.json_value().unwrap();
         assert_eq!(
             json["outcome"]["error"]["code"],
-            "request_fields_unsupported"
+            "request_envelope_malformed"
         );
     }
 
@@ -1181,8 +1061,8 @@ mod tests {
                     "operation": "daemon.handshake",
                     "payload": {
                         "client_protocol_min": PROTOCOL_VERSION,
-                        "client_protocol_max": PROTOCOL_VERSION,
-                        "client_operation_catalog_fingerprint": operation_catalog_fingerprint()
+                        "client_protocol_max": PROTOCOL_VERSION, "expected_instance_id": null,
+                        "client_operation_catalog_fingerprint": draft_catalog_fingerprint()
                     }
                 }))
                 .unwrap(),
@@ -1196,12 +1076,26 @@ mod tests {
 
         let call = |req_id: &str, op: &str, payload: serde_json::Value| {
             let op_name = op.to_string();
+            let selector = serde_json::json!({ "kind": "active", "value": null });
+            let intent = Operation::from_name(op)
+                .unwrap()
+                .spec()
+                .destructive
+                .then(|| {
+                    serde_json::json!({
+                        "confirmed": true,
+                        "operation": op,
+                        "selector": selector,
+                        "request_id": req_id
+                    })
+                });
             let body = serde_json::to_vec(&serde_json::json!({
                 "protocol_version": PROTOCOL_VERSION,
                 "request_id": req_id,
                 "operation": op,
-                "selector": { "kind": "active", "value": "" },
+                "selector": selector,
                 "payload": payload,
+                "destructive_intent": intent,
                 "compatibility_ticket": ticket
             }))
             .unwrap();
@@ -1342,5 +1236,86 @@ mod tests {
         )
         .await;
         assert_eq!(rm["removed"], true);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_about_a_pot_is_an_answer_and_not_an_outage() {
+        let (_dir, ep, token) = test_endpoint();
+        ep.pots().create("old", false).unwrap();
+        ep.pots().archive("old").unwrap();
+        let ep = OperationEndpoint {
+            compatibility: CompatibilityPolicy::Stateless,
+            ..ep
+        };
+        let ask = |operation: &str, selector: serde_json::Value, intent: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "request_id": "r-1",
+                "operation": operation,
+                "selector": selector,
+                "payload": {},
+                "destructive_intent": intent,
+                "compatibility_ticket": null
+            }))
+            .unwrap()
+        };
+        let null = serde_json::Value::Null;
+        let explicit = |value: &str| serde_json::json!({ "kind": "explicit", "value": value });
+        let active = serde_json::json!({ "kind": "active", "value": null });
+        let intent_for = |request_id: &str| {
+            serde_json::json!({
+                "confirmed": true,
+                "operation": "reset_context",
+                "selector": active,
+                "request_id": request_id
+            })
+        };
+        let repository = serde_json::json!({ "kind": "repository", "value": "github.com/a/b" });
+        let cases = [
+            (
+                ask("catalog", explicit("none"), null.clone()),
+                200,
+                "pot_not_found",
+            ),
+            (
+                ask("catalog", explicit("old"), null.clone()),
+                200,
+                "pot_archived",
+            ),
+            (
+                ask("catalog", repository, null.clone()),
+                200,
+                "context_selection_unavailable",
+            ),
+            (
+                ask("commit_status", active.clone(), null.clone()),
+                200,
+                "validation_error",
+            ),
+            (
+                ask("nudge", active.clone(), null.clone()),
+                400,
+                "operation_unknown",
+            ),
+            (
+                ask("reset_context", active.clone(), null),
+                403,
+                "destructive_intent_invalid",
+            ),
+            (
+                ask("reset_context", active.clone(), intent_for("another")),
+                403,
+                "destructive_intent_invalid",
+            ),
+        ];
+        for (body, status, code) in cases {
+            let response = ep.handle(&body, &auth_headers(&token)).await;
+            let answer = response.json_value().unwrap();
+            assert_eq!(answer["outcome"]["error"]["code"], code, "{answer}");
+            assert_eq!(response.status, status, "{answer}");
+        }
+        let confirmed = ask("reset_context", active.clone(), intent_for("r-1"));
+        let response = ep.handle(&confirmed, &auth_headers(&token)).await;
+        assert_eq!(response.json_value().unwrap()["outcome"]["ok"], true);
     }
 }

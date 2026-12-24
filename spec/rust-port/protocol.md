@@ -49,6 +49,15 @@ PRO-8 to PRO-11 are pure functions, and Kani proves them on the real code.
 
 A request that uses any of these is refused. It is never read as another value.
 
+## What the draft runtime follows today
+
+The runtime, the daemon, the CLI and the draft wheel use the crate's envelope, selectors, confirmations, statuses, tickets and refusals. Two parts of the contract are still open:
+
+- **Payloads and results.** `EngineRuntime` still reads and writes its own shapes, so the endpoint registers its 41 operations as untyped ones. It publishes its own catalog fingerprint. A released client therefore gets a control ticket and can only read the daemon's status and stop it.
+- **`repository` selectors.** The daemon refuses one with `context_selection_unavailable`. It must not use the active pot instead, which may belong to another repository.
+
+`potpie-protocol::CATALOG_FINGERPRINT` replaces the draft fingerprint when every operation uses its typed payload and result.
+
 ## Evidence
 
 - `tests/contracts/protocol_requests/potpie-*.json` holds what each released client sends, recorded by `scripts/capture_protocol_requests.py`.

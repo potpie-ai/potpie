@@ -22,6 +22,7 @@ use potpie_core::ranking::{
 };
 use potpie_core::snapshot::{normalize_snapshot_v2, validate_snapshot_merge};
 use potpie_embed_onnx::{ConfigurableEmbedder, EmbedderMode};
+use potpie_protocol::{BoundaryError, ErrorCategory, Operation, RetryPosture};
 use potpie_store_api::{
     ClaimQuery, ClaimQueryFilter, Embedder, EntityKey, Fingerprint, GraphAnalytics,
     GraphInspection, GraphJournal, GraphMutationDoor, GraphSnapshot, InboxStatus, InboxStore,
@@ -34,7 +35,6 @@ use roaring::RoaringBitmap;
 use sha2::{Digest, Sha256};
 
 use crate::config::ConfigStore;
-use crate::protocol::{EngineOperation, ProtocolError};
 
 /// Resolve the active `ConfigurableEmbedder` from `ConfigStore` (`embedder`,
 /// `embedding_model`, `embedding_cache`).
@@ -323,78 +323,65 @@ where
         self.embedder.as_deref().map(|e| e as &dyn Embedder)
     }
 
-    /// Dispatch one typed `EngineOperation` against `pot_id`.
+    /// Dispatch one typed `Operation` against `pot_id`.
     pub fn dispatch(
         &self,
         pot_id: &PotId,
-        operation: EngineOperation,
+        operation: Operation,
         payload: &serde_json::Value,
         actor_id: &str,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         match operation {
-            EngineOperation::DataPlaneStatus => self.op_data_plane_status(pot_id),
-            EngineOperation::Catalog => self.op_catalog(pot_id),
-            EngineOperation::Record => self.op_record(pot_id, payload, actor_id),
-            EngineOperation::Mutate => self.op_record(pot_id, payload, actor_id),
-            EngineOperation::Propose => self.op_propose(pot_id, payload, actor_id),
-            EngineOperation::Commit => self.op_commit(pot_id, payload),
-            EngineOperation::CommitStatus => self.op_commit_status(pot_id, payload),
-            EngineOperation::History => self.op_history(pot_id, payload),
-            EngineOperation::Search => self.op_search(pot_id, payload),
-            EngineOperation::Resolve => self.op_resolve(pot_id, payload),
-            EngineOperation::Describe => self.op_describe(pot_id, payload),
-            EngineOperation::Read => self.op_read(pot_id, payload),
-            EngineOperation::SearchEntities => self.op_search_entities(pot_id, payload),
-            EngineOperation::Neighborhood => self.op_neighborhood(pot_id, payload),
-            EngineOperation::GraphSlice => self.op_graph_slice(pot_id, payload),
-            EngineOperation::ExportSnapshot => self.op_export_snapshot(pot_id),
-            EngineOperation::ImportSnapshot => self.op_import_snapshot(pot_id, payload),
-            EngineOperation::ResetContext => self.op_reset_context(pot_id, payload),
-            EngineOperation::JournalStatus => self.op_journal_status(pot_id),
-            EngineOperation::Commits => self.op_commits(pot_id, payload),
-            EngineOperation::CommitShow => self.op_commit_show(pot_id, payload),
-            EngineOperation::RevertPreview => {
+            Operation::DataPlaneStatus => self.op_data_plane_status(pot_id),
+            Operation::Catalog => self.op_catalog(pot_id),
+            Operation::Record => self.op_record(pot_id, payload, actor_id),
+            Operation::Mutate => self.op_record(pot_id, payload, actor_id),
+            Operation::Propose => self.op_propose(pot_id, payload, actor_id),
+            Operation::Commit => self.op_commit(pot_id, payload),
+            Operation::CommitStatus => self.op_commit_status(pot_id, payload),
+            Operation::History => self.op_history(pot_id, payload),
+            Operation::Search => self.op_search(pot_id, payload),
+            Operation::Resolve => self.op_resolve(pot_id, payload),
+            Operation::Describe => self.op_describe(pot_id, payload),
+            Operation::Read => self.op_read(pot_id, payload),
+            Operation::SearchEntities => self.op_search_entities(pot_id, payload),
+            Operation::Neighborhood => self.op_neighborhood(pot_id, payload),
+            Operation::GraphSlice => self.op_graph_slice(pot_id, payload),
+            Operation::ExportSnapshot => self.op_export_snapshot(pot_id),
+            Operation::ImportSnapshot => self.op_import_snapshot(pot_id, payload),
+            Operation::ResetContext => self.op_reset_context(pot_id, payload),
+            Operation::JournalStatus => self.op_journal_status(pot_id),
+            Operation::Commits => self.op_commits(pot_id, payload),
+            Operation::CommitShow => self.op_commit_show(pot_id, payload),
+            Operation::RevertPreview => {
                 self.op_restore_preview(pot_id, payload, RestoreMode::Revert)
             }
-            EngineOperation::RollbackPreview => {
+            Operation::RollbackPreview => {
                 self.op_restore_preview(pot_id, payload, RestoreMode::Rollback)
             }
-            EngineOperation::ApplyPreview => self.op_apply_preview(pot_id, payload),
-            EngineOperation::DisableRollback => self.op_disable_rollback(pot_id),
-            EngineOperation::Quality => self.op_quality(pot_id),
-            EngineOperation::InboxAdd => self.op_inbox_add(pot_id, payload, actor_id),
-            EngineOperation::InboxList => self.op_inbox_list(pot_id, payload),
-            EngineOperation::InboxShow => self.op_inbox_show(pot_id, payload),
-            EngineOperation::InboxClaim => self.op_inbox_claim(pot_id, payload, actor_id),
-            EngineOperation::InboxMarkApplied => {
-                self.op_inbox_mark_applied(pot_id, payload, actor_id)
-            }
-            EngineOperation::InboxMarkRejected => {
-                self.op_inbox_mark_rejected(pot_id, payload, actor_id)
-            }
-            EngineOperation::InboxClose => self.op_inbox_close(pot_id, payload, actor_id),
-            EngineOperation::ResourceImport => self.op_resource_import(pot_id, payload),
-            EngineOperation::ResourceGet => self.op_resource_get(pot_id, payload),
-            EngineOperation::ResourceList => self.op_resource_list(pot_id),
-            EngineOperation::ResourceRm => self.op_resource_rm(pot_id, payload),
-            EngineOperation::ResourceStatus => self.op_resource_status(pot_id),
-            EngineOperation::ResourceIndexStatus => self.op_resource_index_status(pot_id),
-            EngineOperation::ResourceIndexBuild => self.op_resource_index_build(pot_id),
-            EngineOperation::ResourceIndexRebuild => self.op_resource_index_rebuild(pot_id),
-            other => Err(ProtocolError {
-                code: "not_implemented".to_string(),
-                message: format!(
-                    "operation '{}' is not yet implemented in potpie-runtime",
-                    other.as_str()
-                ),
-                details: BTreeMap::from([(
-                    "operation".to_string(),
-                    serde_json::json!(other.as_str()),
-                )]),
-                recommended_next_action: None,
-                retry_posture: "not_applicable".to_string(),
-                category: "domain".to_string(),
-            }),
+            Operation::ApplyPreview => self.op_apply_preview(pot_id, payload),
+            Operation::DisableRollback => self.op_disable_rollback(pot_id),
+            Operation::Quality => self.op_quality(pot_id),
+            Operation::InboxAdd => self.op_inbox_add(pot_id, payload, actor_id),
+            Operation::InboxList => self.op_inbox_list(pot_id, payload),
+            Operation::InboxShow => self.op_inbox_show(pot_id, payload),
+            Operation::InboxClaim => self.op_inbox_claim(pot_id, payload, actor_id),
+            Operation::InboxMarkApplied => self.op_inbox_mark_applied(pot_id, payload, actor_id),
+            Operation::InboxMarkRejected => self.op_inbox_mark_rejected(pot_id, payload, actor_id),
+            Operation::InboxClose => self.op_inbox_close(pot_id, payload, actor_id),
+            Operation::ResourceImport => self.op_resource_import(pot_id, payload),
+            Operation::ResourceGet => self.op_resource_get(pot_id, payload),
+            Operation::ResourceList => self.op_resource_list(pot_id),
+            Operation::ResourceRm => self.op_resource_rm(pot_id, payload),
+            Operation::ResourceStatus => self.op_resource_status(pot_id),
+            Operation::ResourceIndexStatus => self.op_resource_index_status(pot_id),
+            Operation::ResourceIndexBuild => self.op_resource_index_build(pot_id),
+            Operation::ResourceIndexRebuild => self.op_resource_index_rebuild(pot_id),
+            other => Err(BoundaryError::protocol(
+                "operation_unknown",
+                "the requested operation is not registered",
+            )
+            .detail("operation", other.as_str())),
         }
     }
 
@@ -421,7 +408,7 @@ where
         Ok(())
     }
 
-    fn op_data_plane_status(&self, pot_id: &PotId) -> Result<serde_json::Value, ProtocolError> {
+    fn op_data_plane_status(&self, pot_id: &PotId) -> Result<serde_json::Value, BoundaryError> {
         let rev = self.graph.current_version(pot_id).map_err(store_to_proto)?;
         let counts = self.graph.counts(pot_id).map_err(store_to_proto)?;
         let freshness = self.graph.freshness(pot_id).map_err(store_to_proto)?;
@@ -451,7 +438,7 @@ where
         }))
     }
 
-    fn op_catalog(&self, pot_id: &PotId) -> Result<serde_json::Value, ProtocolError> {
+    fn op_catalog(&self, pot_id: &PotId) -> Result<serde_json::Value, BoundaryError> {
         let counts = self.graph.counts(pot_id).map_err(store_to_proto)?;
         let freshness = self.graph.freshness(pot_id).map_err(store_to_proto)?;
         let entity_types: Vec<serde_json::Value> = EntityLabel::ALL
@@ -499,7 +486,7 @@ where
         pot_id: &PotId,
         payload: &serde_json::Value,
         actor_id: &str,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let now = now_utc_micros();
         let req = parse_record_or_semantic_request(pot_id, payload, actor_id)?;
         let req_fp = Fingerprint(request_fingerprint(&req));
@@ -515,7 +502,7 @@ where
         };
 
         let batch = lower_semantic_request(&req, now).map_err(|e| {
-            ProtocolError::domain(
+            BoundaryError::domain(
                 "validation_error",
                 format!("mutation validation failed: {e}"),
             )
@@ -568,7 +555,7 @@ where
                                 }));
                             }
                             MutationExecutionLookup::FingerprintMismatch { .. } => {
-                                return Err(ProtocolError::domain(
+                                return Err(BoundaryError::domain(
                                     "idempotency_conflict",
                                     "existing mutation receipt fingerprint mismatch",
                                 ));
@@ -637,12 +624,12 @@ where
         pot_id: &PotId,
         payload: &serde_json::Value,
         actor_id: &str,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let now = now_utc_micros();
         let req = parse_record_or_semantic_request(pot_id, payload, actor_id)?;
         let expected_version = self.graph.current_version(pot_id).map_err(store_to_proto)?;
         let batch = lower_semantic_request(&req, now).map_err(|e| {
-            ProtocolError::domain(
+            BoundaryError::domain(
                 "validation_error",
                 format!("mutation validation failed: {e}"),
             )
@@ -720,12 +707,12 @@ where
         &self,
         pot_id: &PotId,
         payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let plan_id_str = payload
             .get("plan_id")
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| ProtocolError::domain("validation_error", "plan_id is required"))?;
+            .ok_or_else(|| BoundaryError::domain("validation_error", "plan_id is required"))?;
         let plan_id = PlanId(plan_id_str.to_string());
 
         let record = self
@@ -733,7 +720,7 @@ where
             .get(pot_id, &plan_id)
             .map_err(store_to_proto)?
             .ok_or_else(|| {
-                ProtocolError::domain("plan_not_found", format!("no plan {plan_id_str}"))
+                BoundaryError::domain("plan_not_found", format!("no plan {plan_id_str}"))
             })?;
 
         if let (Some(mid), Some(bfp)) = (&record.mutation_id, &record.batch_fingerprint) {
@@ -763,7 +750,7 @@ where
                     }));
                 }
                 MutationExecutionLookup::FingerprintMismatch { .. } => {
-                    return Err(ProtocolError::domain(
+                    return Err(BoundaryError::domain(
                         "mutation_execution_reuse",
                         "plan mutation_id matched a receipt with a different fingerprint",
                     ));
@@ -773,7 +760,7 @@ where
         }
 
         if record.status != PlanStatus::Proposed {
-            return Err(ProtocolError::domain(
+            return Err(BoundaryError::domain(
                 "plan_state_invalid",
                 format!("plan {} is in state {:?}", plan_id.0, record.status),
             ));
@@ -785,7 +772,7 @@ where
             .ok()
             .and_then(|g| g.get(&(pot_id.0.clone(), plan_id.0.clone())).cloned())
             .ok_or_else(|| {
-                ProtocolError::domain(
+                BoundaryError::domain(
                     "plan_expired",
                     format!(
                         "prepared batch for plan {} is no longer available",
@@ -802,7 +789,7 @@ where
             .compare_and_set(&record, &applying)
             .map_err(store_to_proto)?
         {
-            return Err(ProtocolError::domain(
+            return Err(BoundaryError::domain(
                 "plan_conflict",
                 "plan state changed concurrently",
             ));
@@ -842,7 +829,7 @@ where
                 conflict.status = PlanStatus::Conflict;
                 conflict.updated_at = now_utc_micros();
                 let _ = self.plans.compare_and_set(&applying, &conflict);
-                Err(ProtocolError::domain(
+                Err(BoundaryError::domain(
                     "version_conflict",
                     format!(
                         "graph revision changed from {} to {} before commit",
@@ -858,17 +845,17 @@ where
         &self,
         pot_id: &PotId,
         payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let plan_id_str = payload
             .get("plan_id")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| ProtocolError::domain("validation_error", "plan_id is required"))?;
+            .ok_or_else(|| BoundaryError::domain("validation_error", "plan_id is required"))?;
         let record = self
             .plans
             .get(pot_id, &PlanId(plan_id_str.to_string()))
             .map_err(store_to_proto)?
             .ok_or_else(|| {
-                ProtocolError::domain("plan_not_found", format!("no plan {plan_id_str}"))
+                BoundaryError::domain("plan_not_found", format!("no plan {plan_id_str}"))
             })?;
         Ok(serde_json::to_value(record).unwrap_or_default())
     }
@@ -877,7 +864,7 @@ where
         &self,
         pot_id: &PotId,
         payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let limit = payload
             .get("limit")
             .and_then(serde_json::Value::as_u64)
@@ -896,7 +883,7 @@ where
         &self,
         pot_id: &PotId,
         payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let query = payload
             .get("query")
             .and_then(serde_json::Value::as_str)
@@ -1082,7 +1069,7 @@ where
         &self,
         pot_id: &PotId,
         payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let search_res = self.op_search(pot_id, payload)?;
         let entities_res = self.op_search_entities(pot_id, payload)?;
         Ok(serde_json::json!({
@@ -1098,13 +1085,13 @@ where
         &self,
         pot_id: &PotId,
         payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let key_str = payload
             .get("key")
             .or_else(|| payload.get("entity_key"))
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| ProtocolError::domain("validation_error", "key is required"))?;
+            .ok_or_else(|| BoundaryError::domain("validation_error", "key is required"))?;
         let ek = EntityKey(key_str.to_string());
 
         let labels_map = self
@@ -1117,7 +1104,7 @@ where
             .map_err(store_to_proto)?;
 
         if !labels_map.contains_key(&ek) {
-            return Err(ProtocolError::domain(
+            return Err(BoundaryError::domain(
                 "entity_not_found",
                 format!("no entity matching '{key_str}'"),
             ));
@@ -1154,7 +1141,7 @@ where
         &self,
         pot_id: &PotId,
         payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let subgraph = payload
             .get("subgraph")
             .and_then(serde_json::Value::as_str)
@@ -1195,7 +1182,7 @@ where
         &self,
         pot_id: &PotId,
         payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let query = payload
             .get("query")
             .and_then(serde_json::Value::as_str)
@@ -1278,13 +1265,13 @@ where
         &self,
         pot_id: &PotId,
         payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let key_str = payload
             .get("key")
             .or_else(|| payload.get("entity_key"))
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| ProtocolError::domain("validation_error", "key is required"))?;
+            .ok_or_else(|| BoundaryError::domain("validation_error", "key is required"))?;
         let depth = payload
             .get("depth")
             .and_then(serde_json::Value::as_u64)
@@ -1312,7 +1299,7 @@ where
         &self,
         pot_id: &PotId,
         payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let include_invalidated = payload
             .get("include_invalidated")
             .and_then(serde_json::Value::as_bool)
@@ -1338,25 +1325,25 @@ where
         }))
     }
 
-    fn op_export_snapshot(&self, pot_id: &PotId) -> Result<serde_json::Value, ProtocolError> {
+    fn op_export_snapshot(&self, pot_id: &PotId) -> Result<serde_json::Value, BoundaryError> {
         let snap = self.graph.export_snapshot(pot_id).map_err(store_to_proto)?;
         serde_json::to_value(snap)
-            .map_err(|e| ProtocolError::domain("snapshot_error", e.to_string()))
+            .map_err(|e| BoundaryError::domain("snapshot_error", e.to_string()))
     }
 
     fn op_import_snapshot(
         &self,
         pot_id: &PotId,
         payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let raw_snap = payload.get("snapshot").unwrap_or(payload);
         let normalized = normalize_snapshot_v2(raw_snap, pot_id.as_str())
-            .map_err(|e| ProtocolError::domain("validation_error", e.to_string()))?;
+            .map_err(|e| BoundaryError::domain("validation_error", e.to_string()))?;
 
         let existing = self.graph.export_snapshot(pot_id).map_err(store_to_proto)?;
         if !existing.entities.is_empty() || !existing.claims.is_empty() {
             validate_snapshot_merge(&existing.entities, &existing.claims, &normalized)
-                .map_err(|e| ProtocolError::domain("snapshot_merge_conflict", e.to_string()))?;
+                .map_err(|e| BoundaryError::domain("snapshot_merge_conflict", e.to_string()))?;
         }
 
         let expected = self.graph.current_version(pot_id).map_err(store_to_proto)?;
@@ -1381,7 +1368,7 @@ where
         &self,
         pot_id: &PotId,
         payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let mid = payload
             .get("mutation_id")
             .and_then(serde_json::Value::as_str)
@@ -1398,17 +1385,17 @@ where
         }))
     }
 
-    fn op_journal_status(&self, pot_id: &PotId) -> Result<serde_json::Value, ProtocolError> {
+    fn op_journal_status(&self, pot_id: &PotId) -> Result<serde_json::Value, BoundaryError> {
         let status = self.graph.journal_status(pot_id).map_err(store_to_proto)?;
         serde_json::to_value(status)
-            .map_err(|e| ProtocolError::domain("journal_error", e.to_string()))
+            .map_err(|e| BoundaryError::domain("journal_error", e.to_string()))
     }
 
     fn op_commits(
         &self,
         pot_id: &PotId,
         payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let limit = payload
             .get("limit")
             .and_then(serde_json::Value::as_u64)
@@ -1429,18 +1416,18 @@ where
         &self,
         pot_id: &PotId,
         payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let commit_id = payload
             .get("commit_id")
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| ProtocolError::domain("validation_error", "commit_id is required"))?;
+            .ok_or_else(|| BoundaryError::domain("validation_error", "commit_id is required"))?;
         let detail = self
             .graph
             .get_commit(pot_id, commit_id)
             .map_err(store_to_proto)?
             .ok_or_else(|| {
-                ProtocolError::domain("commit_not_found", format!("no commit '{commit_id}'"))
+                BoundaryError::domain("commit_not_found", format!("no commit '{commit_id}'"))
             })?;
         Ok(serde_json::json!({
             "ok": true,
@@ -1454,14 +1441,14 @@ where
         pot_id: &PotId,
         payload: &serde_json::Value,
         mode: RestoreMode,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let target_commit_id = payload
             .get("target_commit_id")
             .or_else(|| payload.get("commit_id"))
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| {
-                ProtocolError::domain("validation_error", "target_commit_id is required")
+                BoundaryError::domain("validation_error", "target_commit_id is required")
             })?;
         let preview = self
             .graph
@@ -1480,12 +1467,12 @@ where
         &self,
         pot_id: &PotId,
         payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let preview_id = payload
             .get("preview_id")
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| ProtocolError::domain("validation_error", "preview_id is required"))?;
+            .ok_or_else(|| BoundaryError::domain("validation_error", "preview_id is required"))?;
         let applied = self
             .graph
             .apply_restore_preview(pot_id, preview_id)
@@ -1500,7 +1487,7 @@ where
         }))
     }
 
-    fn op_disable_rollback(&self, pot_id: &PotId) -> Result<serde_json::Value, ProtocolError> {
+    fn op_disable_rollback(&self, pot_id: &PotId) -> Result<serde_json::Value, BoundaryError> {
         self.graph
             .set_rollback_enabled(pot_id, false)
             .map_err(store_to_proto)?;
@@ -1511,7 +1498,7 @@ where
         }))
     }
 
-    fn op_quality(&self, pot_id: &PotId) -> Result<serde_json::Value, ProtocolError> {
+    fn op_quality(&self, pot_id: &PotId) -> Result<serde_json::Value, BoundaryError> {
         let counts = self.graph.counts(pot_id).map_err(store_to_proto)?;
         let slice = self
             .graph
@@ -1556,10 +1543,10 @@ where
     // Inbox operations (7 ops)
     // -----------------------------------------------------------------------
 
-    fn require_inbox(&self) -> Result<&Arc<dyn InboxStore>, ProtocolError> {
-        self.inbox.as_ref().ok_or_else(|| {
-            ProtocolError::unavailable("inbox_unavailable", "no inbox store configured on runtime")
-        })
+    fn require_inbox(&self) -> Result<&Arc<dyn InboxStore>, BoundaryError> {
+        self.inbox
+            .as_ref()
+            .ok_or_else(|| unavailable("inbox_unavailable", "no inbox store configured on runtime"))
     }
 
     fn op_inbox_add(
@@ -1567,12 +1554,12 @@ where
         pot_id: &PotId,
         payload: &serde_json::Value,
         actor_id: &str,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let inbox = self.require_inbox()?;
         let summary = payload
             .get("summary")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| ProtocolError::domain("validation_error", "summary is required"))?
+            .ok_or_else(|| BoundaryError::domain("validation_error", "summary is required"))?
             .to_string();
         let details = payload
             .get("details")
@@ -1614,14 +1601,14 @@ where
             )
             .map_err(store_to_proto)?;
         serde_json::to_value(created)
-            .map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+            .map_err(|e| BoundaryError::domain("internal_error", e.to_string()))
     }
 
     fn op_inbox_list(
         &self,
         pot_id: &PotId,
         payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let inbox = self.require_inbox()?;
         let status = match payload.get("status").and_then(serde_json::Value::as_str) {
             None | Some("") | Some("all") => None,
@@ -1631,7 +1618,7 @@ where
             Some("rejected") => Some(InboxStatus::Rejected),
             Some("closed") => Some(InboxStatus::Closed),
             Some(other) => {
-                return Err(ProtocolError::domain(
+                return Err(BoundaryError::domain(
                     "validation_error",
                     format!("unknown inbox status '{other}'"),
                 ));
@@ -1656,20 +1643,20 @@ where
         &self,
         pot_id: &PotId,
         payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let inbox = self.require_inbox()?;
         let item_id = payload
             .get("item_id")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| ProtocolError::domain("validation_error", "item_id is required"))?;
+            .ok_or_else(|| BoundaryError::domain("validation_error", "item_id is required"))?;
         let item = inbox
             .get_inbox_item(pot_id, item_id)
             .map_err(store_to_proto)?
             .ok_or_else(|| {
-                ProtocolError::domain("not_found", format!("inbox item '{item_id}' not found"))
+                BoundaryError::domain("not_found", format!("inbox item '{item_id}' not found"))
             })?;
         serde_json::to_value(item)
-            .map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+            .map_err(|e| BoundaryError::domain("internal_error", e.to_string()))
     }
 
     fn op_inbox_claim(
@@ -1677,12 +1664,12 @@ where
         pot_id: &PotId,
         payload: &serde_json::Value,
         actor_id: &str,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let inbox = self.require_inbox()?;
         let item_id = payload
             .get("item_id")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| ProtocolError::domain("validation_error", "item_id is required"))?;
+            .ok_or_else(|| BoundaryError::domain("validation_error", "item_id is required"))?;
         let actor = payload
             .get("actor")
             .and_then(serde_json::Value::as_str)
@@ -1696,7 +1683,7 @@ where
             .claim_inbox_item(pot_id, item_id, actor, now_utc_micros(), lease_secs)
             .map_err(store_to_proto)?;
         serde_json::to_value(item)
-            .map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+            .map_err(|e| BoundaryError::domain("internal_error", e.to_string()))
     }
 
     fn op_inbox_mark_applied(
@@ -1704,12 +1691,12 @@ where
         pot_id: &PotId,
         payload: &serde_json::Value,
         actor_id: &str,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let inbox = self.require_inbox()?;
         let item_id = payload
             .get("item_id")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| ProtocolError::domain("validation_error", "item_id is required"))?;
+            .ok_or_else(|| BoundaryError::domain("validation_error", "item_id is required"))?;
         let actor = payload
             .get("actor")
             .and_then(serde_json::Value::as_str)
@@ -1733,7 +1720,7 @@ where
             )
             .map_err(store_to_proto)?;
         serde_json::to_value(item)
-            .map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+            .map_err(|e| BoundaryError::domain("internal_error", e.to_string()))
     }
 
     fn op_inbox_mark_rejected(
@@ -1741,12 +1728,12 @@ where
         pot_id: &PotId,
         payload: &serde_json::Value,
         actor_id: &str,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let inbox = self.require_inbox()?;
         let item_id = payload
             .get("item_id")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| ProtocolError::domain("validation_error", "item_id is required"))?;
+            .ok_or_else(|| BoundaryError::domain("validation_error", "item_id is required"))?;
         let actor = payload
             .get("actor")
             .and_then(serde_json::Value::as_str)
@@ -1754,13 +1741,13 @@ where
         let reason = payload
             .get("reason")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| ProtocolError::domain("validation_error", "reason is required"))?
+            .ok_or_else(|| BoundaryError::domain("validation_error", "reason is required"))?
             .to_string();
         let item = inbox
             .mark_inbox_rejected(pot_id, item_id, actor, now_utc_micros(), reason)
             .map_err(store_to_proto)?;
         serde_json::to_value(item)
-            .map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+            .map_err(|e| BoundaryError::domain("internal_error", e.to_string()))
     }
 
     fn op_inbox_close(
@@ -1768,12 +1755,12 @@ where
         pot_id: &PotId,
         payload: &serde_json::Value,
         actor_id: &str,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let inbox = self.require_inbox()?;
         let item_id = payload
             .get("item_id")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| ProtocolError::domain("validation_error", "item_id is required"))?;
+            .ok_or_else(|| BoundaryError::domain("validation_error", "item_id is required"))?;
         let actor = payload
             .get("actor")
             .and_then(serde_json::Value::as_str)
@@ -1782,16 +1769,16 @@ where
             .close_inbox_item(pot_id, item_id, actor, now_utc_micros())
             .map_err(store_to_proto)?;
         serde_json::to_value(item)
-            .map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+            .map_err(|e| BoundaryError::domain("internal_error", e.to_string()))
     }
 
     // -----------------------------------------------------------------------
     // Resource store & hybrid FTS5+SQ8 index operations (8 ops)
     // -----------------------------------------------------------------------
 
-    fn require_resources(&self) -> Result<&Arc<dyn ResourceBackend>, ProtocolError> {
+    fn require_resources(&self) -> Result<&Arc<dyn ResourceBackend>, BoundaryError> {
         self.resources.as_ref().ok_or_else(|| {
-            ProtocolError::unavailable(
+            unavailable(
                 "resource_store_unavailable",
                 "no resource store configured on runtime",
             )
@@ -1802,12 +1789,12 @@ where
         &self,
         pot_id: &PotId,
         payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let resources = self.require_resources()?;
         let slug = payload
             .get("slug")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| ProtocolError::domain("validation_error", "slug is required"))?
+            .ok_or_else(|| BoundaryError::domain("validation_error", "slug is required"))?
             .to_string();
         let title = payload
             .get("title")
@@ -1826,7 +1813,7 @@ where
 
         let chunks: Vec<ResourceChunk> = if let Some(arr) = payload.get("chunks") {
             serde_json::from_value(arr.clone()).map_err(|e| {
-                ProtocolError::domain("validation_error", format!("invalid chunks: {e}"))
+                BoundaryError::domain("validation_error", format!("invalid chunks: {e}"))
             })?
         } else {
             let body = payload
@@ -1834,7 +1821,7 @@ where
                 .or_else(|| payload.get("content"))
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| {
-                    ProtocolError::domain("validation_error", "chunks or body/content is required")
+                    BoundaryError::domain("validation_error", "chunks or body/content is required")
                 })?;
             chunk_markdown_document(body)
         };
@@ -1852,30 +1839,30 @@ where
             .import_resource(doc, self.embedder_dyn())
             .map_err(store_to_proto)?;
         serde_json::to_value(summary)
-            .map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+            .map_err(|e| BoundaryError::domain("internal_error", e.to_string()))
     }
 
     fn op_resource_get(
         &self,
         pot_id: &PotId,
         payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let resources = self.require_resources()?;
         let slug = payload
             .get("slug")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| ProtocolError::domain("validation_error", "slug is required"))?;
+            .ok_or_else(|| BoundaryError::domain("validation_error", "slug is required"))?;
         let doc = resources
             .get_resource(pot_id, slug)
             .map_err(store_to_proto)?
             .ok_or_else(|| {
-                ProtocolError::domain("not_found", format!("resource '{slug}' not found"))
+                BoundaryError::domain("not_found", format!("resource '{slug}' not found"))
             })?;
         serde_json::to_value(doc)
-            .map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+            .map_err(|e| BoundaryError::domain("internal_error", e.to_string()))
     }
 
-    fn op_resource_list(&self, pot_id: &PotId) -> Result<serde_json::Value, ProtocolError> {
+    fn op_resource_list(&self, pot_id: &PotId) -> Result<serde_json::Value, BoundaryError> {
         let resources = self.require_resources()?;
         let items = resources.list_resources(pot_id).map_err(store_to_proto)?;
         Ok(serde_json::json!({
@@ -1889,12 +1876,12 @@ where
         &self,
         pot_id: &PotId,
         payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let resources = self.require_resources()?;
         let slug = payload
             .get("slug")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| ProtocolError::domain("validation_error", "slug is required"))?;
+            .ok_or_else(|| BoundaryError::domain("validation_error", "slug is required"))?;
         let removed = resources
             .remove_resource(pot_id, slug)
             .map_err(store_to_proto)?;
@@ -1905,7 +1892,7 @@ where
         }))
     }
 
-    fn op_resource_status(&self, pot_id: &PotId) -> Result<serde_json::Value, ProtocolError> {
+    fn op_resource_status(&self, pot_id: &PotId) -> Result<serde_json::Value, BoundaryError> {
         let resources = self.require_resources()?;
         let status = resources
             .resource_index_status(pot_id)
@@ -1918,34 +1905,34 @@ where
         }))
     }
 
-    fn op_resource_index_status(&self, pot_id: &PotId) -> Result<serde_json::Value, ProtocolError> {
+    fn op_resource_index_status(&self, pot_id: &PotId) -> Result<serde_json::Value, BoundaryError> {
         let resources = self.require_resources()?;
         let status = resources
             .resource_index_status(pot_id)
             .map_err(store_to_proto)?;
         serde_json::to_value(status)
-            .map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+            .map_err(|e| BoundaryError::domain("internal_error", e.to_string()))
     }
 
-    fn op_resource_index_build(&self, pot_id: &PotId) -> Result<serde_json::Value, ProtocolError> {
+    fn op_resource_index_build(&self, pot_id: &PotId) -> Result<serde_json::Value, BoundaryError> {
         let resources = self.require_resources()?;
         let status = resources
             .build_resource_index(pot_id, self.embedder_dyn())
             .map_err(store_to_proto)?;
         serde_json::to_value(status)
-            .map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+            .map_err(|e| BoundaryError::domain("internal_error", e.to_string()))
     }
 
     fn op_resource_index_rebuild(
         &self,
         pot_id: &PotId,
-    ) -> Result<serde_json::Value, ProtocolError> {
+    ) -> Result<serde_json::Value, BoundaryError> {
         let resources = self.require_resources()?;
         let status = resources
             .rebuild_resource_index(pot_id, self.embedder_dyn())
             .map_err(store_to_proto)?;
         serde_json::to_value(status)
-            .map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+            .map_err(|e| BoundaryError::domain("internal_error", e.to_string()))
     }
 }
 
@@ -2015,11 +2002,11 @@ fn parse_record_or_semantic_request(
     pot_id: &PotId,
     payload: &serde_json::Value,
     actor_id: &str,
-) -> Result<SemanticMutationRequest, ProtocolError> {
+) -> Result<SemanticMutationRequest, BoundaryError> {
     if payload.get("operations").is_some() {
         let mut req: SemanticMutationRequest =
             serde_json::from_value(payload.clone()).map_err(|e| {
-                ProtocolError::domain(
+                BoundaryError::domain(
                     "validation_error",
                     format!("invalid semantic mutation request: {e}"),
                 )
@@ -2034,9 +2021,9 @@ fn parse_record_or_semantic_request(
         .get("predicate")
         .and_then(serde_json::Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| ProtocolError::domain("validation_error", "predicate is required"))?;
+        .ok_or_else(|| BoundaryError::domain("validation_error", "predicate is required"))?;
     let edge = EdgeType::from_name(predicate).ok_or_else(|| {
-        ProtocolError::domain(
+        BoundaryError::domain(
             "validation_error",
             format!("unknown predicate '{predicate}'"),
         )
@@ -2052,12 +2039,12 @@ fn parse_record_or_semantic_request(
         .get("subject")
         .and_then(serde_json::Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| ProtocolError::domain("validation_error", "subject is required"))?;
+        .ok_or_else(|| BoundaryError::domain("validation_error", "subject is required"))?;
     let object_raw = payload
         .get("object")
         .and_then(serde_json::Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| ProtocolError::domain("validation_error", "object is required"))?;
+        .ok_or_else(|| BoundaryError::domain("validation_error", "object is required"))?;
 
     let subject = resolve_entity_ref(subject_raw, default_label_for_pattern(subj_pat))?;
     let object = resolve_entity_ref(object_raw, default_label_for_pattern(obj_pat))?;
@@ -2073,7 +2060,7 @@ fn parse_record_or_semantic_request(
         .and_then(serde_json::Value::as_str)
         .unwrap_or("agent_claim");
     let truth = TruthClass::from_str_opt(truth_str).ok_or_else(|| {
-        ProtocolError::domain(
+        BoundaryError::domain(
             "validation_error",
             format!("unknown truth class '{truth_str}'"),
         )
@@ -2089,7 +2076,7 @@ fn parse_record_or_semantic_request(
         .and_then(serde_json::Value::as_array)
     {
         serde_json::from_value::<Vec<EvidenceRef>>(serde_json::Value::Array(arr.clone())).map_err(
-            |e| ProtocolError::domain("validation_error", format!("invalid evidence: {e}")),
+            |e| BoundaryError::domain("validation_error", format!("invalid evidence: {e}")),
         )?
     } else if truth.requires_strong_evidence() {
         vec![EvidenceRef {
@@ -2155,7 +2142,7 @@ fn parse_record_or_semantic_request(
 fn resolve_entity_ref(
     raw: &str,
     fallback_label: EntityLabel,
-) -> Result<GraphEntityRef, ProtocolError> {
+) -> Result<GraphEntityRef, BoundaryError> {
     if let Some(prefix) = entity_key_prefix(raw) {
         if let Some(label) = EntityLabel::from_prefix(prefix) {
             return Ok(GraphEntityRef {
@@ -2169,7 +2156,7 @@ fn resolve_entity_ref(
         }
     }
     let key = mint_entity_key(fallback_label, EntityKeyInput::Name(raw), &[]).map_err(|e| {
-        ProtocolError::domain("validation_error", format!("invalid entity '{raw}': {e}"))
+        BoundaryError::domain("validation_error", format!("invalid entity '{raw}': {e}"))
     })?;
     Ok(GraphEntityRef {
         key,
@@ -2181,53 +2168,52 @@ fn resolve_entity_ref(
     })
 }
 
-pub fn store_to_proto(err: StoreError) -> ProtocolError {
+pub fn store_to_proto(err: StoreError) -> BoundaryError {
     match err {
-        StoreError::VersionConflict { expected, actual } => ProtocolError::domain(
+        StoreError::VersionConflict { expected, actual } => BoundaryError::domain(
             "version_conflict",
             format!("expected revision {}, actual {}", expected.0, actual.0),
         ),
-        StoreError::MutationExecutionReuse { mutation_id } => ProtocolError::domain(
+        StoreError::MutationExecutionReuse { mutation_id } => BoundaryError::domain(
             "mutation_execution_reuse",
             format!("mutation_id '{mutation_id}' already used with a different batch"),
         ),
-        StoreError::IdempotencyConflict { key } => ProtocolError::domain(
+        StoreError::IdempotencyConflict { key } => BoundaryError::domain(
             "idempotency_conflict",
             format!("idempotency key '{key}' is already owned by a different request"),
         ),
-        StoreError::ResourceGuardActive { operation_id } => ProtocolError::domain(
+        StoreError::ResourceGuardActive { operation_id } => BoundaryError::domain(
             "resource_guard_active",
             format!("operation blocked by active resource guard '{operation_id}'"),
         ),
-        StoreError::RollbackDisabled { pot_id } => ProtocolError::domain(
+        StoreError::RollbackDisabled { pot_id } => BoundaryError::domain(
             "rollback_disabled",
             format!("rollback is permanently disabled for pot '{pot_id}'"),
         ),
-        StoreError::PreviewStale { preview_id } => ProtocolError::domain(
+        StoreError::PreviewStale { preview_id } => BoundaryError::domain(
             "preview_stale",
             format!("restore preview '{preview_id}' is stale or tampered"),
         ),
-        StoreError::NotFound(msg) => ProtocolError::domain("not_found", msg),
+        StoreError::NotFound(msg) => BoundaryError::domain("not_found", msg),
         StoreError::Validation(msg) | StoreError::Lifecycle(msg) | StoreError::Snapshot(msg) => {
-            ProtocolError::domain("validation_error", msg)
+            BoundaryError::domain("validation_error", msg)
         }
-        StoreError::Journal(msg) => ProtocolError::domain("journal_error", msg),
-        StoreError::EmbedderMismatch { expected, actual } => ProtocolError {
-            code: "embedder_mismatch".to_string(),
-            message: format!(
+        StoreError::Journal(msg) => BoundaryError::domain("journal_error", msg),
+        StoreError::EmbedderMismatch { expected, actual } => BoundaryError::domain(
+            "embedder_mismatch",
+            format!(
                 "vector index is bound to embedder '{expected}', but active embedder is '{actual}'"
             ),
-            details: BTreeMap::from([
-                ("expected".to_string(), serde_json::json!(expected)),
-                ("actual".to_string(), serde_json::json!(actual)),
-            ]),
-            recommended_next_action: Some(
-                "Run `potpie resource index rebuild` (or reindex) after switching embedders"
-                    .to_string(),
-            ),
-            retry_posture: "do_not_retry".to_string(),
-            category: "domain".to_string(),
-        },
-        StoreError::Internal(msg) => ProtocolError::unavailable("internal_error", msg),
+        )
+        .detail("expected", expected)
+        .detail("actual", actual)
+        .next_action("Run `potpie resource index rebuild` (or reindex) after switching embedders")
+        .retry(RetryPosture::Unsafe),
+        StoreError::Internal(msg) => unavailable("internal_error", msg),
     }
+}
+
+/// The engine cannot answer now, and the same request may be sent again.
+fn unavailable(code: &str, message: impl Into<String>) -> BoundaryError {
+    BoundaryError::new(ErrorCategory::EngineLifecycle, code, message).retry(RetryPosture::Safe)
 }
