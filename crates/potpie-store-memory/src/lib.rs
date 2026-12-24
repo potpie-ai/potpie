@@ -982,6 +982,13 @@ impl GraphInspection for MemoryGraphStore {
 }
 
 impl GraphAnalytics for MemoryGraphStore {
+    fn claim_count(&self, pot_id: &PotId) -> Result<u64, StoreError> {
+        self.with_pot_read(pot_id, |state| {
+            let claims = state.into_iter().flat_map(|state| state.claims.values());
+            Ok(claims.filter(|claim| !claim.retired).count() as u64)
+        })
+    }
+
     fn claim_summary(&self, pot_id: &PotId) -> Result<ClaimSummary, StoreError> {
         self.with_pot_read(pot_id, |state| {
             let claims = state.into_iter().flat_map(|state| state.claims.values());

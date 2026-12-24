@@ -15,12 +15,13 @@ use potpie_core::mutations::{
 };
 use potpie_core::ontology::{
     EdgeType, EndpointPattern, EntityLabel, SemanticMutationOp, SourceAuthority, TruthClass,
-    GRAPH_CONTRACT_VERSION,
+    GRAPH_CONTRACT_VERSION, ONTOLOGY_VERSION,
 };
+use potpie_core::search::word_similarity;
 use potpie_core::snapshot::{normalize_snapshot_v2, validate_snapshot_merge};
 use potpie_embed_onnx::{ConfigurableEmbedder, EmbedderMode};
-use potpie_protocol::requests::NeighborhoodRequest;
-use potpie_protocol::results::{AgentEnvelope, DataPlaneStatus};
+use potpie_protocol::requests::{NeighborhoodRequest, SearchEntitiesRequest};
+use potpie_protocol::results::{AgentEnvelope, DataPlaneStatus, GraphEntitySearchResult};
 use potpie_protocol::{
     BoundaryError, Call, ErrorCategory, JsonMap, Operation, OperationResult, Payload,
     ResponseValue, RetryPosture,
@@ -38,7 +39,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::ConfigStore;
 use crate::read::Question;
-use crate::{inbox, inspection, read, record, workbench};
+use crate::{entities, inbox, inspection, read, record, workbench};
 
 /// The least similarity of a claim that contains the query word for word.
 const QUOTED_SIMILARITY: f64 = 0.85;
@@ -416,6 +417,9 @@ where
                 inspection::neighborhood(&*self.graph, pot_id, &request)
                     .map(OperationResult::Neighborhood)
             }
+            Payload::SearchEntities(request) => self
+                .search_entities(pot_id, &request)
+                .map(OperationResult::SearchEntities),
             // The reference keeps two names for one read.
             Payload::Inspect(request) => {
                 let request = NeighborhoodRequest {
@@ -450,7 +454,6 @@ where
             Operation::CommitStatus => self.op_commit_status(pot_id, payload),
             Operation::History => self.op_history(pot_id, payload),
             Operation::Read => self.op_read(pot_id, payload),
-            Operation::SearchEntities => self.op_search_entities(pot_id, payload),
             Operation::ExportSnapshot => self.op_export_snapshot(pot_id),
             Operation::ImportSnapshot => self.op_import_snapshot(pot_id, payload),
             Operation::ResetContext => self.op_reset_context(pot_id, payload),
@@ -977,7 +980,7 @@ where
             None => Vec::new(),
         };
         let query = question.query.trim();
-        let similar = self.similar_claims(pot_id, query, &claims)?;
+        let similar = self.similar_claims(pot_id, query, &claims, MAX_SIMILAR_CLAIMS)?;
         let passages = match &self.resources {
             Some(resources) if question.reads_documents() => resources
                 .search_resources(pot_id, query, self.embedder_dyn(), question.max_items)
@@ -999,12 +1002,55 @@ where
         ))
     }
 
-    /// How close each claim is to the query, by vector ID.
+    fn search_entities(
+        &self,
+        pot_id: &PotId,
+        request: &SearchEntitiesRequest,
+    ) -> Result<GraphEntitySearchResult, BoundaryError> {
+        let search = entities::Search::new(request);
+        let mut claims = Vec::new();
+        for filter in search.claims(pot_id, now_utc_micros()) {
+            claims.extend(self.graph.find_claims(&filter).map_err(store_to_proto)?);
+        }
+        claims.retain(|claim| search.wants(claim));
+        let pool = match search.similarity_query() {
+            Some(query) if self.embedder.is_some() => {
+                let near = self.similar_claims(pot_id, query, &claims, search.pool_size())?;
+                search.pool(claims, |claim| {
+                    near.get(&claim_vector_id(claim)).copied().unwrap_or(0.0)
+                })
+            }
+            Some(query) => search.pool(claims, |claim| {
+                word_similarity(query, claim.fact.as_deref().unwrap_or_default())
+            }),
+            None => search.pool(claims, |_| 0.0),
+        };
+        let keys = search.keys(&pool);
+        let labels = self
+            .graph
+            .entity_labels(pot_id, &keys)
+            .map_err(store_to_proto)?;
+        let properties = self
+            .graph
+            .entity_properties_many(pot_id, &keys)
+            .map_err(store_to_proto)?;
+        let claims = self.graph.claim_count(pot_id).map_err(store_to_proto)?;
+        Ok(GraphEntitySearchResult {
+            match_mode: self.match_mode().to_owned(),
+            graph_contract_version: GRAPH_CONTRACT_VERSION.to_owned(),
+            ontology_version: ONTOLOGY_VERSION.to_owned(),
+            subgraph_versions: BTreeMap::from([("_global".to_owned(), claims as i64)]),
+            ..search.answer(&pool, &labels, &properties)
+        })
+    }
+
+    /// How close the `limit` nearest claims are to the query, by vector ID.
     fn similar_claims(
         &self,
         pot_id: &PotId,
         query: &str,
         claims: &[ClaimRow],
+        limit: usize,
     ) -> Result<BTreeMap<u32, f64>, BoundaryError> {
         let Some(embedder) = self.embedder.as_ref().filter(|_| !query.is_empty()) else {
             return Ok(BTreeMap::new());
@@ -1019,7 +1065,7 @@ where
         let vector = embedder.embed(query).map_err(store_to_proto)?;
         let search = || {
             self.vectors
-                .search_filtered(pot_id, &vector, &ids, claims.len().min(MAX_SIMILAR_CLAIMS))
+                .search_filtered(pot_id, &vector, &ids, claims.len().min(limit))
                 .map_err(store_to_proto)
         };
         let mut hits = search()?;
@@ -1072,89 +1118,6 @@ where
             "view": payload.get("view").and_then(serde_json::Value::as_str).unwrap_or("all"),
             "entities": slice.entities,
             "claims": slice.claims,
-        }))
-    }
-
-    fn op_search_entities(
-        &self,
-        pot_id: &PotId,
-        payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let query = payload
-            .get("query")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let entity_type = payload
-            .get("type")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
-        let predicate = payload
-            .get("predicate")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
-        let limit = payload
-            .get("limit")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(15)
-            .clamp(1, 200) as usize;
-
-        let slice = self
-            .graph
-            .slice(&ClaimQueryFilter {
-                pot_id: pot_id.as_str().to_string(),
-                predicates: predicate.into_iter().collect(),
-                include_invalidated: false,
-                include_retired: false,
-                ..Default::default()
-            })
-            .map_err(store_to_proto)?;
-
-        let mut matches = Vec::new();
-        for ent in slice.entities {
-            if let Some(ref ty) = entity_type {
-                let matched_label = ent
-                    .labels
-                    .iter()
-                    .any(|l| l.spec().name.eq_ignore_ascii_case(ty));
-                if !matched_label {
-                    continue;
-                }
-            }
-            if !query.is_empty() {
-                let mut hay = ent.key.as_str().to_ascii_lowercase();
-                for v in ent.properties.values() {
-                    if let Some(s) = v.as_str() {
-                        hay.push(' ');
-                        hay.push_str(&s.to_ascii_lowercase());
-                    }
-                }
-                if !hay.contains(&query) {
-                    continue;
-                }
-            }
-            let supporting: Vec<&ClaimRow> = slice
-                .claims
-                .iter()
-                .filter(|c| c.subject_key == ent.key.as_str() || c.object_key == ent.key.as_str())
-                .take(5)
-                .collect();
-            matches.push(serde_json::json!({
-                "key": ent.key.as_str(),
-                "labels": ent.labels,
-                "properties": ent.properties,
-                "supporting_claims": supporting,
-            }));
-            if matches.len() >= limit {
-                break;
-            }
-        }
-
-        Ok(serde_json::json!({
-            "pot_id": pot_id.as_str(),
-            "query": query,
-            "total": matches.len(),
-            "entities": matches,
         }))
     }
 

@@ -142,6 +142,18 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(around["edges"].as_array().unwrap().len(), 1);
     assert_eq!(around["edges"][0]["to_key"], "service:payments-api");
 
+    let find = ["graph", "search-entities"];
+    let by_key = ["Service:Checkout-Web", "--type", "service"];
+    let (code, found) = run_cli(home, &[&find[..], &by_key].concat());
+    assert_eq!(code, 0, "{found}");
+    assert_eq!(found["match_status"], "exact_match");
+    assert_eq!(found["entities"][0]["key"], "service:checkout-web");
+    // Longer than any key that the store can hold.
+    let long = "checkout ".repeat(100);
+    let (code, found) = run_cli(home, &[&find[..], &[&long]].concat());
+    assert_eq!(code, 0, "{found}");
+    assert_eq!(found["match_status"], "possible_matches");
+
     let (code, commits) = run_cli(home, &["graph", "commits"]);
     assert_eq!(code, 0, "{commits}");
     assert!(commits["commits"].as_array().unwrap().len() >= 2);

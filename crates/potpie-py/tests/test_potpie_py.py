@@ -163,6 +163,61 @@ def test_lmdb_engine_lifecycle_reopen_persistence_and_rollback(tmp_path: Path) -
     reopened.close()
 
 
+def test_search_entities_resolves_exact_references() -> None:
+    engine = create_engine(backend="memory", pot_id="pot-find")
+
+    def add(*keys: str) -> None:
+        operations = [
+            {
+                "op": "upsert_entity",
+                "subgraph": "recent_changes",
+                "subject": {"key": key, "type": "Activity"},
+            }
+            for key in keys
+        ]
+        operations += [
+            {
+                "op": "link_entities",
+                "subgraph": "recent_changes",
+                "subject": {"key": key, "type": "Activity"},
+                "predicate": "TOUCHED",
+                "object": {"key": "repo:github.com/acme/web", "type": "Repository"},
+                "truth": "agent_claim",
+                "description": "touches the web app",
+                "evidence": [{"source_ref": key, "authority": "agent_observation"}],
+            }
+            for key in keys
+        ]
+        written = engine.mutate({"pot_id": "pot-find", "operations": operations})
+        assert isinstance(written, Success), written
+
+    def find(query: str, **filters: object) -> tuple[str, list[str]]:
+        found = engine.search_entities(query, **filters)
+        assert isinstance(found, Success), found
+        keys = [entity["key"] for entity in found.value["entities"]]
+        return found.value["match_status"], keys
+
+    wanted = "activity:github:acme/web:pr-107"
+    add(wanted, "activity:github:acme/web:pr-1073")
+    assert find("what did PR #107 change?") == ("exact_match", [wanted])
+    assert find("PR 10") == ("no_exact_match", [])
+    assert find("ENG-107") == ("no_exact_match", [])
+    assert find("repo:GitHub.com/acme/web", limit=1) == (
+        "exact_match",
+        ["repo:github.com/acme/web"],
+    )
+    # The scope applies before the cut to 100 claims.
+    add(*(f"activity:github:acme/web:commit-{n:03}" for n in range(120)))
+    status, keys = find("web app", scope={"any": "commit-119"}, type="activity")
+    assert (status, keys) == (
+        "possible_matches",
+        ["activity:github:acme/web:commit-119"],
+    )
+
+    add("activity:github:acme/api:pr-107")
+    assert find("PR 107")[0] == "ambiguous_exact_match"
+
+
 def test_memory_engine_async_and_multithreaded_gil_release() -> None:
     with create_engine(backend="memory", pot_id="mem-pot") as engine:
         for i in range(10):

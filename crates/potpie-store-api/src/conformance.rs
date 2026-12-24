@@ -16,9 +16,10 @@ use roaring::RoaringBitmap;
 
 use crate::{
     ClaimQuery, ClaimQueryFilter, ClaimSummary, EntityKey, Fingerprint, GraphAnalytics,
-    GraphInspection, GraphJournal, GraphMutationDoor, GraphSnapshot, MutationExecutionLookup,
-    MutationId, PlanId, PlanRecord, PlanStatus, PlanStore, PotId, PreparedMutation,
-    ProvenanceContext, ReserveOutcome, Revision, StoreError, VectorIndex, WriteDisposition,
+    GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot,
+    MutationExecutionLookup, MutationId, PlanId, PlanRecord, PlanStatus, PlanStore, PotId,
+    PreparedMutation, ProvenanceContext, ReserveOutcome, Revision, StoreError, VectorIndex,
+    WriteDisposition,
 };
 
 fn sample_batch(service_name: &str, team_name: &str, anchor: UtcMicros) -> MutationBatch {
@@ -325,6 +326,7 @@ pub fn verify_snapshot_and_query_contract<
     assert_eq!(counts.entity_count, 3);
     assert_eq!(counts.active_claim_count, 2);
     let summary = store.claim_summary(&pot_a).unwrap();
+    assert_eq!(store.claim_count(&pot_a).unwrap(), summary.claims);
     let start = Some(t1);
     assert_eq!(
         summary,
@@ -350,6 +352,25 @@ pub fn verify_snapshot_and_query_contract<
         .neighborhood(&pot_a, &Walk::new("service:web", 2, "both", &[], 50, t1))
         .unwrap();
     assert_eq!(hop2.entities.len(), 3);
+
+    // A key that no store can hold finds nothing, and is no failure.
+    for key in [String::new(), "x".repeat(4096)] {
+        let filter = ClaimQueryFilter {
+            pot_id: pot_a.as_str().to_owned(),
+            subject_keys: vec![key.clone()],
+            ..Default::default()
+        };
+        assert!(store.find_claims(&filter).unwrap().is_empty());
+        let walk = Walk::new(&key, 1, "both", &[], 50, t1);
+        assert_eq!(
+            store.neighborhood(&pot_a, &walk).unwrap(),
+            GraphSlice::default()
+        );
+        let keys = [EntityKey(key)];
+        assert!(store.entity_labels(&pot_a, &keys).unwrap().is_empty());
+        let properties = store.entity_properties_many(&pot_a, &keys).unwrap();
+        assert!(properties.is_empty());
+    }
 
     // Shortest path service:web -> team:core
     let found = store

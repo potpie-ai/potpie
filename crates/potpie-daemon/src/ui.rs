@@ -25,7 +25,7 @@ use potpie_core::identity::entity_key_prefix;
 use potpie_core::inspection::{Overview, Walk};
 use potpie_core::journal::RestoreMode;
 use potpie_core::ontology::EntityLabel;
-use potpie_protocol::requests::{CatalogRequest, DataPlaneStatusRequest};
+use potpie_protocol::requests::{CatalogRequest, DataPlaneStatusRequest, SearchEntitiesRequest};
 use potpie_protocol::{BoundaryError, Operation, OperationResult, Payload};
 use potpie_runtime::config::{LocalPotCatalog, LocalStateError};
 use potpie_runtime::endpoint::{constant_time_eq, OperationEndpoint};
@@ -598,7 +598,13 @@ struct UiSearchQuery {
     #[serde(rename = "type")]
     entity_type: Option<String>,
     predicate: Option<String>,
-    limit: Option<u64>,
+    subgraph: Option<String>,
+    /// `key:value[,key:value]`. The page ignores an entry it cannot read.
+    scope: Option<String>,
+    truth: Option<String>,
+    environment: Option<String>,
+    external_id: Option<String>,
+    limit: Option<i64>,
     pot: Option<String>,
 }
 
@@ -622,18 +628,27 @@ where
         Ok(id) => id,
         Err(r) => return r,
     };
-    let payload = serde_json::json!({
-        "query": q.q,
-        "type": q.entity_type,
-        "predicate": q.predicate,
-        "limit": q.limit.unwrap_or(15),
+    let entries = q.scope.iter().flat_map(|scope| scope.split(','));
+    let scope = entries.filter_map(|entry| {
+        let (key, value) = entry.split_once(':')?;
+        let (key, value) = (key.trim(), value.trim());
+        (!key.is_empty() && !value.is_empty()).then(|| (key.to_owned(), value.into()))
     });
-    match state
-        .endpoint
-        .runtime()
-        .dispatch(&pot_id, Operation::SearchEntities, &payload, "ui")
-    {
-        Ok(val) => Json(val).into_response(),
+    let request = Payload::SearchEntities(SearchEntitiesRequest {
+        query: q.q,
+        r#type: q.entity_type,
+        predicate: q.predicate,
+        subgraph: q.subgraph,
+        scope: scope.collect(),
+        truth: q.truth,
+        environment: q.environment,
+        external_id: q.external_id,
+        limit: q.limit.unwrap_or(15).clamp(1, 100),
+        supporting_claims: 5,
+        ..Default::default()
+    });
+    match state.endpoint.runtime().execute(&pot_id, request, "ui") {
+        Ok(found) => Json(found).into_response(),
         Err(e) => proto_to_ui_error(e),
     }
 }

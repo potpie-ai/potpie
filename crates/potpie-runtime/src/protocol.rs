@@ -37,7 +37,8 @@ pub const TYPED: OperationSet = OperationSet::EMPTY
     .with(Operation::Neighborhood)
     .with(Operation::Record)
     .with(Operation::Resolve)
-    .with(Operation::Search);
+    .with(Operation::Search)
+    .with(Operation::SearchEntities);
 
 /// The engine operations that `EngineRuntime::call` answers.
 pub fn implemented() -> impl Iterator<Item = Operation> {

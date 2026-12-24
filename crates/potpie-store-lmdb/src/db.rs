@@ -427,12 +427,27 @@ pub fn map_heed_err(err: heed::Error) -> StoreError {
     StoreError::Internal(format!("LMDB error: {err}"))
 }
 
+/// LMDB refuses an empty key and a longer one, so none is stored.
+const MAX_KEY_BYTES: usize = 511;
+
+/// The value under `key`, which a caller may have made up.
+pub fn lookup<'txn>(
+    db: &Database<Str, Bytes>,
+    txn: &'txn RoTxn<'_>,
+    key: &str,
+) -> Result<Option<&'txn [u8]>, StoreError> {
+    if key.is_empty() || key.len() > MAX_KEY_BYTES {
+        return Ok(None);
+    }
+    db.get(txn, key).map_err(map_heed_err)
+}
+
 pub fn read_bitmap(
     db: &Database<Str, Bytes>,
     txn: &RoTxn<'_>,
     key: &str,
 ) -> Result<RoaringBitmap, StoreError> {
-    match db.get(txn, key).map_err(map_heed_err)? {
+    match lookup(db, txn, key)? {
         Some(bytes) => RoaringBitmap::deserialize_from(bytes)
             .map_err(|e| StoreError::Internal(format!("corrupt roaring bitmap {key:?}: {e}"))),
         None => Ok(RoaringBitmap::new()),

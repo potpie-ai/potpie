@@ -323,14 +323,43 @@ enum GraphCmd {
         #[arg(long)]
         limit: Option<u64>,
     },
+    /// Find the key of an entity before a write.
     SearchEntities {
         query: String,
+        /// An entity type, such as `Service`.
         #[arg(long = "type")]
         entity_type: Option<String>,
         #[arg(long)]
         predicate: Option<String>,
-        #[arg(long, default_value_t = 15)]
-        limit: u64,
+        #[arg(long)]
+        subgraph: Option<String>,
+        /// `key:value[,key:value]`, such as `repo:acme/web`.
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        truth: Option<String>,
+        #[arg(long)]
+        source_system: Option<String>,
+        #[arg(long)]
+        source_family: Option<String>,
+        /// Only claims that start at or after this ISO time.
+        #[arg(long)]
+        since: Option<String>,
+        /// Only claims that start at or before this ISO time.
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(long)]
+        environment: Option<String>,
+        #[arg(long)]
+        external_id: Option<String>,
+        /// Only claims with this exact source ref. May be repeated.
+        #[arg(long = "source-ref")]
+        source_refs: Vec<String>,
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(i64).range(1..))]
+        limit: i64,
+        /// How many claims to return with each entity.
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(i64).range(0..))]
+        supporting_claims: i64,
     },
     /// The entities and claims around one entity.
     Neighborhood {
@@ -722,7 +751,18 @@ async fn run_graph(
             query,
             entity_type,
             predicate,
+            subgraph,
+            scope,
+            truth,
+            source_system,
+            source_family,
+            since,
+            until,
+            environment,
+            external_id,
+            source_refs,
             limit,
+            supporting_claims,
         } => {
             client
                 .call(
@@ -732,7 +772,18 @@ async fn run_graph(
                         "query": query,
                         "type": entity_type,
                         "predicate": predicate,
+                        "subgraph": subgraph,
+                        "scope": parse_scope(scope.as_deref())?,
+                        "truth": truth,
+                        "source_system": source_system,
+                        "source_family": source_family,
+                        "since": since,
+                        "until": until,
+                        "environment": environment,
+                        "external_id": external_id,
+                        "source_refs": source_refs,
                         "limit": limit,
+                        "supporting_claims": supporting_claims,
                     }),
                 )
                 .await

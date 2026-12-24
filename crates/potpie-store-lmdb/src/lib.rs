@@ -45,8 +45,8 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
 use crate::db::{
-    bitmap_insert, bitmap_remove, map_heed_err, read_bitmap, write_bitmap, BitmapBucket, PotDb,
-    PotPool, TxnErr,
+    bitmap_insert, bitmap_remove, lookup, map_heed_err, read_bitmap, write_bitmap, BitmapBucket,
+    PotDb, PotPool, TxnErr,
 };
 pub use crate::resources::SqliteResourceStore;
 pub use crate::vector::Sq8VectorIndex;
@@ -529,11 +529,7 @@ impl GraphMutationDoor for LmdbStore {
     ) -> Result<MutationExecutionLookup, StoreError> {
         let db = self.pool.get_or_open(pot_id)?;
         db.read_txn(|rtxn| {
-            let Some(bytes) = db
-                .receipts
-                .get(rtxn, mutation_id.as_str())
-                .map_err(map_heed_err)?
-            else {
+            let Some(bytes) = lookup(&db.receipts, rtxn, mutation_id.as_str())? else {
                 return Ok(MutationExecutionLookup::NotFound);
             };
             let receipt: MutationReceipt = serde_json::from_slice(bytes)
@@ -970,7 +966,7 @@ impl ClaimQuery for LmdbStore {
         db.read_txn(|rtxn| {
             let mut out = BTreeMap::new();
             for key in keys {
-                if let Some(bytes) = db.entities.get(rtxn, key.as_str()).map_err(map_heed_err)? {
+                if let Some(bytes) = lookup(&db.entities, rtxn, key.as_str())? {
                     let ent: GraphEntity = serde_json::from_slice(bytes)
                         .map_err(|e| StoreError::Internal(e.to_string()))?;
                     out.insert(key.clone(), ent.labels);
@@ -989,7 +985,7 @@ impl ClaimQuery for LmdbStore {
         db.read_txn(|rtxn| {
             let mut out = BTreeMap::new();
             for key in keys {
-                if let Some(bytes) = db.entities.get(rtxn, key.as_str()).map_err(map_heed_err)? {
+                if let Some(bytes) = lookup(&db.entities, rtxn, key.as_str())? {
                     let ent: GraphEntity = serde_json::from_slice(bytes)
                         .map_err(|e| StoreError::Internal(e.to_string()))?;
                     out.insert(key.clone(), ent.properties);
@@ -1009,7 +1005,7 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreError>
 }
 
 fn read_entity(db: &PotDb, rtxn: &RoTxn<'_>, key: &str) -> Result<Option<GraphEntity>, StoreError> {
-    let bytes = db.entities.get(rtxn, key).map_err(map_heed_err)?;
+    let bytes = lookup(&db.entities, rtxn, key)?;
     bytes.map(decode).transpose()
 }
 
@@ -1122,16 +1118,10 @@ impl GraphInspection for LmdbStore {
     ) -> Result<Option<GraphSlice>, StoreError> {
         let db = self.pool.get_or_open(pot_id)?;
         db.read_txn(|rtxn| {
-            let Some(from_bytes) = db.entities.get(rtxn, from.as_str()).map_err(map_heed_err)?
-            else {
+            let Some(from_bytes) = lookup(&db.entities, rtxn, from.as_str())? else {
                 return Ok(None);
             };
-            if db
-                .entities
-                .get(rtxn, to.as_str())
-                .map_err(map_heed_err)?
-                .is_none()
-            {
+            if lookup(&db.entities, rtxn, to.as_str())?.is_none() {
                 return Ok(None);
             }
             if from == to {
@@ -1230,6 +1220,15 @@ impl GraphInspection for LmdbStore {
 // ---------------------------------------------------------------------------
 
 impl GraphAnalytics for LmdbStore {
+    fn claim_count(&self, pot_id: &PotId) -> Result<u64, StoreError> {
+        let db = self.pool.get_or_open(pot_id)?;
+        db.read_txn(|rtxn| {
+            let all = read_bitmap(&db.meta, rtxn, "all_ordinals")?;
+            let retired = read_bitmap(&db.idx_minority, rtxn, "_retired")?;
+            Ok(all.len() - all.intersection_len(&retired))
+        })
+    }
+
     fn claim_summary(&self, pot_id: &PotId) -> Result<ClaimSummary, StoreError> {
         let db = self.pool.get_or_open(pot_id)?;
         db.read_txn(|rtxn| {
@@ -1830,14 +1829,12 @@ impl GraphJournal for LmdbStore {
 impl PlanStore for LmdbStore {
     fn get(&self, pot_id: &PotId, plan_id: &PlanId) -> Result<Option<PlanRecord>, StoreError> {
         let db = self.pool.get_or_open(pot_id)?;
-        db.read_txn(
-            |rtxn| match db.plans.get(rtxn, plan_id.as_str()).map_err(map_heed_err)? {
-                Some(bytes) => serde_json::from_slice(bytes)
-                    .map(Some)
-                    .map_err(|e| StoreError::Internal(format!("corrupt plan: {e}"))),
-                None => Ok(None),
-            },
-        )
+        db.read_txn(|rtxn| match lookup(&db.plans, rtxn, plan_id.as_str())? {
+            Some(bytes) => serde_json::from_slice(bytes)
+                .map(Some)
+                .map_err(|e| StoreError::Internal(format!("corrupt plan: {e}"))),
+            None => Ok(None),
+        })
     }
 
     fn list(&self, pot_id: &PotId) -> Result<Vec<PlanRecord>, StoreError> {
@@ -1981,20 +1978,12 @@ impl PlanStore for LmdbStore {
 // InboxStore (co-located per-pot LMDB named database `inbox`)
 // ---------------------------------------------------------------------------
 
-/// LMDB refuses a longer key, so no item can have one.
-const MAX_KEY_BYTES: usize = 511;
-
 fn read_inbox_item(
     db: &PotDb,
     txn: &RoTxn<'_>,
     item_id: &str,
 ) -> Result<Option<InboxItem>, StoreError> {
-    if item_id.is_empty() || item_id.len() > MAX_KEY_BYTES {
-        return Ok(None);
-    }
-    db.inbox
-        .get(txn, item_id)
-        .map_err(map_heed_err)?
+    lookup(&db.inbox, txn, item_id)?
         .map(decode_inbox_item)
         .transpose()
 }
@@ -2500,6 +2489,7 @@ mod tests {
                 }
                 prop_assert_eq!(mem.counts(&pot).unwrap(), lmdb.counts(&pot).unwrap());
                 prop_assert_eq!(mem.claim_summary(&pot).unwrap(), lmdb.claim_summary(&pot).unwrap());
+                prop_assert_eq!(mem.claim_count(&pot).unwrap(), lmdb.claim_count(&pot).unwrap());
             }
         }
     }

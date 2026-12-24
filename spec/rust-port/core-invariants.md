@@ -130,3 +130,21 @@ Kani proves INS-2 for every depth and limit. The store conformance suite checks 
 - **WB-2 (Helpful Refusal):** An unknown subgraph or view is refused with the known names. If the caller gave the name of a context family, or a view of another subgraph, the refusal names the right view and a command that works. A known subgraph is never read as a family.
 
 A Python test compares the file with the reference, and Rust tests compare it with the Rust tables. The file is data, so it needs no proof.
+
+## 12. Finding Entities (`potpie_core::search`)
+
+`search_entities` resolves what a caller calls an entity to its key, before a write. `application/search_identity.py` and `DefaultGraphService.search_entities` are the reference.
+
+- **FND-1 (Exact Reference):** A query that names a pull request or an issue anywhere, or that is a ticket key and nothing else, is an exact lookup. It returns only entities with that identity. An identity in an entity's key decides alone. Otherwise its properties and the source refs of its claims decide. The text of a claim never does.
+- **FND-2 (Whole Numbers):** An exact lookup compares whole numbers and whole ticket keys, so `PR 107` never finds `PR 1073`.
+- **FND-3 (Exact Key):** A query that is the key of an entity puts that entity first with score 1, even if no claim names it.
+- **FND-4 (Bounded Pool):** Any other query considers the best `max(10 * limit, 100)` claims that pass every filter, without overflow for any `limit`. Claims order by similarity, or by newest start without a query. Equal claims order by claim key, predicate, subject, object and record ID.
+- **FND-5 (Honest Status):** `match_status` is `exact_match`, `no_exact_match` or `ambiguous_exact_match` for an exact lookup, and it is ambiguous if the matches name more than one repository. For any other query it is `exact_match` for FND-3, and otherwise `possible_matches` or `no_matches`.
+
+Kani proves the pool of FND-4 for every limit. Tests with near-miss numbers and keys check the matcher, and random comparison with the reference covers whole answers.
+
+Three differences from the reference are deliberate:
+
+- The reference cuts the pool before it applies the scope and the source family, so claims outside the scope can hide a match. Rust applies every filter first.
+- The reference compares repository names with their case, and calls `Acme/web` and `acme/web` two repositories. Rust folds the case, as pot selection does (SEL-6).
+- The reference reads a negative `limit` as a Python slice that drops the last entities. Rust reads it as 0.

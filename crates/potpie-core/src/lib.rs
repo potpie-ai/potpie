@@ -18,5 +18,6 @@ pub mod ontology;
 pub mod ranking;
 pub mod record;
 pub mod repository;
+pub mod search;
 pub mod snapshot;
 pub mod workbench;
