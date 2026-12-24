@@ -14,6 +14,7 @@ use potpie_core::claims::{
     apply_claim_to_rows, close_claim_at, default_singleton_predicates,
     validate_incarnation_history, ClaimInterval, ClaimRow, UtcMicros,
 };
+use potpie_core::inspection::{Overview, Walk, MAX_NODES};
 use potpie_core::journal::{
     AccessLevel, CommitReceipt, JournalLimits, JournalRecord, JournalRecordKind, JournalState,
     RecordChange, ResourceGuard, RestoreMode, RestorePlan, RestoreRecord,
@@ -817,65 +818,51 @@ fn matches_filter(claim: &ClaimRow, filter: &ClaimQueryFilter) -> bool {
 }
 
 impl GraphInspection for MemoryGraphStore {
-    fn neighborhood(
-        &self,
-        pot_id: &PotId,
-        entity_key: &EntityKey,
-        depth: u8,
-        limit: Option<usize>,
-    ) -> Result<GraphSlice, StoreError> {
+    fn neighborhood(&self, pot_id: &PotId, walk: &Walk) -> Result<GraphSlice, StoreError> {
+        self.with_pot_read(pot_id, |state| {
+            let Some(st) = state.filter(|st| st.entities.contains_key(&walk.root)) else {
+                return Ok(GraphSlice::default());
+            };
+            let mut returned = BTreeSet::new();
+            let (keys, drawn) = walk.run(|frontier| {
+                let touching = st.claims.values().filter(|claim| {
+                    (walk.outward && frontier.contains(&claim.subject_key)
+                        || walk.inward && frontier.contains(&claim.object_key))
+                        && returned.insert(claim.record_id.as_str())
+                });
+                Ok::<_, StoreError>(touching.cloned().collect())
+            })?;
+            let entities = keys.iter().filter_map(|key| st.entities.get(key).cloned());
+            Ok(GraphSlice::new(entities.collect(), drawn))
+        })
+    }
+
+    fn overview(&self, pot_id: &PotId, view: &Overview) -> Result<GraphSlice, StoreError> {
         self.with_pot_read(pot_id, |state| {
             let Some(st) = state else {
                 return Ok(GraphSlice::default());
             };
-            if !st.entities.contains_key(entity_key.as_str()) {
-                return Ok(GraphSlice::default());
+            let (last, first): (Vec<_>, Vec<_>) = st
+                .entities
+                .keys()
+                .partition(|key| Overview::comes_last(key));
+            let mut keys: Vec<&str> = first.into_iter().chain(last).map(String::as_str).collect();
+            let cut = keys.len() > MAX_NODES;
+            keys.truncate(MAX_NODES);
+            let mut by_subject: BTreeMap<&str, Vec<&ClaimRow>> = BTreeMap::new();
+            for claim in st.claims.values() {
+                by_subject
+                    .entry(&claim.subject_key)
+                    .or_default()
+                    .push(claim);
             }
-
-            let max_depth = depth.min(4);
-            let mut visited: BTreeSet<String> = BTreeSet::new();
-            let mut frontier: VecDeque<(String, u8)> = VecDeque::new();
-            visited.insert(entity_key.0.clone());
-            frontier.push_back((entity_key.0.clone(), 0));
-
-            let mut claim_ids: BTreeSet<String> = BTreeSet::new();
-            while let Some((curr, d)) = frontier.pop_front() {
-                if d >= max_depth {
-                    continue;
-                }
-                for claim in st.claims.values() {
-                    if claim.retired || claim.interval.end().is_some() {
-                        continue;
-                    }
-                    let neighbor = if claim.subject_key == curr {
-                        Some(&claim.object_key)
-                    } else if claim.object_key == curr {
-                        Some(&claim.subject_key)
-                    } else {
-                        None
-                    };
-                    if let Some(next_key) = neighbor {
-                        claim_ids.insert(claim.record_id.clone());
-                        if visited.insert(next_key.clone()) {
-                            frontier.push_back((next_key.clone(), d + 1));
-                        }
-                    }
-                }
-            }
-
-            let mut entities: Vec<GraphEntity> = visited
-                .iter()
-                .filter_map(|k| st.entities.get(k).cloned())
-                .collect();
-            let mut claims: Vec<ClaimRow> = claim_ids
-                .iter()
-                .filter_map(|id| st.claims.get(id).cloned())
-                .collect();
-            if let Some(lim) = limit {
-                entities.truncate(lim);
-                claims.truncate(lim);
-            }
-            Ok(GraphSlice { entities, claims })
+            let mut drawn = view.run(&keys, |key| {
+                let claims = by_subject.get(key).into_iter().flatten();
+                Ok::<_, StoreError>(claims.map(|&claim| claim.clone()).collect())
+            })?;
+            drawn.truncated |= cut;
+            let entities = keys.iter().map(|&key| st.entities[key].clone());
+            Ok(GraphSlice::new(entities.collect(), drawn))
         })
     }
 
@@ -895,7 +882,11 @@ impl GraphInspection for MemoryGraphStore {
                 .into_iter()
                 .filter_map(|k| st.entities.get(k).cloned())
                 .collect();
-            Ok(GraphSlice { entities, claims })
+            Ok(GraphSlice {
+                entities,
+                claims,
+                truncated: false,
+            })
         })
     }
 
@@ -917,6 +908,7 @@ impl GraphInspection for MemoryGraphStore {
                 return Ok(Some(GraphSlice {
                     entities: vec![st.entities[from.as_str()].clone()],
                     claims: vec![],
+                    truncated: false,
                 }));
             }
 
@@ -983,6 +975,7 @@ impl GraphInspection for MemoryGraphStore {
             Ok(Some(GraphSlice {
                 entities: path_entities,
                 claims: path_claims,
+                truncated: false,
             }))
         })
     }
@@ -2282,6 +2275,11 @@ mod tests {
     fn memory_vector_index_passes_conformance() {
         let idx = MemoryVectorIndex::new();
         conformance::verify_vector_index_contract(&idx);
+    }
+
+    #[test]
+    fn memory_inspection_passes_conformance() {
+        conformance::verify_inspection_contract(&MemoryGraphStore::new());
     }
 
     #[test]

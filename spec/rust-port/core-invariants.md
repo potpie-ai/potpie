@@ -109,3 +109,15 @@ Two differences are deliberate:
 - **INC-3 (One Budget):** All families together return at most `max_items` items. They compete by score times the weight of the family, and equal scores order by family and key. The answer counts what each family left out.
 
 Kani proves the coverage of INC-2 for every count. `tests/contracts/include_families.json` holds the reference's families, defaults and weights. A Python test keeps it true, and a Rust test reads the same file.
+
+## 10. Drawing the Graph (`potpie_core::inspection`)
+
+`neighborhood` and `inspect` walk out from one entity. `graph_slice` draws the whole pot. `adapters/outbound/graph/backends/in_memory_backend.py` is the reference for the walk, and `falkordb_inspection.py` is the reference for the whole pot.
+
+- **INS-1 (Current Claims):** A walk follows a claim only if it is neither retired nor invalidated and applies now. The whole pot shows the same claims, or every claim that is not retired when the request includes invalidated ones.
+- **INS-2 (Bounds):** An answer holds at most 2,000 entities and 4,000 claims, and a walk takes 1 to 4 hops, for every number that a request can hold.
+- **INS-3 (No Dangling Claim):** A claim is in the answer only with both its ends.
+- **INS-4 (Honest Cut):** `truncated` is true exactly when a bound or the limit left out something that the request asked for. A walk that the 4-hop bound stopped is truncated only if one more hop would add a claim.
+- **INS-5 (Stable Cut):** Claims order by subject, object, predicate, claim key and record ID, so the same cut keeps the same claims on every store. A walk applies the order within each hop. The whole pot puts the sections of documents after everything else.
+
+Kani proves INS-2 for every depth and limit. The store conformance suite checks the other rules on each store, and random comparison with the reference covers both drawings. FalkorDB reads the outgoing claims of a hop before the incoming ones, so a limited walk in both directions can keep other claims there than the in-memory reference and the Rust stores do.

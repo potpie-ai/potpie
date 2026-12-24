@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use potpie_core::claims::UtcMicros;
+use potpie_core::inspection::{Overview, Walk};
 use potpie_core::journal::{ResourceGuard, RestoreMode};
 use potpie_core::mutations::{EdgeUpsert, EntityUpsert, MutationBatch};
 use potpie_core::ontology::EntityLabel;
@@ -342,11 +343,11 @@ pub fn verify_snapshot_and_query_contract<
 
     // Neighborhood depth 1 vs depth 2
     let hop1 = store
-        .neighborhood(&pot_a, &EntityKey::from("service:web"), 1, None)
+        .neighborhood(&pot_a, &Walk::new("service:web", 1, "both", &[], 50, t1))
         .unwrap();
     assert_eq!(hop1.entities.len(), 2);
     let hop2 = store
-        .neighborhood(&pot_a, &EntityKey::from("service:web"), 2, None)
+        .neighborhood(&pot_a, &Walk::new("service:web", 2, "both", &[], 50, t1))
         .unwrap();
     assert_eq!(hop2.entities.len(), 3);
 
@@ -374,6 +375,127 @@ pub fn verify_snapshot_and_query_contract<
     assert_eq!(imported.disposition, WriteDisposition::Applied);
     assert_eq!(store.counts(&pot_b).unwrap().entity_count, 3);
     assert_eq!(store.counts(&pot_b).unwrap().active_claim_count, 2);
+}
+
+/// Verify `INS-1`, `INS-3`, `INS-4` and `INS-5`: what a drawing of the graph
+/// shows, and what a cut keeps.
+pub fn verify_inspection_contract<S: GraphMutationDoor + GraphInspection>(store: &S) {
+    let pot = PotId::from("pot-inspection");
+    let (start, now) = (UtcMicros::from_secs(1_000), UtcMicros::from_secs(2_000));
+    let mut batch = MutationBatch::default();
+    let service = |name: &str| format!("service:{name}");
+    for name in ["a", "b", "c", "d", "e", "f", "past", "planned", "alone"] {
+        batch.entity_upserts.push(EntityUpsert {
+            entity_key: service(name),
+            labels: vec![EntityLabel::Service],
+            properties: BTreeMap::new(),
+        });
+    }
+    for (key, label) in [
+        ("docsection:guide", EntityLabel::DocumentSection),
+        ("team:core", EntityLabel::Team),
+    ] {
+        batch.entity_upserts.push(EntityUpsert {
+            entity_key: key.to_owned(),
+            labels: vec![label],
+            properties: BTreeMap::new(),
+        });
+    }
+    let mut claim = |predicate: &str, from: String, to: String, valid_at, valid_until| {
+        let time = |at: Option<UtcMicros>| serde_json::json!(at.map(UtcMicros::to_iso8601));
+        batch.edge_upserts.push(EdgeUpsert {
+            edge_type: predicate.to_owned(),
+            properties: BTreeMap::from([
+                (
+                    "claim_key".to_owned(),
+                    serde_json::json!(format!("{from}|{to}")),
+                ),
+                ("valid_at".to_owned(), time(Some(valid_at))),
+                ("valid_until".to_owned(), time(valid_until)),
+            ]),
+            from_entity_key: from,
+            to_entity_key: to,
+        });
+    };
+    // Written out of order, so that a store cannot answer in the order it saved.
+    for (from, to) in [("e", "f"), ("d", "e"), ("c", "d"), ("b", "c"), ("a", "b")] {
+        claim("DEPENDS_ON", service(from), service(to), start, None);
+    }
+    claim("OWNED_BY", service("a"), "team:core".into(), start, None);
+    let guide = || "docsection:guide".to_owned();
+    claim("DOCUMENTS", guide(), service("f"), start, None);
+    claim(
+        "DEPENDS_ON",
+        service("b"),
+        service("past"),
+        start,
+        Some(now),
+    );
+    let later = UtcMicros::from_secs(3_000);
+    claim("DEPENDS_ON", service("b"), service("planned"), later, None);
+    let prepared = PreparedMutation::from_batch(None, batch);
+    store
+        .compare_and_apply(&pot, Revision(0), &prepared, None)
+        .unwrap();
+
+    let shown = |slice: crate::GraphSlice| {
+        let short = |key: &str| key.rsplit(':').next().unwrap().to_owned();
+        let nodes: Vec<_> = slice.entities.iter().map(|one| short(&one.key.0)).collect();
+        let edges = slice.claims.iter();
+        let edges: Vec<_> = edges
+            .map(|one| format!("{}>{}", short(&one.subject_key), short(&one.object_key)))
+            .collect();
+        (nodes.join(" "), edges.join(" "), slice.truncated)
+    };
+    let walk = |root: &str, depth, direction: &str, predicates: &[&str], limit| {
+        let predicates: Vec<_> = predicates.iter().map(|&one| one.to_owned()).collect();
+        let walk = Walk::new(&service(root), depth, direction, &predicates, limit, now);
+        let (nodes, edges, truncated) = shown(store.neighborhood(&pot, &walk).unwrap());
+        format!("{nodes} | {edges} | {truncated}")
+    };
+    // `past` ended at this very moment, and `planned` has not begun.
+    assert_eq!(walk("b", 1, "both", &[], 50), "a b c | a>b b>c | false");
+    assert_eq!(walk("b", 1, "out", &[], 50), "b c | b>c | false");
+    assert_eq!(walk("b", 1, "in", &[], 50), "a b | a>b | false");
+    assert_eq!(walk("b", 1, "sideways", &[], 50), "b |  | false");
+    assert_eq!(
+        walk("a", 2, "both", &["owned_by"], 50),
+        "a core | a>core | false"
+    );
+    assert_eq!(walk("b", 1, "both", &[], 2), "a b c | a>b b>c | false");
+    assert_eq!(walk("b", 1, "both", &[], 1), "a b | a>b | true");
+    assert_eq!(walk("b", 1, "both", &[], 0), "b |  | true");
+    assert_eq!(walk("b", 1, "both", &[], -1), "b |  | true");
+    // Each hop has its own order: `a>core` comes a hop after `b>c`.
+    assert_eq!(
+        walk("b", 2, "both", &[], 50),
+        "a b c d core | a>b b>c a>core c>d | false"
+    );
+    // Four hops from `a` leave out `e>f`. From `b` they leave out nothing.
+    let four = "a b c d e | a>b b>c c>d d>e";
+    let calls = ["DEPENDS_ON"];
+    assert_eq!(walk("a", 4, "out", &calls, 50), format!("{four} | false"));
+    assert_eq!(walk("a", 5, "out", &calls, 50), format!("{four} | true"));
+    let rest = "b c d e f | b>c c>d d>e e>f | false";
+    assert_eq!(walk("b", 5, "out", &calls, 50), rest);
+    assert_eq!(walk("nobody", 1, "both", &[], 50), " |  | false");
+
+    let whole = |ended, limit| {
+        let view = Overview::new(ended, limit, now);
+        let (nodes, edges, truncated) = shown(store.overview(&pot, &view).unwrap());
+        assert_eq!(nodes, "a alone b c d e f past planned core guide");
+        format!("{edges} | {truncated}")
+    };
+    let current = "a>b a>core b>c c>d d>e e>f guide>f | false";
+    assert_eq!(whole(false, None), current);
+    assert_eq!(whole(false, Some(-1)), current);
+    assert_eq!(whole(false, Some(7)), current);
+    assert_eq!(whole(false, Some(6)), "a>b a>core b>c c>d d>e e>f | true");
+    assert_eq!(whole(false, Some(2)), "a>b a>core | true");
+    assert_eq!(
+        whole(true, None),
+        "a>b a>core b>c b>past b>planned c>d d>e e>f guide>f | false"
+    );
 }
 
 /// Verify `JournalRestore.tla`: commit history, preview, stale-HEAD refusal, and revert.

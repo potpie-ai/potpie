@@ -18,6 +18,7 @@ pub mod config;
 pub mod coordinator;
 pub mod endpoint;
 mod inbox;
+mod inspection;
 pub mod protocol;
 mod read;
 mod record;

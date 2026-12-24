@@ -170,9 +170,32 @@ class ContextEngine:
         return self.call("describe", {"key": key})
 
     def neighborhood(
-        self, key: str, *, depth: int = 1, limit: int | None = None
+        self,
+        entity_key: str,
+        *,
+        depth: int = 2,
+        direction: str = "both",
+        predicates: Sequence[str] = (),
+        limit: int = 50,
     ) -> Outcome[dict[str, Any]]:
-        return self.call("neighborhood", {"key": key, "depth": depth, "limit": limit})
+        return self.call(
+            "neighborhood",
+            {
+                "entity_key": entity_key,
+                "depth": depth,
+                "direction": direction,
+                "predicates": list(predicates),
+                "limit": limit,
+            },
+        )
+
+    def graph_slice(
+        self, *, include_invalidated: bool = False, limit: int | None = None
+    ) -> Outcome[dict[str, Any]]:
+        return self.call(
+            "graph_slice",
+            {"include_invalidated": include_invalidated, "limit": limit},
+        )
 
     def mutate(self, payload: Mapping[str, Any]) -> Outcome[dict[str, Any]]:
         return self.call("mutate", payload)

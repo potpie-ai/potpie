@@ -133,6 +133,15 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(comm["revision"], 2);
     let commit_id = comm["commit_id"].as_str().unwrap().to_string();
 
+    let walk = ["graph", "neighborhood", "service:checkout-web"];
+    let (code, around) = run_cli(
+        home,
+        &[&walk[..], &["--direction", "out", "--depth", "1"]].concat(),
+    );
+    assert_eq!(code, 0, "{around}");
+    assert_eq!(around["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(around["edges"][0]["to_key"], "service:payments-api");
+
     let (code, commits) = run_cli(home, &["graph", "commits"]);
     assert_eq!(code, 0, "{commits}");
     assert!(commits["commits"].as_array().unwrap().len() >= 2);

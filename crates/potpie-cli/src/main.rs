@@ -323,12 +323,19 @@ enum GraphCmd {
         #[arg(long, default_value_t = 15)]
         limit: u64,
     },
+    /// The entities and claims around one entity.
     Neighborhood {
         key: String,
-        #[arg(long, default_value_t = 1)]
-        depth: u8,
-        #[arg(long)]
-        limit: Option<u64>,
+        #[arg(long, default_value_t = 2)]
+        depth: i64,
+        /// Which way to follow claims: `out`, `in` or `both`.
+        #[arg(long, default_value = "both", value_parser = ["out", "in", "both"])]
+        direction: String,
+        /// Follow only claims with this predicate. May be repeated.
+        #[arg(long = "predicate")]
+        predicates: Vec<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
     },
     Propose {
         #[arg(long)]
@@ -709,12 +716,24 @@ async fn run_graph(
                 )
                 .await
         }
-        GraphCmd::Neighborhood { key, depth, limit } => {
+        GraphCmd::Neighborhood {
+            key,
+            depth,
+            direction,
+            predicates,
+            limit,
+        } => {
             client
                 .call(
                     Operation::Neighborhood,
                     pot_ref,
-                    serde_json::json!({ "key": key, "depth": depth, "limit": limit }),
+                    serde_json::json!({
+                        "entity_key": key,
+                        "depth": depth,
+                        "direction": direction,
+                        "predicates": predicates,
+                        "limit": limit,
+                    }),
                 )
                 .await
         }

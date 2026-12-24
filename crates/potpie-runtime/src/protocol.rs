@@ -12,7 +12,6 @@ use sha2::{Digest, Sha256};
 use crate::coordinator::{ConflictKey, LockMode};
 
 const NOT_IMPLEMENTED: OperationSet = OperationSet::EMPTY
-    .with(Operation::Inspect)
     .with(Operation::Repair)
     .with(Operation::VerifyCommit)
     .with(Operation::RebuildCommits)
@@ -24,6 +23,7 @@ const NOT_IMPLEMENTED: OperationSet = OperationSet::EMPTY
 /// The operations that use their typed payload and result.
 pub const TYPED: OperationSet = OperationSet::EMPTY
     .with(Operation::DataPlaneStatus)
+    .with(Operation::GraphSlice)
     .with(Operation::InboxAdd)
     .with(Operation::InboxClaim)
     .with(Operation::InboxClose)
@@ -31,6 +31,8 @@ pub const TYPED: OperationSet = OperationSet::EMPTY
     .with(Operation::InboxMarkApplied)
     .with(Operation::InboxMarkRejected)
     .with(Operation::InboxShow)
+    .with(Operation::Inspect)
+    .with(Operation::Neighborhood)
     .with(Operation::Record)
     .with(Operation::Resolve)
     .with(Operation::Search);

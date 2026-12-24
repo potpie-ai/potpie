@@ -22,15 +22,17 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use potpie_core::identity::entity_key_prefix;
+use potpie_core::inspection::{Overview, Walk};
 use potpie_core::journal::RestoreMode;
 use potpie_core::ontology::EntityLabel;
 use potpie_protocol::requests::DataPlaneStatusRequest;
 use potpie_protocol::{BoundaryError, Operation, OperationResult, Payload};
 use potpie_runtime::config::{LocalPotCatalog, LocalStateError};
 use potpie_runtime::endpoint::{constant_time_eq, OperationEndpoint};
+use potpie_runtime::service::now_utc_micros;
 use potpie_store_api::{
-    ClaimQuery, ClaimQueryFilter, Embedder, GraphAnalytics, GraphInspection, GraphJournal,
-    GraphMutationDoor, GraphSnapshot, PlanStore, PotId, VectorIndex,
+    ClaimQuery, Embedder, GraphAnalytics, GraphInspection, GraphJournal, GraphMutationDoor,
+    GraphSnapshot, PlanStore, PotId, VectorIndex,
 };
 use serde::Deserialize;
 
@@ -666,12 +668,10 @@ where
         Ok(id) => id,
         Err(r) => return r,
     };
-    let slice = match state.endpoint.runtime().graph().slice(&ClaimQueryFilter {
-        pot_id: pot_id.0.clone(),
-        include_invalidated: q.include_invalid.unwrap_or(false),
-        include_retired: false,
-        ..Default::default()
-    }) {
+    let slice = match state.endpoint.runtime().graph().overview(
+        &pot_id,
+        &Overview::new(q.include_invalid.unwrap_or(false), None, now_utc_micros()),
+    ) {
         Ok(s) => s,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
@@ -705,11 +705,10 @@ where
         Ok(id) => id,
         Err(r) => return r,
     };
+    let depth = i64::from(q.depth.unwrap_or(1));
     let slice = match state.endpoint.runtime().graph().neighborhood(
         &pot_id,
-        &potpie_store_api::EntityKey(q.key),
-        q.depth.unwrap_or(1).clamp(1, 4),
-        None,
+        &Walk::new(&q.key, depth, "both", &[], i64::MAX, now_utc_micros()),
     ) {
         Ok(s) => s,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -1003,7 +1002,7 @@ fn slice_to_explorer_graph(
         "pot_id": pot_id.as_str(),
         "nodes": nodes,
         "edges": edges,
-        "truncated": false,
+        "truncated": slice.truncated,
     })
 }
 

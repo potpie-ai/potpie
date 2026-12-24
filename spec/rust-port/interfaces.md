@@ -147,7 +147,8 @@ pub trait ClaimQuery: Send + Sync {
 }
 
 pub trait GraphInspection: Send + Sync {
-    fn neighborhood(&self, pot_id: &PotId, entity_key: &EntityKey, depth: u8, limit: Option<usize>) -> Result<GraphSlice, StoreError>;
+    fn neighborhood(&self, pot_id: &PotId, walk: &Walk) -> Result<GraphSlice, StoreError>;
+    fn overview(&self, pot_id: &PotId, view: &Overview) -> Result<GraphSlice, StoreError>;
     fn slice(&self, filter: &ClaimQueryFilter) -> Result<GraphSlice, StoreError>;
     fn path(&self, pot_id: &PotId, from: &EntityKey, to: &EntityKey, max_depth: u8) -> Result<Option<GraphSlice>, StoreError>;
 }

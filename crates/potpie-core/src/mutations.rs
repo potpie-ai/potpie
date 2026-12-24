@@ -763,11 +763,42 @@ fn ensure_entity(ref_in: &GraphEntityRef, entity_by_key: &mut Entities) -> Strin
 /// `text` on one line of at most [`MAX_SUMMARY_CHARS`] characters and an
 /// ellipsis, unless it is blank.
 fn compact_summary(text: &str) -> Option<String> {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = one_line(text)?;
     if line.chars().count() > MAX_SUMMARY_CHARS {
         let cut: String = line.chars().take(MAX_SUMMARY_CHARS - 1).collect();
         return Some(format!("{}...", cut.trim_end()));
     }
+    Some(line)
+}
+
+/// An entity's properties as a reader shows them: always with a name, a summary
+/// and a description, which fall back to each other and then to the key.
+pub fn display_properties(
+    key: &str,
+    properties: &BTreeMap<String, serde_json::Value>,
+) -> BTreeMap<String, serde_json::Value> {
+    let text = |field: &str| match properties.get(field) {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(text)) => one_line(text),
+        Some(other) => one_line(&other.to_string()),
+    };
+    let name = text("name").unwrap_or_else(|| key.to_owned());
+    let summary = ["summary", "description", "title"]
+        .into_iter()
+        .find_map(text)
+        .unwrap_or_else(|| name.clone());
+    let summary = compact_summary(&summary).unwrap_or_default();
+    let mut shown = properties.clone();
+    if text("description").is_none() {
+        shown.insert("description".to_owned(), summary.clone().into());
+    }
+    shown.insert("name".to_owned(), name.into());
+    shown.insert("summary".to_owned(), summary.into());
+    shown
+}
+
+fn one_line(text: &str) -> Option<String> {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     (!line.is_empty()).then_some(line)
 }
 

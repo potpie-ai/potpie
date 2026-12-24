@@ -104,6 +104,18 @@ def test_lmdb_engine_lifecycle_reopen_persistence_and_rollback(tmp_path: Path) -
     assert isinstance(sr, Success)
     assert len(sr.value["items"]) == 1
 
+    around = engine.neighborhood("service:billing-api", predicates=["uses"], limit=1)
+    assert isinstance(around, Success)
+    assert [n["key"] for n in around.value["nodes"]] == [
+        "datastore:invoices-db",
+        "service:billing-api",
+    ]
+    assert around.value["edges"][0]["predicate"] == "USES"
+    assert engine.graph_slice().value["edges"] == around.value["edges"]
+    unnamed = engine.neighborhood(" ")
+    assert isinstance(unnamed, Failure)
+    assert unnamed.error.code == "validation_error"
+
     prop = engine.propose(
         {
             "subject": "service:checkout",

@@ -68,10 +68,12 @@ A request that uses any of these is refused. It is never read as another value.
 
 The runtime, the daemon, the CLI and the draft wheel use the crate's envelope, selectors, confirmations, statuses, tickets and refusals. Two parts of the contract are still open:
 
-- **Payloads and results.** `data_plane_status`, `record`, `resolve`, `search` and the seven `inbox_*` operations use their typed payload and result. For the other 30, `EngineRuntime` still reads and writes its own shapes, so the endpoint registers them as untyped ones. `TYPED` in `crates/potpie-runtime/src/protocol.rs` is the list. The endpoint publishes its own catalog fingerprint until every operation is on it. A released client therefore gets a control ticket and can only read the daemon's status and stop it.
+- **Payloads and results.** `data_plane_status`, `graph_slice`, `inspect`, `neighborhood`, `record`, `resolve`, `search` and the seven `inbox_*` operations use their typed payload and result. For the other 28, `EngineRuntime` still reads and writes its own shapes, so the endpoint registers them as untyped ones. `TYPED` in `crates/potpie-runtime/src/protocol.rs` is the list. The endpoint publishes its own catalog fingerprint until every operation is on it. A released client therefore gets a control ticket and can only read the daemon's status and stop it.
 - **Host operations.** The local daemon answers `operation_unknown` to every `host.*` operation, as the reference does. Managed hosts serve them.
 
 `data_plane_status` answers as the reference does.
+
+`neighborhood`, `inspect` and `graph_slice` return the same entities and claims as the reference (INS-1 to INS-5). The reference's stores differ in which stored fields an edge shows. The draft shows every field of the claim, as FalkorDB does, with lists and objects as JSON values and not as text. FalkorDB also lists `Entity` among the labels of every node. The draft leaves it out, as the in-memory reference does.
 
 `resolve` and `search` answer in the reference's envelope, with the same families, coverage and budget (INC-1 to INC-3). Checkpoint 5 replaces how a family finds and ranks its items, so these parts wait for it:
 

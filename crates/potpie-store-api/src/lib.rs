@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashSet};
 use potpie_core::claims::{ClaimInterval, ClaimRow, UtcMicros};
 use potpie_core::inbox::refuse_change;
 pub use potpie_core::inbox::{InboxRefusal, InboxStatus};
+use potpie_core::inspection::{Drawn, Overview, Walk};
 use potpie_core::journal::{
     AccessLevel, CommitReceipt, JournalState, ResourceGuard, RestoreMode, RestorePlan,
 };
@@ -287,6 +288,25 @@ pub struct GraphEntity {
 pub struct GraphSlice {
     pub entities: Vec<GraphEntity>,
     pub claims: Vec<ClaimRow>,
+    /// Whether a bound left something out (`INS-4`).
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+impl GraphSlice {
+    /// Keeps only the claims with both their ends among the entities (`INS-3`).
+    pub fn new(entities: Vec<GraphEntity>, drawn: Drawn) -> Self {
+        let mut claims = drawn.claims;
+        let keys: HashSet<&str> = entities.iter().map(|one| one.key.as_str()).collect();
+        claims.retain(|claim| {
+            keys.contains(claim.subject_key.as_str()) && keys.contains(claim.object_key.as_str())
+        });
+        Self {
+            entities,
+            claims,
+            truncated: drawn.truncated,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -487,13 +507,12 @@ pub trait ClaimQuery: Send + Sync {
 }
 
 pub trait GraphInspection: Send + Sync {
-    fn neighborhood(
-        &self,
-        pot_id: &PotId,
-        entity_key: &EntityKey,
-        depth: u8,
-        limit: Option<usize>,
-    ) -> Result<GraphSlice, StoreError>;
+    /// The entities and claims that a walk reaches. An entity that the pot
+    /// does not have gives an empty slice.
+    fn neighborhood(&self, pot_id: &PotId, walk: &Walk) -> Result<GraphSlice, StoreError>;
+
+    /// The whole pot, up to the bounds of `INS-2`.
+    fn overview(&self, pot_id: &PotId, view: &Overview) -> Result<GraphSlice, StoreError>;
 
     fn slice(&self, filter: &ClaimQueryFilter) -> Result<GraphSlice, StoreError>;
 

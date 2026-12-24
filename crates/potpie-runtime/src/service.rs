@@ -19,6 +19,7 @@ use potpie_core::ontology::{
 };
 use potpie_core::snapshot::{normalize_snapshot_v2, validate_snapshot_merge};
 use potpie_embed_onnx::{ConfigurableEmbedder, EmbedderMode};
+use potpie_protocol::requests::NeighborhoodRequest;
 use potpie_protocol::results::{AgentEnvelope, DataPlaneStatus};
 use potpie_protocol::{
     BoundaryError, Call, ErrorCategory, JsonMap, Operation, OperationResult, Payload,
@@ -37,7 +38,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::ConfigStore;
 use crate::read::Question;
-use crate::{inbox, read, record};
+use crate::{inbox, inspection, read, record};
 
 /// The least similarity of a claim that contains the query word for word.
 const QUOTED_SIMILARITY: f64 = 0.85;
@@ -405,6 +406,25 @@ where
                 let written = self.write(pot_id, &prepared.request, None, "record", actor_id);
                 record::receipt(pot_id, &prepared, written).map(OperationResult::Record)
             }
+            Payload::Neighborhood(request) => {
+                inspection::neighborhood(&*self.graph, pot_id, &request)
+                    .map(OperationResult::Neighborhood)
+            }
+            // The reference keeps two names for one read.
+            Payload::Inspect(request) => {
+                let request = NeighborhoodRequest {
+                    entity_key: request.entity_key,
+                    depth: request.depth,
+                    direction: request.direction,
+                    predicates: request.predicates,
+                    limit: request.limit,
+                };
+                inspection::neighborhood(&*self.graph, pot_id, &request)
+                    .map(OperationResult::Inspect)
+            }
+            Payload::GraphSlice(request) => {
+                inspection::whole(&*self.graph, pot_id, &request).map(OperationResult::GraphSlice)
+            }
             other => Err(unregistered(other.operation().as_str())),
         }
     }
@@ -427,8 +447,6 @@ where
             Operation::Describe => self.op_describe(pot_id, payload),
             Operation::Read => self.op_read(pot_id, payload),
             Operation::SearchEntities => self.op_search_entities(pot_id, payload),
-            Operation::Neighborhood => self.op_neighborhood(pot_id, payload),
-            Operation::GraphSlice => self.op_graph_slice(pot_id, payload),
             Operation::ExportSnapshot => self.op_export_snapshot(pot_id),
             Operation::ImportSnapshot => self.op_import_snapshot(pot_id, payload),
             Operation::ResetContext => self.op_reset_context(pot_id, payload),
@@ -1227,70 +1245,6 @@ where
             "query": query,
             "total": matches.len(),
             "entities": matches,
-        }))
-    }
-
-    fn op_neighborhood(
-        &self,
-        pot_id: &PotId,
-        payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let key_str = payload
-            .get("key")
-            .or_else(|| payload.get("entity_key"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| BoundaryError::domain("validation_error", "key is required"))?;
-        let depth = payload
-            .get("depth")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(1)
-            .clamp(1, 4) as u8;
-        let limit = payload
-            .get("limit")
-            .and_then(serde_json::Value::as_u64)
-            .map(|n| n as usize);
-
-        let slice = self
-            .graph
-            .neighborhood(pot_id, &EntityKey(key_str.to_string()), depth, limit)
-            .map_err(store_to_proto)?;
-        Ok(serde_json::json!({
-            "pot_id": pot_id.as_str(),
-            "center": key_str,
-            "depth": depth,
-            "entities": slice.entities,
-            "claims": slice.claims,
-        }))
-    }
-
-    fn op_graph_slice(
-        &self,
-        pot_id: &PotId,
-        payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let include_invalidated = payload
-            .get("include_invalidated")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        let limit = payload
-            .get("limit")
-            .and_then(serde_json::Value::as_u64)
-            .map(|n| n as usize);
-        let slice = self
-            .graph
-            .slice(&ClaimQueryFilter {
-                pot_id: pot_id.as_str().to_string(),
-                include_invalidated,
-                include_retired: false,
-                limit,
-                ..Default::default()
-            })
-            .map_err(store_to_proto)?;
-        Ok(serde_json::json!({
-            "pot_id": pot_id.as_str(),
-            "entities": slice.entities,
-            "claims": slice.claims,
         }))
     }
 

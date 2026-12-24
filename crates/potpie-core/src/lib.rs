@@ -11,6 +11,7 @@ pub mod fts;
 pub mod identity;
 pub mod inbox;
 pub mod include;
+pub mod inspection;
 pub mod journal;
 pub mod mutations;
 pub mod ontology;
