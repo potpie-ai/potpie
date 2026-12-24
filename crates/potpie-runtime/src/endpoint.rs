@@ -828,7 +828,7 @@ mod tests {
             "request_id": "s-1",
             "operation": "search",
             "selector": { "kind": "active", "value": null },
-            "payload": { "query": "billing invoice ledger", "limit": 5 },
+            "payload": { "query": "billing invoice ledger", "max_items": 5 },
             "compatibility_ticket": ticket
         }))
         .unwrap();
@@ -836,7 +836,7 @@ mod tests {
         assert_eq!(sr.status, 200);
         let sr_val = sr.json_value().unwrap();
         assert_eq!(
-            sr_val["outcome"]["value"]["results"]
+            sr_val["outcome"]["value"]["items"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -1199,8 +1199,8 @@ mod tests {
             serde_json::json!({ "query": "ERR_TOKEN_EXPIRED" }),
         )
         .await;
-        assert_eq!(search["coverage"], "complete");
-        assert_eq!(search["resource_results"][0]["doc_slug"], "auth-rfc");
+        assert_eq!(search["items"][0]["include"], "resources");
+        assert_eq!(search["items"][0]["payload"]["doc"], "auth-rfc");
 
         let rm = call(
             "res-8",

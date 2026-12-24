@@ -95,7 +95,19 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     // 4. `search` finds the recorded claims
     let (code, val) = run_cli(home, &["search", "payments stripe ledger"]);
     assert_eq!(code, 0, "{val}");
-    assert_eq!(val["results"].as_array().unwrap().len(), 3);
+    let items = val["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3, "{val}");
+    assert!(items.iter().all(|item| item["include"] == "decisions"));
+    let narrow = ["search", "payments stripe ledger", "--limit", "2"];
+    let (code, val) = run_cli(
+        home,
+        &[&narrow[..], &["--include", "decisions,wishes"]].concat(),
+    );
+    assert_eq!(code, 0, "{val}");
+    assert_eq!(val["items"].as_array().unwrap().len(), 2);
+    assert_eq!(val["metadata"]["omitted_by_total_budget"]["decisions"], 0);
+    assert_eq!(val["metadata"]["more_results_available"], true);
+    assert_eq!(val["unsupported_includes"][0]["name"], "wishes");
 
     // 5. `graph propose` + `graph commit` + `graph commits`
     let (code, prop) = run_cli(
@@ -212,8 +224,10 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(ridx["indexed_windows"], 1);
     let (code, rsearch) = run_cli(home, &["search", "ERR_PAY_TIMEOUT"]);
     assert_eq!(code, 0, "{rsearch}");
+    let passages = rsearch["items"].as_array().unwrap().iter();
+    let mut passages = passages.filter(|item| item["include"] == "resources");
     assert_eq!(
-        rsearch["resource_results"][0]["doc_slug"],
+        passages.next().unwrap()["payload"]["doc"],
         "payments-runbook"
     );
 

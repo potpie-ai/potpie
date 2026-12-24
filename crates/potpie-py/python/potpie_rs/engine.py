@@ -122,26 +122,41 @@ class ContextEngine:
         self,
         query: str,
         *,
-        limit: int = 10,
-        freshness: str = "balanced",
-        environment: str | None = None,
-        subgraph: str | None = None,
-        include_invalidated: bool = False,
+        include: Sequence[str] = (),
+        intent: str | None = None,
+        scope: Mapping[str, Any] | None = None,
+        max_items: int = 12,
     ) -> Outcome[dict[str, Any]]:
         return self.call(
             "search",
             {
                 "query": query,
-                "limit": limit,
-                "freshness": freshness,
-                "environment": environment,
-                "subgraph": subgraph,
-                "include_invalidated": include_invalidated,
+                "include": list(include),
+                "intent": intent,
+                "scope": dict(scope or {}),
+                "max_items": max_items,
             },
         )
 
-    def resolve(self, query: str, *, limit: int = 10) -> Outcome[dict[str, Any]]:
-        return self.call("resolve", {"query": query, "limit": limit})
+    def resolve(
+        self,
+        task: str,
+        *,
+        include: Sequence[str] = (),
+        intent: str | None = None,
+        scope: Mapping[str, Any] | None = None,
+        max_items: int = 12,
+    ) -> Outcome[dict[str, Any]]:
+        return self.call(
+            "resolve",
+            {
+                "task": task,
+                "include": list(include),
+                "intent": intent,
+                "scope": dict(scope or {}),
+                "max_items": max_items,
+            },
+        )
 
     def status(self) -> Outcome[dict[str, Any]]:
         return self.call("data_plane_status")

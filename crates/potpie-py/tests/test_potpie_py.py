@@ -102,7 +102,7 @@ def test_lmdb_engine_lifecycle_reopen_persistence_and_rollback(tmp_path: Path) -
     # 3. Search + propose + commit + revert
     sr = engine.search("billing invoices")
     assert isinstance(sr, Success)
-    assert len(sr.value["results"]) == 1
+    assert len(sr.value["items"]) == 1
 
     prop = engine.propose(
         {
@@ -156,16 +156,16 @@ def test_memory_engine_async_and_multithreaded_gil_release() -> None:
 
         # Async call via asyncio.to_thread
         async_res = asyncio.run(
-            engine.acall("search", {"query": "shared core", "limit": 5})
+            engine.acall("search", {"query": "shared core", "max_items": 5})
         )
         assert isinstance(async_res, Success)
-        assert len(async_res.value["results"]) == 5
+        assert len(async_res.value["items"]) == 5
 
         # Concurrent Python threads releasing the GIL into Rust
         def worker(idx: int) -> int:
-            out = engine.search(f"service {idx} shared core", limit=3)
+            out = engine.search(f"service {idx} shared core", max_items=3)
             assert isinstance(out, Success)
-            return len(out.value["results"])
+            return len(out.value["items"])
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             counts = list(pool.map(worker, range(8)))
@@ -322,8 +322,11 @@ def test_inbox_and_sqlite_fts5_resources_persist_across_reopen(tmp_path: Path) -
 
         res_out = eng2.search("ERR_OAUTH_EXPIRED")
         assert isinstance(res_out, Success)
-        assert res_out.value["coverage"] == "complete"
-        assert res_out.value["resource_results"][0]["doc_slug"] == "oauth-spec"
+        found = res_out.value["items"][0]
+        assert (found["include"], found["payload"]["doc"]) == (
+            "resources",
+            "oauth-spec",
+        )
 
         rebuilt_out = eng2.resource_index_rebuild()
         assert isinstance(rebuilt_out, Success)

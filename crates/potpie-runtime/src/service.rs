@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use potpie_core::claims::{ClaimRow, UtcMicros};
 use potpie_core::identity::{entity_key_prefix, mint_entity_key, EntityKeyInput};
+use potpie_core::include::Include;
 use potpie_core::journal::RestoreMode;
 use potpie_core::mutations::{
     lower_semantic_request, request_fingerprint, subgraph_for_predicate, EvidenceRef,
@@ -16,13 +17,9 @@ use potpie_core::ontology::{
     EdgeType, EndpointPattern, EntityLabel, RecordType, SemanticMutationOp, SourceAuthority,
     TruthClass, GRAPH_CONTRACT_VERSION, ONTOLOGY_VERSION,
 };
-use potpie_core::ranking::{
-    rank_candidates, Candidate, CoverageStatus, FreshnessPreference, TaskContext,
-    DEFAULT_HALF_LIFE_SECS,
-};
 use potpie_core::snapshot::{normalize_snapshot_v2, validate_snapshot_merge};
 use potpie_embed_onnx::{ConfigurableEmbedder, EmbedderMode};
-use potpie_protocol::results::DataPlaneStatus;
+use potpie_protocol::results::{AgentEnvelope, DataPlaneStatus};
 use potpie_protocol::{
     BoundaryError, Call, ErrorCategory, JsonMap, Operation, OperationResult, Payload,
     ResponseValue, RetryPosture,
@@ -39,7 +36,12 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::config::ConfigStore;
-use crate::{inbox, record};
+use crate::read::Question;
+use crate::{inbox, read, record};
+
+/// The least similarity of a claim that contains the query word for word.
+const QUOTED_SIMILARITY: f64 = 0.85;
+const MAX_SIMILAR_CLAIMS: usize = 500;
 
 /// Resolve the active `ConfigurableEmbedder` from `ConfigStore` (`embedder`,
 /// `embedding_model`, `embedding_cache`).
@@ -392,6 +394,12 @@ where
             Payload::DataPlaneStatus(_) => self
                 .data_plane_status(pot_id)
                 .map(OperationResult::DataPlaneStatus),
+            Payload::Search(request) => self
+                .read(pot_id, Question::search(request)?)
+                .map(OperationResult::Search),
+            Payload::Resolve(request) => self
+                .read(pot_id, Question::resolve(request))
+                .map(OperationResult::Resolve),
             Payload::Record(request) => {
                 let prepared = record::prepare(pot_id, &request)?;
                 let written = self.write(pot_id, &prepared.request, None, "record", actor_id);
@@ -416,8 +424,6 @@ where
             Operation::Commit => self.op_commit(pot_id, payload),
             Operation::CommitStatus => self.op_commit_status(pot_id, payload),
             Operation::History => self.op_history(pot_id, payload),
-            Operation::Search => self.op_search(pot_id, payload),
-            Operation::Resolve => self.op_resolve(pot_id, payload),
             Operation::Describe => self.op_describe(pot_id, payload),
             Operation::Read => self.op_read(pot_id, payload),
             Operation::SearchEntities => self.op_search_entities(pot_id, payload),
@@ -487,7 +493,7 @@ where
             pot_id: pot_id.as_str().to_owned(),
             backend_profile: self.backend_profile.clone(),
             backend_ready: true,
-            reader_backed_includes: Vec::new(),
+            reader_backed_includes: Include::ALL.map(|one| one.as_str().to_owned()).into(),
             counts: counts.map(|(name, n)| (name.to_owned(), n as i64)).into(),
             freshness: JsonMap::from_iter([
                 ("oldest".to_owned(), json!(stamp(summary.oldest))),
@@ -979,206 +985,69 @@ where
         }))
     }
 
-    fn op_search(
-        &self,
-        pot_id: &PotId,
-        payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let query = payload
-            .get("query")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .trim();
-        let limit = payload
-            .get("limit")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(10)
-            .clamp(1, 200) as usize;
-        let include_invalidated = payload
-            .get("include_invalidated")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        let environment = payload
-            .get("environment")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
-        let subgraph = payload
-            .get("subgraph")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
-        let freshness = match payload
-            .get("freshness")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("balanced")
-        {
-            "fresh" => FreshnessPreference::Fresh,
-            "historical" => FreshnessPreference::Historical,
-            _ => FreshnessPreference::Balanced,
+    /// Answers a `search` or a `resolve`. It reads the claims and embeds the
+    /// query once for all families.
+    fn read(&self, pot_id: &PotId, question: Question) -> Result<AgentEnvelope, BoundaryError> {
+        let claims = match question.claims(pot_id) {
+            Some(filter) => self.graph.find_claims(&filter).map_err(store_to_proto)?,
+            None => Vec::new(),
         };
-
-        let claims = self
-            .graph
-            .find_claims(&ClaimQueryFilter {
-                pot_id: pot_id.as_str().to_string(),
-                subgraph,
-                environment,
-                include_invalidated,
-                include_retired: false,
-                ..Default::default()
-            })
-            .map_err(store_to_proto)?;
-
-        let mut sim_map: BTreeMap<u32, f64> = BTreeMap::new();
-        if !query.is_empty() && !claims.is_empty() {
-            if let Some(embedder) = &self.embedder {
-                self.vectors
-                    .check_or_bind_embedder(pot_id, embedder.embedder_id(), embedder.dimensions())
-                    .map_err(store_to_proto)?;
-                let mut bitmap = RoaringBitmap::new();
-                for c in &claims {
-                    bitmap.insert(claim_vector_id(c));
-                }
-                let qvec = embedder.embed(query).map_err(store_to_proto)?;
-                let mut hits = self
-                    .vectors
-                    .search_filtered(pot_id, &qvec, &bitmap, claims.len().min(500))
-                    .map_err(store_to_proto)?;
-                // Lazy backfill if claims were inserted directly into the graph
-                // store without going through `write`/`op_commit`.
-                if hits.is_empty() {
-                    self.index_pot_claims(pot_id).map_err(store_to_proto)?;
-                    hits = self
-                        .vectors
-                        .search_filtered(pot_id, &qvec, &bitmap, claims.len().min(500))
-                        .map_err(store_to_proto)?;
-                }
-                for (id, score) in hits {
-                    sim_map.insert(id, (score as f64).clamp(0.0, 1.0));
-                }
+        let query = question.query.trim();
+        let similar = self.similar_claims(pot_id, query, &claims)?;
+        let passages = match &self.resources {
+            Some(resources) if question.reads_documents() => resources
+                .search_resources(pot_id, query, self.embedder_dyn(), question.max_items)
+                .map_err(store_to_proto)?,
+            _ => Vec::new(),
+        };
+        let words = query.to_lowercase();
+        let similarity = |claim: &ClaimRow| {
+            let measured = similar.get(&claim_vector_id(claim)).copied();
+            let quoted =
+                !words.is_empty() && claim_embedding_text(claim).to_lowercase().contains(&words);
+            if quoted {
+                return Some(measured.unwrap_or_default().max(QUOTED_SIMILARITY));
             }
-        }
-
-        let query_lower = query.to_ascii_lowercase();
-        let candidates: Vec<Candidate<ClaimRow>> = claims
-            .into_iter()
-            .map(|c| {
-                let id = claim_vector_id(&c);
-                let mut sim = sim_map.get(&id).copied();
-                if !query_lower.is_empty() {
-                    let hay = claim_embedding_text(&c).to_ascii_lowercase();
-                    if hay.contains(&query_lower) {
-                        sim = Some(sim.unwrap_or(0.0).max(0.85));
-                    }
-                }
-                let candidate_key = format!("{}::{}", c.claim_key, c.record_id);
-                let strength = Some(c.evidence_strength);
-                let valid_at = c.observed_at.or(c.interval.valid_at);
-                let invalid_at = c.interval.invalid_at;
-                let confidence = c.confidence;
-                let corr = c.source_refs.len().max(1) as u32;
-                Candidate {
-                    candidate_key,
-                    payload: c,
-                    strength,
-                    valid_at,
-                    corroboration_count: corr,
-                    scope_overlap: Some(1.0),
-                    semantic_similarity: sim,
-                    coverage_status: Some(CoverageStatus::Complete),
-                    confidence,
-                    invalid_at,
-                }
-            })
-            .collect();
-
-        let now = now_utc_micros();
-        let ctx = TaskContext {
-            pot_id: pot_id.0.clone(),
-            freshness_preference: freshness,
-            now,
-            query: if query.is_empty() {
-                None
-            } else {
-                Some(query.to_string())
-            },
+            measured
         };
-        let mut ranked = rank_candidates(candidates, &ctx, DEFAULT_HALF_LIFE_SECS);
-        let total = ranked.len();
-        ranked.truncate(limit);
-
-        let include_resources = payload
-            .get("include_resources")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(true);
-        let resource_results = if include_resources && !query.is_empty() {
-            if let Some(res) = &self.resources {
-                res.search_resources(pot_id, query, self.embedder_dyn(), limit)
-                    .map_err(store_to_proto)?
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
-
-        let coverage = if ranked.is_empty() && resource_results.is_empty() {
-            "no_coverage"
-        } else {
-            "complete"
-        };
-
-        let items: Vec<serde_json::Value> = ranked
-            .into_iter()
-            .map(|r| {
-                let c = r.candidate.payload;
-                let summary = c
-                    .fact
-                    .clone()
-                    .or_else(|| c.description.clone())
-                    .unwrap_or_default();
-                serde_json::json!({
-                    "claim_key": c.claim_key,
-                    "record_id": c.record_id,
-                    "subject_key": c.subject_key,
-                    "predicate": c.predicate,
-                    "object_key": c.object_key,
-                    "subgraph": c.subgraph,
-                    "summary": summary,
-                    "truth": c.truth,
-                    "strength": c.evidence_strength,
-                    "confidence": c.confidence,
-                    "observed_at": c.observed_at.map(|t| t.to_iso8601()),
-                    "invalidated": r.breakdown.invalidated,
-                    "score": r.score,
-                    "breakdown": r.breakdown,
-                })
-            })
-            .collect();
-
-        Ok(serde_json::json!({
-            "pot_id": pot_id.as_str(),
-            "query": query,
-            "coverage": coverage,
-            "total": total,
-            "results": items,
-            "resource_results": resource_results,
-        }))
+        Ok(read::answer(
+            pot_id, question, &claims, similarity, &passages,
+        ))
     }
 
-    fn op_resolve(
+    /// How close each claim is to the query, by vector ID.
+    fn similar_claims(
         &self,
         pot_id: &PotId,
-        payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let search_res = self.op_search(pot_id, payload)?;
-        let entities_res = self.op_search_entities(pot_id, payload)?;
-        Ok(serde_json::json!({
-            "pot_id": pot_id.as_str(),
-            "query": payload.get("query").and_then(serde_json::Value::as_str).unwrap_or(""),
-            "claims": search_res.get("results").cloned().unwrap_or_else(|| serde_json::json!([])),
-            "entities": entities_res.get("entities").cloned().unwrap_or_else(|| serde_json::json!([])),
-            "coverage": search_res.get("coverage").cloned().unwrap_or_else(|| serde_json::json!("no_coverage")),
-        }))
+        query: &str,
+        claims: &[ClaimRow],
+    ) -> Result<BTreeMap<u32, f64>, BoundaryError> {
+        let Some(embedder) = self.embedder.as_ref().filter(|_| !query.is_empty()) else {
+            return Ok(BTreeMap::new());
+        };
+        if claims.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        self.vectors
+            .check_or_bind_embedder(pot_id, embedder.embedder_id(), embedder.dimensions())
+            .map_err(store_to_proto)?;
+        let ids: RoaringBitmap = claims.iter().map(claim_vector_id).collect();
+        let vector = embedder.embed(query).map_err(store_to_proto)?;
+        let search = || {
+            self.vectors
+                .search_filtered(pot_id, &vector, &ids, claims.len().min(MAX_SIMILAR_CLAIMS))
+                .map_err(store_to_proto)
+        };
+        let mut hits = search()?;
+        // An imported or restored claim has no vector yet.
+        if hits.is_empty() {
+            self.index_pot_claims(pot_id).map_err(store_to_proto)?;
+            hits = search()?;
+        }
+        Ok(hits
+            .into_iter()
+            .map(|(id, score)| (id, f64::from(score).clamp(0.0, 1.0)))
+            .collect())
     }
 
     fn op_describe(

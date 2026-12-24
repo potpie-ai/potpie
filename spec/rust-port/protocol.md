@@ -68,10 +68,19 @@ A request that uses any of these is refused. It is never read as another value.
 
 The runtime, the daemon, the CLI and the draft wheel use the crate's envelope, selectors, confirmations, statuses, tickets and refusals. Two parts of the contract are still open:
 
-- **Payloads and results.** `data_plane_status`, `record` and the seven `inbox_*` operations use their typed payload and result. For the other 32, `EngineRuntime` still reads and writes its own shapes, so the endpoint registers them as untyped ones. `TYPED` in `crates/potpie-runtime/src/protocol.rs` is the list. The endpoint publishes its own catalog fingerprint until every operation is on it. A released client therefore gets a control ticket and can only read the daemon's status and stop it.
+- **Payloads and results.** `data_plane_status`, `record`, `resolve`, `search` and the seven `inbox_*` operations use their typed payload and result. For the other 30, `EngineRuntime` still reads and writes its own shapes, so the endpoint registers them as untyped ones. `TYPED` in `crates/potpie-runtime/src/protocol.rs` is the list. The endpoint publishes its own catalog fingerprint until every operation is on it. A released client therefore gets a control ticket and can only read the daemon's status and stop it.
 - **Host operations.** The local daemon answers `operation_unknown` to every `host.*` operation, as the reference does. Managed hosts serve them.
 
-`data_plane_status` answers as the reference does. `reader_backed_includes` is empty until `resolve` reads by include.
+`data_plane_status` answers as the reference does.
+
+`resolve` and `search` answer in the reference's envelope, with the same families, coverage and budget (INC-1 to INC-3). Checkpoint 5 replaces how a family finds and ranks its items, so these parts wait for it:
+
+- **Rules of one family.** The reference shows one bug for several claims, follows a decision to its siblings, and drops weak matches from `docs` and `resources`. The draft ranks every claim that a family reads, in the same way.
+- **Exact identifiers.** The reference answers `PR #12` with that pull request or with `no_exact_match`. The draft ranks it like other text.
+- **Hints and limits.** `follow_up_commands`, `details`, `best_relevance`, `search_profile` and the 32 KB cap on the answer are missing.
+- **Code.** The `code` family is empty and says `match_mode: disabled`, as in a reference host without a code index.
+
+`searched_families` leaves out a name that is no family. The reference lists it there and in `unsupported_includes`.
 
 `record` answers as the reference does, with these gaps. Checkpoint 3 closes them, because each one is a choice that a durable plan has to freeze:
 

@@ -99,3 +99,13 @@ Two differences are deliberate:
 
 - Where the reference expects text and gets a list or an object, it stores Python's `repr` of it. The Rust translation refuses it.
 - The reference stores a retry key with the space around it, and a blank key as it is. The Rust translation follows REC-1.
+
+## 9. Reading by Family (`potpie_core::include`)
+
+`search` and `resolve` answer from include families, such as `decisions` and `timeline`. Each family names the predicates that it reads. `core/agent_context_port.py`, `application/services/envelope_builder.py` and `application/readers/` are the reference.
+
+- **INC-1 (No Silent Family):** A request names families or takes the default ones of its intent. An unknown intent is `unknown`. A name that is no family comes back in `unsupported_includes`. It is never dropped.
+- **INC-2 (Coverage):** A family that found `n` of `max_items` items is `empty` for none, `complete` for at least `max_items`, `partial` for at least half, and otherwise `sparse`. The overall confidence is that of the worst family.
+- **INC-3 (One Budget):** All families together return at most `max_items` items. They compete by score times the weight of the family, and equal scores order by family and key. The answer counts what each family left out.
+
+Kani proves the coverage of INC-2 for every count. `tests/contracts/include_families.json` holds the reference's families, defaults and weights. A Python test keeps it true, and a Rust test reads the same file.

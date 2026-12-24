@@ -12,7 +12,7 @@ mod client;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use potpie_protocol::requests::{
     InboxAddRequest, InboxClaimRequest, InboxCloseRequest, InboxListRequest,
     InboxMarkAppliedRequest, InboxMarkRejectedRequest, InboxShowRequest, RecordRequest,
@@ -55,31 +55,42 @@ struct Cli {
     command: Commands,
 }
 
+/// What `search` and `resolve` read, and how much of it.
+#[derive(Debug, Args)]
+struct Reading {
+    /// The families to read, such as decisions,timeline. The intent chooses
+    /// them when none are named.
+    #[arg(long, value_delimiter = ',')]
+    include: Vec<String>,
+    /// What you are about to do, such as debugging or review.
+    #[arg(long)]
+    intent: Option<String>,
+    #[arg(long, default_value_t = 12)]
+    limit: i64,
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Show active pot and daemon data-plane status.
     Status,
     /// Check local state, daemon health, and storage readiness.
     Doctor,
-    /// Search claims in the context graph.
+    /// Look up a known phrase or entity.
     Search {
         query: String,
-        #[arg(long, default_value_t = 10)]
-        limit: u64,
-        #[arg(long, default_value = "default")]
-        freshness: String,
+        #[command(flatten)]
+        reading: Reading,
+        /// What it is about, as key:value pairs, such as service:checkout.
         #[arg(long)]
-        environment: Option<String>,
-        #[arg(long)]
-        subgraph: Option<String>,
-        #[arg(long)]
-        include_invalidated: bool,
+        scope: Option<String>,
     },
-    /// Resolve entities and supporting claims for a query.
+    /// Pull the context for a task.
     Resolve {
-        query: String,
-        #[arg(long, default_value_t = 10)]
-        limit: u64,
+        task: String,
+        #[command(flatten)]
+        reading: Reading,
+        #[arg(long, default_value = "fast")]
+        mode: String,
     },
     /// Record a claim or semantic mutation batch in the active pot.
     Record {
@@ -432,37 +443,33 @@ async fn run(cli: Cli, home: &Path) -> Result<serde_json::Value, ClientError> {
         }
         Commands::Search {
             query,
-            limit,
-            freshness,
-            environment,
-            subgraph,
-            include_invalidated,
+            reading,
+            scope,
         } => {
+            let payload = serde_json::json!({
+                "query": query,
+                "include": reading.include,
+                "intent": reading.intent,
+                "max_items": reading.limit,
+                "scope": parse_scope(scope.as_deref())?,
+            });
             let client = DaemonClient::connect(home, true).await?;
-            client
-                .call(
-                    Operation::Search,
-                    pot_ref,
-                    serde_json::json!({
-                        "query": query,
-                        "limit": limit,
-                        "freshness": freshness,
-                        "environment": environment,
-                        "subgraph": subgraph,
-                        "include_invalidated": include_invalidated,
-                    }),
-                )
-                .await
+            client.call(Operation::Search, pot_ref, payload).await
         }
-        Commands::Resolve { query, limit } => {
+        Commands::Resolve {
+            task,
+            reading,
+            mode,
+        } => {
+            let payload = serde_json::json!({
+                "task": task,
+                "include": reading.include,
+                "intent": reading.intent,
+                "max_items": reading.limit,
+                "mode": mode,
+            });
             let client = DaemonClient::connect(home, true).await?;
-            client
-                .call(
-                    Operation::Resolve,
-                    pot_ref,
-                    serde_json::json!({ "query": query, "limit": limit }),
-                )
-                .await
+            client.call(Operation::Resolve, pot_ref, payload).await
         }
         Commands::Record {
             record_type,
