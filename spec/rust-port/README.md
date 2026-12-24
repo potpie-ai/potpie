@@ -30,6 +30,7 @@ Approved by `dsantra92` before Phase 0:
 - `tla/IdempotencyKeyV2.tla` — Resolves the two open findings in `spec/graph-write/IdempotencyKey.tla` (`FailedRequestCanBeRetried` for content-derived keys and `RecordedOnce` via `WriteDisposition::Applied | Replayed`).
 - `tla/OperationCoordinator.tla` — Deadlock freedom, mutual exclusion, writer progress, and graceful shutdown drain for `OperationCoordinator`.
 - `tla/JournalRestore.tla` — Commit chain integrity, active resource guard blocking resets, and server-only `RestorePlan` verification.
+- `tla/DurablePlan.tla`: The commit of a stored plan by several callers and across crashes, with three weakened versions that must fail.
 
 ## Verification Command
 
@@ -37,4 +38,4 @@ Approved by `dsantra92` before Phase 0:
 ./scripts/check-specs.sh
 ```
 
-Runs the existing `spec/graph-write/` suite (`GraphWrite`, `PlanCommit`, `IdempotencyKey`) plus all three Phase 0 TLA+ models under `spec/rust-port/tla/`.
+Runs the existing `spec/graph-write/` suite (`GraphWrite`, `PlanCommit`, `IdempotencyKey`) plus every TLA+ model under `spec/rust-port/tla/`.

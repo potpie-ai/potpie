@@ -210,3 +210,16 @@ A request can name a repository, a service, a project, a path, a language, a fra
 A stored claim keeps the project only in the key of its end. So a rule that was recorded with a repository and a project holds for the whole repository.
 
 Kani proves SCP-1, SCP-2 and the bounds of SCP-6 for every combination of kinds.
+
+## 18. Durable Plans (`potpie_runtime::plans`)
+
+`propose` stores a plan, and `commit` writes it. `mutate` does both in one call. A plan holds its frozen change and the revision of the pot that the change was made against.
+
+- **PLN-1 (Frozen Change):** `propose` settles everything that the write needs: the operations, the risk, the record ID of each claim, and the claims that each one closes. `commit` writes exactly that. It never reads the request again and never settles anything anew.
+- **PLN-2 (Approval):** A plan of medium or high risk lands only after someone approved it, at `propose` or at `commit`.
+- **PLN-3 (Lands Once):** One transaction in the graph store looks for the receipt of the plan, compares the revision, and writes the change, the new revision and the receipt. A plan therefore lands at most once, for any number of callers and crashes. A caller that finds the receipt gets the answer of the first write.
+- **PLN-4 (Deadline):** The deadline stops a plan that no caller has started. A started plan does not expire, because its change can be in the graph already. Any caller can take over a started plan at once.
+- **PLN-5 (Conflict):** A plan whose pot has a newer revision ends as `conflict`. A plan that ended as `conflict` or `expired` never lands.
+- **PLN-6 (Final):** A plan that ended never changes its status again.
+
+`tla/DurablePlan.tla` checks PLN-2 to PLN-6 with three callers that can stop at every step. Three weaker versions must fail: a started plan that expires, a revision that is compared before the receipt, and a comparison outside the transaction of the write.

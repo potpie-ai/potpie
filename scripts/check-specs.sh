@@ -33,6 +33,25 @@ run_tlc() {
     "$TLA_DIR/$module.tla"
 }
 
+# A weakened version of a contract must fail on the property that it breaks.
+expect_violation() {
+  local module="$1" cfg="$2" property="$3" out
+  out="$(mktemp)"
+  if run_tlc "$module" "$cfg" >"$out" 2>&1; then
+    cat "$out"
+    rm -f "$out"
+    echo "$cfg passed, but it must violate $property" >&2
+    exit 1
+  fi
+  if ! grep -Eq "(Invariant|Action property) $property is violated" "$out"; then
+    cat "$out"
+    rm -f "$out"
+    echo "$cfg failed, but not on $property" >&2
+    exit 1
+  fi
+  rm -f "$out"
+}
+
 echo
 echo "== Rust-port IdempotencyKeyV2 contract (resolves both open findings) =="
 run_tlc IdempotencyKeyV2 IdempotencyKeyV2.cfg
@@ -46,4 +65,14 @@ echo "== Rust-port JournalRestore contract (guard + restore head/hash + receipts
 run_tlc JournalRestore JournalRestore.cfg
 
 echo
-echo "All Phase 0 TLA+ specifications passed."
+echo "== Rust-port DurablePlan contract (lands once, approval, deadline, conflict) =="
+run_tlc DurablePlan DurablePlan.cfg
+
+echo
+echo "== Rust-port DurablePlan without each of its three guards (must fail) =="
+expect_violation DurablePlan DurablePlanExpires.cfg FailedMeansAbsent
+expect_violation DurablePlan DurablePlanRevision.cfg FailedMeansAbsent
+expect_violation DurablePlan DurablePlanSplit.cfg LandsOnce
+
+echo
+echo "All Rust-port TLA+ specifications passed."
