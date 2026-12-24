@@ -334,11 +334,11 @@ pub async fn run_daemon(session: &Session, action: DaemonCmd) -> Result<Value, C
         DaemonCmd::Start => to_json(Daemon::connect(home, true).await?.status().await?),
         DaemonCmd::Status => to_json(Daemon::connect(home, false).await?.status().await?),
         DaemonCmd::Stop => {
-            let daemon = Daemon::connect(home, false).await?;
+            let daemon = Daemon::connect_to_stop(home).await?;
             to_json(daemon.shutdown("cli_stop").await?)
         }
         DaemonCmd::Restart => {
-            if let Ok(daemon) = Daemon::connect(home, false).await {
+            if let Ok(daemon) = Daemon::connect_to_stop(home).await {
                 daemon.shutdown("cli_restart").await?;
                 wait_until_gone(home).await?;
             }

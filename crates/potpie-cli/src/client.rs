@@ -14,7 +14,7 @@ use potpie_protocol::{
     decode_response, BoundaryError, Call, DaemonStatusResult, DestructiveIntent, ErrorCategory,
     HandshakePayload, LifecycleState, Operation, OperationRequest, OperationResult, Payload,
     Request as WireRequest, RequestBody, ResponseValue, Safety, Selector, ShutdownResult,
-    CATALOG_FINGERPRINT,
+    PROTOCOL_VERSION,
 };
 use potpie_runtime::config::{read_daemon_connection, DaemonDiscovery, LocalStateError};
 use potpie_runtime::upgrade::{stores_folder, UpgradeError};
@@ -182,8 +182,18 @@ fn lost(request: &WireRequest, code: &str, message: String) -> ClientError {
     .with_detail(json!({ "dispatched": true, "outcome_unknown": changes }))
 }
 
+/// The protocol of Potpie 2.0.1.
+const OLD_PROTOCOL: i64 = 2;
+/// Its daemon gives a ticket only for its own catalog. The first is the one
+/// under Python 3.12 and 3.13, and the second the one under Python 3.14.
+const OLD_CATALOGS: [&str; 2] = [
+    "7265390c883e2004a1615a7cdc39e1f1dc2895feff0ac5f7d04570d0884c2a50",
+    "3bdf041b79b8f62765fa344a1409d1d508f8d7bf14c686aa541e6c06186c99db",
+];
+
 /// The daemon of a home, after a handshake.
 pub struct Daemon {
+    protocol_version: i64,
     discovery: DaemonDiscovery,
     token: String,
     ticket: String,
@@ -219,7 +229,37 @@ impl Daemon {
         ))
     }
 
+    /// Connects to a daemon only to stop it, which also works for one that
+    /// speaks the protocol of 2.0.1. Such a daemon serves nothing else here.
+    pub async fn connect_to_stop(home: &Path) -> Result<Self, ClientError> {
+        let refused = match Self::try_connect(home).await {
+            Err(error) if error.code == "protocol_version_incompatible" => error,
+            answered => return answered,
+        };
+        let mut daemon = Self::find(home)?;
+        daemon.protocol_version = OLD_PROTOCOL;
+        for catalog in OLD_CATALOGS {
+            let handshake = HandshakePayload {
+                client_protocol_min: OLD_PROTOCOL,
+                client_protocol_max: OLD_PROTOCOL,
+                client_operation_catalog_fingerprint: catalog.to_owned(),
+                ..Default::default()
+            };
+            if daemon.shake_hands(handshake).await.is_ok() {
+                return Ok(daemon);
+            }
+        }
+        Err(refused)
+    }
+
     async fn try_connect(home: &Path) -> Result<Self, ClientError> {
+        let mut daemon = Self::find(home)?;
+        daemon.shake_hands(HandshakePayload::default()).await?;
+        Ok(daemon)
+    }
+
+    /// Reads where the daemon listens. It is not connected yet.
+    fn find(home: &Path) -> Result<Self, ClientError> {
         let (discovery, token) = read_daemon_connection(home).map_err(|error| match error {
             LocalStateError::Io { .. } | LocalStateError::Discovery(_) => ClientError::unavailable(
                 "daemon_not_running",
@@ -228,23 +268,26 @@ impl Daemon {
             ),
             other => other.into(),
         })?;
-        let mut daemon = Self {
+        Ok(Self {
+            protocol_version: PROTOCOL_VERSION,
             discovery,
             token,
             ticket: String::new(),
             capabilities: Vec::new(),
-        };
+        })
+    }
+
+    async fn shake_hands(&mut self, handshake: HandshakePayload) -> Result<(), ClientError> {
         let handshake = RequestBody::Handshake(HandshakePayload {
-            expected_instance_id: Some(daemon.discovery.instance_id.clone()),
-            client_operation_catalog_fingerprint: CATALOG_FINGERPRINT.to_owned(),
-            ..Default::default()
+            expected_instance_id: Some(self.discovery.instance_id.clone()),
+            ..handshake
         });
-        let ResponseValue::Handshake(answer) = daemon.exchange(handshake).await? else {
+        let ResponseValue::Handshake(answer) = self.exchange(handshake).await? else {
             return Err(wrong_answer());
         };
-        daemon.ticket = answer.compatibility_ticket;
-        daemon.capabilities = answer.capabilities;
-        Ok(daemon)
+        self.ticket = answer.compatibility_ticket;
+        self.capabilities = answer.capabilities;
+        Ok(())
     }
 
     pub async fn status(&self) -> Result<DaemonStatusResult, ClientError> {
@@ -269,7 +312,8 @@ impl Daemon {
     }
 
     async fn exchange(&self, body: RequestBody) -> Result<ResponseValue, ClientError> {
-        let request = WireRequest::new(new_request_id(), body);
+        let mut request = WireRequest::new(new_request_id(), body);
+        request.protocol_version = self.protocol_version;
         self.send(&request)
             .await?
             .map_err(ClientError::from_protocol)
