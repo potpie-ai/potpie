@@ -29,15 +29,15 @@ use potpie_protocol::{
 use potpie_store_api::{
     ClaimQuery, ClaimQueryFilter, Embedder, EntityKey, Fingerprint, GraphAnalytics,
     GraphInspection, GraphJournal, GraphMutationDoor, GraphSnapshot, InboxStore, LocalStoreOptions,
-    MutationExecutionLookup, MutationId, PlanId, PlanRecord, PlanStatus, PlanStore, PotId,
-    PreparedMutation, ProvenanceContext, ReserveOutcome, ResourceChunk, ResourceDocument,
+    MutationExecutionLookup, MutationId, MutationResult, PlanId, PlanRecord, PlanStatus, PlanStore,
+    PotId, PreparedMutation, ProvenanceContext, ReserveOutcome, ResourceChunk, ResourceDocument,
     ResourceIndex, ResourceStore, Revision, StoreError, VectorIndex, WriteDisposition,
 };
 use roaring::RoaringBitmap;
 use sha2::{Digest, Sha256};
 
 use crate::config::ConfigStore;
-use crate::inbox;
+use crate::{inbox, record};
 
 /// Resolve the active `ConfigurableEmbedder` from `ConfigStore` (`embedder`,
 /// `embedding_model`, `embedding_cache`).
@@ -220,6 +220,17 @@ struct PendingPlanBatch {
     provenance: ProvenanceContext,
 }
 
+/// What one write did.
+pub(crate) struct Written {
+    /// An earlier attempt had already saved it.
+    pub replayed: bool,
+    pub revision: Revision,
+    pub result: MutationResult,
+    pub mutation_id: Option<MutationId>,
+    pub plan_id: Option<PlanId>,
+    pub claim_keys: Vec<String>,
+}
+
 /// Core typed operation engine generic over the C5 storage traits.
 pub struct EngineRuntime<G, P, V, E = DeterministicHashEmbedder> {
     graph: Arc<G>,
@@ -334,7 +345,9 @@ where
         actor_id: &str,
     ) -> Result<ResponseValue, BoundaryError> {
         match call {
-            Call::Catalog(payload) => self.execute(pot_id, payload).map(ResponseValue::Operation),
+            Call::Catalog(payload) => self
+                .execute(pot_id, payload, actor_id)
+                .map(ResponseValue::Operation),
             Call::Extension { name, payload } => {
                 let operation = Operation::from_name(&name).ok_or_else(|| unregistered(&name))?;
                 self.dispatch(pot_id, operation, &payload.into(), actor_id)
@@ -350,6 +363,7 @@ where
         &self,
         pot_id: &PotId,
         payload: Payload,
+        actor_id: &str,
     ) -> Result<OperationResult, BoundaryError> {
         match payload {
             Payload::InboxAdd(request) => {
@@ -373,6 +387,11 @@ where
             }
             Payload::InboxClose(request) => inbox::close(self.require_inbox()?, pot_id, &request)
                 .map(OperationResult::InboxClose),
+            Payload::Record(request) => {
+                let prepared = record::prepare(pot_id, &request)?;
+                let written = self.write(pot_id, &prepared.request, None, "record", actor_id);
+                record::receipt(pot_id, &prepared, written).map(OperationResult::Record)
+            }
             other => Err(unregistered(other.operation().as_str())),
         }
     }
@@ -388,8 +407,7 @@ where
         match operation {
             Operation::DataPlaneStatus => self.op_data_plane_status(pot_id),
             Operation::Catalog => self.op_catalog(pot_id),
-            Operation::Record => self.op_record(pot_id, payload, actor_id),
-            Operation::Mutate => self.op_record(pot_id, payload, actor_id),
+            Operation::Mutate => self.op_mutate(pot_id, payload, actor_id),
             Operation::Propose => self.op_propose(pot_id, payload, actor_id),
             Operation::Commit => self.op_commit(pot_id, payload),
             Operation::CommitStatus => self.op_commit_status(pot_id, payload),
@@ -524,142 +542,171 @@ where
         }))
     }
 
-    fn op_record(
+    fn op_mutate(
         &self,
         pot_id: &PotId,
         payload: &serde_json::Value,
         actor_id: &str,
     ) -> Result<serde_json::Value, BoundaryError> {
+        let request = parse_semantic_request(pot_id, payload, actor_id)?;
+        let text = |field| payload.get(field).and_then(serde_json::Value::as_str);
+        let mutation_id = text("mutation_id").map(MutationId::from);
+        let message = text("message").unwrap_or("mutate");
+        let written = self.write(pot_id, &request, mutation_id, message, actor_id)?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "disposition": if written.replayed {
+                WriteDisposition::Replayed
+            } else {
+                WriteDisposition::Applied
+            },
+            "revision": written.revision.0,
+            "entities_written": written.result.entities_written,
+            "claims_written": written.result.claims_written,
+            "claims_closed": written.result.claims_closed,
+            "commit_id": written.result.commit_id,
+            "plan_id": written.plan_id,
+        }))
+    }
+
+    /// Validates, lowers and applies `request` at the current revision.
+    ///
+    /// A request with an idempotency key is applied once. Its key also names
+    /// the mutation, in place of `mutation_id`.
+    fn write(
+        &self,
+        pot_id: &PotId,
+        request: &SemanticMutationRequest,
+        mutation_id: Option<MutationId>,
+        message: &str,
+        actor_id: &str,
+    ) -> Result<Written, BoundaryError> {
         let now = now_utc_micros();
-        let req = parse_record_or_semantic_request(pot_id, payload, actor_id)?;
-        let req_fp = Fingerprint(request_fingerprint(&req));
-
-        let idem_key = req.idempotency_key.clone();
-        let mutation_id = if let Some(ref k) = idem_key {
-            Some(MutationId(format!("record:{k}")))
-        } else {
-            payload
-                .get("mutation_id")
-                .and_then(serde_json::Value::as_str)
-                .map(|s| MutationId(s.to_string()))
-        };
-
-        let batch = lower_semantic_request(&req, now).map_err(|e| {
+        let key = request.idempotency_key.as_deref();
+        let mutation_id = key
+            .map(|key| MutationId(format!("record:{key}")))
+            .or(mutation_id);
+        let batch = lower_semantic_request(request, now).map_err(|e| {
             BoundaryError::domain(
                 "validation_error",
                 format!("mutation validation failed: {e}"),
             )
         })?;
+        let claim_keys = batch
+            .edge_upserts
+            .iter()
+            .filter_map(|edge| edge.properties.get("claim_key")?.as_str())
+            .map(str::to_owned)
+            .collect();
         let prepared = PreparedMutation::from_batch(mutation_id.clone(), batch);
 
-        // Enforce IdempotencyKeyV2 when caller supplied an idempotency_key.
-        let mut plan_id_out: Option<String> = None;
-        if let Some(ref key) = idem_key {
-            let candidate = PlanRecord {
-                plan_id: PlanId(format!("plan_{}", uuid::Uuid::new_v4().simple())),
-                pot_id: pot_id.clone(),
-                idempotency_key: Some(key.clone()),
-                request_fingerprint: req_fp.clone(),
-                batch_fingerprint: Some(prepared.batch_fingerprint.clone()),
-                status: PlanStatus::Applying,
-                reserves_idempotency: true,
-                mutation_id: mutation_id.clone(),
-                committed_revision: None,
-                created_at: now,
-                updated_at: now,
-            };
-            let outcome = self
-                .plans
-                .reserve_idempotency(&candidate, key, &req_fp, true)
-                .map_err(store_to_proto)?;
-            match outcome {
-                ReserveOutcome::ExistingOwner(existing) => {
-                    plan_id_out = Some(existing.plan_id.0.clone());
-                    if let Some(ref mid) = existing.mutation_id {
-                        let fp = existing
-                            .batch_fingerprint
-                            .as_ref()
-                            .unwrap_or(&prepared.batch_fingerprint);
-                        match self
-                            .graph
-                            .lookup_execution(pot_id, mid, fp)
-                            .map_err(store_to_proto)?
-                        {
-                            MutationExecutionLookup::Found(receipt) => {
-                                return Ok(serde_json::json!({
-                                    "ok": true,
-                                    "disposition": WriteDisposition::Replayed,
-                                    "revision": receipt.revision.0,
-                                    "entities_written": receipt.result.entities_written,
-                                    "claims_written": receipt.result.claims_written,
-                                    "claims_closed": receipt.result.claims_closed,
-                                    "commit_id": receipt.result.commit_id,
-                                    "plan_id": existing.plan_id.0,
-                                }));
-                            }
-                            MutationExecutionLookup::FingerprintMismatch { .. } => {
-                                return Err(BoundaryError::domain(
-                                    "idempotency_conflict",
-                                    "existing mutation receipt fingerprint mismatch",
-                                ));
-                            }
-                            MutationExecutionLookup::NotFound => {}
-                        }
-                    }
+        let plan = match key {
+            Some(key) => Some(self.reserve(pot_id, request, key, &prepared, now)?),
+            None => None,
+        };
+        let plan_id = plan.as_ref().map(|plan| plan.plan_id.clone());
+        if let Some(PlanRecord {
+            mutation_id: Some(mutation_id),
+            batch_fingerprint,
+            ..
+        }) = &plan
+        {
+            let fingerprint = batch_fingerprint
+                .as_ref()
+                .unwrap_or(&prepared.batch_fingerprint);
+            match self
+                .graph
+                .lookup_execution(pot_id, mutation_id, fingerprint)
+                .map_err(store_to_proto)?
+            {
+                MutationExecutionLookup::Found(receipt) => {
+                    return Ok(Written {
+                        replayed: true,
+                        revision: receipt.revision,
+                        result: receipt.result,
+                        mutation_id: Some(mutation_id.clone()),
+                        plan_id,
+                        claim_keys,
+                    });
                 }
-                ReserveOutcome::Reserved(reserved) => {
-                    plan_id_out = Some(reserved.plan_id.0.clone());
+                MutationExecutionLookup::FingerprintMismatch { .. } => {
+                    return Err(BoundaryError::domain(
+                        "idempotency_conflict",
+                        "existing mutation receipt fingerprint mismatch",
+                    ));
                 }
+                MutationExecutionLookup::NotFound => {}
             }
         }
 
         let expected_version = self.graph.current_version(pot_id).map_err(store_to_proto)?;
-        let prov = ProvenanceContext {
+        let provenance = ProvenanceContext {
             actor_user_id: Some(actor_id.to_string()),
             actor_surface: Some("runtime".to_string()),
-            message: payload
-                .get("message")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-                .or_else(|| Some("record".to_string())),
+            message: Some(message.to_owned()),
             origin: Some("record".to_string()),
             committed_at: Some(now),
             ..Default::default()
         };
-
         let applied = self
             .graph
-            .compare_and_apply(pot_id, expected_version, &prepared, Some(&prov))
+            .compare_and_apply(pot_id, expected_version, &prepared, Some(&provenance))
             .map_err(store_to_proto)?;
-
-        if applied.disposition == WriteDisposition::Applied {
+        let replayed = applied.disposition != WriteDisposition::Applied;
+        if !replayed {
             self.index_pot_claims(pot_id).map_err(store_to_proto)?;
         }
 
-        if let Some(ref pid) = plan_id_out {
-            if let Some(mut rec) = self
-                .plans
-                .get(pot_id, &PlanId(pid.clone()))
-                .map_err(store_to_proto)?
-            {
-                let before = rec.clone();
-                rec.status = PlanStatus::Committed;
-                rec.committed_revision = Some(applied.revision);
-                rec.updated_at = now_utc_micros();
-                let _ = self.plans.compare_and_set(&before, &rec);
-            }
+        if let Some(plan) = plan {
+            let mut committed = plan.clone();
+            committed.status = PlanStatus::Committed;
+            // An earlier attempt may have stopped before it wrote its batch.
+            committed.batch_fingerprint = Some(prepared.batch_fingerprint.clone());
+            committed.committed_revision = Some(applied.revision);
+            committed.updated_at = now_utc_micros();
+            // The receipt decides a retry, so a lost status change is harmless.
+            let _ = self.plans.compare_and_set(&plan, &committed);
         }
+        Ok(Written {
+            replayed,
+            revision: applied.revision,
+            result: applied.result,
+            mutation_id,
+            plan_id,
+            claim_keys,
+        })
+    }
 
-        Ok(serde_json::json!({
-            "ok": true,
-            "disposition": applied.disposition,
-            "revision": applied.revision.0,
-            "entities_written": applied.result.entities_written,
-            "claims_written": applied.result.claims_written,
-            "claims_closed": applied.result.claims_closed,
-            "commit_id": applied.result.commit_id,
-            "plan_id": plan_id_out,
-        }))
+    /// The plan that owns `key`: a new one, or the one of an earlier attempt
+    /// at the same request.
+    fn reserve(
+        &self,
+        pot_id: &PotId,
+        request: &SemanticMutationRequest,
+        key: &str,
+        prepared: &PreparedMutation,
+        now: UtcMicros,
+    ) -> Result<PlanRecord, BoundaryError> {
+        let fingerprint = Fingerprint(request_fingerprint(request));
+        let candidate = PlanRecord {
+            plan_id: PlanId(format!("plan_{}", uuid::Uuid::new_v4().simple())),
+            pot_id: pot_id.clone(),
+            idempotency_key: Some(key.to_owned()),
+            request_fingerprint: fingerprint.clone(),
+            batch_fingerprint: Some(prepared.batch_fingerprint.clone()),
+            status: PlanStatus::Applying,
+            reserves_idempotency: true,
+            mutation_id: prepared.mutation_id.clone(),
+            committed_revision: None,
+            created_at: now,
+            updated_at: now,
+        };
+        self.plans
+            .reserve_idempotency(&candidate, key, &fingerprint, true)
+            .map(|outcome| match outcome {
+                ReserveOutcome::ExistingOwner(plan) | ReserveOutcome::Reserved(plan) => plan,
+            })
+            .map_err(store_to_proto)
     }
 
     fn op_propose(
@@ -669,7 +716,7 @@ where
         actor_id: &str,
     ) -> Result<serde_json::Value, BoundaryError> {
         let now = now_utc_micros();
-        let req = parse_record_or_semantic_request(pot_id, payload, actor_id)?;
+        let req = parse_semantic_request(pot_id, payload, actor_id)?;
         let expected_version = self.graph.current_version(pot_id).map_err(store_to_proto)?;
         let batch = lower_semantic_request(&req, now).map_err(|e| {
             BoundaryError::domain(
@@ -987,7 +1034,7 @@ where
                     .search_filtered(pot_id, &qvec, &bitmap, claims.len().min(500))
                     .map_err(store_to_proto)?;
                 // Lazy backfill if claims were inserted directly into the graph
-                // store without going through `op_record`/`op_commit`.
+                // store without going through `write`/`op_commit`.
                 if hits.is_empty() {
                     self.index_pot_claims(pot_id).map_err(store_to_proto)?;
                     hits = self
@@ -1820,7 +1867,7 @@ fn default_label_for_pattern(pat: EndpointPattern) -> EntityLabel {
 /// Convert either a full `SemanticMutationRequest` JSON payload (`operations` array)
 /// or a CLI-friendly shorthand (`subject`, `predicate`, `object`, `summary`, `truth`,
 /// `idempotency_key`) into a canonical `SemanticMutationRequest`.
-fn parse_record_or_semantic_request(
+fn parse_semantic_request(
     pot_id: &PotId,
     payload: &serde_json::Value,
     actor_id: &str,
@@ -1903,13 +1950,13 @@ fn parse_record_or_semantic_request(
     } else if truth.requires_strong_evidence() {
         vec![EvidenceRef {
             source_ref: format!("cli:record:{actor_id}"),
-            authority: SourceAuthority::UserStatement,
+            authority: Some(SourceAuthority::UserStatement),
             metadata: BTreeMap::new(),
         }]
     } else {
         vec![EvidenceRef {
             source_ref: format!("cli:record:{actor_id}"),
-            authority: SourceAuthority::AgentObservation,
+            authority: Some(SourceAuthority::AgentObservation),
             metadata: BTreeMap::new(),
         }]
     };
@@ -1943,6 +1990,7 @@ fn parse_record_or_semantic_request(
         reason: None,
         superseded_by: None,
         patch: BTreeMap::new(),
+        extra: BTreeMap::new(),
     };
 
     Ok(SemanticMutationRequest {

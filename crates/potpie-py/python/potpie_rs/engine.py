@@ -96,28 +96,27 @@ class ContextEngine:
 
     def record(
         self,
+        record_type: str,
+        summary: str,
         *,
-        subject: str,
-        predicate: str,
-        object: str,
-        summary: str | None = None,
-        truth: str = "agent_claim",
-        environment: str | None = None,
+        details: Mapping[str, Any] | None = None,
+        scope: Mapping[str, Any] | None = None,
+        source_refs: Sequence[str] = (),
         idempotency_key: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
     ) -> Outcome[dict[str, Any]]:
-        payload: dict[str, Any] = {
-            "subject": subject,
-            "predicate": predicate,
-            "object": object,
-            "truth": truth,
-        }
-        if summary is not None:
-            payload["summary"] = summary
-        if environment is not None:
-            payload["environment"] = environment
-        if idempotency_key is not None:
-            payload["idempotency_key"] = idempotency_key
-        return self.call("record", payload)
+        return self.call(
+            "record",
+            {
+                "record_type": record_type,
+                "summary": summary,
+                "details": dict(details or {}),
+                "scope": dict(scope or {}),
+                "source_refs": list(source_refs),
+                "idempotency_key": idempotency_key,
+                "metadata": dict(metadata or {}),
+            },
+        )
 
     def search(
         self,
@@ -159,6 +158,9 @@ class ContextEngine:
         self, key: str, *, depth: int = 1, limit: int | None = None
     ) -> Outcome[dict[str, Any]]:
         return self.call("neighborhood", {"key": key, "depth": depth, "limit": limit})
+
+    def mutate(self, payload: Mapping[str, Any]) -> Outcome[dict[str, Any]]:
+        return self.call("mutate", payload)
 
     def propose(self, payload: Mapping[str, Any]) -> Outcome[dict[str, Any]]:
         return self.call("propose", payload)

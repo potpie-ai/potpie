@@ -19,5 +19,6 @@ pub mod coordinator;
 pub mod endpoint;
 mod inbox;
 pub mod protocol;
+mod record;
 mod selection;
 pub mod service;

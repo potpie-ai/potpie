@@ -6,6 +6,7 @@ import asyncio
 import concurrent.futures
 import json
 from pathlib import Path
+from typing import Any
 
 import potpie_rs
 from potpie_rs import (
@@ -59,34 +60,40 @@ def test_lmdb_engine_lifecycle_reopen_persistence_and_rollback(tmp_path: Path) -
     engine = create_engine(home_dir=home, backend="lmdb", pot_id="pot-billing")
     assert engine.backend_profile == "lmdb"
 
-    # 1. Record + idempotent replay
-    r1 = engine.record(
-        subject="service:billing-api",
-        predicate="USES",
-        object="datastore:invoices-db",
-        summary="billing-api writes invoice rows to invoices-db",
-        idempotency_key="py-idem-1",
+    # 1. Mutate + idempotent replay
+    r1 = engine.mutate(
+        {
+            "subject": "service:billing-api",
+            "predicate": "USES",
+            "object": "datastore:invoices-db",
+            "summary": "billing-api writes invoice rows to invoices-db",
+            "idempotency_key": "py-idem-1",
+        }
     )
     assert isinstance(r1, Success)
     assert r1.value["disposition"] == "applied"
     assert r1.value["revision"] == 1
 
-    r2 = engine.record(
-        subject="service:billing-api",
-        predicate="USES",
-        object="datastore:invoices-db",
-        summary="billing-api writes invoice rows to invoices-db",
-        idempotency_key="py-idem-1",
+    r2 = engine.mutate(
+        {
+            "subject": "service:billing-api",
+            "predicate": "USES",
+            "object": "datastore:invoices-db",
+            "summary": "billing-api writes invoice rows to invoices-db",
+            "idempotency_key": "py-idem-1",
+        }
     )
     assert isinstance(r2, Success)
     assert r2.value["disposition"] == "replayed"
     assert r2.value["revision"] == 1
 
     # 2. Invalid ontology endpoint rejected as DomainError
-    bad = engine.record(
-        subject="service:billing-api",
-        predicate="DEPENDS_ON",
-        object="datastore:invoices-db",
+    bad = engine.mutate(
+        {
+            "subject": "service:billing-api",
+            "predicate": "DEPENDS_ON",
+            "object": "datastore:invoices-db",
+        }
     )
     assert isinstance(bad, Failure)
     assert isinstance(bad.error, DomainError)
@@ -137,11 +144,13 @@ def test_lmdb_engine_lifecycle_reopen_persistence_and_rollback(tmp_path: Path) -
 def test_memory_engine_async_and_multithreaded_gil_release() -> None:
     with create_engine(backend="memory", pot_id="mem-pot") as engine:
         for i in range(10):
-            res = engine.record(
-                subject=f"service:svc-{i}",
-                predicate="DEPENDS_ON",
-                object="service:shared-core",
-                summary=f"service {i} depends on shared core",
+            res = engine.mutate(
+                {
+                    "subject": f"service:svc-{i}",
+                    "predicate": "DEPENDS_ON",
+                    "object": "service:shared-core",
+                    "summary": f"service {i} depends on shared core",
+                }
             )
             assert isinstance(res, Success)
 
@@ -211,13 +220,13 @@ def test_managed_host_operation_endpoint_from_python(tmp_path: Path) -> None:
     assert sd.status == 403
     assert sd.json()["outcome"]["error"]["code"] == "host_control_refused"
 
-    # 200 on stateless engine operation (record + search)
+    # 200 on stateless engine operation (mutate)
     rec = ep.handle(
         json.dumps(
             {
                 "protocol_version": 3,
                 "request_id": "r-rec",
-                "operation": "record",
+                "operation": "mutate",
                 "selector": {"kind": "active", "value": None},
                 "payload": {
                     "subject": "service:gateway",
@@ -323,3 +332,27 @@ def test_inbox_and_sqlite_fts5_resources_persist_across_reopen(tmp_path: Path) -
         removed_out = eng2.resource_rm("oauth-spec")
         assert isinstance(removed_out, Success)
         assert removed_out.value["removed"] is True
+
+
+def test_record_saves_once_and_reports_a_refusal_as_an_answer() -> None:
+    with create_engine(backend="memory", pot_id="mem-pot") as engine:
+
+        def record(**fields: Any) -> dict[str, Any]:
+            out = engine.record("fix", "Raise the pool size", **fields)
+            assert isinstance(out, Success), out
+            return out.value
+
+        saved = record(details={"fix_steps": ["pool_size=20"]})
+        assert (saved["status"], saved["mutations_applied"]) == ("recorded", 2)
+        again = record(details={"fix_steps": ["pool_size=20"]})
+        assert (again["status"], again["mutations_applied"]) == ("duplicate", 0)
+        assert again["record_id"] == saved["record_id"]
+        assert record(details={"fix_steps": ["pool_size=40"]})["status"] == "recorded"
+
+        assert record(idempotency_key="k")["accepted"] is True
+        reused = record(idempotency_key="k", details={"root_cause": "other"})
+        assert (reused["accepted"], reused["status"]) == (False, "rejected")
+
+        unknown = engine.record("wish", "s")
+        assert isinstance(unknown, Failure)
+        assert unknown.error.code == "validation_error"

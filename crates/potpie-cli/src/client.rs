@@ -317,7 +317,7 @@ fn new_request_id() -> String {
     format!("req-{}", uuid::Uuid::new_v4().simple())
 }
 
-fn wrong_answer() -> ClientError {
+pub fn wrong_answer() -> ClientError {
     ClientError::unavailable(
         "response_malformed",
         "the daemon answered a different request",

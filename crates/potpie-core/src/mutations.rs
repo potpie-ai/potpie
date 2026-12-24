@@ -6,20 +6,23 @@
 //! `semantic_mutation_validator.py`, `semantic_mutation_lowering.py`, and
 //! `mutation_execution.py`.
 
-use std::collections::BTreeMap;
+use std::collections::btree_map::{BTreeMap, Entry};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
 use crate::claims::{ClaimWriteResolution, UtcMicros};
 use crate::identity::{
-    edge_identity_key, entity_key_matches_label, entity_key_prefix, make_claim_key,
-    normalize_entity_key, sha256_hex, sha256_hex_prefix,
+    canonical_entity_key, edge_identity_key, entity_key_matches_label, entity_key_prefix,
+    make_claim_key, normalize_entity_key, sha256_hex, sha256_hex_prefix,
 };
 use crate::ontology::{
     EdgeType, EntityLabel, SemanticMutationOp, SourceAuthority, TruthClass, GRAPH_CONTRACT_VERSION,
     ONTOLOGY_VERSION,
 };
+
+/// The longest summary an entity keeps, before the ellipsis.
+const MAX_SUMMARY_CHARS: usize = 320;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum MutationValidationError {
@@ -43,10 +46,23 @@ pub enum MutationRisk {
     High,
 }
 
+fn trimmed<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    Ok(String::deserialize(input)?.trim().to_owned())
+}
+
+fn trimmed_or_none<'de, D: Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    let text = Option::<String>::deserialize(input)?;
+    Ok(text
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceRef {
+    #[serde(deserialize_with = "trimmed")]
     pub source_ref: String,
-    pub authority: SourceAuthority,
+    #[serde(default)]
+    pub authority: Option<SourceAuthority>,
     #[serde(default)]
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
@@ -56,11 +72,11 @@ pub struct GraphEntityRef {
     pub key: String,
     #[serde(rename = "type", default)]
     pub entity_type: Option<EntityLabel>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "trimmed_or_none")]
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "trimmed_or_none")]
     pub summary: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "trimmed_or_none")]
     pub description: Option<String>,
     #[serde(default)]
     pub properties: BTreeMap<String, serde_json::Value>,
@@ -73,7 +89,7 @@ pub struct SemanticMutation {
     pub subject: Option<GraphEntityRef>,
     #[serde(default)]
     pub object: Option<GraphEntityRef>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "trimmed_or_none")]
     pub predicate: Option<String>,
     #[serde(default)]
     pub value: Option<serde_json::Value>,
@@ -81,11 +97,11 @@ pub struct SemanticMutation {
     pub truth: Option<TruthClass>,
     #[serde(default)]
     pub confidence: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "trimmed_or_none")]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "trimmed_or_none")]
     pub environment: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "trimmed_or_none")]
     pub subgraph: Option<String>,
     #[serde(default)]
     pub evidence: Vec<EvidenceRef>,
@@ -97,23 +113,26 @@ pub struct SemanticMutation {
     pub observed_at: Option<UtcMicros>,
     #[serde(default)]
     pub occurred_at: Option<UtcMicros>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "trimmed_or_none")]
     pub verb: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "trimmed_or_none")]
     pub reason: Option<String>,
     #[serde(default)]
     pub superseded_by: Option<GraphEntityRef>,
     #[serde(default)]
     pub patch: BTreeMap<String, serde_json::Value>,
+    /// Facts about the claim itself, such as its code scope.
+    #[serde(default)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MutationActor {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "trimmed_or_none")]
     pub surface: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "trimmed_or_none")]
     pub harness: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "trimmed_or_none")]
     pub user: Option<String>,
 }
 
@@ -208,9 +227,9 @@ pub fn check_evidence_gate(truth: TruthClass, evidence: &[EvidenceRef]) -> bool 
     if !truth.requires_strong_evidence() {
         return true;
     }
-    evidence
-        .iter()
-        .any(|ev| !ev.source_ref.trim().is_empty() && ev.authority.is_strong())
+    evidence.iter().any(|ev| {
+        !ev.source_ref.trim().is_empty() && ev.authority.is_some_and(SourceAuthority::is_strong)
+    })
 }
 
 /// MUT-3: Validate an entity reference's key prefix against its declared label.
@@ -280,48 +299,160 @@ pub fn validate_semantic_request(
 
     let mut worst_risk = MutationRisk::Low;
     for (index, op) in request.operations.iter().enumerate() {
-        let risk = op_risk(op.op, op.truth);
-        if risk > worst_risk {
-            worst_risk = risk;
-        }
+        worst_risk = worst_risk.max(validate_operation(index, op)?);
+    }
+    Ok(worst_risk)
+}
 
-        let truth = op.truth.unwrap_or(TruthClass::AgentClaim);
-        if matches!(
-            op.op,
-            SemanticMutationOp::LinkEntities
-                | SemanticMutationOp::AssertClaim
-                | SemanticMutationOp::SupersedeClaim
-        ) && !check_evidence_gate(truth, &op.evidence)
-        {
+/// Validate one operation of a request and classify its risk.
+pub fn validate_operation(
+    index: usize,
+    op: &SemanticMutation,
+) -> Result<MutationRisk, MutationValidationError> {
+    let truth = op.truth.unwrap_or(TruthClass::AgentClaim);
+    if matches!(
+        op.op,
+        SemanticMutationOp::LinkEntities
+            | SemanticMutationOp::AssertClaim
+            | SemanticMutationOp::SupersedeClaim
+    ) && !check_evidence_gate(truth, &op.evidence)
+    {
+        return Err(MutationValidationError::OperationInvalid {
+            index,
+            code: "missing_evidence",
+            message: format!(
+                "truth class '{}' requires at least one strong-authority evidence reference",
+                truth.as_str()
+            ),
+        });
+    }
+
+    if let Some(conf) = op.confidence {
+        if !conf.is_finite() || !(0.0..=1.0).contains(&conf) {
             return Err(MutationValidationError::OperationInvalid {
                 index,
-                code: "missing_evidence",
-                message: format!(
-                    "truth class '{}' requires at least one strong-authority evidence reference",
-                    truth.as_str()
-                ),
+                code: "invalid_confidence",
+                message: "confidence must be finite and within [0.0, 1.0]".to_string(),
             });
         }
+    }
 
-        if let Some(conf) = op.confidence {
-            if !conf.is_finite() || !(0.0..=1.0).contains(&conf) {
-                return Err(MutationValidationError::OperationInvalid {
-                    index,
-                    code: "invalid_confidence",
-                    message: "confidence must be finite and within [0.0, 1.0]".to_string(),
-                });
-            }
-        }
-
-        match op.op {
-            SemanticMutationOp::UpsertEntity | SemanticMutationOp::PatchEntity => {
-                let subj = op.subject.as_ref().ok_or_else(|| {
-                    MutationValidationError::OperationInvalid {
+    match op.op {
+        SemanticMutationOp::UpsertEntity | SemanticMutationOp::PatchEntity => {
+            let subj =
+                op.subject
+                    .as_ref()
+                    .ok_or_else(|| MutationValidationError::OperationInvalid {
                         index,
                         code: "missing_subject",
                         message: "operation requires a subject entity".to_string(),
+                    })?;
+            validate_entity_ref_prefix(subj).map_err(|msg| {
+                MutationValidationError::OperationInvalid {
+                    index,
+                    code: "invalid_entity_prefix",
+                    message: msg.to_string(),
+                }
+            })?;
+        }
+        SemanticMutationOp::LinkEntities
+        | SemanticMutationOp::AssertClaim
+        | SemanticMutationOp::SupersedeClaim => {
+            let subj =
+                op.subject
+                    .as_ref()
+                    .ok_or_else(|| MutationValidationError::OperationInvalid {
+                        index,
+                        code: "missing_subject",
+                        message: "claim operation requires a subject entity".to_string(),
+                    })?;
+            let subj_label = validate_entity_ref_prefix(subj).map_err(|msg| {
+                MutationValidationError::OperationInvalid {
+                    index,
+                    code: "invalid_entity_prefix",
+                    message: msg.to_string(),
+                }
+            })?;
+
+            let pred_raw = op.predicate.as_deref().unwrap_or("").trim();
+            if pred_raw.is_empty() {
+                return Err(MutationValidationError::OperationInvalid {
+                    index,
+                    code: "missing_predicate",
+                    message: "claim operation requires a predicate".to_string(),
+                });
+            }
+            let pred_upper = pred_raw.to_ascii_uppercase();
+            let edge_type = EdgeType::from_name(&pred_upper).ok_or_else(|| {
+                MutationValidationError::OperationInvalid {
+                    index,
+                    code: "unknown_predicate",
+                    message: format!("unknown predicate {pred_raw:?}"),
+                }
+            })?;
+
+            if let Some(obj) = op.object.as_ref() {
+                let obj_label = validate_entity_ref_prefix(obj).map_err(|msg| {
+                    MutationValidationError::OperationInvalid {
+                        index,
+                        code: "invalid_entity_prefix",
+                        message: msg.to_string(),
                     }
                 })?;
+                if !edge_type.allows_endpoints(subj_label, obj_label) {
+                    return Err(MutationValidationError::OperationInvalid {
+                        index,
+                        code: "invalid_endpoints",
+                        message: format!(
+                            "{} does not allow {:?} -> {:?}",
+                            edge_type.spec().name,
+                            subj_label,
+                            obj_label
+                        ),
+                    });
+                }
+            } else if matches!(
+                op.op,
+                SemanticMutationOp::LinkEntities | SemanticMutationOp::SupersedeClaim
+            ) {
+                return Err(MutationValidationError::OperationInvalid {
+                    index,
+                    code: "missing_object",
+                    message: "operation requires an object entity".to_string(),
+                });
+            }
+
+            if op.op == SemanticMutationOp::SupersedeClaim {
+                let replacement = op.superseded_by.as_ref().ok_or_else(|| {
+                    MutationValidationError::OperationInvalid {
+                        index,
+                        code: "missing_superseded_by",
+                        message: "supersede_claim requires superseded_by".to_string(),
+                    }
+                })?;
+                let repl_label = validate_entity_ref_prefix(replacement).map_err(|msg| {
+                    MutationValidationError::OperationInvalid {
+                        index,
+                        code: "invalid_entity_prefix",
+                        message: msg.to_string(),
+                    }
+                })?;
+                if !edge_type.allows_endpoints(subj_label, repl_label) {
+                    return Err(MutationValidationError::OperationInvalid {
+                        index,
+                        code: "invalid_endpoints",
+                        message: format!(
+                            "{} does not allow replacement {:?} -> {:?}",
+                            edge_type.spec().name,
+                            subj_label,
+                            repl_label
+                        ),
+                    });
+                }
+            }
+        }
+        SemanticMutationOp::EndRelationValidity | SemanticMutationOp::RetractClaim => {
+            if let Some(subj) = op.subject.as_ref() {
                 validate_entity_ref_prefix(subj).map_err(|msg| {
                     MutationValidationError::OperationInvalid {
                         index,
@@ -330,147 +461,49 @@ pub fn validate_semantic_request(
                     }
                 })?;
             }
-            SemanticMutationOp::LinkEntities
-            | SemanticMutationOp::AssertClaim
-            | SemanticMutationOp::SupersedeClaim => {
-                let subj = op.subject.as_ref().ok_or_else(|| {
-                    MutationValidationError::OperationInvalid {
-                        index,
-                        code: "missing_subject",
-                        message: "claim operation requires a subject entity".to_string(),
-                    }
-                })?;
-                let subj_label = validate_entity_ref_prefix(subj).map_err(|msg| {
+            if let Some(obj) = op.object.as_ref() {
+                validate_entity_ref_prefix(obj).map_err(|msg| {
                     MutationValidationError::OperationInvalid {
                         index,
                         code: "invalid_entity_prefix",
                         message: msg.to_string(),
                     }
                 })?;
-
-                let pred_raw = op.predicate.as_deref().unwrap_or("").trim();
-                if pred_raw.is_empty() {
-                    return Err(MutationValidationError::OperationInvalid {
-                        index,
-                        code: "missing_predicate",
-                        message: "claim operation requires a predicate".to_string(),
-                    });
-                }
-                let pred_upper = pred_raw.to_ascii_uppercase();
-                let edge_type = EdgeType::from_name(&pred_upper).ok_or_else(|| {
+            }
+        }
+        SemanticMutationOp::AppendEvent
+        | SemanticMutationOp::MergeDuplicateEntities
+        | SemanticMutationOp::TransitionState => {
+            if let Some(subj) = op.subject.as_ref() {
+                validate_entity_ref_prefix(subj).map_err(|msg| {
                     MutationValidationError::OperationInvalid {
                         index,
-                        code: "unknown_predicate",
-                        message: format!("unknown predicate {pred_raw:?}"),
+                        code: "invalid_entity_prefix",
+                        message: msg.to_string(),
                     }
                 })?;
-
-                if let Some(obj) = op.object.as_ref() {
-                    let obj_label = validate_entity_ref_prefix(obj).map_err(|msg| {
-                        MutationValidationError::OperationInvalid {
-                            index,
-                            code: "invalid_entity_prefix",
-                            message: msg.to_string(),
-                        }
-                    })?;
-                    if !edge_type.allows_endpoints(subj_label, obj_label) {
-                        return Err(MutationValidationError::OperationInvalid {
-                            index,
-                            code: "invalid_endpoints",
-                            message: format!(
-                                "{} does not allow {:?} -> {:?}",
-                                edge_type.spec().name,
-                                subj_label,
-                                obj_label
-                            ),
-                        });
-                    }
-                } else if matches!(
-                    op.op,
-                    SemanticMutationOp::LinkEntities | SemanticMutationOp::SupersedeClaim
-                ) {
-                    return Err(MutationValidationError::OperationInvalid {
+            }
+            if let Some(obj) = op.object.as_ref() {
+                validate_entity_ref_prefix(obj).map_err(|msg| {
+                    MutationValidationError::OperationInvalid {
                         index,
-                        code: "missing_object",
-                        message: "operation requires an object entity".to_string(),
-                    });
-                }
-
-                if op.op == SemanticMutationOp::SupersedeClaim {
-                    let replacement = op.superseded_by.as_ref().ok_or_else(|| {
-                        MutationValidationError::OperationInvalid {
-                            index,
-                            code: "missing_superseded_by",
-                            message: "supersede_claim requires superseded_by".to_string(),
-                        }
-                    })?;
-                    let repl_label = validate_entity_ref_prefix(replacement).map_err(|msg| {
-                        MutationValidationError::OperationInvalid {
-                            index,
-                            code: "invalid_entity_prefix",
-                            message: msg.to_string(),
-                        }
-                    })?;
-                    if !edge_type.allows_endpoints(subj_label, repl_label) {
-                        return Err(MutationValidationError::OperationInvalid {
-                            index,
-                            code: "invalid_endpoints",
-                            message: format!(
-                                "{} does not allow replacement {:?} -> {:?}",
-                                edge_type.spec().name,
-                                subj_label,
-                                repl_label
-                            ),
-                        });
+                        code: "invalid_entity_prefix",
+                        message: msg.to_string(),
                     }
-                }
-            }
-            SemanticMutationOp::EndRelationValidity | SemanticMutationOp::RetractClaim => {
-                if let Some(subj) = op.subject.as_ref() {
-                    validate_entity_ref_prefix(subj).map_err(|msg| {
-                        MutationValidationError::OperationInvalid {
-                            index,
-                            code: "invalid_entity_prefix",
-                            message: msg.to_string(),
-                        }
-                    })?;
-                }
-                if let Some(obj) = op.object.as_ref() {
-                    validate_entity_ref_prefix(obj).map_err(|msg| {
-                        MutationValidationError::OperationInvalid {
-                            index,
-                            code: "invalid_entity_prefix",
-                            message: msg.to_string(),
-                        }
-                    })?;
-                }
-            }
-            SemanticMutationOp::AppendEvent
-            | SemanticMutationOp::MergeDuplicateEntities
-            | SemanticMutationOp::TransitionState => {
-                if let Some(subj) = op.subject.as_ref() {
-                    validate_entity_ref_prefix(subj).map_err(|msg| {
-                        MutationValidationError::OperationInvalid {
-                            index,
-                            code: "invalid_entity_prefix",
-                            message: msg.to_string(),
-                        }
-                    })?;
-                }
-                if let Some(obj) = op.object.as_ref() {
-                    validate_entity_ref_prefix(obj).map_err(|msg| {
-                        MutationValidationError::OperationInvalid {
-                            index,
-                            code: "invalid_entity_prefix",
-                            message: msg.to_string(),
-                        }
-                    })?;
-                }
+                })?;
             }
         }
     }
 
-    Ok(worst_risk)
+    if let Some(key) = op.extra.keys().find(|key| key.starts_with('_')) {
+        return Err(MutationValidationError::OperationInvalid {
+            index,
+            code: "reserved_extra",
+            message: format!("extra key {key:?} is reserved for the engine"),
+        });
+    }
+
+    Ok(op_risk(op.op, op.truth))
 }
 
 /// Lower a validated semantic mutation request into a deterministic `MutationBatch`.
@@ -480,7 +513,7 @@ pub fn lower_semantic_request(
 ) -> Result<MutationBatch, MutationValidationError> {
     validate_semantic_request(request)?;
 
-    let mut entity_by_key: BTreeMap<String, EntityUpsert> = BTreeMap::new();
+    let mut entity_by_key = Entities::new();
     let mut edge_upserts: Vec<EdgeUpsert> = Vec::new();
     let mut invalidations: Vec<InvalidationOp> = Vec::new();
 
@@ -593,32 +626,101 @@ pub fn lower_semantic_request(
         }
     }
 
+    for invalidation in &mut invalidations {
+        let edge = invalidation.target_edge.iter_mut();
+        let ends = edge.flat_map(|(_, subject, object)| [subject, object]);
+        let whole = [
+            &mut invalidation.target_entity_key,
+            &mut invalidation.superseded_by_key,
+        ];
+        for key in whole.into_iter().flatten().chain(ends) {
+            *key = canonical_entity_key(key);
+        }
+    }
+
     Ok(MutationBatch {
         reset_pot: false,
-        entity_upserts: entity_by_key.into_values().collect(),
-        edge_upserts,
+        entity_upserts: distinct_entities(entity_by_key),
+        edge_upserts: distinct_edges(edge_upserts),
         invalidations,
         claim_resolutions: Vec::new(),
     })
 }
 
-fn ensure_entity(
-    ref_in: &GraphEntityRef,
-    entity_by_key: &mut BTreeMap<String, EntityUpsert>,
-) -> String {
+/// Entities by the key they were given, each with the order it came in.
+type Entities = BTreeMap<String, (usize, EntityUpsert)>;
+
+/// One entity per canonical key. The first one to set a property wins.
+fn distinct_entities(entities: Entities) -> Vec<EntityUpsert> {
+    let mut entities: Vec<_> = entities.into_values().collect();
+    entities.sort_by_key(|(order, _)| *order);
+    let mut kept: BTreeMap<String, EntityUpsert> = BTreeMap::new();
+    for (_, mut entity) in entities {
+        entity.entity_key = canonical_entity_key(&entity.entity_key);
+        match kept.entry(entity.entity_key.clone()) {
+            Entry::Vacant(place) => {
+                place.insert(entity);
+            }
+            Entry::Occupied(earlier) => {
+                let earlier = earlier.into_mut();
+                for label in entity.labels {
+                    if !earlier.labels.contains(&label) {
+                        earlier.labels.push(label);
+                    }
+                }
+                for (field, value) in entity.properties {
+                    earlier.properties.entry(field).or_insert(value);
+                }
+            }
+        }
+    }
+    kept.into_values().collect()
+}
+
+/// One claim per identity, between canonical keys: the last one said, in the
+/// place of the first. An entity makes no claim about itself.
+fn distinct_edges(edges: Vec<EdgeUpsert>) -> Vec<EdgeUpsert> {
+    let mut kept: Vec<EdgeUpsert> = Vec::with_capacity(edges.len());
+    let mut places = BTreeMap::new();
+    for mut edge in edges {
+        edge.from_entity_key = canonical_entity_key(&edge.from_entity_key);
+        edge.to_entity_key = canonical_entity_key(&edge.to_entity_key);
+        if edge.from_entity_key == edge.to_entity_key {
+            continue;
+        }
+        let text = |field| edge.properties.get(field)?.as_str().map(str::to_owned);
+        let identity = (
+            edge.edge_type.clone(),
+            edge.from_entity_key.clone(),
+            edge.to_entity_key.clone(),
+            text("claim_key"),
+            text("source_ref"),
+        );
+        let place = *places.entry(identity).or_insert(kept.len());
+        match kept.get_mut(place) {
+            Some(earlier) => *earlier = edge,
+            None => kept.push(edge),
+        }
+    }
+    kept
+}
+
+fn ensure_entity(ref_in: &GraphEntityRef, entity_by_key: &mut Entities) -> String {
     let key = normalize_entity_key(&ref_in.key).to_string();
     let label = ref_in
         .entity_type
         .or_else(|| entity_key_prefix(&key).and_then(EntityLabel::from_prefix))
         .unwrap_or(EntityLabel::Observation);
 
-    let entry = entity_by_key
-        .entry(key.clone())
-        .or_insert_with(|| EntityUpsert {
+    let order = entity_by_key.len();
+    let (_, entry) = entity_by_key.entry(key.clone()).or_insert_with(|| {
+        let entity = EntityUpsert {
             entity_key: key.clone(),
             labels: vec![label],
             properties: BTreeMap::new(),
-        });
+        };
+        (order, entity)
+    });
     if !entry.labels.contains(&label) {
         entry.labels.push(label);
     }
@@ -643,14 +745,121 @@ fn ensure_entity(
             serde_json::Value::String(description.clone()),
         );
     }
+    // Only authored text makes a summary. One made from the key would replace
+    // the summary that the stored entity already has.
+    let authored = ["summary", "description", "title", "name"];
+    let summary = authored
+        .into_iter()
+        .find_map(|field| compact_summary(entry.properties.get(field)?.as_str()?));
+    match summary {
+        Some(summary) => entry
+            .properties
+            .insert("summary".to_owned(), summary.into()),
+        None => entry.properties.remove("summary"),
+    };
     key
+}
+
+/// `text` on one line of at most [`MAX_SUMMARY_CHARS`] characters and an
+/// ellipsis, unless it is blank.
+fn compact_summary(text: &str) -> Option<String> {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() > MAX_SUMMARY_CHARS {
+        let cut: String = line.chars().take(MAX_SUMMARY_CHARS - 1).collect();
+        return Some(format!("{}...", cut.trim_end()));
+    }
+    (!line.is_empty()).then_some(line)
+}
+
+/// The fields that readers rank and show with the claim. They come from the
+/// operation first, then from its subject and object.
+fn structured_fields(op: &SemanticMutation) -> BTreeMap<String, serde_json::Value> {
+    const FIELDS: [&str; 14] = [
+        "policy_kind",
+        "prescription",
+        "strength",
+        "audience",
+        "symptom_signature",
+        "fix_steps",
+        "verification_status",
+        "resolution_status",
+        "change_kind",
+        "evidence_review_required",
+        "evidence_review_reason",
+        "evidence_review_refs",
+        "ticket_key",
+        "pr_number",
+    ];
+    let ends = [&op.subject, &op.object];
+    let ends = ends.into_iter().flatten().map(|end| &end.properties);
+    let mut found = BTreeMap::new();
+    for source in std::iter::once(&op.extra).chain(ends) {
+        for field in FIELDS {
+            match source.get(field) {
+                None | Some(serde_json::Value::Null) => {}
+                Some(serde_json::Value::String(text)) if text.trim().is_empty() => {}
+                Some(value) => {
+                    found
+                        .entry(field.to_owned())
+                        .or_insert_with(|| value.clone());
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The code that the claim applies to, for readers that match by scope.
+fn code_scope(op: &SemanticMutation) -> serde_json::Map<String, serde_json::Value> {
+    const FIELDS: [&str; 7] = [
+        "language",
+        "framework",
+        "repo",
+        "service",
+        "file_path",
+        "audience",
+        "environment",
+    ];
+    let subject = op.subject.as_ref().map(|subject| &subject.properties);
+    let mut found = serde_json::Map::new();
+    for source in std::iter::once(&op.extra).chain(subject) {
+        for field in FIELDS {
+            let text = source.get(field).and_then(serde_json::Value::as_str);
+            if let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) {
+                found
+                    .entry(field)
+                    .or_insert_with(|| serde_json::Value::String(text.to_owned()));
+            }
+        }
+    }
+    if let Some(environment) = &op.environment {
+        found
+            .entry("environment")
+            .or_insert_with(|| environment.trim().to_ascii_lowercase().into());
+    }
+    found
+}
+
+/// Who made the request, as its claims keep it.
+fn created_by(request: &SemanticMutationRequest) -> serde_json::Value {
+    let actor = &request.created_by;
+    let named = [
+        ("surface", &actor.surface),
+        ("harness", &actor.harness),
+        ("user", &actor.user),
+        ("approved_by", &request.approved_by),
+    ];
+    named
+        .into_iter()
+        .filter_map(|(field, name)| Some((field, name.as_deref()?)))
+        .collect()
 }
 
 fn lower_claim(
     op: &SemanticMutation,
     request: &SemanticMutationRequest,
     anchor: UtcMicros,
-    entity_by_key: &mut BTreeMap<String, EntityUpsert>,
+    entity_by_key: &mut Entities,
     edge_upserts: &mut Vec<EdgeUpsert>,
 ) -> String {
     let subject_key = op
@@ -784,17 +993,24 @@ fn lower_claim(
         serde_json::json!(op.confidence.unwrap_or(1.0)),
     );
     props.insert("fact".into(), serde_json::Value::String(fact));
-    if let Some(desc) = &op.description {
-        props.insert(
-            "description".into(),
-            serde_json::Value::String(desc.clone()),
-        );
-    }
+    props.insert("description".into(), serde_json::json!(op.description));
     props.insert(
         "source_identity_stable".into(),
         serde_json::Value::Bool(source_identity_stable),
     );
     props.insert("source_refs".into(), serde_json::Value::Array(source_refs));
+    let evidence = op.evidence.iter().map(|one| {
+        let mut kept = one.metadata.clone();
+        kept.insert("source_ref".into(), serde_json::json!(one.source_ref));
+        kept.insert("authority".into(), serde_json::json!(one.authority));
+        serde_json::json!(kept)
+    });
+    props.insert("evidence".into(), evidence.collect());
+    props.insert("created_by".into(), created_by(request));
+    props.insert(
+        "idempotency_key".into(),
+        serde_json::json!(request.idempotency_key),
+    );
     props.insert(
         "source_system".into(),
         serde_json::Value::String(
@@ -844,6 +1060,17 @@ fn lower_claim(
         serde_json::Value::String(ONTOLOGY_VERSION.to_string()),
     );
     props.insert("identity_key".into(), serde_json::Value::Array(id_vec));
+    if let Some(verb) = &op.verb {
+        props.insert("verb_class".into(), serde_json::json!(verb));
+    }
+    if let Some(occurred_at) = op.occurred_at {
+        props.insert("occurred_at".into(), occurred_at.to_iso8601().into());
+    }
+    props.extend(structured_fields(op));
+    let scope = code_scope(op);
+    if !scope.is_empty() {
+        props.insert("code_scope".into(), scope.into());
+    }
 
     edge_upserts.push(EdgeUpsert {
         edge_type: predicate,
@@ -930,7 +1157,7 @@ mod tests {
                 evidence: if with_evidence {
                     vec![EvidenceRef {
                         source_ref: "CODEOWNERS".into(),
-                        authority: SourceAuthority::RepositoryMetadata,
+                        authority: Some(SourceAuthority::RepositoryMetadata),
                         metadata: BTreeMap::new(),
                     }]
                 } else {
@@ -944,6 +1171,7 @@ mod tests {
                 reason: None,
                 superseded_by: None,
                 patch: BTreeMap::new(),
+                extra: BTreeMap::new(),
             }],
             idempotency_key: Some("idem-1".into()),
             created_by: MutationActor::default(),
@@ -1028,7 +1256,7 @@ mod kani_proofs {
         // Weak agent observation never satisfies strong evidence gate for objective truth.
         let weak = [EvidenceRef {
             source_ref: String::from("session:1"),
-            authority: SourceAuthority::AgentObservation,
+            authority: Some(SourceAuthority::AgentObservation),
             metadata: BTreeMap::new(),
         }];
         if truth.requires_strong_evidence() {

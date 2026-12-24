@@ -68,8 +68,14 @@ A request that uses any of these is refused. It is never read as another value.
 
 The runtime, the daemon, the CLI and the draft wheel use the crate's envelope, selectors, confirmations, statuses, tickets and refusals. Two parts of the contract are still open:
 
-- **Payloads and results.** The seven `inbox_*` operations use their typed payload and result. For the other 34, `EngineRuntime` still reads and writes its own shapes, so the endpoint registers them as untyped ones. `TYPED` in `crates/potpie-runtime/src/protocol.rs` is the list. The endpoint publishes its own catalog fingerprint until every operation is on it. A released client therefore gets a control ticket and can only read the daemon's status and stop it.
+- **Payloads and results.** `record` and the seven `inbox_*` operations use their typed payload and result. For the other 33, `EngineRuntime` still reads and writes its own shapes, so the endpoint registers them as untyped ones. `TYPED` in `crates/potpie-runtime/src/protocol.rs` is the list. The endpoint publishes its own catalog fingerprint until every operation is on it. A released client therefore gets a control ticket and can only read the daemon's status and stop it.
 - **Host operations.** The local daemon answers `operation_unknown` to every `host.*` operation, as the reference does. Managed hosts serve them.
+
+`record` answers as the reference does, with these gaps. Checkpoint 3 closes them, because each one is a choice that a durable plan has to freeze:
+
+- **A claim that is already stored.** The reference extends the stored claim when a new record makes the same claim from the same source. The draft stores refuse it with `overlapping logical claim history for scope`.
+- **Records from before 2.1.0.** The reference also looks for the older record ID, which left out the details. The draft does not, so it can save such a record a second time.
+- **A plan that expired or lost a race.** The reference plans the write again under a derived key. The draft refuses it.
 
 `potpie-protocol::CATALOG_FINGERPRINT` replaces the draft fingerprint when every operation uses its typed payload and result.
 

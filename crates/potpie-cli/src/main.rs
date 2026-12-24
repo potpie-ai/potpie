@@ -15,12 +15,12 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand};
 use potpie_protocol::requests::{
     InboxAddRequest, InboxClaimRequest, InboxCloseRequest, InboxListRequest,
-    InboxMarkAppliedRequest, InboxMarkRejectedRequest, InboxShowRequest,
+    InboxMarkAppliedRequest, InboxMarkRejectedRequest, InboxShowRequest, RecordRequest,
 };
-use potpie_protocol::{JsonMap, Operation, Payload, Timestamp};
+use potpie_protocol::{JsonMap, Operation, OperationResult, Payload, Timestamp};
 use potpie_runtime::config::{default_home, ConfigStore, LocalPotCatalog, LocalStateError};
 
-use crate::client::{spawn_daemon_process, ClientError, DaemonClient};
+use crate::client::{spawn_daemon_process, wrong_answer, ClientError, DaemonClient};
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_VALIDATION: i32 = 1;
@@ -83,23 +83,17 @@ enum Commands {
     },
     /// Record a claim or semantic mutation batch in the active pot.
     Record {
+        /// The kind of learning, such as `fix`, `decision` or `preference`.
+        #[arg(long = "type")]
+        record_type: String,
         #[arg(long)]
-        subject: Option<String>,
+        summary: String,
+        /// A field of the record type, as key=value. Repeat a key for a list.
         #[arg(long)]
-        predicate: Option<String>,
+        detail: Vec<String>,
+        /// What it is about, as key:value pairs, such as service:checkout.
         #[arg(long)]
-        object: Option<String>,
-        #[arg(long)]
-        summary: Option<String>,
-        #[arg(long, default_value = "agent_claim")]
-        truth: String,
-        #[arg(long)]
-        environment: Option<String>,
-        #[arg(long)]
-        idempotency_key: Option<String>,
-        /// Read a full JSON mutation request from file (or `-` for stdin).
-        #[arg(long)]
-        file: Option<String>,
+        scope: Option<String>,
     },
     /// Manage local pots (`list`, `create`, `use`, `info`, `archive`, `reset`).
     Pot {
@@ -392,8 +386,8 @@ async fn main() {
     match run(cli, &home).await {
         Ok(value) => {
             emit_ok(json_mode, &value);
-            // The graph refused the change and said why in the result.
-            let refused = graph && value["ok"] == false;
+            // The change was refused, and the result says why.
+            let refused = (graph && value["ok"] == false) || value["accepted"] == false;
             std::process::exit(if refused { EXIT_VALIDATION } else { EXIT_OK });
         }
         Err(err) => {
@@ -471,27 +465,29 @@ async fn run(cli: Cli, home: &Path) -> Result<serde_json::Value, ClientError> {
                 .await
         }
         Commands::Record {
-            subject,
-            predicate,
-            object,
+            record_type,
             summary,
-            truth,
-            environment,
-            idempotency_key,
-            file,
+            detail,
+            scope,
         } => {
-            let payload = build_mutation_payload(
-                file.as_deref(),
-                subject,
-                predicate,
-                object,
+            let payload = Payload::Record(RecordRequest {
+                record_type,
                 summary,
-                Some(truth),
-                environment,
-                idempotency_key,
-            )?;
+                details: parse_details(&detail)?,
+                scope: parse_scope(scope.as_deref())?,
+                ..Default::default()
+            });
             let client = DaemonClient::connect(home, true).await?;
-            client.call(Operation::Record, pot_ref, payload).await
+            match client.run(pot_ref, payload).await? {
+                OperationResult::Record(receipt) => Ok(serde_json::json!({
+                    "accepted": receipt.accepted,
+                    "status": receipt.status,
+                    "record_id": receipt.record_id,
+                    "mutations_applied": receipt.mutations_applied,
+                    "detail": receipt.detail,
+                })),
+                _ => Err(wrong_answer()),
+            }
         }
         Commands::Pot { action } => run_pot(home, pot_ref, action).await,
         Commands::Config { action } => run_config(home, pot_ref, action),
@@ -949,6 +945,56 @@ fn parse_created_by(value: Option<&str>) -> Result<JsonMap, ClientError> {
     };
     created_by.entry("surface").or_insert_with(|| "cli".into());
     Ok(created_by)
+}
+
+/// Reads `key=value` entries. A repeated key becomes a list.
+fn parse_details(entries: &[String]) -> Result<JsonMap, ClientError> {
+    let mut details = JsonMap::new();
+    for entry in entries.iter().map(|entry| entry.trim()) {
+        if entry.is_empty() {
+            continue;
+        }
+        let (key, value) = parse_pair(entry, '=', "--detail", "key=value")?;
+        match details.get_mut(key) {
+            None => {
+                details.insert(key.to_owned(), value.into());
+            }
+            Some(serde_json::Value::Array(values)) => values.push(value.into()),
+            Some(first) => *first = serde_json::json!([first, value]),
+        }
+    }
+    Ok(details)
+}
+
+/// Reads `key:value[,key:value]`.
+fn parse_scope(text: Option<&str>) -> Result<JsonMap, ClientError> {
+    text.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let (key, value) = parse_pair(entry, ':', "--scope", "key:value")?;
+            Ok((key.to_owned(), value.into()))
+        })
+        .collect()
+}
+
+fn parse_pair<'a>(
+    entry: &'a str,
+    separator: char,
+    flag: &str,
+    form: &str,
+) -> Result<(&'a str, &'a str), ClientError> {
+    entry
+        .split_once(separator)
+        .map(|(key, value)| (key.trim(), value.trim()))
+        .filter(|(key, value)| !key.is_empty() && !value.is_empty())
+        .ok_or_else(|| {
+            ClientError::validation(
+                "validation_error",
+                format!("invalid {flag} entry '{entry}'; expected {form} pairs"),
+            )
+        })
 }
 
 async fn run_resource(

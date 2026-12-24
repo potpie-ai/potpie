@@ -792,7 +792,7 @@ mod tests {
         let rec_body = serde_json::to_vec(&serde_json::json!({
             "protocol_version": PROTOCOL_VERSION,
             "request_id": "rec-1",
-            "operation": "record",
+            "operation": "mutate",
             "selector": { "kind": "active", "value": null },
             "payload": {
                 "subject": "service:billing-api",

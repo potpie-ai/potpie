@@ -26,6 +26,7 @@ The catalog defines exactly 25 `EntityLabel`s, 28 `EdgeType`s (27 public plus pr
 - **ID-4 (Mint-Validate Round-Trip):** For every `EntityLabel` and valid input, `validate_entity_key(label, &mint_entity_key(label, input)?) == true`.
 - **ID-5 (Path-Safe `pot_dir_name`):** For any non-empty `pot_id`, `pot_dir_name(pot_id)` produces `<sanitized-body>-<sha256-16hex>` containing ONLY `[a-z0-9-]`, never empty, never containing `/`, `\`, `\0`, or `..`, and bounded in length (`<= 48 + 1 + 16 = 65` bytes).
 - **ID-6 (Deterministic `make_claim_key`):** `make_claim_key` produces a deterministic string prefixed with `claim:<pot>:<subgraph>:<subject>:<PREDICATE>:...` where `environment`, when non-empty, is lowercased and folded as `@<env>` so cross-environment claims never collide.
+- **ID-7 (Canonical Stored Key):** An entity is stored under its key in lowercase, with `_` for each run of whitespace. `service:Web` and `service:web` are therefore one entity. A claim key keeps the spelling it was given, as in the reference.
 
 ## 3. Claim Lifecycle, Intervals & Frozen Closures (`potpie_core::claims`)
 
@@ -47,6 +48,7 @@ Timestamps are represented as UTC epoch microseconds (`UtcMicros(i64)`), avoidin
 - **MUT-2 (Evidence Gate):** Any mutation asserting `TruthClass::AuthoritativeFact` or `TruthClass::SourceObservation` MUST carry at least one evidence ref with a `STRONG_AUTHORITY` (`repository_metadata`, `authoritative_code`, `external_system`, `ci_run`, `user_statement`). Low-authority and subjective classes (`agent_claim`, `quality_finding`, `user_decision`, `preference`, `timeline_event`) do not require evidence.
 - **MUT-3 (Entity Prefix Check):** `upsert_entity` / `patch_entity` / `link_entities` / `assert_claim` enforce that an entity's key prefix matches its declared `EntityLabel`'s canonical `key_prefix`.
 - **MUT-4 (Deterministic Fingerprints):** `request_fingerprint` hashes the canonical request payload excluding `expected_subgraph_versions`; `batch_fingerprint` hashes the lowered `MutationBatch`. Identical logical inputs always produce identical 64-hex SHA-256 digests.
+- **MUT-5 (One Entity, One Claim):** A lowered batch holds one entity per canonical key and one claim per claim key, endpoints and source ref. The first operation to set an entity's property wins. The last operation to make a claim wins. An entity never makes a claim about itself.
 
 ## 5. Uniform Ranker & Weighted RRF (`potpie_core::ranking`)
 
@@ -86,11 +88,14 @@ Kani proves INB-1 to INB-3 on `refuse_change`, which every store calls. The stor
 
 `record` takes a record type, a summary, details and a scope. It turns them into `assert_claim` operations. `core/record_to_semantic.py`, `core/context_records.py` and `core/agent_context_port.py` are the reference.
 
-- **REC-1 (Stable Identity):** The record ID is the caller's idempotency key, or `context_record:<type>:<24 hex digits>`. The digits are a SHA-256 over the type, summary, scope, source refs and details in the reference's own JSON form. A record that Potpie 2.x saved therefore has the same ID here, and saving it again finds it.
+- **REC-1 (Stable Identity):** The record ID is the caller's idempotency key, or `context_record:<type>:<24 hex digits>`. The digits are a SHA-256 over the type, summary, scope, source refs and details in the reference's own JSON form. A record therefore has the same ID here as in Potpie 2.1.0. A key is used without the space around it, and a blank key is no key.
 - **REC-2 (Checked Details):** `fix`, `bug_pattern`, `preference`, `policy`, `decision` and `verification` check their details before anything is written. The other nine types store the summary only.
-- **REC-3 (Same Operations):** The operations equal the reference's, field by field. Entity keys come from the content and never from a clock or a random value, so a retry names the same entities.
+- **REC-3 (Same Operations):** The operations equal the reference's, field by field. Entity keys come from the content and never from a clock or a random value, so a retry names the same entities. The entities and claims that they write are equal too.
 - **REC-4 (Occurrences):** Two bugs with one summary are two entities if their target, scope or source refs differ. The order and the repetition of source refs do not matter.
 
-`tests/contracts/record_cases.json` holds inputs with the reference's answers. A Python test keeps the answers true, and a Rust test reads the same file. The rules build strings and JSON, which Kani cannot bound usefully, so random comparison with the reference covers them instead of a proof.
+`tests/contracts/record_cases.json` holds inputs with the reference's operations and writes. A Python test keeps the answers true, and a Rust test reads the same file. The rules build strings and JSON, which Kani cannot bound usefully, so random comparison with the reference covers them instead of a proof.
 
-One difference is deliberate. Where the reference expects text and gets a list or an object, it stores Python's `repr` of it. The Rust translation refuses it.
+Two differences are deliberate:
+
+- Where the reference expects text and gets a list or an object, it stores Python's `repr` of it. The Rust translation refuses it.
+- The reference stores a retry key with the space around it, and a blank key as it is. The Rust translation follows REC-1.

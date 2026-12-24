@@ -29,7 +29,8 @@ pub const TYPED: OperationSet = OperationSet::EMPTY
     .with(Operation::InboxList)
     .with(Operation::InboxMarkApplied)
     .with(Operation::InboxMarkRejected)
-    .with(Operation::InboxShow);
+    .with(Operation::InboxShow)
+    .with(Operation::Record);
 
 /// The engine operations that `EngineRuntime::call` answers.
 pub fn implemented() -> impl Iterator<Item = Operation> {

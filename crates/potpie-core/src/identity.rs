@@ -334,6 +334,13 @@ pub fn entity_key_prefix(key: &str) -> Option<&str> {
     Some(&k[..bytes.len()])
 }
 
+/// ID-7: The key an entity is stored under, in lowercase and with `_` for each
+/// run of whitespace.
+pub fn canonical_entity_key(key: &str) -> String {
+    let key = key.to_lowercase();
+    key.split_whitespace().collect::<Vec<_>>().join("_")
+}
+
 /// Trim surrounding ASCII whitespace while preserving prefix and body.
 pub fn normalize_entity_key(key: &str) -> &str {
     trim_ascii_str(key)

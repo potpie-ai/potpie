@@ -59,52 +59,43 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(val["value"], "local");
     assert_eq!(val["source"], "global");
 
-    // 3. `record` + idempotent replay
-    let (code, val) = run_cli(
-        home,
-        &[
-            "record",
-            "--subject",
-            "service:payments-api",
-            "--predicate",
-            "USES",
-            "--object",
-            "datastore:stripe-ledger",
-            "--summary",
-            "payments-api persists transactions in stripe-ledger",
-            "--idempotency-key",
-            "cli-e2e-1",
-        ],
-    );
+    // 3. `record` saves once, and refuses what the record type does not allow
+    let record = |args: &[&str]| run_cli(home, &[&["record"], args].concat());
+    let decision = [
+        "--type",
+        "decision",
+        "--summary",
+        "payments-api persists transactions in stripe-ledger",
+        "--detail",
+        "rationale=One writer, so x=y holds",
+        "--detail",
+        "affects_refs=datastore:stripe-ledger",
+        "--detail",
+        "affects_refs=service:checkout-web",
+        "--scope",
+        "service:payments-api, environment:prod",
+    ];
+    let (code, val) = record(&decision);
     assert_eq!(code, 0, "{val}");
-    assert_eq!(val["disposition"], "applied");
-    assert_eq!(val["revision"], 1);
-
-    let (code, val2) = run_cli(
-        home,
-        &[
-            "record",
-            "--subject",
-            "service:payments-api",
-            "--predicate",
-            "USES",
-            "--object",
-            "datastore:stripe-ledger",
-            "--summary",
-            "payments-api persists transactions in stripe-ledger",
-            "--idempotency-key",
-            "cli-e2e-1",
-        ],
+    assert_eq!(val["status"], "recorded");
+    assert_eq!(val["mutations_applied"], 3);
+    let (code, again) = record(&decision);
+    assert_eq!(code, 0, "{again}");
+    assert_eq!(again["status"], "duplicate");
+    assert_eq!(again["record_id"], val["record_id"]);
+    let (code, refused) = record(&["--type", "decision", "--summary", "no reason given"]);
+    assert_eq!(code, 1, "{refused}");
+    assert_eq!(
+        refused["message"],
+        "decision: 'rationale' must be a non-empty string"
     );
-    assert_eq!(code, 0, "{val2}");
-    assert_eq!(val2["disposition"], "replayed");
-    assert_eq!(val2["revision"], 1);
+    let (code, refused) = record(&["--type", "fix", "--summary", "s", "--detail", "steps"]);
+    assert_eq!(code, 1, "{refused}");
 
-    // 4. `search` finds the recorded claim
+    // 4. `search` finds the recorded claims
     let (code, val) = run_cli(home, &["search", "payments stripe ledger"]);
     assert_eq!(code, 0, "{val}");
-    assert_eq!(val["results"].as_array().unwrap().len(), 1);
-    assert_eq!(val["results"][0]["predicate"], "USES");
+    assert_eq!(val["results"].as_array().unwrap().len(), 3);
 
     // 5. `graph propose` + `graph commit` + `graph commits`
     let (code, prop) = run_cli(
@@ -146,10 +137,10 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(code, 0, "{applied}");
     assert_eq!(applied["ok"], true);
 
-    // 7. `status` confirms 1 active claim remains
+    // 7. `status` confirms the 3 recorded claims remain
     let (code, st) = run_cli(home, &["status"]);
     assert_eq!(code, 0, "{st}");
-    assert_eq!(st["data_plane"]["counts"]["active_claims"], 1);
+    assert_eq!(st["data_plane"]["counts"]["active_claims"], 3);
 
     // 8. `ui --no-open` mints a one-time handoff URL
     let (code, ui_val) = run_cli(home, &["ui", "--no-open"]);
@@ -160,7 +151,8 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     let (code, val_err) = run_cli(
         home,
         &[
-            "record",
+            "graph",
+            "propose",
             "--subject",
             "service:a",
             "--predicate",
