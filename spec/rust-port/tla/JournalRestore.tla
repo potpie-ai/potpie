@@ -1,108 +1,132 @@
 --------------------------- MODULE JournalRestore ---------------------------
 (***************************************************************************)
-(* Phase 0 Rust-port specification for graph journal capture, commit chain *)
-(* head integrity, resource-guard reset blocking, and server-only restore  *)
-(* previews (RestorePlan).                                                 *)
+(* The journal of one pot: its commit chain, the resource guard, and the   *)
+(* restore previews that the server keeps (JRN-1 to JRN-7).                *)
 (*                                                                         *)
-(* Models one pot with:                                                    *)
-(* - monotonic commit sequence & head hash                                 *)
-(* - durable receipts (never deleted, even by reset or restore)            *)
-(* - resource guard (blocks reset_pot while incomplete)                    *)
-(* - server-stored rollback previews pinned to (expected_head, inverseHash)*)
+(* - A commit moves the head on and leaves a receipt that nothing deletes. *)
+(* - The resource guard blocks a reset and a restore while it is active.   *)
+(* - A preview is bound to the head it was made for, the hash of its       *)
+(*   change, its owner and a deadline. Applying it stores its commit with  *)
+(*   it, in the transaction that writes the graph.                         *)
 (***************************************************************************)
 
 EXTENDS Integers, FiniteSets
 
 CONSTANTS
   MaxSeq,
-  GuardBlocksReset,     \* FALSE allows reset while guard active (fault test)
-  VerifyPreviewHeadHash \* FALSE skips head/hash check on restore (fault test)
+  MaxPreviews,
+  Actors,
+  \* Each of these is TRUE in the contract. FALSE removes one guard.
+  GuardBlocksReset,
+  VerifyPreviewHeadHash,
+  CheckOwner,
+  CheckDeadline,
+  ReplayFirst
 
-Previews == 1..MaxSeq
+Previews == 1..MaxPreviews
 Hashes == 1..MaxSeq
 
 VARIABLES
-  seq,            \* 0..MaxSeq: monotonic commit sequence (also models HEAD id)
-  receipts,       \* SUBSET (1..MaxSeq): stored receipts
-  guardActive,    \* BOOLEAN: active journal/resource guard
-  storedPreviews, \* [Previews -> [valid: BOOLEAN, expectedHead: 0..MaxSeq, hash: Hashes]]
-  lastAppliedOk,  \* BOOLEAN
-  resetWhileGuard \* BOOLEAN witness flag
+  seq,            \* The sequence of the head. It also names the commit.
+  receipts,       \* The commits that have a stored receipt.
+  guardActive,
+  enabled,        \* Whether the pot still allows restores.
+  previews,
+  last,           \* What the last request to apply a preview met and got.
+  resetWhileGuard
 
-vars == <<seq, receipts, guardActive, storedPreviews, lastAppliedOk, resetWhileGuard>>
+vars == <<seq, receipts, guardActive, enabled, previews, last, resetWhileGuard>>
 
-EmptyPreview == [valid |-> FALSE, expectedHead |-> 0, hash |-> 1]
+NoPreview == [made |-> FALSE, owner |-> CHOOSE a \in Actors: TRUE,
+              head |-> 0, hash |-> 1, live |-> FALSE, commit |-> 0]
+
+NoRequest == [kind |-> "none", owned |-> TRUE, fresh |-> TRUE, live |-> TRUE,
+              done |-> FALSE, allowed |-> TRUE]
 
 Init ==
   /\ seq = 0
   /\ receipts = {}
   /\ guardActive = FALSE
-  /\ storedPreviews = [p \in Previews |-> EmptyPreview]
-  /\ lastAppliedOk = TRUE
+  /\ enabled = TRUE
+  /\ previews = [p \in Previews |-> NoPreview]
+  /\ last = NoRequest
   /\ resetWhileGuard = FALSE
 
-\* Normal mutation write advances sequence, records durable receipt, and
-\* invalidates no prior receipts.
+AddCommit ==
+  /\ seq' = seq + 1
+  /\ receipts' = receipts \cup {seq + 1}
+
 CommitWrite ==
   /\ seq < MaxSeq
-  /\ seq' = seq + 1
-  /\ receipts' = receipts \cup {seq + 1}
-  /\ lastAppliedOk' = TRUE
-  /\ UNCHANGED <<guardActive, storedPreviews, resetWhileGuard>>
+  /\ AddCommit
+  /\ UNCHANGED <<guardActive, enabled, previews, last, resetWhileGuard>>
 
-\* Start or clear a resource/journal capture guard.
-StartGuard ==
-  /\ ~guardActive
-  /\ guardActive' = TRUE
-  /\ UNCHANGED <<seq, receipts, storedPreviews, lastAppliedOk, resetWhileGuard>>
+ChangeGuard ==
+  /\ guardActive' = ~guardActive
+  /\ UNCHANGED <<seq, receipts, enabled, previews, last, resetWhileGuard>>
 
-CompleteGuard ==
-  /\ guardActive
-  /\ guardActive' = FALSE
-  /\ UNCHANGED <<seq, receipts, storedPreviews, lastAppliedOk, resetWhileGuard>>
+\* There is no way back.
+DisableRollback ==
+  /\ enabled
+  /\ enabled' = FALSE
+  /\ UNCHANGED <<seq, receipts, guardActive, previews, last, resetWhileGuard>>
 
-\* Reset pot: MUST refuse while guardActive is TRUE, and MUST preserve all receipts.
 ResetPot ==
   /\ seq < MaxSeq
-  /\ (~GuardBlocksReset \/ ~guardActive)
+  /\ ~GuardBlocksReset \/ ~guardActive
   /\ resetWhileGuard' = (resetWhileGuard \/ guardActive)
-  /\ seq' = seq + 1
-  /\ receipts' = receipts \cup {seq + 1}
-  /\ lastAppliedOk' = TRUE
-  /\ UNCHANGED <<guardActive, storedPreviews>>
+  /\ AddCommit
+  /\ UNCHANGED <<guardActive, enabled, previews, last>>
 
-\* Server constructs and persists a RollbackPreview bound to current HEAD.
-CreatePreview(p) ==
-  /\ p \in Previews
+CreatePreview(p, actor) ==
   /\ seq > 0
-  /\ ~storedPreviews[p].valid
-  /\ storedPreviews' = [storedPreviews EXCEPT ![p] =
-                          [valid |-> TRUE, expectedHead |-> seq, hash |-> seq]]
-  /\ UNCHANGED <<seq, receipts, guardActive, lastAppliedOk, resetWhileGuard>>
+  /\ enabled
+  /\ ~guardActive
+  /\ ~previews[p].made
+  /\ previews' = [previews EXCEPT ![p] =
+       [made |-> TRUE, owner |-> actor, head |-> seq, hash |-> seq,
+        live |-> TRUE, commit |-> 0]]
+  /\ UNCHANGED <<seq, receipts, guardActive, enabled, last, resetWhileGuard>>
 
-\* Apply a stored server-side preview. A forged hash or stale HEAD must be rejected.
-ApplyPreview(p, presentedHash) ==
-  /\ p \in Previews
-  /\ presentedHash \in Hashes
-  /\ seq < MaxSeq
-  /\ storedPreviews[p].valid
-  /\ IF VerifyPreviewHeadHash
-     THEN /\ storedPreviews[p].expectedHead = seq
-          /\ storedPreviews[p].hash = presentedHash
-     ELSE TRUE
-  /\ seq' = seq + 1
-  /\ receipts' = receipts \cup {seq + 1}
-  /\ lastAppliedOk' = (storedPreviews[p].expectedHead = seq
-                       /\ storedPreviews[p].hash = presentedHash)
-  /\ UNCHANGED <<guardActive, storedPreviews, resetWhileGuard>>
+PassDeadline(p) ==
+  /\ previews[p].live
+  /\ previews' = [previews EXCEPT ![p].live = FALSE]
+  /\ UNCHANGED <<seq, receipts, guardActive, enabled, last, resetWhileGuard>>
+
+\* `hash` is the hash of the change as the server works it out again now.
+ApplyPreview(p, actor, hash) ==
+  LET preview == previews[p]
+      owned == preview.owner = actor
+      done == preview.commit # 0
+      fresh == preview.head = seq /\ preview.hash = hash
+      allowed == enabled /\ ~guardActive
+      replays == (owned \/ ~CheckOwner) /\ done /\ ReplayFirst
+      writes == /\ ~replays
+                /\ owned \/ ~CheckOwner
+                /\ allowed
+                /\ preview.live \/ ~CheckDeadline
+                /\ fresh \/ ~VerifyPreviewHeadHash
+      met(kind) == [kind |-> kind, owned |-> owned, fresh |-> fresh,
+                    live |-> preview.live, done |-> done, allowed |-> allowed]
+  IN
+  /\ preview.made
+  /\ writes => seq < MaxSeq
+  /\ IF writes
+     THEN /\ AddCommit
+          /\ previews' = [previews EXCEPT ![p].commit = seq + 1]
+          /\ last' = met("committed")
+     ELSE /\ last' = met(IF replays THEN "replayed" ELSE "refused")
+          /\ UNCHANGED <<seq, receipts, previews>>
+  /\ UNCHANGED <<guardActive, enabled, resetWhileGuard>>
 
 Next ==
   \/ CommitWrite
-  \/ StartGuard
-  \/ CompleteGuard
+  \/ ChangeGuard
+  \/ DisableRollback
   \/ ResetPot
-  \/ \E p \in Previews: CreatePreview(p)
-  \/ \E p \in Previews, h \in Hashes: ApplyPreview(p, h)
+  \/ \E p \in Previews: PassDeadline(p)
+  \/ \E p \in Previews, a \in Actors: CreatePreview(p, a)
+  \/ \E p \in Previews, a \in Actors, h \in Hashes: ApplyPreview(p, a, h)
 
 Spec == Init /\ [][Next]_vars
 
@@ -111,15 +135,35 @@ TypeOK ==
   /\ seq \in 0..MaxSeq
   /\ receipts \subseteq 1..MaxSeq
   /\ guardActive \in BOOLEAN
-  /\ lastAppliedOk \in BOOLEAN
+  /\ enabled \in BOOLEAN
+  /\ previews \in [Previews -> [made: BOOLEAN, owner: Actors, head: 0..MaxSeq,
+                                hash: Hashes, live: BOOLEAN, commit: 0..MaxSeq]]
+  /\ last.kind \in {"none", "committed", "replayed", "refused"}
   /\ resetWhileGuard \in BOOLEAN
 
 ResetBlockedWhileGuardActive == ~resetWhileGuard
 
-RestoreMatchesHeadAndHash == lastAppliedOk
+Wrote == last.kind = "committed"
+
+RestoreMatchesHeadAndHash == Wrote => last.fresh
+
+RestoreNeedsPermission == Wrote => last.allowed
+
+\* JRN-5
+OnlyOwnerApplies == last.kind \in {"committed", "replayed"} => last.owned
+ExpiredNeverWrites == Wrote => last.live
+
+\* JRN-6
+AppliedOnce == Wrote => ~last.done
+RetryGetsItsCommit == last.owned /\ last.done => last.kind = "replayed"
+AppliedHasReceipt ==
+  \A p \in Previews: previews[p].commit # 0 => previews[p].commit \in receipts
 
 HeadMonotonic == [][seq' >= seq]_vars
 
 ReceiptsNeverLost == [][receipts \subseteq receipts']_vars
+
+\* JRN-7
+DisabledForGood == [][enabled' => enabled]_vars
 
 =============================================================================

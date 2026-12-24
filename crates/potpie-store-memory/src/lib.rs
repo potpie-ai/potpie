@@ -13,8 +13,7 @@ use std::sync::{Mutex, PoisonError, RwLock};
 use potpie_core::claims::{ClaimRow, UtcMicros};
 use potpie_core::inspection::{Overview, Walk, MAX_NODES};
 use potpie_core::journal::{
-    AccessLevel, CommitReceipt, JournalLimits, JournalState, ResourceGuard, RestoreMode,
-    RestorePlan,
+    CommitHeader, JournalLimits, JournalState, ResourceGuard, RestorePlan, RestorePreview,
 };
 use potpie_core::mutations::MutationBatch;
 use potpie_core::ontology::EntityLabel;
@@ -23,14 +22,16 @@ use potpie_core::snapshot::{
     SNAPSHOT_FORMAT_VERSION,
 };
 use potpie_store_api::delta::{ClaimView, Delta, GraphView};
+use potpie_store_api::restore::{
+    self, commit_sequence, AppliedRestore, CommitFilter, CommitPage, JournalView, RestoreRequest,
+};
 use potpie_store_api::{
-    AppliedMutation, ClaimFacts, ClaimQuery, ClaimQueryFilter, ClaimSummary, CommitDetail,
-    CommitSummary, Embedder, EntityKey, Fingerprint, GraphAnalytics, GraphCounts, GraphEntity,
-    GraphFreshness, GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot,
-    InboxChange, InboxFilter, InboxItem, InboxRefusal, InboxStore, MutationExecutionLookup,
-    MutationId, MutationReceipt, MutationResult, PlanId, PlanRecord, PlanStore, PotId,
-    PreparedMutation, ProvenanceContext, Revision, StoreError, StoredRollbackPreview, VectorIndex,
-    WriteDisposition,
+    AppliedMutation, ClaimFacts, ClaimQuery, ClaimQueryFilter, ClaimSummary, Embedder, EntityKey,
+    Fingerprint, GraphAnalytics, GraphCounts, GraphEntity, GraphFreshness, GraphInspection,
+    GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot, InboxChange, InboxFilter,
+    InboxItem, InboxRefusal, InboxStore, MutationExecutionLookup, MutationId, MutationReceipt,
+    MutationResult, PlanId, PlanRecord, PlanStore, PotId, PreparedMutation, ProvenanceContext,
+    Revision, StoreError, VectorIndex, WriteDisposition,
 };
 use roaring::RoaringBitmap;
 use sha2::{Digest, Sha256};
@@ -42,10 +43,10 @@ struct PotState {
     claims: BTreeMap<String, ClaimRow>,
     receipts: BTreeMap<String, MutationReceipt>,
     journal: JournalState,
-    commits: Vec<CommitReceipt>,
+    commits: Vec<CommitHeader>,
     /// What each of `commits` changed.
     deltas: Vec<Delta>,
-    previews: BTreeMap<String, (StoredRollbackPreview, Delta)>,
+    previews: BTreeMap<String, RestorePreview>,
     next_id: u64,
 }
 
@@ -155,7 +156,9 @@ fn commit(
     provenance: Option<&ProvenanceContext>,
     rollback_supported: bool,
     fingerprint: &str,
-) -> String {
+) -> Result<CommitHeader, StoreError> {
+    let stored =
+        serde_json::to_vec(&delta).map_err(|error| StoreError::Internal(error.to_string()))?;
     for change in &delta.entities {
         match (&change.before, &change.after) {
             (_, Some(entity)) => {
@@ -179,13 +182,56 @@ fn commit(
         }
     }
     state.revision.0 += 1;
-    let receipt = delta.receipt(&state.journal, provenance, rollback_supported, fingerprint);
-    let commit_id = receipt.commit_id.clone();
-    state.journal.sequence = receipt.sequence;
-    state.journal.head = Some(commit_id.clone());
-    state.commits.push(receipt);
+    let header = delta.header(
+        &state.journal,
+        provenance,
+        rollback_supported,
+        fingerprint,
+        &stored,
+    );
+    state.journal.sequence = header.sequence;
+    state.journal.head = Some(header.commit_id.clone());
+    state.commits.push(header.clone());
     state.deltas.push(delta);
-    commit_id
+    Ok(header)
+}
+
+/// The place of a commit in the lists of a pot.
+fn index(sequence: u64) -> Option<usize> {
+    usize::try_from(sequence.checked_sub(1)?).ok()
+}
+
+impl JournalView for PotState {
+    fn journal(&mut self) -> Result<JournalState, StoreError> {
+        Ok(self.journal.clone())
+    }
+
+    fn header(&mut self, sequence: u64) -> Result<Option<CommitHeader>, StoreError> {
+        Ok(index(sequence).and_then(|at| self.commits.get(at).cloned()))
+    }
+
+    fn delta(&mut self, sequence: u64) -> Result<Option<Delta>, StoreError> {
+        Ok(index(sequence).and_then(|at| self.deltas.get(at).cloned()))
+    }
+
+    fn preview(&mut self, preview_id: &str) -> Result<Option<RestorePreview>, StoreError> {
+        Ok(self.previews.get(preview_id).cloned())
+    }
+
+    fn put_preview(&mut self, preview: &RestorePreview) -> Result<(), StoreError> {
+        let preview_id = preview.preview_id.clone();
+        self.previews.insert(preview_id, preview.clone());
+        Ok(())
+    }
+
+    fn commit(
+        &mut self,
+        delta: &Delta,
+        provenance: &ProvenanceContext,
+        fingerprint: &str,
+    ) -> Result<CommitHeader, StoreError> {
+        commit(self, delta.clone(), Some(provenance), true, fingerprint)
+    }
 }
 
 impl GraphMutationDoor for MemoryGraphStore {
@@ -274,7 +320,7 @@ impl GraphMutationDoor for MemoryGraphStore {
             let mutation_id = prepared.mutation_id.as_ref();
             let (delta, mut result) = Delta::of_batch(state, pot_id, mutation_id, &prepared.batch)?;
             let fingerprint = prepared.batch_fingerprint.as_str();
-            result.commit_id = Some(commit(state, delta, provenance, true, fingerprint));
+            result.commit_id = Some(commit(state, delta, provenance, true, fingerprint)?.commit_id);
             if let Some(mid) = &prepared.mutation_id {
                 state.receipts.insert(
                     mid.0.clone(),
@@ -329,8 +375,9 @@ impl GraphMutationDoor for MemoryGraphStore {
             let entities = state.entities.values().cloned();
             let delta = Delta::removal(entities, state.claims.values().cloned());
             // Prior receipts are preserved (`ReceiptsNeverLost`).
+            let header = commit(state, delta, None, false, reset_fp.as_str())?;
             let result = MutationResult {
-                commit_id: Some(commit(state, delta, None, false, reset_fp.as_str())),
+                commit_id: Some(header.commit_id),
                 ..MutationResult::default()
             };
 
@@ -806,7 +853,7 @@ impl GraphSnapshot for MemoryGraphStore {
                 .map_err(|e| StoreError::Snapshot(e.to_string()))?;
 
             let (delta, mut result) = Delta::of_snapshot(state, pot_id, &normalized)?;
-            result.commit_id = Some(commit(state, delta, None, true, "snapshot-import"));
+            result.commit_id = Some(commit(state, delta, None, true, "snapshot-import")?.commit_id);
             Ok(AppliedMutation {
                 disposition: WriteDisposition::Applied,
                 revision: state.revision,
@@ -825,10 +872,14 @@ impl GraphJournal for MemoryGraphStore {
         })
     }
 
-    fn set_rollback_enabled(&self, pot_id: &PotId, enabled: bool) -> Result<(), StoreError> {
+    fn is_durable(&self) -> bool {
+        false
+    }
+
+    fn disable_rollback(&self, pot_id: &PotId) -> Result<JournalState, StoreError> {
         self.with_pot_write(pot_id, |state| {
-            state.journal.rollback_enabled = enabled;
-            Ok(())
+            state.journal.rollback_enabled = false;
+            Ok(state.journal.clone())
         })
     }
 
@@ -843,28 +894,16 @@ impl GraphJournal for MemoryGraphStore {
         })
     }
 
-    fn list_commits(&self, pot_id: &PotId, limit: usize) -> Result<Vec<CommitSummary>, StoreError> {
+    fn list_commits(
+        &self,
+        pot_id: &PotId,
+        filter: &CommitFilter<'_>,
+    ) -> Result<CommitPage, StoreError> {
         self.with_pot_read(pot_id, |state| {
-            let Some(st) = state else {
-                return Ok(Vec::new());
-            };
-            let out = st
-                .commits
-                .iter()
-                .rev()
-                .take(limit)
-                .map(|c| CommitSummary {
-                    commit_id: c.commit_id.clone(),
-                    sequence: c.sequence,
-                    parent_commit_id: c.parent_commit_id.clone(),
-                    committed_at: c.committed_at,
-                    actor: c.actor.clone(),
-                    message: c.message.clone(),
-                    origin: c.origin.clone(),
-                    rollback_supported: c.rollback_supported,
-                })
-                .collect();
-            Ok(out)
+            let commits = state.map_or(&[][..], |state| &state.commits);
+            let before = filter.before.unwrap_or(u64::MAX);
+            let older = commits.iter().rev().filter(|one| one.sequence < before);
+            CommitPage::read(older.cloned().map(Ok), filter)
         })
     }
 
@@ -872,136 +911,35 @@ impl GraphJournal for MemoryGraphStore {
         &self,
         pot_id: &PotId,
         commit_id: &str,
-    ) -> Result<Option<CommitDetail>, StoreError> {
+    ) -> Result<Option<(CommitHeader, Delta)>, StoreError> {
         self.with_pot_read(pot_id, |state| {
-            let Some(st) = state else {
-                return Ok(None);
-            };
-            Ok(st
-                .commits
-                .iter()
-                .find(|c| c.commit_id == commit_id)
-                .cloned()
-                .map(|receipt| CommitDetail { receipt }))
+            let at = commit_sequence(commit_id).and_then(index);
+            let found = state.zip(at).and_then(|(state, at)| {
+                let header = state.commits.get(at)?;
+                Some((header.clone(), state.deltas.get(at)?.clone()))
+            });
+            Ok(found.filter(|(header, _)| header.commit_id == commit_id))
         })
     }
 
     fn create_restore_preview(
         &self,
         pot_id: &PotId,
-        target_commit_id: &str,
-        mode: RestoreMode,
-    ) -> Result<StoredRollbackPreview, StoreError> {
-        self.with_pot_write(pot_id, |state| {
-            if !state.journal.rollback_enabled {
-                return Err(StoreError::RollbackDisabled {
-                    pot_id: pot_id.0.clone(),
-                });
-            }
-            if let Some(guard) = &state.journal.resource_guard {
-                return Err(StoreError::ResourceGuardActive {
-                    operation_id: guard.operation_id.clone(),
-                });
-            }
-            let expected_head = state
-                .journal
-                .head
-                .clone()
-                .ok_or_else(|| StoreError::NotFound("journal has no head commit".into()))?;
-
-            let target_idx = state
-                .commits
-                .iter()
-                .position(|c| c.commit_id == target_commit_id)
-                .ok_or_else(|| StoreError::NotFound(format!("commit {target_commit_id}")))?;
-
-            let selected = match mode {
-                RestoreMode::Revert if target_commit_id != expected_head => {
-                    return Err(StoreError::Journal(
-                        "revert currently requires HEAD commit; use rollback for ancestors".into(),
-                    ));
-                }
-                RestoreMode::Revert => target_idx..target_idx + 1,
-                RestoreMode::Rollback => target_idx + 1..state.commits.len(),
-            };
-            let commits = &state.commits[selected.clone()];
-            if let Some(barrier) = commits.iter().find(|one| !one.can_undo()) {
-                return Err(StoreError::Journal(format!(
-                    "non-revertible barrier: {}",
-                    barrier.commit_id
-                )));
-            }
-            let selected_ids = commits.iter().map(|one| one.commit_id.clone()).collect();
-            let undone = state.deltas[selected].to_vec();
-            let delta = Delta::undoing(state, &undone)?;
-            let plan = RestorePlan::new(
-                pot_id.0.clone(),
-                state.journal.generation.clone(),
-                state.journal.resource_generation,
-                expected_head,
-                delta.patches(pot_id),
-                selected_ids,
-                AccessLevel::Write,
-                mode,
-                target_commit_id.to_string(),
-                state.journal.limits,
-            )
-            .map_err(|e| StoreError::Journal(e.to_string()))?;
-
-            let preview_id = state.alloc_id("preview");
-            let stored = StoredRollbackPreview {
-                preview_id: preview_id.clone(),
-                plan,
-            };
-            state.previews.insert(preview_id, (stored.clone(), delta));
-            Ok(stored)
-        })
+        request: &RestoreRequest<'_>,
+    ) -> Result<(RestorePreview, RestorePlan), StoreError> {
+        self.with_pot_write(pot_id, |state| restore::create_preview(state, request))
     }
 
     fn apply_restore_preview(
         &self,
         pot_id: &PotId,
         preview_id: &str,
-    ) -> Result<AppliedMutation, StoreError> {
+        actor: &str,
+        host: &str,
+        now: UtcMicros,
+    ) -> Result<AppliedRestore, StoreError> {
         self.with_pot_write(pot_id, |state| {
-            if !state.journal.rollback_enabled {
-                return Err(StoreError::RollbackDisabled {
-                    pot_id: pot_id.0.clone(),
-                });
-            }
-            if let Some(guard) = &state.journal.resource_guard {
-                return Err(StoreError::ResourceGuardActive {
-                    operation_id: guard.operation_id.clone(),
-                });
-            }
-            let (preview, delta) = state
-                .previews
-                .get(preview_id)
-                .cloned()
-                .ok_or_else(|| StoreError::NotFound(format!("preview {preview_id}")))?;
-
-            // JournalRestore.tla: RestoreMatchesHeadAndHash
-            if state.journal.head.as_deref() != Some(preview.plan.expected_head.as_str())
-                || !preview.plan.verify_inverse_hash()
-            {
-                return Err(StoreError::PreviewStale {
-                    preview_id: preview_id.to_string(),
-                });
-            }
-
-            let result = MutationResult {
-                entities_written: delta.entities.len(),
-                claims_written: delta.claims.len(),
-                claims_closed: 0,
-                commit_id: Some(commit(state, delta, None, true, &preview.plan.inverse_hash)),
-            };
-            // The preview stays, so that applying it again reports `PreviewStale`
-            // and not `NotFound`.
-            Ok(AppliedMutation {
-                disposition: WriteDisposition::Applied,
-                revision: state.revision,
-                result,
-            })
+            restore::apply_preview(state, preview_id, actor, host, now)
         })
     }
 }

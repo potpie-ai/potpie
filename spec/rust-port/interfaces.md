@@ -49,7 +49,7 @@ This specification freezes the public people-facing surfaces (C1–C6) and the i
   - Requests omit default-valued fields recursively.
   - Servers reject unknown request fields with `request_fields_unsupported` naming each dotted path and reject unknown operations with `operation_unknown`.
   - Clients decode responses leniently (unknown fields ignored, missing fields take defaults).
-  - Server-only journal/restore types (`CommitReceipt`, `JournalRecord`, `RecordChange`, `RestorePlan`, `RestoreRecord`, `RollbackPreview`, `RollbackRequest`) MUST NOT implement `serde::Deserialize` on wire request types.
+  - Server-only journal/restore types (`RestorePlan`, `RestoreRecord`) MUST NOT implement `serde::Deserialize`. A request names commits and previews by ID only.
 
 ### Local Explorer UI API (`/ui/api/*`)
 
@@ -167,10 +167,13 @@ pub trait GraphSnapshot: Send + Sync {
 
 pub trait GraphJournal: Send + Sync {
     fn journal_status(&self, pot_id: &PotId) -> Result<JournalState, StoreError>;
-    fn list_commits(&self, pot_id: &PotId, limit: usize) -> Result<Vec<CommitSummary>, StoreError>;
-    fn get_commit(&self, pot_id: &PotId, commit_id: &str) -> Result<Option<CommitDetail>, StoreError>;
-    fn create_restore_preview(&self, pot_id: &PotId, target_commit_id: &str, mode: RestoreMode) -> Result<StoredRollbackPreview, StoreError>;
-    fn apply_restore_preview(&self, pot_id: &PotId, preview_id: &str) -> Result<AppliedMutation, StoreError>;
+    fn is_durable(&self) -> bool;
+    fn disable_rollback(&self, pot_id: &PotId) -> Result<JournalState, StoreError>;
+    fn set_resource_guard(&self, pot_id: &PotId, guard: Option<ResourceGuard>) -> Result<(), StoreError>;
+    fn list_commits(&self, pot_id: &PotId, filter: &CommitFilter) -> Result<CommitPage, StoreError>;
+    fn get_commit(&self, pot_id: &PotId, commit_id: &str) -> Result<Option<(CommitHeader, Delta)>, StoreError>;
+    fn create_restore_preview(&self, pot_id: &PotId, request: &RestoreRequest) -> Result<(RestorePreview, RestorePlan), StoreError>;
+    fn apply_restore_preview(&self, pot_id: &PotId, preview_id: &str, actor: &str, host: &str, now: UtcMicros) -> Result<AppliedRestore, StoreError>;
 }
 ```
 

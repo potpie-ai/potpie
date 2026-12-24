@@ -9,16 +9,21 @@
 
 pub mod conformance;
 pub mod delta;
+pub mod restore;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
+
+use delta::Delta;
+use restore::{AppliedRestore, CommitFilter, CommitPage, RestoreRequest};
 
 use potpie_core::claims::{ClaimInterval, ClaimRow, UtcMicros};
 use potpie_core::inbox::refuse_change;
 pub use potpie_core::inbox::{InboxRefusal, InboxStatus};
 use potpie_core::inspection::{Drawn, Overview, Walk};
 use potpie_core::journal::{
-    AccessLevel, CommitReceipt, JournalState, ResourceGuard, RestoreMode, RestorePlan,
+    AccessLevel, CommitHeader, JournalError, JournalState, ResourceGuard, RestorePlan,
+    RestorePreview,
 };
 use potpie_core::mutations::{batch_fingerprint, MutationBatch, MutationRisk};
 use potpie_core::ontology::EntityLabel;
@@ -132,10 +137,6 @@ pub enum StoreError {
     IdempotencyConflict { key: String },
     #[error("resource guard {operation_id:?} is active; operation blocked")]
     ResourceGuardActive { operation_id: String },
-    #[error("rollback capability is disabled for pot {pot_id:?}")]
-    RollbackDisabled { pot_id: String },
-    #[error("restore preview {preview_id:?} is stale or tampered")]
-    PreviewStale { preview_id: String },
     #[error("not found: {0}")]
     NotFound(String),
     #[error("validation error: {0}")]
@@ -144,8 +145,8 @@ pub enum StoreError {
     Lifecycle(String),
     #[error("snapshot error: {0}")]
     Snapshot(String),
-    #[error("journal error: {0}")]
-    Journal(String),
+    #[error(transparent)]
+    Journal(#[from] JournalError),
     #[error("embedder mismatch: index bound to {expected:?}, active embedder is {actual:?}")]
     EmbedderMismatch { expected: String, actual: String },
     #[error("internal store error: {0}")]
@@ -383,31 +384,6 @@ impl ClaimSummary {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommitSummary {
-    pub commit_id: String,
-    pub sequence: u64,
-    pub parent_commit_id: Option<String>,
-    pub committed_at: UtcMicros,
-    pub actor: String,
-    pub message: String,
-    pub origin: String,
-    pub rollback_supported: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CommitDetail {
-    pub receipt: CommitReceipt,
-}
-
-/// Server-held preview of a restore plan. Does NOT implement `Deserialize`
-/// because `RestorePlan` is strictly server-constructed (JRN-1).
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct StoredRollbackPreview {
-    pub preview_id: String,
-    pub plan: RestorePlan,
-}
-
 /// Where a stored plan stands (`PLN-2` to `PLN-6`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -577,29 +553,42 @@ pub trait GraphSnapshot: Send + Sync {
 
 pub trait GraphJournal: Send + Sync {
     fn journal_status(&self, pot_id: &PotId) -> Result<JournalState, StoreError>;
-    fn set_rollback_enabled(&self, pot_id: &PotId, enabled: bool) -> Result<(), StoreError>;
+    /// Whether commits outlive the process.
+    fn is_durable(&self) -> bool;
+    /// There is no way back (JRN-7).
+    fn disable_rollback(&self, pot_id: &PotId) -> Result<JournalState, StoreError>;
     fn set_resource_guard(
         &self,
         pot_id: &PotId,
         guard: Option<ResourceGuard>,
     ) -> Result<(), StoreError>;
-    fn list_commits(&self, pot_id: &PotId, limit: usize) -> Result<Vec<CommitSummary>, StoreError>;
+    /// Commits, newest first (JRN-8).
+    fn list_commits(
+        &self,
+        pot_id: &PotId,
+        filter: &CommitFilter<'_>,
+    ) -> Result<CommitPage, StoreError>;
+    /// A commit and what it changed.
     fn get_commit(
         &self,
         pot_id: &PotId,
         commit_id: &str,
-    ) -> Result<Option<CommitDetail>, StoreError>;
+    ) -> Result<Option<(CommitHeader, Delta)>, StoreError>;
+    /// Shows a restore without writing it (JRN-5).
     fn create_restore_preview(
         &self,
         pot_id: &PotId,
-        target_commit_id: &str,
-        mode: RestoreMode,
-    ) -> Result<StoredRollbackPreview, StoreError>;
+        request: &RestoreRequest<'_>,
+    ) -> Result<(RestorePreview, RestorePlan), StoreError>;
+    /// Writes the restore that a preview showed, once (JRN-6).
     fn apply_restore_preview(
         &self,
         pot_id: &PotId,
         preview_id: &str,
-    ) -> Result<AppliedMutation, StoreError>;
+        actor: &str,
+        host: &str,
+        now: UtcMicros,
+    ) -> Result<AppliedRestore, StoreError>;
 }
 
 pub trait PlanStore: Send + Sync {

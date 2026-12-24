@@ -21,6 +21,7 @@ mod entities;
 mod history;
 mod inbox;
 mod inspection;
+mod journal;
 mod plans;
 pub mod protocol;
 mod quality;

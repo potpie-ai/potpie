@@ -20,6 +20,7 @@ use potpie_protocol::{
     BoundaryError, Call, ErrorCategory, JsonMap, Operation, OperationResult, Payload,
     ResponseValue, RetryPosture,
 };
+use potpie_store_api::delta::Change;
 use potpie_store_api::{
     ClaimQuery, ClaimQueryFilter, Embedder, GraphAnalytics, GraphInspection, GraphJournal,
     GraphMutationDoor, GraphSnapshot, InboxStore, LocalStoreOptions, MutationId, PlanStore, PotId,
@@ -32,7 +33,9 @@ use sha2::{Digest, Sha256};
 use crate::config::ConfigStore;
 use crate::plans::{self, Ask, Commit, Plans, Written};
 use crate::read::Question;
-use crate::{entities, history, inbox, inspection, quality, read, record, view, workbench};
+use crate::{
+    entities, history, inbox, inspection, journal, quality, read, record, view, workbench,
+};
 
 /// The least similarity of a claim that contains the query word for word.
 const QUOTED_SIMILARITY: f64 = 0.85;
@@ -485,6 +488,45 @@ where
             Payload::GraphSlice(request) => {
                 inspection::whole(&*self.graph, pot_id, &request).map(OperationResult::GraphSlice)
             }
+            Payload::JournalStatus(_) => {
+                journal::status(&*self.graph, pot_id).map(OperationResult::JournalStatus)
+            }
+            Payload::Commits(request) => {
+                journal::commits(&*self.graph, pot_id, &request).map(OperationResult::Commits)
+            }
+            Payload::CommitShow(request) => journal::commit_show(&*self.graph, pot_id, &request)
+                .map(OperationResult::CommitShow),
+            Payload::RevertPreview(request) => journal::preview(
+                &*self.graph,
+                pot_id,
+                actor_id,
+                now_utc_micros(),
+                RestoreMode::Revert,
+                &request.commit_id,
+                &request.expected_head,
+            )
+            .map(OperationResult::RevertPreview),
+            Payload::RollbackPreview(request) => journal::preview(
+                &*self.graph,
+                pot_id,
+                actor_id,
+                now_utc_micros(),
+                RestoreMode::Rollback,
+                &request.target_commit_id,
+                &request.expected_head,
+            )
+            .map(OperationResult::RollbackPreview),
+            Payload::ApplyPreview(request) => {
+                let now = now_utc_micros();
+                let applied =
+                    journal::apply(&*self.graph, pot_id, actor_id, now, &request.preview_id);
+                if let Ok(applied) = &applied {
+                    self.index_restored(pot_id, &applied.claims)?;
+                }
+                journal::applied(applied).map(OperationResult::ApplyPreview)
+            }
+            Payload::DisableRollback(_) => journal::disable_rollback(&*self.graph, pot_id)
+                .map(OperationResult::DisableRollback),
             other => Err(unregistered(other.operation().as_str())),
         }
     }
@@ -500,17 +542,6 @@ where
             Operation::ExportSnapshot => self.op_export_snapshot(pot_id),
             Operation::ImportSnapshot => self.op_import_snapshot(pot_id, payload),
             Operation::ResetContext => self.op_reset_context(pot_id, payload),
-            Operation::JournalStatus => self.op_journal_status(pot_id),
-            Operation::Commits => self.op_commits(pot_id, payload),
-            Operation::CommitShow => self.op_commit_show(pot_id, payload),
-            Operation::RevertPreview => {
-                self.op_restore_preview(pot_id, payload, RestoreMode::Revert)
-            }
-            Operation::RollbackPreview => {
-                self.op_restore_preview(pot_id, payload, RestoreMode::Rollback)
-            }
-            Operation::ApplyPreview => self.op_apply_preview(pot_id, payload),
-            Operation::DisableRollback => self.op_disable_rollback(pot_id),
             Operation::ResourceImport => self.op_resource_import(pot_id, payload),
             Operation::ResourceGet => self.op_resource_get(pot_id, payload),
             Operation::ResourceList => self.op_resource_list(pot_id),
@@ -564,6 +595,23 @@ where
         let claims = self.graph.claims_by_id(pot_id, &ids);
         self.index_claims(pot_id, &claims.map_err(store_to_proto)?)
             .map_err(store_to_proto)
+    }
+
+    /// Embeds the claims that a restore brought back or gave another text.
+    fn index_restored(
+        &self,
+        pot_id: &PotId,
+        changes: &[Change<ClaimRow>],
+    ) -> Result<(), BoundaryError> {
+        let text = |claim: &Option<ClaimRow>| claim.as_ref().map(claim_embedding_text);
+        let changed = changes
+            .iter()
+            .filter(|change| text(&change.before) != text(&change.after));
+        let claims: Vec<_> = changed.filter_map(|change| change.after.clone()).collect();
+        if claims.is_empty() {
+            return Ok(());
+        }
+        self.index_claims(pot_id, &claims).map_err(store_to_proto)
     }
 
     fn writes<'a>(&'a self, pot_id: &'a PotId) -> Plans<'a, G, P> {
@@ -827,119 +875,6 @@ where
         }))
     }
 
-    fn op_journal_status(&self, pot_id: &PotId) -> Result<serde_json::Value, BoundaryError> {
-        let status = self.graph.journal_status(pot_id).map_err(store_to_proto)?;
-        serde_json::to_value(status)
-            .map_err(|e| BoundaryError::domain("journal_error", e.to_string()))
-    }
-
-    fn op_commits(
-        &self,
-        pot_id: &PotId,
-        payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let limit = payload
-            .get("limit")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(50)
-            .clamp(1, 200) as usize;
-        let commits = self
-            .graph
-            .list_commits(pot_id, limit)
-            .map_err(store_to_proto)?;
-        Ok(serde_json::json!({
-            "ok": true,
-            "pot_id": pot_id.as_str(),
-            "commits": commits,
-        }))
-    }
-
-    fn op_commit_show(
-        &self,
-        pot_id: &PotId,
-        payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let commit_id = payload
-            .get("commit_id")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| BoundaryError::domain("validation_error", "commit_id is required"))?;
-        let detail = self
-            .graph
-            .get_commit(pot_id, commit_id)
-            .map_err(store_to_proto)?
-            .ok_or_else(|| {
-                BoundaryError::domain("commit_not_found", format!("no commit '{commit_id}'"))
-            })?;
-        Ok(serde_json::json!({
-            "ok": true,
-            "pot_id": pot_id.as_str(),
-            "commit": detail,
-        }))
-    }
-
-    fn op_restore_preview(
-        &self,
-        pot_id: &PotId,
-        payload: &serde_json::Value,
-        mode: RestoreMode,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let target_commit_id = payload
-            .get("target_commit_id")
-            .or_else(|| payload.get("commit_id"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                BoundaryError::domain("validation_error", "target_commit_id is required")
-            })?;
-        let preview = self
-            .graph
-            .create_restore_preview(pot_id, target_commit_id, mode)
-            .map_err(store_to_proto)?;
-        Ok(serde_json::json!({
-            "ok": true,
-            "pot_id": pot_id.as_str(),
-            "preview_id": preview.preview_id,
-            "mode": mode,
-            "plan": preview.plan,
-        }))
-    }
-
-    fn op_apply_preview(
-        &self,
-        pot_id: &PotId,
-        payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let preview_id = payload
-            .get("preview_id")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| BoundaryError::domain("validation_error", "preview_id is required"))?;
-        let applied = self
-            .graph
-            .apply_restore_preview(pot_id, preview_id)
-            .map_err(store_to_proto)?;
-        Ok(serde_json::json!({
-            "ok": true,
-            "disposition": applied.disposition,
-            "revision": applied.revision.0,
-            "entities_written": applied.result.entities_written,
-            "claims_written": applied.result.claims_written,
-            "commit_id": applied.result.commit_id,
-        }))
-    }
-
-    fn op_disable_rollback(&self, pot_id: &PotId) -> Result<serde_json::Value, BoundaryError> {
-        self.graph
-            .set_rollback_enabled(pot_id, false)
-            .map_err(store_to_proto)?;
-        let status = self.graph.journal_status(pot_id).map_err(store_to_proto)?;
-        Ok(serde_json::json!({
-            "ok": true,
-            "journal": status,
-        }))
-    }
-
     fn require_inbox(&self) -> Result<&dyn InboxStore, BoundaryError> {
         self.inbox.as_deref().ok_or_else(|| {
             BoundaryError::domain(
@@ -1184,19 +1119,11 @@ pub fn store_to_proto(err: StoreError) -> BoundaryError {
             "resource_guard_active",
             format!("operation blocked by active resource guard '{operation_id}'"),
         ),
-        StoreError::RollbackDisabled { pot_id } => BoundaryError::domain(
-            "rollback_disabled",
-            format!("rollback is permanently disabled for pot '{pot_id}'"),
-        ),
-        StoreError::PreviewStale { preview_id } => BoundaryError::domain(
-            "preview_stale",
-            format!("restore preview '{preview_id}' is stale or tampered"),
-        ),
         StoreError::NotFound(msg) => BoundaryError::domain("not_found", msg),
         StoreError::Validation(msg) | StoreError::Lifecycle(msg) | StoreError::Snapshot(msg) => {
             BoundaryError::domain("validation_error", msg)
         }
-        StoreError::Journal(msg) => BoundaryError::domain("journal_error", msg),
+        StoreError::Journal(refusal) => BoundaryError::domain(refusal.code, refusal.message),
         StoreError::EmbedderMismatch { expected, actual } => BoundaryError::domain(
             "embedder_mismatch",
             format!(

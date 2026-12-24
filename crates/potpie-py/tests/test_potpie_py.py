@@ -112,7 +112,7 @@ def test_lmdb_engine_lifecycle_reopen_persistence_and_rollback(tmp_path: Path) -
     ]
     contract = engine.describe("debugging", view="prior_occurrences")
     assert isinstance(contract, Success)
-    assert contract.value["document"]["view"]["name"] == "debugging.prior_occurrences"
+    assert contract.value["view"]["name"] == "debugging.prior_occurrences"
 
     around = engine.neighborhood("service:billing-api", predicates=["uses"], limit=1)
     assert isinstance(around, Success)
@@ -157,12 +157,13 @@ def test_lmdb_engine_lifecycle_reopen_persistence_and_rollback(tmp_path: Path) -
     assert isinstance(cm, Success)
     assert cm.value["new_subgraph_versions"] == {"_global": 2}
     assert engine.commit_status(plan_id).value["status"] == "committed"
-    commit_id = engine.commits(limit=1).value["commits"][0]["commit_id"]
+    commit_id = engine.commits(limit=1).value["headers"][0]["commit_id"]
 
-    prev = engine.revert_preview(commit_id)
+    prev = engine.revert_preview(commit_id, expected_head=commit_id)
     assert isinstance(prev, Success)
-    applied = engine.apply_preview(prev.value["preview_id"])
+    applied = engine.apply_preview(prev.value["preview"]["preview_id"])
     assert isinstance(applied, Success)
+    assert applied.value["commit"]["origin"] == "revert"
 
     # 4. Close enforces EngineLifecycleError
     engine.close()

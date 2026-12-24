@@ -79,7 +79,13 @@ Matches `potpie_context_engine/domain/ranking.py` exactly:
 - **JRN-1 (Server-Only Restore Types):** `RestorePlan` and `RestoreRecord` are constructed solely from verified journal hashes and do not implement `serde::Deserialize` on wire request envelopes.
 - **JRN-2 (Canonical Inverse Hash):** Computing `inverse_hash` over a `RestorePlan`'s records is deterministic and sensitive to any field/key/record change.
 - **JRN-3 (Cost of a Write):** A write reads and stores only the records that it names, and the claims that share a subject and a predicate with a claim it makes. Its cost does not depend on the size of the pot. `potpie_store_api::delta` works out the change for every store.
-- **JRN-4 (Undo from Changes):** The journal keeps each record that a commit changed, as it was before and after. A restore undoes the selected commits, newest first. It is refused if a later commit changed one of their records again. The pot is then equal to the target, also in its indexes.
+- **JRN-4 (Undo from Changes):** The journal keeps each record that a commit changed, as it was before and after. A restore undoes the selected commits, newest first. It is refused if a later commit changed one of their records again, if a later claim uses an entity that would go, or if a claim would come back without its entities or beside the claim that superseded it. The pot is then equal to the target, also in its indexes.
+- **JRN-5 (Bound Preview):** A preview belongs to one pot, one host and one actor, and it writes only within 10 minutes. It is made for the head that the caller names, and it is refused if that is not the head. Applying it works the restore out again, and writes only if the head, both generations and the inverse hash are the ones shown.
+- **JRN-6 (Replayed Restore):** A restore stores its commit ID with its preview, in the transaction that writes the graph. If its owner applies the preview again, the answer is that commit. This holds after the head has moved, after the deadline, and after rollback was disabled. Nothing is written twice.
+- **JRN-7 (Disabled for Good):** Once rollback is disabled for a pot, it stays disabled. The journal still records every commit.
+- **JRN-8 (Stable Pages):** A commit has a small header, stored apart from the records that it changed, and a page of commits reads headers only. Commits are listed newest first. A cursor is bound to the pot, the journal generation, the filters and the head of the first page. Commits that are made while a caller pages through the list do not repeat or move a line. A page looks at no more than 10,000 commits, so a page with a filter can be short while more follow.
+
+`JournalRestore.tla` checks JRN-5 to JRN-7. Three weakened versions, without the owner, the deadline or the replay, must fail.
 
 ## 7. Inbox Claims (`potpie_core::inbox`)
 

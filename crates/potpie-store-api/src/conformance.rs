@@ -16,6 +16,7 @@ use potpie_core::ontology::EntityLabel;
 use roaring::RoaringBitmap;
 
 use crate::delta::{settle_batch, StoredClaims};
+use crate::restore::{CommitFilter, RestoreRequest};
 use crate::{
     ClaimQuery, ClaimQueryFilter, ClaimSummary, EntityKey, Fingerprint, GraphAnalytics,
     GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot,
@@ -603,76 +604,157 @@ pub fn verify_inspection_contract<S: GraphMutationDoor + GraphInspection>(store:
     );
 }
 
-/// Verify `JournalRestore.tla`: commit history, preview, stale-HEAD refusal, and revert.
+/// Verify `JRN-4` to `JRN-8` and `JournalRestore.tla`.
 pub fn verify_journal_restore_contract<
     S: GraphMutationDoor + GraphJournal + GraphAnalytics + ClaimQuery + GraphSnapshot,
 >(
     store: &S,
 ) {
     let pot = PotId::from("pot-journal");
-    let t1 = UtcMicros::from_secs(1_700_000_100);
-    let t2 = UtcMicros::from_secs(1_700_000_200);
+    let now = UtcMicros::from_secs(1_700_000_000);
+    let write = |id: &str, batch: MutationBatch| -> String {
+        let revision = store.current_version(&pot).unwrap();
+        let write = PreparedMutation::from_batch(Some(MutationId::from(id)), batch);
+        let origin = if id.starts_with("agent") {
+            "agent"
+        } else {
+            "import"
+        };
+        let provenance = ProvenanceContext {
+            actor_user_id: Some("ada".into()),
+            origin: Some(origin.into()),
+            committed_at: Some(now),
+            ..ProvenanceContext::default()
+        };
+        let applied = store.compare_and_apply(&pot, revision, &write, Some(&provenance));
+        applied.unwrap().result.commit_id.unwrap()
+    };
+    let head = || store.journal_status(&pot).unwrap().head.unwrap();
+    let preview = |id: &str, target: &str, mode| {
+        let request = RestoreRequest {
+            preview_id: id.to_owned(),
+            target_commit_id: target,
+            expected_head: &head(),
+            mode,
+            actor: "ada",
+            host: "here",
+            now,
+        };
+        store.create_restore_preview(&pot, &request)
+    };
+    let apply_as = |id: &str, actor: &str, host: &str, now| {
+        store.apply_restore_preview(&pot, id, actor, host, now)
+    };
+    let apply = |id: &str| apply_as(id, "ada", "here", now);
+    fn code<T: std::fmt::Debug>(answer: Result<T, StoreError>) -> &'static str {
+        match answer {
+            Err(StoreError::Journal(refusal)) => refusal.code,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+    let at = |seconds: i64| UtcMicros::from_secs(1_700_000_000 + seconds);
+    let counts = || {
+        let counts = store.counts(&pot).unwrap();
+        (counts.entity_count, counts.active_claim_count)
+    };
 
-    store.set_rollback_enabled(&pot, true).unwrap();
+    let c1 = write("agent-1", sample_batch("api", "core", at(100)));
+    let c2 = write("import-2", sample_batch("billing", "payments", at(200)));
+    assert_eq!(counts(), (4, 2));
 
-    let p1 = PreparedMutation::from_batch(
-        Some(MutationId::from("jm-1")),
-        sample_batch("api", "core", t1),
+    // A preview is for the head that its caller saw.
+    let request = RestoreRequest {
+        preview_id: "p-0".into(),
+        target_commit_id: &c1,
+        expected_head: &c1,
+        mode: RestoreMode::Rollback,
+        actor: "ada",
+        host: "here",
+        now,
+    };
+    assert_eq!(
+        code(store.create_restore_preview(&pot, &request)),
+        "preview_stale"
     );
-    let r1 = store
-        .compare_and_apply(&pot, Revision(0), &p1, None)
-        .unwrap();
-    let c1 = r1.result.commit_id.expect("journal must record commit_id");
+    let unknown = preview("p-0", "commit-gen-1-99", RestoreMode::Revert);
+    assert_eq!(code(unknown), "outside_coverage");
+    let nothing = preview("p-0", &c2, RestoreMode::Rollback);
+    assert_eq!(code(nothing), "invalid_journal");
+    assert_eq!(code(apply("p-0")), "preview_not_found");
 
-    let p2 = PreparedMutation::from_batch(
-        Some(MutationId::from("jm-2")),
-        sample_batch("billing", "payments", t2),
+    // JRN-5: only its owner can apply it, and only in time.
+    let (shown, plan) = preview("p-1", &c2, RestoreMode::Revert).unwrap();
+    assert!(plan.verify_inverse_hash());
+    assert_eq!(shown.target_commit_ids, std::slice::from_ref(&c2));
+    let end = shown.expires_at;
+    assert_eq!(
+        code(apply_as("p-1", "bob", "here", now)),
+        "preview_scope_mismatch"
     );
-    let r2 = store
-        .compare_and_apply(&pot, Revision(1), &p2, None)
-        .unwrap();
-    let c2 = r2.result.commit_id.expect("journal must record commit_id");
-
-    let commits = store.list_commits(&pot, 10).unwrap();
-    assert_eq!(commits.len(), 2);
-    assert_eq!(commits[0].commit_id, c2);
-    assert_eq!(commits[1].commit_id, c1);
-    assert_eq!(store.counts(&pot).unwrap().entity_count, 4);
-
-    // Create preview to revert c2, then also test stale-HEAD refusal after concurrent write.
-    let preview_c2 = store
-        .create_restore_preview(&pot, &c2, RestoreMode::Revert)
-        .unwrap();
-    assert!(preview_c2.plan.verify_inverse_hash());
-
-    // Apply preview -> reverts billing & payments back to state after c1
-    let applied = store
-        .apply_restore_preview(&pot, &preview_c2.preview_id)
-        .unwrap();
-    assert_eq!(applied.disposition, WriteDisposition::Applied);
-    assert_eq!(store.counts(&pot).unwrap().entity_count, 2);
-    assert_eq!(store.counts(&pot).unwrap().active_claim_count, 1);
-
-    // Re-applying the now-stale preview must fail (`RestoreMatchesHeadAndHash`)
-    assert!(matches!(
-        store.apply_restore_preview(&pot, &preview_c2.preview_id),
-        Err(StoreError::PreviewStale { .. })
-    ));
-
-    // Create a rollback preview to c1, then advance HEAD with a concurrent write -> preview must fail stale.
-    let preview_rb = store
-        .create_restore_preview(&pot, &c1, RestoreMode::Rollback)
-        .unwrap();
-    let p3 = PreparedMutation::from_batch(
-        Some(MutationId::from("jm-3")),
-        sample_batch("search", "infra", UtcMicros::from_secs(1_700_000_300)),
+    assert_eq!(
+        code(apply_as("p-1", "ada", "there", now)),
+        "preview_scope_mismatch"
     );
-    let rev_now = store.current_version(&pot).unwrap();
-    store.compare_and_apply(&pot, rev_now, &p3, None).unwrap();
-    assert!(matches!(
-        store.apply_restore_preview(&pot, &preview_rb.preview_id),
-        Err(StoreError::PreviewStale { .. })
-    ));
+    assert_eq!(code(apply_as("p-1", "ada", "here", end)), "preview_expired");
+    assert_eq!(counts(), (4, 2));
+    let applied = apply_as("p-1", "ada", "here", UtcMicros(end.0 - 1)).unwrap();
+    assert!(!applied.replayed);
+    assert_eq!(applied.claims.len(), 1);
+    assert_eq!(applied.commit.commit_id, head());
+    assert_eq!(applied.commit.origin, "revert");
+    assert_eq!(applied.commit.message, format!("revert {c2}"));
+    assert_eq!(counts(), (2, 1));
+
+    // JRN-6: its owner gets the same commit again, whatever happened since.
+    let c4 = write("import-3", sample_batch("search", "infra", at(300)));
+    let revision = store.current_version(&pot).unwrap();
+    let late = apply_as("p-1", "ada", "here", UtcMicros(end.0 + 1)).unwrap();
+    assert!(late.replayed);
+    assert_eq!(late.commit, applied.commit);
+    assert_eq!(
+        code(apply_as("p-1", "bob", "here", now)),
+        "preview_scope_mismatch"
+    );
+    assert_eq!(store.current_version(&pot).unwrap(), revision);
+
+    // A write or a guard after the preview stops it.
+    preview("p-2", &c1, RestoreMode::Rollback).unwrap();
+    let c5 = write("agent-4", sample_batch("index", "platform", at(350)));
+    assert_eq!(code(apply("p-2")), "preview_stale");
+    preview("p-3", &c4, RestoreMode::Rollback).unwrap();
+    let guard = ResourceGuard {
+        operation_id: "op-1".into(),
+        owner: "ada".into(),
+        generation: 0,
+        status: "incomplete".into(),
+    };
+    store.set_resource_guard(&pot, Some(guard)).unwrap();
+    assert_eq!(code(apply("p-3")), "resource_incomplete");
+    assert_eq!(
+        code(preview("p-0", &c4, RestoreMode::Rollback)),
+        "resource_incomplete"
+    );
+    store.set_resource_guard(&pot, None).unwrap();
+
+    // JRN-4: a commit before the head can be undone, unless a later one changed
+    // or uses its records.
+    preview("p-4", &c1, RestoreMode::Revert).unwrap();
+    assert_eq!(counts().0, 6);
+    apply("p-4").unwrap();
+    assert_eq!(counts().0, 4);
+    // A claim cannot come back without its entities: undo both, then ask only
+    // for the claim.
+    let linked = write("import-5", sample_batch("mail", "platform", at(360)));
+    let used = preview("p-0", &c5, RestoreMode::Revert);
+    assert_eq!(code(used), "invalid_journal");
+    preview("p-5", &linked, RestoreMode::Revert).unwrap();
+    let undone = apply("p-5").unwrap().commit.commit_id;
+    preview("p-6", &c5, RestoreMode::Revert).unwrap();
+    apply("p-6").unwrap();
+    assert_eq!(
+        code(preview("p-0", &undone, RestoreMode::Revert)),
+        "invalid_journal"
+    );
 
     // A rollback over a commit that closed a claim, changed an entity and added
     // records gives back exactly the pot of the target, also in its indexes.
@@ -683,11 +765,10 @@ pub fn verify_journal_restore_contract<
     };
     let exported = store.export_snapshot(&pot).unwrap();
     let open_claims = store.find_claims(&open).unwrap();
-    let target = store.list_commits(&pot, 1).unwrap()[0].commit_id.clone();
-    let closed_at = UtcMicros::from_secs(1_700_000_400);
-    let mut closing = sample_batch("ledger", "payments", closed_at);
+    let target = head();
+    let mut closing = sample_batch("ledger", "payments", at(400));
     closing.entity_upserts.push(EntityUpsert {
-        entity_key: "service:search".into(),
+        entity_key: "team:infra".into(),
         labels: vec![],
         properties: BTreeMap::from([("name".to_owned(), serde_json::json!("renamed"))]),
     });
@@ -699,29 +780,118 @@ pub fn verify_journal_restore_contract<
                 "service:search".into(),
                 "team:infra".into(),
             )),
-            valid_to: closed_at,
+            valid_to: at(400),
             ..Default::default()
         });
-    for (id, batch) in [
-        ("jm-4", closing),
-        ("jm-5", sample_batch("mail", "infra", closed_at)),
-    ] {
-        let revision = store.current_version(&pot).unwrap();
-        let write = PreparedMutation::from_batch(Some(MutationId::from(id)), batch);
-        store
-            .compare_and_apply(&pot, revision, &write, None)
-            .unwrap();
-    }
+    let closed = write("agent-6", closing);
+    write("import-7", sample_batch("search", "tools", at(410)));
+    // The first owner cannot come back beside the new one.
+    let reopened = preview("p-0", &closed, RestoreMode::Revert);
+    assert!(matches!(reopened, Err(StoreError::Lifecycle(_))));
     assert_ne!(store.find_claims(&open).unwrap(), open_claims);
-    let preview = store
-        .create_restore_preview(&pot, &target, RestoreMode::Rollback)
-        .unwrap();
-    assert_eq!(preview.plan.selected_commit_ids.len(), 2);
-    store
-        .apply_restore_preview(&pot, &preview.preview_id)
-        .unwrap();
+    let (shown, _) = preview("p-7", &target, RestoreMode::Rollback).unwrap();
+    assert_eq!(shown.target_commit_ids.len(), 2);
+    apply("p-7").unwrap();
     assert_eq!(store.export_snapshot(&pot).unwrap(), exported);
     assert_eq!(store.find_claims(&open).unwrap(), open_claims);
+
+    // The journal shows a changed record by its fields.
+    let (header, delta) = store.get_commit(&pot, &closed).unwrap().unwrap();
+    assert_eq!(header.affected_record_count, delta.len());
+    let changes = delta.changes(&pot, 0, usize::MAX);
+    let renamed = changes.iter().find(|one| one.logical_key == "team:infra");
+    let renamed = renamed.unwrap();
+    assert_eq!(renamed.action, "patch");
+    assert_eq!(renamed.fields.len(), 1);
+    assert_eq!(renamed.fields[0].path, ["properties", "name"]);
+    assert_eq!(delta.changes(&pot, 1, 2), changes[1..3]);
+    assert_eq!(store.get_commit(&pot, "commit-gen-2-1").unwrap(), None);
+
+    // JRN-8: pages hold each commit once, also when commits are added meanwhile.
+    let list = |filter: CommitFilter<'_>| store.list_commits(&pot, &filter).unwrap();
+    let whole = list(CommitFilter {
+        limit: 200,
+        ..CommitFilter::default()
+    });
+    assert_eq!(whole.next_before, None);
+    let sequences: Vec<_> = whole.commits.iter().map(|one| one.sequence).collect();
+    let newest = store.journal_status(&pot).unwrap().sequence;
+    assert_eq!(sequences, (1..=newest).rev().collect::<Vec<_>>());
+    let mut paged = Vec::new();
+    let mut before = None;
+    loop {
+        let page = list(CommitFilter {
+            before,
+            limit: 3,
+            ..CommitFilter::default()
+        });
+        paged.extend(page.commits);
+        if before.is_none() {
+            write("import-8", sample_batch("late", "infra", at(500)));
+        }
+        before = page.next_before;
+        if before.is_none() {
+            break;
+        }
+    }
+    assert_eq!(paged, whole.commits);
+    let agent = list(CommitFilter {
+        origin: Some("agent"),
+        actor: Some("ada"),
+        limit: 2,
+        ..CommitFilter::default()
+    });
+    let ids: Vec<_> = agent.commits.iter().map(|one| &one.commit_id).collect();
+    assert_eq!(ids, [&closed, &c5]);
+    let rest = list(CommitFilter {
+        origin: Some("agent"),
+        before: agent.next_before,
+        limit: 2,
+        ..CommitFilter::default()
+    });
+    assert_eq!(rest.commits.len(), 1);
+    assert_eq!((&rest.commits[0].commit_id, rest.next_before), (&c1, None));
+    let billing = list(CommitFilter {
+        logical_key: Some("service:billing"),
+        limit: 9,
+        ..CommitFilter::default()
+    });
+    assert_eq!(billing.commits.len(), 2);
+
+    // A reset is a barrier, and JRN-7: rollback does not come back.
+    preview("p-8", &target, RestoreMode::Rollback).unwrap();
+    assert!(!store.disable_rollback(&pot).unwrap().rollback_enabled);
+    assert_eq!(code(apply("p-8")), "rollback_disabled");
+    assert_eq!(
+        code(preview("p-0", &target, RestoreMode::Rollback)),
+        "rollback_disabled"
+    );
+    assert!(apply("p-1").unwrap().replayed);
+    write("import-9", sample_batch("last", "infra", at(600)));
+
+    let pot = PotId::from("pot-journal-reset");
+    let batch = sample_batch("api", "core", at(100));
+    let first = PreparedMutation::from_batch(Some(MutationId::from("r-1")), batch);
+    let first = store
+        .compare_and_apply(&pot, Revision(0), &first, None)
+        .unwrap();
+    let first = first.result.commit_id.unwrap();
+    let reset = store
+        .reset_pot(&pot, None)
+        .unwrap()
+        .result
+        .commit_id
+        .unwrap();
+    let request = RestoreRequest {
+        preview_id: "p-9".into(),
+        target_commit_id: &first,
+        expected_head: &reset,
+        ..request
+    };
+    assert_eq!(
+        code(store.create_restore_preview(&pot, &request)),
+        "rollback_barrier"
+    );
 }
 
 /// Verify pre-filtered `RoaringBitmap` vector search contract + `embedder_id` guard.

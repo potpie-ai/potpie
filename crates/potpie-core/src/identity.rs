@@ -474,12 +474,12 @@ pub fn make_claim_key(
     )
 }
 
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     encode_hex(&digest)
 }
 
-pub(crate) fn sha256_hex_prefix(bytes: &[u8], hex_chars: usize) -> String {
+pub fn sha256_hex_prefix(bytes: &[u8], hex_chars: usize) -> String {
     let full = sha256_hex(bytes);
     full[..hex_chars.min(full.len())].to_string()
 }

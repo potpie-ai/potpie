@@ -136,9 +136,10 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(comm["new_subgraph_versions"]["_global"], 2);
     let (code, commits) = run_cli(home, &["graph", "commits"]);
     assert_eq!(code, 0, "{commits}");
-    let commits = commits["commits"].as_array().unwrap();
+    let commits = commits["headers"].as_array().unwrap();
     assert_eq!(commits.len(), 2);
     let commit_id = commits[0]["commit_id"].as_str().unwrap().to_string();
+    let first = commits[1]["commit_id"].as_str().unwrap().to_string();
 
     // A correction waits until someone approves it.
     let mut correction = calls;
@@ -203,17 +204,52 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     let (code, health) = run_cli(home, &["graph", "quality", "vibes"]);
     assert_eq!(code, 1, "{health}");
 
-    // 6. `graph revert` + `graph apply-preview`
-    let (code, prev) = run_cli(home, &["graph", "revert", &commit_id]);
+    // 6. `graph revert` shows a change, and `graph apply-preview` writes it once.
+    let head = &commit_id;
+    let undo = [
+        "graph",
+        "revert",
+        head,
+        "--expected-head",
+        head,
+        "--preview",
+    ];
+    let (code, prev) = run_cli(home, &undo);
     assert_eq!(code, 0, "{prev}");
-    let preview_id = prev["preview_id"].as_str().unwrap().to_string();
+    assert_eq!(prev["status"], "ready");
+    // Both services were there before the call.
+    assert_eq!(prev["affected_record_count"], 1, "{prev}");
+    let preview_id = prev["preview"]["preview_id"].as_str().unwrap().to_string();
 
     let (code, refused) = run_cli(home, &["graph", "apply-preview", &preview_id]);
     assert_eq!(code, 1, "{refused}");
-
-    let (code, applied) = run_cli(home, &["graph", "apply-preview", &preview_id, "--yes"]);
+    let apply = ["graph", "apply-preview", &preview_id, "--yes"];
+    let (code, applied) = run_cli(home, &apply);
     assert_eq!(code, 0, "{applied}");
-    assert_eq!(applied["ok"], true);
+    assert_eq!(applied["replayed"], false);
+    let (code, again) = run_cli(home, &apply);
+    assert_eq!(code, 0, "{again}");
+    assert_eq!(again["replayed"], true);
+    assert_eq!(again["commit"], applied["commit"]);
+
+    let (code, shown) = run_cli(home, &["graph", "commit-show", &first, "--limit", "1"]);
+    assert_eq!(code, 0, "{shown}");
+    assert_eq!(shown["changes"].as_array().unwrap().len(), 1, "{shown}");
+    assert_eq!(shown["next_offset"], 1);
+    let (code, unknown) = run_cli(home, &["graph", "commit-show", "nope"]);
+    assert_eq!(code, 1, "{unknown}");
+    assert_eq!(unknown["reasons"][0]["code"], "invalid_detail");
+    let (code, page) = run_cli(home, &["graph", "commits", "--limit", "2"]);
+    assert_eq!(code, 0, "{page}");
+    let cursor = page["next_cursor"].as_str().unwrap();
+    let rest = ["graph", "commits", "--limit", "2", "--cursor", cursor];
+    let (code, rest) = run_cli(home, &rest);
+    assert_eq!(code, 0, "{rest}");
+    assert_eq!(rest["headers"].as_array().unwrap().len(), 1, "{rest}");
+    let other = ["graph", "commits", "--origin", "x", "--cursor", cursor];
+    let (code, other) = run_cli(home, &other);
+    assert_eq!(code, 1, "{other}");
+    assert_eq!(other["status"], "invalid_history");
 
     // 7. `status` confirms the 3 recorded claims remain
     let (code, st) = run_cli(home, &["status"]);
@@ -242,13 +278,16 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(doc["daemon"]["reachable"], true);
     assert!(doc["warnings"].is_array());
 
-    // 11. `graph disable-rollback --yes` disables rollback and subsequent revert fails
-    let (code, dis) = run_cli(home, &["graph", "disable-rollback", "--yes"]);
+    // 11. `graph disable-rollback` stops every later restore.
+    let (code, dis) = run_cli(home, &["graph", "disable-rollback"]);
     assert_eq!(code, 0, "{dis}");
-    assert_eq!(dis["journal"]["rollback_enabled"], false);
-    let (code, rev_denied) = run_cli(home, &["graph", "revert", &commit_id]);
-    assert_eq!(code, 1, "{rev_denied}");
-    assert_eq!(rev_denied["code"], "rollback_disabled");
+    assert_eq!(dis["state"]["rollback_enabled"], false);
+    let (code, denied) = run_cli(home, &undo);
+    assert_eq!(code, 1, "{denied}");
+    assert_eq!(denied["status"], "rollback_disabled");
+    let (code, status) = run_cli(home, &["graph", "journal-status"]);
+    assert_eq!(code, 0, "{status}");
+    assert_eq!(status["capability"]["rollback_supported"], false);
 
     // 11b. `graph inbox` and `resource` over the live daemon (LMDB + SQLite FTS5 + SQ8)
     let inbox = |args: &[&str]| run_cli(home, &[&["graph", "inbox"], args].concat());

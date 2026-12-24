@@ -73,7 +73,8 @@ class ContextEngine:
         )
         data = json.loads(raw)
         if ok:
-            return Success(data)
+            # `describe` and the journal answer with a document. Callers read its fields.
+            return Success(data.get("document", data))
         return Failure(decode_error(data))
 
     async def acall(
@@ -258,14 +259,38 @@ class ContextEngine:
     def commit_status(self, plan_id: str) -> Outcome[dict[str, Any]]:
         return self.call("commit_status", {"plan_id": plan_id})
 
-    def commits(self, *, limit: int = 50) -> Outcome[dict[str, Any]]:
-        return self.call("commits", {"limit": limit})
+    def commits(self, *, limit: int = 50, **filters: Any) -> Outcome[dict[str, Any]]:
+        """List commits, newest first. ``filters`` are the request's other fields."""
+        return self.call("commits", {"limit": limit, **filters})
 
-    def revert_preview(self, target_commit_id: str) -> Outcome[dict[str, Any]]:
-        return self.call("revert_preview", {"target_commit_id": target_commit_id})
+    def commit_show(
+        self, commit_id: str, *, offset: int = 0, limit: int = 100
+    ) -> Outcome[dict[str, Any]]:
+        return self.call(
+            "commit_show", {"commit_id": commit_id, "offset": offset, "limit": limit}
+        )
 
-    def rollback_preview(self, target_commit_id: str) -> Outcome[dict[str, Any]]:
-        return self.call("rollback_preview", {"target_commit_id": target_commit_id})
+    def journal_status(self) -> Outcome[dict[str, Any]]:
+        return self.call("journal_status")
+
+    def disable_rollback(self) -> Outcome[dict[str, Any]]:
+        return self.call("disable_rollback")
+
+    def revert_preview(
+        self, commit_id: str, *, expected_head: str
+    ) -> Outcome[dict[str, Any]]:
+        return self.call(
+            "revert_preview",
+            {"commit_id": commit_id, "expected_head": expected_head},
+        )
+
+    def rollback_preview(
+        self, target_commit_id: str, *, expected_head: str
+    ) -> Outcome[dict[str, Any]]:
+        return self.call(
+            "rollback_preview",
+            {"target_commit_id": target_commit_id, "expected_head": expected_head},
+        )
 
     def apply_preview(self, preview_id: str) -> Outcome[dict[str, Any]]:
         return self.call("apply_preview", {"preview_id": preview_id})

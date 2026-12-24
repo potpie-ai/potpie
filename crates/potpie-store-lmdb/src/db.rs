@@ -89,6 +89,7 @@ pub struct PotDb {
     /// Minority-set RoaringBitmaps (`"_invalidated"`, `"_retired"`).
     pub idx_minority: Database<Str, Bytes>,
     pub receipts: Database<Str, Bytes>,
+    /// The header of each commit, under its sequence number.
     pub commits: Database<U64<BE>, Bytes>,
     /// What each commit changed, under the sequence number of the commit.
     pub commit_deltas: Database<U64<BE>, Bytes>,
@@ -380,7 +381,7 @@ impl PotDb {
     pub fn read_journal_state(&self, txn: &RoTxn<'_>) -> Result<JournalState, StoreError> {
         match self.meta.get(txn, "journal_state").map_err(map_heed_err)? {
             Some(bytes) => serde_json::from_slice(bytes)
-                .map_err(|e| StoreError::Journal(format!("corrupt journal_state: {e}"))),
+                .map_err(|e| StoreError::Internal(format!("corrupt journal_state: {e}"))),
             None => Ok(JournalState {
                 pot_id: self.pot_id.clone(),
                 generation: "gen-1".to_string(),
@@ -401,7 +402,7 @@ impl PotDb {
         state: &JournalState,
     ) -> Result<(), TxnErr> {
         let bytes = serde_json::to_vec(state)
-            .map_err(|e| TxnErr::Store(StoreError::Journal(e.to_string())))?;
+            .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
         self.meta
             .put(wtxn, "journal_state", &bytes)
             .map_err(TxnErr::from_heed)

@@ -1,12 +1,11 @@
 //! Storage-independent graph journal contracts and server-only restore types.
 //!
-//! Enforces invariants `JRN-1` and `JRN-2` from
-//! `spec/rust-port/core-invariants.md`, matching
-//! `potpie_context_engine/core/graph_journal.py` and `journal_inverse.py`.
+//! The rules are `JRN-1` to `JRN-8` in `spec/rust-port/core-invariants.md`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
 
 use crate::claims::UtcMicros;
@@ -16,15 +15,20 @@ use crate::mutations::canonical_json_bytes;
 pub const JOURNAL_SCHEMA_VERSION: u32 = 1;
 pub const JOURNAL_FIELD_REGISTRY_VERSION: u32 = 1;
 
+/// The code of a refusal that has no code of its own.
+pub const INVALID_JOURNAL: &str = "invalid_journal";
+
+/// A journal request that is refused, with the code that callers branch on.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
-pub enum JournalError {
-    #[error("{code}: {message}")]
-    Invariant { code: &'static str, message: String },
+#[error("{message}")]
+pub struct JournalError {
+    pub code: &'static str,
+    pub message: String,
 }
 
 impl JournalError {
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self::Invariant {
+        Self {
             code,
             message: message.into(),
         }
@@ -104,7 +108,7 @@ impl FieldValue {
     pub fn validate(&self) -> Result<(), JournalError> {
         if !self.present && self.value.is_some() {
             return Err(JournalError::new(
-                "invalid_journal",
+                INVALID_JOURNAL,
                 "absent fields cannot carry a value",
             ));
         }
@@ -128,6 +132,50 @@ pub struct RecordChange {
     pub fields: Vec<FieldChange>,
     pub before_record: Option<JournalRecord>,
     pub after_record: Option<JournalRecord>,
+}
+
+/// The fields that differ, by path. Two maps are compared field by field.
+pub fn changed_fields(
+    before: &BTreeMap<String, serde_json::Value>,
+    after: &BTreeMap<String, serde_json::Value>,
+) -> Vec<FieldChange> {
+    let mut changes = Vec::new();
+    let names: BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    for name in names {
+        let path = vec![name.clone()];
+        collect_changes(path, before.get(name), after.get(name), &mut changes);
+    }
+    changes
+}
+
+fn collect_changes(
+    path: Vec<String>,
+    before: Option<&serde_json::Value>,
+    after: Option<&serde_json::Value>,
+    changes: &mut Vec<FieldChange>,
+) {
+    if before == after {
+        return;
+    }
+    if let (Some(Value::Object(before)), Some(Value::Object(after))) = (before, after) {
+        let names: BTreeSet<_> = before.keys().chain(after.keys()).collect();
+        for name in names {
+            let mut path = path.clone();
+            path.push(name.clone());
+            collect_changes(path, before.get(name), after.get(name), changes);
+        }
+        return;
+    }
+    let side = |value: Option<&Value>| {
+        value.map_or_else(FieldValue::absent, |value| {
+            FieldValue::present(value.clone())
+        })
+    };
+    changes.push(FieldChange {
+        path,
+        before: side(before),
+        after: side(after),
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,27 +218,144 @@ pub struct JournalState {
     pub limits: JournalLimits,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CommitReceipt {
-    pub commit_id: String,
+/// What a listing shows of one commit. The records that it changed are stored
+/// apart from it, so that a page of commits does not read them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitHeader {
     pub pot_id: String,
+    pub commit_id: String,
     pub journal_generation: String,
     pub sequence: u64,
     pub parent_commit_id: Option<String>,
-    pub fingerprint: String,
-    pub committed_at: UtcMicros,
     pub actor: String,
-    pub message: String,
     pub origin: String,
+    pub message: String,
+    pub committed_at: UtcMicros,
     pub required_access: AccessLevel,
     pub rollback_supported: bool,
+    pub unsupported_reason: Option<String>,
+    /// Whether `touched_keys` names every record that the commit changed.
     pub diff_complete: bool,
-    pub semantic_changes: Vec<RecordChange>,
+    pub affected_record_count: usize,
+    pub resource_operation_id: Option<String>,
+    /// Sorted, and at most [`JournalLimits::max_records`].
+    pub touched_keys: Vec<String>,
+    /// SHA-256 over the changed records and the fingerprint of the write.
+    pub receipt_hash: String,
 }
 
-impl CommitReceipt {
+impl CommitHeader {
     pub const fn can_undo(&self) -> bool {
         self.rollback_supported && self.diff_complete
+    }
+}
+
+/// How long a restore preview can be applied (JRN-5).
+pub const PREVIEW_TTL_MICROS: i64 = 10 * 60 * UtcMicros::MICROS_PER_SEC;
+
+/// A restore that the server has worked out and shown, but not written.
+///
+/// It names commits only. The records to write are worked out again when it is
+/// applied (JRN-1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestorePreview {
+    pub preview_id: String,
+    pub actor: String,
+    pub host: String,
+    pub pot_id: String,
+    pub journal_generation: String,
+    pub resource_generation: u64,
+    pub expected_head: String,
+    pub inverse_hash: String,
+    /// The commits that it undoes, oldest first.
+    pub target_commit_ids: Vec<String>,
+    pub required_access: AccessLevel,
+    pub expires_at: UtcMicros,
+    /// The commit that the caller named.
+    pub target_commit_id: String,
+    pub mode: RestoreMode,
+    /// The commit that applied it (JRN-6).
+    pub commit_id: Option<String>,
+}
+
+/// What a request to apply a preview meets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+pub struct PreviewCheck {
+    pub owned: bool,
+    pub applied: bool,
+    pub rollback_enabled: bool,
+    pub guarded: bool,
+    pub live: bool,
+    /// The head and both generations are the ones shown.
+    pub fresh: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    /// Work the restore out again and write it.
+    Write,
+    /// Answer with the commit that is already there.
+    Replay,
+    Refuse(&'static str, &'static str),
+}
+
+impl PreviewCheck {
+    /// JRN-5 and JRN-6. A replay comes before every check but the owner, because
+    /// it writes nothing and its caller may have lost the first answer.
+    pub const fn admit(self) -> Admission {
+        if !self.owned {
+            Admission::Refuse(
+                "preview_scope_mismatch",
+                "Preview belongs to another actor, host, or pot.",
+            )
+        } else if self.applied {
+            Admission::Replay
+        } else if !self.live {
+            Admission::Refuse(
+                "preview_expired",
+                "Preview expired; generate a new preview.",
+            )
+        } else if !self.rollback_enabled {
+            Admission::Refuse(ROLLBACK_DISABLED.0, ROLLBACK_DISABLED.1)
+        } else if self.guarded {
+            Admission::Refuse(RESOURCE_INCOMPLETE.0, RESOURCE_INCOMPLETE.1)
+        } else if !self.fresh {
+            Admission::Refuse(
+                "preview_stale",
+                "Graph or resource generation changed; generate a new preview.",
+            )
+        } else {
+            Admission::Write
+        }
+    }
+}
+
+pub const ROLLBACK_DISABLED: (&str, &str) =
+    ("rollback_disabled", "rollback capability is disabled");
+pub const RESOURCE_INCOMPLETE: (&str, &str) = (
+    "resource_incomplete",
+    "resource operation is active or incomplete",
+);
+
+impl RestorePreview {
+    pub fn check(
+        &self,
+        actor: &str,
+        host: &str,
+        journal: &JournalState,
+        now: UtcMicros,
+    ) -> PreviewCheck {
+        PreviewCheck {
+            owned: self.actor == actor && self.host == host && self.pot_id == journal.pot_id,
+            applied: self.commit_id.is_some(),
+            rollback_enabled: journal.rollback_enabled,
+            guarded: journal.resource_guard.is_some(),
+            live: now < self.expires_at,
+            fresh: journal.head.as_ref() == Some(&self.expected_head)
+                && journal.generation == self.journal_generation
+                && journal.resource_generation == self.resource_generation,
+        }
     }
 }
 
@@ -202,64 +367,45 @@ pub struct RestoreRecord {
     pub after: JournalRecord,
 }
 
-/// JRN-1: Server-only verified restore plan constructed strictly by inverse planning.
+/// JRN-1: What a restore writes, worked out by the server.
 /// Deliberately does NOT implement `serde::Deserialize`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RestorePlan {
-    pub pot_id: String,
-    pub journal_generation: String,
-    pub resource_generation: u64,
-    pub expected_head: String,
     pub patches: Vec<RestoreRecord>,
+    /// The commits that it undoes, oldest first.
     pub selected_commit_ids: Vec<String>,
     pub required_access: AccessLevel,
     pub inverse_hash: String,
-    pub mode: RestoreMode,
-    pub target_commit_id: String,
 }
 
 impl RestorePlan {
-    /// Construct a verified `RestorePlan` with its canonical `inverse_hash` computed
-    /// strictly over its sorted patches.
-    #[allow(clippy::too_many_arguments)]
+    /// Sorts the patches and computes the `inverse_hash` over them.
     pub fn new(
-        pot_id: String,
-        journal_generation: String,
-        resource_generation: u64,
-        expected_head: String,
         mut patches: Vec<RestoreRecord>,
         selected_commit_ids: Vec<String>,
         required_access: AccessLevel,
-        mode: RestoreMode,
-        target_commit_id: String,
         limits: JournalLimits,
     ) -> Result<Self, JournalError> {
         patches.sort_by(|a, b| a.before.record_id.cmp(&b.before.record_id));
         if patches.len() > limits.max_records {
             return Err(JournalError::new(
-                "limit_exceeded",
+                INVALID_JOURNAL,
                 "atomic rollback record limit exceeded",
             ));
         }
         let encoded = canonical_patches_bytes(&patches);
         if encoded.len() > limits.max_bytes {
             return Err(JournalError::new(
-                "limit_exceeded",
+                INVALID_JOURNAL,
                 "atomic rollback byte limit exceeded",
             ));
         }
         let inverse_hash = sha256_hex(&encoded);
         Ok(Self {
-            pot_id,
-            journal_generation,
-            resource_generation,
-            expected_head,
             patches,
             selected_commit_ids,
             required_access,
             inverse_hash,
-            mode,
-            target_commit_id,
         })
     }
 
@@ -308,33 +454,17 @@ mod tests {
             after: sample_record("r2", true),
         };
 
-        let plan_a = RestorePlan::new(
-            "pot-1".into(),
-            "gen-1".into(),
-            0,
-            "c2".into(),
-            vec![p2.clone(), p1.clone()],
-            vec!["c2".into()],
-            AccessLevel::Write,
-            RestoreMode::Revert,
-            "c2".into(),
-            JournalLimits::default(),
-        )
-        .unwrap();
-
-        let plan_b = RestorePlan::new(
-            "pot-1".into(),
-            "gen-1".into(),
-            0,
-            "c2".into(),
-            vec![p1.clone(), p2],
-            vec!["c2".into()],
-            AccessLevel::Write,
-            RestoreMode::Revert,
-            "c2".into(),
-            JournalLimits::default(),
-        )
-        .unwrap();
+        let plan = |patches| {
+            let undone = vec!["c2".to_owned()];
+            RestorePlan::new(
+                patches,
+                undone,
+                AccessLevel::Write,
+                JournalLimits::default(),
+            )
+        };
+        let plan_a = plan(vec![p2.clone(), p1.clone()]).unwrap();
+        let plan_b = plan(vec![p1.clone(), p2]).unwrap();
 
         assert_eq!(plan_a.inverse_hash, plan_b.inverse_hash);
         assert!(plan_a.verify_inverse_hash());
@@ -345,5 +475,52 @@ mod tests {
             .fields
             .insert("active".into(), serde_json::Value::Bool(true));
         assert!(!tampered.verify_inverse_hash());
+    }
+    #[test]
+    fn changed_fields_name_the_path_and_keep_null_apart_from_absent() {
+        let record =
+            |value: Value| -> BTreeMap<String, Value> { serde_json::from_value(value).unwrap() };
+        let before = record(serde_json::json!({
+            "active": true, "properties": {"a": 1, "gone": null, "same": [1]}
+        }));
+        let after = record(serde_json::json!({
+            "active": true, "properties": {"a": 2, "new": null, "same": [1]}
+        }));
+        let changes = changed_fields(&before, &after);
+        let shown: Vec<_> = changes
+            .iter()
+            .map(|one| (one.path.join("."), one.before.present, one.after.present))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("properties.a".to_owned(), true, true),
+                ("properties.gone".to_owned(), true, false),
+                ("properties.new".to_owned(), false, true),
+            ]
+        );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// JRN-5 and JRN-6 for every request that a preview can meet.
+    #[kani::proof]
+    fn prove_jrn5_jrn6_a_preview_writes_once_and_replays_for_its_owner() {
+        let met: PreviewCheck = kani::any();
+        match met.admit() {
+            Admission::Write => assert!(
+                met.owned
+                    && !met.applied
+                    && met.rollback_enabled
+                    && !met.guarded
+                    && met.live
+                    && met.fresh
+            ),
+            Admission::Replay => assert!(met.owned && met.applied),
+            Admission::Refuse(..) => assert!(!(met.owned && met.applied)),
+        }
     }
 }

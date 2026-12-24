@@ -26,9 +26,11 @@ use potpie_core::inspection::{Overview, Walk};
 use potpie_core::journal::RestoreMode;
 use potpie_core::ontology::EntityLabel;
 use potpie_protocol::requests::{
-    CatalogRequest, DataPlaneStatusRequest, HistoryRequest, ReadRequest, SearchEntitiesRequest,
+    CatalogRequest, CommitShowRequest, CommitsRequest, DataPlaneStatusRequest, HistoryRequest,
+    JournalStatusRequest, ReadRequest, RevertPreviewRequest, RollbackPreviewRequest,
+    SearchEntitiesRequest,
 };
-use potpie_protocol::{BoundaryError, Operation, OperationResult, Payload};
+use potpie_protocol::{BoundaryError, OperationResult, Payload};
 use potpie_runtime::config::{LocalPotCatalog, LocalStateError};
 use potpie_runtime::endpoint::{constant_time_eq, OperationEndpoint};
 use potpie_runtime::service::now_utc_micros;
@@ -797,7 +799,8 @@ where
 #[derive(Deserialize)]
 struct UiCommitsQuery {
     pot: Option<String>,
-    limit: Option<u64>,
+    limit: Option<u32>,
+    cursor: Option<String>,
 }
 
 async fn ui_commits<G, P, V, E>(
@@ -820,12 +823,18 @@ where
         Ok(id) => id,
         Err(r) => return r,
     };
-    match state.endpoint.runtime().dispatch(
-        &pot_id,
-        Operation::Commits,
-        &serde_json::json!({ "limit": q.limit.unwrap_or(50) }),
-    ) {
-        Ok(val) => Json(val).into_response(),
+    let request = CommitsRequest {
+        limit: q.limit.unwrap_or(50) as i64,
+        cursor: q.cursor,
+        ..Default::default()
+    };
+    match state
+        .endpoint
+        .runtime()
+        .execute(&pot_id, Payload::Commits(request), "ui")
+    {
+        Ok(OperationResult::Commits(result)) => Json(result.document).into_response(),
+        Ok(_) => unreachable!("a journal operation answers with its own result"),
         Err(e) => proto_to_ui_error(e),
     }
 }
@@ -856,12 +865,17 @@ where
         Ok(id) => id,
         Err(r) => return r,
     };
-    match state.endpoint.runtime().dispatch(
-        &pot_id,
-        Operation::CommitShow,
-        &serde_json::json!({ "commit_id": q.commit_id }),
-    ) {
-        Ok(val) => Json(val).into_response(),
+    let request = CommitShowRequest {
+        commit_id: q.commit_id,
+        ..Default::default()
+    };
+    match state
+        .endpoint
+        .runtime()
+        .execute(&pot_id, Payload::CommitShow(request), "ui")
+    {
+        Ok(OperationResult::CommitShow(result)) => Json(result.document).into_response(),
+        Ok(_) => unreachable!("a journal operation answers with its own result"),
         Err(e) => proto_to_ui_error(e),
     }
 }
@@ -886,12 +900,13 @@ where
         Ok(id) => id,
         Err(r) => return r,
     };
-    match state.endpoint.runtime().dispatch(
+    match state.endpoint.runtime().execute(
         &pot_id,
-        Operation::JournalStatus,
-        &serde_json::json!({}),
+        Payload::JournalStatus(JournalStatusRequest {}),
+        "ui",
     ) {
-        Ok(val) => Json(val).into_response(),
+        Ok(OperationResult::JournalStatus(result)) => Json(result.document).into_response(),
+        Ok(_) => unreachable!("a journal operation answers with its own result"),
         Err(e) => proto_to_ui_error(e),
     }
 }
@@ -936,9 +951,7 @@ where
 #[serde(deny_unknown_fields)]
 struct UiPreviewBody {
     target_commit_id: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    expected_head: Option<String>,
+    expected_head: String,
     mode: RestoreMode,
     pot: Option<String>,
 }
@@ -963,16 +976,22 @@ where
         Ok(id) => id,
         Err(r) => return r,
     };
-    let op = match body.mode {
-        RestoreMode::Revert => Operation::RevertPreview,
-        RestoreMode::Rollback => Operation::RollbackPreview,
+    let (target, expected_head) = (body.target_commit_id, body.expected_head);
+    let payload = match body.mode {
+        RestoreMode::Revert => Payload::RevertPreview(RevertPreviewRequest {
+            commit_id: target,
+            expected_head,
+        }),
+        RestoreMode::Rollback => Payload::RollbackPreview(RollbackPreviewRequest {
+            target_commit_id: target,
+            expected_head,
+        }),
     };
-    match state.endpoint.runtime().dispatch(
-        &pot_id,
-        op,
-        &serde_json::json!({ "target_commit_id": body.target_commit_id }),
-    ) {
-        Ok(val) => Json(val).into_response(),
+    match state.endpoint.runtime().execute(&pot_id, payload, "ui") {
+        Ok(OperationResult::RevertPreview(result) | OperationResult::RollbackPreview(result)) => {
+            Json(result.document).into_response()
+        }
+        Ok(_) => unreachable!("a preview answers with its own result"),
         Err(e) => proto_to_ui_error(e),
     }
 }

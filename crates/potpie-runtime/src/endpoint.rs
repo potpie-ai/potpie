@@ -891,8 +891,7 @@ mod tests {
         let versions = &cm_val["outcome"]["value"]["new_subgraph_versions"];
         assert_eq!(versions["_global"], 2);
         let pot = PotId(ep.pots().active_pot().unwrap().unwrap().pot_id);
-        let commits = ep.runtime().graph().list_commits(&pot, 1).unwrap();
-        let commit_id = commits[0].commit_id.clone();
+        let commit_id = ep.runtime().graph().journal_status(&pot).unwrap().head;
 
         // 4. Revert preview + apply preview restores graph back to 1 claim.
         let prev_body = serde_json::to_vec(&serde_json::json!({
@@ -900,7 +899,7 @@ mod tests {
             "request_id": "rp-1",
             "operation": "revert_preview",
             "selector": { "kind": "active", "value": null },
-            "payload": { "target_commit_id": commit_id },
+            "payload": { "commit_id": commit_id, "expected_head": commit_id },
             "compatibility_ticket": ticket
         }))
         .unwrap();
@@ -911,7 +910,8 @@ mod tests {
             "prev: {}",
             String::from_utf8_lossy(&prev.body)
         );
-        let preview_id = prev.json_value().unwrap()["outcome"]["value"]["preview_id"]
+        let preview_id = prev.json_value().unwrap()["outcome"]["value"]["document"]["preview"]
+            ["preview_id"]
             .as_str()
             .unwrap()
             .to_string();
@@ -1267,11 +1267,6 @@ mod tests {
             ),
             (
                 ask("describe", explicit("none"), null.clone()),
-                200,
-                "validation_error",
-            ),
-            (
-                ask("commit_show", active.clone(), null.clone()),
                 200,
                 "validation_error",
             ),

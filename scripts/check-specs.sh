@@ -61,8 +61,14 @@ echo "== Rust-port OperationCoordinator contract (safety + deadlock/drain livene
 run_tlc OperationCoordinator OperationCoordinator.cfg
 
 echo
-echo "== Rust-port JournalRestore contract (guard + restore head/hash + receipts) =="
+echo "== Rust-port JournalRestore contract (head/hash, owner, deadline, replay) =="
 run_tlc JournalRestore JournalRestore.cfg
+
+echo
+echo "== Rust-port JournalRestore without each of its preview guards (must fail) =="
+expect_violation JournalRestore JournalRestoreOwner.cfg OnlyOwnerApplies
+expect_violation JournalRestore JournalRestoreDeadline.cfg ExpiredNeverWrites
+expect_violation JournalRestore JournalRestoreReplay.cfg RetryGetsItsCommit
 
 echo
 echo "== Rust-port DurablePlan contract (lands once, approval, deadline, conflict) =="

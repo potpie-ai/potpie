@@ -457,28 +457,54 @@ enum GraphCmd {
         yes: bool,
     },
     JournalStatus,
+    /// List the commits of the graph, newest first.
     Commits {
-        #[arg(long, default_value_t = 50)]
-        limit: u64,
+        /// The `next_cursor` of the page before.
+        #[arg(long)]
+        cursor: Option<String>,
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(i64).range(1..=200))]
+        limit: i64,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        origin: Option<String>,
+        /// Only commits that changed the record with this key.
+        #[arg(long)]
+        entity: Option<String>,
     },
+    /// Show what a commit changed.
     CommitShow {
         commit_id: String,
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(i64).range(0..))]
+        offset: i64,
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(i64).range(1..=200))]
+        limit: i64,
     },
+    /// Preview undoing one commit. `apply-preview` writes it.
     Revert {
         commit_id: String,
+        #[arg(long)]
+        expected_head: String,
+        #[arg(long, required = true)]
+        preview: bool,
     },
+    /// Preview undoing every commit after another. `apply-preview` writes it.
     Rollback {
-        target_commit_id: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        expected_head: String,
+        #[arg(long, required = true)]
+        preview: bool,
     },
+    /// Write the change that a preview showed.
     ApplyPreview {
         preview_id: String,
-        #[arg(long)]
+        #[arg(long, short)]
         yes: bool,
     },
-    DisableRollback {
-        #[arg(long)]
-        yes: bool,
-    },
+    /// Turn rollback off for good. The journal still records every commit.
+    DisableRollback,
     /// Find claims and entities that need attention.
     Quality {
         /// `summary`, `integrity`, `duplicate-candidates`, `stale-facts`,
@@ -609,7 +635,7 @@ async fn run(cli: Cli, home: &Path) -> Result<serde_json::Value, ClientError> {
         Commands::Pot { action } => run_pot(home, pot_ref, action).await,
         Commands::Config { action } => run_config(home, pot_ref, action),
         Commands::Daemon { action } => run_daemon(home, action).await,
-        Commands::Graph { action } => run_graph(home, pot_ref, action).await,
+        Commands::Graph { action } => run_graph(home, pot_ref, action).await.map(document),
         Commands::Resource { action } => run_resource(home, pot_ref, action).await,
         Commands::Ui { no_open: _ } => {
             let client = DaemonClient::connect(home, true).await?;
@@ -751,6 +777,14 @@ async fn run_daemon(home: &Path, action: DaemonCmd) -> Result<serde_json::Value,
             let client = DaemonClient::connect(home, true).await?;
             to_json(client.daemon_status().await?)
         }
+    }
+}
+
+/// `describe` and the journal answer with a document. Scripts read its fields.
+fn document(mut answer: serde_json::Value) -> serde_json::Value {
+    match answer.get_mut("document") {
+        Some(document) => document.take(),
+        None => answer,
     }
 }
 
@@ -977,39 +1011,73 @@ async fn run_graph(
                 .call(Operation::JournalStatus, pot_ref, serde_json::json!({}))
                 .await
         }
-        GraphCmd::Commits { limit } => {
+        GraphCmd::Commits {
+            cursor,
+            limit,
+            actor,
+            origin,
+            entity,
+        } => {
             client
                 .call(
                     Operation::Commits,
                     pot_ref,
-                    serde_json::json!({ "limit": limit }),
+                    serde_json::json!({
+                        "cursor": cursor,
+                        "limit": limit,
+                        "actor": actor,
+                        "origin": origin,
+                        "logical_key": entity,
+                    }),
                 )
                 .await
         }
-        GraphCmd::CommitShow { commit_id } => {
+        GraphCmd::CommitShow {
+            commit_id,
+            offset,
+            limit,
+        } => {
             client
                 .call(
                     Operation::CommitShow,
                     pot_ref,
-                    serde_json::json!({ "commit_id": commit_id }),
+                    serde_json::json!({
+                        "commit_id": commit_id,
+                        "offset": offset,
+                        "limit": limit,
+                    }),
                 )
                 .await
         }
-        GraphCmd::Revert { commit_id } => {
+        GraphCmd::Revert {
+            commit_id,
+            expected_head,
+            preview: _,
+        } => {
             client
                 .call(
                     Operation::RevertPreview,
                     pot_ref,
-                    serde_json::json!({ "target_commit_id": commit_id }),
+                    serde_json::json!({
+                        "commit_id": commit_id,
+                        "expected_head": expected_head,
+                    }),
                 )
                 .await
         }
-        GraphCmd::Rollback { target_commit_id } => {
+        GraphCmd::Rollback {
+            to,
+            expected_head,
+            preview: _,
+        } => {
             client
                 .call(
                     Operation::RollbackPreview,
                     pot_ref,
-                    serde_json::json!({ "target_commit_id": target_commit_id }),
+                    serde_json::json!({
+                        "target_commit_id": to,
+                        "expected_head": expected_head,
+                    }),
                 )
                 .await
         }
@@ -1023,8 +1091,7 @@ async fn run_graph(
                 )
                 .await
         }
-        GraphCmd::DisableRollback { yes } => {
-            require_yes(yes, "disabling rollback is irreversible")?;
+        GraphCmd::DisableRollback => {
             client
                 .call(Operation::DisableRollback, pot_ref, serde_json::json!({}))
                 .await

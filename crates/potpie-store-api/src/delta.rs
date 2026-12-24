@@ -12,10 +12,10 @@ use potpie_core::claims::{
     validate_incarnation_history, ClaimInterval, ClaimLifecycleError, ClaimRow,
     ClaimWriteResolution, UtcMicros,
 };
-use potpie_core::identity::claim_record_id;
+use potpie_core::identity::{claim_record_id, sha256_hex};
 use potpie_core::journal::{
-    AccessLevel, CommitReceipt, JournalRecord, JournalRecordKind, JournalState, RecordChange,
-    RestoreRecord,
+    changed_fields, AccessLevel, CommitHeader, JournalError, JournalRecord, JournalRecordKind,
+    JournalState, RecordChange, RestoreRecord, INVALID_JOURNAL,
 };
 use potpie_core::mutations::{ClosedClaim, EdgeUpsert, InvalidationOp, MutationBatch};
 use potpie_core::ontology::{EntityLabel, EvidenceStrength, TruthClass};
@@ -132,6 +132,13 @@ pub fn settle_batch<V: ClaimView>(
 pub struct Change<T> {
     pub before: Option<T>,
     pub after: Option<T>,
+}
+
+impl<T> Change<T> {
+    /// The record as it is after the change, or as it was if it is gone.
+    pub fn shown(&self) -> Option<&T> {
+        self.after.as_ref().or(self.before.as_ref())
+    }
 }
 
 impl<T: PartialEq> Change<T> {
@@ -258,7 +265,8 @@ impl Delta {
 
     /// The delta that undoes `commits`, which are in the order they were made.
     ///
-    /// Fails if a later write changed one of their records again.
+    /// Fails if a later write changed one of their records again, or if a later
+    /// record needs one that would go.
     pub fn undoing<V: GraphView>(view: &mut V, commits: &[Self]) -> Result<Self, V::Error> {
         let mut entities = BTreeMap::new();
         let mut claims = BTreeMap::new();
@@ -272,10 +280,30 @@ impl Delta {
         for (record_id, undone) in &claims {
             unchanged_since(view.claim(record_id)? == undone.before, record_id)?;
         }
-        Ok(Self {
-            entities: entities.into_values().filter(Change::is_real).collect(),
-            claims: claims.into_values().filter(Change::is_real).collect(),
-        })
+        let mut write = Write {
+            view,
+            entities,
+            claims,
+        };
+        write.check_ends()?;
+        let scopes: BTreeSet<_> = write
+            .claims
+            .values()
+            .filter_map(|one| one.after.as_ref())
+            .map(|claim| (claim.subject_key.clone(), claim.predicate.clone()))
+            .collect();
+        for (subject, predicate) in &scopes {
+            write.check_history(subject, predicate)?;
+        }
+        Ok(write.finish())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entities.is_empty() && self.claims.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entities.len() + self.claims.len()
     }
 
     /// The same change as the journal shows it.
@@ -287,38 +315,79 @@ impl Delta {
         entities.chain(claims).collect()
     }
 
-    /// The journal entry of the commit that follows `journal`.
-    pub fn receipt(
+    /// Some of the changes, in their order, as the journal shows them.
+    pub fn changes(&self, pot_id: &PotId, offset: usize, limit: usize) -> Vec<RecordChange> {
+        let entity = |one: &GraphEntity, active| entity_record(pot_id, one, active);
+        let claim = |one: &ClaimRow, active: bool| claim_record(one, active && !one.retired);
+        let entities = self.entities.iter().map(Record::Entity);
+        entities
+            .chain(self.claims.iter().map(Record::Claim))
+            .skip(offset)
+            .take(limit)
+            .filter_map(|record| match record {
+                Record::Entity(one) => patch(one, entity),
+                Record::Claim(one) => patch(one, claim),
+            })
+            .map(record_change)
+            .collect()
+    }
+
+    /// The journal entry of the commit that follows `journal`. `stored` is this
+    /// delta as the store keeps it.
+    pub fn header(
         &self,
         journal: &JournalState,
         provenance: Option<&ProvenanceContext>,
         rollback_supported: bool,
         fingerprint: &str,
-    ) -> CommitReceipt {
+        stored: &[u8],
+    ) -> CommitHeader {
         let sequence = journal.sequence + 1;
         let provenance = provenance.cloned().unwrap_or_default();
         let named = |name: Option<String>, default: &str| name.unwrap_or_else(|| default.into());
-        CommitReceipt {
-            commit_id: format!("commit-{}-{sequence}", journal.generation),
+        let entities = self.entities.iter().filter_map(Change::shown);
+        let claims = self.claims.iter().filter_map(Change::shown);
+        let keys = entities
+            .map(|one| &one.key.0)
+            .chain(claims.map(|one| &one.claim_key));
+        let limit = journal.limits.max_records;
+        let mut touched_keys: Vec<_> = keys.take(limit).cloned().collect();
+        touched_keys.sort_unstable();
+        touched_keys.dedup();
+        let diff_complete = self.len() <= limit;
+        let unsupported_reason = if !rollback_supported {
+            Some("this operation cannot be undone".to_owned())
+        } else if !diff_complete {
+            Some(format!("it changed more than {limit} records"))
+        } else {
+            None
+        };
+        let receipt = [fingerprint.as_bytes(), b"\0", stored].concat();
+        CommitHeader {
             pot_id: journal.pot_id.clone(),
+            commit_id: format!("commit-{}-{sequence}", journal.generation),
             journal_generation: journal.generation.clone(),
             sequence,
             parent_commit_id: journal.head.clone(),
-            fingerprint: fingerprint.to_owned(),
-            committed_at: provenance.committed_at.unwrap_or(UtcMicros(0)),
             actor: named(provenance.actor_user_id, "system"),
-            message: named(provenance.message, "graph mutation"),
             origin: named(provenance.origin, "mutation"),
+            message: named(provenance.message, "graph mutation"),
+            committed_at: provenance.committed_at.unwrap_or(UtcMicros(0)),
             required_access: provenance.required_access.unwrap_or(AccessLevel::Write),
-            rollback_supported,
-            diff_complete: rollback_supported,
-            semantic_changes: self
-                .patches(&PotId(journal.pot_id.clone()))
-                .into_iter()
-                .map(record_change)
-                .collect(),
+            rollback_supported: unsupported_reason.is_none(),
+            unsupported_reason,
+            diff_complete,
+            affected_record_count: self.len(),
+            resource_operation_id: None,
+            touched_keys,
+            receipt_hash: sha256_hex(&receipt),
         }
     }
+}
+
+enum Record<'a> {
+    Entity(&'a Change<GraphEntity>),
+    Claim(&'a Change<ClaimRow>),
 }
 
 /// The records that one write has read or changed so far.
@@ -329,6 +398,35 @@ struct Write<'a, V> {
 }
 
 impl<V: GraphView> Write<'_, V> {
+    /// Every claim that the write leaves needs both of its entities.
+    fn check_ends(&mut self) -> Result<(), V::Error> {
+        let gone = self.entities.iter().filter(|(_, one)| one.after.is_none());
+        let gone: Vec<_> = gone.map(|(key, _)| key.clone()).collect();
+        for key in &gone {
+            for claim in self.view.claims_touching(key)? {
+                let goes = self.claims.get(&claim.record_id);
+                if goes.is_none_or(|change| change.after.is_some()) {
+                    return Err(conflict(format!("a later claim still uses {key}")).into());
+                }
+            }
+        }
+        let back = self.claims.values().filter(|one| one.before.is_none());
+        let ends: BTreeSet<_> = back
+            .filter_map(|one| one.after.as_ref())
+            .flat_map(|claim| [claim.subject_key.clone(), claim.object_key.clone()])
+            .collect();
+        for key in &ends {
+            let there = match self.entities.get(key) {
+                Some(change) => change.after.is_some(),
+                None => self.view.entity(key)?.is_some(),
+            };
+            if !there {
+                return Err(conflict(format!("{key} is no longer in the graph")).into());
+            }
+        }
+        Ok(())
+    }
+
     fn upsert_entity(
         &mut self,
         upsert: &potpie_core::mutations::EntityUpsert,
@@ -531,9 +629,11 @@ fn unchanged_since(unchanged: bool, record: &str) -> Result<(), StoreError> {
     if unchanged {
         return Ok(());
     }
-    Err(StoreError::Journal(format!(
-        "a later commit changed {record} again"
-    )))
+    Err(conflict(format!("a later commit changed {record} again")))
+}
+
+fn conflict(message: String) -> StoreError {
+    StoreError::Journal(JournalError::new(INVALID_JOURNAL, message))
 }
 
 fn patch<T>(
@@ -551,23 +651,35 @@ fn patch<T>(
     })
 }
 
-fn record_change(patch: RestoreRecord) -> RecordChange {
+/// One changed record as the journal shows it: whole if it came or went, and
+/// otherwise by the fields that differ.
+pub fn record_change(patch: RestoreRecord) -> RecordChange {
+    let RestoreRecord { before, after } = patch;
     let active = |record: &JournalRecord| record.fields.get("active") == Some(&Value::Bool(true));
-    let (before, after) = (active(&patch.before), active(&patch.after));
-    let action = match (before, after) {
-        (false, true) => "create",
-        (true, false) => "retire",
-        _ => "update",
-    };
-    RecordChange {
-        record_id: patch.after.record_id.clone(),
-        logical_key: patch.after.logical_key.clone(),
-        kind: patch.after.kind,
-        action: action.to_owned(),
+    let mut change = RecordChange {
+        record_id: after.record_id.clone(),
+        logical_key: after.logical_key.clone(),
+        kind: after.kind,
+        action: String::new(),
         fields: Vec::new(),
-        before_record: before.then_some(patch.before),
-        after_record: after.then_some(patch.after),
+        before_record: None,
+        after_record: None,
+    };
+    match (active(&before), active(&after)) {
+        (false, true) => {
+            change.action = "create".to_owned();
+            change.after_record = Some(after);
+        }
+        (true, false) => {
+            change.action = "retire".to_owned();
+            change.before_record = Some(before);
+        }
+        _ => {
+            change.action = "patch".to_owned();
+            change.fields = changed_fields(&before.fields, &after.fields);
+        }
     }
+    change
 }
 
 fn entity_record(pot_id: &PotId, entity: &GraphEntity, active: bool) -> JournalRecord {

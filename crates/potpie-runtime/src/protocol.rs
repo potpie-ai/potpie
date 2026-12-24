@@ -22,11 +22,15 @@ const NOT_IMPLEMENTED: OperationSet = OperationSet::EMPTY
 
 /// The operations that use their typed payload and result.
 pub const TYPED: OperationSet = OperationSet::EMPTY
+    .with(Operation::ApplyPreview)
     .with(Operation::Catalog)
     .with(Operation::Commit)
+    .with(Operation::CommitShow)
     .with(Operation::CommitStatus)
+    .with(Operation::Commits)
     .with(Operation::DataPlaneStatus)
     .with(Operation::Describe)
+    .with(Operation::DisableRollback)
     .with(Operation::GraphSlice)
     .with(Operation::History)
     .with(Operation::InboxAdd)
@@ -37,6 +41,7 @@ pub const TYPED: OperationSet = OperationSet::EMPTY
     .with(Operation::InboxMarkRejected)
     .with(Operation::InboxShow)
     .with(Operation::Inspect)
+    .with(Operation::JournalStatus)
     .with(Operation::Mutate)
     .with(Operation::Neighborhood)
     .with(Operation::Propose)
@@ -44,6 +49,8 @@ pub const TYPED: OperationSet = OperationSet::EMPTY
     .with(Operation::Read)
     .with(Operation::Record)
     .with(Operation::Resolve)
+    .with(Operation::RevertPreview)
+    .with(Operation::RollbackPreview)
     .with(Operation::Search)
     .with(Operation::SearchEntities);
 
