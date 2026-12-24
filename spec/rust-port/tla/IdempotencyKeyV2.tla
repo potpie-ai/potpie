@@ -17,26 +17,36 @@
 (*    plan on the current revision.                                        *)
 (*    => FailedRequestCanBeRetried holds while keeping OneOwnerPerKey,     *)
 (*       KeyAppliedAtMostOnce, OnlyOwnerLands, and AcceptedMeansLanded.    *)
+(*                                                                         *)
+(* 3. Retiring an owner whose commit was undone:                           *)
+(*    A reset or a restore takes back what a plan wrote and keeps its      *)
+(*    receipt. When RetiresUndoneOwner = TRUE, a retry that meets such an  *)
+(*    owner marks it as undone and gives its key to a fresh plan.          *)
+(*    => DuplicateMeansPresent holds: "duplicate" is never the answer to a *)
+(*       request that began after its write was undone.                    *)
 (***************************************************************************)
 
 EXTENDS Integers, FiniteSets
 
 CONSTANTS
+  Callers,                  \* "a" and "b" send the same request, "c" another one
+  CanUndo,
   MaxRevision,
   MaxPlans,
   AtomicReserve,
   ChecksContent,
   RetiresFailedOwner,
+  RetiresUndoneOwner,       \* FALSE reproduces the lost second write
   DistinguishesDisposition, \* FALSE reproduces the legacy RecordedOnce bug
   DoorChecksRevision
 
-Callers == {"a", "b", "c"}
 Body(c) == IF c = "c" THEN "B" ELSE "A"
 
 PlanIds == 1..MaxPlans
 NoPlan == [body |-> "none"]
 
-Statuses == {"validated", "conflict", "invalid", "error", "committed", "expired"}
+Statuses == {"validated", "conflict", "invalid", "error", "committed", "expired",
+             "undone"}
 Records == [body : {"A", "B"}, reserves : BOOLEAN, status : Statuses,
             expected : 0..MaxRevision, prepared : BOOLEAN]
 
@@ -46,19 +56,21 @@ VARIABLES
   revision,
   receipt,
   landed,
+  undone,     \* the plans whose write a reset or a restore took back
   ttlPassed,
   recorded,
   pc,
   seen,
   draft,
   mine,
-  answer
+  answer,
+  gone        \* the plans that were undone before the request began
 
-vars == <<plans, nextPlan, revision, receipt, landed, ttlPassed, recorded,
-          pc, seen, draft, mine, answer>>
+vars == <<plans, nextPlan, revision, receipt, landed, undone, ttlPassed,
+          recorded, pc, seen, draft, mine, answer, gone>>
 store == <<plans, nextPlan>>
-graph == <<revision, receipt, landed>>
-local == <<recorded, seen, draft, mine, answer>>
+graph == <<revision, receipt, landed, undone>>
+local == <<recorded, seen, draft, mine, answer, gone>>
 
 Stored == {p \in PlanIds : plans[p] # NoPlan}
 Owners == {p \in Stored : plans[p].reserves}
@@ -69,6 +81,7 @@ Init ==
   /\ revision = 0
   /\ receipt = {}
   /\ landed = [p \in PlanIds |-> 0]
+  /\ undone = {}
   /\ ttlPassed = {}
   /\ recorded = 0
   /\ pc = [c \in Callers |-> "idle"]
@@ -76,6 +89,7 @@ Init ==
   /\ draft = [c \in Callers |-> "validated"]
   /\ mine = [c \in Callers |-> 0]
   /\ answer = [c \in Callers |-> "none"]
+  /\ gone = [c \in Callers |-> {}]
 
 Goto(c, label) == pc' = [pc EXCEPT ![c] = label]
 Return(c) ==
@@ -83,10 +97,11 @@ Return(c) ==
   /\ seen' = [seen EXCEPT ![c] = 0]
   /\ draft' = [draft EXCEPT ![c] = "validated"]
   /\ mine' = [mine EXCEPT ![c] = 0]
+  /\ gone' = [gone EXCEPT ![c] = {}]
 
 Answer(c, what) ==
   /\ answer' = [answer EXCEPT ![c] = what]
-  /\ recorded' = IF what = "recorded" /\ recorded < 2 THEN recorded + 1
+  /\ recorded' = IF what = "recorded" /\ recorded <= MaxPlans THEN recorded + 1
                  ELSE recorded
   /\ Return(c)
 
@@ -94,7 +109,7 @@ Proposed(c, p) ==
   IF plans[p].prepared
   THEN /\ mine' = [mine EXCEPT ![c] = p]
        /\ Goto(c, "status")
-       /\ UNCHANGED <<answer, recorded, seen, draft>>
+       /\ UNCHANGED <<answer, recorded, seen, draft, gone>>
   ELSE Answer(c, "rejected")
 
 Begin(c) ==
@@ -102,26 +117,33 @@ Begin(c) ==
   /\ seen' = [seen EXCEPT ![c] = revision]
   /\ answer' = [answer EXCEPT ![c] = "none"]
   /\ Goto(c, "lookup")
+  /\ gone' = [gone EXCEPT ![c] = undone]
   /\ UNCHANGED <<store, graph, ttlPassed, recorded, draft, mine>>
 
 Retirable(c, p) ==
   /\ RetiresFailedOwner
   /\ plans[p].body = Body(c)
-  /\ plans[p].status \in {"conflict", "expired"}
+  /\ plans[p].status \in {"conflict", "expired", "undone"}
 
 NoOwnerFor(c) == \A p \in Owners: Retirable(c, p)
+
+SetStatus(p, status) == plans' = [plans EXCEPT ![p].status = status]
 
 LookupKey(c) ==
   /\ pc[c] = "lookup"
   /\ IF NoOwnerFor(c)
      THEN /\ Goto(c, "lower")
-          /\ UNCHANGED local
+          /\ UNCHANGED <<plans, local>>
      ELSE \E p \in Owners:
-            IF plans[p].body = Body(c) \/ ~ChecksContent
-            THEN Proposed(c, p)
-            ELSE /\ Goto(c, "refuse")
+            IF RetiresUndoneOwner /\ plans[p].body = Body(c) /\ p \in undone
+            THEN /\ SetStatus(p, "undone")
+                 /\ Goto(c, "lower")
                  /\ UNCHANGED local
-  /\ UNCHANGED <<store, graph, ttlPassed>>
+            ELSE IF plans[p].body = Body(c) \/ ~ChecksContent
+            THEN Proposed(c, p) /\ UNCHANGED plans
+            ELSE /\ Goto(c, "refuse")
+                 /\ UNCHANGED <<plans, local>>
+  /\ UNCHANGED <<nextPlan, graph, ttlPassed>>
 
 SaveRefused(c) ==
   /\ pc[c] = "refuse"
@@ -141,7 +163,7 @@ Lower(c) ==
                                        ELSE "conflict"]
      \/ draft' = [draft EXCEPT ![c] = "invalid"]
   /\ Goto(c, IF AtomicReserve THEN "reserve" ELSE "reserveCheck")
-  /\ UNCHANGED <<store, graph, ttlPassed, recorded, seen, mine, answer>>
+  /\ UNCHANGED <<store, graph, ttlPassed, recorded, seen, mine, answer, gone>>
 
 OwnerAnswers(c) ==
   /\ \E p \in Owners:
@@ -162,7 +184,7 @@ Insert(c) ==
   /\ IF draft[c] # "invalid"
      THEN /\ mine' = [mine EXCEPT ![c] = nextPlan]
           /\ Goto(c, "status")
-          /\ UNCHANGED <<answer, recorded, seen, draft>>
+          /\ UNCHANGED <<answer, recorded, seen, draft, gone>>
      ELSE Answer(c, "rejected")
 
 Reserve(c) ==
@@ -183,13 +205,15 @@ ReserveInsert(c) ==
   /\ Insert(c)
   /\ UNCHANGED <<graph, ttlPassed>>
 
-SetStatus(p, status) == plans' = [plans EXCEPT ![p].status = status]
+\* A caller that still has the plan from before never takes "undone" back.
+SetCommitted(p) ==
+  IF plans[p].status = "undone" THEN UNCHANGED plans ELSE SetStatus(p, "committed")
 
 CommitStatus(c) ==
   /\ pc[c] = "status"
   /\ LET p == mine[c] IN
      IF plans[p] # NoPlan /\ p \in receipt
-     THEN /\ SetStatus(p, "committed")
+     THEN /\ SetCommitted(p)
           /\ Answer(c, "duplicate")
      ELSE /\ Goto(c, "commit")
           /\ UNCHANGED <<plans, local>>
@@ -214,7 +238,7 @@ CommitPlan(p, outcome) ==
        /\ UNCHANGED <<plans, graph>>
   ELSE IF p \in receipt
   THEN /\ outcome = IF DistinguishesDisposition THEN "replayed" ELSE "applied"
-       /\ SetStatus(p, "committed")
+       /\ SetCommitted(p)
        /\ UNCHANGED graph
   ELSE IF Refused(p)
   THEN /\ outcome = "refused"
@@ -244,6 +268,7 @@ CommitPlan(p, outcome) ==
           /\ \/ outcome = "applied" /\ SetStatus(p, "committed")
              \/ outcome = "lost" /\ SetStatus(p, "error")
              \/ outcome = "lost" /\ UNCHANGED plans
+          /\ UNCHANGED undone
 
 Commit(c) ==
   /\ pc[c] = "commit"
@@ -268,6 +293,14 @@ Crash(c) ==
 OtherWrite ==
   /\ revision < MaxRevision
   /\ revision' = revision + 1
+  /\ UNCHANGED <<store, receipt, landed, undone, ttlPassed, pc, local>>
+
+\* A reset or a restore. The receipt and the status of the plan stay.
+Undo ==
+  /\ CanUndo
+  /\ revision < MaxRevision
+  /\ revision' = revision + 1
+  /\ \E p \in receipt \ undone: undone' = undone \cup {p}
   /\ UNCHANGED <<store, receipt, landed, ttlPassed, pc, local>>
 
 PlanTtlPasses ==
@@ -283,6 +316,7 @@ Next ==
        \/ CommitStatus(c) \/ Commit(c) \/ Crash(c)
   \/ OperatorCommit
   \/ OtherWrite
+  \/ Undo
   \/ PlanTtlPasses
 
 Spec == Init /\ [][Next]_vars
@@ -295,7 +329,9 @@ TypeOK ==
   /\ receipt \subseteq PlanIds
   /\ landed \in [PlanIds -> 0..MaxRevision]
   /\ ttlPassed \subseteq PlanIds
-  /\ recorded \in 0..2
+  /\ undone \subseteq receipt
+  /\ gone \in [Callers -> SUBSET PlanIds]
+  /\ recorded \in 0..MaxPlans + 1
   /\ seen \in [Callers -> 0..MaxRevision]
   /\ draft \in [Callers -> {"validated", "conflict", "invalid"}]
   /\ mine \in [Callers -> 0..MaxPlans]
@@ -305,9 +341,10 @@ OneOwnerPerKey == Cardinality(Owners) <= 1
 
 KeyAppliedAtMostOnce ==
   /\ \A p \in PlanIds: landed[p] <= 1
-  /\ \A p, q \in PlanIds: landed[p] > 0 /\ landed[q] > 0 => p = q
+  /\ \A p, q \in PlanIds:
+       landed[p] > 0 /\ landed[q] > 0 => p = q \/ p \in undone \/ q \in undone
 
-OnlyOwnerLands == \A p \in PlanIds: landed[p] > 0 => p \in Owners
+OnlyOwnerLands == \A p \in PlanIds: landed[p] > 0 => p \in Owners \cup undone
 
 AcceptedMeansLanded ==
   \A c \in Callers:
@@ -324,10 +361,15 @@ FailedUnapplied(p) ==
 FailedRequestCanBeRetried ==
   [][\A c \in Callers:
        pc[c] # "status" /\ pc'[c] = "status" =>
-         (plans'[mine'[c]].status \notin {"conflict", "expired"}
+         (plans'[mine'[c]].status \notin {"conflict", "expired", "undone"}
           \/ mine'[c] \notin Stored)]_vars
 
-\* Finding 2 resolved: at most one caller is ever answered "recorded".
-RecordedOnce == recorded <= 1
+\* Finding 2 resolved: at most one caller is ever answered "recorded", and one
+\* more for each time that the write was undone.
+RecordedOnce == recorded <= 1 + Cardinality(undone)
+
+DuplicateMeansPresent ==
+  [][\A c \in Callers:
+       answer[c] # "duplicate" /\ answer'[c] = "duplicate" => mine[c] \notin gone[c]]_vars
 
 =============================================================================

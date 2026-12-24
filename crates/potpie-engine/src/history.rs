@@ -12,7 +12,7 @@ use potpie_core::quality::finding_limit;
 use potpie_protocol::requests::HistoryRequest;
 use potpie_protocol::results::{GraphHistoryEntry, GraphHistoryResult};
 use potpie_protocol::{BoundaryError, JsonMap, Timestamp};
-use potpie_store_api::{ClaimQueryFilter, PlanRecord, PlanStatus, PlanStore};
+use potpie_store_api::{ClaimQueryFilter, PlanRecord, PlanStore};
 use serde_json::{json, Value};
 
 use crate::engine::store_to_proto;
@@ -253,11 +253,11 @@ fn name(text: &Option<String>) -> Option<&str> {
 
 fn mutation_id(plan: &PlanRecord) -> Option<&str> {
     // Before its commit, a plan only reserves the ID.
-    (plan.status == PlanStatus::Committed).then(|| plan.mutation_id.as_str())
+    plan.status.has_landed().then(|| plan.mutation_id.as_str())
 }
 
 fn committed_at(plan: &PlanRecord) -> Option<UtcMicros> {
-    (plan.status == PlanStatus::Committed).then_some(plan.updated_at)
+    plan.status.has_landed().then_some(plan.updated_at)
 }
 
 fn time(plan: &PlanRecord) -> UtcMicros {
@@ -364,7 +364,7 @@ fn filters(request: &HistoryRequest, filter: &Filter, limit: usize) -> JsonMap {
 mod tests {
     use potpie_core::mutations::MutationRisk;
     use potpie_store_api::{
-        Fingerprint, MutationId, PlanId, PotId, ProvenanceContext, Reader, Revision,
+        Fingerprint, MutationId, PlanId, PlanStatus, PotId, ProvenanceContext, Reader, Revision,
     };
     use potpie_store_memory::{MemoryGraphStore, MemoryPlanStore};
 

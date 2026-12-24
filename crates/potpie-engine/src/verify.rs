@@ -51,7 +51,7 @@ impl Plans<'_> {
     fn verified(&self, commit: &Commit) -> Result<GraphIngestionVerificationResult, BoundaryError> {
         let plan_id = commit.plan.plan_id.0.as_str();
         let landed = commit.plan.committed_revision;
-        let Some(landed) = landed.filter(|_| commit.landed()) else {
+        let Some(landed) = landed.filter(|_| commit.plan.status.has_landed()) else {
             let detail = format!("plan is {}", commit.plan.status.as_str());
             return Ok(not_verified(self.pot_id, plan_id, "not_committed", &detail));
         };

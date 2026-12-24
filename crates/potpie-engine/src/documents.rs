@@ -460,7 +460,7 @@ impl ScopedPot {
         let mut graph = self.write_structure(actor, ask(key.clone()), &cleanup)?;
         let mut missing = self.not_open(doc, &graph.keys)?;
         if graph.had_landed && !missing.is_empty() {
-            // Something took the claims back since, such as a rollback.
+            // Something ended the claims since, such as a retraction.
             graph = self.write_structure(actor, ask(format!("{key}@{}", at.0)), &cleanup)?;
             missing = self.not_open(doc, &graph.keys)?;
         }

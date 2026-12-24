@@ -435,6 +435,8 @@ pub enum PlanStatus {
     Committed,
     Conflict,
     Expired,
+    /// It was committed, and a reset or a restore took the commit back.
+    Undone,
 }
 
 impl PlanStatus {
@@ -446,13 +448,19 @@ impl PlanStatus {
             Self::Committed => "committed",
             Self::Conflict => "conflict",
             Self::Expired => "expired",
+            Self::Undone => "undone",
         }
     }
 
-    /// Whether the plan ended without a write. Its idempotency key is then free
-    /// for a new plan (`IdempotencyKeyV2.tla`).
+    /// Whether the plan ended and the pot has nothing of it. Its idempotency
+    /// key is then free for a new plan (`IdempotencyKeyV2.tla`).
     pub const fn has_failed(self) -> bool {
-        matches!(self, Self::Conflict | Self::Expired)
+        matches!(self, Self::Conflict | Self::Expired | Self::Undone)
+    }
+
+    /// Whether the plan was written, also if that was undone since.
+    pub const fn has_landed(self) -> bool {
+        matches!(self, Self::Committed | Self::Undone)
     }
 }
 
