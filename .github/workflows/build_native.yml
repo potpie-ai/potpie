@@ -1,0 +1,126 @@
+name: Build the native programs
+
+on:
+  workflow_call:
+    inputs:
+      targets:
+        description: JSON list of targets.
+        type: string
+        default: '["linux-x86_64", "linux-aarch64", "macos-aarch64", "macos-x86_64", "windows-x86_64", "windows-aarch64"]'
+
+permissions:
+  contents: read
+
+jobs:
+  ui:
+    name: Build the pages of the graph explorer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: potpie/daemon/http/ui/frontend/package-lock.json
+      - run: make ui-build-ci
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-ui
+          path: potpie/daemon/http/ui/frontend/dist
+          if-no-files-found: error
+
+  programs:
+    name: Build ${{ matrix.target }}
+    needs: ui
+    runs-on: >-
+      ${{ fromJSON('{"linux-x86_64":"ubuntu-latest","linux-aarch64":"ubuntu-24.04-arm",
+      "windows-x86_64":"windows-latest","windows-aarch64":"windows-11-arm",
+      "macos-aarch64":"macos-latest","macos-x86_64":"macos-15-intel"}')[matrix.target] }}
+    # An old glibc, so that the programs run on older systems too.
+    container: >-
+      ${{ matrix.target == 'linux-x86_64' && 'quay.io/pypa/manylinux_2_28_x86_64' ||
+      matrix.target == 'linux-aarch64' && 'quay.io/pypa/manylinux_2_28_aarch64' || '' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.targets) }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: "0"
+      MACOSX_DEPLOYMENT_TARGET: "13.3"
+      RUSTFLAGS: ${{ startsWith(matrix.target, 'windows') && '-C target-feature=+crt-static' || '' }}
+      # The programs contain these names. None of them is a secret.
+      POTPIE_GITHUB_CLIENT_ID: ${{ vars.POTPIE_GITHUB_CLIENT_ID }}
+      LINEAR_CLIENT_ID: ${{ vars.LINEAR_CLIENT_ID }}
+      POTPIE_UI_URL: ${{ vars.POTPIE_UI_URL }}
+      POTPIE_API_URL: ${{ vars.POTPIE_API_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: native-${{ matrix.target }}
+      - name: Build
+        run: >-
+          cargo build --release --locked -p potpie-cli -p potpie-daemon
+          --features potpie-cli/onnx-runtime,potpie-daemon/onnx-runtime
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-ui
+          path: package/ui
+      - name: Pack
+        run: |
+          suffix=''
+          if [[ '${{ matrix.target }}' == windows-* ]]; then suffix=.exe; fi
+          cp "target/release/potpie$suffix" "target/release/potpie-daemon$suffix" LICENSE package/
+          name='potpie-${{ matrix.target }}'
+          if [ -n "$suffix" ]; then
+            (cd package && 7z a "../$name.zip" .)
+          else
+            chmod 755 package/potpie package/potpie-daemon
+            tar -czf "$name.tar.gz" -C package .
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.target }}
+          path: potpie-${{ matrix.target }}.*
+          if-no-files-found: error
+
+  # A machine without Python, as most users have it.
+  smoke:
+    name: Install and run (${{ matrix.target }})
+    needs: programs
+    runs-on: >-
+      ${{ fromJSON('{"linux-x86_64":"ubuntu-latest","linux-aarch64":"ubuntu-24.04-arm",
+      "windows-x86_64":"windows-latest","windows-aarch64":"windows-11-arm",
+      "macos-aarch64":"macos-latest","macos-x86_64":"macos-15-intel"}')[matrix.target] }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.targets) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-${{ matrix.target }}
+          path: artifacts
+      - name: Install and run in a container
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" -e HOME=/root debian:12-slim sh -ec '
+            apt-get -qq update && apt-get -qq install -y ca-certificates git >/dev/null
+            ! command -v python3
+            bash /repo/scripts/smoke_native.sh /repo/artifacts/*
+          '
+      - name: Install and run
+        if: runner.os != 'Linux'
+        run: bash scripts/smoke_native.sh artifacts/*

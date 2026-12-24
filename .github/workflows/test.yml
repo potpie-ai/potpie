@@ -656,21 +656,60 @@ jobs:
         run: cargo fmt --all --check
       - name: Lint every target
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The CLI tests start the daemon beside the CLI, which `cargo test` does
+      # not build.
       - name: Test the workspace
-        run: cargo test --workspace --exclude potpie-py --locked
+        run: |
+          cargo build -p potpie-daemon --locked
+          cargo test --workspace --exclude potpie-py --locked
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.10.7"
       - name: Run the typed Python client against the Rust daemon
         env:
           POTPIE_RUST_DAEMON: ${{ github.workspace }}/target/debug/potpie-daemon
-        run: |
-          cargo build -p potpie-daemon --locked
-          uv run pytest -q tests/contracts/test_rust_daemon_client.py
+        run: uv run pytest -q tests/contracts/test_rust_daemon_client.py
       - name: Build and lint with ONNX Runtime embeddings
         run: >-
           cargo clippy -p potpie-embed-onnx -p potpie-daemon --all-targets --locked
           --features potpie-embed-onnx/onnx-runtime -- -D warnings
+
+  native:
+    name: Native programs
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    uses: ./.github/workflows/build_native.yml
+
+  native-upgrades:
+    name: Upgrade to the native release (${{ matrix.backend }})
+    needs: [changes, native]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [falkordb, embedded, ladybug]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.10.7"
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-linux-x86_64
+      - name: Write data with each release, then upgrade it
+        run: |
+          mkdir native && tar -xzf potpie-linux-x86_64.tar.gz -C native
+          upgrade() {
+            python -I scripts/test_upgrades.py --native native \
+              --work "$RUNNER_TEMP/upgrades" --backend '${{ matrix.backend }}' "$@"
+          }
+          upgrade
+          upgrade --old-daemon-running
 
   rust-wheel:
     name: Draft PyO3 wheel
@@ -743,7 +782,7 @@ jobs:
     needs: [changes, pre-commit, build-distributions, build-parsing, artifact-smoke,
       test-root, engine, test-parsing, test-windows,
       test-native-arm-linux, test-native-arm-windows, upgrades,
-      rust, rust-wheel, specs, kani]
+      rust, rust-wheel, native, native-upgrades, specs, kani]
     runs-on: ubuntu-latest
     steps:
       - name: Fail when a needed job failed or was cancelled

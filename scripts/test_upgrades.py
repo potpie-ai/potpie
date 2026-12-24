@@ -19,6 +19,10 @@ Usage::
         potpie> --work <dir> [--backend falkordb|embedded|ladybug]
         [--from 2.0.1 ...] [--old-daemon-running]
 
+With ``--native <folder with potpie and potpie-daemon>`` instead of ``--new``,
+the code under test is the native release. There, only ``setup`` upgrades a home,
+and everything else refuses until then.
+
 A release's venv is reused when ``<work>/venvs/<version>`` already exists.
 Exits non-zero when any step of any upgrade fails.
 """
@@ -207,22 +211,21 @@ class Upgrade:
         done = self.run(
             potpie,
             step,
-            "--json",
-            "search",
-            "Upgrade marker",
+            *_SEARCH,
             "--include",
             "prior_bugs",
         )
         return done.stdout
 
 
-def upgrade(old: Path, new: Path, case: Upgrade) -> list[str]:
+def write_with(old: Path, case: Upgrade) -> tuple[str | None, str | None]:
+    """Use the old release, and return its pot and a plan that stays open."""
     setup = ["setup", "--repo", ".", "--yes", "--embeddings", "local"]
     if case.backend:
         setup += ["--backend", case.backend]
     case.run_quietly(old, "old: telemetry off", "telemetry", "disable", stdin="")
     if case.run(old, "old: setup", *setup).returncode:
-        return case.failures
+        return None, None
     case.run(
         old,
         "old: record",
@@ -258,6 +261,13 @@ def upgrade(old: Path, new: Path, case: Upgrade) -> list[str]:
             if plan_id := _find(proposed, "plan_id"):
                 break
     case.check("old: plan proposed", plan_id is not None, "(no plan id)")
+    return pot_id, plan_id
+
+
+def upgrade(old: Path, new: Path, case: Upgrade) -> list[str]:
+    write_with(old, case)
+    if case.failures:
+        return case.failures
     if case.old_daemon_running:
         # As an in-place upgrade leaves it: the new release's first command
         # finds the old daemon and has to replace it, or say how.
@@ -291,6 +301,71 @@ def upgrade(old: Path, new: Path, case: Upgrade) -> list[str]:
     case.check("new: home stamped", marker.exists(), "(no format.json)")
     case.run(new, "new: daemon stop", "daemon", "stop")
     return case.failures
+
+
+def upgrade_to_native(old: Path, new: Path, case: Upgrade) -> list[str]:
+    pot_id, plan_id = write_with(old, case)
+    if case.failures or pot_id is None or plan_id is None:
+        return case.failures
+    reader = old.parent / ("python.exe" if os.name == "nt" else "python")
+    setup = ["--json", "setup", "--repo", ".", "--reader", str(reader)]
+    setup += ["--agent", "default"]
+
+    def refused(step: str, code: str, *args: str) -> None:
+        done = case.run_quietly(new, f"new: {step}", *args, stdin="")
+        case.check(
+            f"new: {step} is refused",
+            done.returncode != 0 and code in done.stdout,
+            f"({code} missing: {(done.stdout + done.stderr).strip()[-300:]})",
+        )
+
+    if case.old_daemon_running:
+        old_pid = _recorded_pid(case.home)
+        case.check("old: daemon still running", _alive(old_pid), f"({old_pid})")
+        refused("setup with the old daemon", "potpie daemon stop", *setup)
+        stopped = case.run_quietly(new, "new: daemon stop", "daemon", "stop", stdin="")
+        if stopped.returncode and _is_old_daemon(old_pid):
+            # 2.0.0 speaks another protocol. A person ends it.
+            _end_process(old_pid)
+        deadline = time.monotonic() + 30
+        while _alive(old_pid) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        case.check("new: old daemon stopped", not _alive(old_pid), f"({old_pid})")
+    else:
+        case.run_quietly(old, "old: daemon stop", "daemon", "stop", stdin="")
+        refused("a command before setup", "home_needs_upgrade", *_SEARCH)
+
+    if case.run(new, "new: setup", *setup).returncode:
+        return case.failures
+    case.check(
+        "new: reads old learning",
+        "alpha" in case.search(new, "new: search"),
+        "(alpha not found)",
+    )
+    commit = ["--json", "graph", "commit", plan_id, "--pot", pot_id]
+    refused("the old plan", "conflict", *commit)
+    beta = "Upgrade marker beta: the new release wrote this"
+    case.run(new, "new: record", "record", "--type", "fix", "--summary", beta)
+    found = case.search(new, "new: search again")
+    case.check(
+        "new: reads both learnings",
+        "alpha" in found and "beta" in found,
+        "(alpha or beta missing)",
+    )
+    marker = json.loads((case.home / "format.json").read_text(encoding="utf-8"))
+    case.check("new: home has format 4", marker["format"] == 4, f"({marker})")
+    case.run(new, "new: daemon stop", "daemon", "stop")
+    refused(
+        "a restore that would lose a write",
+        "home_has_new_writes",
+        "--json",
+        "setup",
+        "--restore-backup",
+    )
+    return case.failures
+
+
+_SEARCH = ("--json", "search", "Upgrade marker")
 
 
 def replace_running_daemon(old: Path, new: Path, case: Upgrade) -> None:
@@ -567,11 +642,12 @@ def _mutation(pot_id: str | None) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument(
-        "--new",
-        type=Path,
-        required=True,
-        help="python of a venv with the potpie under test",
+    under_test = parser.add_mutually_exclusive_group(required=True)
+    under_test.add_argument(
+        "--new", type=Path, help="python of a venv with the potpie under test"
+    )
+    under_test.add_argument(
+        "--native", type=Path, help="folder with the native programs under test"
     )
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--backend", choices=sorted(BACKEND_SINCE))
@@ -590,8 +666,10 @@ def main() -> int:
         ),
     )
     args = parser.parse_args()
-    new = args.new.parent / ("potpie.exe" if os.name == "nt" else "potpie")
-    new_version = _installed_version(args.new)
+    folder = args.native.resolve() if args.native else args.new.parent
+    new = folder / ("potpie.exe" if os.name == "nt" else "potpie")
+    new_version = _installed_version(args.new) if args.new else None
+    run_upgrade = upgrade_to_native if args.native else upgrade
     releases = published_releases()
     versions = args.versions or list(releases)
     since = BACKEND_SINCE.get(args.backend or "falkordb", FIRST_RELEASE)
@@ -613,7 +691,7 @@ def main() -> int:
             old_version=old_version,
             new_version=new_version,
         )
-        failures = upgrade(old, new, case)
+        failures = run_upgrade(old, new, case)
         if failures:
             failed[label] = failures
     for label, failures in failed.items():

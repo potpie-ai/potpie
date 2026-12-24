@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Installs an archive of the native programs in an empty home and uses it as a
+# new user does. Argument: the archive. It downloads the embedding model.
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+archive="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+work="$(mktemp -d)"
+export HOME="$work/user" USERPROFILE="$work/user" POTPIE_KEEP_PATH=1
+export POTPIE_INSTALL_DIR="$work/potpie"
+# Nothing of the person or the runner that starts this.
+unset CONTEXT_ENGINE_HOME CONTEXT_ENGINE_EMBEDDER ORT_DYLIB_PATH XDG_CONFIG_HOME
+mkdir -p "$HOME" "$work/repo"
+
+if [[ "$archive" == *.zip ]]; then
+    export USERPROFILE="$(cygpath -w "$HOME")"
+    export POTPIE_INSTALL_DIR="$(cygpath -w "$POTPIE_INSTALL_DIR")"
+    install() {
+        POTPIE_ARCHIVE="$(cygpath -w "$archive")" \
+            pwsh -NoProfile -File "$(cygpath -w "$here/install.ps1")"
+    }
+else
+    install() { POTPIE_ARCHIVE="$archive" sh "$here/install.sh"; }
+fi
+install
+PATH="$work/potpie/bin:$PATH"
+potpie --version
+potpie-daemon --version
+trap 'potpie daemon stop || true; tail -50 "$HOME/.potpie/logs/potpied.log" || true' ERR
+
+cd "$work/repo"
+git init -q
+git remote add origin https://github.com/acme/widget.git
+
+expect() { grep -qiF -- "$1" || { echo "'$1' is missing from: $2" >&2; return 1; }; }
+record() { potpie record --type decision --summary "$1" --detail "rationale=$1" >/dev/null; }
+
+echo "--- the built-in embedder"
+potpie telemetry disable >/dev/null
+potpie setup --embeddings local --agent claude
+test -f "$HOME/.claude/skills/potpie-cli/SKILL.md" || ls -R "$HOME/.claude"
+record 'Keep invoices in Postgres because they need transactions'
+record 'Retry a failed job three times with a growing delay'
+record 'Ship the mobile app every second Thursday'
+found="$(potpie --json search 'invoices in Postgres')"
+expect 'Keep invoices' "$found" <<<"$found"
+
+echo "--- the model"
+potpie setup --embeddings onnx --agent default
+potpie daemon restart >/dev/null
+# None of these words is in the answer.
+for _ in $(seq 40); do
+    found="$(potpie search 'attempt broken background work again' | head -1)"
+    [[ "$found" == *'Retry a failed job'* ]] && break
+    sleep 0.5
+done
+expect 'Retry a failed job' "$found" <<<"$found"
+
+echo "--- the explorer"
+url="$(potpie --json ui --no-open | sed -n 's/.*"\(http[^"]*\)".*/\1/p' | head -1)"
+if command -v curl >/dev/null; then
+    page="$(curl -fsSL -c "$work/cookies" -b "$work/cookies" "$url")"
+    expect '/assets/' "$page" <<<"$page"
+fi
+
+echo "--- installing again keeps the data"
+potpie daemon stop
+install
+found="$(potpie --json search 'invoices in Postgres')"
+expect 'Keep invoices' "$found" <<<"$found"
+potpie daemon stop
+rm -rf "$work"
+echo "ok"
