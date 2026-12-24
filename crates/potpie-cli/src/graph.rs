@@ -441,6 +441,13 @@ pub async fn run_graph(session: &Session, action: GraphCmd, command: String) -> 
         pot_id: named_pot(session).await,
         ..Notes::default()
     };
+    // Each step of the command must mean the pot that the answer names, also if
+    // someone activates another one meanwhile.
+    let pinned = match (&notes.pot_id, session.origin) {
+        (Some(pot), Origin::Local) => session.pinned(pot.clone()).ok(),
+        _ => None,
+    };
+    let session = pinned.as_ref().unwrap_or(session);
     match run(session, action, &mut notes).await.map(document) {
         Ok(mut result) => {
             // A managed host names the pot in its answer.

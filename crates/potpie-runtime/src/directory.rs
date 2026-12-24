@@ -1,12 +1,14 @@
 //! The pots of this machine, behind the operations that a managed host
 //! serves as `host.*`. So the CLI asks every host in the same way.
 //!
-//! `pots.json` is shared with the Python release (SEL-1 to SEL-6).
+//! `pots.json` is shared with the Python release (SEL-1 to SEL-8).
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use potpie_core::repository::RepositoryIdentity;
+use potpie_engine::{Engine, ScopedPot};
 use potpie_protocol::results::{
     PotAggregateStatus, PotInfo, PotListResult, RepoDefaultClearResult, RepoDefaultResult,
     SourceInfo, SourceListResult, SourceRemoveResult, WhoamiResult,
@@ -14,11 +16,12 @@ use potpie_protocol::results::{
 use potpie_protocol::{
     BoundaryError, ErrorCategory, JsonMap, Operation, OperationResult, Payload, Selector,
 };
+use potpie_store_api::PotId;
 use uuid::Uuid;
 
 use crate::config::{
-    find_pot_in_state, summary, LocalPotCatalog, LocalStateError, PotRecord, PotSummary, PotsFile,
-    SourceRecord,
+    find_pot_in_state, refuse_id, summary, LocalPotCatalog, LocalStateError, PotRecord, PotSummary,
+    PotsFile, SourceRecord,
 };
 use crate::selection::{self, is_older_key, repository_key};
 
@@ -45,6 +48,14 @@ impl From<LocalStateError> for BoundaryError {
             }
             LocalStateError::PotArchived(_) => Self::selection("pot_archived", message)
                 .next_action("see it with 'potpie pot list --archived'"),
+            LocalStateError::Home(error) => {
+                let refused = Self::domain(error.code, error.message);
+                match error.next_action {
+                    Some(next) => refused.next_action(next),
+                    None => refused,
+                }
+            }
+            LocalStateError::PotNameIsId(_) => name_conflict(message),
             LocalStateError::NoActivePot => Self::selection("no_active_pot", message),
             LocalStateError::Discovery(_) => Self::new(
                 ErrorCategory::EngineLifecycle,
@@ -99,7 +110,6 @@ impl LocalPotCatalog {
                 OperationResult::HostPotList(listed)
             }
             Payload::HostPotCreate(request) => {
-                self.refuse_id_of_other_pot(&request.name, None)?;
                 let (pot, created) = self.create(&request.name, request.r#use)?;
                 OperationResult::HostPotCreate(info(pot, Some(created)))
             }
@@ -255,8 +265,10 @@ impl LocalPotCatalog {
             .next_action("pass a name, e.g. 'my-project'"));
         }
         let pot_id = self.resolve_live_pot(Some(pot_ref))?.pot_id;
-        self.refuse_id_of_other_pot(new_name, Some(&pot_id))?;
         let renamed = self.update(|state| {
+            if new_name != pot_id {
+                refuse_id(state, new_name)?;
+            }
             let taken = state
                 .pots
                 .values()
@@ -273,17 +285,15 @@ impl LocalPotCatalog {
         renamed
     }
 
-    /// A reference finds an ID first, so a pot with the ID of another as its
-    /// name could not be reached by name.
-    fn refuse_id_of_other_pot(&self, name: &str, own: Option<&str>) -> Result<(), BoundaryError> {
-        let name = name.trim();
-        if self.load()?.pots.contains_key(name) && own != Some(name) {
-            return Err(name_conflict(format!(
-                "'{name}' is another pot's id; a name that shadows an id makes every reference \
-                 to that pot ambiguous."
-            )));
-        }
-        Ok(())
+    /// Opens a pot for one caller. An operation that waited while the pot was
+    /// archived is refused in its turn (SEL-7).
+    pub fn open(&self, engine: &Engine, pot_id: PotId, actor: &str) -> ScopedPot {
+        let (pots, pot) = (self.clone(), Selector::Explicit(pot_id.0.clone()));
+        let admission = move |operation| {
+            let state = pots.load().map_err(|_| selection::catalog_unavailable())?;
+            selection::select(&state, &pot, operation).map(drop)
+        };
+        engine.pot(pot_id, actor).admitted_by(Arc::new(admission))
     }
 
     /// The live pot that a selector names, with the catalog it was read from.
@@ -486,6 +496,23 @@ mod tests {
         };
         let refused = home.ask("one", Payload::HostPotCreate(shadow));
         assert_eq!(refused.unwrap_err().code, "pot_name_conflict");
+
+        // A home of an older release can have such a name. The ID wins (SEL-1).
+        let two = home.pots.archive("two").unwrap().pot_id;
+        home.pots
+            .update(|state| {
+                state.pots[0].name.clone_from(&two);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(home.pots.archive_target(&two).unwrap().pot_id, two);
+        home.pots
+            .update(|state| {
+                state.pots[0].name = "one".to_owned();
+                state.pots[1].archived = false;
+                Ok(())
+            })
+            .unwrap();
 
         let source_id = home.add("one", "github.com/acme/api");
         let remove = || {

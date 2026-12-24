@@ -42,8 +42,15 @@ pub enum LocalStateError {
     PotNotFound(String),
     #[error("pot is archived and cannot accept writes or selection: {0}")]
     PotArchived(String),
+    #[error(
+        "'{0}' is another pot's id; a name that shadows an id makes every reference to that \
+         pot ambiguous."
+    )]
+    PotNameIsId(String),
     #[error("no active pot selected; run `potpie pot use <name>` or `potpie setup`")]
     NoActivePot,
+    #[error("{0}")]
+    Home(crate::upgrade::UpgradeError),
     #[error("invalid daemon discovery or credential: {0}")]
     Discovery(String),
 }
@@ -64,6 +71,18 @@ pub fn default_home() -> PathBuf {
 pub fn open_lock(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::File::options();
     options.read(true).append(true).create(true).open(path)
+}
+
+/// Holds the lock of a file of the home, `<file>.lock`, until it is dropped.
+fn hold_lock(path: &Path) -> Result<fs::File, LocalStateError> {
+    let lock_path = path.with_extension("json.lock");
+    let folder = path.parent().unwrap_or(path);
+    let opened = fs::create_dir_all(folder).and_then(|()| open_lock(&lock_path));
+    let held = opened.and_then(|file| file.lock().map(|()| file));
+    held.map_err(|source| LocalStateError::Io {
+        path: lock_path,
+        source,
+    })
 }
 
 /// Atomically write bytes to `path` via sibling temp file + `sync_all` + rename,
@@ -352,7 +371,7 @@ impl ConfigStore {
         }
     }
 
-    pub fn save(&self, cfg: &LocalConfigFile) -> Result<(), LocalStateError> {
+    fn save(&self, cfg: &LocalConfigFile) -> Result<(), LocalStateError> {
         let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| LocalStateError::CorruptJson {
             path: self.path(),
             message: e.to_string(),
@@ -382,9 +401,23 @@ impl ConfigStore {
                 settings.insert(key.to_owned(), value.into());
             });
         }
+        self.update(|global| global.insert(key.to_owned(), value.to_owned()))?;
+        Ok(())
+    }
+
+    /// Reads the global settings, changes them and replaces the file, under the
+    /// lock that an upgrade takes too.
+    fn update<T>(
+        &self,
+        change: impl FnOnce(&mut BTreeMap<String, String>) -> T,
+    ) -> Result<T, LocalStateError> {
+        let _lock = hold_lock(&self.path())?;
+        // The upgrade finds the old graph through the settings (UPG-12).
+        crate::upgrade::refuse_old(&self.home)?;
         let mut cfg = self.load()?;
-        cfg.global.insert(key.to_string(), value.to_string());
-        self.save(&cfg)
+        let changed = change(&mut cfg.global);
+        self.save(&cfg)?;
+        Ok(changed)
     }
 
     /// The settings that one pot has of its own. They are in its row of
@@ -439,12 +472,7 @@ impl ConfigStore {
         if let Some(pot_id) = pot_id {
             return self.change_pot_settings(pot_id, |settings| settings.remove(key).is_some());
         }
-        let mut cfg = self.load()?;
-        let removed = cfg.global.remove(key).is_some();
-        if removed {
-            self.save(&cfg)?;
-        }
-        Ok(removed)
+        self.update(|global| global.remove(key).is_some())
     }
 
     /// 5-layer resolution: `request > pot > env > global > default`.
@@ -565,6 +593,9 @@ pub struct PotSummary {
     pub active: bool,
 }
 
+/// A field of an archived pot until its data is gone.
+const CLEARING: &str = "clearing";
+
 #[derive(Debug, Clone)]
 pub struct LocalPotCatalog {
     home: PathBuf,
@@ -603,14 +634,7 @@ impl LocalPotCatalog {
     ) -> Result<T, LocalStateError> {
         // A linked catalog stays a link, and its lock is next to the target.
         let path = fs::canonicalize(self.path()).unwrap_or_else(|_| self.path());
-        let lock_path = path.with_extension("json.lock");
-        let _lock = fs::create_dir_all(&self.home)
-            .and_then(|()| open_lock(&lock_path))
-            .and_then(|file| file.lock().map(|()| file))
-            .map_err(|source| LocalStateError::Io {
-                path: lock_path,
-                source,
-            })?;
+        let _lock = hold_lock(&path)?;
         let mut state = self.load()?;
         let changed = change(&mut state)?;
         let bytes =
@@ -670,6 +694,9 @@ impl LocalPotCatalog {
                 .find(|r| r.name == trimmed && !r.archived)
                 .map(|r| r.pot_id.clone());
             let created = existing.is_none();
+            if created {
+                refuse_id(state, trimmed)?;
+            }
             let pot_id = existing.unwrap_or_else(|| {
                 let hex = Uuid::new_v4().simple().to_string();
                 format!("pot_{}", &hex[..12])
@@ -702,15 +729,37 @@ impl LocalPotCatalog {
         })
     }
 
+    /// Retires a pot before its data is removed, so that nothing new gets in.
+    /// [`Self::cleared`] ends the archiving (SEL-7).
     pub fn archive(&self, pot_ref: &str) -> Result<PotSummary, LocalStateError> {
         self.update(|state| {
             let id = find_pot_in_state(state, pot_ref)?.pot_id.clone();
-            state.pots[&id].archived = true;
+            let pot = &mut state.pots[&id];
+            pot.archived = true;
+            pot.other.insert(CLEARING.to_owned(), true.into());
             if state.active.as_ref() == Some(&id) {
                 state.active = None;
             }
             Ok(summary(state, &id))
         })
+    }
+
+    /// Notes that an archived pot has no data left.
+    pub fn cleared(&self, pot_id: &str) -> Result<(), LocalStateError> {
+        self.update(|state| {
+            if let Some(pot) = state.pots.get_mut(pot_id) {
+                pot.other.remove(CLEARING);
+            }
+            Ok(())
+        })
+    }
+
+    /// The archived pots that can still have data, because their archiving
+    /// stopped halfway.
+    pub fn uncleared(&self) -> Result<Vec<String>, LocalStateError> {
+        let pots = self.load()?.pots.into_iter();
+        let left = pots.filter(|(_, pot)| pot.archived && pot.other.contains_key(CLEARING));
+        Ok(left.map(|(id, _)| id).collect())
     }
 
     /// Resolve an explicit pot reference (pot_id or name), or fall back to active pot.
@@ -748,25 +797,27 @@ pub(crate) fn summary(state: &PotsFile, pot_id: &str) -> PotSummary {
     }
 }
 
-/// A live pot wins over an archived one, and in each group an ID over a name.
+/// A reference finds an ID first, so a pot with the ID of another as its name
+/// could not be reached by name.
+pub(crate) fn refuse_id(state: &PotsFile, name: &str) -> Result<(), LocalStateError> {
+    match state.pots.contains_key(name) {
+        true => Err(LocalStateError::PotNameIsId(name.to_owned())),
+        false => Ok(()),
+    }
+}
+
+/// An ID wins over a name, and a live pot with a name over an archived one.
 pub(crate) fn find_pot_in_state<'a>(
     state: &'a PotsFile,
     pot_ref: &str,
 ) -> Result<&'a PotRecord, LocalStateError> {
-    let by_id = state.pots.get(pot_ref);
     let named = |archived: bool| {
-        let id = by_id.filter(|pot| pot.archived == archived);
-        id.or_else(|| {
-            state
-                .pots
-                .values()
-                .find(|pot| pot.name == pot_ref && pot.archived == archived)
-        })
+        let mut pots = state.pots.values();
+        pots.find(|pot| pot.name == pot_ref && pot.archived == archived)
     };
-    if let Some(found) = named(false).or_else(|| named(true)) {
-        return Ok(found);
-    }
-    Err(LocalStateError::PotNotFound(pot_ref.to_string()))
+    let found = state.pots.get(pot_ref);
+    let found = found.or_else(|| named(false)).or_else(|| named(true));
+    found.ok_or_else(|| LocalStateError::PotNotFound(pot_ref.to_owned()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1003,6 +1054,32 @@ mod tests {
         assert_eq!(after.pots["pot_z"].other["settings"]["search.code"], "on");
         let order: Vec<_> = after.pots.keys().map(String::as_str).collect();
         assert_eq!(order, ["pot_z", "pot_a", &created.pot_id]);
+    }
+
+    #[test]
+    fn competing_settings_all_land() {
+        let home = tempfile::tempdir().unwrap();
+        let keys = [
+            "embedding_cache",
+            "embedding_model",
+            "profile",
+            "ledger.org",
+        ];
+        std::thread::scope(|scope| {
+            for key in keys {
+                let store = ConfigStore::new(home.path());
+                scope.spawn(move || {
+                    for turn in 0..10 {
+                        store.set(key, &turn.to_string(), None).unwrap();
+                    }
+                });
+            }
+        });
+        let stored = ConfigStore::new(home.path()).load().unwrap().global;
+        assert_eq!(
+            stored,
+            keys.map(|key| (key.to_owned(), "9".to_owned())).into()
+        );
     }
 
     #[test]

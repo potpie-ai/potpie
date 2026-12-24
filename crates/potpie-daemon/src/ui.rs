@@ -266,7 +266,8 @@ pub struct UiState {
 impl UiState {
     /// The page shows everything to the owner of the machine.
     fn pot(&self, pot_id: &PotId) -> ScopedPot {
-        self.endpoint.engine().pot(pot_id.clone(), "ui")
+        let pots = self.endpoint.pots();
+        pots.open(self.endpoint.engine(), pot_id.clone(), "ui")
     }
 }
 

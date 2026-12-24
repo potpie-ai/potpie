@@ -11,12 +11,12 @@ use potpie_core::document::{Manifest, Revision as DocumentRevision};
 use potpie_core::identity::pot_dir_name;
 use potpie_store_api::Documents;
 use rusqlite::{Connection, OpenFlags};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::convert::{Document, Records};
 use super::{io, read_json, UpgradeError};
-use crate::config::CONFIG_FILENAME;
+use crate::config::ConfigStore;
 
 const READER: &str = include_str!("read_old_graph.py");
 
@@ -41,9 +41,8 @@ impl Graph {
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty())
         };
-        let settings: Map<String, Value> =
-            read_json(&home.join(CONFIG_FILENAME))?.unwrap_or_default();
-        let stored = settings.get("backend").and_then(Value::as_str);
+        let settings = ConfigStore::new(home).load()?.global;
+        let stored = settings.get("backend");
         let backend = first(&["CONTEXT_ENGINE_BACKEND"])
             .or(stored
                 .map(|name| name.trim().to_owned())

@@ -8,7 +8,7 @@ use potpie_core::repository::RepositoryIdentity;
 use potpie_embed_onnx::{
     ConfigurableEmbedder, EmbedderMode, OnnxEmbedder, OnnxEmbedderConfig, DEFAULT_ONNX_MODEL_ID,
 };
-use potpie_runtime::config::{find_setting, ConfigStore};
+use potpie_runtime::config::{find_setting, ConfigStore, LocalStateError};
 use potpie_runtime::local::{build_embedder_from_config, embedding_cache};
 use potpie_runtime::upgrade;
 use potpie_store_api::Embedder;
@@ -58,7 +58,7 @@ pub struct SetupArgs {
     #[arg(long, value_name = "PYTHON")]
     reader: Option<PathBuf>,
     /// Put back the home as it was before its upgrade, and do nothing else.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "dry_run")]
     restore_backup: bool,
 }
 
@@ -162,6 +162,12 @@ pub async fn run(session: &Session, arguments: SetupArgs) -> Result<Answer, Clie
         "embeddings": effective("embedder", arguments.embeddings.as_deref().map(mode))?,
         "embedding_model": effective("embedding_model", arguments.embedding_model.as_deref())?,
     });
+    // The ID of a pot is no name for a new one.
+    let known = session.pots().load().ok();
+    let known = known.and_then(|state| state.pots.get(&pot).cloned());
+    if let Some(archived) = known.filter(|known| known.archived) {
+        return Err(LocalStateError::PotArchived(archived.pot_id).into());
+    }
     if arguments.dry_run {
         let steps = STEPS.map(|(step, action, hard)| {
             let skips = arguments.in_process && matches!(step, "installer" | "daemon");
@@ -213,7 +219,7 @@ impl Setup<'_> {
                 "installer" | "daemon" if !starts => skipped("setup starts no daemon"),
                 "installer" => check_programs(),
                 "embeddings.model" => prepare_model(config).await,
-                "pot.default" => self.create_pot(),
+                "pot.default" => self.choose_pot(),
                 "daemon" => self.start_daemon().await,
                 "source" => self.register_repository().await,
                 _ => self.install_skills(),
@@ -279,8 +285,15 @@ impl Setup<'_> {
         done(config.path().display().to_string())
     }
 
-    fn create_pot(&self) -> Outcome {
-        let (pot, created) = self.session.pots().create(&self.pot, true)?;
+    /// Makes the pot active, and creates it if the name is new. The steps after
+    /// this one use its ID.
+    fn choose_pot(&mut self) -> Outcome {
+        let pots = self.session.pots();
+        let (pot, created) = match pots.load()?.pots.contains_key(&self.pot) {
+            true => (pots.use_pot(&self.pot)?, false),
+            false => pots.create(&self.pot, true)?,
+        };
+        self.pot.clone_from(&pot.pot_id);
         let word = if created { "created" } else { "found" };
         done(format!(
             "{word} '{}' ({}), now the active pot",

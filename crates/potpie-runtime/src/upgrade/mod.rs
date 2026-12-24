@@ -1,4 +1,4 @@
-//! The upgrade of a home that a Python release wrote (`UPG-1` to `UPG-11` in
+//! The upgrade of a home that a Python release wrote (`UPG-1` to `UPG-12` in
 //! `spec/rust-port/core-invariants.md`).
 //!
 //! `HomeUpgrade.tla` models the steps of [`Attempt`]: read and convert, check
@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::config::{
-    atomic_write_file, open_lock, LocalPotCatalog, LocalStateError, PotsFile, CONFIG_FILENAME,
-    POTS_FILENAME,
+    atomic_write_file, open_lock, ConfigStore, LocalPotCatalog, LocalStateError, PotsFile,
+    CONFIG_FILENAME, POTS_FILENAME,
 };
 pub use sources::Env;
 use sources::Graph;
@@ -119,6 +119,9 @@ impl From<StoreError> for UpgradeError {
 
 impl From<LocalStateError> for UpgradeError {
     fn from(error: LocalStateError) -> Self {
+        if let LocalStateError::Home(error) = error {
+            return error;
+        }
         Self::new("local_state_unreadable", error.to_string())
     }
 }
@@ -236,9 +239,9 @@ fn refuse_switched(home: &Path) -> Result<(), UpgradeError> {
 /// Whether the settings name an old backend and there are pots. The graph can
 /// then be anywhere.
 fn names_old(home: &Path) -> Result<bool, UpgradeError> {
-    let settings: Map<String, Value> = read_json(&home.join(CONFIG_FILENAME))?.unwrap_or_default();
-    let backend = settings.get("backend").and_then(Value::as_str);
-    let is_old = backend.is_some_and(|name| !matches!(name, "" | "lmdb" | "memory"));
+    let settings = ConfigStore::new(home).load()?.global;
+    let backend = settings.get("backend");
+    let is_old = backend.is_some_and(|name| !matches!(&**name, "" | "lmdb" | "memory"));
     Ok(is_old && home.join("pots.json").exists())
 }
 
@@ -249,6 +252,17 @@ fn upgrade_first(home: &Path) -> UpgradeError {
     );
     UpgradeError::new("home_needs_upgrade", message)
         .next("run 'potpie setup', which upgrades it and keeps a backup")
+}
+
+/// Refuses a home whose settings an upgrade still has to read (`UPG-12`).
+pub(crate) fn refuse_old(home: &Path) -> Result<(), LocalStateError> {
+    let refused = match find(home) {
+        Ok(Found::Old(_)) => upgrade_first(home),
+        Ok(Found::Current(marker)) if marker.is_restoring() => restore_first(),
+        Ok(_) => return Ok(()),
+        Err(error) => error,
+    };
+    Err(LocalStateError::Home(refused))
 }
 
 /// Makes sure that the stores of `home` can be opened (`UPG-1`), and returns
@@ -503,6 +517,18 @@ impl<'a> Attempt<'a> {
         // The home does not use what an earlier attempt left.
         remove_stores(home)?;
         let graph = Graph::of(home, env)?;
+        let others = other_graphs(home, &graph);
+        if !graph.exists() && graph != Graph::Nothing && !others.is_empty() {
+            let message = format!(
+                "the settings name a graph that is not there, but {}",
+                others.join(", and ")
+            );
+            return Err(UpgradeError::new("old_graph_unclear", message).next(
+                "name the backend that has your data, such as with \
+                 'CONTEXT_ENGINE_BACKEND=embedded potpie setup'. With 'in_memory', the upgrade \
+                 starts with an empty graph",
+            ));
+        }
         if let Graph::FalkorLite { file, .. } = &graph {
             alive::stop_graph_server(file)?;
         }
@@ -570,7 +596,11 @@ impl<'a> Attempt<'a> {
             let note = format!("resources/{name} belongs to no pot and is only in the backup");
             report.notes.push(note);
         }
-        report.notes.extend(other_graphs(home, &graph));
+        report.notes.extend(
+            others
+                .iter()
+                .map(|other| format!("{other} and is only in the backup")),
+        );
         if let Graph::FalkorServer { name, .. } = &graph {
             let note = format!(
                 "the graph {name} stays on its FalkorDB server, and nothing reads it any more"
@@ -743,10 +773,21 @@ fn move_away(from: &Path, to: &Path) -> Result<(), UpgradeError> {
 /// Gives the settings the values that this release knows.
 fn settings(home: &Path) -> Result<(), UpgradeError> {
     let path = home.join(CONFIG_FILENAME);
-    let Some(mut settings) = read_json::<Map<String, Value>>(&path)? else {
+    let Some(mut file) = read_json::<Map<String, Value>>(&path)? else {
         return Ok(());
     };
-    let before = settings.clone();
+    let before = file.clone();
+    // The same two layouts that `ConfigStore::load` reads.
+    if file.contains_key("pots") {
+        file.entry("global").or_insert_with(|| Map::new().into());
+    }
+    let settings = match file.contains_key("global") {
+        true => file.get_mut("global").and_then(Value::as_object_mut),
+        false => Some(&mut file),
+    };
+    let Some(settings) = settings else {
+        return Ok(());
+    };
     settings.insert("backend".to_owned(), "lmdb".into());
     let embedder = settings.get("embedder").and_then(Value::as_str);
     let is_model = embedder.is_some_and(|name| {
@@ -764,8 +805,8 @@ fn settings(home: &Path) -> Result<(), UpgradeError> {
     for key in ["resource_index", "embedding_device"] {
         settings.remove(key);
     }
-    if settings != before {
-        let bytes = serde_json::to_vec_pretty(&settings)
+    if file != before {
+        let bytes = serde_json::to_vec_pretty(&file)
             .map_err(|error| UpgradeError::new("upgrade_failed", error.to_string()))?;
         atomic_write_file(&path, &bytes, true)?;
     }
@@ -1034,7 +1075,7 @@ fn other_graphs(home: &Path, graph: &Graph) -> Vec<String> {
         .filter(|path| path.exists() && !used.contains(path))
         .map(|path| {
             let path = path.display();
-            format!("{path} belongs to another backend and is only in the backup")
+            format!("{path} belongs to another backend")
         })
         .collect()
 }

@@ -219,6 +219,10 @@ pub async fn run(
     notes: &mut Notes,
 ) -> Result<Value, ClientError> {
     let BulkCmd::Apply(args) = action;
+    // The input can take a while, and a managed host resolves a name each time.
+    let pot_id = crate::pots::pot_id(session, session.selector().await?).await?;
+    notes.pot_id = Some(pot_id.clone());
+    let session = &session.pinned(pot_id)?;
     let key = args.idempotency_key.as_deref();
     let input = mutations(&read_text(args.file.as_deref())?)?;
     let chunks = chunks(input, args.chunk_size as usize, key);

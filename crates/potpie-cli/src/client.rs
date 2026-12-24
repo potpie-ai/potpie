@@ -469,6 +469,11 @@ impl Remote {
         Ok(Self { host, http })
     }
 
+    /// The same host over a new connection.
+    pub fn again(&self) -> Result<Self, ClientError> {
+        Self::new(self.host.clone())
+    }
+
     /// Refuses a host that is not ready or speaks another protocol.
     pub async fn check(&self) -> Result<(), ClientError> {
         let body = RequestBody::Handshake(HandshakePayload::default());

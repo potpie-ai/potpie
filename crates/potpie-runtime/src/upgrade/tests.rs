@@ -479,3 +479,39 @@ fn a_restore_puts_the_pots_and_settings_of_the_old_home_back() {
     let kept: Vec<_> = kept.map(|path| fs::read(path).unwrap()).collect();
     assert!(kept.contains(&changed), "{:?}", restored.set_aside);
 }
+
+/// UPG-12: `config set` of this release moves the settings into `global`.
+#[test]
+fn an_upgrade_finds_the_graph_in_both_layouts_of_the_settings() {
+    let dir = home("2.0.0");
+    let path = dir.path().join(CONFIG_FILENAME);
+    let before = fs::read(&path).unwrap();
+    let refused = ConfigStore::new(dir.path()).set("embedder", "local", None);
+    let refused = UpgradeError::from(refused.unwrap_err());
+    assert_eq!(refused.code, "home_needs_upgrade");
+    assert_eq!(fs::read(&path).unwrap(), before);
+
+    let flat: Value = serde_json::from_slice(&before).unwrap();
+    fs::write(&path, serde_json::json!({ "global": flat }).to_string()).unwrap();
+    let report = upgrade(dir.path(), None, &no_env).unwrap().unwrap();
+    assert_eq!((report.entities, report.claims), (5, 3));
+    let settings = ConfigStore::new(dir.path());
+    let backend = settings.resolve("backend", None, None).unwrap().value;
+    assert_eq!(backend.as_deref(), Some("lmdb"));
+    settings.set("profile", "local", None).unwrap();
+}
+
+/// UPG-12: the graph that the settings name is not there, and another one is.
+#[test]
+fn an_upgrade_asks_which_graph_is_meant() {
+    let dir = home("2.0.0");
+    let settings = br#"{"backend":"ladybug"}"#;
+    fs::write(dir.path().join(CONFIG_FILENAME), settings).unwrap();
+    let before = files(dir.path());
+    let refused = upgrade(dir.path(), None, &no_env).unwrap_err();
+    assert_eq!(refused.code, "old_graph_unclear");
+    assert_eq!(files(dir.path()), before);
+    let env = |name: &str| (name == "CONTEXT_ENGINE_BACKEND").then(|| "embedded".to_owned());
+    let report = upgrade(dir.path(), None, &env).unwrap().unwrap();
+    assert_eq!(report.claims, 3);
+}

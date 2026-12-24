@@ -6,7 +6,7 @@
 //! 2. Constant-time bearer authentication from headers alone (`401`)
 //! 3. Strict wire request decoding (`400`, rejecting unknown fields)
 //! 4. Compatibility ticket verification & daemon control (`handshake`, `status`, `shutdown`)
-//! 5. Pot selection (SEL-1 to SEL-6) and confirmation
+//! 5. Pot selection (SEL-1 to SEL-8) and confirmation
 //! 6. `potpie-engine`, which waits for its turn and refuses while it drains (`503`)
 
 use std::collections::BTreeMap;
@@ -27,7 +27,7 @@ use potpie_protocol::{
 };
 
 use crate::config::LocalPotCatalog;
-use crate::selection::{catalog_unavailable, select};
+use crate::selection::{catalog_unavailable, require_registered, select};
 
 pub const STATELESS_TICKET: &str = "stateless";
 pub const HOST_CONTROL_REFUSED: &str = "host_control_refused";
@@ -491,7 +491,7 @@ impl OperationEndpoint {
             )));
         }
 
-        let pot = self.engine.pot(pot_id, self.actor_id.as_str());
+        let pot = self.pots.open(&self.engine, pot_id, &self.actor_id);
         let answer = pot.call(payload).await;
         answer
             .map(ResponseValue::Operation)
@@ -503,6 +503,15 @@ impl OperationEndpoint {
 
     fn select(&self, selector: &Selector, operation: Operation) -> Result<PotId, BoundaryError> {
         let state = self.pots.load().map_err(|_| catalog_unavailable())?;
+        // The CLI chooses the pot of a checkout itself, so whoever names a
+        // repository to the local daemon means that one.
+        let is_local = matches!(self.compatibility, CompatibilityPolicy::PerBoot { .. });
+        if let (true, Selector::Repository(value)) = (is_local, selector) {
+            match select(&state, selector, operation) {
+                Err(error) if error.code == "context_selection_unavailable" => return Err(error),
+                _ => require_registered(&state, value)?,
+            }
+        }
         select(&state, selector, operation).map(|pot| PotId(pot.pot_id.clone()))
     }
 }
@@ -948,6 +957,46 @@ mod tests {
                 Err(direct) => assert_eq!(answer["error"]["code"], direct.code),
             }
         }
+    }
+
+    /// SEL-8: a typo must not write to whatever pot is active.
+    #[tokio::test]
+    async fn a_named_repository_never_means_the_active_pot() {
+        let (_dir, ep, _token) = test_endpoint();
+        ep.pots().create("beta", false).unwrap();
+        ep.pots()
+            .update(|state| {
+                let beta = state.pots.keys().nth(1).cloned().unwrap();
+                let key = "example.invalid/team/beta".to_owned();
+                state.repo_defaults.insert(key, beta);
+                Ok(())
+            })
+            .unwrap();
+        let ask = |ep: &OperationEndpoint, repository: &str| {
+            let selector = Selector::Repository(repository.to_owned());
+            match ep.select(&selector, Operation::Record) {
+                Ok(pot) => ep.pots().resolve_live_pot(Some(pot.as_str())).unwrap().name,
+                Err(error) => error.code,
+            }
+        };
+        assert_eq!(ask(&ep, "https://example.invalid/team/beta"), "beta");
+        for wrong in [
+            "https://example.invalid/team/btea",
+            "not-a-repo",
+            "/no/such/folder",
+        ] {
+            assert_eq!(ask(&ep, wrong), "repository_not_registered", "{wrong}");
+        }
+        // The CLI sends the remote of a checkout to a managed host, and nobody
+        // typed that one.
+        let managed = OperationEndpoint {
+            compatibility: CompatibilityPolicy::Stateless,
+            ..ep
+        };
+        assert_eq!(
+            ask(&managed, "https://example.invalid/team/btea"),
+            "default"
+        );
     }
 
     #[tokio::test]

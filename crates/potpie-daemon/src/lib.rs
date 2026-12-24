@@ -28,7 +28,7 @@ use axum::Router;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use potpie_engine::{Engine, ScopedPot};
-use potpie_protocol::LifecycleState;
+use potpie_protocol::{LifecycleState, OperationResult, Payload};
 use potpie_runtime::config::{
     generate_bearer_token, remove_daemon_records, write_daemon_records, ConfigStore,
     DaemonDiscovery, DiscoveryTransport, LocalPotCatalog,
@@ -170,7 +170,7 @@ impl RunningDaemon {
 
         let endpoint = Arc::new(OperationEndpoint::new(
             engine.clone(),
-            pots,
+            pots.clone(),
             identity,
             &token,
             CompatibilityPolicy::per_boot(&instance_id),
@@ -278,6 +278,7 @@ impl RunningDaemon {
         };
 
         engine.coordinator().set_ready();
+        clear_archived(&engine, &pots).await;
 
         let discovery = DaemonDiscovery::new(
             &config.home,
@@ -289,7 +290,7 @@ impl RunningDaemon {
             .map_err(|e| format!("failed to write daemon records: {e}"))?;
 
         let following = ledger.map(|stream| {
-            let pot = engine.pot(stream.pot.as_str().into(), "ledger");
+            let pot = pots.open(&engine, stream.pot.as_str().into(), "ledger");
             Following::start(config.home.clone(), stream, pot)
         });
 
@@ -346,6 +347,26 @@ impl RunningDaemon {
             let _ = std::fs::remove_file(sock);
         }
         remove_daemon_records(&self.home, &self.instance_id);
+    }
+}
+
+/// Ends what an archiving that stopped halfway left (`SEL-7`).
+async fn clear_archived(engine: &Engine, pots: &LocalPotCatalog) {
+    for id in pots.uncleared().unwrap_or_default() {
+        let pot = engine.pot(id.as_str().into(), "daemon");
+        let reset = pot.call(Payload::ResetContext(Default::default())).await;
+        let done = match reset {
+            Ok(OperationResult::ResetContext(done)) if done.reset => pots.cleared(&id),
+            Ok(_) => continue,
+            Err(error) => {
+                let why = error.message;
+                eprintln!("potpie-daemon could not clear the archived pot {id}: {why}");
+                continue;
+            }
+        };
+        if let Err(error) = done {
+            eprintln!("potpie-daemon could not note that the pot {id} is clear: {error}");
+        }
     }
 }
 
@@ -641,6 +662,38 @@ mod tests {
         daemon.shutdown().await;
         assert!(!dir.path().join("discovery.json").exists());
         assert!(!dir.path().join("daemon.credential").exists());
+    }
+
+    /// SEL-7: the archiving stopped after the pot was retired.
+    #[tokio::test]
+    async fn a_daemon_clears_a_pot_whose_archiving_stopped() {
+        let dir = tempdir().unwrap();
+        let pots = LocalPotCatalog::new(dir.path());
+        let (pot, _) = pots.create("shop", true).unwrap();
+        let start = || RunningDaemon::start(DaemonConfig::for_home(dir.path()));
+        let counts = |daemon: &RunningDaemon| {
+            let pot = daemon.engine.pot(pot.pot_id.as_str().into(), "test");
+            async move { pot.status().await.unwrap().counts["claims"] }
+        };
+        let daemon = start().await.unwrap();
+        let note = serde_json::json!({
+            "record_type": "preference", "summary": "use uv for Python",
+            "details": { "policy_kind": "tooling", "prescription": "use uv for Python" },
+        });
+        let writer = pots.open(&daemon.engine, pot.pot_id.as_str().into(), "test");
+        let record = || writer.record(serde_json::from_value(note.clone()).unwrap());
+        record().await.unwrap();
+        pots.archive("shop").unwrap();
+        // This caller chose the pot while it was live.
+        assert_eq!(record().await.unwrap_err().code, "pot_archived");
+        assert!(counts(&daemon).await > 0);
+        drop(writer);
+        daemon.shutdown().await;
+
+        let daemon = start().await.unwrap();
+        assert_eq!(counts(&daemon).await, 0);
+        assert!(pots.uncleared().unwrap().is_empty());
+        daemon.shutdown().await;
     }
 
     #[tokio::test]

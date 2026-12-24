@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use potpie_daemon::{DaemonConfig, RunningDaemon};
@@ -42,14 +42,14 @@ impl User {
         self.folder.path().join(name)
     }
 
-    fn run(&self, args: &[&str]) -> (i32, Value) {
+    fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_potpie"));
         for (name, _) in std::env::vars() {
             if name.starts_with("POTPIE_") || name.starts_with("CONTEXT_ENGINE_") {
                 command.env_remove(name);
             }
         }
-        let out = command
+        command
             .env("HOME", self.path("home"))
             .env("XDG_CONFIG_HOME", self.path("home").join(".config"))
             .envs(self.environment.iter().map(|(name, value)| (name, value)))
@@ -57,9 +57,12 @@ impl User {
             .arg("--home")
             .arg(self.path("potpie"))
             .arg("--json")
-            .args(args)
-            .output()
-            .unwrap();
+            .args(args);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> (i32, Value) {
+        let out = self.command(args).output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         let answer = serde_json::from_str(&text).unwrap_or_else(|error| {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -430,4 +433,100 @@ async fn a_managed_host_gets_its_own_key_and_no_local_path() {
     let (code, refused) = user.run(&["pot", "create", "stray"]);
     assert_eq!(code, 1, "{refused}");
     assert!(!user.path("potpie").join("pots.json").exists());
+}
+
+/// SEL-1: setup must not give a new pot the ID of another one as its name.
+#[test]
+fn setup_never_names_a_pot_after_an_id() {
+    let user = User::new();
+    let old = user.ok(&["pot", "create", "old"])["id"].clone();
+    let live = user.ok(&["pot", "create", "live"])["id"].clone();
+    let other = user.ok(&["pot", "create", "other", "--use"]);
+    LocalPotCatalog::new(user.path("potpie"))
+        .archive("old")
+        .unwrap();
+    let setup = |pot: &Value| {
+        let pot = pot.as_str().unwrap();
+        let options = [
+            "--in-process",
+            "--embeddings",
+            "local",
+            "--agent",
+            "default",
+        ];
+        user.run(&[&["--pot", pot, "setup"], &options[..]].concat())
+    };
+    let (code, refused) = setup(&old);
+    assert_eq!((code, &refused["code"]), (1, &json!("pot_archived")));
+    assert_eq!(user.ok(&["pot", "info"])["active_pot"]["id"], other["id"]);
+
+    let (code, done) = setup(&live);
+    assert_eq!(code, 0, "{done}");
+    assert_eq!(user.ok(&["pot", "info"])["active_pot"]["id"], live);
+    let pots = user.ok(&["pot", "list", "--archived"]);
+    assert_eq!(pots["pots"].as_array().unwrap().len(), 3, "{pots}");
+    let linked = user.ok(&["pot", "linked", "--summary"]);
+    assert_eq!(linked["candidates"][0]["pot_id"], live, "{linked}");
+}
+
+/// CLI-4: another process activates a pot while the input is still open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bulk_run_stays_in_the_pot_that_it_reports() {
+    let user = User::new();
+    let daemon = user.daemon().await;
+    let first = user.ok(&["pot", "create", "first", "--use"])["id"].clone();
+    user.ok(&["pot", "create", "second"]);
+    let mut bulk = user
+        .command(&["graph", "bulk", "apply"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Long enough for the command to wait for its input.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    user.ok(&["use", "second"]);
+    let entity = json!({ "op": "link_entities", "subject": "service:a", "predicate": "DEPENDS_ON",
+        "object": "service:b", "description": "a calls b" });
+    let mut input = bulk.stdin.take().unwrap();
+    input.write_all(entity.to_string().as_bytes()).unwrap();
+    drop(input);
+    let done = bulk.wait_with_output().unwrap();
+    let answer: Value = serde_json::from_slice(&done.stdout).unwrap();
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["pot_id"], first, "{answer}");
+    let claims = |pot| {
+        let status = user.ok(&["status", "--pot", pot]);
+        status["data_plane"]["counts"]["claims"].clone()
+    };
+    assert_eq!((claims("first"), claims("second")), (json!(1), json!(0)));
+    daemon.shutdown().await;
+}
+
+/// SEL-6: a path can look like a remote.
+#[test]
+fn a_local_path_with_an_at_sign_stays_a_path() {
+    let user = User::new();
+    let checkout = user.path("dev@team").join("Repo");
+    std::fs::create_dir_all(&checkout).unwrap();
+    let checkout = checkout.canonicalize().unwrap();
+    user.ok(&["pot", "create", "mine"]);
+    user.ok(&["pot", "create", "other", "--use"]);
+    let path = checkout.to_str().unwrap();
+    let added = user.ok(&["source", "add", "repo", path, "--pot", "mine"]);
+    assert_eq!(
+        (&added["location"], &added["repo_key"]),
+        (&json!(path), &json!(path))
+    );
+    let linked = user.ok(&["pot", "linked", "--repo", path, "--summary"]);
+    assert_eq!(linked["candidates"][0]["name"], "mine", "{linked}");
+    let pots = LocalPotCatalog::new(user.path("potpie"));
+    assert_eq!(pots.checkout(None, &checkout).unwrap().name, "mine");
+}
+
+/// CLI-7.
+#[test]
+fn a_dry_run_restores_nothing() {
+    let user = User::new();
+    let (code, refused) = user.run(&["setup", "--dry-run", "--restore-backup"]);
+    assert_eq!((code, &refused["code"]), (1, &json!("usage_error")));
 }
