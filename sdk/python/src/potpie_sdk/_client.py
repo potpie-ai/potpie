@@ -8,12 +8,14 @@ import json
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import threading
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Literal, Union
 from urllib.parse import urlsplit
@@ -29,6 +31,8 @@ INSTALL = (
 # How a daemon refuses the token or the ticket of the one before it. It checks
 # both before it runs anything.
 RESTARTED = ("daemon_authentication_failed", "compatibility_ticket_invalid")
+DISCOVERY_SCHEMA = 1
+MAX_REQUEST_BYTES = 64 << 20
 # These change nothing, so a caller can safely repeat them (PRO-14).
 READS = frozenset(
     """
@@ -108,7 +112,8 @@ class PotpieClient:
     """Calls one pot. Threads can share a client.
 
     ``pot`` is a name or an ID. ``repository`` is a remote URL, and selects the
-    default pot of that repository. Without both, the active pot is used.
+    pot of that repository. If no pot has it, every call fails with
+    ``repository_not_registered``. Without both, the active pot is used.
 
     With ``url`` and ``token`` the client calls that managed host. Otherwise it
     calls the daemon of ``home``, which is ``$CONTEXT_ENGINE_HOME`` or
@@ -172,7 +177,9 @@ class PotpieClient:
         An operation that deletes or replaces data needs ``confirm=True``.
         """
         try:
-            if self._url is not None:
+            if operation.startswith("daemon."):
+                answer = self._control(operation)
+            elif self._url is not None:
                 answer = self._send(operation, payload, confirm, None)
             else:
                 answer = self._call_daemon(operation, payload, confirm)
@@ -180,13 +187,37 @@ class PotpieClient:
             return Failure(failed.error)
         return Success(answer)
 
+    def _control(self, operation: str) -> dict[str, Any]:
+        """Asks the daemon about itself. That is about no pot (PRO-1)."""
+        if operation != "daemon.status" or self._url is not None:
+            message = f"this client does not send '{operation}'"
+            next_action = "run 'potpie daemon status', 'stop' or 'restart'"
+            error = Error(
+                "not_implemented", message, {}, next_action, category="protocol"
+            )
+            raise _Failed(error)
+        return self._with_daemon(self._daemon_status)
+
+    def _daemon_status(self, session: _Session) -> dict[str, Any]:
+        request = _envelope("daemon.status")
+        request["payload"] = {}
+        request["compatibility_ticket"] = session.ticket
+        return self._exchange(request, session)
+
     def _call_daemon(
         self, operation: str, payload: Mapping[str, Any] | None, confirm: bool
+    ) -> dict[str, Any]:
+        return self._with_daemon(
+            lambda session: self._send(operation, payload, confirm, session)
+        )
+
+    def _with_daemon(
+        self, send: Callable[[_Session], dict[str, Any]]
     ) -> dict[str, Any]:
         session = self._session
         if session is not None:
             try:
-                return self._send(operation, payload, confirm, session)
+                return send(session)
             except _NothingSent:
                 pass
             except _Failed as failed:
@@ -195,7 +226,7 @@ class PotpieClient:
         # The daemon restarted. Every case above proves that nothing ran.
         session = self._connect(session)
         try:
-            return self._send(operation, payload, confirm, session)
+            return send(session)
         except _NothingSent as failed:
             raise _Failed(_unreachable(failed)) from None
 
@@ -220,12 +251,19 @@ class PotpieClient:
         try:
             discovery = json.loads(_read_private(self._home / "discovery.json"))
             token = _read_private(self._home / "daemon.credential").strip()
-            instance = discovery["instance_id"]
-            session = _Session(transport=dict(discovery["transport"]), token=token)
-        except (KeyError, TypeError, ValueError) as error:
-            message = f"{self._home / 'discovery.json'} cannot be read: {error}"
+            instance, transport = _read_discovery(discovery)
+            session = _Session(transport=transport, token=token)
+        except FileNotFoundError:
+            raise
+        except (KeyError, OSError, TypeError, ValueError) as error:
+            message = f"the files of the daemon in {self._home} cannot be used: {error}"
             raise _Failed(
-                Error("local_state_unreadable", message, category="resource_lifecycle")
+                Error(
+                    "local_state_unreadable",
+                    message,
+                    recommended_next_action="run 'potpie daemon restart'",
+                    category="resource_lifecycle",
+                )
             ) from None
         request = _envelope("daemon.handshake")
         request["payload"] = {
@@ -235,11 +273,18 @@ class PotpieClient:
             "expected_instance_id": instance,
         }
         answer = self._exchange(request, session)
+        ticket, capabilities = (
+            answer.get("compatibility_ticket"),
+            answer.get("capabilities"),
+        )
+        if not isinstance(ticket, str) or not isinstance(capabilities, list):
+            message = "the daemon answered the handshake with something else"
+            raise _Failed(Error("response_malformed", message, category="protocol"))
         return _Session(
             transport=session.transport,
             token=token,
-            ticket=answer["compatibility_ticket"],
-            capabilities=frozenset(answer.get("capabilities", ())),
+            ticket=ticket,
+            capabilities=frozenset(map(str, capabilities)),
         )
 
     def _start(self) -> None:
@@ -282,11 +327,13 @@ class PotpieClient:
         if session is not None and operation not in session.capabilities:
             message = f"the local daemon does not serve '{operation}'"
             raise _Failed(Error("not_implemented", message, category="protocol"))
-        selector = {"kind": "active", "value": None}
+        selector: dict[str, Any] = {"kind": "active", "value": None}
         if self._pot is not None:
             selector = {"kind": "explicit", "value": self._pot}
-        elif self._repository is not None:
+        elif self._repository is not None and session is not None:
             selector = {"kind": "repository", "value": self._repository}
+        elif self._repository is not None:
+            selector = {"kind": "explicit", "value": self._pot_of_repository()}
         request = _envelope(operation)
         request["selector"] = selector
         request["payload"] = dict(payload or {})
@@ -305,10 +352,38 @@ class PotpieClient:
                 raise
             raise _Failed(_unreachable(failed)) from None
 
+    def _pot_of_repository(self) -> str:
+        """Asks a managed host, which would use the active pot if none has the
+        repository (SEL-8)."""
+        request = _envelope("host.pot_list")
+        request["selector"] = {"kind": "active", "value": None}
+        request["payload"] = {"repo": self._repository}
+        request["compatibility_ticket"] = None
+        try:
+            pot = self._exchange(request, None).get("repo_default_pot_id")
+        except _NothingSent as failed:
+            raise _Failed(_unreachable(failed)) from None
+        if isinstance(pot, str) and pot:
+            return pot
+        raise _Failed(
+            Error(
+                "repository_not_registered",
+                "the repository has no default pot on this host",
+                recommended_next_action=(
+                    "check its spelling, run 'potpie pot default set', or name the pot"
+                ),
+                category="selection",
+            )
+        )
+
     def _exchange(
         self, request: dict[str, Any], session: _Session | None
     ) -> dict[str, Any]:
         body = json.dumps(request, default=_encode).encode()
+        # A host can close the connection before a longer request is sent, and
+        # then its answer is lost.
+        if len(body) > MAX_REQUEST_BYTES:
+            raise _too_large()
         headers = {
             "Content-Type": "application/json",
             "X-Request-Id": request["request_id"],
@@ -324,11 +399,14 @@ class PotpieClient:
             raise _NothingSent(str(error)) from None
         try:
             connection.request("POST", path, body, headers)
-            raw = connection.getresponse().read()
+            response = connection.getresponse()
+            raw = response.read()
         except (OSError, http.client.HTTPException) as error:
             raise _lost(request, f"the host did not answer: {error!r}") from None
         finally:
             connection.close()
+        if response.status == HTTPStatus.REQUEST_ENTITY_TOO_LARGE:
+            raise _too_large()
         return _read_answer(request, raw)
 
     def _open(self, session: _Session | None) -> tuple[http.client.HTTPConnection, str]:
@@ -417,11 +495,40 @@ def _unreachable(why: Exception) -> Error:
     )
 
 
+def _too_large() -> _Failed:
+    """No host reads such a request to its end, so nothing of it ran."""
+    message = "the request is larger than the host accepts"
+    next_action = "send less in one request"
+    return _Failed(
+        Error("request_too_large", message, {}, next_action, category="protocol")
+    )
+
+
+def _read_discovery(found: Any) -> tuple[str, dict[str, Any]]:
+    """Checks where the daemon listens before the token goes there."""
+    if found["schema_version"] != DISCOVERY_SCHEMA:
+        raise ValueError("discovery.json is from another release")
+    instance, transport = found["instance_id"], found["transport"]
+    kind, address, port = transport["kind"], transport["address"], transport.get("port")
+    if not isinstance(instance, str) or not isinstance(address, str) or not address:
+        raise ValueError("discovery.json names no address")
+    if kind == "tcp":
+        if type(port) is not int or not 0 < port < 1 << 16:
+            raise ValueError("discovery.json names no port")
+        if not _is_this_machine(address):
+            raise ValueError("discovery.json names another machine")
+    elif kind != "uds":
+        raise ValueError(f"discovery.json names the transport {kind!r}")
+    return instance, {"kind": kind, "address": address, "port": port}
+
+
 def _read_private(path: Path) -> str:
     """Reads a file that only this user can have written."""
     with open(path, encoding="utf-8") as file:
         if os.name == "posix":
             found = os.fstat(file.fileno())
+            if not stat.S_ISREG(found.st_mode):
+                raise ValueError(f"{path} is not a file")
             if found.st_uid != os.getuid() or found.st_mode & 0o077:
                 raise ValueError(f"{path} must belong to you alone")
         return file.read()

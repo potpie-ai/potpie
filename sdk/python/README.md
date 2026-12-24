@@ -34,7 +34,7 @@ else:
     print(found.error.code, found.error.message)
 ```
 
-`pot` is a name or an ID. With `repository="https://github.com/acme/shop"` instead, the client uses the default pot of that repository. Without both, it uses the active pot.
+`pot` is a name or an ID. With `repository="https://github.com/acme/shop"` instead, the client uses the pot of that repository, and fails with `repository_not_registered` if there is none. Without both, it uses the active pot.
 
 `resolve`, `search`, `record` and `status` have methods. `call` runs any other operation by its name in the wire protocol, such as `client.call("graph_slice", {...})`. An operation that deletes or replaces data also needs `confirm=True`.
 
