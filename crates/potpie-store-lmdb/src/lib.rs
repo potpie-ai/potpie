@@ -498,6 +498,7 @@ fn keep_receipt(
     revision: Revision,
     result: &MutationResult,
 ) -> Result<(), TxnErr> {
+    check_name("a mutation ID", mutation_id.as_str())?;
     let receipt = MutationReceipt {
         pot_id: PotId(db.pot_id.clone()),
         mutation_id: mutation_id.clone(),
@@ -510,6 +511,31 @@ fn keep_receipt(
         .map_err(TxnErr::from_heed)
 }
 
+/// Refuses a name that LMDB cannot use as a key (`MUT-9`).
+fn check_name(what: &str, name: &str) -> Result<(), StoreError> {
+    if is_key(name) {
+        return Ok(());
+    }
+    let message = format!("{what} has {} bytes; it must have 1 to 511", name.len());
+    Err(StoreError::Validation(message))
+}
+
+/// The same for every name that `delta` stores.
+fn check_names(delta: &Delta) -> Result<(), StoreError> {
+    for entity in delta.entities.iter().filter_map(|one| one.after.as_ref()) {
+        check_name("an entity key", entity.key.as_str())?;
+    }
+    for claim in delta.claims.iter().filter_map(|one| one.after.as_ref()) {
+        check_name("a record ID", &claim.record_id)?;
+        for (index, key) in index_keys(claim) {
+            if let Some(key) = key {
+                check_name(&format!("a key of the index of {}", index.name()), key)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Applies `delta`, moves the revision on and adds the commit to the journal.
 /// Returns the new revision and the commit.
 fn commit(
@@ -520,6 +546,7 @@ fn commit(
     rollback_supported: bool,
     fingerprint: &str,
 ) -> Result<(Revision, CommitHeader), TxnErr> {
+    check_names(delta)?;
     for change in &delta.entities {
         match (&change.before, &change.after) {
             (_, Some(entity)) => {

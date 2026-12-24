@@ -610,6 +610,17 @@ impl Plans<'_> {
                         .detail("plan_id", plan.plan_id.as_str())
                         .next_action(next));
                 }
+                // The store looked for the receipt first, so nothing landed, and
+                // this change never will (`PLN-11`).
+                Err(error @ (StoreError::Validation(_) | StoreError::Lifecycle(_))) => {
+                    next.status = PlanStatus::Conflict;
+                    next.updated_at = now_utc_micros();
+                    // The next commit is refused too, so a lost change is harmless.
+                    let _ = self.plans.compare_and_set(&plan, &next);
+                    return Err(store_to_proto(error)
+                        .detail("plan_id", plan.plan_id.as_str())
+                        .next_action(REPLAN));
+                }
                 Err(error) => return Err(store_to_proto(error)),
             }
         }
@@ -934,9 +945,9 @@ const REPLAN: &str = "Run `potpie graph propose` again, then commit the new plan
 
 fn moved(expected: u64, current: u64) -> String {
     if expected == current {
-        // Only an upgrade leaves such a plan (`UPG-7`).
-        return "an older release proposed this plan, and its change cannot be checked any more; \
-                nothing from it was applied."
+        // An upgrade (`UPG-7`) or a refusal of the store (`PLN-11`) leaves such a plan.
+        return "the change of this plan cannot be written any more, such as one that an older \
+                release proposed; nothing from it was applied."
             .to_owned();
     }
     format!(
