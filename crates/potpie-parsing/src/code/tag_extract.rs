@@ -114,7 +114,7 @@ pub fn extract_graph(repo_dir: &str) -> Result<GraphPayload, WorkspaceWalkError>
         // For method references, use the unqualified method name for lookup
         // since definitions are keyed by plain method names (e.g., "method" not "object.method")
         let lookup_ident = if ident.contains('.') {
-            ident.split('.').last().unwrap_or(&ident)
+            ident.split('.').next_back().unwrap_or(&ident)
         } else {
             &ident
         };
@@ -455,12 +455,12 @@ fn extract_file_graph(file: CodeFile) -> FileGraphData {
                     | "function_definition"
                     | "function_declaration"
                     | "method_definition"
-                    | "constructor_declaration" => {
-                        if enclosing_method.is_none() {
-                            if let Some(name_node) = node.child_by_field_name("name") {
-                                if let Ok(name) = name_node.utf8_text(bytes) {
-                                    enclosing_method = Some(name.to_string());
-                                }
+                    | "constructor_declaration"
+                        if enclosing_method.is_none() =>
+                    {
+                        if let Some(name_node) = node.child_by_field_name("name") {
+                            if let Ok(name) = name_node.utf8_text(bytes) {
+                                enclosing_method = Some(name.to_string());
                             }
                         }
                     }
@@ -633,52 +633,26 @@ fn language_for_lang(lang: &str) -> Option<Language> {
 
 fn load_query(lang: &str) -> Option<&'static str> {
     match lang {
-        "python" => Some(include_str!(
-            "../../parsing/queries/tree-sitter-python-tags.scm"
-        )),
+        "python" => Some(include_str!("../../queries/tree-sitter-python-tags.scm")),
         "javascript" => Some(include_str!(
-            "../../parsing/queries/tree-sitter-javascript-tags.scm"
+            "../../queries/tree-sitter-javascript-tags.scm"
         )),
         "typescript" | "tsx" => Some(include_str!(
-            "../../parsing/queries/tree-sitter-typescript-tags.scm"
+            "../../queries/tree-sitter-typescript-tags.scm"
         )),
-        "c" => Some(include_str!("../../parsing/queries/tree-sitter-c-tags.scm")),
-        "c_sharp" => Some(include_str!(
-            "../../parsing/queries/tree-sitter-c_sharp-tags.scm"
-        )),
-        "cpp" => Some(include_str!(
-            "../../parsing/queries/tree-sitter-cpp-tags.scm"
-        )),
-        "elixir" => Some(include_str!(
-            "../../parsing/queries/tree-sitter-elixir-tags.scm"
-        )),
-        "go" => Some(include_str!(
-            "../../parsing/queries/tree-sitter-go-tags.scm"
-        )),
-        "java" => Some(include_str!(
-            "../../parsing/queries/tree-sitter-java-tags.scm"
-        )),
-        "ocaml" => Some(include_str!(
-            "../../parsing/queries/tree-sitter-ocaml-tags.scm"
-        )),
-        "php" => Some(include_str!(
-            "../../parsing/queries/tree-sitter-php-tags.scm"
-        )),
-        "ruby" => Some(include_str!(
-            "../../parsing/queries/tree-sitter-ruby-tags.scm"
-        )),
-        "rust" => Some(include_str!(
-            "../../parsing/queries/tree-sitter-rust-tags.scm"
-        )),
-        "elisp" => Some(include_str!(
-            "../../parsing/queries/tree-sitter-elisp-tags.scm"
-        )),
-        "elm" => Some(include_str!(
-            "../../parsing/queries/tree-sitter-elm-tags.scm"
-        )),
-        "ql" => Some(include_str!(
-            "../../parsing/queries/tree-sitter-ql-tags.scm"
-        )),
+        "c" => Some(include_str!("../../queries/tree-sitter-c-tags.scm")),
+        "c_sharp" => Some(include_str!("../../queries/tree-sitter-c_sharp-tags.scm")),
+        "cpp" => Some(include_str!("../../queries/tree-sitter-cpp-tags.scm")),
+        "elixir" => Some(include_str!("../../queries/tree-sitter-elixir-tags.scm")),
+        "go" => Some(include_str!("../../queries/tree-sitter-go-tags.scm")),
+        "java" => Some(include_str!("../../queries/tree-sitter-java-tags.scm")),
+        "ocaml" => Some(include_str!("../../queries/tree-sitter-ocaml-tags.scm")),
+        "php" => Some(include_str!("../../queries/tree-sitter-php-tags.scm")),
+        "ruby" => Some(include_str!("../../queries/tree-sitter-ruby-tags.scm")),
+        "rust" => Some(include_str!("../../queries/tree-sitter-rust-tags.scm")),
+        "elisp" => Some(include_str!("../../queries/tree-sitter-elisp-tags.scm")),
+        "elm" => Some(include_str!("../../queries/tree-sitter-elm-tags.scm")),
+        "ql" => Some(include_str!("../../queries/tree-sitter-ql-tags.scm")),
         _ => None,
     }
 }

@@ -21,10 +21,10 @@ http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-parsing_rs = { path = "../../potpie/parsing", default-features = false, features = ["documents"] }
 potpie-core = { path = "../potpie-core" }
 potpie-embed-onnx = { path = "../potpie-embed-onnx" }
 potpie-engine = { path = "../potpie-engine" }
+potpie-parsing = { path = "../potpie-parsing" }
 potpie-protocol = { path = "../potpie-protocol" }
 potpie-runtime = { path = "../potpie-runtime" }
 potpie-store-api = { path = "../potpie-store-api" }

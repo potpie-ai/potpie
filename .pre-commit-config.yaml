@@ -42,7 +42,7 @@ repos:
     hooks:
       - id: cargo-fmt
         name: cargo fmt
-        entry: cargo fmt --manifest-path potpie/parsing/Cargo.toml -- --check
+        entry: cargo fmt --all --check
         language: system
-        files: ^potpie/parsing/.*\.rs$
+        files: ^crates/.*\.rs$
         pass_filenames: false

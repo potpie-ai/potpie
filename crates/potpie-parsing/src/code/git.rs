@@ -305,7 +305,8 @@ pub fn parse_ls_tree_record(record: &[u8]) -> Result<FileEntry, GitError> {
     })
 }
 
-pub fn parse_ls_tree_line(line: &str) -> Result<FileEntry, GitError> {
+#[cfg(test)]
+fn parse_ls_tree_line(line: &str) -> Result<FileEntry, GitError> {
     parse_ls_tree_record(line.as_bytes())
 }
 

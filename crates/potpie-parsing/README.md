@@ -93,22 +93,22 @@ Source builds require Rust 1.89 or later. The parser pins AnyDoc 0.2.5 and
 pdf-inspector 1.27.1 under MIT, Calamine 0.39.0 under MIT, and scraper 0.27
 under ISC. Calamine preserves sparse spreadsheet rows without materializing
 the entire cell grid. The PDF build uses text extraction and no rasterizer.
-[Third-party notices](./THIRD_PARTY_NOTICES)
+[Third-party notices](../../potpie/parsing/THIRD_PARTY_NOTICES)
 
 ```bash
 cd potpie/parsing
 maturin develop
 ```
 
-The native CLI uses this crate directly. The Python module stays for a managed
-host, which builds it from this repository. It gets no new releases on PyPI.
+The native CLI uses this crate directly. The Python module in `potpie/parsing`
+stays for a managed host, which builds it from this repository. It gets no new releases on PyPI.
 
 ### Test fixtures and speed
 
 The fixture suite covers all 19 document formats, including
 strict and relocated PowerPoint decks, encrypted OpenDocument, sparse XLSX
 rows, and rotated, mixed, and scanned PDFs.
-[Parser fixtures](./tests/test_documents.py)
+[Parser fixtures](../../potpie/parsing/tests/test_documents.py)
 
 An Apple Silicon build on CPython 3.13 produced a 9 MiB wheel and a 39 MiB
 installed native package. Synthetic extraction runs used a 500-page digital
@@ -150,4 +150,4 @@ print([(r.path, r.score) for r in index.search_files("auth", 5)])
 ```
 
 This is lexical, in-memory search only. It intentionally does not do semantic matching.
-Pre-sandbox `list_files` behavior (`potpie/parsing/src/code/git.rs`) is unchanged.
+Pre-sandbox `list_files` behavior (`src/code/git.rs`) is unchanged.

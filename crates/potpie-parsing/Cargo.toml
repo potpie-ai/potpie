@@ -1,18 +1,21 @@
 [package]
-name = "parsing_rs"
+name = "potpie-parsing"
 version = "0.1.1"
-edition = "2021"
-rust-version = "1.89"
-license = "Apache-2.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 
+# The Python package in `potpie/parsing` builds this crate too, so the library
+# has the name of the module.
 [lib]
 name = "parsing_rs"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["documents", "extension-module"]
+default = ["documents"]
 documents = ["dep:anydoc", "dep:calamine", "dep:cfb", "dep:lopdf", "dep:pdf-inspector", "dep:quick-xml", "dep:zip"]
-# The module for Python. A native caller builds without it.
+# The module for Python, which only `potpie/parsing/pyproject.toml` turns on. A
+# test cannot link it.
 python = ["dep:pyo3"]
 extension-module = ["python", "pyo3/extension-module"]
 
@@ -28,7 +31,6 @@ env_logger = "0.11"
 ignore = "0.4"
 log = "0.4"
 lopdf = { version = "=0.45.0", default-features = false, optional = true }
-memmap2 = "0.9"
 pdf-inspector = { version = "=1.27.1", default-features = false, optional = true }
 percent-encoding = "2"
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -37,11 +39,11 @@ quick-xml = { version = "0.41", optional = true }
 rayon = "1.10"
 regex = "1"
 scraper = { version = "0.27", default-features = false }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
-tempfile = "3"
-url = "2"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+url.workspace = true
 wait-timeout = "0.2"
 walkdir = "2"
 zip = { version = "9.5", default-features = false, features = ["deflate"], optional = true }
@@ -70,3 +72,6 @@ rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[lints]
+workspace = true

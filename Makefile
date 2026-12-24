@@ -51,7 +51,6 @@ test-python: ## Test the Python that a managed host imports, the parser and the 
 	$(UV_RUN) python -m pytest -q -n auto --dist loadfile tests scripts/tests
 	cd potpie/parsing && $(UV_RUN) python -m pytest -q tests
 	cd potpie/integrations && $(UV_RUN) python -m pytest -q tests
-	cargo test --locked --manifest-path potpie/parsing/Cargo.toml --no-default-features --features documents
 
 test-context-engine: ## Test the Python engine; TEST_TIER selects a CI acceptance tier
 	cd potpie/context-engine && $(UV_RUN) python -m pytest -q \
