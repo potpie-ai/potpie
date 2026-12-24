@@ -282,6 +282,22 @@ impl OperationEndpoint {
         &self.engine
     }
 
+    /// The largest body that [`Self::handle`] reads.
+    pub fn max_request_bytes(&self) -> usize {
+        self.max_request_bytes
+    }
+
+    /// The answer to a body that is larger. Nothing of it ran.
+    pub fn refuse_too_large(&self) -> EndpointResponse {
+        let error = BoundaryError::protocol(
+            "request_too_large",
+            "the request body exceeds this host's limit",
+        )
+        .detail("max_bytes", self.max_request_bytes)
+        .next_action("send less per request (for example fewer files per resource import)");
+        refuse_unread(413, (None, None), &error)
+    }
+
     /// Answers one request body. `headers` has lower-case names.
     ///
     /// The order is part of the contract: size, authentication from the headers
@@ -292,13 +308,7 @@ impl OperationEndpoint {
         headers: &BTreeMap<String, String>,
     ) -> EndpointResponse {
         if body.len() > self.max_request_bytes {
-            let error = BoundaryError::protocol(
-                "request_too_large",
-                "the request body exceeds this host's limit",
-            )
-            .detail("max_bytes", self.max_request_bytes)
-            .next_action("send less per request (for example fewer files per resource import)");
-            return refuse_unread(413, (None, None), &error);
+            return self.refuse_too_large();
         }
 
         let supplied = headers.get("authorization").map_or("", String::as_str);

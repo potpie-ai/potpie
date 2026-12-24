@@ -64,7 +64,7 @@ These differ from the Python CLI on purpose: `setup` has no wizard, a cancelled 
 
 - Transport: local private Unix domain socket (`<home>/daemon.sock`, `0600`) or loopback TCP on Windows; HTTPS for managed hosts.
 - Auth: `Authorization: Bearer <token>` (256-bit per-boot local secret in `<home>/daemon.credential`).
-- Payload limit: `DEFAULT_MAX_REQUEST_BYTES = 64 MiB`; oversized payloads return `request_too_large`.
+- Payload limit: `DEFAULT_MAX_REQUEST_BYTES = 64 MiB`; the endpoint and its HTTP server share this limit, and oversized payloads return 413 with `request_too_large`. The clients refuse them before they send anything.
 - Handshake: `daemon.handshake` exchanges `protocol_min..=protocol_max`, `instance_id`, `lifecycle_state`, `capabilities`, `operation_catalog_fingerprint` and `compatibility_ticket` (PRO-11 and PRO-13 in `protocol.md`).
 - Evolution rules (matching `potpie/runtime/codec.py` and `tests/contracts/operation_schema_baseline.json`):
   - Requests omit default-valued fields recursively.

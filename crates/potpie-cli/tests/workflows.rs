@@ -530,3 +530,39 @@ fn a_dry_run_restores_nothing() {
     let (code, refused) = user.run(&["setup", "--dry-run", "--restore-backup"]);
     assert_eq!((code, &refused["code"]), (1, &json!("usage_error")));
 }
+
+/// PRO-14: a host that refuses the size of a request did not run it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_import_works_and_a_refused_size_is_certain() {
+    let mut user = User::new();
+    let daemon = user.daemon().await;
+    // The web framework allows 2 MiB by itself.
+    let section = |at: usize| format!("# Part {at}\n\n{}\n\n", "Some plain words. ".repeat(60));
+    let text: String = (0..2500).map(section).collect();
+    assert!(text.len() > 2 << 20);
+    std::fs::write(user.path("work").join("large.md"), text).unwrap();
+    let import = ["resource", "import", "large.md", "--doc", "large"];
+    user.ok(&import);
+    daemon.shutdown().await;
+
+    // A gateway in front of a managed host has its own limit and its own page.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            read_request(&mut stream);
+            let answer = "HTTP/1.1 413 Too Large\r\ncontent-length: 4\r\n\
+                          connection: close\r\n\r\nbig!";
+            stream.write_all(answer.as_bytes()).unwrap();
+        }
+    });
+    user.environment = vec![
+        ("POTPIE_MANAGED_URL", address),
+        ("POTPIE_MANAGED_TOKEN", "key".to_owned()),
+    ];
+    let managed = [&["--host", "managed", "--pot", "shop"][..], &import].concat();
+    let (code, refused) = user.run(&managed);
+    assert_eq!((code, &refused["code"]), (1, &json!("request_too_large")));
+    assert!(refused["detail"].is_null(), "{refused}");
+}

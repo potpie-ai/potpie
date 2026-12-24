@@ -14,7 +14,7 @@ use potpie_protocol::{
     decode_response, BoundaryError, Call, DaemonStatusResult, DestructiveIntent, ErrorCategory,
     HandshakePayload, LifecycleState, Operation, OperationRequest, OperationResult, Payload,
     Request as WireRequest, RequestBody, ResponseValue, Safety, Selector, ShutdownResult,
-    PROTOCOL_VERSION,
+    DEFAULT_MAX_REQUEST_BYTES, PROTOCOL_VERSION,
 };
 use potpie_runtime::config::{read_daemon_connection, DaemonDiscovery, LocalStateError};
 use potpie_runtime::upgrade::{stores_folder, UpgradeError};
@@ -362,8 +362,9 @@ impl Daemon {
                 ));
             }
         };
-        let body = body.map_err(|e| lost(request, "daemon_connection_lost", e.to_string()))?;
-        read_answer(request, &body)
+        let (status, body) =
+            body.map_err(|e| lost(request, "daemon_connection_lost", e.to_string()))?;
+        read_answer(request, status, &body)
     }
 
     /// Mint a single-use UI handoff code via `POST /ui/api/handoff`.
@@ -433,7 +434,7 @@ impl Daemon {
 async fn post<S>(
     stream: S,
     request: Request<Full<Bytes>>,
-) -> Result<Result<Bytes, hyper::Error>, ClientError>
+) -> Result<Result<(u16, Bytes), hyper::Error>, ClientError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -445,7 +446,8 @@ where
     });
     let answer = async {
         let response = sender.send_request(request).await?;
-        Ok(response.into_body().collect().await?.to_bytes())
+        let status = response.status().as_u16();
+        Ok((status, response.into_body().collect().await?.to_bytes()))
     };
     Ok(answer.await)
 }
@@ -536,20 +538,41 @@ impl Remote {
                 Some("check the address with 'potpie host list'".to_owned()),
             ));
         }
-        read_answer(request, &body)
+        read_answer(request, status, &body)
     }
 }
 
 fn encode(request: &WireRequest) -> Result<Vec<u8>, ClientError> {
-    serde_json::to_vec(request).map_err(|e| ClientError::validation("encode_error", e.to_string()))
+    let body = serde_json::to_vec(request)
+        .map_err(|e| ClientError::validation("encode_error", e.to_string()))?;
+    // A host can close the connection before a longer request is sent, and
+    // then its answer is lost.
+    if body.len() > DEFAULT_MAX_REQUEST_BYTES {
+        return Err(too_large());
+    }
+    Ok(body)
+}
+
+/// A request that no host reads to its end, so nothing of it ran (PRO-14).
+fn too_large() -> ClientError {
+    ClientError::validation(
+        "request_too_large",
+        "the request is larger than the host accepts",
+    )
+    .next("send less in one request, such as fewer files in one resource import")
 }
 
 /// The answer to `request`. One that cannot be read says nothing about what
 /// the host did.
 fn read_answer(
     request: &WireRequest,
+    status: u16,
     body: &[u8],
 ) -> Result<Result<ResponseValue, BoundaryError>, ClientError> {
+    // It does not name the request, which the host did not read.
+    if status == 413 {
+        return Err(too_large());
+    }
     let response = decode_response(body, request)
         .map_err(|error| lost(request, &error.code, error.message.clone()))?;
     if response.request_id != request.request_id {

@@ -20,7 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -197,6 +198,7 @@ impl RunningDaemon {
         // Start operations server (`POST /v1/operations`) on UDS or TCP.
         let ops_router = Router::new()
             .route("/v1/operations", post(handle_operations))
+            .layer(DefaultBodyLimit::max(endpoint.max_request_bytes()))
             .with_state(Arc::clone(&endpoint));
         let (ops_stop_tx, ops_stop_rx) = oneshot::channel::<()>();
 
@@ -394,7 +396,7 @@ fn embed_waiting(pots: &[ScopedPot], is_stopping: &AtomicBool) {
 async fn handle_operations(
     State(endpoint): State<Arc<OperationEndpoint>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let mut lower_headers = BTreeMap::new();
     for (k, v) in &headers {
@@ -402,7 +404,11 @@ async fn handle_operations(
             lower_headers.insert(k.as_str().to_ascii_lowercase(), val.to_string());
         }
     }
-    let resp = endpoint.handle(&body, &lower_headers).await;
+    let resp = match body {
+        Ok(body) => endpoint.handle(&body, &lower_headers).await,
+        Err(cut) if cut.status() == StatusCode::PAYLOAD_TOO_LARGE => endpoint.refuse_too_large(),
+        Err(cut) => return cut.into_response(),
+    };
     let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut builder = Response::builder().status(status);
     for (k, v) in resp.headers {
@@ -662,6 +668,26 @@ mod tests {
         daemon.shutdown().await;
         assert!(!dir.path().join("discovery.json").exists());
         assert!(!dir.path().join("daemon.credential").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_socket_takes_what_the_protocol_allows() {
+        let dir = tempdir().unwrap();
+        let daemon = RunningDaemon::start(DaemonConfig::for_home(dir.path()))
+            .await
+            .unwrap();
+        let sock = PathBuf::from(&daemon.discovery.transport.address);
+        // The quotes of the JSON string count too.
+        let text = |bytes: usize| "x".repeat(bytes - 2).into();
+        let limit = 64 << 20;
+        let (status, read) = http_uds(&sock, &daemon.token, text(limit)).await;
+        assert_eq!(status, 400);
+        assert_ne!(read["outcome"]["error"]["code"], "request_too_large");
+        let (status, refused) = http_uds(&sock, &daemon.token, text(limit + 1)).await;
+        assert_eq!(status, 413);
+        assert_eq!(refused["outcome"]["error"]["code"], "request_too_large");
+        daemon.shutdown().await;
     }
 
     /// SEL-7: the archiving stopped after the pot was retired.
