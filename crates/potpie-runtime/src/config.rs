@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
@@ -24,7 +24,8 @@ pub const PID_FILENAME: &str = "daemon.pid";
 pub const CONFIG_FILENAME: &str = "config.json";
 pub const POTS_FILENAME: &str = "pots.json";
 pub const AUTHENTICATION_SCHEME: &str = "bearer";
-pub const CONSERVATIVE_UDS_PATH_LIMIT: usize = 90;
+#[cfg(unix)]
+const CONSERVATIVE_UDS_PATH_LIMIT: usize = 90;
 
 #[derive(Debug, Error)]
 pub enum LocalStateError {
@@ -828,7 +829,8 @@ pub fn generate_bearer_token() -> String {
 }
 
 /// Compute a private UDS path respecting the 90-byte conservative `sun_path` limit.
-pub fn select_uds_path(home: &Path, instance_id: &str) -> PathBuf {
+#[cfg(unix)]
+pub fn select_uds_path(home: &Path) -> PathBuf {
     let candidate = home.join("daemon.sock");
     if candidate.as_os_str().len() <= CONSERVATIVE_UDS_PATH_LIMIT {
         return candidate;
@@ -838,10 +840,38 @@ pub fn select_uds_path(home: &Path, instance_id: &str) -> PathBuf {
     for &b in &digest[..8] {
         hex.push_str(&format!("{b:02x}"));
     }
-    let short_id = &instance_id[..instance_id.len().min(8)];
     env::temp_dir()
-        .join("potpie-runtime")
-        .join(format!("{hex}-{short_id}.sock"))
+        .join(format!("potpie-runtime-{}", owner(home)))
+        .join(format!("{hex}.sock"))
+}
+
+/// The user who owns `home`. Others can write to the folder for temporary files.
+#[cfg(unix)]
+fn owner(home: &Path) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(home).map_or(0, |found| found.uid())
+}
+
+/// Makes the folder of a socket, and refuses one that another user can change.
+#[cfg(unix)]
+pub fn private_folder(folder: &Path, home: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    if folder == home {
+        return Ok(());
+    }
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(folder)?;
+    // `symlink_metadata`, because a link could lead to a folder of someone else.
+    let found = fs::symlink_metadata(folder)?;
+    if !found.is_dir() || found.uid() != owner(home) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} belongs to another user", folder.display()),
+        ));
+    }
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o700))
 }
 
 pub fn write_daemon_records(
@@ -924,6 +954,23 @@ pub fn remove_daemon_records(home: &Path, expected_instance_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_of_a_socket_is_closed_to_other_users() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("sockets");
+        fs::create_dir(&folder).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o777)).unwrap();
+        private_folder(&folder, dir.path()).unwrap();
+        let mode = fs::metadata(&folder).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        assert!(private_folder(&link, dir.path()).is_err());
+    }
 
     #[test]
     fn a_catalog_change_keeps_unknown_fields_and_pot_order() {

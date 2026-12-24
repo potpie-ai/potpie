@@ -30,9 +30,11 @@ use hyper_util::rt::TokioIo;
 use potpie_engine::{Engine, ScopedPot};
 use potpie_protocol::LifecycleState;
 use potpie_runtime::config::{
-    generate_bearer_token, remove_daemon_records, select_uds_path, write_daemon_records,
-    ConfigStore, DaemonDiscovery, DiscoveryTransport, LocalPotCatalog,
+    generate_bearer_token, remove_daemon_records, write_daemon_records, ConfigStore,
+    DaemonDiscovery, DiscoveryTransport, LocalPotCatalog,
 };
+#[cfg(unix)]
+use potpie_runtime::config::{private_folder, select_uds_path};
 use potpie_runtime::endpoint::{
     CompatibilityPolicy, HostIdentity, OperationEndpoint, ShutdownSignal,
 };
@@ -225,9 +227,10 @@ impl RunningDaemon {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let sock_path = select_uds_path(&config.home, &instance_id);
+                let sock_path = select_uds_path(&config.home);
                 if let Some(parent) = sock_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                    private_folder(parent, &config.home)
+                        .map_err(|e| format!("failed to prepare the socket's folder: {e}"))?;
                 }
                 if sock_path.exists() {
                     let _ = std::fs::remove_file(&sock_path);
