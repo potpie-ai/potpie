@@ -37,8 +37,9 @@ struct PotSqlite {
 
 impl PotSqlite {
     fn open(dir: &Path, durability: DurabilityMode) -> Result<Self, StoreError> {
-        fs::create_dir_all(dir)
-            .map_err(|e| StoreError::Internal(format!("create resource dir {}: {e}", dir.display())))?;
+        fs::create_dir_all(dir).map_err(|e| {
+            StoreError::Internal(format!("create resource dir {}: {e}", dir.display()))
+        })?;
         let db_path = dir.join("resources.sqlite");
         let conn = Connection::open(&db_path)
             .map_err(|e| StoreError::Internal(format!("open {}: {e}", db_path.display())))?;
@@ -111,10 +112,7 @@ pub struct SqliteResourceStore {
 }
 
 impl SqliteResourceStore {
-    pub fn open(
-        root: impl Into<PathBuf>,
-        options: LocalStoreOptions,
-    ) -> Result<Self, StoreError> {
+    pub fn open(root: impl Into<PathBuf>, options: LocalStoreOptions) -> Result<Self, StoreError> {
         let root = root.into();
         fs::create_dir_all(&root)
             .map_err(|e| StoreError::Internal(format!("create resource root: {e}")))?;
@@ -174,8 +172,11 @@ impl SqliteResourceStore {
         conn: &mut Connection,
         embedder: &dyn Embedder,
     ) -> Result<(), StoreError> {
-        self.vectors
-            .check_or_bind_embedder(pot_id, embedder.embedder_id(), embedder.dimensions())?;
+        self.vectors.check_or_bind_embedder(
+            pot_id,
+            embedder.embedder_id(),
+            embedder.dimensions(),
+        )?;
 
         let pending: Vec<(u32, String)> = {
             let mut stmt = conn
@@ -260,7 +261,9 @@ impl ResourceStore for SqliteResourceStore {
         embedder: Option<&dyn Embedder>,
     ) -> Result<ResourceSummary, StoreError> {
         if doc.slug.trim().is_empty() {
-            return Err(StoreError::Validation("resource slug cannot be empty".into()));
+            return Err(StoreError::Validation(
+                "resource slug cannot be empty".into(),
+            ));
         }
         if doc.title.trim().is_empty() {
             return Err(StoreError::Validation(
@@ -270,8 +273,11 @@ impl ResourceStore for SqliteResourceStore {
 
         // Fail fast on embedder mismatch before modifying SQLite state.
         if let Some(emb) = embedder {
-            self.vectors
-                .check_or_bind_embedder(&doc.pot_id, emb.embedder_id(), emb.dimensions())?;
+            self.vectors.check_or_bind_embedder(
+                &doc.pot_id,
+                emb.embedder_id(),
+                emb.dimensions(),
+            )?;
         }
 
         let handle = self.get_or_open(&doc.pot_id)?;
@@ -573,7 +579,8 @@ impl ResourceIndex for SqliteResourceStore {
             .map_err(|_| StoreError::Internal("poisoned sqlite pot lock".into()))?;
 
         let tx = guard.conn.transaction().map_err(map_sql_err)?;
-        tx.execute("DELETE FROM chunks_fts", []).map_err(map_sql_err)?;
+        tx.execute("DELETE FROM chunks_fts", [])
+            .map_err(map_sql_err)?;
         tx.execute(
             "INSERT INTO chunks_fts (doc_slug, chunk_id, title, heading, body)
              SELECT c.doc_slug, c.chunk_id, d.title, COALESCE(c.heading, ''), c.body
@@ -694,15 +701,12 @@ impl ResourceIndex for SqliteResourceStore {
             }
 
             if !candidates.is_empty() {
-                self.vectors.check_or_bind_embedder(
-                    pot_id,
-                    emb.embedder_id(),
-                    emb.dimensions(),
-                )?;
+                self.vectors
+                    .check_or_bind_embedder(pot_id, emb.embedder_id(), emb.dimensions())?;
                 let q_vec = emb.embed(query)?;
-                let hits = self
-                    .vectors
-                    .search_filtered(pot_id, &q_vec, &candidates, fetch_limit)?;
+                let hits =
+                    self.vectors
+                        .search_filtered(pot_id, &q_vec, &candidates, fetch_limit)?;
 
                 let mut seen_chunks: HashMap<(String, String), usize> = HashMap::new();
                 let mut sem_rank = 0usize;

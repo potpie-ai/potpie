@@ -488,12 +488,17 @@ pub fn reject_unknown_fields(
 }
 
 /// Decode a raw JSON wire request envelope strictly.
-pub fn decode_request(doc: &serde_json::Value) -> Result<DecodedRequest, (u32, String, ProtocolError)> {
+pub fn decode_request(
+    doc: &serde_json::Value,
+) -> Result<DecodedRequest, (u32, String, ProtocolError)> {
     let Some(obj) = doc.as_object() else {
         return Err((
             PROTOCOL_VERSION,
             String::new(),
-            ProtocolError::protocol("request_envelope_malformed", "request must be a JSON object"),
+            ProtocolError::protocol(
+                "request_envelope_malformed",
+                "request must be a JSON object",
+            ),
         ));
     };
 
@@ -521,7 +526,10 @@ pub fn decode_request(doc: &serde_json::Value) -> Result<DecodedRequest, (u32, S
         return Err((
             protocol_version,
             request_id,
-            ProtocolError::protocol("request_envelope_malformed", "request_id must be a non-empty string"),
+            ProtocolError::protocol(
+                "request_envelope_malformed",
+                "request_id must be a non-empty string",
+            ),
         ));
     }
     let Some(op_str) = obj.get("operation").and_then(serde_json::Value::as_str) else {
@@ -540,15 +548,23 @@ pub fn decode_request(doc: &serde_json::Value) -> Result<DecodedRequest, (u32, S
             .map(str::to_string);
         return match ctrl {
             DaemonControlOperation::Handshake => {
-                reject_unknown_fields(op_str, obj, &["protocol_version", "request_id", "operation", "payload"])
-                    .map_err(|e| (protocol_version, request_id.clone(), e))?;
-                let payload: HandshakePayload = serde_json::from_value(payload_val).map_err(|e| {
-                    (
-                        protocol_version,
-                        request_id.clone(),
-                        ProtocolError::protocol("operation_payload_malformed", format!("invalid handshake payload: {e}")),
-                    )
-                })?;
+                reject_unknown_fields(
+                    op_str,
+                    obj,
+                    &["protocol_version", "request_id", "operation", "payload"],
+                )
+                .map_err(|e| (protocol_version, request_id.clone(), e))?;
+                let payload: HandshakePayload =
+                    serde_json::from_value(payload_val).map_err(|e| {
+                        (
+                            protocol_version,
+                            request_id.clone(),
+                            ProtocolError::protocol(
+                                "operation_payload_malformed",
+                                format!("invalid handshake payload: {e}"),
+                            ),
+                        )
+                    })?;
                 Ok(DecodedRequest::Handshake {
                     protocol_version,
                     request_id,
@@ -559,14 +575,23 @@ pub fn decode_request(doc: &serde_json::Value) -> Result<DecodedRequest, (u32, S
                 reject_unknown_fields(
                     op_str,
                     obj,
-                    &["protocol_version", "request_id", "operation", "payload", "compatibility_ticket"],
+                    &[
+                        "protocol_version",
+                        "request_id",
+                        "operation",
+                        "payload",
+                        "compatibility_ticket",
+                    ],
                 )
                 .map_err(|e| (protocol_version, request_id.clone(), e))?;
                 if payload_val.as_object().is_none_or(|m| !m.is_empty()) {
                     return Err((
                         protocol_version,
                         request_id,
-                        ProtocolError::protocol("operation_payload_malformed", "status payload must be empty object"),
+                        ProtocolError::protocol(
+                            "operation_payload_malformed",
+                            "status payload must be empty object",
+                        ),
                     ));
                 }
                 Ok(DecodedRequest::DaemonStatus {
@@ -579,16 +604,26 @@ pub fn decode_request(doc: &serde_json::Value) -> Result<DecodedRequest, (u32, S
                 reject_unknown_fields(
                     op_str,
                     obj,
-                    &["protocol_version", "request_id", "operation", "payload", "compatibility_ticket"],
+                    &[
+                        "protocol_version",
+                        "request_id",
+                        "operation",
+                        "payload",
+                        "compatibility_ticket",
+                    ],
                 )
                 .map_err(|e| (protocol_version, request_id.clone(), e))?;
-                let payload: ShutdownPayload = serde_json::from_value(payload_val).map_err(|e| {
-                    (
-                        protocol_version,
-                        request_id.clone(),
-                        ProtocolError::protocol("operation_payload_malformed", format!("invalid shutdown payload: {e}")),
-                    )
-                })?;
+                let payload: ShutdownPayload =
+                    serde_json::from_value(payload_val).map_err(|e| {
+                        (
+                            protocol_version,
+                            request_id.clone(),
+                            ProtocolError::protocol(
+                                "operation_payload_malformed",
+                                format!("invalid shutdown payload: {e}"),
+                            ),
+                        )
+                    })?;
                 Ok(DecodedRequest::Shutdown {
                     protocol_version,
                     request_id,
@@ -600,8 +635,12 @@ pub fn decode_request(doc: &serde_json::Value) -> Result<DecodedRequest, (u32, S
     }
 
     let Some(op) = EngineOperation::from_name(op_str) else {
-        let mut err = ProtocolError::protocol("operation_unknown", "the requested operation is not registered");
-        err.details.insert("operation".into(), serde_json::json!(op_str));
+        let mut err = ProtocolError::protocol(
+            "operation_unknown",
+            "the requested operation is not registered",
+        );
+        err.details
+            .insert("operation".into(), serde_json::json!(op_str));
         return Err((protocol_version, request_id, err));
     };
 
@@ -635,7 +674,10 @@ pub fn decode_request(doc: &serde_json::Value) -> Result<DecodedRequest, (u32, S
                 (
                     protocol_version,
                     request_id.clone(),
-                    ProtocolError::protocol("request_envelope_malformed", format!("invalid selector: {e}")),
+                    ProtocolError::protocol(
+                        "request_envelope_malformed",
+                        format!("invalid selector: {e}"),
+                    ),
                 )
             })
         })?;
@@ -645,7 +687,10 @@ pub fn decode_request(doc: &serde_json::Value) -> Result<DecodedRequest, (u32, S
         return Err((
             protocol_version,
             request_id,
-            ProtocolError::protocol("operation_payload_malformed", "operation payload must be an object"),
+            ProtocolError::protocol(
+                "operation_payload_malformed",
+                "operation payload must be an object",
+            ),
         ));
     }
 

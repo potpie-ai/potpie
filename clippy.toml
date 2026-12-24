@@ -1,0 +1,4 @@
+# Boundary errors (`ProtocolError`, `ClientError`) carry a code, message, details and
+# next action. They are built once per refused request, so a copy costs less than
+# boxing every signature.
+large-error-threshold = 256

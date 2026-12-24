@@ -17,8 +17,8 @@ use crate::identity::{
     normalize_entity_key, sha256_hex, sha256_hex_prefix,
 };
 use crate::ontology::{
-    EdgeType, EntityLabel, GRAPH_CONTRACT_VERSION, ONTOLOGY_VERSION, SemanticMutationOp,
-    SourceAuthority, TruthClass,
+    EdgeType, EntityLabel, SemanticMutationOp, SourceAuthority, TruthClass, GRAPH_CONTRACT_VERSION,
+    ONTOLOGY_VERSION,
 };
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -192,7 +192,9 @@ impl MutationBatch {
 }
 
 /// MUT-1: Only `None`, empty/whitespace, and `"v1.5"` are accepted.
-pub fn validate_contract_version(version: Option<&str>) -> Result<&'static str, MutationValidationError> {
+pub fn validate_contract_version(
+    version: Option<&str>,
+) -> Result<&'static str, MutationValidationError> {
     match version.map(str::trim) {
         None | Some("") | Some(GRAPH_CONTRACT_VERSION) => Ok(GRAPH_CONTRACT_VERSION),
         Some(other) => Err(MutationValidationError::UnsupportedContractVersion(
@@ -553,7 +555,13 @@ pub fn lower_semantic_request(
                     repl.valid_from = Some(cutover);
                     repl.valid_until = None;
 
-                    let ck = lower_claim(&repl, request, anchor, &mut entity_by_key, &mut edge_upserts);
+                    let ck = lower_claim(
+                        &repl,
+                        request,
+                        anchor,
+                        &mut entity_by_key,
+                        &mut edge_upserts,
+                    );
                     invalidations.push(InvalidationOp {
                         target_entity_key: None,
                         target_edge: Some((
@@ -561,10 +569,9 @@ pub fn lower_semantic_request(
                             normalize_entity_key(&subj.key).to_string(),
                             normalize_entity_key(&old_obj.key).to_string(),
                         )),
-                        reason: op
-                            .reason
-                            .clone()
-                            .unwrap_or_else(|| "claim superseded via semantic mutation".to_string()),
+                        reason: op.reason.clone().unwrap_or_else(|| {
+                            "claim superseded via semantic mutation".to_string()
+                        }),
                         superseded_by_key: Some(normalize_entity_key(&new_obj.key).to_string()),
                         valid_to: cutover,
                         replacement_claim_key: Some(ck),
@@ -605,11 +612,13 @@ fn ensure_entity(
         .or_else(|| entity_key_prefix(&key).and_then(EntityLabel::from_prefix))
         .unwrap_or(EntityLabel::Observation);
 
-    let entry = entity_by_key.entry(key.clone()).or_insert_with(|| EntityUpsert {
-        entity_key: key.clone(),
-        labels: vec![label],
-        properties: BTreeMap::new(),
-    });
+    let entry = entity_by_key
+        .entry(key.clone())
+        .or_insert_with(|| EntityUpsert {
+            entity_key: key.clone(),
+            labels: vec![label],
+            properties: BTreeMap::new(),
+        });
     if !entry.labels.contains(&label) {
         entry.labels.push(label);
     }
@@ -670,7 +679,10 @@ fn lower_claim(
             Some(other) => other.to_string(),
             None => String::new(),
         };
-        let obs_key = format!("observation:{}", sha256_hex_prefix(value_str.as_bytes(), 12));
+        let obs_key = format!(
+            "observation:{}",
+            sha256_hex_prefix(value_str.as_bytes(), 12)
+        );
         let mut props = BTreeMap::new();
         props.insert(
             "value".to_string(),
@@ -738,7 +750,12 @@ fn lower_claim(
         )
     });
 
-    let edge_id = edge_identity_key(&subject_key, &predicate, &object_key, op.environment.as_deref());
+    let edge_id = edge_identity_key(
+        &subject_key,
+        &predicate,
+        &object_key,
+        op.environment.as_deref(),
+    );
     let mut id_vec = vec![
         serde_json::Value::String(edge_id.subject_key),
         serde_json::Value::String(edge_id.predicate),
@@ -749,9 +766,15 @@ fn lower_claim(
     }
 
     let mut props = BTreeMap::new();
-    props.insert("claim_key".into(), serde_json::Value::String(claim_key.clone()));
+    props.insert(
+        "claim_key".into(),
+        serde_json::Value::String(claim_key.clone()),
+    );
     props.insert("subgraph".into(), serde_json::Value::String(subgraph));
-    props.insert("truth".into(), serde_json::Value::String(truth.as_str().to_string()));
+    props.insert(
+        "truth".into(),
+        serde_json::Value::String(truth.as_str().to_string()),
+    );
     props.insert(
         "evidence_strength".into(),
         serde_json::Value::String(strength.as_str().to_string()),
@@ -762,7 +785,10 @@ fn lower_claim(
     );
     props.insert("fact".into(), serde_json::Value::String(fact));
     if let Some(desc) = &op.description {
-        props.insert("description".into(), serde_json::Value::String(desc.clone()));
+        props.insert(
+            "description".into(),
+            serde_json::Value::String(desc.clone()),
+        );
     }
     props.insert(
         "source_identity_stable".into(),
@@ -780,16 +806,30 @@ fn lower_claim(
         ),
     );
     props.insert("source_ref".into(), serde_json::Value::String(source_ref));
-    props.insert("valid_at".into(), serde_json::Value::String(valid_at.to_iso8601()));
-    props.insert("valid_from".into(), serde_json::Value::String(valid_at.to_iso8601()));
+    props.insert(
+        "valid_at".into(),
+        serde_json::Value::String(valid_at.to_iso8601()),
+    );
+    props.insert(
+        "valid_from".into(),
+        serde_json::Value::String(valid_at.to_iso8601()),
+    );
     props.insert(
         "observed_at".into(),
         serde_json::Value::String(observed_at.to_iso8601()),
     );
     if let Some(until) = op.valid_until {
-        props.insert("valid_until".into(), serde_json::Value::String(until.to_iso8601()));
+        props.insert(
+            "valid_until".into(),
+            serde_json::Value::String(until.to_iso8601()),
+        );
     }
-    if let Some(env) = op.environment.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+    if let Some(env) = op
+        .environment
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
         props.insert(
             "environment".into(),
             serde_json::Value::String(env.to_ascii_lowercase()),
@@ -938,8 +978,10 @@ mod tests {
     fn request_fingerprint_ignores_expected_subgraph_versions() {
         let mut r1 = sample_request(TruthClass::AgentClaim, false);
         let mut r2 = r1.clone();
-        r1.expected_subgraph_versions.insert("code_topology".into(), 1);
-        r2.expected_subgraph_versions.insert("code_topology".into(), 99);
+        r1.expected_subgraph_versions
+            .insert("code_topology".into(), 1);
+        r2.expected_subgraph_versions
+            .insert("code_topology".into(), 99);
         let fp1 = request_fingerprint(&r1);
         let fp2 = request_fingerprint(&r2);
         assert_eq!(fp1, fp2);
@@ -1009,7 +1051,11 @@ mod kani_proofs {
         buf[n] = b':';
         buf[n + 1] = b'x';
         let key_bytes = &buf[..n + 2];
-        assert!(!crate::identity::entity_key_bytes_match_label(key_bytes, label_a));
-        assert!(crate::identity::entity_key_bytes_match_label(key_bytes, label_b));
+        assert!(!crate::identity::entity_key_bytes_match_label(
+            key_bytes, label_a
+        ));
+        assert!(crate::identity::entity_key_bytes_match_label(
+            key_bytes, label_b
+        ));
     }
 }

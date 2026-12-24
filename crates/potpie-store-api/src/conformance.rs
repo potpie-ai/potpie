@@ -9,9 +9,7 @@ use std::collections::BTreeMap;
 
 use potpie_core::claims::UtcMicros;
 use potpie_core::journal::{ResourceGuard, RestoreMode};
-use potpie_core::mutations::{
-    EdgeUpsert, EntityUpsert, MutationBatch,
-};
+use potpie_core::mutations::{EdgeUpsert, EntityUpsert, MutationBatch};
 use potpie_core::ontology::EntityLabel;
 use roaring::RoaringBitmap;
 
@@ -34,7 +32,10 @@ fn sample_batch(service_name: &str, team_name: &str, anchor: UtcMicros) -> Mutat
     );
     edge_props.insert("subgraph".into(), serde_json::json!("code_topology"));
     edge_props.insert("truth".into(), serde_json::json!("authoritative_fact"));
-    edge_props.insert("evidence_strength".into(), serde_json::json!("deterministic"));
+    edge_props.insert(
+        "evidence_strength".into(),
+        serde_json::json!("deterministic"),
+    );
     edge_props.insert("confidence".into(), serde_json::json!(1.0));
     edge_props.insert(
         "fact".into(),
@@ -52,18 +53,12 @@ fn sample_batch(service_name: &str, team_name: &str, anchor: UtcMicros) -> Mutat
             EntityUpsert {
                 entity_key: svc_key.clone(),
                 labels: vec![EntityLabel::Service],
-                properties: BTreeMap::from([(
-                    "name".to_string(),
-                    serde_json::json!(service_name),
-                )]),
+                properties: BTreeMap::from([("name".to_string(), serde_json::json!(service_name))]),
             },
             EntityUpsert {
                 entity_key: team_key.clone(),
                 labels: vec![EntityLabel::Team],
-                properties: BTreeMap::from([(
-                    "name".to_string(),
-                    serde_json::json!(team_name),
-                )]),
+                properties: BTreeMap::from([("name".to_string(), serde_json::json!(team_name))]),
             },
         ],
         edge_upserts: vec![EdgeUpsert {
@@ -307,7 +302,10 @@ pub fn verify_snapshot_and_query_contract<
     );
     dep_props.insert("subgraph".into(), serde_json::json!("infra_topology"));
     dep_props.insert("truth".into(), serde_json::json!("authoritative_fact"));
-    dep_props.insert("evidence_strength".into(), serde_json::json!("deterministic"));
+    dep_props.insert(
+        "evidence_strength".into(),
+        serde_json::json!("deterministic"),
+    );
     dep_props.insert("valid_at".into(), serde_json::json!(t1.to_iso8601()));
     batch.edge_upserts.push(EdgeUpsert {
         edge_type: "DEPENDS_ON".into(),
@@ -427,9 +425,7 @@ pub fn verify_journal_restore_contract<S: GraphMutationDoor + GraphJournal + Gra
         sample_batch("search", "infra", UtcMicros::from_secs(1_700_000_300)),
     );
     let rev_now = store.current_version(&pot).unwrap();
-    store
-        .compare_and_apply(&pot, rev_now, &p3, None)
-        .unwrap();
+    store.compare_and_apply(&pot, rev_now, &p3, None).unwrap();
     assert!(matches!(
         store.apply_restore_preview(&pot, &preview_rb.preview_id),
         Err(StoreError::PreviewStale { .. })
@@ -439,7 +435,9 @@ pub fn verify_journal_restore_contract<S: GraphMutationDoor + GraphJournal + Gra
 /// Verify pre-filtered `RoaringBitmap` vector search contract + `embedder_id` guard.
 pub fn verify_vector_index_contract<V: VectorIndex>(index: &V) {
     let pot = PotId::from("pot-vec");
-    index.check_or_bind_embedder(&pot, "test:embedder:3", 3).unwrap();
+    index
+        .check_or_bind_embedder(&pot, "test:embedder:3", 3)
+        .unwrap();
     assert_eq!(
         index.bound_embedder(&pot).unwrap(),
         Some(("test:embedder:3".to_string(), 3))
@@ -459,7 +457,9 @@ pub fn verify_vector_index_contract<V: VectorIndex>(index: &V) {
     mask.insert(3);
 
     // Even though id=1 is an exact match for [1, 0, 0], the bitmap excludes it.
-    let hits = index.search_filtered(&pot, &[1.0, 0.0, 0.0], &mask, 5).unwrap();
+    let hits = index
+        .search_filtered(&pot, &[1.0, 0.0, 0.0], &mask, 5)
+        .unwrap();
     assert_eq!(hits.len(), 2);
     assert_eq!(hits[0].0, 2);
     assert!((hits[0].1 - 0.8).abs() < 1e-4);
@@ -475,14 +475,18 @@ pub fn verify_vector_index_contract<V: VectorIndex>(index: &V) {
 
     // Removal takes effect immediately.
     index.remove(&pot, 2).unwrap();
-    let after_rm = index.search_filtered(&pot, &[1.0, 0.0, 0.0], &mask, 5).unwrap();
+    let after_rm = index
+        .search_filtered(&pot, &[1.0, 0.0, 0.0], &mask, 5)
+        .unwrap();
     assert_eq!(after_rm.len(), 1);
     assert_eq!(after_rm[0].0, 3);
 
     // Explicit clear allows rebinding to a new embedder.
     index.clear_pot(&pot).unwrap();
     assert_eq!(index.bound_embedder(&pot).unwrap(), None);
-    index.check_or_bind_embedder(&pot, "other:embedder:3", 3).unwrap();
+    index
+        .check_or_bind_embedder(&pot, "other:embedder:3", 3)
+        .unwrap();
 }
 
 /// Verify `InboxStore` lease semantics, status transitions, and terminal immutability.
@@ -568,7 +572,10 @@ pub fn verify_inbox_store_contract<I: crate::InboxStore>(store: &I) {
         .unwrap();
     assert_eq!(item2.status, InboxStatus::Pending);
     assert_eq!(
-        store.list_inbox_items(&pot, Some(InboxStatus::Pending), 10).unwrap().len(),
+        store
+            .list_inbox_items(&pot, Some(InboxStatus::Pending), 10)
+            .unwrap()
+            .len(),
         1
     );
     assert_eq!(store.list_inbox_items(&pot, None, 10).unwrap().len(), 2);
@@ -626,7 +633,10 @@ pub fn verify_resource_store_and_index_contract<
     assert_eq!(summary.chunk_count, 2);
 
     // Get & list.
-    let loaded = store.get_resource(&pot, "rfc-rate-limits").unwrap().unwrap();
+    let loaded = store
+        .get_resource(&pot, "rfc-rate-limits")
+        .unwrap()
+        .unwrap();
     assert_eq!(loaded.chunks.len(), 2);
     assert_eq!(store.list_resources(&pot).unwrap().len(), 1);
     assert!(store.list_resources(&other_pot).unwrap().is_empty());

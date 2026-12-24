@@ -19,8 +19,8 @@ use std::path::PathBuf;
 
 use heed::{RoTxn, RwTxn};
 use potpie_core::claims::{
-    ClaimInterval, ClaimRow, UtcMicros, apply_claim_to_rows, close_claim_at,
-    default_singleton_predicates, validate_incarnation_history,
+    apply_claim_to_rows, close_claim_at, default_singleton_predicates,
+    validate_incarnation_history, ClaimInterval, ClaimRow, UtcMicros,
 };
 use potpie_core::journal::{
     AccessLevel, CommitReceipt, JournalRecord, JournalRecordKind, RecordChange, ResourceGuard,
@@ -28,24 +28,23 @@ use potpie_core::journal::{
 };
 use potpie_core::ontology::{EntityLabel, EvidenceStrength, TruthClass};
 use potpie_core::snapshot::{
-    SNAPSHOT_FORMAT_VERSION, SnapshotClaim, SnapshotEntity, SnapshotV2, normalize_snapshot_v2,
-    validate_snapshot_merge,
+    normalize_snapshot_v2, validate_snapshot_merge, SnapshotClaim, SnapshotEntity, SnapshotV2,
+    SNAPSHOT_FORMAT_VERSION,
 };
 use potpie_store_api::{
     AppliedMutation, ClaimQuery, ClaimQueryFilter, CommitDetail, CommitSummary, EntityKey,
     Fingerprint, GraphAnalytics, GraphCounts, GraphEntity, GraphFreshness, GraphInspection,
-    GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot, InboxItem, InboxStatus,
-    InboxStore, LocalStoreOptions, MutationExecutionLookup, MutationId, MutationReceipt,
-    MutationResult, NewInboxItem, PlanId, PlanRecord, PlanStore, PotId, PreparedMutation,
-    ProvenanceContext, ReserveOutcome, Revision, StoreError, StoredRollbackPreview,
-    WriteDisposition,
+    GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot, InboxItem, InboxStatus, InboxStore,
+    LocalStoreOptions, MutationExecutionLookup, MutationId, MutationReceipt, MutationResult,
+    NewInboxItem, PlanId, PlanRecord, PlanStore, PotId, PreparedMutation, ProvenanceContext,
+    ReserveOutcome, Revision, StoreError, StoredRollbackPreview, WriteDisposition,
 };
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
 use crate::db::{
-    BitmapBucket, PotDb, PotPool, TxnErr, bitmap_insert, bitmap_remove, map_heed_err, read_bitmap,
-    write_bitmap,
+    bitmap_insert, bitmap_remove, map_heed_err, read_bitmap, write_bitmap, BitmapBucket, PotDb,
+    PotPool, TxnErr,
 };
 pub use crate::resources::SqliteResourceStore;
 pub use crate::vector::Sq8VectorIndex;
@@ -121,7 +120,9 @@ fn load_all_claims(db: &PotDb, txn: &RoTxn<'_>) -> Result<BTreeMap<String, Claim
 fn clear_live_graph(db: &PotDb, wtxn: &mut RwTxn<'_>) -> Result<(), TxnErr> {
     db.entities.clear(wtxn).map_err(TxnErr::from_heed)?;
     db.claims.clear(wtxn).map_err(TxnErr::from_heed)?;
-    db.claim_by_record_id.clear(wtxn).map_err(TxnErr::from_heed)?;
+    db.claim_by_record_id
+        .clear(wtxn)
+        .map_err(TxnErr::from_heed)?;
     db.idx_predicate.clear(wtxn).map_err(TxnErr::from_heed)?;
     db.idx_subject.clear(wtxn).map_err(TxnErr::from_heed)?;
     db.idx_object.clear(wtxn).map_err(TxnErr::from_heed)?;
@@ -138,9 +139,11 @@ fn index_claim(
     ordinal: u32,
     row: &ClaimRow,
 ) -> Result<(), TxnErr> {
-    let bytes = serde_json::to_vec(row)
-        .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
-    db.claims.put(wtxn, &ordinal, &bytes).map_err(TxnErr::from_heed)?;
+    let bytes =
+        serde_json::to_vec(row).map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
+    db.claims
+        .put(wtxn, &ordinal, &bytes)
+        .map_err(TxnErr::from_heed)?;
     db.claim_by_record_id
         .put(wtxn, &row.record_id, &ordinal)
         .map_err(TxnErr::from_heed)?;
@@ -178,7 +181,9 @@ fn replace_live_graph(
     for (k, ent) in entities {
         let bytes = serde_json::to_vec(ent)
             .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
-        db.entities.put(wtxn, k, &bytes).map_err(TxnErr::from_heed)?;
+        db.entities
+            .put(wtxn, k, &bytes)
+            .map_err(TxnErr::from_heed)?;
     }
     for row in claims.values() {
         let ord = db.alloc_ordinal(wtxn)?;
@@ -192,7 +197,11 @@ fn entity_to_journal_record(pot_id: &str, entity: &GraphEntity, active: bool) ->
     fields.insert("active".into(), serde_json::Value::Bool(active));
     fields.insert(
         "labels".into(),
-        serde_json::json!(entity.labels.iter().map(|l| l.spec().name).collect::<Vec<_>>()),
+        serde_json::json!(entity
+            .labels
+            .iter()
+            .map(|l| l.spec().name)
+            .collect::<Vec<_>>()),
     );
     fields.insert(
         "properties".into(),
@@ -297,6 +306,7 @@ fn build_diff_patches(
     patches
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_commit_in_txn(
     db: &PotDb,
     wtxn: &mut RwTxn<'_>,
@@ -389,8 +399,8 @@ fn record_commit_in_txn(
         entities: after_entities.clone(),
         claims: after_claims.clone(),
     };
-    let snap_bytes = serde_json::to_vec(&snap)
-        .map_err(|e| TxnErr::Store(StoreError::Journal(e.to_string())))?;
+    let snap_bytes =
+        serde_json::to_vec(&snap).map_err(|e| TxnErr::Store(StoreError::Journal(e.to_string())))?;
     db.commit_snapshots
         .put(wtxn, &commit_id, &snap_bytes)
         .map_err(TxnErr::from_heed)?;
@@ -649,9 +659,7 @@ impl GraphMutationDoor for LmdbStore {
                     let target_match = if !inv.target_claim_record_ids.is_empty() {
                         inv.target_claim_record_ids.contains(&row.record_id)
                     } else if let Some((pred, subj, obj)) = &inv.target_edge {
-                        &row.predicate == pred
-                            && &row.subject_key == subj
-                            && &row.object_key == obj
+                        &row.predicate == pred && &row.subject_key == subj && &row.object_key == obj
                     } else if let Some(ek) = &inv.target_entity_key {
                         &row.subject_key == ek || &row.object_key == ek
                     } else {
@@ -923,13 +931,8 @@ impl ClaimQuery for LmdbStore {
             if !filter.object_keys.is_empty() {
                 let mut union = RoaringBitmap::new();
                 for o in &filter.object_keys {
-                    let bm = db.read_cached_bitmap(
-                        rtxn,
-                        rev,
-                        BitmapBucket::Object,
-                        &db.idx_object,
-                        o,
-                    )?;
+                    let bm =
+                        db.read_cached_bitmap(rtxn, rev, BitmapBucket::Object, &db.idx_object, o)?;
                     union |= &*bm;
                 }
                 candidates &= union;
@@ -1300,11 +1303,8 @@ fn maps_to_snapshot_parts(
                 "record_id".into(),
                 serde_json::Value::String(e.record_id.clone()),
             );
-            let mut labels: Vec<String> = e
-                .labels
-                .iter()
-                .map(|l| l.spec().name.to_string())
-                .collect();
+            let mut labels: Vec<String> =
+                e.labels.iter().map(|l| l.spec().name.to_string()).collect();
             labels.sort();
             SnapshotEntity {
                 key: e.key.0.clone(),
@@ -1376,8 +1376,8 @@ impl GraphSnapshot for LmdbStore {
         snapshot: &SnapshotV2,
         expected_version: Revision,
     ) -> Result<AppliedMutation, StoreError> {
-        let raw = serde_json::to_value(snapshot)
-            .map_err(|e| StoreError::Snapshot(e.to_string()))?;
+        let raw =
+            serde_json::to_value(snapshot).map_err(|e| StoreError::Snapshot(e.to_string()))?;
         let normalized = normalize_snapshot_v2(&raw, pot_id.as_str())
             .map_err(|e| StoreError::Snapshot(e.to_string()))?;
 
@@ -1806,14 +1806,14 @@ impl GraphJournal for LmdbStore {
 impl PlanStore for LmdbStore {
     fn get(&self, pot_id: &PotId, plan_id: &PlanId) -> Result<Option<PlanRecord>, StoreError> {
         let db = self.pool.get_or_open(pot_id)?;
-        db.read_txn(|rtxn| {
-            match db.plans.get(rtxn, plan_id.as_str()).map_err(map_heed_err)? {
+        db.read_txn(
+            |rtxn| match db.plans.get(rtxn, plan_id.as_str()).map_err(map_heed_err)? {
                 Some(bytes) => serde_json::from_slice(bytes)
                     .map(Some)
                     .map_err(|e| StoreError::Internal(format!("corrupt plan: {e}"))),
                 None => Ok(None),
-            }
-        })
+            },
+        )
     }
 
     fn list(&self, pot_id: &PotId) -> Result<Vec<PlanRecord>, StoreError> {
@@ -1968,7 +1968,12 @@ impl InboxStore for LmdbStore {
         db.write_txn(|wtxn| {
             let item_id = match &item.item_id {
                 Some(id) if !id.trim().is_empty() => {
-                    if db.inbox.get(wtxn, id.as_str()).map_err(TxnErr::from_heed)?.is_some() {
+                    if db
+                        .inbox
+                        .get(wtxn, id.as_str())
+                        .map_err(TxnErr::from_heed)?
+                        .is_some()
+                    {
                         return Err(TxnErr::Store(StoreError::Validation(format!(
                             "inbox item {id:?} already exists"
                         ))));
@@ -2012,12 +2017,14 @@ impl InboxStore for LmdbStore {
         item_id: &str,
     ) -> Result<Option<InboxItem>, StoreError> {
         let db = self.pool.get_or_open(pot_id)?;
-        db.read_txn(|rtxn| match db.inbox.get(rtxn, item_id).map_err(map_heed_err)? {
-            Some(bytes) => serde_json::from_slice(bytes)
-                .map(Some)
-                .map_err(|e| StoreError::Internal(format!("corrupt inbox item: {e}"))),
-            None => Ok(None),
-        })
+        db.read_txn(
+            |rtxn| match db.inbox.get(rtxn, item_id).map_err(map_heed_err)? {
+                Some(bytes) => serde_json::from_slice(bytes)
+                    .map(Some)
+                    .map_err(|e| StoreError::Internal(format!("corrupt inbox item: {e}"))),
+                None => Ok(None),
+            },
+        )
     }
 
     fn list_inbox_items(
@@ -2036,7 +2043,7 @@ impl InboxStore for LmdbStore {
                 let (_, bytes) = entry.map_err(map_heed_err)?;
                 let item: InboxItem = serde_json::from_slice(bytes)
                     .map_err(|e| StoreError::Internal(format!("corrupt inbox item: {e}")))?;
-                if status.map_or(true, |st| item.status == st) {
+                if status.is_none_or(|st| item.status == st) {
                     out.push(item);
                 }
             }
@@ -2067,9 +2074,12 @@ impl InboxStore for LmdbStore {
                 .inbox
                 .get(wtxn, item_id)
                 .map_err(TxnErr::from_heed)?
-                .ok_or_else(|| TxnErr::Store(StoreError::NotFound(format!("inbox item {item_id:?}"))))?;
-            let mut item: InboxItem = serde_json::from_slice(bytes)
-                .map_err(|e| TxnErr::Store(StoreError::Internal(format!("corrupt inbox item: {e}"))))?;
+                .ok_or_else(|| {
+                    TxnErr::Store(StoreError::NotFound(format!("inbox item {item_id:?}")))
+                })?;
+            let mut item: InboxItem = serde_json::from_slice(bytes).map_err(|e| {
+                TxnErr::Store(StoreError::Internal(format!("corrupt inbox item: {e}")))
+            })?;
             if item.status.is_terminal() {
                 return Err(TxnErr::Store(StoreError::Validation(format!(
                     "inbox item {item_id:?} is already terminal ({:?})",
@@ -2078,9 +2088,7 @@ impl InboxStore for LmdbStore {
             }
             if item.status == InboxStatus::Claimed {
                 let active_other = item.claimed_by.as_deref() != Some(actor)
-                    && item
-                        .claim_expires_at
-                        .map_or(true, |exp| exp.0 > now.0);
+                    && item.claim_expires_at.is_none_or(|exp| exp.0 > now.0);
                 if active_other {
                     return Err(TxnErr::Store(StoreError::Validation(format!(
                         "inbox item {item_id:?} is actively claimed by {:?}",
@@ -2117,9 +2125,12 @@ impl InboxStore for LmdbStore {
                 .inbox
                 .get(wtxn, item_id)
                 .map_err(TxnErr::from_heed)?
-                .ok_or_else(|| TxnErr::Store(StoreError::NotFound(format!("inbox item {item_id:?}"))))?;
-            let mut item: InboxItem = serde_json::from_slice(bytes)
-                .map_err(|e| TxnErr::Store(StoreError::Internal(format!("corrupt inbox item: {e}"))))?;
+                .ok_or_else(|| {
+                    TxnErr::Store(StoreError::NotFound(format!("inbox item {item_id:?}")))
+                })?;
+            let mut item: InboxItem = serde_json::from_slice(bytes).map_err(|e| {
+                TxnErr::Store(StoreError::Internal(format!("corrupt inbox item: {e}")))
+            })?;
             if item.status.is_terminal() {
                 return Err(TxnErr::Store(StoreError::Validation(format!(
                     "inbox item {item_id:?} is already terminal ({:?})",
@@ -2159,9 +2170,12 @@ impl InboxStore for LmdbStore {
                 .inbox
                 .get(wtxn, item_id)
                 .map_err(TxnErr::from_heed)?
-                .ok_or_else(|| TxnErr::Store(StoreError::NotFound(format!("inbox item {item_id:?}"))))?;
-            let mut item: InboxItem = serde_json::from_slice(bytes)
-                .map_err(|e| TxnErr::Store(StoreError::Internal(format!("corrupt inbox item: {e}"))))?;
+                .ok_or_else(|| {
+                    TxnErr::Store(StoreError::NotFound(format!("inbox item {item_id:?}")))
+                })?;
+            let mut item: InboxItem = serde_json::from_slice(bytes).map_err(|e| {
+                TxnErr::Store(StoreError::Internal(format!("corrupt inbox item: {e}")))
+            })?;
             if item.status.is_terminal() {
                 return Err(TxnErr::Store(StoreError::Validation(format!(
                     "inbox item {item_id:?} is already terminal ({:?})",
@@ -2194,9 +2208,12 @@ impl InboxStore for LmdbStore {
                 .inbox
                 .get(wtxn, item_id)
                 .map_err(TxnErr::from_heed)?
-                .ok_or_else(|| TxnErr::Store(StoreError::NotFound(format!("inbox item {item_id:?}"))))?;
-            let mut item: InboxItem = serde_json::from_slice(bytes)
-                .map_err(|e| TxnErr::Store(StoreError::Internal(format!("corrupt inbox item: {e}"))))?;
+                .ok_or_else(|| {
+                    TxnErr::Store(StoreError::NotFound(format!("inbox item {item_id:?}")))
+                })?;
+            let mut item: InboxItem = serde_json::from_slice(bytes).map_err(|e| {
+                TxnErr::Store(StoreError::Internal(format!("corrupt inbox item: {e}")))
+            })?;
             if item.status.is_terminal() {
                 return Err(TxnErr::Store(StoreError::Validation(format!(
                     "inbox item {item_id:?} is already terminal ({:?})",
@@ -2220,7 +2237,7 @@ impl InboxStore for LmdbStore {
 mod tests {
     use super::*;
     use potpie_core::mutations::{EdgeUpsert, EntityUpsert, MutationBatch};
-    use potpie_store_api::{ResourceIndex, ResourceStore, VectorIndex, conformance};
+    use potpie_store_api::{conformance, ResourceIndex, ResourceStore, VectorIndex};
     use potpie_store_memory::{HashEmbedder, MemoryGraphStore};
     use proptest::prelude::*;
     use tempfile::TempDir;
@@ -2289,10 +2306,14 @@ mod tests {
                 .unwrap();
         }
 
-        let reopened =
-            SqliteResourceStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+        let reopened = SqliteResourceStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
         let hits = reopened
-            .search_resources(&PotId::from("pot-persist"), "SIGNING_KEY_PRIMARY", Some(&embedder), 5)
+            .search_resources(
+                &PotId::from("pot-persist"),
+                "SIGNING_KEY_PRIMARY",
+                Some(&embedder),
+                5,
+            )
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].doc_slug, "runbook-auth");
@@ -2300,7 +2321,12 @@ mod tests {
         // Different embedder is refused with EmbedderMismatch until explicit rebuild.
         let wrong_embedder = HashEmbedder::new(128);
         let err = reopened
-            .search_resources(&PotId::from("pot-persist"), "rotation", Some(&wrong_embedder), 5)
+            .search_resources(
+                &PotId::from("pot-persist"),
+                "rotation",
+                Some(&wrong_embedder),
+                5,
+            )
             .unwrap_err();
         assert!(matches!(err, StoreError::EmbedderMismatch { .. }));
 
@@ -2327,9 +2353,9 @@ mod tests {
             idx.check_or_bind_embedder(&pot, "test:64", dims).unwrap();
             for id in 0..count {
                 let mut v = vec![0.0_f32; dims];
-                for d in 0..dims {
+                for (d, slot) in v.iter_mut().enumerate() {
                     let seed = (id as f32 * 0.37) + (d as f32 * 0.13);
-                    v[d] = seed.sin() + (seed * 1.7).cos() * 0.5;
+                    *slot = seed.sin() + (seed * 1.7).cos() * 0.5;
                 }
                 idx.upsert(&pot, id, &v).unwrap();
             }
@@ -2337,8 +2363,8 @@ mod tests {
 
         // 2. Reopen in mmap mode (`memory_budget_mb: None`).
         let mut query = vec![0.0_f32; dims];
-        for d in 0..dims {
-            query[d] = ((d as f32) * 0.21).cos();
+        for (d, slot) in query.iter_mut().enumerate() {
+            *slot = ((d as f32) * 0.21).cos();
         }
         let mut all_ids = RoaringBitmap::new();
         all_ids.insert_range(0..count);
@@ -2352,7 +2378,9 @@ mod tests {
             mmap_idx.check_or_bind_embedder(&pot, "other:64", dims),
             Err(StoreError::EmbedderMismatch { .. })
         ));
-        let mmap_hits = mmap_idx.search_filtered(&pot, &query, &all_ids, 20).unwrap();
+        let mmap_hits = mmap_idx
+            .search_filtered(&pot, &query, &all_ids, 20)
+            .unwrap();
         assert!(!mmap_idx.last_scan_used_streaming(&pot));
         assert_eq!(mmap_hits.len(), 20);
 
@@ -2470,14 +2498,19 @@ mod tests {
                 entity_upserts: vec![EntityUpsert {
                     entity_key: format!("service:svc-{i}"),
                     labels: vec![EntityLabel::Service],
-                    properties: BTreeMap::from([("valid_at".into(), serde_json::json!(t1.to_iso8601()))]),
+                    properties: BTreeMap::from([(
+                        "valid_at".into(),
+                        serde_json::json!(t1.to_iso8601()),
+                    )]),
                 }],
                 edge_upserts: vec![],
                 invalidations: vec![],
                 claim_resolutions: vec![],
             };
             let prep = PreparedMutation::from_batch(Some(MutationId(format!("m-{i}"))), batch);
-            store.compare_and_apply(&pot, Revision(0), &prep, None).unwrap();
+            store
+                .compare_and_apply(&pot, Revision(0), &prep, None)
+                .unwrap();
             store.sync_pot(&pot).unwrap();
         }
         // Re-read all 5 pots across repeated LRU evictions.
@@ -2501,7 +2534,9 @@ mod tests {
         // Generate 400 deterministic 384-D pseudo-random vectors.
         let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut next_f32 = || -> f32 {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let bits = ((state >> 40) as u32) as f32 / (u32::MAX >> 8) as f32;
             bits * 2.0 - 1.0
         };

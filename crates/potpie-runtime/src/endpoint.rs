@@ -386,7 +386,10 @@ where
 
         // Stage 2: Authenticate from headers alone BEFORE full decode.
         // Only peek `protocol_version` and `request_id` if auth fails so the 401 correlates.
-        let auth_val = headers.get("authorization").map(String::as_str).unwrap_or("");
+        let auth_val = headers
+            .get("authorization")
+            .map(String::as_str)
+            .unwrap_or("");
         if !constant_time_eq(auth_val.as_bytes(), self.expected_auth_header.as_bytes()) {
             let (pv, rid) = peek_envelope_correlation(body);
             let mut resp = encode_response(
@@ -394,7 +397,10 @@ where
                 ProtocolResponse::failure(
                     pv,
                     rid,
-                    ProtocolError::auth("daemon_authentication_failed", "daemon authentication failed"),
+                    ProtocolError::auth(
+                        "daemon_authentication_failed",
+                        "daemon authentication failed",
+                    ),
                 ),
             );
             resp.headers
@@ -673,7 +679,10 @@ where
         }
     }
 
-    pub fn resolve_selector(&self, selector: &ContextSelector) -> Result<PotId, (u16, ProtocolError)> {
+    pub fn resolve_selector(
+        &self,
+        selector: &ContextSelector,
+    ) -> Result<PotId, (u16, ProtocolError)> {
         let pot_ref = match selector.kind.as_str() {
             "active" => None,
             "pot_id" | "pot_name" => Some(selector.value.as_str()),
@@ -848,14 +857,17 @@ mod tests {
         let json = resp.json_value().unwrap();
         assert_eq!(json["request_id"], "req-auth-1");
         assert_eq!(json["outcome"]["ok"], false);
-        assert_eq!(json["outcome"]["error"]["code"], "daemon_authentication_failed");
+        assert_eq!(
+            json["outcome"]["error"]["code"],
+            "daemon_authentication_failed"
+        );
     }
 
     #[tokio::test]
     async fn payload_too_large_returns_413_before_auth() {
         let (_dir, ep, _token) = test_endpoint();
         let ep = ep.with_max_request_bytes(64);
-        let resp = ep.handle(&vec![b'x'; 65], &BTreeMap::new()).await;
+        let resp = ep.handle(&[b'x'; 65], &BTreeMap::new()).await;
         assert_eq!(resp.status, 413);
         let json = resp.json_value().unwrap();
         assert_eq!(json["outcome"]["error"]["code"], REQUEST_TOO_LARGE);
@@ -957,7 +969,12 @@ mod tests {
         }))
         .unwrap();
         let rec = ep.handle(&rec_body, &headers).await;
-        assert_eq!(rec.status, 200, "body: {}", String::from_utf8_lossy(&rec.body));
+        assert_eq!(
+            rec.status,
+            200,
+            "body: {}",
+            String::from_utf8_lossy(&rec.body)
+        );
         let rec_val = rec.json_value().unwrap();
         assert_eq!(rec_val["outcome"]["value"]["disposition"], "applied");
         assert_eq!(rec_val["outcome"]["value"]["revision"], 1);
@@ -982,7 +999,13 @@ mod tests {
         let sr = ep.handle(&search_body, &headers).await;
         assert_eq!(sr.status, 200);
         let sr_val = sr.json_value().unwrap();
-        assert_eq!(sr_val["outcome"]["value"]["results"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            sr_val["outcome"]["value"]["results"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
 
         // 3. Propose + Commit a second claim.
         let prop_body = serde_json::to_vec(&serde_json::json!({
@@ -1035,7 +1058,12 @@ mod tests {
         }))
         .unwrap();
         let prev = ep.handle(&prev_body, &headers).await;
-        assert_eq!(prev.status, 200, "prev: {}", String::from_utf8_lossy(&prev.body));
+        assert_eq!(
+            prev.status,
+            200,
+            "prev: {}",
+            String::from_utf8_lossy(&prev.body)
+        );
         let preview_id = prev.json_value().unwrap()["outcome"]["value"]["preview_id"]
             .as_str()
             .unwrap()
@@ -1051,7 +1079,12 @@ mod tests {
         }))
         .unwrap();
         let applied = ep.handle(&apply_body, &headers).await;
-        assert_eq!(applied.status, 200, "apply: {}", String::from_utf8_lossy(&applied.body));
+        assert_eq!(
+            applied.status,
+            200,
+            "apply: {}",
+            String::from_utf8_lossy(&applied.body)
+        );
 
         let status_after = ep
             .handle(
@@ -1086,7 +1119,10 @@ mod tests {
         let resp = ep.handle(&body, &auth_headers(&token)).await;
         assert_eq!(resp.status, 400);
         let json = resp.json_value().unwrap();
-        assert_eq!(json["outcome"]["error"]["code"], "request_fields_unsupported");
+        assert_eq!(
+            json["outcome"]["error"]["code"],
+            "request_fields_unsupported"
+        );
     }
 
     #[tokio::test]
@@ -1103,8 +1139,7 @@ mod tests {
         let opts = LocalStoreOptions::default();
         let lmdb = Arc::new(LmdbStore::open(home.join("graphs"), opts).unwrap());
         let vectors = Arc::new(Sq8VectorIndex::open(home.join("vectors"), opts).unwrap());
-        let resources =
-            Arc::new(SqliteResourceStore::open(home.join("resources"), opts).unwrap());
+        let resources = Arc::new(SqliteResourceStore::open(home.join("resources"), opts).unwrap());
         let embedder = ConfigurableEmbedder::resolve(EmbedderMode::Local, None, None)
             .unwrap()
             .map(Arc::new);
@@ -1174,7 +1209,12 @@ mod tests {
             let hdrs = &headers;
             async move {
                 let r = ep_ref.handle(&body, hdrs).await;
-                assert_eq!(r.status, 200, "{op_name} failed: {}", String::from_utf8_lossy(&r.body));
+                assert_eq!(
+                    r.status,
+                    200,
+                    "{op_name} failed: {}",
+                    String::from_utf8_lossy(&r.body)
+                );
                 r.json_value().unwrap()["outcome"]["value"].clone()
             }
         };
@@ -1189,10 +1229,20 @@ mod tests {
         let item_id = added["item_id"].as_str().unwrap().to_string();
         assert_eq!(added["status"], "pending");
 
-        let listed = call("inb-2", "inbox_list", serde_json::json!({ "status": "pending" })).await;
+        let listed = call(
+            "inb-2",
+            "inbox_list",
+            serde_json::json!({ "status": "pending" }),
+        )
+        .await;
         assert_eq!(listed["count"], 1);
 
-        let shown = call("inb-3", "inbox_show", serde_json::json!({ "item_id": item_id })).await;
+        let shown = call(
+            "inb-3",
+            "inbox_show",
+            serde_json::json!({ "item_id": item_id }),
+        )
+        .await;
         assert_eq!(shown["summary"], "Gateway timeout bumped to 30s");
 
         let claimed = call(
@@ -1252,7 +1302,12 @@ mod tests {
         .await;
         assert_eq!(imp["chunk_count"], 2);
 
-        let got = call("res-2", "resource_get", serde_json::json!({ "slug": "auth-rfc" })).await;
+        let got = call(
+            "res-2",
+            "resource_get",
+            serde_json::json!({ "slug": "auth-rfc" }),
+        )
+        .await;
         assert_eq!(got["chunks"].as_array().unwrap().len(), 2);
 
         let rlist = call("res-3", "resource_list", serde_json::json!({})).await;
@@ -1280,7 +1335,12 @@ mod tests {
         assert_eq!(search["coverage"], "complete");
         assert_eq!(search["resource_results"][0]["doc_slug"], "auth-rfc");
 
-        let rm = call("res-8", "resource_rm", serde_json::json!({ "slug": "auth-rfc" })).await;
+        let rm = call(
+            "res-8",
+            "resource_rm",
+            serde_json::json!({ "slug": "auth-rfc" }),
+        )
+        .await;
         assert_eq!(rm["removed"], true);
     }
 }

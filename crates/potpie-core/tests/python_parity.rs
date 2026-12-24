@@ -3,12 +3,12 @@
 
 use potpie_core::claims::UtcMicros;
 use potpie_core::identity::{
-    EntityKeyInput, make_claim_key, mint_entity_key, normalize_external_id, pot_dir_name, slugify,
+    make_claim_key, mint_entity_key, normalize_external_id, pot_dir_name, slugify, EntityKeyInput,
 };
 use potpie_core::ontology::{EntityLabel, EvidenceStrength};
 use potpie_core::ranking::{
-    Candidate, CoverageStatus, DEFAULT_HALF_LIFE_SECS, FreshnessPreference, TaskContext,
-    rank_candidates,
+    rank_candidates, Candidate, CoverageStatus, FreshnessPreference, TaskContext,
+    DEFAULT_HALF_LIFE_SECS,
 };
 
 #[test]
@@ -21,7 +21,10 @@ fn identity_and_keys_match_python_golden_outputs() {
         normalize_external_id("  Acme/API_v2.1  ").unwrap(),
         "acme/api_v2.1"
     );
-    assert_eq!(normalize_external_id("hello world!").unwrap(), "hello-world");
+    assert_eq!(
+        normalize_external_id("hello world!").unwrap(),
+        "hello-world"
+    );
 
     assert_eq!(
         mint_entity_key(

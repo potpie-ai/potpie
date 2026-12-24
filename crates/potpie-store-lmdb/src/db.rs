@@ -127,9 +127,15 @@ impl PotDb {
             .map_err(|e| StoreError::Internal(format!("open lmdb {}: {e}", dir.display())))?;
 
         let mut wtxn = env.write_txn().map_err(map_heed_err)?;
-        let meta = env.create_database(&mut wtxn, Some("meta")).map_err(map_heed_err)?;
-        let entities = env.create_database(&mut wtxn, Some("entities")).map_err(map_heed_err)?;
-        let claims = env.create_database(&mut wtxn, Some("claims")).map_err(map_heed_err)?;
+        let meta = env
+            .create_database(&mut wtxn, Some("meta"))
+            .map_err(map_heed_err)?;
+        let entities = env
+            .create_database(&mut wtxn, Some("entities"))
+            .map_err(map_heed_err)?;
+        let claims = env
+            .create_database(&mut wtxn, Some("claims"))
+            .map_err(map_heed_err)?;
         let claim_by_record_id = env
             .create_database(&mut wtxn, Some("claim_by_record_id"))
             .map_err(map_heed_err)?;
@@ -151,13 +157,21 @@ impl PotDb {
         let idx_minority = env
             .create_database(&mut wtxn, Some("idx_minority"))
             .map_err(map_heed_err)?;
-        let receipts = env.create_database(&mut wtxn, Some("receipts")).map_err(map_heed_err)?;
-        let commits = env.create_database(&mut wtxn, Some("commits")).map_err(map_heed_err)?;
+        let receipts = env
+            .create_database(&mut wtxn, Some("receipts"))
+            .map_err(map_heed_err)?;
+        let commits = env
+            .create_database(&mut wtxn, Some("commits"))
+            .map_err(map_heed_err)?;
         let commit_snapshots = env
             .create_database(&mut wtxn, Some("commit_snapshots"))
             .map_err(map_heed_err)?;
-        let previews = env.create_database(&mut wtxn, Some("previews")).map_err(map_heed_err)?;
-        let plans = env.create_database(&mut wtxn, Some("plans")).map_err(map_heed_err)?;
+        let previews = env
+            .create_database(&mut wtxn, Some("previews"))
+            .map_err(map_heed_err)?;
+        let plans = env
+            .create_database(&mut wtxn, Some("plans"))
+            .map_err(map_heed_err)?;
         let plan_reservations = env
             .create_database(&mut wtxn, Some("plan_reservations"))
             .map_err(map_heed_err)?;

@@ -13,8 +13,8 @@
 //!   resolves only once `in_flight == 0`.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
@@ -205,7 +205,11 @@ impl OperationCoordinator {
 
     async fn lock_for(&self, key: ConflictKey) -> Arc<RwLock<()>> {
         let mut guard = self.locks.lock().await;
-        Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(RwLock::new(()))))
+        Arc::clone(
+            guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(RwLock::new(()))),
+        )
     }
 }
 
@@ -220,8 +224,14 @@ mod tests {
         let key = ConflictKey::Context("pot-1".into());
 
         // Two reads acquire simultaneously without blocking.
-        let p1 = coord.acquire(&[(key.clone(), LockMode::Read)]).await.unwrap();
-        let p2 = coord.acquire(&[(key.clone(), LockMode::Read)]).await.unwrap();
+        let p1 = coord
+            .acquire(&[(key.clone(), LockMode::Read)])
+            .await
+            .unwrap();
+        let p2 = coord
+            .acquire(&[(key.clone(), LockMode::Read)])
+            .await
+            .unwrap();
         assert_eq!(coord.in_flight_count(), 2);
 
         // Writer blocks until both reads drop.
@@ -246,7 +256,10 @@ mod tests {
         let coord = Arc::new(OperationCoordinator::new(LifecycleState::Ready));
         let key = ConflictKey::Context("pot-1".into());
 
-        let permit = coord.acquire(&[(key.clone(), LockMode::Read)]).await.unwrap();
+        let permit = coord
+            .acquire(&[(key.clone(), LockMode::Read)])
+            .await
+            .unwrap();
         let coord_d = Arc::clone(&coord);
         let drain_task = tokio::spawn(async move {
             coord_d.drain_and_stop().await;
@@ -287,7 +300,10 @@ mod tests {
         let t2 = tokio::spawn(async move {
             for _ in 0..20 {
                 let _p = c2
-                    .acquire(&[(k_res.clone(), LockMode::Write), (k_ctx.clone(), LockMode::Write)])
+                    .acquire(&[
+                        (k_res.clone(), LockMode::Write),
+                        (k_ctx.clone(), LockMode::Write),
+                    ])
                     .await
                     .unwrap();
             }

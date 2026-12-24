@@ -1109,11 +1109,17 @@ const _: () = {
     let mut e_i = 0;
     while e_i < EdgeType::ALL.len() {
         let spec_i = EdgeType::ALL[e_i].spec();
-        assert!(!spec_i.allowed_pairs.is_empty(), "ONT-2: empty allowed_pairs");
+        assert!(
+            !spec_i.allowed_pairs.is_empty(),
+            "ONT-2: empty allowed_pairs"
+        );
         let mut e_j = e_i + 1;
         while e_j < EdgeType::ALL.len() {
             assert!(
-                !bytes_eq(spec_i.name.as_bytes(), EdgeType::ALL[e_j].spec().name.as_bytes()),
+                !bytes_eq(
+                    spec_i.name.as_bytes(),
+                    EdgeType::ALL[e_j].spec().name.as_bytes()
+                ),
                 "ONT-2: duplicate edge name"
             );
             e_j += 1;
@@ -1138,7 +1144,10 @@ const _: () = {
                 }
                 p_idx += 1;
             }
-            assert!(matched, "ONT-3: record anchor not allowed as predicate subject");
+            assert!(
+                matched,
+                "ONT-3: record anchor not allowed as predicate subject"
+            );
         }
         r_i += 1;
     }

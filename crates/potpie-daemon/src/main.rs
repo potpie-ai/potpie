@@ -11,7 +11,11 @@ use potpie_runtime::config::default_home;
 use potpie_store_api::DurabilityMode;
 
 #[derive(Debug, Parser)]
-#[command(name = "potpie-daemon", version, about = "Native Rust Potpie local daemon")]
+#[command(
+    name = "potpie-daemon",
+    version,
+    about = "Native Rust Potpie local daemon"
+)]
 struct Args {
     /// Context engine home directory (defaults to $CONTEXT_ENGINE_HOME or ~/.potpie).
     #[arg(long)]

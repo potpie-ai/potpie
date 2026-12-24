@@ -250,19 +250,10 @@ enum PotCmd {
 #[derive(Debug, Subcommand)]
 enum ConfigCmd {
     List,
-    Get {
-        key: String,
-    },
-    Set {
-        key: String,
-        value: String,
-    },
-    Unset {
-        key: String,
-    },
-    Explain {
-        key: String,
-    },
+    Get { key: String },
+    Set { key: String, value: String },
+    Unset { key: String },
+    Explain { key: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -383,7 +374,11 @@ async fn run(cli: Cli, home: &Path) -> Result<serde_json::Value, ClientError> {
             let client = DaemonClient::connect(home, true).await?;
             let daemon = client.daemon_status().await?;
             let dp = client
-                .call(EngineOperation::DataPlaneStatus, pot_ref, serde_json::json!({}))
+                .call(
+                    EngineOperation::DataPlaneStatus,
+                    pot_ref,
+                    serde_json::json!({}),
+                )
                 .await?;
             Ok(serde_json::json!({
                 "daemon": daemon,
@@ -475,9 +470,9 @@ async fn run(cli: Cli, home: &Path) -> Result<serde_json::Value, ClientError> {
         Commands::Ui { no_open: _ } => {
             let client = DaemonClient::connect(home, true).await?;
             let status = client.daemon_status().await?;
-            let ui_url = status["ui_url"]
-                .as_str()
-                .ok_or_else(|| ClientError::unavailable("ui_unavailable", "daemon has no ui_url", None))?;
+            let ui_url = status["ui_url"].as_str().ok_or_else(|| {
+                ClientError::unavailable("ui_unavailable", "daemon has no ui_url", None)
+            })?;
             let (code, expires_in) = client.mint_ui_handoff(ui_url).await?;
             Ok(serde_json::json!({
                 "ui_url": ui_url,
@@ -525,7 +520,11 @@ async fn run_pot(
             }
             let client = DaemonClient::connect(home, true).await?;
             client
-                .call(EngineOperation::ResetContext, pot_ref, serde_json::json!({}))
+                .call(
+                    EngineOperation::ResetContext,
+                    pot_ref,
+                    serde_json::json!({}),
+                )
                 .await
         }
     }
@@ -538,7 +537,12 @@ fn run_config(
 ) -> Result<serde_json::Value, ClientError> {
     let store = ConfigStore::new(home);
     let pot_id = if let Some(r) = pot_ref {
-        Some(LocalPotCatalog::new(home).resolve_live_pot(Some(r)).map_err(local_err)?.pot_id)
+        Some(
+            LocalPotCatalog::new(home)
+                .resolve_live_pot(Some(r))
+                .map_err(local_err)?
+                .pot_id,
+        )
     } else {
         None
     };
@@ -617,12 +621,20 @@ async fn run_graph(
         }
         GraphCmd::Status => {
             client
-                .call(EngineOperation::DataPlaneStatus, pot_ref, serde_json::json!({}))
+                .call(
+                    EngineOperation::DataPlaneStatus,
+                    pot_ref,
+                    serde_json::json!({}),
+                )
                 .await
         }
         GraphCmd::Describe { key } => {
             client
-                .call(EngineOperation::Describe, pot_ref, serde_json::json!({ "key": key }))
+                .call(
+                    EngineOperation::Describe,
+                    pot_ref,
+                    serde_json::json!({ "key": key }),
+                )
                 .await
         }
         GraphCmd::Read {
@@ -690,21 +702,35 @@ async fn run_graph(
                 None,
                 idempotency_key,
             )?;
-            client.call(EngineOperation::Propose, pot_ref, payload).await
+            client
+                .call(EngineOperation::Propose, pot_ref, payload)
+                .await
         }
         GraphCmd::Commit { plan_id } => {
             client
-                .call(EngineOperation::Commit, pot_ref, serde_json::json!({ "plan_id": plan_id }))
+                .call(
+                    EngineOperation::Commit,
+                    pot_ref,
+                    serde_json::json!({ "plan_id": plan_id }),
+                )
                 .await
         }
         GraphCmd::History { limit } => {
             client
-                .call(EngineOperation::History, pot_ref, serde_json::json!({ "limit": limit }))
+                .call(
+                    EngineOperation::History,
+                    pot_ref,
+                    serde_json::json!({ "limit": limit }),
+                )
                 .await
         }
         GraphCmd::Export { output } => {
             let snap = client
-                .call(EngineOperation::ExportSnapshot, pot_ref, serde_json::json!({}))
+                .call(
+                    EngineOperation::ExportSnapshot,
+                    pot_ref,
+                    serde_json::json!({}),
+                )
                 .await?;
             if let Some(path) = output {
                 let bytes = serde_json::to_vec_pretty(&snap)
@@ -731,12 +757,20 @@ async fn run_graph(
         }
         GraphCmd::JournalStatus => {
             client
-                .call(EngineOperation::JournalStatus, pot_ref, serde_json::json!({}))
+                .call(
+                    EngineOperation::JournalStatus,
+                    pot_ref,
+                    serde_json::json!({}),
+                )
                 .await
         }
         GraphCmd::Commits { limit } => {
             client
-                .call(EngineOperation::Commits, pot_ref, serde_json::json!({ "limit": limit }))
+                .call(
+                    EngineOperation::Commits,
+                    pot_ref,
+                    serde_json::json!({ "limit": limit }),
+                )
                 .await
         }
         GraphCmd::CommitShow { commit_id } => {
@@ -783,7 +817,11 @@ async fn run_graph(
                 ));
             }
             client
-                .call(EngineOperation::DisableRollback, pot_ref, serde_json::json!({}))
+                .call(
+                    EngineOperation::DisableRollback,
+                    pot_ref,
+                    serde_json::json!({}),
+                )
                 .await
         }
         GraphCmd::Quality => {
@@ -955,7 +993,11 @@ async fn run_resource(
         }
         ResourceCmd::List => {
             client
-                .call(EngineOperation::ResourceList, pot_ref, serde_json::json!({}))
+                .call(
+                    EngineOperation::ResourceList,
+                    pot_ref,
+                    serde_json::json!({}),
+                )
                 .await
         }
         ResourceCmd::Rm { slug } => {
@@ -1011,9 +1053,9 @@ async fn run_resource(
 fn read_text_or_stdin(path: &str) -> Result<String, ClientError> {
     if path == "-" {
         let mut buf = String::new();
-        std::io::stdin()
-            .read_to_string(&mut buf)
-            .map_err(|e| ClientError::validation("io_error", format!("failed reading stdin: {e}")))?;
+        std::io::stdin().read_to_string(&mut buf).map_err(|e| {
+            ClientError::validation("io_error", format!("failed reading stdin: {e}"))
+        })?;
         Ok(buf)
     } else {
         std::fs::read_to_string(path).map_err(|e| {
@@ -1142,12 +1184,8 @@ fn local_err(e: LocalStateError) -> ClientError {
             e.to_string(),
             Some("run 'potpie daemon start'".to_string()),
         ),
-        LocalStateError::PotArchived(_) => {
-            ClientError::validation("pot_archived", e.to_string())
-        }
-        LocalStateError::PotNotFound(_) => {
-            ClientError::validation("pot_not_found", e.to_string())
-        }
+        LocalStateError::PotArchived(_) => ClientError::validation("pot_archived", e.to_string()),
+        LocalStateError::PotNotFound(_) => ClientError::validation("pot_not_found", e.to_string()),
         LocalStateError::NoActivePot => ClientError::validation("no_active_pot", e.to_string()),
         other => ClientError::validation("validation_error", other.to_string()),
     }

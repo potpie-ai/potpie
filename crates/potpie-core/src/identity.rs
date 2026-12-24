@@ -93,7 +93,11 @@ pub(crate) fn slugify_into_buf(input: &[u8], out: &mut [u8]) -> Option<usize> {
         len -= 1;
     }
 
-    if len == 0 { None } else { Some(len) }
+    if len == 0 {
+        None
+    } else {
+        Some(len)
+    }
 }
 
 /// Byte-level `is_valid_slug_body`.
@@ -188,7 +192,11 @@ pub(crate) fn normalize_external_id_into_buf(input: &[u8], out: &mut [u8]) -> Op
     let mut all_safe = true;
     let mut len = 0usize;
     for &b in trimmed {
-        let lower = if b == b' ' { b'-' } else { b.to_ascii_lowercase() };
+        let lower = if b == b' ' {
+            b'-'
+        } else {
+            b.to_ascii_lowercase()
+        };
         if !(is_lower_alnum(lower) || matches!(lower, b'.' | b'_' | b'/' | b'-')) {
             all_safe = false;
             break;
@@ -503,8 +511,12 @@ mod tests {
         assert!(slugify("!!!").is_err());
 
         assert_eq!(
-            mint_entity_key(EntityLabel::Service, EntityKeyInput::Name("Auth Service"), &[])
-                .unwrap(),
+            mint_entity_key(
+                EntityLabel::Service,
+                EntityKeyInput::Name("Auth Service"),
+                &[]
+            )
+            .unwrap(),
             "service:auth-service"
         );
         assert_eq!(
@@ -520,7 +532,9 @@ mod tests {
         let dir = pot_dir_name("conformance:pot-a");
         assert!(dir.starts_with("conformance-pot-a-"));
         assert_eq!(dir.len(), "conformance-pot-a-".len() + 16);
-        assert!(dir.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
+        assert!(dir
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
 
         let ck_prod = make_claim_key(
             "pot-1",
@@ -541,7 +555,9 @@ mod tests {
             Some("staging"),
         );
         assert_ne!(ck_prod, ck_staging);
-        assert!(ck_prod.starts_with("claim:pot-1:infra_topology:service:api:DEPLOYED_TO:environment:prod@prod:"));
+        assert!(ck_prod.starts_with(
+            "claim:pot-1:infra_topology:service:api:DEPLOYED_TO:environment:prod@prod:"
+        ));
     }
 
     proptest! {

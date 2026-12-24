@@ -163,7 +163,8 @@ pub const SETTINGS: [SettingSpec; 18] = [
     },
     SettingSpec {
         key: "storage.memory_budget_mb",
-        description: "Optional RAM cap in MiB for vector scans (streams 4 MiB chunks via pread above this).",
+        description:
+            "Optional RAM cap in MiB for vector scans (streams 4 MiB chunks via pread above this).",
         default_value: None,
         env_var: Some("CONTEXT_ENGINE_MEMORY_BUDGET_MB"),
         choices: &[],
@@ -319,16 +320,17 @@ impl ConfigStore {
             source: e,
         })?;
         // Support both flat legacy `{ "backend": "lmdb" }` and layered `{ "global": ..., "pots": ... }`.
-        let val: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
-            LocalStateError::CorruptJson {
+        let val: serde_json::Value =
+            serde_json::from_slice(&raw).map_err(|e| LocalStateError::CorruptJson {
                 path: p.clone(),
                 message: e.to_string(),
-            }
-        })?;
-        let obj = val.as_object().ok_or_else(|| LocalStateError::CorruptJson {
-            path: p.clone(),
-            message: "config.json must be a JSON object".into(),
-        })?;
+            })?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| LocalStateError::CorruptJson {
+                path: p.clone(),
+                message: "config.json must be a JSON object".into(),
+            })?;
         if obj.contains_key("global") || obj.contains_key("pots") {
             serde_json::from_value(val).map_err(|e| LocalStateError::CorruptJson {
                 path: p,
@@ -385,10 +387,7 @@ impl ConfigStore {
     pub fn unset(&self, key: &str, pot_id: Option<&str>) -> Result<bool, LocalStateError> {
         let mut cfg = self.load()?;
         let removed = if let Some(pid) = pot_id {
-            cfg.pots
-                .get_mut(pid)
-                .and_then(|m| m.remove(key))
-                .is_some()
+            cfg.pots.get_mut(pid).and_then(|m| m.remove(key)).is_some()
         } else {
             cfg.global.remove(key).is_some()
         };
@@ -452,7 +451,10 @@ impl ConfigStore {
         })
     }
 
-    pub fn list_resolved(&self, pot_id: Option<&str>) -> Result<Vec<ResolvedSetting>, LocalStateError> {
+    pub fn list_resolved(
+        &self,
+        pot_id: Option<&str>,
+    ) -> Result<Vec<ResolvedSetting>, LocalStateError> {
         let mut out = Vec::with_capacity(SETTINGS.len());
         for spec in SETTINGS {
             out.push(self.resolve(spec.key, pot_id, None)?);
@@ -559,7 +561,11 @@ impl LocalPotCatalog {
     }
 
     /// Create or idempotently reuse a live pot by name (never reuses an archived pot).
-    pub fn create(&self, name: &str, set_active: bool) -> Result<(PotSummary, bool), LocalStateError> {
+    pub fn create(
+        &self,
+        name: &str,
+        set_active: bool,
+    ) -> Result<(PotSummary, bool), LocalStateError> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(LocalStateError::InvalidSetting {
@@ -657,7 +663,10 @@ impl LocalPotCatalog {
         let rec = match pot_ref.map(str::trim).filter(|s| !s.is_empty()) {
             Some(r) => find_pot_in_state(&state, r)?.clone(),
             None => {
-                let active = state.active.as_deref().ok_or(LocalStateError::NoActivePot)?;
+                let active = state
+                    .active
+                    .as_deref()
+                    .ok_or(LocalStateError::NoActivePot)?;
                 state
                     .pots
                     .get(active)
@@ -672,14 +681,25 @@ impl LocalPotCatalog {
     }
 }
 
-fn find_pot_in_state<'a>(state: &'a PotsFile, pot_ref: &str) -> Result<&'a PotRecord, LocalStateError> {
+fn find_pot_in_state<'a>(
+    state: &'a PotsFile,
+    pot_ref: &str,
+) -> Result<&'a PotRecord, LocalStateError> {
     if let Some(exact) = state.pots.get(pot_ref) {
         return Ok(exact);
     }
-    if let Some(live) = state.pots.values().find(|r| r.name == pot_ref && !r.archived) {
+    if let Some(live) = state
+        .pots
+        .values()
+        .find(|r| r.name == pot_ref && !r.archived)
+    {
         return Ok(live);
     }
-    if let Some(arch) = state.pots.values().find(|r| r.name == pot_ref && r.archived) {
+    if let Some(arch) = state
+        .pots
+        .values()
+        .find(|r| r.name == pot_ref && r.archived)
+    {
         return Ok(arch);
     }
     Err(LocalStateError::PotNotFound(pot_ref.to_string()))

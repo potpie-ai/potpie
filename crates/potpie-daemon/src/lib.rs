@@ -45,12 +45,8 @@ use tower::Service;
 
 use crate::ui::{build_ui_router, UiAuth, UiState};
 
-pub type DefaultEndpoint = OperationEndpoint<
-    LmdbStore,
-    LmdbStore,
-    Sq8VectorIndex,
-    ConfigurableEmbedder,
->;
+pub type DefaultEndpoint =
+    OperationEndpoint<LmdbStore, LmdbStore, Sq8VectorIndex, ConfigurableEmbedder>;
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -227,10 +223,10 @@ impl RunningDaemon {
                 if sock_path.exists() {
                     let _ = std::fs::remove_file(&sock_path);
                 }
-                let uds_listener = tokio::net::UnixListener::bind(&sock_path).map_err(|e| {
-                    format!("failed to bind UDS at {}: {e}", sock_path.display())
-                })?;
-                let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+                let uds_listener = tokio::net::UnixListener::bind(&sock_path)
+                    .map_err(|e| format!("failed to bind UDS at {}: {e}", sock_path.display()))?;
+                let _ =
+                    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
                 let task = tokio::spawn(serve_uds(uds_listener, ops_router, ops_stop_rx));
                 (
                     DiscoveryTransport {
@@ -417,7 +413,13 @@ mod tests {
         let resp = sender.send_request(req).await.unwrap();
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
         (status, headers, bytes)
     }
 
@@ -549,15 +551,8 @@ mod tests {
         let handoff: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let code = handoff["code"].as_str().unwrap();
 
-        let (st, hdrs, _) = http_tcp(
-            ui_addr,
-            "GET",
-            &format!("/ui?k={code}"),
-            &host,
-            &[],
-            vec![],
-        )
-        .await;
+        let (st, hdrs, _) =
+            http_tcp(ui_addr, "GET", &format!("/ui?k={code}"), &host, &[], vec![]).await;
         assert_eq!(st, 303);
         let set_cookie = hdrs
             .get("set-cookie")
@@ -570,15 +565,8 @@ mod tests {
         let cookie_pair = set_cookie.split(';').next().unwrap();
 
         // Second redemption of same single-use code fails with 401.
-        let (st, _, _) = http_tcp(
-            ui_addr,
-            "GET",
-            &format!("/ui?k={code}"),
-            &host,
-            &[],
-            vec![],
-        )
-        .await;
+        let (st, _, _) =
+            http_tcp(ui_addr, "GET", &format!("/ui?k={code}"), &host, &[], vec![]).await;
         assert_eq!(st, 401);
 
         // Session cookie accesses /ui/api/graph and sees the recorded edge.

@@ -115,7 +115,9 @@ impl UtcMicros {
         let days = days_from_civil(year, month as i64, day as i64);
         let secs = days
             .checked_mul(86_400)
-            .and_then(|d| d.checked_add((hour as i64) * 3600 + (minute as i64) * 60 + (second as i64)))
+            .and_then(|d| {
+                d.checked_add((hour as i64) * 3600 + (minute as i64) * 60 + (second as i64))
+            })
             .and_then(|s| s.checked_sub(offset_secs))
             .ok_or("timestamp overflow")?;
         let total_micros = secs
@@ -683,14 +685,7 @@ mod tests {
             Err(ClaimLifecycleError::DuplicatePredecessor(_))
         ));
         assert!(matches!(
-            ClaimWriteResolution::new(
-                "r2".into(),
-                false,
-                UtcMicros(200),
-                interval,
-                vec![],
-                false
-            ),
+            ClaimWriteResolution::new("r2".into(), false, UtcMicros(200), interval, vec![], false),
             Err(ClaimLifecycleError::NewIncarnationStartMismatch)
         ));
     }

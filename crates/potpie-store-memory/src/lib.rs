@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::RwLock;
 
 use potpie_core::claims::{
-    ClaimInterval, ClaimRow, UtcMicros, apply_claim_to_rows, close_claim_at,
-    default_singleton_predicates, validate_incarnation_history,
+    apply_claim_to_rows, close_claim_at, default_singleton_predicates,
+    validate_incarnation_history, ClaimInterval, ClaimRow, UtcMicros,
 };
 use potpie_core::journal::{
     AccessLevel, CommitReceipt, JournalLimits, JournalRecord, JournalRecordKind, JournalState,
@@ -20,8 +20,8 @@ use potpie_core::journal::{
 };
 use potpie_core::ontology::{EntityLabel, EvidenceStrength, TruthClass};
 use potpie_core::snapshot::{
-    SNAPSHOT_FORMAT_VERSION, SnapshotClaim, SnapshotEntity, SnapshotV2, normalize_snapshot_v2,
-    validate_snapshot_merge,
+    normalize_snapshot_v2, validate_snapshot_merge, SnapshotClaim, SnapshotEntity, SnapshotV2,
+    SNAPSHOT_FORMAT_VERSION,
 };
 use potpie_store_api::{
     AppliedMutation, ClaimQuery, ClaimQueryFilter, CommitDetail, CommitSummary, Embedder,
@@ -34,6 +34,8 @@ use potpie_store_api::{
 use roaring::RoaringBitmap;
 use sha2::{Digest, Sha256};
 
+type GraphState = (BTreeMap<String, GraphEntity>, BTreeMap<String, ClaimRow>);
+
 #[derive(Debug, Clone)]
 struct PotState {
     revision: Revision,
@@ -43,7 +45,7 @@ struct PotState {
     journal: JournalState,
     commits: Vec<CommitReceipt>,
     /// Per-commit snapshot of `(entities, claims)` enabling exact reference-oracle revert/rollback.
-    commit_snapshots: BTreeMap<String, (BTreeMap<String, GraphEntity>, BTreeMap<String, ClaimRow>)>,
+    commit_snapshots: BTreeMap<String, GraphState>,
     previews: BTreeMap<String, StoredRollbackPreview>,
     next_id: u64,
 }
@@ -122,7 +124,11 @@ fn entity_to_journal_record(pot_id: &str, entity: &GraphEntity, active: bool) ->
     fields.insert("active".into(), serde_json::Value::Bool(active));
     fields.insert(
         "labels".into(),
-        serde_json::json!(entity.labels.iter().map(|l| l.spec().name).collect::<Vec<_>>()),
+        serde_json::json!(entity
+            .labels
+            .iter()
+            .map(|l| l.spec().name)
+            .collect::<Vec<_>>()),
     );
     fields.insert(
         "properties".into(),
@@ -419,9 +425,10 @@ fn record_commit(
     state.journal.sequence = seq;
     state.journal.head = Some(commit_id.clone());
     state.commits.push(receipt);
-    state
-        .commit_snapshots
-        .insert(commit_id.clone(), (state.entities.clone(), state.claims.clone()));
+    state.commit_snapshots.insert(
+        commit_id.clone(),
+        (state.entities.clone(), state.claims.clone()),
+    );
     commit_id
 }
 
@@ -552,9 +559,7 @@ impl GraphMutationDoor for MemoryGraphStore {
                     let target_match = if !inv.target_claim_record_ids.is_empty() {
                         inv.target_claim_record_ids.contains(&row.record_id)
                     } else if let Some((pred, subj, obj)) = &inv.target_edge {
-                        &row.predicate == pred
-                            && &row.subject_key == subj
-                            && &row.object_key == obj
+                        &row.predicate == pred && &row.subject_key == subj && &row.object_key == obj
                     } else if let Some(ek) = &inv.target_entity_key {
                         &row.subject_key == ek || &row.object_key == ek
                     } else {
@@ -1051,11 +1056,8 @@ fn state_to_snapshot_parts(state: &PotState) -> (Vec<SnapshotEntity>, Vec<Snapsh
                 "record_id".into(),
                 serde_json::Value::String(e.record_id.clone()),
             );
-            let mut labels: Vec<String> = e
-                .labels
-                .iter()
-                .map(|l| l.spec().name.to_string())
-                .collect();
+            let mut labels: Vec<String> =
+                e.labels.iter().map(|l| l.spec().name.to_string()).collect();
             labels.sort();
             SnapshotEntity {
                 key: e.key.0.clone(),
@@ -1133,8 +1135,8 @@ impl GraphSnapshot for MemoryGraphStore {
         snapshot: &SnapshotV2,
         expected_version: Revision,
     ) -> Result<AppliedMutation, StoreError> {
-        let raw = serde_json::to_value(snapshot)
-            .map_err(|e| StoreError::Snapshot(e.to_string()))?;
+        let raw =
+            serde_json::to_value(snapshot).map_err(|e| StoreError::Snapshot(e.to_string()))?;
         let normalized = normalize_snapshot_v2(&raw, pot_id.as_str())
             .map_err(|e| StoreError::Snapshot(e.to_string()))?;
 
@@ -1426,13 +1428,11 @@ impl GraphJournal for MemoryGraphStore {
                 RestoreMode::Revert => state.commits[target_idx].parent_commit_id.clone(),
             };
             let (target_entities, target_claims) = match restore_state_id {
-                Some(id) => state
-                    .commit_snapshots
-                    .get(&id)
-                    .cloned()
-                    .ok_or_else(|| StoreError::PreviewStale {
+                Some(id) => state.commit_snapshots.get(&id).cloned().ok_or_else(|| {
+                    StoreError::PreviewStale {
                         preview_id: preview_id.to_string(),
-                    })?,
+                    }
+                })?,
                 None => (BTreeMap::new(), BTreeMap::new()),
             };
 
@@ -1783,7 +1783,11 @@ impl Embedder for HashEmbedder {
             let digest = Sha256::digest(lower.as_bytes());
             let bucket = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) as usize
                 % self.dims;
-            let sign = if (digest[4] & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
+            let sign = if (digest[4] & 1) == 0 {
+                1.0_f32
+            } else {
+                -1.0_f32
+            };
             vec[bucket] += sign;
         }
         let norm: f32 = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -1820,7 +1824,9 @@ impl potpie_store_api::InboxStore for MemoryInboxStore {
     ) -> Result<potpie_store_api::InboxItem, StoreError> {
         use potpie_store_api::{InboxItem, InboxStatus};
         if item.summary.trim().is_empty() {
-            return Err(StoreError::Validation("inbox summary must not be empty".into()));
+            return Err(StoreError::Validation(
+                "inbox summary must not be empty".into(),
+            ));
         }
         let n = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let item_id = item
@@ -1879,10 +1885,16 @@ impl potpie_store_api::InboxStore for MemoryInboxStore {
             .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
         let mut out: Vec<_> = guard
             .iter()
-            .filter(|((p, _), item)| p == pot_id.as_str() && status.is_none_or(|s| item.status == s))
+            .filter(|((p, _), item)| {
+                p == pot_id.as_str() && status.is_none_or(|s| item.status == s)
+            })
             .map(|(_, item)| item.clone())
             .collect();
-        out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| a.item_id.cmp(&b.item_id)));
+        out.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.item_id.cmp(&b.item_id))
+        });
         out.truncate(limit);
         Ok(out)
     }
@@ -1910,9 +1922,7 @@ impl potpie_store_api::InboxStore for MemoryInboxStore {
             )));
         }
         if rec.status == InboxStatus::Claimed {
-            let active = rec
-                .claim_expires_at
-                .is_some_and(|exp| exp > now)
+            let active = rec.claim_expires_at.is_some_and(|exp| exp > now)
                 && rec.claimed_by.as_deref() != Some(actor);
             if active {
                 return Err(StoreError::Lifecycle(format!(
@@ -1925,7 +1935,8 @@ impl potpie_store_api::InboxStore for MemoryInboxStore {
         rec.claimed_by = Some(actor.to_string());
         rec.claimed_at = Some(now);
         rec.claim_expires_at = Some(UtcMicros(
-            now.0.saturating_add(lease_secs.max(1).saturating_mul(UtcMicros::MICROS_PER_SEC)),
+            now.0
+                .saturating_add(lease_secs.max(1).saturating_mul(UtcMicros::MICROS_PER_SEC)),
         ));
         Ok(rec.clone())
     }
@@ -2022,11 +2033,16 @@ impl potpie_store_api::InboxStore for MemoryInboxStore {
 // MemoryResourceStore (Hybrid lexical + dense reference oracle)
 // ---------------------------------------------------------------------------
 
+/// One embedded chunk window: `(pot_id, slug, chunk_id, window_idx)`.
+type WindowKey = (String, String, String, usize);
+
+/// Fused score with the lexical and semantic ranks that produced it.
+type FusedRank = (f64, Option<usize>, Option<usize>);
+
 #[derive(Debug, Default)]
 pub struct MemoryResourceStore {
     docs: RwLock<BTreeMap<(String, String), potpie_store_api::ResourceDocument>>,
-    /// Embedded chunk windows: `(pot_id, slug, chunk_id, window_idx) -> vector`.
-    windows: RwLock<BTreeMap<(String, String, String, usize), Vec<f32>>>,
+    windows: RwLock<BTreeMap<WindowKey, Vec<f32>>>,
     embedder_ids: RwLock<BTreeMap<String, String>>,
 }
 
@@ -2077,7 +2093,12 @@ impl MemoryResourceStore {
             for (idx, win) in wins.into_iter().enumerate() {
                 let vec = emb.embed(&win)?;
                 wguard.insert(
-                    (doc.pot_id.0.clone(), doc.slug.clone(), ch.chunk_id.clone(), idx),
+                    (
+                        doc.pot_id.0.clone(),
+                        doc.slug.clone(),
+                        ch.chunk_id.clone(),
+                        idx,
+                    ),
                     vec,
                 );
             }
@@ -2153,7 +2174,9 @@ impl potpie_store_api::ResourceStore for MemoryResourceStore {
                 .docs
                 .write()
                 .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-            guard.remove(&(pot_id.0.clone(), slug.to_string())).is_some()
+            guard
+                .remove(&(pot_id.0.clone(), slug.to_string()))
+                .is_some()
         };
         if removed {
             if let Ok(mut wguard) = self.windows.write() {
@@ -2320,8 +2343,7 @@ impl potpie_store_api::ResourceIndex for MemoryResourceStore {
         sem_scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         // RRF fusion
-        let mut fused: BTreeMap<(String, String), (f64, Option<usize>, Option<usize>)> =
-            BTreeMap::new();
+        let mut fused: BTreeMap<(String, String), FusedRank> = BTreeMap::new();
         for (idx, (k, _)) in lex_scores.iter().enumerate() {
             let entry = fused.entry(k.clone()).or_insert((0.0, None, None));
             entry.0 += 1.0 / ((RRF_K + idx + 1) as f64);

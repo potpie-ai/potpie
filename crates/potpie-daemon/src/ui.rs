@@ -66,7 +66,10 @@ impl UiAuth {
     }
 
     pub fn has_bearer(&self, headers: &HeaderMap) -> bool {
-        let Some(val) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+        let Some(val) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        else {
             return false;
         };
         constant_time_eq(val.as_bytes(), self.expected_bearer.as_bytes())
@@ -308,7 +311,10 @@ where
 }
 
 async fn loopback_host_guard(req: Request, next: Next) -> Response {
-    let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok());
     if !is_loopback_host(host) {
         return json_error(
             StatusCode::FORBIDDEN,
@@ -391,10 +397,12 @@ async fn ui_asset<G, P, V, E>(
     };
     let assets_root = dist.join("assets");
     let rel_path = Path::new(&rel);
-    if rel_path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
-    {
+    if rel_path.components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
         return StatusCode::BAD_REQUEST.into_response();
     }
     let full = assets_root.join(rel_path);
@@ -447,9 +455,7 @@ fn resolve_ui_pot(pots: &LocalPotCatalog, pot: Option<&str>) -> Result<PotId, Re
             StatusCode::NOT_FOUND,
             format!("no pot matching '{name}'"),
         )),
-        Err(LocalStateError::NoActivePot) => {
-            Err(json_error(StatusCode::CONFLICT, "no active pot"))
-        }
+        Err(LocalStateError::NoActivePot) => Err(json_error(StatusCode::CONFLICT, "no active pot")),
         Err(e) => Err(json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     }
 }
@@ -623,11 +629,12 @@ where
         "predicate": q.predicate,
         "limit": q.limit.unwrap_or(15),
     });
-    match state
-        .endpoint
-        .runtime()
-        .dispatch(&pot_id, EngineOperation::SearchEntities, &payload, "ui")
-    {
+    match state.endpoint.runtime().dispatch(
+        &pot_id,
+        EngineOperation::SearchEntities,
+        &payload,
+        "ui",
+    ) {
         Ok(val) => Json(val).into_response(),
         Err(e) => proto_to_ui_error(e),
     }
@@ -941,7 +948,10 @@ async fn ui_telemetry_session() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "ok": true }))
 }
 
-fn slice_to_explorer_graph(pot_id: &PotId, slice: &potpie_store_api::GraphSlice) -> serde_json::Value {
+fn slice_to_explorer_graph(
+    pot_id: &PotId,
+    slice: &potpie_store_api::GraphSlice,
+) -> serde_json::Value {
     let nodes: Vec<serde_json::Value> = slice
         .entities
         .iter()

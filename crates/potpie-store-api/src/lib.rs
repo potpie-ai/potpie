@@ -15,7 +15,7 @@ use potpie_core::claims::{ClaimRow, UtcMicros};
 use potpie_core::journal::{
     AccessLevel, CommitReceipt, JournalState, ResourceGuard, RestoreMode, RestorePlan,
 };
-use potpie_core::mutations::{MutationBatch, batch_fingerprint};
+use potpie_core::mutations::{batch_fingerprint, MutationBatch};
 use potpie_core::ontology::EntityLabel;
 use potpie_core::snapshot::SnapshotV2;
 use roaring::RoaringBitmap;
@@ -108,14 +108,19 @@ impl From<&str> for Fingerprint {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(transparent)]
 pub struct Revision(pub u64);
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum StoreError {
     #[error("version conflict: expected {expected:?}, actual {actual:?}")]
-    VersionConflict { expected: Revision, actual: Revision },
+    VersionConflict {
+        expected: Revision,
+        actual: Revision,
+    },
     #[error("mutation_id {mutation_id:?} was already executed with a different batch fingerprint")]
     MutationExecutionReuse { mutation_id: String },
     #[error("idempotency key {key:?} is already owned by a request with a different fingerprint")]
@@ -466,7 +471,11 @@ pub trait GraphJournal: Send + Sync {
         guard: Option<ResourceGuard>,
     ) -> Result<(), StoreError>;
     fn list_commits(&self, pot_id: &PotId, limit: usize) -> Result<Vec<CommitSummary>, StoreError>;
-    fn get_commit(&self, pot_id: &PotId, commit_id: &str) -> Result<Option<CommitDetail>, StoreError>;
+    fn get_commit(
+        &self,
+        pot_id: &PotId,
+        commit_id: &str,
+    ) -> Result<Option<CommitDetail>, StoreError>;
     fn create_restore_preview(
         &self,
         pot_id: &PotId,
@@ -601,8 +610,11 @@ pub struct NewInboxItem {
 
 pub trait InboxStore: Send + Sync {
     fn add_inbox_item(&self, pot_id: &PotId, item: NewInboxItem) -> Result<InboxItem, StoreError>;
-    fn get_inbox_item(&self, pot_id: &PotId, item_id: &str)
-        -> Result<Option<InboxItem>, StoreError>;
+    fn get_inbox_item(
+        &self,
+        pot_id: &PotId,
+        item_id: &str,
+    ) -> Result<Option<InboxItem>, StoreError>;
     fn list_inbox_items(
         &self,
         pot_id: &PotId,

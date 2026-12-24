@@ -215,11 +215,21 @@ impl DaemonClient {
             .strip_prefix("http://")
             .and_then(|s| s.split('/').next())
             .ok_or_else(|| {
-                ClientError::unavailable("ui_unavailable", format!("invalid ui_url '{ui_url}'"), None)
+                ClientError::unavailable(
+                    "ui_unavailable",
+                    format!("invalid ui_url '{ui_url}'"),
+                    None,
+                )
             })?;
-        let stream = tokio::net::TcpStream::connect(authority).await.map_err(|e| {
-            ClientError::unavailable("ui_unreachable", format!("cannot connect to {authority}: {e}"), None)
-        })?;
+        let stream = tokio::net::TcpStream::connect(authority)
+            .await
+            .map_err(|e| {
+                ClientError::unavailable(
+                    "ui_unreachable",
+                    format!("cannot connect to {authority}: {e}"),
+                    None,
+                )
+            })?;
         let io = TokioIo::new(stream);
         let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
             .await
@@ -353,7 +363,11 @@ async fn send_wire(
 
 fn unwrap_outcome(resp: serde_json::Value) -> Result<serde_json::Value, ClientError> {
     let outcome = resp.get("outcome").ok_or_else(|| {
-        ClientError::unavailable("response_malformed", "daemon response missing outcome", None)
+        ClientError::unavailable(
+            "response_malformed",
+            "daemon response missing outcome",
+            None,
+        )
     })?;
     if outcome.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
         return Ok(outcome

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::claims::{
-    ClaimInterval, ClaimRow, UtcMicros, default_singleton_predicates, validate_incarnation_history,
+    default_singleton_predicates, validate_incarnation_history, ClaimInterval, ClaimRow, UtcMicros,
 };
 use crate::ontology::{EvidenceStrength, TruthClass};
 
@@ -84,8 +84,10 @@ pub struct SnapshotClaim {
 
 impl SnapshotClaim {
     pub fn record_identity(&self) -> Result<Option<String>, SnapshotError> {
-        let prop_rid = extract_opt_nonempty_string(self.properties.get("record_id"), "properties.record_id")?;
-        let prop_uuid = extract_opt_nonempty_string(self.properties.get("uuid"), "properties.uuid")?;
+        let prop_rid =
+            extract_opt_nonempty_string(self.properties.get("record_id"), "properties.record_id")?;
+        let prop_uuid =
+            extract_opt_nonempty_string(self.properties.get("uuid"), "properties.uuid")?;
         if let (Some(a), Some(b)) = (&self.record_id, &prop_rid) {
             if a != b {
                 return Err(SnapshotError::InvalidField(
@@ -108,27 +110,31 @@ impl SnapshotClaim {
 
     pub fn to_claim_row(&self, pot_id: &str) -> Result<ClaimRow, SnapshotError> {
         let valid_at = match &self.valid_at {
-            Some(ts) => Some(UtcMicros::parse_iso8601(ts).map_err(|e| {
-                SnapshotError::InvalidField(format!("valid_at: {e}"))
-            })?),
+            Some(ts) => Some(
+                UtcMicros::parse_iso8601(ts)
+                    .map_err(|e| SnapshotError::InvalidField(format!("valid_at: {e}")))?,
+            ),
             None => None,
         };
         let invalid_at = match &self.invalid_at {
-            Some(ts) => Some(UtcMicros::parse_iso8601(ts).map_err(|e| {
-                SnapshotError::InvalidField(format!("invalid_at: {e}"))
-            })?),
+            Some(ts) => Some(
+                UtcMicros::parse_iso8601(ts)
+                    .map_err(|e| SnapshotError::InvalidField(format!("invalid_at: {e}")))?,
+            ),
             None => None,
         };
         let valid_until = match &self.valid_until {
-            Some(ts) => Some(UtcMicros::parse_iso8601(ts).map_err(|e| {
-                SnapshotError::InvalidField(format!("valid_until: {e}"))
-            })?),
+            Some(ts) => Some(
+                UtcMicros::parse_iso8601(ts)
+                    .map_err(|e| SnapshotError::InvalidField(format!("valid_until: {e}")))?,
+            ),
             None => None,
         };
         let observed_at = match &self.observed_at {
-            Some(ts) => Some(UtcMicros::parse_iso8601(ts).map_err(|e| {
-                SnapshotError::InvalidField(format!("observed_at: {e}"))
-            })?),
+            Some(ts) => Some(
+                UtcMicros::parse_iso8601(ts)
+                    .map_err(|e| SnapshotError::InvalidField(format!("observed_at: {e}")))?,
+            ),
             None => None,
         };
         let truth = self.truth.as_deref().and_then(TruthClass::from_str_opt);
@@ -275,9 +281,10 @@ pub fn normalize_snapshot_v2(
     let version = match obj.get("format_version") {
         Some(serde_json::Value::String(v)) => v.as_str(),
         _ => {
-            return Err(SnapshotError::UnsupportedFormatVersion(
-                format!("{:?}", obj.get("format_version")),
-            ));
+            return Err(SnapshotError::UnsupportedFormatVersion(format!(
+                "{:?}",
+                obj.get("format_version")
+            )));
         }
     };
     if version != SNAPSHOT_FORMAT_VERSION {
@@ -371,10 +378,9 @@ pub fn normalize_snapshot_v2(
 
         let props: BTreeMap<String, serde_json::Value> = match cobj.get("properties") {
             None => BTreeMap::new(),
-            Some(serde_json::Value::Object(map)) => map
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
+            Some(serde_json::Value::Object(map)) => {
+                map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            }
             _ => return Err(SnapshotError::InvalidField(format!("{path}.properties"))),
         };
         check_reserved_props(&props, &format!("{path}.properties"))?;
@@ -384,10 +390,9 @@ pub fn normalize_snapshot_v2(
             Some(serde_json::Value::Array(arr)) => {
                 let mut out = Vec::with_capacity(arr.len());
                 for item in arr {
-                    let s = item
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| SnapshotError::InvalidField(format!("{path}.source_refs")))?;
+                    let s = item.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+                        SnapshotError::InvalidField(format!("{path}.source_refs"))
+                    })?;
                     out.push(s.to_string());
                 }
                 out
@@ -423,7 +428,11 @@ pub fn normalize_snapshot_v2(
                 }
                 Some(vec)
             }
-            _ => return Err(SnapshotError::InvalidField(format!("{path}.fact_embedding"))),
+            _ => {
+                return Err(SnapshotError::InvalidField(format!(
+                    "{path}.fact_embedding"
+                )))
+            }
         };
 
         let confidence: Option<f64> = match cobj.get("confidence") {
@@ -439,10 +448,14 @@ pub fn normalize_snapshot_v2(
             }
         };
 
-        let valid_at = extract_opt_nonempty_string(cobj.get("valid_at"), &format!("{path}.valid_at"))?;
-        let invalid_at = extract_opt_nonempty_string(cobj.get("invalid_at"), &format!("{path}.invalid_at"))?;
-        let observed_at = extract_opt_nonempty_string(cobj.get("observed_at"), &format!("{path}.observed_at"))?;
-        let valid_until = extract_opt_nonempty_string(cobj.get("valid_until"), &format!("{path}.valid_until"))?;
+        let valid_at =
+            extract_opt_nonempty_string(cobj.get("valid_at"), &format!("{path}.valid_at"))?;
+        let invalid_at =
+            extract_opt_nonempty_string(cobj.get("invalid_at"), &format!("{path}.invalid_at"))?;
+        let observed_at =
+            extract_opt_nonempty_string(cobj.get("observed_at"), &format!("{path}.observed_at"))?;
+        let valid_until =
+            extract_opt_nonempty_string(cobj.get("valid_until"), &format!("{path}.valid_until"))?;
 
         for (fname, ts) in [
             ("valid_at", &valid_at),
@@ -475,19 +488,40 @@ pub fn normalize_snapshot_v2(
         };
 
         let claim = SnapshotClaim {
-            record_id: extract_opt_nonempty_string(cobj.get("record_id"), &format!("{path}.record_id"))?,
+            record_id: extract_opt_nonempty_string(
+                cobj.get("record_id"),
+                &format!("{path}.record_id"),
+            )?,
             claim_key,
             predicate,
             subject_key,
             object_key,
-            source_system: extract_opt_nonempty_string(cobj.get("source_system"), &format!("{path}.source_system"))?,
-            source_ref: extract_opt_nonempty_string(cobj.get("source_ref"), &format!("{path}.source_ref"))?,
+            source_system: extract_opt_nonempty_string(
+                cobj.get("source_system"),
+                &format!("{path}.source_system"),
+            )?,
+            source_ref: extract_opt_nonempty_string(
+                cobj.get("source_ref"),
+                &format!("{path}.source_ref"),
+            )?,
             fact: extract_opt_nonempty_string(cobj.get("fact"), &format!("{path}.fact"))?,
-            subgraph: extract_opt_nonempty_string(cobj.get("subgraph"), &format!("{path}.subgraph"))?,
+            subgraph: extract_opt_nonempty_string(
+                cobj.get("subgraph"),
+                &format!("{path}.subgraph"),
+            )?,
             truth,
-            description: extract_opt_nonempty_string(cobj.get("description"), &format!("{path}.description"))?,
-            environment: extract_opt_nonempty_string(cobj.get("environment"), &format!("{path}.environment"))?,
-            mutation_id: extract_opt_nonempty_string(cobj.get("mutation_id"), &format!("{path}.mutation_id"))?,
+            description: extract_opt_nonempty_string(
+                cobj.get("description"),
+                &format!("{path}.description"),
+            )?,
+            environment: extract_opt_nonempty_string(
+                cobj.get("environment"),
+                &format!("{path}.environment"),
+            )?,
+            mutation_id: extract_opt_nonempty_string(
+                cobj.get("mutation_id"),
+                &format!("{path}.mutation_id"),
+            )?,
             graph_contract_version: extract_opt_nonempty_string(
                 cobj.get("graph_contract_version"),
                 &format!("{path}.graph_contract_version"),
@@ -526,7 +560,9 @@ pub fn normalize_snapshot_v2(
         }
     }
     if !missing.is_empty() {
-        return Err(SnapshotError::MissingEntities(missing.into_iter().collect()));
+        return Err(SnapshotError::MissingEntities(
+            missing.into_iter().collect(),
+        ));
     }
 
     // Unique physical record_id across entities and claims.
@@ -548,8 +584,12 @@ pub fn normalize_snapshot_v2(
 }
 
 fn entity_record_id(entity: &SnapshotEntity) -> Result<Option<String>, SnapshotError> {
-    let rid = extract_opt_nonempty_string(entity.properties.get("record_id"), "entity.properties.record_id")?;
-    let uuid = extract_opt_nonempty_string(entity.properties.get("uuid"), "entity.properties.uuid")?;
+    let rid = extract_opt_nonempty_string(
+        entity.properties.get("record_id"),
+        "entity.properties.record_id",
+    )?;
+    let uuid =
+        extract_opt_nonempty_string(entity.properties.get("uuid"), "entity.properties.uuid")?;
     Ok(rid.or(uuid))
 }
 
@@ -560,7 +600,10 @@ fn snapshot_identity_index(
     let mut seen: BTreeMap<String, (&'static str, String)> = BTreeMap::new();
     for entity in entities {
         if let Some(rid) = entity_record_id(entity)? {
-            if seen.insert(rid.clone(), ("entity", entity.key.clone())).is_some() {
+            if seen
+                .insert(rid.clone(), ("entity", entity.key.clone()))
+                .is_some()
+            {
                 return Err(SnapshotError::DuplicateRecordId(rid));
             }
         }

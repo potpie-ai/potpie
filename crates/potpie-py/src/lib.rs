@@ -15,7 +15,9 @@ use potpie_core::identity::{
     make_claim_key, mint_entity_key, normalize_external_id, pot_dir_name, slugify,
     validate_entity_key, EntityKeyInput,
 };
-use potpie_core::ontology::{EdgeType, EntityLabel, RecordType, GRAPH_CONTRACT_VERSION, ONTOLOGY_VERSION};
+use potpie_core::ontology::{
+    EdgeType, EntityLabel, RecordType, GRAPH_CONTRACT_VERSION, ONTOLOGY_VERSION,
+};
 use potpie_embed_onnx::{ConfigurableEmbedder, EmbedderMode};
 use potpie_runtime::config::{ConfigStore, LocalPotCatalog, LocalStateError};
 use potpie_runtime::coordinator::{LifecycleState, OperationCoordinator};
@@ -352,9 +354,7 @@ impl NativeEngine {
 /// (FastAPI / Starlette / aiohttp), implementing C2 and C4 with GIL release.
 #[pyclass(name = "NativeEndpoint")]
 pub struct NativeEndpoint {
-    endpoint: Arc<
-        OperationEndpoint<LmdbStore, LmdbStore, Sq8VectorIndex, ConfigurableEmbedder>,
-    >,
+    endpoint: Arc<OperationEndpoint<LmdbStore, LmdbStore, Sq8VectorIndex, ConfigurableEmbedder>>,
     rt: Arc<tokio::runtime::Runtime>,
 }
 

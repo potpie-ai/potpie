@@ -213,7 +213,10 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(ridx["indexed_windows"], 1);
     let (code, rsearch) = run_cli(home, &["search", "ERR_PAY_TIMEOUT"]);
     assert_eq!(code, 0, "{rsearch}");
-    assert_eq!(rsearch["resource_results"][0]["doc_slug"], "payments-runbook");
+    assert_eq!(
+        rsearch["resource_results"][0]["doc_slug"],
+        "payments-runbook"
+    );
 
     // 12. Graceful shutdown via `daemon stop`
     let (code, stop_val) = run_cli(home, &["daemon", "stop"]);

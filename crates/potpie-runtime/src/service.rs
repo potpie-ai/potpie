@@ -133,7 +133,11 @@ impl Embedder for DeterministicHashEmbedder {
             let digest = Sha256::digest(feature.as_bytes());
             let idx = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) as usize
                 % self.dims;
-            let sign = if digest[4] & 1 == 0 { 1.0_f32 } else { -1.0_f32 };
+            let sign = if digest[4] & 1 == 0 {
+                1.0_f32
+            } else {
+                -1.0_f32
+            };
             vec[idx] += sign * weight;
         };
 
@@ -398,8 +402,11 @@ where
         let Some(embedder) = &self.embedder else {
             return Ok(());
         };
-        self.vectors
-            .check_or_bind_embedder(pot_id, embedder.embedder_id(), embedder.dimensions())?;
+        self.vectors.check_or_bind_embedder(
+            pot_id,
+            embedder.embedder_id(),
+            embedder.dimensions(),
+        )?;
         let claims = self.graph.find_claims(&ClaimQueryFilter {
             pot_id: pot_id.as_str().to_string(),
             include_invalidated: true,
@@ -508,7 +515,10 @@ where
         };
 
         let batch = lower_semantic_request(&req, now).map_err(|e| {
-            ProtocolError::domain("validation_error", format!("mutation validation failed: {e}"))
+            ProtocolError::domain(
+                "validation_error",
+                format!("mutation validation failed: {e}"),
+            )
         })?;
         let prepared = PreparedMutation::from_batch(mutation_id.clone(), batch);
 
@@ -632,7 +642,10 @@ where
         let req = parse_record_or_semantic_request(pot_id, payload, actor_id)?;
         let expected_version = self.graph.current_version(pot_id).map_err(store_to_proto)?;
         let batch = lower_semantic_request(&req, now).map_err(|e| {
-            ProtocolError::domain("validation_error", format!("mutation validation failed: {e}"))
+            ProtocolError::domain(
+                "validation_error",
+                format!("mutation validation failed: {e}"),
+            )
         })?;
         let req_fp = Fingerprint(request_fingerprint(&req));
         let plan_id = PlanId(format!("plan_{}", uuid::Uuid::new_v4().simple()));
@@ -774,7 +787,10 @@ where
             .ok_or_else(|| {
                 ProtocolError::domain(
                     "plan_expired",
-                    format!("prepared batch for plan {} is no longer available", plan_id.0),
+                    format!(
+                        "prepared batch for plan {} is no longer available",
+                        plan_id.0
+                    ),
                 )
             })?;
 
@@ -867,7 +883,7 @@ where
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(50) as usize;
         let mut records = self.plans.list(pot_id).map_err(store_to_proto)?;
-        records.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        records.sort_by_key(|record| std::cmp::Reverse(record.created_at));
         records.truncate(limit);
         Ok(serde_json::json!({
             "pot_id": pot_id.as_str(),
@@ -1597,7 +1613,8 @@ where
                 },
             )
             .map_err(store_to_proto)?;
-        serde_json::to_value(created).map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+        serde_json::to_value(created)
+            .map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
     }
 
     fn op_inbox_list(
@@ -1651,7 +1668,8 @@ where
             .ok_or_else(|| {
                 ProtocolError::domain("not_found", format!("inbox item '{item_id}' not found"))
             })?;
-        serde_json::to_value(item).map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+        serde_json::to_value(item)
+            .map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
     }
 
     fn op_inbox_claim(
@@ -1677,7 +1695,8 @@ where
         let item = inbox
             .claim_inbox_item(pot_id, item_id, actor, now_utc_micros(), lease_secs)
             .map_err(store_to_proto)?;
-        serde_json::to_value(item).map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+        serde_json::to_value(item)
+            .map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
     }
 
     fn op_inbox_mark_applied(
@@ -1704,9 +1723,17 @@ where
             .and_then(serde_json::Value::as_str)
             .map(str::to_string);
         let item = inbox
-            .mark_inbox_applied(pot_id, item_id, actor, now_utc_micros(), plan_id, mutation_id)
+            .mark_inbox_applied(
+                pot_id,
+                item_id,
+                actor,
+                now_utc_micros(),
+                plan_id,
+                mutation_id,
+            )
             .map_err(store_to_proto)?;
-        serde_json::to_value(item).map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+        serde_json::to_value(item)
+            .map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
     }
 
     fn op_inbox_mark_rejected(
@@ -1732,7 +1759,8 @@ where
         let item = inbox
             .mark_inbox_rejected(pot_id, item_id, actor, now_utc_micros(), reason)
             .map_err(store_to_proto)?;
-        serde_json::to_value(item).map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+        serde_json::to_value(item)
+            .map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
     }
 
     fn op_inbox_close(
@@ -1753,7 +1781,8 @@ where
         let item = inbox
             .close_inbox_item(pot_id, item_id, actor, now_utc_micros())
             .map_err(store_to_proto)?;
-        serde_json::to_value(item).map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+        serde_json::to_value(item)
+            .map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
     }
 
     // -----------------------------------------------------------------------
@@ -1842,7 +1871,8 @@ where
             .ok_or_else(|| {
                 ProtocolError::domain("not_found", format!("resource '{slug}' not found"))
             })?;
-        serde_json::to_value(doc).map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
+        serde_json::to_value(doc)
+            .map_err(|e| ProtocolError::domain("internal_error", e.to_string()))
     }
 
     fn op_resource_list(&self, pot_id: &PotId) -> Result<serde_json::Value, ProtocolError> {
@@ -1926,22 +1956,21 @@ fn chunk_markdown_document(body: &str) -> Vec<ResourceChunk> {
     let mut current_heading: Option<String> = None;
     let mut current_lines: Vec<&str> = Vec::new();
 
-    let flush = |chunks: &mut Vec<ResourceChunk>,
-                 heading: &Option<String>,
-                 lines: &mut Vec<&str>| {
-        let text = lines.join("\n").trim().to_string();
-        lines.clear();
-        if text.is_empty() {
-            return;
-        }
-        let ord = chunks.len() as u32;
-        chunks.push(ResourceChunk {
-            chunk_id: format!("c-{}", ord + 1),
-            heading: heading.clone(),
-            body: text,
-            ordinal: ord,
-        });
-    };
+    let flush =
+        |chunks: &mut Vec<ResourceChunk>, heading: &Option<String>, lines: &mut Vec<&str>| {
+            let text = lines.join("\n").trim().to_string();
+            lines.clear();
+            if text.is_empty() {
+                return;
+            }
+            let ord = chunks.len() as u32;
+            chunks.push(ResourceChunk {
+                chunk_id: format!("c-{}", ord + 1),
+                heading: heading.clone(),
+                body: text,
+                ordinal: ord,
+            });
+        };
 
     for line in body.lines() {
         let trimmed = line.trim_start();
@@ -2007,7 +2036,10 @@ fn parse_record_or_semantic_request(
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| ProtocolError::domain("validation_error", "predicate is required"))?;
     let edge = EdgeType::from_name(predicate).ok_or_else(|| {
-        ProtocolError::domain("validation_error", format!("unknown predicate '{predicate}'"))
+        ProtocolError::domain(
+            "validation_error",
+            format!("unknown predicate '{predicate}'"),
+        )
     })?;
     let spec = edge.spec();
     let (subj_pat, obj_pat) = spec
@@ -2041,7 +2073,10 @@ fn parse_record_or_semantic_request(
         .and_then(serde_json::Value::as_str)
         .unwrap_or("agent_claim");
     let truth = TruthClass::from_str_opt(truth_str).ok_or_else(|| {
-        ProtocolError::domain("validation_error", format!("unknown truth class '{truth_str}'"))
+        ProtocolError::domain(
+            "validation_error",
+            format!("unknown truth class '{truth_str}'"),
+        )
     })?;
 
     let confidence = payload
@@ -2049,10 +2084,13 @@ fn parse_record_or_semantic_request(
         .and_then(serde_json::Value::as_f64)
         .unwrap_or(0.9);
 
-    let evidence = if let Some(arr) = payload.get("evidence").and_then(serde_json::Value::as_array)
+    let evidence = if let Some(arr) = payload
+        .get("evidence")
+        .and_then(serde_json::Value::as_array)
     {
-        serde_json::from_value::<Vec<EvidenceRef>>(serde_json::Value::Array(arr.clone()))
-            .map_err(|e| ProtocolError::domain("validation_error", format!("invalid evidence: {e}")))?
+        serde_json::from_value::<Vec<EvidenceRef>>(serde_json::Value::Array(arr.clone())).map_err(
+            |e| ProtocolError::domain("validation_error", format!("invalid evidence: {e}")),
+        )?
     } else if truth.requires_strong_evidence() {
         vec![EvidenceRef {
             source_ref: format!("cli:record:{actor_id}"),
@@ -2114,7 +2152,10 @@ fn parse_record_or_semantic_request(
     })
 }
 
-fn resolve_entity_ref(raw: &str, fallback_label: EntityLabel) -> Result<GraphEntityRef, ProtocolError> {
+fn resolve_entity_ref(
+    raw: &str,
+    fallback_label: EntityLabel,
+) -> Result<GraphEntityRef, ProtocolError> {
     if let Some(prefix) = entity_key_prefix(raw) {
         if let Some(label) = EntityLabel::from_prefix(prefix) {
             return Ok(GraphEntityRef {

@@ -243,10 +243,9 @@ pub(crate) fn weighted_sum_and_denom(
     };
     let tier_score = strength_tier.map_or(0.5, EvidenceStrength::score);
     let conf = clamp_unit(confidence, 1.0);
-    let strength = (tier_score
-        * conf
-        * (RECENCY_STRENGTH_FLOOR + (1.0 - RECENCY_STRENGTH_FLOOR) * recency))
-        .clamp(0.0, 1.0);
+    let strength =
+        (tier_score * conf * (RECENCY_STRENGTH_FLOOR + (1.0 - RECENCY_STRENGTH_FLOOR) * recency))
+            .clamp(0.0, 1.0);
     let scope = clamp_unit(scope_overlap, 0.5);
     let corrob = corroboration_score(corroboration_count);
     let sim = clamp_unit(
@@ -416,9 +415,7 @@ pub fn merge_family_items<T>(
                     (score, pos, item)
                 })
                 .collect();
-            fused.sort_by(|a, b| {
-                b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-            });
+            fused.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             fused.into_iter().map(|(_, _, item)| item).collect()
         }
     };
@@ -801,7 +798,8 @@ mod kani_proofs {
         let has_query: bool = kani::any();
         let weights = RankingWeights::for_context(has_query, FreshnessPreference::Balanced);
 
-        let oldest_higher_strength = (higher.score() * conf * RECENCY_STRENGTH_FLOOR).clamp(0.0, 1.0);
+        let oldest_higher_strength =
+            (higher.score() * conf * RECENCY_STRENGTH_FLOOR).clamp(0.0, 1.0);
         let newest_lower_strength = (lower.score() * conf).clamp(0.0, 1.0);
         assert!(oldest_higher_strength > newest_lower_strength);
 

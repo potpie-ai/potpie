@@ -67,11 +67,9 @@ fn dot_i8_bytes(query_q: &[i8], raw_slot: &[u8]) -> i32 {
     let mut acc1 = 0_i32;
     let mut acc2 = 0_i32;
     let mut acc3 = 0_i32;
-    let chunks_a = query_q.chunks_exact(4);
-    let chunks_b = raw_slot.chunks_exact(4);
-    let rem_a = chunks_a.remainder();
-    let rem_b = chunks_b.remainder();
-    for (ca, cb) in chunks_a.zip(chunks_b) {
+    let (chunks_a, rem_a) = query_q.as_chunks::<4>();
+    let (chunks_b, rem_b) = raw_slot.as_chunks::<4>();
+    for (ca, cb) in chunks_a.iter().zip(chunks_b) {
         acc0 += (ca[0] as i32) * (cb[0] as i8 as i32);
         acc1 += (ca[1] as i32) * (cb[1] as i8 as i32);
         acc2 += (ca[2] as i32) * (cb[2] as i8 as i32);
@@ -90,11 +88,9 @@ fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
     let mut acc1 = 0_i32;
     let mut acc2 = 0_i32;
     let mut acc3 = 0_i32;
-    let chunks_a = a.chunks_exact(4);
-    let chunks_b = b.chunks_exact(4);
-    let rem_a = chunks_a.remainder();
-    let rem_b = chunks_b.remainder();
-    for (ca, cb) in chunks_a.zip(chunks_b) {
+    let (chunks_a, rem_a) = a.as_chunks::<4>();
+    let (chunks_b, rem_b) = b.as_chunks::<4>();
+    for (ca, cb) in chunks_a.iter().zip(chunks_b) {
         acc0 += (ca[0] as i32) * (cb[0] as i32);
         acc1 += (ca[1] as i32) * (cb[1] as i32);
         acc2 += (ca[2] as i32) * (cb[2] as i32);
@@ -119,8 +115,8 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 #[inline]
 fn dot_f32_le_bytes(query_unit: &[f32], raw_le: &[u8]) -> f32 {
     let mut acc = 0.0_f64;
-    for (&q, chunk) in query_unit.iter().zip(raw_le.chunks_exact(4)) {
-        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (&q, chunk) in query_unit.iter().zip(raw_le.as_chunks::<4>().0) {
+        let v = f32::from_le_bytes(*chunk);
         acc += (q as f64) * (v as f64);
     }
     acc as f32
@@ -201,8 +197,9 @@ struct DiskPotVectors {
 
 impl DiskPotVectors {
     fn open(dir: &Path) -> Result<Self, StoreError> {
-        fs::create_dir_all(dir)
-            .map_err(|e| StoreError::Internal(format!("create vector dir {}: {e}", dir.display())))?;
+        fs::create_dir_all(dir).map_err(|e| {
+            StoreError::Internal(format!("create vector dir {}: {e}", dir.display()))
+        })?;
 
         let meta_path = dir.join("vectors.meta.json");
         let meta: VectorMeta = if meta_path.exists() {
@@ -216,18 +213,21 @@ impl DiskPotVectors {
 
         let mut sq8_file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(dir.join("vectors.sq8"))
             .map_err(|e| StoreError::Internal(format!("open vectors.sq8: {e}")))?;
         let f32_file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(dir.join("vectors.f32"))
             .map_err(|e| StoreError::Internal(format!("open vectors.f32: {e}")))?;
         let mut slots_file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(dir.join("vectors.slots"))
@@ -652,10 +652,7 @@ impl Sq8VectorIndex {
     }
 
     /// Persistent per-pot disk-backed SQ8 index rooted at `root`.
-    pub fn open(
-        root: impl Into<PathBuf>,
-        options: LocalStoreOptions,
-    ) -> Result<Self, StoreError> {
+    pub fn open(root: impl Into<PathBuf>, options: LocalStoreOptions) -> Result<Self, StoreError> {
         Ok(Self {
             backend: VectorBackend::Disk(DiskPool::new(root.into(), options)?),
         })
@@ -669,7 +666,11 @@ impl Sq8VectorIndex {
             VectorBackend::Disk(pool) => pool
                 .get_or_open(pot_id)
                 .ok()
-                .and_then(|h| h.lock().ok().map(|p| p.last_scan_streamed.load(Ordering::Relaxed)))
+                .and_then(|h| {
+                    h.lock()
+                        .ok()
+                        .map(|p| p.last_scan_streamed.load(Ordering::Relaxed))
+                })
                 .unwrap_or(false),
         }
     }
@@ -868,9 +869,7 @@ impl VectorIndex for Sq8VectorIndex {
                 let mut exact: Vec<(u32, f32)> = coarse
                     .into_iter()
                     .filter_map(|(id, _)| {
-                        pot.f32_norm
-                            .get(&id)
-                            .map(|v| (id, dot_f32(&query_unit, v)))
+                        pot.f32_norm.get(&id).map(|v| (id, dot_f32(&query_unit, v)))
                     })
                     .collect();
                 exact.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));

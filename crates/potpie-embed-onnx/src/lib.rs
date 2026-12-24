@@ -66,9 +66,10 @@ impl EmbedderMode {
 /// Normalize short aliases (such as `all-MiniLM-L6-v2`) to canonical HuggingFace IDs.
 pub fn canonical_model_id(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all-minilm-l6-v2") {
-        DEFAULT_ONNX_MODEL_ID.to_string()
-    } else if trimmed.eq_ignore_ascii_case(DEFAULT_ONNX_MODEL_ID) {
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("all-minilm-l6-v2")
+        || trimmed.eq_ignore_ascii_case(DEFAULT_ONNX_MODEL_ID)
+    {
         DEFAULT_ONNX_MODEL_ID.to_string()
     } else {
         trimmed.to_string()
@@ -203,9 +204,9 @@ pub fn mean_pool_and_l2_normalize(
             seq_len
         )));
     }
-    let expected = seq_len.checked_mul(hidden_size).ok_or_else(|| {
-        StoreError::Validation("token_embeddings dimensions overflow".into())
-    })?;
+    let expected = seq_len
+        .checked_mul(hidden_size)
+        .ok_or_else(|| StoreError::Validation("token_embeddings dimensions overflow".into()))?;
     if token_embeddings.len() != expected {
         return Err(StoreError::Validation(format!(
             "token_embeddings length {} != seq_len * hidden_size ({})",
@@ -576,7 +577,9 @@ mod tests {
             "sentence-transformers/all-MiniLM-L6-v2"
         );
         assert!(is_calibrated_model("all-MiniLM-L6-v2"));
-        assert!(is_calibrated_model("sentence-transformers/all-MiniLM-L6-v2"));
+        assert!(is_calibrated_model(
+            "sentence-transformers/all-MiniLM-L6-v2"
+        ));
         assert!(!is_calibrated_model("all-mpnet-base-v2"));
     }
 
@@ -617,7 +620,8 @@ mod tests {
     #[test]
     fn embedder_mode_resolution_honors_auto_local_none_and_onnx() {
         let dir = TempDir::new().unwrap();
-        let none = ConfigurableEmbedder::resolve(EmbedderMode::None, None, Some(dir.path())).unwrap();
+        let none =
+            ConfigurableEmbedder::resolve(EmbedderMode::None, None, Some(dir.path())).unwrap();
         assert!(none.is_none());
 
         let local = ConfigurableEmbedder::resolve(EmbedderMode::Local, None, Some(dir.path()))
@@ -632,7 +636,8 @@ mod tests {
         assert_eq!(auto.embedder_id(), "hash:v1:384");
 
         // Explicit `onnx` fails clearly when model/runtime is absent.
-        let err = ConfigurableEmbedder::resolve(EmbedderMode::Onnx, None, Some(dir.path())).unwrap_err();
+        let err =
+            ConfigurableEmbedder::resolve(EmbedderMode::Onnx, None, Some(dir.path())).unwrap_err();
         assert!(matches!(err, StoreError::Validation(_)));
     }
 }
