@@ -762,7 +762,8 @@ impl<P: Pot + Sync> Follower<P> {
                     "verified": true,
                 })));
             }
-            let has_ended = matches!(&*commit.status, "expired" | "conflict" | "not_found");
+            let ended = ["expired", "conflict", "undone", "not_found"];
+            let has_ended = ended.contains(&&*commit.status);
             if commit.ok || !has_ended {
                 let check = commit.verification.and_then(|check| check.detail);
                 let reason = commit.detail.or(check);

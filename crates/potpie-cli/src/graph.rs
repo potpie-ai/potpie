@@ -25,8 +25,15 @@ use crate::{confirm, parse_scope};
 
 const RECEIPT_READS: usize = 3;
 const RECEIPT_INTERVAL: Duration = Duration::from_millis(500);
-/// The states in which a plan stays.
-const SETTLED: [&str; 5] = ["committed", "conflict", "invalid", "expired", "abandoned"];
+/// The states in which the outcome of a plan is known.
+const SETTLED: [&str; 6] = [
+    "committed",
+    "conflict",
+    "invalid",
+    "expired",
+    "abandoned",
+    "undone",
+];
 
 #[derive(Debug, Subcommand)]
 pub enum InboxCmd {

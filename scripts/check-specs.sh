@@ -124,11 +124,13 @@ echo "== Rust-port LedgerFollow contract (nothing lost, nothing twice, gaps are 
 run_tlc LedgerFollow LedgerFollow.cfg
 
 echo
-echo "== Rust-port LedgerFollow without each of its four guards (must fail) =="
+echo "== Rust-port LedgerFollow without each of its five guards (must fail) =="
 expect_violation LedgerFollow LedgerFollowPage.cfg NothingLost
 expect_violation LedgerFollow LedgerFollowGap.cfg NothingLost
 expect_violation LedgerFollow LedgerFollowKey.cfg LandsOnce
 expect_violation LedgerFollow LedgerFollowReceipt.cfg ReceiptIsTrue
+expect_violation LedgerFollow LedgerFollowUndo.cfg WorkEnds \
+  "Temporal properties were violated"
 
 echo
 echo "== Rust-port HostTicket contract (mixed versions, restarts, lost replies) =="
