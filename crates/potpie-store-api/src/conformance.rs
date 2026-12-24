@@ -8,12 +8,14 @@
 use std::collections::BTreeMap;
 
 use potpie_core::claims::UtcMicros;
+use potpie_core::identity::claim_record_id;
 use potpie_core::inspection::{Overview, Walk};
 use potpie_core::journal::{ResourceGuard, RestoreMode};
 use potpie_core::mutations::{EdgeUpsert, EntityUpsert, MutationBatch};
 use potpie_core::ontology::EntityLabel;
 use roaring::RoaringBitmap;
 
+use crate::delta::{settle_batch, StoredClaims};
 use crate::{
     ClaimQuery, ClaimQueryFilter, ClaimSummary, EntityKey, Fingerprint, GraphAnalytics,
     GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot,
@@ -180,6 +182,101 @@ pub fn verify_mutation_door_contract<S: GraphMutationDoor + GraphJournal + Claim
             .lookup_execution(&pot, &MutationId::from("mut-1"), &p1.batch_fingerprint)
             .unwrap(),
         MutationExecutionLookup::Found(_)
+    ));
+}
+
+/// Verify that a write stores its claims as they were settled (`CLM-6` to
+/// `CLM-8`), and that settling a batch stores nothing.
+pub fn verify_settled_write_contract<S: GraphMutationDoor + ClaimQuery>(store: &S) {
+    let pot = PotId::from("pot-settled");
+    let at = |secs| UtcMicros::from_secs(1_700_000_000 + secs);
+    let settle = |id: &str, mut batch: MutationBatch, now: i64| {
+        let revision = store.current_version(&pot).unwrap();
+        let mutation_id = MutationId::from(id);
+        let mut claims = StoredClaims {
+            graph: store,
+            pot_id: &pot,
+        };
+        settle_batch(&mut claims, &pot, &mutation_id, &mut batch, at(now))?;
+        assert_eq!(store.current_version(&pot).unwrap(), revision);
+        Ok::<_, StoreError>((
+            revision,
+            PreparedMutation::from_batch(Some(mutation_id), batch),
+        ))
+    };
+    let write = |id: &str, batch: MutationBatch, now: i64| {
+        let (revision, prepared) = settle(id, batch, now)?;
+        store.compare_and_apply(&pot, revision, &prepared, None)
+    };
+    let owners = || {
+        let mut owners: Vec<_> = store
+            .find_claims(&ClaimQueryFilter {
+                pot_id: pot.0.clone(),
+                subject_keys: vec!["service:api".into()],
+                include_invalidated: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .into_iter()
+            .map(|claim| {
+                (
+                    claim.object_key,
+                    claim.interval.valid_at,
+                    claim.interval.end(),
+                )
+            })
+            .collect();
+        owners.sort();
+        owners
+    };
+
+    // The same claim, said again, keeps its record.
+    write("s-1", sample_batch("api", "core", at(0)), 0).unwrap();
+    let first = claim_record_id(pot.as_str(), "s-1", 0);
+    write("s-2", sample_batch("api", "core", at(10)), 10).unwrap();
+    assert_eq!(owners(), [("team:core".to_owned(), Some(at(0)), None)]);
+    let missing = "no-such-record".to_owned();
+    let stored = store.claims_by_id(&pot, &[missing, first.clone()]).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].mutation_id.as_deref(), Some("s-2"));
+
+    // A new owner ends the old one, whose record stays readable.
+    write("s-3", sample_batch("api", "infra", at(20)), 20).unwrap();
+    let handed_over = [
+        ("team:core".to_owned(), Some(at(0)), Some(at(20))),
+        ("team:infra".to_owned(), Some(at(20)), None),
+    ];
+    assert_eq!(owners(), handed_over);
+    assert_eq!(store.claims_by_id(&pot, &[first]).unwrap().len(), 1);
+
+    // A third owner from the same moment has no place in that history.
+    let refused = write("s-4", sample_batch("api", "data", at(20)), 20);
+    assert!(matches!(refused, Err(StoreError::Lifecycle(_))));
+    assert_eq!(owners(), handed_over);
+
+    // A retraction names the exact records that it closes.
+    let retraction = MutationBatch {
+        invalidations: vec![potpie_core::mutations::InvalidationOp {
+            target_entity_key: Some("service:api".into()),
+            target_edge: None,
+            reason: "wrong".into(),
+            superseded_by_key: None,
+            valid_to: at(30),
+            replacement_claim_key: None,
+            target_claim_keys: vec![],
+            target_claim_record_ids: vec![],
+        }],
+        ..MutationBatch::default()
+    };
+    let (revision, prepared) = settle("s-5", retraction, 30).unwrap();
+    let closed = &prepared.batch.invalidations[0].target_claim_record_ids;
+    assert_eq!(closed, &[claim_record_id(pot.as_str(), "s-3", 0)]);
+
+    // What was settled at one revision is never written at another.
+    write("s-6", sample_batch("web", "core", at(30)), 30).unwrap();
+    assert!(matches!(
+        store.compare_and_apply(&pot, revision, &prepared, None),
+        Err(StoreError::VersionConflict { .. })
     ));
 }
 

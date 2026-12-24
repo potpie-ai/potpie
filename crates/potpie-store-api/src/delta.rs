@@ -9,34 +9,120 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use potpie_core::claims::{
     apply_claim_to_rows, close_claim_at, default_singleton_predicates,
-    validate_incarnation_history, ClaimInterval, ClaimLifecycleError, ClaimRow, UtcMicros,
+    validate_incarnation_history, ClaimInterval, ClaimLifecycleError, ClaimRow,
+    ClaimWriteResolution, UtcMicros,
 };
+use potpie_core::identity::claim_record_id;
 use potpie_core::journal::{
     AccessLevel, CommitReceipt, JournalRecord, JournalRecordKind, JournalState, RecordChange,
     RestoreRecord,
 };
 use potpie_core::mutations::{EdgeUpsert, InvalidationOp, MutationBatch};
 use potpie_core::ontology::{EntityLabel, EvidenceStrength, TruthClass};
+use potpie_core::settle::{settle, settled_row};
 use potpie_core::snapshot::SnapshotV2;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
-    EntityKey, GraphEntity, MutationId, MutationResult, PotId, ProvenanceContext, StoreError,
+    ClaimQuery, ClaimQueryFilter, EntityKey, GraphEntity, MutationId, MutationResult, PotId,
+    ProvenanceContext, StoreError,
 };
 
-/// The live records of one pot, inside the transaction of a write.
-pub trait GraphView {
+/// The live claims of one pot.
+pub trait ClaimView {
     type Error: From<StoreError>;
 
-    fn entity(&mut self, key: &str) -> Result<Option<GraphEntity>, Self::Error>;
     fn claim(&mut self, record_id: &str) -> Result<Option<ClaimRow>, Self::Error>;
     /// Every claim of `subject` with `predicate`, also the ended ones.
     fn claims_from(&mut self, subject: &str, predicate: &str)
         -> Result<Vec<ClaimRow>, Self::Error>;
     /// Every claim with `entity` at either end, also the ended ones.
     fn claims_touching(&mut self, entity: &str) -> Result<Vec<ClaimRow>, Self::Error>;
+}
+
+/// The live records of one pot, inside the transaction of a write.
+pub trait GraphView: ClaimView {
+    fn entity(&mut self, key: &str) -> Result<Option<GraphEntity>, Self::Error>;
     fn new_id(&mut self, prefix: &str) -> Result<String, Self::Error>;
+}
+
+/// The claims of a pot, read outside a write.
+pub struct StoredClaims<'a, G> {
+    pub graph: &'a G,
+    pub pot_id: &'a PotId,
+}
+
+impl<G: ClaimQuery> StoredClaims<'_, G> {
+    fn find(&self, narrow: impl Fn(&mut ClaimQueryFilter)) -> Result<Vec<ClaimRow>, StoreError> {
+        let mut filter = ClaimQueryFilter {
+            pot_id: self.pot_id.0.clone(),
+            include_invalidated: true,
+            include_retired: true,
+            ..ClaimQueryFilter::default()
+        };
+        narrow(&mut filter);
+        self.graph.find_claims(&filter)
+    }
+}
+
+impl<G: ClaimQuery> ClaimView for StoredClaims<'_, G> {
+    type Error = StoreError;
+
+    fn claim(&mut self, record_id: &str) -> Result<Option<ClaimRow>, StoreError> {
+        let mut found = self
+            .graph
+            .claims_by_id(self.pot_id, &[record_id.to_owned()])?;
+        Ok(found.pop())
+    }
+
+    fn claims_from(&mut self, subject: &str, predicate: &str) -> Result<Vec<ClaimRow>, StoreError> {
+        self.find(|filter| {
+            filter.subject_keys = vec![subject.to_owned()];
+            filter.predicates = vec![predicate.to_owned()];
+        })
+    }
+
+    fn claims_touching(&mut self, entity: &str) -> Result<Vec<ClaimRow>, StoreError> {
+        let mut found = self.find(|filter| filter.subject_keys = vec![entity.to_owned()])?;
+        let inward = self.find(|filter| filter.object_keys = vec![entity.to_owned()])?;
+        found.extend(inward.into_iter().filter(|one| one.subject_key != entity));
+        Ok(found)
+    }
+}
+
+/// Settles the claims of `batch` against the stored ones (`CLM-8`): which
+/// records it closes, extends, supersedes and makes.
+///
+/// It runs the write itself, without storing anything. A batch that the store
+/// would refuse at this revision is therefore refused here.
+pub fn settle_batch<V: ClaimView>(
+    view: &mut V,
+    pot_id: &PotId,
+    mutation_id: &MutationId,
+    batch: &mut MutationBatch,
+    now: UtcMicros,
+) -> Result<(), V::Error> {
+    let singletons = default_singleton_predicates();
+    let mut write = Write::new(view);
+    for invalidation in &mut batch.invalidations {
+        invalidation.target_claim_record_ids = write.invalidate(invalidation)?;
+    }
+    let mut resolutions = Vec::with_capacity(batch.edge_upserts.len());
+    for (index, edge) in batch.edge_upserts.iter().enumerate() {
+        let record_id = claim_record_id(pot_id.as_str(), mutation_id.as_str(), index);
+        let row = claim_row(pot_id, record_id, Some(mutation_id), edge)?;
+        let stored = write.history(&row.subject_key, &row.predicate)?;
+        let singleton = singletons.contains(&row.predicate);
+        let resolution = settle(&row, &stored, singleton, now).map_err(lifecycle)?;
+        write.assert(row, &resolution)?;
+        resolutions.push(resolution);
+    }
+    for edge in &batch.edge_upserts {
+        write.check_history(&edge.from_entity_key, &edge.edge_type)?;
+    }
+    batch.claim_resolutions = resolutions;
+    Ok(())
 }
 
 /// One record before and after a write. `None` means that it is not there.
@@ -84,17 +170,13 @@ impl Delta {
         mutation_id: Option<&MutationId>,
         batch: &MutationBatch,
     ) -> Result<(Self, MutationResult), V::Error> {
-        let mut write = Write {
-            view,
-            entities: BTreeMap::new(),
-            claims: BTreeMap::new(),
-        };
+        let mut write = Write::new(view);
         for upsert in &batch.entity_upserts {
             write.upsert_entity(upsert)?;
         }
         let mut claims_closed = 0;
         for invalidation in &batch.invalidations {
-            claims_closed += write.invalidate(invalidation)?;
+            claims_closed += write.invalidate(invalidation)?.len();
         }
         let mut scopes = BTreeSet::new();
         for (index, edge) in batch.edge_upserts.iter().enumerate() {
@@ -105,21 +187,9 @@ impl Delta {
             };
             let row = claim_row(pot_id, record_id, mutation_id, edge)?;
             scopes.insert((row.subject_key.clone(), row.predicate.clone()));
-            let Some(resolution) = resolution else {
-                write.set_claim(row)?;
-                continue;
-            };
-            let mut touched = Vec::with_capacity(resolution.superseded_record_ids.len() + 1);
-            for predecessor in &resolution.superseded_record_ids {
-                touched.push(write.claim(predecessor)?.ok_or_else(|| {
-                    lifecycle(ClaimLifecycleError::FrozenPredecessorMissing(
-                        predecessor.clone(),
-                    ))
-                })?);
-            }
-            touched.extend(write.claim(&resolution.record_id)?);
-            for changed in apply_claim_to_rows(&touched, &row, resolution) {
-                write.set_claim(changed)?;
+            match resolution {
+                Some(resolution) => write.assert(row, resolution)?,
+                None => write.set_claim(row)?,
             }
         }
         for (subject, predicate) in &scopes {
@@ -291,9 +361,19 @@ impl<V: GraphView> Write<'_, V> {
         self.entities.insert(key.clone(), change);
         Ok(())
     }
+}
 
-    /// Closes the open claims that `target` names, and counts them.
-    fn invalidate(&mut self, target: &InvalidationOp) -> Result<usize, V::Error> {
+impl<'a, V: ClaimView> Write<'a, V> {
+    fn new(view: &'a mut V) -> Self {
+        Self {
+            view,
+            entities: BTreeMap::new(),
+            claims: BTreeMap::new(),
+        }
+    }
+
+    /// Closes the open claims that `target` names, and returns their IDs.
+    fn invalidate(&mut self, target: &InvalidationOp) -> Result<Vec<String>, V::Error> {
         let named = if !target.target_claim_record_ids.is_empty() {
             let mut named = Vec::new();
             for record_id in &target.target_claim_record_ids {
@@ -309,7 +389,7 @@ impl<V: GraphView> Write<'_, V> {
         } else {
             Vec::new()
         };
-        let mut closed = 0;
+        let mut closed = Vec::new();
         for stored in named {
             // An earlier operation of the batch may have closed it.
             let claim = match self.claims.get(&stored.record_id) {
@@ -322,11 +402,32 @@ impl<V: GraphView> Write<'_, V> {
             let ended =
                 close_claim_at(&claim, target.valid_to, target.valid_to).map_err(lifecycle)?;
             if ended.interval != claim.interval {
+                closed.push(ended.record_id.clone());
                 self.set_claim(ended)?;
-                closed += 1;
             }
         }
         Ok(closed)
+    }
+
+    /// Stores `row` as it was settled, and closes what it supersedes.
+    fn assert(&mut self, row: ClaimRow, resolution: &ClaimWriteResolution) -> Result<(), V::Error> {
+        let existing = self.claim(&resolution.record_id)?;
+        if existing.is_some() != resolution.existing {
+            return Err(lifecycle(ClaimLifecycleError::FrozenIncarnationMismatch).into());
+        }
+        let row = settled_row(row, existing.as_ref(), resolution);
+        let mut touched: Vec<_> = existing.into_iter().collect();
+        for predecessor in &resolution.superseded_record_ids {
+            touched.push(self.claim(predecessor)?.ok_or_else(|| {
+                lifecycle(ClaimLifecycleError::FrozenPredecessorMissing(
+                    predecessor.clone(),
+                ))
+            })?);
+        }
+        for changed in apply_claim_to_rows(&touched, &row, resolution) {
+            self.set_claim(changed)?;
+        }
+        Ok(())
     }
 
     /// The claim as the write has left it so far.
@@ -349,9 +450,9 @@ impl<V: GraphView> Write<'_, V> {
         Ok(())
     }
 
-    /// `CLM-5` for the claims that can overlap a claim of this write. Claims
-    /// with another subject or predicate never share its scope.
-    fn check_history(&mut self, subject: &str, predicate: &str) -> Result<(), V::Error> {
+    /// The claims with this subject and predicate, as the write has left them.
+    /// No other claim can share a scope with one of them.
+    fn history(&mut self, subject: &str, predicate: &str) -> Result<Vec<ClaimRow>, V::Error> {
         let mut history = self.view.claims_from(subject, predicate)?;
         history.retain(|claim| !self.claims.contains_key(&claim.record_id));
         let written = self.claims.values().filter_map(|one| one.after.as_ref());
@@ -360,6 +461,12 @@ impl<V: GraphView> Write<'_, V> {
                 .filter(|claim| claim.subject_key == subject && claim.predicate == predicate)
                 .cloned(),
         );
+        Ok(history)
+    }
+
+    /// `CLM-5` for the claims that can overlap a claim of this write.
+    fn check_history(&mut self, subject: &str, predicate: &str) -> Result<(), V::Error> {
+        let history = self.history(subject, predicate)?;
         validate_incarnation_history(&history, &default_singleton_predicates())
             .map_err(lifecycle)?;
         Ok(())

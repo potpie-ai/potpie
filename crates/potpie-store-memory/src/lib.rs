@@ -21,7 +21,7 @@ use potpie_core::snapshot::{
     normalize_snapshot_v2, validate_snapshot_merge, SnapshotClaim, SnapshotEntity, SnapshotV2,
     SNAPSHOT_FORMAT_VERSION,
 };
-use potpie_store_api::delta::{Delta, GraphView};
+use potpie_store_api::delta::{ClaimView, Delta, GraphView};
 use potpie_store_api::{
     AppliedMutation, ClaimFacts, ClaimQuery, ClaimQueryFilter, ClaimSummary, CommitDetail,
     CommitSummary, Embedder, EntityKey, Fingerprint, GraphAnalytics, GraphCounts, GraphEntity,
@@ -117,12 +117,8 @@ impl MemoryGraphStore {
     }
 }
 
-impl GraphView for PotState {
+impl ClaimView for PotState {
     type Error = StoreError;
-
-    fn entity(&mut self, key: &str) -> Result<Option<GraphEntity>, StoreError> {
-        Ok(self.entities.get(key).cloned())
-    }
 
     fn claim(&mut self, record_id: &str) -> Result<Option<ClaimRow>, StoreError> {
         Ok(self.claims.get(record_id).cloned())
@@ -138,6 +134,12 @@ impl GraphView for PotState {
         let claims = self.claims.values();
         let found = claims.filter(|one| one.subject_key == entity || one.object_key == entity);
         Ok(found.cloned().collect())
+    }
+}
+
+impl GraphView for PotState {
+    fn entity(&mut self, key: &str) -> Result<Option<GraphEntity>, StoreError> {
+        Ok(self.entities.get(key).cloned())
     }
 
     fn new_id(&mut self, prefix: &str) -> Result<String, StoreError> {
@@ -371,6 +373,18 @@ impl ClaimQuery for MemoryGraphStore {
                 out.truncate(limit);
             }
             Ok(out)
+        })
+    }
+
+    fn claims_by_id(
+        &self,
+        pot_id: &PotId,
+        record_ids: &[String],
+    ) -> Result<Vec<ClaimRow>, StoreError> {
+        self.with_pot_read(pot_id, |state| {
+            let claims = state.map(|state| &state.claims);
+            let found = record_ids.iter().filter_map(|id| claims?.get(id).cloned());
+            Ok(found.collect())
         })
     }
 
@@ -1766,6 +1780,7 @@ mod tests {
     fn memory_graph_passes_mutation_door_conformance() {
         let store = MemoryGraphStore::new();
         conformance::verify_mutation_door_contract(&store);
+        conformance::verify_settled_write_contract(&store);
     }
 
     #[test]

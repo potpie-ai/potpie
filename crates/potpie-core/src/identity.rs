@@ -5,6 +5,7 @@
 //! `potpie_context_engine/core/identity.py`, `graph_contract.py`, and
 //! `local_resource_store.py`.
 
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -493,9 +494,41 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// The ID of the record that a write makes for its claim number `index`.
+///
+/// It is the version 5 UUID that Potpie 2.1.0 gives the same claim.
+pub fn claim_record_id(pot_id: &str, mutation_id: &str, index: usize) -> String {
+    const NAMESPACE_URL: u128 = 0x6ba7b811_9dad_11d1_80b4_00c04fd430c8;
+    let digest = Sha1::new()
+        .chain_update(NAMESPACE_URL.to_be_bytes())
+        .chain_update(format!("potpie:claim:{pot_id}:{mutation_id}:{index}"))
+        .finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    let id = u128::from_be_bytes(bytes) & !(0xf << 76) & !(0b11 << 62) | 5 << 76 | 0b10 << 62;
+    let hex = format!("{id:032x}");
+    let (a, b, c, d, e) = (
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..],
+    );
+    format!("{a}-{b}-{c}-{d}-{e}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claim_records_have_the_ids_of_the_reference() {
+        // uuid.uuid5(uuid.NAMESPACE_URL, "potpie:claim:pot-1:mutation-7:3")
+        assert_eq!(
+            claim_record_id("pot-1", "mutation-7", 3),
+            "4f8d459e-ee92-5756-81c1-e58b17c4888f"
+        );
+    }
     use proptest::prelude::*;
 
     #[test]

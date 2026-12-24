@@ -22,5 +22,6 @@ pub mod redaction;
 pub mod repository;
 pub mod scope;
 pub mod search;
+pub mod settle;
 pub mod snapshot;
 pub mod workbench;

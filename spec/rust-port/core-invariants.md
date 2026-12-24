@@ -41,6 +41,9 @@ Timestamps are represented as UTC epoch microseconds (`UtcMicros(i64)`), avoidin
   - If `row.valid_at >= Some(point)` -> returns `Err(ClosureBeforeStart)`.
   - Otherwise sets `invalid_at = Some(point)`, preserving `valid_at` and guaranteeing CLM-1 on the result.
 - **CLM-5 (Non-Overlapping History):** `validate_incarnation_history` rejects any pair of rows sharing logical claim identity with overlapping intervals, and rejects any pair of active different-object deterministic/stable-source singleton claims in the same scope with overlapping intervals.
+- **CLM-6 (A Claim Said Again):** A claim that is stored and still open is extended when the same source makes it again. It keeps its record and its interval, and it takes the new evidence. An earlier start, another end or another meaning (fact, description, truth, confidence, or a field that readers rank) needs an explicit correction. So does a claim about a time that has already ended.
+- **CLM-7 (One Value at a Time):** A deterministic claim with a singleton predicate ends every other open value from the same source at its own start. A claim that was said before starts where its record does. It is refused if such a value started at the same time or later.
+- **CLM-8 (Settled Once):** The record and the superseded claims are chosen while the write is prepared. A chosen write keeps the history valid by `CLM-5`. It never changes the start of a stored claim, or a claim that has ended.
 
 ## 4. Semantic Mutation Validation & Lowering (`potpie_core::mutations`)
 

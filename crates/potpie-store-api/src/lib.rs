@@ -494,6 +494,14 @@ pub trait GraphMutationDoor: Send + Sync {
 pub trait ClaimQuery: Send + Sync {
     fn find_claims(&self, filter: &ClaimQueryFilter) -> Result<Vec<ClaimRow>, StoreError>;
 
+    /// The claims with these record IDs, also the ended and the retired ones.
+    /// An ID that the pot does not have is left out.
+    fn claims_by_id(
+        &self,
+        pot_id: &PotId,
+        record_ids: &[String],
+    ) -> Result<Vec<ClaimRow>, StoreError>;
+
     fn entity_labels(
         &self,
         pot_id: &PotId,

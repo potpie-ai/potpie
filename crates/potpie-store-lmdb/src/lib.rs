@@ -26,7 +26,7 @@ use potpie_core::snapshot::{
     normalize_snapshot_v2, validate_snapshot_merge, SnapshotClaim, SnapshotEntity, SnapshotV2,
     SNAPSHOT_FORMAT_VERSION,
 };
-use potpie_store_api::delta::{Change, Delta, GraphView};
+use potpie_store_api::delta::{Change, ClaimView, Delta, GraphView};
 use potpie_store_api::{
     AppliedMutation, ClaimQuery, ClaimQueryFilter, ClaimSummary, CommitDetail, CommitSummary,
     EntityKey, Fingerprint, GraphAnalytics, GraphCounts, GraphEntity, GraphFreshness,
@@ -113,20 +113,11 @@ struct TxnView<'a, 'env> {
     txn: &'a mut RwTxn<'env>,
 }
 
-impl GraphView for TxnView<'_, '_> {
+impl ClaimView for TxnView<'_, '_> {
     type Error = TxnErr;
 
-    fn entity(&mut self, key: &str) -> Result<Option<GraphEntity>, TxnErr> {
-        Ok(read_entity(self.db, self.txn, key)?)
-    }
-
     fn claim(&mut self, record_id: &str) -> Result<Option<ClaimRow>, TxnErr> {
-        let Some(ordinal) = claim_ordinal(self.db, self.txn, record_id)? else {
-            return Ok(None);
-        };
-        let stored = self.db.claims.get(self.txn, &ordinal);
-        let stored = stored.map_err(TxnErr::from_heed)?;
-        Ok(stored.map(decode).transpose()?)
+        Ok(read_claim(self.db, self.txn, record_id)?)
     }
 
     fn claims_from(&mut self, subject: &str, predicate: &str) -> Result<Vec<ClaimRow>, TxnErr> {
@@ -142,6 +133,12 @@ impl GraphView for TxnView<'_, '_> {
         found |= read_bitmap(&self.db.idx_object, self.txn, entity)?;
         Ok(read_claims(self.db, self.txn, &found)?)
     }
+}
+
+impl GraphView for TxnView<'_, '_> {
+    fn entity(&mut self, key: &str) -> Result<Option<GraphEntity>, TxnErr> {
+        Ok(read_entity(self.db, self.txn, key)?)
+    }
 
     fn new_id(&mut self, prefix: &str) -> Result<String, TxnErr> {
         self.db.alloc_id(self.txn, prefix)
@@ -155,6 +152,18 @@ fn claim_ordinal(db: &PotDb, txn: &RoTxn<'_>, record_id: &str) -> Result<Option<
     db.claim_by_record_id
         .get(txn, record_id)
         .map_err(map_heed_err)
+}
+
+fn read_claim(
+    db: &PotDb,
+    txn: &RoTxn<'_>,
+    record_id: &str,
+) -> Result<Option<ClaimRow>, StoreError> {
+    let Some(ordinal) = claim_ordinal(db, txn, record_id)? else {
+        return Ok(None);
+    };
+    let stored = db.claims.get(txn, &ordinal).map_err(map_heed_err)?;
+    stored.map(decode).transpose()
 }
 
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
@@ -573,6 +582,18 @@ impl ClaimQuery for LmdbStore {
                 out.truncate(limit);
             }
             Ok(out)
+        })
+    }
+
+    fn claims_by_id(
+        &self,
+        pot_id: &PotId,
+        record_ids: &[String],
+    ) -> Result<Vec<ClaimRow>, StoreError> {
+        let db = self.pool.get_or_open(pot_id)?;
+        db.read_txn(|rtxn| {
+            let found = record_ids.iter().map(|id| read_claim(&db, rtxn, id));
+            found.filter_map(Result::transpose).collect()
         })
     }
 
@@ -1573,6 +1594,7 @@ mod tests {
     fn lmdb_passes_mutation_door_conformance() {
         let (_dir, store) = temp_store();
         conformance::verify_mutation_door_contract(&store);
+        conformance::verify_settled_write_contract(&store);
     }
 
     #[test]
