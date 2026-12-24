@@ -453,6 +453,9 @@ _CONTENT_FILTERS = (
     "exact_text_pattern",
     "environment_in",
     "truth_in",
+    "subject_label",
+    "object_label",
+    "endpoint_label",
 )
 
 

@@ -60,7 +60,8 @@ PARTIAL_PROPERTY = "prov_partial"
 #: Upper case, so no normalized repository can equal it.
 NO_REPOSITORY = "NONE"
 
-_RECORDED_PROPERTIES = (
+#: What an element records about where it came from.
+RECORDED_PROPERTIES = (
     REPOSITORIES_PROPERTY,
     SOURCES_PROPERTY,
     AUTHORS_PROPERTY,
@@ -267,7 +268,7 @@ def record_sources(
     callback records nothing.
     """
     for item in (*batch.entity_upserts, *batch.edge_upserts):
-        for recorded in _RECORDED_PROPERTIES:
+        for recorded in RECORDED_PROPERTIES:
             item.properties.pop(recorded, None)
     if repository is None and source_id is None and author is None:
         return

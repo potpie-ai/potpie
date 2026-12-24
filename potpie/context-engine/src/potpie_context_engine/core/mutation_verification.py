@@ -25,6 +25,12 @@ from .repository_visibility import documents_hidden
 
 _LOG = logging.getLogger(__name__)
 
+_QUALITY_NOT_CHECKED: Mapping[str, Any] = {
+    "status": "not_checked",
+    "unsupported": (),
+    "checked_reports": (),
+}
+
 
 def inconclusive_verification(*, plan_id, pot_id, detail, unsupported=(), status=None):
     return GraphIngestionVerificationResult(
@@ -126,7 +132,12 @@ def _verify_ingestion_commit(
         )
         if content["mismatches"]:
             content["outcome"] = "mismatched"
-    after_quality = quality_snapshot(backend, pot_id=pot_id, definition=definition)
+    # Findings and revisions over the whole pot move with what any source writes.
+    whole_pot = not documents_hidden(allowed)
+    if whole_pot:
+        after_quality = quality_snapshot(backend, pot_id=pot_id, definition=definition)
+    else:
+        before_quality, after_quality = None, _QUALITY_NOT_CHECKED
     after_versions = _subgraph_versions(backend, pot_id)
     if before_versions != after_versions:
         return inconclusive_verification(
@@ -135,14 +146,16 @@ def _verify_ingestion_commit(
             detail="graph revision changed during verification; no coherent result was established",
         )
     before_counts = _quality_count_map(before_quality)
-    after_counts = _quality_count_map(after_quality)
+    after_counts = _quality_count_map(after_quality) if whole_pot else {}
     deltas = _quality_count_delta(before_counts, after_counts) if before_quality else {}
     regressions = _quality_regressions(
         before_quality=before_quality, after_quality=after_quality, deltas=deltas
     )
     unsupported = tuple(after_quality["unsupported"])
     warnings = []
-    if before_quality is None:
+    if not whole_pot:
+        warnings.append("graph quality covers the whole pot and was not checked")
+    elif before_quality is None:
         warnings.append(
             "pre-commit quality baseline unavailable; quality regression comparison skipped"
         )
@@ -174,7 +187,7 @@ def _verify_ingestion_commit(
         status = "partial"
         warnings.append("some verification checks are unavailable for this backend")
         recommended = "Use graph status to inspect backend capabilities."
-    elif after_quality["status"] not in {"ok", "empty"}:
+    elif whole_pot and after_quality["status"] not in {"ok", "empty"}:
         status = "watch"
         warnings.append(f"graph quality status is {after_quality['status']}")
     elif outcome == "superseded_retracted":
@@ -195,23 +208,22 @@ def _verify_ingestion_commit(
         plan_id=record.plan_id,
         pot_id=pot_id,
         claim_keys=claim_keys,
-        checked_revision=after_versions["_global"],
+        checked_revision=after_versions["_global"] if whole_pot else None,
         verified_at=query_time,
         readback_claim_keys=content.get("readback_claim_keys", ()),
         missing_claim_keys=content.get("missing_claim_keys", ()),
         readback_count=content.get("readback_count", 0),
         content_readback=content,
         quality_status=str(after_quality["status"]),
-        # Counts over the whole pot move with what any source writes.
-        quality_counts={} if documents_hidden(allowed) else after_counts,
-        quality_delta={} if documents_hidden(allowed) else deltas,
-        quality_regressions={} if documents_hidden(allowed) else regressions,
+        quality_counts=after_counts,
+        quality_delta=deltas,
+        quality_regressions=regressions,
         checked_reports=tuple(after_quality["checked_reports"]),
         warnings=tuple(warnings),
         unsupported=unsupported,
         detail=detail,
         recommended_next_action=recommended,
-        subgraph_versions=after_versions,
+        subgraph_versions=after_versions if whole_pot else {},
     )
 
 

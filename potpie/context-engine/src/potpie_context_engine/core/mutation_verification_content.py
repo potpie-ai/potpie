@@ -21,7 +21,7 @@ from .claim_codec import (
 from .claim_lifecycle import REVIEW_FIELDS
 from .claim_preparation import assertion_row
 from .ports.claim_query import AllowedSources, ClaimQueryFilter
-from .repository_visibility import WITHHELD, disallowed_knew
+from .repository_visibility import RECORDED_PROPERTIES, WITHHELD, disallowed_knew
 
 
 @dataclass
@@ -139,7 +139,8 @@ def claim_content_readback(
 
     The comparison reads everything. Of an element that a source or author
     ``allowed`` hides has known since, only that it differs is told, not what
-    is stored or when it holds.
+    is stored or when it holds. Where an element came from is compared only
+    for a reader of everything: the plan holds the sources it had before.
     """
     batch = record.lowered_batch
     if batch is None:
@@ -182,7 +183,7 @@ def claim_content_readback(
         else:
             if row.claim_key:
                 readback_keys.append(row.claim_key)
-            differences = _claim_differences(intended, row)
+            differences = _claim_differences(intended, row, allowed)
             # A later shortening/retirement changes current lifecycle without
             # disputing the original receipt. Widening/removing an end remains a
             # mismatch; there is no evidence here of why any change occurred.
@@ -290,7 +291,7 @@ def claim_content_readback(
     }
 
 
-def _claim_differences(intended, row):
+def _claim_differences(intended, row, allowed):
     differences = {}
     for name, value in intended.fields.items():
         actual = getattr(row, name)
@@ -315,6 +316,7 @@ def _claim_differences(intended, row):
             if k not in row.temporal_diagnostics
         },
         row.properties,
+        allowed,
     )
     if property_diff:
         differences["properties"] = property_diff
@@ -347,7 +349,7 @@ def _entity_readback(backend, pot_id, entities, allowed):
         actual = backend.claim_query.entity_properties(pot_id=pot_id, entity_key=key)
         differences = {
             "properties." + k: v
-            for k, v in _property_differences(props, actual).items()
+            for k, v in _property_differences(props, actual, allowed).items()
         }
         if key not in labels:
             differences["entity"] = {"expected": "present", "actual": "missing"}
@@ -370,9 +372,11 @@ def _withheld(differences):
     }
 
 
-def _property_differences(expected, actual):
+def _property_differences(expected, actual, allowed):
     differences = {}
     for key, value in expected.items():
+        if allowed is not None and key in RECORDED_PROPERTIES:
+            continue
         found = _normalize_persisted_json(value, actual.get(key))
         if _comparison(value, temporal=key in ENTITY_TEMPORAL_FIELDS) != _comparison(
             found, temporal=key in ENTITY_TEMPORAL_FIELDS

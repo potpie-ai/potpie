@@ -107,9 +107,10 @@ def propose_mutation(
         matching = _plan_for_idempotency_key(
             self.plan_store, pot_id=pot_id, idempotency_key=idempotency_key
         )
-        if matching is not None and _hidden_from_writer(self, matching):
+        while matching is not None and _hidden_from_writer(self, matching):
             # Someone else's plan holds the key, and this caller may not learn
-            # of it: the write goes on under a key of the caller's own.
+            # of it: the write goes on under a key of the caller's own, or the
+            # next one if a hidden plan was saved under that too.
             idempotency_key = _own_key(self, idempotency_key, pot_id)
             payload_with_pot["idempotency_key"] = idempotency_key
             matching = _plan_for_idempotency_key(

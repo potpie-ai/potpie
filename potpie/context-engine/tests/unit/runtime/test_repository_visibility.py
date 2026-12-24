@@ -44,6 +44,7 @@ pytestmark = pytest.mark.unit
 POT = "pot"
 REPO_A = "github.com/acme/a"
 REPO_B = "github.com/acme/b"
+REPO_C = "github.com/acme/c"
 KEYS = ("service:a", "service:b", "service:c", "service:d")
 
 
@@ -1536,6 +1537,29 @@ def test_a_key_taken_by_a_hidden_plan_during_a_proposal_is_not_told():
         assert mine.ok and bobs.plan_id not in str(mine.to_dict())
 
 
+def test_a_hidden_plan_under_a_callers_own_key_is_not_told_either():
+    def propose(host: _Host, who: str, name: str, key: str):
+        host.author, host.viewer = NoteAuthor(who), who
+        return host.runtime.propose(
+            {"operations": [_link(name)], "idempotency_key": key}, pot_id=POT
+        )
+
+    # The key alice's write goes on under when a hidden plan holds "k".
+    host = _Host()
+    propose(host, "bob", "b", "k")
+    mine = propose(host, "alice", "a", "k")
+    saved = host.runtime.plan_store.get(pot_id=POT, plan_id=mine.plan_id)
+    own = saved.original_payload["idempotency_key"]
+    assert own != "k"
+
+    host = _Host()
+    bobs = [propose(host, "bob", "b", key).plan_id for key in ("k", own)]
+    for name in ("b", "a"):
+        mine = propose(host, "alice", name, "k")
+        assert not any(plan in str(mine.to_dict()) for plan in bobs)
+    assert propose(host, "alice", "b", "k").plan_id not in bobs
+
+
 def test_an_import_can_commit_its_own_plan_whatever_its_caller_may_read():
     host = _Host()
     host.allowed, host.allowed_ids = [REPO_A], [1]
@@ -1582,6 +1606,47 @@ def test_verification_tells_only_that_a_hidden_writer_changed_the_content(notes)
     # A reader of everything still sees what is stored.
     host.viewer = host.allowed = host.allowed_ids = None
     assert "their secret" in str(host.runtime.verify_commit(mine, pot_id=POT))
+
+
+def test_verification_does_not_move_with_what_hidden_sources_write():
+    host = _Host()
+    # A source the reader may not open knew service:b before their own did.
+    host.write(REPO_B, "service:b", subject="service:x", name="b", source_id=2)
+    host.source, host.source_id = REPO_A, 1
+    plan = host.runtime.propose({"operations": [_link("b")]}, pot_id=POT)
+    # Saves the quality of the pot to compare with.
+    assert host.runtime.commit(
+        plan.plan_id, pot_id=POT, verify=True, defer_verification=True
+    ).ok
+
+    def verify(allowed: list[str] | None, ids: list[int] | None) -> dict:
+        host.allowed, host.allowed_ids = allowed, ids
+        answer = host.runtime.verify_commit(plan.plan_id, pot_id=POT).to_dict()
+        host.allowed = host.allowed_ids = None
+        answer.pop("verified_at")
+        return answer
+
+    before = verify([REPO_A], [1])
+    whole = verify(None, None)
+    assert before["ok"] and before["quality_status"] == "not_checked"
+
+    # Another one adds a finding, and says what service:b is already called.
+    host.write(REPO_C, "service:b", subject="service:y", name="b", source_id=3)
+    weak = _link("d") | {"truth": "agent_claim", "confidence": 0.1}
+    weak["object"] = {"key": "service:d", "type": "Service"}
+    finding = host.runtime.propose({"operations": [weak]}, pot_id=POT)
+    assert finding.ok, finding
+    assert host.runtime.commit(finding.plan_id, pot_id=POT).ok
+    assert verify([REPO_A], [1]) == before
+    changed = verify(None, None)
+    assert changed["checked_revision"] > whole["checked_revision"]
+    assert changed["quality_counts"] != whole["quality_counts"]
+
+    # Once it renames service:b, that it did is told, and not who knew it.
+    host.write(REPO_C, "service:b", subject="service:w", name="c", source_id=3)
+    renamed = verify([REPO_A], [1])
+    assert renamed["status"] == "degraded"
+    assert REPO_B not in str(renamed) and REPO_C not in str(renamed)
 
 
 async def test_commit_details_withhold_another_authors_previous_note(tmp_path):
@@ -1736,6 +1801,10 @@ def test_what_an_opened_claim_hides_cannot_be_found_out_by_asking():
         {"source_ref_in": ("repo:manifest",)},
         {"truth_in": ("source_observation",)},
         {"exact_text_in": ("outage",)},
+        # The other end shows by its key alone, so not what kind it is.
+        {"subject_label": "Service"},
+        {"object_label": "Service"},
+        {"endpoint_label": "Service"},
         {"predicate_in": ("OWNED_BY",)},
     ):
         assert found(**asked) == [], asked
