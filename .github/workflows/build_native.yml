@@ -121,7 +121,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           docker run --rm -v "$PWD:/repo:ro" -e HOME=/root -e EXPECT_UI_URL -e EXPECT_API_URL debian:12-slim sh -ec '
-            apt-get -qq update && apt-get -qq install -y ca-certificates git >/dev/null
+            apt-get -qq update && apt-get -qq install -y ca-certificates curl git >/dev/null
             ! command -v python3
             bash /repo/scripts/smoke_native.sh /repo/artifacts/*
           '

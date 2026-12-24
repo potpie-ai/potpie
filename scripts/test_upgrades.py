@@ -12,7 +12,9 @@ For every Python release since 2.0.0, in a fresh home:
 5. put the backup back, let the old release read and write again, and upgrade
    once more;
 6. check that the native release reads the old learning, writes a new one, and
-   refuses the old plan and a restore that would lose the new write.
+   refuses the old plan and a restore that would lose the new write;
+7. check that a damaged backup, a lost catalog and a lost ``format.json`` stop
+   it before it changes anything.
 
 Usage::
 
@@ -27,6 +29,7 @@ Exits non-zero when any step of any upgrade fails.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import json
 import os
@@ -36,6 +39,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from collections.abc import Iterator
 from pathlib import Path
 
 FIRST_RELEASE = (2, 0, 0)
@@ -246,12 +250,7 @@ def upgrade(old: Path, new: Path, case: Upgrade) -> list[str]:
     setup += ["--agent", "default"]
 
     def refused(step: str, code: str, *args: str) -> None:
-        done = case.run_quietly(new, f"new: {step}", *args, stdin="")
-        case.check(
-            f"new: {step} is refused",
-            done.returncode != 0 and code in done.stdout,
-            f"({code} missing: {(done.stdout + done.stderr).strip()[-300:]})",
-        )
+        _refused(new, case, step, code, *args)
 
     if case.old_daemon_running:
         old_pid = _recorded_pid(case.home)
@@ -292,20 +291,44 @@ def upgrade(old: Path, new: Path, case: Upgrade) -> list[str]:
     marker = json.loads((case.home / "format.json").read_text(encoding="utf-8"))
     case.check("new: home has format 4", marker["format"] == 4, f"({marker})")
     case.run(new, "new: daemon stop", "daemon", "stop")
-    refused(
-        "a restore that would lose a write",
-        "home_has_new_writes",
-        "--json",
-        "setup",
-        "--restore-backup",
-    )
+    refused("a restore that would lose a write", "home_has_new_writes", *_RESTORE)
+    with _hidden(case.home / "pots.json"):
+        refused("a restore without the catalog", "catalog_incomplete", *_RESTORE)
+    with _hidden(case.home / "format.json"):
+        refused("setup without the marker", "home_format_lost", *setup)
+    found = case.search(new, "new: search after the refusals")
+    case.check("new: still has both", "alpha" in found and "beta" in found, "(lost)")
+    case.run_quietly(new, "new: daemon stop", "daemon", "stop", stdin="")
     return case.failures
+
+
+def _refused(new: Path, case: Upgrade, step: str, code: str, *args: str) -> None:
+    done = case.run_quietly(new, f"new: {step}", *args, stdin="")
+    case.check(
+        f"new: {step} is refused",
+        done.returncode != 0 and code in done.stdout,
+        f"({code} missing: {(done.stdout + done.stderr).strip()[-300:]})",
+    )
+
+
+@contextlib.contextmanager
+def _hidden(path: Path) -> Iterator[None]:
+    """Takes a file away, and puts it back over what is there then."""
+    aside = path.with_name(path.name + ".aside")
+    path.rename(aside)
+    try:
+        yield
+    finally:
+        aside.replace(path)
 
 
 def go_back(old: Path, new: Path, case: Upgrade) -> list[str]:
     """Undo the upgrade, and use the old release as if it never happened."""
     case.run_quietly(new, "new: daemon stop", "daemon", "stop", stdin="")
-    case.run(new, "new: restore", "--json", "setup", "--restore-backup")
+    backup = [one for one in (case.home / "backups").rglob("*") if one.is_file()]
+    with _hidden(max(backup, key=lambda one: one.stat().st_size)):
+        _refused(new, case, "a restore from half a backup", "backup_damaged", *_RESTORE)
+    case.run(new, "new: restore", *_RESTORE)
     if case.backend:
         # 2.0.0 to 2.0.2 forget the backend of `setup` when their daemon stops.
         case.env["CONTEXT_ENGINE_BACKEND"] = case.backend
@@ -323,6 +346,7 @@ def go_back(old: Path, new: Path, case: Upgrade) -> list[str]:
     return case.failures
 
 
+_RESTORE = ("--json", "setup", "--restore-backup")
 _SEARCH = ("--json", "search", "Upgrade marker")
 
 

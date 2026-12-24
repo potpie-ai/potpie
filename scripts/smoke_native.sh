@@ -14,6 +14,8 @@ unset CONTEXT_ENGINE_HOME CONTEXT_ENGINE_EMBEDDER ORT_DYLIB_PATH XDG_CONFIG_HOME
 unset POTPIE_UI_URL POTPIE_API_URL
 mkdir -p "$HOME" "$work/repo"
 
+command -v curl >/dev/null || { echo "this test needs curl" >&2; exit 1; }
+
 if [[ "$archive" == *.zip ]]; then
     export USERPROFILE="$(cygpath -w "$HOME")"
     export POTPIE_INSTALL_DIR="$(cygpath -w "$POTPIE_INSTALL_DIR")"
@@ -57,7 +59,11 @@ rm -rf "$accounts"
 echo "--- the built-in embedder"
 potpie telemetry disable >/dev/null
 potpie setup --embeddings local --agent claude
-test -f "$HOME/.claude/skills/potpie-cli/SKILL.md" || ls -R "$HOME/.claude"
+test -f "$HOME/.claude/skills/potpie-cli/SKILL.md" || {
+    echo "setup installed no skill" >&2
+    ls -R "$HOME/.claude" >&2 || true
+    exit 1
+}
 record 'Keep invoices in Postgres because they need transactions'
 record 'Retry a failed job three times with a growing delay'
 record 'Ship the mobile app every second Thursday'
@@ -77,9 +83,14 @@ expect 'Retry a failed job' "$found" <<<"$found"
 
 echo "--- the explorer"
 url="$(potpie --json ui --no-open | sed -n 's/.*"\(http[^"]*\)".*/\1/p' | head -1)"
-if command -v curl >/dev/null; then
-    page="$(curl -fsSL -c "$work/cookies" -b "$work/cookies" "$url")"
-    expect '/assets/' "$page" <<<"$page"
+page="$(curl -fsSL -c "$work/cookies" -b "$work/cookies" "$url")"
+expect '/assets/' "$page" <<<"$page"
+api="${url%%/ui\?*}/ui/api"
+found="$(curl -fsS -b "$work/cookies" "$api/search?q=invoices")"
+expect 'Keep invoices' "$found" <<<"$found"
+if curl -fsS "$api/pots" >/dev/null 2>&1; then
+    echo "the explorer answers someone who did not sign in" >&2
+    exit 1
 fi
 
 echo "--- installing again keeps the data"
