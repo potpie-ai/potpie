@@ -7,7 +7,7 @@
 //! 3. Strict wire request decoding (`400`, rejecting unknown fields)
 //! 4. Compatibility ticket verification & daemon control (`handshake`, `status`, `shutdown`)
 //! 5. `OperationCoordinator` lifecycle/drain gate (`503 daemon_draining`) and ordered locking
-//! 6. `LocalPotCatalog` selector resolution (refusing archived pots) + `EngineRuntime` dispatch
+//! 6. Pot selection (SEL-1 to SEL-6) + `EngineRuntime` dispatch
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,9 +28,10 @@ use potpie_protocol::{
     PROTOCOL_VERSION,
 };
 
-use crate::config::{LocalPotCatalog, LocalStateError};
+use crate::config::LocalPotCatalog;
 use crate::coordinator::OperationCoordinator;
 use crate::protocol::{conflict_requirements, draft_catalog_fingerprint, implemented, served};
+use crate::selection::{catalog_unavailable, select};
 use crate::service::EngineRuntime;
 
 pub const STATELESS_TICKET: &str = "stateless";
@@ -537,7 +538,7 @@ where
         }
         .ok_or_else(|| failed(internal(request_id)))?;
 
-        let pot_id = self.resolve_selector(&request.selector).map_err(failed)?;
+        let pot_id = self.select(&request.selector, operation).map_err(failed)?;
         if !is_confirmed(
             operation,
             &request.selector,
@@ -572,41 +573,9 @@ where
             .map_err(failed)
     }
 
-    fn resolve_selector(&self, selector: &Selector) -> Result<PotId, BoundaryError> {
-        let pot_ref = match selector {
-            Selector::Active => None,
-            Selector::Explicit(value) => Some(value.as_str()),
-            // The active pot may not be the repository's, so using it instead
-            // could write to the wrong pot.
-            Selector::Repository(_) => {
-                return Err(BoundaryError::selection(
-                    "context_selection_unavailable",
-                    "this daemon cannot select a pot by repository yet",
-                )
-                .next_action("name the pot with '--pot <id-or-name>'"))
-            }
-        };
-        match self.pots.resolve_live_pot(pot_ref) {
-            Ok(record) => Ok(PotId(record.pot_id)),
-            Err(LocalStateError::PotArchived(name)) => Err(BoundaryError::selection(
-                "pot_archived",
-                format!("Pot '{name}' is archived, so it cannot be used as a target."),
-            )),
-            Err(LocalStateError::PotNotFound(name)) => Err(BoundaryError::selection(
-                "pot_not_found",
-                format!("No pot matching '{name}'."),
-            )
-            .next_action("run 'potpie pot list'")),
-            Err(LocalStateError::NoActivePot) => {
-                Err(BoundaryError::selection("no_active_pot", "No active pot.")
-                    .next_action("create a pot with 'potpie pot create <name>'"))
-            }
-            Err(_) => Err(BoundaryError::selection(
-                "context_selection_unavailable",
-                "Potpie could not read the pot catalog.",
-            )
-            .retry(RetryPosture::Safe)),
-        }
+    fn select(&self, selector: &Selector, operation: Operation) -> Result<PotId, BoundaryError> {
+        let state = self.pots.load().map_err(|_| catalog_unavailable())?;
+        select(&state, selector, operation).map(|pot| PotId(pot.pot_id.clone()))
     }
 }
 
@@ -1274,7 +1243,6 @@ mod tests {
                 "request_id": request_id
             })
         };
-        let repository = serde_json::json!({ "kind": "repository", "value": "github.com/a/b" });
         let cases = [
             (
                 ask("catalog", explicit("none"), null.clone()),
@@ -1285,11 +1253,6 @@ mod tests {
                 ask("catalog", explicit("old"), null.clone()),
                 200,
                 "pot_archived",
-            ),
-            (
-                ask("catalog", repository, null.clone()),
-                200,
-                "context_selection_unavailable",
             ),
             (
                 ask("commit_status", active.clone(), null.clone()),

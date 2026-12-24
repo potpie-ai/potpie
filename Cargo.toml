@@ -28,6 +28,7 @@ axum = "0.8"
 clap = { version = "4", features = ["derive"] }
 http = "1"
 http-body-util = "0.1"
+indexmap = { version = "2", features = ["serde"] }
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1"] }
 roaring = "0.11"

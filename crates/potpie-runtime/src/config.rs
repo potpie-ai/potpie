@@ -9,12 +9,13 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
-use potpie_protocol::PROTOCOL_RANGE;
+use potpie_protocol::{JsonMap, PROTOCOL_RANGE};
 
 pub const DISCOVERY_SCHEMA_VERSION: u32 = 1;
 pub const DISCOVERY_FILENAME: &str = "discovery.json";
@@ -473,18 +474,38 @@ pub struct PotRecord {
     pub name: String,
     #[serde(default)]
     pub archived: bool,
+    /// Fields this build does not use, such as `settings`. A save keeps them.
+    #[serde(flatten)]
+    pub other: JsonMap,
 }
 
+/// `pots.json`, which the Python release reads and writes too. Pots keep the
+/// order in which they were created.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PotsFile {
     #[serde(default)]
-    pub pots: BTreeMap<String, PotRecord>,
+    pub pots: IndexMap<String, PotRecord>,
     #[serde(default)]
     pub active: Option<String>,
     #[serde(default)]
-    pub sources: BTreeMap<String, serde_json::Value>,
+    pub sources: IndexMap<String, Vec<SourceRecord>>,
     #[serde(default)]
-    pub repo_defaults: BTreeMap<String, String>,
+    pub repo_defaults: IndexMap<String, String>,
+    #[serde(flatten)]
+    pub other: JsonMap,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceRecord {
+    pub source_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub location: Option<String>,
+    #[serde(flatten)]
+    pub other: JsonMap,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -510,26 +531,51 @@ impl LocalPotCatalog {
     }
 
     pub fn load(&self) -> Result<PotsFile, LocalStateError> {
-        let p = self.path();
-        if !p.exists() {
+        let path = self.path();
+        let raw = match fs::read(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PotsFile::default()),
+            Err(source) => return Err(LocalStateError::Io { path, source }),
+        };
+        if raw.trim_ascii().is_empty() {
             return Ok(PotsFile::default());
         }
-        let raw = fs::read(&p).map_err(|e| LocalStateError::Io {
-            path: p.clone(),
-            source: e,
-        })?;
         serde_json::from_slice(&raw).map_err(|e| LocalStateError::CorruptJson {
-            path: p,
+            path,
             message: e.to_string(),
         })
     }
 
-    pub fn save(&self, state: &PotsFile) -> Result<(), LocalStateError> {
-        let bytes = serde_json::to_vec_pretty(state).map_err(|e| LocalStateError::CorruptJson {
-            path: self.path(),
-            message: e.to_string(),
-        })?;
-        atomic_write_file(&self.path(), &bytes, true)
+    /// Reads the catalog, changes it and replaces it under the lock that the
+    /// Python release takes too. An error leaves the file as it was.
+    fn update<T>(
+        &self,
+        change: impl FnOnce(&mut PotsFile) -> Result<T, LocalStateError>,
+    ) -> Result<T, LocalStateError> {
+        // A linked catalog stays a link, and its lock is next to the target.
+        let path = fs::canonicalize(self.path()).unwrap_or_else(|_| self.path());
+        let lock_path = path.with_extension("json.lock");
+        let _lock = fs::create_dir_all(&self.home)
+            .and_then(|()| {
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&lock_path)
+            })
+            .and_then(|file| file.lock().map(|()| file))
+            .map_err(|source| LocalStateError::Io {
+                path: lock_path,
+                source,
+            })?;
+        let mut state = self.load()?;
+        let changed = change(&mut state)?;
+        let bytes =
+            serde_json::to_vec_pretty(&state).map_err(|e| LocalStateError::CorruptJson {
+                path: path.clone(),
+                message: e.to_string(),
+            })?;
+        atomic_write_file(&path, &bytes, true)?;
+        Ok(changed)
     }
 
     pub fn list_pots(&self) -> Result<Vec<PotSummary>, LocalStateError> {
@@ -573,86 +619,53 @@ impl LocalPotCatalog {
                 message: "pot name cannot be empty".into(),
             });
         }
-        let mut state = self.load()?;
-        if let Some(existing_id) = state
-            .pots
-            .values()
-            .find(|r| r.name == trimmed && !r.archived)
-            .map(|r| r.pot_id.clone())
-        {
-            if set_active {
-                state.active = Some(existing_id.clone());
-                self.save(&state)?;
+        self.update(|state| {
+            let existing = state
+                .pots
+                .values()
+                .find(|r| r.name == trimmed && !r.archived)
+                .map(|r| r.pot_id.clone());
+            let created = existing.is_none();
+            let pot_id = existing.unwrap_or_else(|| {
+                let hex = Uuid::new_v4().simple().to_string();
+                format!("pot_{}", &hex[..12])
+            });
+            if created {
+                let record = PotRecord {
+                    pot_id: pot_id.clone(),
+                    name: trimmed.to_string(),
+                    archived: false,
+                    other: JsonMap::new(),
+                };
+                state.pots.insert(pot_id.clone(), record);
             }
-            let r = &state.pots[&existing_id];
-            return Ok((
-                PotSummary {
-                    pot_id: r.pot_id.clone(),
-                    name: r.name.clone(),
-                    archived: r.archived,
-                    active: state.active.as_deref() == Some(r.pot_id.as_str()),
-                },
-                false,
-            ));
-        }
-
-        let hex = Uuid::new_v4().simple().to_string();
-        let pot_id = format!("pot_{}", &hex[..12]);
-        let rec = PotRecord {
-            pot_id: pot_id.clone(),
-            name: trimmed.to_string(),
-            archived: false,
-        };
-        state.pots.insert(pot_id.clone(), rec.clone());
-        if set_active || state.active.is_none() {
-            state.active = Some(pot_id.clone());
-        }
-        self.save(&state)?;
-        Ok((
-            PotSummary {
-                pot_id: rec.pot_id.clone(),
-                name: rec.name,
-                archived: false,
-                active: state.active.as_deref() == Some(rec.pot_id.as_str()),
-            },
-            true,
-        ))
+            if set_active || (created && state.active.is_none()) {
+                state.active = Some(pot_id.clone());
+            }
+            Ok((summary(state, &pot_id), created))
+        })
     }
 
     pub fn use_pot(&self, pot_ref: &str) -> Result<PotSummary, LocalStateError> {
-        let mut state = self.load()?;
-        let found = find_pot_in_state(&state, pot_ref)?;
-        if found.archived {
-            return Err(LocalStateError::PotArchived(found.pot_id.clone()));
-        }
-        let id = found.pot_id.clone();
-        state.active = Some(id.clone());
-        self.save(&state)?;
-        let r = &state.pots[&id];
-        Ok(PotSummary {
-            pot_id: r.pot_id.clone(),
-            name: r.name.clone(),
-            archived: false,
-            active: true,
+        self.update(|state| {
+            let found = find_pot_in_state(state, pot_ref)?;
+            if found.archived {
+                return Err(LocalStateError::PotArchived(found.pot_id.clone()));
+            }
+            let id = found.pot_id.clone();
+            state.active = Some(id.clone());
+            Ok(summary(state, &id))
         })
     }
 
     pub fn archive(&self, pot_ref: &str) -> Result<PotSummary, LocalStateError> {
-        let mut state = self.load()?;
-        let id = find_pot_in_state(&state, pot_ref)?.pot_id.clone();
-        if let Some(rec) = state.pots.get_mut(&id) {
-            rec.archived = true;
-        }
-        if state.active.as_deref() == Some(id.as_str()) {
-            state.active = None;
-        }
-        self.save(&state)?;
-        let r = &state.pots[&id];
-        Ok(PotSummary {
-            pot_id: r.pot_id.clone(),
-            name: r.name.clone(),
-            archived: true,
-            active: false,
+        self.update(|state| {
+            let id = find_pot_in_state(state, pot_ref)?.pot_id.clone();
+            state.pots[&id].archived = true;
+            if state.active.as_ref() == Some(&id) {
+                state.active = None;
+            }
+            Ok(summary(state, &id))
         })
     }
 
@@ -681,26 +694,33 @@ impl LocalPotCatalog {
     }
 }
 
-fn find_pot_in_state<'a>(
+fn summary(state: &PotsFile, pot_id: &str) -> PotSummary {
+    let record = &state.pots[pot_id];
+    PotSummary {
+        pot_id: record.pot_id.clone(),
+        name: record.name.clone(),
+        archived: record.archived,
+        active: state.active.as_deref() == Some(pot_id),
+    }
+}
+
+/// A live pot wins over an archived one, and in each group an ID over a name.
+pub(crate) fn find_pot_in_state<'a>(
     state: &'a PotsFile,
     pot_ref: &str,
 ) -> Result<&'a PotRecord, LocalStateError> {
-    if let Some(exact) = state.pots.get(pot_ref) {
-        return Ok(exact);
-    }
-    if let Some(live) = state
-        .pots
-        .values()
-        .find(|r| r.name == pot_ref && !r.archived)
-    {
-        return Ok(live);
-    }
-    if let Some(arch) = state
-        .pots
-        .values()
-        .find(|r| r.name == pot_ref && r.archived)
-    {
-        return Ok(arch);
+    let by_id = state.pots.get(pot_ref);
+    let named = |archived: bool| {
+        let id = by_id.filter(|pot| pot.archived == archived);
+        id.or_else(|| {
+            state
+                .pots
+                .values()
+                .find(|pot| pot.name == pot_ref && pot.archived == archived)
+        })
+    };
+    if let Some(found) = named(false).or_else(|| named(true)) {
+        return Ok(found);
     }
     Err(LocalStateError::PotNotFound(pot_ref.to_string()))
 }
@@ -856,5 +876,59 @@ pub fn remove_daemon_records(home: &Path, expected_instance_id: &str) {
     let _ = fs::remove_file(home.join(PID_FILENAME));
     if disc.transport.kind == "uds" {
         let _ = fs::remove_file(Path::new(&disc.transport.address));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_catalog_change_keeps_unknown_fields_and_pot_order() {
+        let home = tempfile::tempdir().unwrap();
+        let written = r#"{
+            "schema": 7,
+            "pots": {
+                "pot_z": {"pot_id": "pot_z", "name": "z", "settings": {"search.code": "on"}},
+                "pot_a": {"pot_id": "pot_a", "name": "a", "archived": true}
+            },
+            "active": null,
+            "sources": {"pot_z": [{"source_id": "s", "kind": "repo", "name": "n",
+                                   "location": "github.com/a/b", "synced": [1]}]},
+            "repo_defaults": {"github.com/a/b": "pot_z"}
+        }"#;
+        fs::write(home.path().join(POTS_FILENAME), written).unwrap();
+        let catalog = LocalPotCatalog::new(home.path());
+        let before = catalog.load().unwrap();
+
+        let (created, _) = catalog.create("new", false).unwrap();
+        catalog.use_pot("z").unwrap();
+
+        let after = catalog.load().unwrap();
+        assert_eq!(after.other["schema"], 7);
+        assert_eq!(before.sources["pot_z"][0].other["synced"][0], 1);
+        assert_eq!(after.sources, before.sources);
+        assert_eq!(after.repo_defaults, before.repo_defaults);
+        assert_eq!(after.active.as_deref(), Some("pot_z"));
+        assert_eq!(after.pots["pot_z"].other["settings"]["search.code"], "on");
+        let order: Vec<_> = after.pots.keys().map(String::as_str).collect();
+        assert_eq!(order, ["pot_z", "pot_a", &created.pot_id]);
+    }
+
+    #[test]
+    fn competing_catalog_changes_all_land() {
+        let home = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            for worker in 0..8 {
+                let catalog = LocalPotCatalog::new(home.path());
+                scope.spawn(move || {
+                    for pot in 0..5 {
+                        catalog.create(&format!("{worker}-{pot}"), true).unwrap();
+                    }
+                });
+            }
+        });
+        let state = LocalPotCatalog::new(home.path()).load().unwrap();
+        assert_eq!(state.pots.len(), 40);
     }
 }

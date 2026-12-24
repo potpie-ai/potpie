@@ -40,6 +40,21 @@ An extension is named `ext.<vendor>.<operation>`, in lower case. The crate defin
 
 PRO-8 to PRO-11 are pure functions, and Kani proves them on the real code.
 
+## Pot selection
+
+A host selects the pot after it authenticates the caller, and before it checks the confirmation. `potpie/runtime/selection.py` is the reference.
+
+- **SEL-1 (Explicit).** The value is an exact pot ID or name. A live pot wins over an archived one, and in each group an ID wins over a name. A name that only an archived pot has is `pot_archived`. No match is `pot_not_found`.
+- **SEL-2 (Active).** This is the active pot. Without one the answer is `no_active_pot`.
+- **SEL-3 (Repository).** The first of these that applies decides: the repository's default pot if it is live, the only live pot with a matching repository source, the active pot if several match and it is one of them, and `ambiguous_pot` if several match and it is not. Only when no pot matches is the active pot used.
+- **SEL-4 (No guess).** If the catalog cannot be read, or a URL names no repository, the answer is `context_selection_unavailable`. A host never falls back to the active pot then, because a write could go to the wrong pot.
+- **SEL-5 (Archived pot).** The exact ID of an archived pot selects it, but it serves only `reset_context`. Any other operation is `pot_archived` with category `authorization`.
+- **SEL-6 (Repository identity).** Spellings of one remote are equal: `https://host/o/r.git`, `git@host:o/r` and `host/o/r`. Credentials never enter an identity. A URL drops its scheme's default port and keeps any other. Sources that older releases stored with the default port still match. A selector without a scheme matches a source only if it is already in the `host/o/r` form.
+
+The choice in SEL-3 is one pure function, `route_repository` in `potpie-core`, and Kani proves it.
+
+`pots.json` is shared with the Python release. A writer holds the lock on `pots.json.lock` from before it reads the file until after it replaces it. It keeps every field it does not know, and the order of the pots.
+
 ## Accepted differences from the reference
 
 - JSON must follow RFC 8259. The reference also accepts `NaN`, `Infinity` and unpaired surrogates.
@@ -54,7 +69,7 @@ A request that uses any of these is refused. It is never read as another value.
 The runtime, the daemon, the CLI and the draft wheel use the crate's envelope, selectors, confirmations, statuses, tickets and refusals. Two parts of the contract are still open:
 
 - **Payloads and results.** The seven `inbox_*` operations use their typed payload and result. For the other 34, `EngineRuntime` still reads and writes its own shapes, so the endpoint registers them as untyped ones. `TYPED` in `crates/potpie-runtime/src/protocol.rs` is the list. The endpoint publishes its own catalog fingerprint until every operation is on it. A released client therefore gets a control ticket and can only read the daemon's status and stop it.
-- **`repository` selectors.** The daemon refuses one with `context_selection_unavailable`. It must not use the active pot instead, which may belong to another repository.
+- **Host operations.** The local daemon answers `operation_unknown` to every `host.*` operation, as the reference does. Managed hosts serve them.
 
 `potpie-protocol::CATALOG_FINGERPRINT` replaces the draft fingerprint when every operation uses its typed payload and result.
 

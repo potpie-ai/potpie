@@ -14,4 +14,5 @@ pub mod journal;
 pub mod mutations;
 pub mod ontology;
 pub mod ranking;
+pub mod repository;
 pub mod snapshot;
