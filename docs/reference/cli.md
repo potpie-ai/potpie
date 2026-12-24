@@ -58,7 +58,7 @@ Document scope requires `--include resources` alone because the summary reader d
 
 | Command | Purpose |
 | --- | --- |
-| `potpie login` | Sign in to Potpie in the browser. Options: `--api-key` stores a key instead, `--url` sets the API URL for that key. |
+| `potpie login` | Sign in to Potpie in the browser. Options: `--api-key` stores a key instead, `--url` sets the API URL for that key. `potpie logout` revokes the key at that URL. |
 | `potpie logout` | Remove Potpie account credentials. |
 | `potpie whoami` | Show the identity that the current host sees. |
 | `potpie auth status` | Show integration connections. Option: `--verify` makes a read-only API call to each connected provider. |

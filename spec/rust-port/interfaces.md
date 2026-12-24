@@ -42,10 +42,10 @@ These differ from the Python CLI on purpose: `setup` has no wizard, a cancelled 
 | Rule | What holds |
 | --- | --- |
 | ACC-1 | Accounts are in `credentials.json` and `integration_secrets.json`, which the Python release also reads. A change holds a lock, writes the token first, keeps unknown fields and never replaces a file that cannot be read. |
-| ACC-2 | A token goes only to HTTPS or loopback, and no redirect is followed. |
+| ACC-2 | A token goes only to HTTPS or loopback, and no redirect is followed. The addresses of Potpie come from the environment or from the build. A build without them refuses to sign in and guesses none. |
 | ACC-3 | The browser returns to a loopback address. Only the right path with the right state ends the sign-in. |
 | ACC-4 | A token is stored only after the service accepted it. |
-| ACC-5 | A sign-out removes the token here. A Potpie API key is first revoked on the server. |
+| ACC-5 | A sign-out removes every token of the service here. A Potpie API key is first revoked on the server that it was stored with, whatever the environment says now. A new Potpie sign-in removes the secrets and the address of the last one. |
 
 ### Supported Command Groups
 

@@ -108,6 +108,9 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      EXPECT_UI_URL: ${{ vars.POTPIE_UI_URL }}
+      EXPECT_API_URL: ${{ vars.POTPIE_API_URL }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -117,7 +120,7 @@ jobs:
       - name: Install and run in a container
         if: runner.os == 'Linux'
         run: |
-          docker run --rm -v "$PWD:/repo:ro" -e HOME=/root debian:12-slim sh -ec '
+          docker run --rm -v "$PWD:/repo:ro" -e HOME=/root -e EXPECT_UI_URL -e EXPECT_API_URL debian:12-slim sh -ec '
             apt-get -qq update && apt-get -qq install -y ca-certificates git >/dev/null
             ! command -v python3
             bash /repo/scripts/smoke_native.sh /repo/artifacts/*
