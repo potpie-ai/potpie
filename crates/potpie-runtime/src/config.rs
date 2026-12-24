@@ -959,7 +959,7 @@ mod tests {
     #[test]
     fn the_folder_of_a_socket_is_closed_to_other_users() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("sockets");
         fs::create_dir(&folder).unwrap();
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o777)).unwrap();
