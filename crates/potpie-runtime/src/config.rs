@@ -1,7 +1,6 @@
 //! Local Potpie home state (`config.json`, `pots.json`, `discovery.json`,
 //! `daemon.credential`, `daemon.pid`) with atomic `0600` writes and fail-closed
-//! JSON parsing matching `potpie/config/*`, `potpie/pots/local_store.py`, and
-//! `potpie/daemon/discovery.py`.
+//! JSON parsing. The Python releases wrote the same files.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -114,7 +113,7 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8], private: bool) -> Result<(),
 }
 
 // ---------------------------------------------------------------------------
-// Settings Registry (all 17 keys from potpie/config/settings.py)
+// Settings Registry (all 17 keys of the Python releases)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

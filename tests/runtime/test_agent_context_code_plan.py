@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import subprocess
+from types import SimpleNamespace
 
 from potpie.agent_context import AgentContextService
-from potpie.config.settings import SettingsResolver
 from potpie.pots.contracts import SourceInfo
 from potpie_context_engine.core.ports.agent_context import SearchRequest
 
@@ -20,15 +20,24 @@ class _Graph:
 
 
 class _Pots:
-    def __init__(self, sources, settings=None) -> None:
+    def __init__(self, sources) -> None:
         self.sources = sources
-        self.settings = settings or {}
 
     def list_sources(self, *, pot_id):
         return self.sources
 
-    def pot_settings(self, *, pot_id):
-        return self.settings
+
+class _Settings:
+    """What ``AgentContextService`` asks of the host's settings."""
+
+    def __init__(self, pot, everywhere) -> None:
+        self.layers = [("pot", pot or {}), ("global", everywhere or {})]
+
+    def resolve(self, key, *, pot_id):
+        for source, values in self.layers:
+            if key in values:
+                return SimpleNamespace(value=values[key], source=source)
+        return SimpleNamespace(value=None, source="default")
 
 
 def _service(tmp_path, *, pot_settings=None, global_settings=None):
@@ -38,16 +47,13 @@ def _service(tmp_path, *, pot_settings=None, global_settings=None):
         path.mkdir()
         subprocess.run(["git", "init", "-q", str(path)], check=True)
     pots = _Pots(
-        [SourceInfo(source_id="s", kind="repo", name="r", location=str(registered))],
-        pot_settings,
+        [SourceInfo(source_id="s", kind="repo", name="r", location=str(registered))]
     )
     graph = _Graph()
     service = AgentContextService(
         graph=graph,
         pots=pots,
-        settings=SettingsResolver(
-            config=dict(global_settings or {}), pots=pots, environ={}
-        ),
+        settings=_Settings(pot_settings, global_settings),
     )
     return service, graph, registered, other
 

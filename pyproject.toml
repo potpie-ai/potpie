@@ -2,24 +2,20 @@
 requires = ["hatchling==1.32.0"]
 build-backend = "hatchling.build"
 
-[tool.hatch.build.hooks.custom]
-path = "scripts/distribution_defaults_hook.py"
-
+# The Python engine contracts that a managed host still imports from this
+# repository. Users install the native programs, and Python callers `sdk/python`.
 [project]
 name = "potpie"
 version = "2.1.0"
-description = "Potpie CLI: local context graph for coding agents"
+description = "Python hosting contracts of the Potpie context engine"
 readme = "README.md"
 requires-python = ">=3.12,<3.15"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{ name = "Potpie AI", email = "engineering@potpie.ai" }]
 maintainers = [{ name = "Potpie AI", email = "engineering@potpie.ai" }]
-keywords = ["ai", "agents", "code-intelligence", "knowledge-graph", "developer-tools"]
 classifiers = [
     "Development Status :: 3 - Alpha",
-    "Environment :: Console",
-    "Framework :: FastAPI",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
@@ -28,46 +24,7 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Topic :: Software Development",
 ]
-dependencies = [
-    "aiohttp>=3.14.3",
-    "click>=8.1.8",
-    "fastapi>=0.115.0",
-    "httpx>=0.28.0",
-    "potpie-context-engine[http,local]==0.3.0",
-    "potpie-parsing>=0.1.1,<0.2",
-    "questionary>=2.1.0",
-    "rich>=13.0",
-    "starlette>=1.3.1",
-    "typer>=0.15.0",
-    "uvicorn[standard]>=0.32.0",
-]
-
-[project.optional-dependencies]
-daemon = ["potpie-context-engine[http]"]
-local = ["potpie-context-engine[local]"]
-auth = ["keyring>=25.0.0"]
-embeddings = ["potpie-context-engine[embeddings]"]
-# Pick one of embeddings and embeddings-gpu; they conflict (see [tool.uv]).
-embeddings-gpu = ["potpie-context-engine[embeddings-gpu]"]
-ingest = [
-    "potpie-context-engine[github,reconciliation-agent]",
-    "pydantic-ai-slim>=2.53.0",
-    "pyjwt>=2.15.0",
-]
-telemetry = [
-    "potpie-context-engine[observability]",
-    "sentry-sdk>=2.61.1,<3.0.0",
-]
-ui = ["pillow>=12.3.0"]
-all = [
-    "potpie[daemon,local,auth,embeddings,ingest,telemetry,ui]",
-    "potpie-context-engine[all]",
-    "pydantic-settings>=2.14.2",
-]
-
-[project.scripts]
-potpie = "potpie.cli.main:main"
-potpie-daemon = "potpie.daemon.__main__:main"
+dependencies = ["potpie-context-engine[http,local]==0.3.0"]
 
 [project.urls]
 Homepage = "https://potpie.ai"
@@ -77,55 +34,15 @@ Issues = "https://github.com/potpie-ai/potpie/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["potpie"]
-include = [
-    "potpie/cli/templates/**/*",
-    "potpie/cli/ui/assets/**/*",
-    "potpie/daemon/http/ui/frontend/dist/**/*",
-]
 exclude = [
-    "**/tests/**",
     "/potpie/context-engine",
-    "/potpie/daemon/http/ui/frontend/*",
-    "!/potpie/daemon/http/ui/frontend/dist",
+    "/potpie/daemon",
     "/potpie/integrations",
     "/potpie/parsing",
 ]
 skip-excluded-dirs = true
 
-[tool.hatch.build.targets.sdist]
-include = [
-    "/LICENSE",
-    "/README.md",
-    "/pyproject.toml",
-    "/scripts/build_config_values.py",
-    "/scripts/distribution_defaults_hook.py",
-    "/scripts/generate-potpie-ascii.mjs",
-    "/scripts/context_engine_lab.py",
-    "/potpie/__init__.py",
-    "/potpie/agent_context.py",
-    "/potpie/auth",
-    "/potpie/build_info.py",
-    "/potpie/cli",
-    "/potpie/config",
-    "/potpie/daemon",
-    "/potpie/pots",
-    "/potpie/runtime",
-    "/potpie/setup",
-    "/potpie/skills",
-]
-exclude = [
-    "/.gitignore",
-    "/potpie/context-engine",
-    "/potpie/daemon/http/ui/frontend/node_modules",
-    "/potpie/integrations",
-    "/potpie/parsing",
-]
-
 [tool.uv]
-conflicts = [
-    [{ extra = "embeddings" }, { extra = "embeddings-gpu" }],
-    [{ extra = "all" }, { extra = "embeddings-gpu" }],
-]
 override-dependencies = [
     "python-dotenv>=1.2.2",
     "openai>=2.7.1",
@@ -153,7 +70,7 @@ members = [
     "potpie/integrations",
     "potpie/parsing",
 ]
-exclude = ["scripts/packaging/falkordblite", "services/event-ledger"]
+exclude = ["services/event-ledger"]
 
 [tool.uv.sources]
 potpie-event-ledger = { path = "services/event-ledger", editable = true }
@@ -183,18 +100,8 @@ asyncio_mode = "auto"
 markers = [
     "unit: unit tests",
     "integration: integration tests (no external services required, but exercise real third-party libs)",
-    "cli_auth_e2e: opt-in live CLI auth tests (Linear/Jira/Confluence); requires RUN_CLI_AUTH_E2E=1",
     "source_contract: inspect repository sources or build and test controls",
 ]
 
 [tool.ruff.lint]
 extend-select = ["S"]
-
-[tool.ruff.lint.per-file-ignores]
-"potpie/cli/commands/_common.py" = ["S112"]
-"potpie/cli/ui/setup_ux.py" = ["S112"]
-"tests/_auth_fakes.py" = ["S108"]
-"tests/auth/test_cli_linear.py" = ["S310"]
-"tests/packaging/test_build_hook_config.py" = ["S101"]
-"tests/packaging/test_validate_python_release.py" = ["S101"]
-"tests/packaging/test_verify_pypi_release.py" = ["S101"]

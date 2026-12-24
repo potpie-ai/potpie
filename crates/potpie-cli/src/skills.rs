@@ -23,7 +23,7 @@ macro_rules! bundled {
         const BUNDLE: &[(&str, &str)] = &[$((
             $path,
             include_str!(concat!(
-                "../../../potpie/cli/templates/agent_bundle/.agents/skills/",
+                "../templates/agent_bundle/.agents/skills/",
                 $path
             )),
         )),*];
@@ -43,7 +43,7 @@ bundled![
     "potpie-resource-document/SKILL.md",
     "potpie-source-ingestion/SKILL.md",
 ];
-const ROUTING: &str = include_str!("../../../potpie/cli/templates/routing/POTPIE.md");
+const ROUTING: &str = include_str!("../templates/routing/POTPIE.md");
 
 /// Where one coding agent looks, under the home folder or a repository.
 struct Layout {
@@ -819,6 +819,8 @@ pub fn nudge(home: &Path, agent: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use clap::CommandFactory;
+
     use super::*;
 
     fn target(home: &Path, repository: &Path) -> Target {
@@ -833,8 +835,8 @@ mod tests {
 
     #[test]
     fn the_build_carries_every_packaged_file() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../potpie/cli/templates/agent_bundle/.agents/skills");
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("templates/agent_bundle/.agents/skills");
         let mut found = Vec::new();
         let mut folders = vec![root.clone()];
         while let Some(folder) = folders.pop() {
@@ -852,6 +854,80 @@ mod tests {
         found.sort();
         let bundled: Vec<_> = BUNDLE.iter().map(|(path, _)| *path).collect();
         assert_eq!(found, bundled);
+    }
+
+    /// The `potpie` commands of a text, in its shell blocks and in its prose.
+    fn commands(text: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut prose = String::new();
+        let mut shell: Option<String> = None;
+        for line in text.lines().map(str::trim) {
+            match (&mut shell, line) {
+                (None, "```bash") => shell = Some(String::new()),
+                (Some(_), "```") => found.extend(shell.take()),
+                (Some(block), _) => {
+                    let line = line.split(" #").next().unwrap_or_default();
+                    match line.strip_suffix('\\') {
+                        Some(part) => block.push_str(part),
+                        None => block.extend([line, "\n"]),
+                    }
+                }
+                (None, _) => prose.extend([line, " "]),
+            }
+        }
+        let shell = found.iter().flat_map(|block| block.lines());
+        let spans = prose.split('`').skip(1).step_by(2);
+        let ours = shell.chain(spans).map(str::trim);
+        let ours = ours.filter(|line| line.starts_with("potpie "));
+        ours.map(str::to_owned).collect()
+    }
+
+    /// Why this CLI cannot run `line`.
+    fn problem(line: &str) -> Option<String> {
+        let mut root = crate::Cli::command();
+        root.build();
+        let mut command = &root;
+        let mut in_command = true;
+        for word in line.split_whitespace().skip(1) {
+            if let Some(flag) = word.strip_prefix("--") {
+                let flag = flag.split('=').next().unwrap_or_default();
+                let has = |one: &clap::Command| {
+                    let mut names = one
+                        .get_arguments()
+                        .filter_map(|argument| argument.get_long_and_visible_aliases());
+                    names.any(|names| names.contains(&flag))
+                };
+                if !(has(command) || has(&root)) {
+                    return Some(format!("{line}: no --{flag}"));
+                }
+            } else if in_command && command.has_subcommands() {
+                match command.find_subcommand(word) {
+                    Some(child) => command = child,
+                    None => return Some(format!("{line}: no {word}")),
+                }
+                in_command = command.has_subcommands();
+            }
+        }
+        None
+    }
+
+    /// An agent runs what a skill tells it to.
+    #[test]
+    fn every_command_that_a_skill_teaches_exists() {
+        let texts = BUNDLE.iter().map(|(path, text)| (*path, *text));
+        let mut taught = 0;
+        let mut problems = Vec::new();
+        for (path, text) in texts.chain([("POTPIE.md", ROUTING)]) {
+            for line in commands(text) {
+                taught += 1;
+                problems.extend(problem(&line).map(|what| format!("{path}: {what}")));
+            }
+        }
+        assert!(taught > 100, "{taught}");
+        assert_eq!(problems, [""; 0]);
+        for wrong in ["potpie grpah read", "potpie --json graph read --nope"] {
+            assert!(problem(wrong).is_some(), "{wrong}");
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://docs.potpie.ai"><img src="https://img.shields.io/badge/Docs-potpie.ai-111827?style=for-the-badge&logo=readthedocs&logoColor=white&labelColor=22c55e" alt="Docs"></a>
   <a href="https://github.com/potpie-ai/potpie/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/potpie-ai/potpie/test.yml?branch=main&style=for-the-badge&label=Tests&logo=githubactions&logoColor=white&labelColor=111827" alt="Tests"></a>
-  <a href="https://pypi.org/project/potpie/"><img src="https://img.shields.io/pypi/v/potpie?style=for-the-badge&label=PyPI&logo=pypi&logoColor=white&labelColor=111827&color=3775A9" alt="PyPI"></a>
+  <a href="https://github.com/potpie-ai/potpie/releases/latest"><img src="https://img.shields.io/github/v/release/potpie-ai/potpie?style=for-the-badge&label=Release&logo=github&logoColor=white&labelColor=111827&color=3775A9" alt="Release"></a>
   <a href="https://discord.gg/ryk5CMD5v6"><img src="https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white&labelColor=111827" alt="Discord"></a>
   <a href="https://github.com/potpie-ai/potpie/blob/main/LICENSE"><img src="https://img.shields.io/github/license/potpie-ai/potpie?style=for-the-badge&label=License&color=64748b&labelColor=111827" alt="Apache 2.0"></a>
 </p>

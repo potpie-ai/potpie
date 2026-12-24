@@ -7,12 +7,6 @@ resolution-markers = [
     "python_full_version < '3.13'",
 ]
 conflicts = [[
-    { package = "potpie", extra = "embeddings" },
-    { package = "potpie", extra = "embeddings-gpu" },
-], [
-    { package = "potpie", extra = "all" },
-    { package = "potpie", extra = "embeddings-gpu" },
-], [
     { package = "potpie-context-engine", extra = "embeddings" },
     { package = "potpie-context-engine", extra = "embeddings-gpu" },
 ], [
@@ -68,7 +62,7 @@ dependencies = [
     { name = "frozenlist" },
     { name = "multidict" },
     { name = "propcache" },
-    { name = "typing-extensions", marker = "python_full_version < '3.13' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
     { name = "yarl" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/58/d9/22ce5786ac0c1653ae8b6c23bded02c1686d11f0dbb45b31ce128e0df985/aiohttp-3.14.3.tar.gz", hash = "sha256:9491196535a88924a60afd5b5f434b5b203b6cc616250878dbdb223a8f7844bc", size = 7971213, upload-time = "2026-07-23T01:57:27.037Z" }
@@ -163,7 +157,7 @@ version = "1.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "frozenlist" },
-    { name = "typing-extensions", marker = "python_full_version < '3.13' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/61/62/06741b579156360248d1ec624842ad0edf697050bbaf7c3e46394e106ad1/aiosignal-1.4.0.tar.gz", hash = "sha256:f47eecd9468083c2029cc99945502cb7708b082c232f9aca65da147157b251c7", size = 25007, upload-time = "2025-07-03T22:54:43.528Z" }
 wheels = [
@@ -194,7 +188,7 @@ version = "4.14.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "idna" },
-    { name = "typing-extensions", marker = "python_full_version < '3.13' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/61/cc/a381afa6efea9f496eff839d4a6a1aed3bfafc7b3ab4b0d1b243a12573dd/anyio-4.14.2.tar.gz", hash = "sha256:cfa139f3ed1a23ee8f88a145ddb5ac7605b8bbfd8592baacd7ce3d8bb4313c7f", size = 260176, upload-time = "2026-07-12T20:29:07.082Z" }
 wheels = [
@@ -302,7 +296,7 @@ name = "cffi"
 version = "2.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "pycparser", marker = "implementation_name != 'PyPy' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "pycparser", marker = "implementation_name != 'PyPy' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/eb/56/b1ba7935a17738ae8453301356628e8147c79dbb825bcbc73dc7401f9846/cffi-2.0.0.tar.gz", hash = "sha256:44d1b5909021139fe36001ae048dbdde8214afa20200eda0f64c068cac5d5529", size = 523588, upload-time = "2025-09-08T23:24:04.541Z" }
 wheels = [
@@ -472,7 +466,7 @@ name = "click"
 version = "8.1.8"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/b9/2e/0090cbf739cee7d23781ad4b89a9894a41538e4fcf4c31dcdd705b78eb8b/click-8.1.8.tar.gz", hash = "sha256:ed53c9d8990d83c2a27deae68e4ee337473f6330c040a31d4225c9574d16096a", size = 226593, upload-time = "2024-12-21T18:38:44.339Z" }
 wheels = [
@@ -577,7 +571,7 @@ name = "cryptography"
 version = "50.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "cffi", marker = "platform_python_implementation != 'PyPy' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "cffi", marker = "platform_python_implementation != 'PyPy' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/de/41/6cbdcf9142d00fe82836fbb51e503e58088575cf7a0fe1dbff6695bf0840/cryptography-50.0.0.tar.gz", hash = "sha256:eeac2acb5a20ed25e0ad6d1df9891a520b78b404266b6d11778f25d5d691a6c9", size = 880201, upload-time = "2026-07-31T14:25:10.11Z" }
 wheels = [
@@ -741,16 +735,16 @@ name = "fastembed-gpu"
 version = "0.10.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "huggingface-hub", marker = "extra == 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "loguru", marker = "extra == 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "mmh3", marker = "extra == 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "numpy", marker = "extra == 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "onnxruntime-gpu", marker = "extra == 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "pillow", marker = "extra == 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "py-rust-stemmers", marker = "extra == 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "requests", marker = "extra == 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "tokenizers", marker = "extra == 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "tqdm", marker = "extra == 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "huggingface-hub" },
+    { name = "loguru" },
+    { name = "mmh3" },
+    { name = "numpy" },
+    { name = "onnxruntime-gpu" },
+    { name = "pillow" },
+    { name = "py-rust-stemmers" },
+    { name = "requests" },
+    { name = "tokenizers" },
+    { name = "tqdm" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/9b/bc/5d8724b23060a86eac03609e37463acd4863365ee5603769bc0e1b1cb126/fastembed_gpu-0.10.0.tar.gz", hash = "sha256:5102114828d1d23a4be9063ba4fc0829ea765862dc74f3e1a876620de88969a0", size = 137340, upload-time = "2026-12-14T14:10:46.393Z" }
 wheels = [
@@ -1249,10 +1243,10 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
     { name = "httpcore2" },
-    { name = "httpx2-jsfetch", marker = "sys_platform == 'emscripten' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "httpx2-jsfetch", marker = "sys_platform == 'emscripten' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
     { name = "idna" },
-    { name = "truststore", marker = "sys_platform != 'emscripten' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "typing-extensions", marker = "python_full_version < '3.13' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "truststore", marker = "sys_platform != 'emscripten' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/7f/f8/579a8b51e42e38ee32647df9f08aa25643ae788e275cc625b199829c4671/httpx2-2.12.0.tar.gz", hash = "sha256:7631fe9887a8a2275f4a2540e053aa670fcc50742864a9ae7c66e609fdcf12cf", size = 100040, upload-time = "2026-08-18T13:22:09.086Z" }
 wheels = [
@@ -1275,7 +1269,7 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "filelock" },
     { name = "fsspec" },
-    { name = "hf-xet", marker = "platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "hf-xet", marker = "platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64'" },
     { name = "httpx" },
     { name = "packaging" },
     { name = "pyyaml" },
@@ -1322,48 +1316,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/ef/7c/ec4ab396d31b3b395e2e999c8f46dec78c5e29209fac49d1f4dace04041d/isort-8.0.1.tar.gz", hash = "sha256:171ac4ff559cdc060bcfff550bc8404a486fee0caab245679c2abe7cb253c78d", size = 769592, upload-time = "2026-02-28T10:08:20.685Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/3e/95/c7c34aa53c16353c56d0b802fba48d5f5caa2cdee7958acbcb795c830416/isort-8.0.1-py3-none-any.whl", hash = "sha256:28b89bc70f751b559aeca209e6120393d43fbe2490de0559662be7a9787e3d75", size = 89733, upload-time = "2026-02-28T10:08:19.466Z" },
-]
-
-[[package]]
-name = "jaraco-classes"
-version = "3.4.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "more-itertools" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/06/c0/ed4a27bc5571b99e3cff68f8a9fa5b56ff7df1c2251cc715a652ddd26402/jaraco.classes-3.4.0.tar.gz", hash = "sha256:47a024b51d0239c0dd8c8540c6c7f484be3b8fcf0b2d85c13825780d3b3f3acd", size = 11780, upload-time = "2024-03-31T07:27:36.643Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/7f/66/b15ce62552d84bbfcec9a4873ab79d993a1dd4edb922cbfccae192bd5b5f/jaraco.classes-3.4.0-py3-none-any.whl", hash = "sha256:f662826b6bed8cace05e7ff873ce0f9283b5c924470fe664fff1c2f00f581790", size = 6777, upload-time = "2024-03-31T07:27:34.792Z" },
-]
-
-[[package]]
-name = "jaraco-context"
-version = "6.1.2"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/af/50/4763cd07e722bb6285316d390a164bc7e479db9d90daa769f22578f698b4/jaraco_context-6.1.2.tar.gz", hash = "sha256:f1a6c9d391e661cc5b8d39861ff077a7dc24dc23833ccee564b234b81c82dfe3", size = 16801, upload-time = "2026-03-20T22:13:33.922Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/f2/58/bc8954bda5fcda97bd7c19be11b85f91973d67a706ed4a3aec33e7de22db/jaraco_context-6.1.2-py3-none-any.whl", hash = "sha256:bf8150b79a2d5d91ae48629d8b427a8f7ba0e1097dd6202a9059f29a36379535", size = 7871, upload-time = "2026-03-20T22:13:32.808Z" },
-]
-
-[[package]]
-name = "jaraco-functools"
-version = "4.5.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "more-itertools" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/36/cf/ea4ef2920830dea3f5ab2ea4da6fb67724e6dca80ee2553788c3607243d0/jaraco_functools-4.5.0.tar.gz", hash = "sha256:3bb5665ea4a020cf78a7040e89154c77edadb3ca74f366479669c5999aa70b03", size = 20272, upload-time = "2026-05-15T21:34:10.025Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/96/9a/982e48afcffcd727a9144506720ffd4224b6b7e355c98641866f38b7c043/jaraco_functools-4.5.0-py3-none-any.whl", hash = "sha256:79ce39246eddbde4b3a03b77ea5f0f7878dc669b166a66cf3fa8e266aa3fa2f4", size = 10594, upload-time = "2026-05-15T21:34:08.595Z" },
-]
-
-[[package]]
-name = "jeepney"
-version = "0.9.0"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/7b/6f/357efd7602486741aa73ffc0617fb310a29b588ed0fd69c2399acbb85b0c/jeepney-0.9.0.tar.gz", hash = "sha256:cf0e9e845622b81e4a28df94c40345400256ec608d0e55bb8a3feaa9163f5732", size = 106758, upload-time = "2025-02-27T18:51:01.684Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/b2/a3/e137168c9c44d18eff0376253da9f1e9234d0239e0ee230d2fee6cea8e55/jeepney-0.9.0-py3-none-any.whl", hash = "sha256:97e5714520c16fc0a45695e5365a2e11b81ea79bba796e26f9f1d178cb182683", size = 49010, upload-time = "2025-02-27T18:51:00.104Z" },
 ]
 
 [[package]]
@@ -1444,23 +1396,6 @@ wheels = [
 ]
 
 [[package]]
-name = "keyring"
-version = "25.7.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "jaraco-classes" },
-    { name = "jaraco-context" },
-    { name = "jaraco-functools" },
-    { name = "jeepney", marker = "sys_platform == 'linux' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "pywin32-ctypes", marker = "sys_platform == 'win32' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "secretstorage", marker = "sys_platform == 'linux' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/43/4b/674af6ef2f97d56f0ab5153bf0bfa28ccb6c3ed4d1babf4305449668807b/keyring-25.7.0.tar.gz", hash = "sha256:fe01bd85eb3f8fb3dd0405defdeac9a5b4f6f0439edbb3149577f244a2e8245b", size = 63516, upload-time = "2025-11-16T16:26:09.482Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/81/db/e655086b7f3a705df045bf0933bdd9c2f79bb3c97bfef1384598bb79a217/keyring-25.7.0-py3-none-any.whl", hash = "sha256:be4a0b195f149690c166e850609a477c532ddbfbaed96a404d4e43f8d5e2689f", size = 39160, upload-time = "2025-11-16T16:26:08.402Z" },
-]
-
-[[package]]
 name = "ladybug"
 version = "0.20.4"
 source = { registry = "https://pypi.org/simple" }
@@ -1506,8 +1441,8 @@ name = "loguru"
 version = "0.8.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "win32-setctime", marker = "sys_platform == 'win32' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "colorama", marker = "sys_platform == 'win32'" },
+    { name = "win32-setctime", marker = "sys_platform == 'win32'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/61/ce/b5bb93d4d9fc7a067f69140b3bb3782f6ad6360bc76e99b6e3d386cb1320/loguru-0.8.0.tar.gz", hash = "sha256:fb3e4623288e37700a0577f6e0ce776cc1860b5d95c657d67f07a2476b304867", size = 71232, upload-time = "2026-11-11T18:50:26.248Z" }
 wheels = [
@@ -1632,15 +1567,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/de/d3/d3612e618fa4ecd79f5d5c1876c238bf8426a8b8f6e6130083b08f5bc1c3/mmh3-5.3.2-cp314-cp314t-win32.whl", hash = "sha256:d7cf74832d6ea19303d8280b92fb576a6b2bae4ee61ef4bcda1ae7e0aa209648", size = 41493, upload-time = "2026-12-03T12:11:28.681Z" },
     { url = "https://files.pythonhosted.org/packages/59/e5/c01ce7a47bfe3ba1f19db10ef82ee258d065ac89e4d19f2c28bef0d7c909/mmh3-5.3.2-cp314-cp314t-win_amd64.whl", hash = "sha256:0fccfb39001b90edc4cfee07d66128b6b6f635164266140b17a8340215623d62", size = 43139, upload-time = "2026-12-03T12:11:29.946Z" },
     { url = "https://files.pythonhosted.org/packages/9f/d0/aff05121ef382cfd8258b02b844c19d7455ad251131b5c9ff1bff4c82764/mmh3-5.3.2-cp314-cp314t-win_arm64.whl", hash = "sha256:bde337dfc958916ac258726142f76e90b50140520e5e04cbcfc6ce0477968368", size = 42062, upload-time = "2026-12-03T12:11:31.046Z" },
-]
-
-[[package]]
-name = "more-itertools"
-version = "11.1.0"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/de/1d/f4da6f02cdffe04d6362210b807146a26044c88d839208aec273bb0d9184/more_itertools-11.1.0.tar.gz", hash = "sha256:48e8f4d9e7e5878571ecf6f2b4e57634f93cd474cc8cfbd2376f2d11b396e30d", size = 145772, upload-time = "2026-05-22T14:14:29.909Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/e8/3d/1087453384dbde46a8c7f9356eead2c58be8a7bf156bca40243377c85715/more_itertools-11.1.0-py3-none-any.whl", hash = "sha256:4b65538ae22f6fed0ce4874efd317463a7489796a0939fa66824dd542125a192", size = 72226, upload-time = "2026-05-22T14:14:28.824Z" },
 ]
 
 [[package]]
@@ -1822,7 +1748,7 @@ name = "nvidia-cublas"
 version = "13.1.1.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-cuda-nvrtc", marker = "extra == 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "nvidia-cuda-nvrtc" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/a7/a1/0bd24ee8c8d03adac032fd2909426a00c88f8c57961b1277ded97f91119f/nvidia_cublas-13.1.1.3-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:b7a210458267ac818974c53038fbec2e969d5c99f305ab15c72522fa9f001dd5", size = 542848918, upload-time = "2026-04-08T18:46:22.985Z" },
@@ -1855,7 +1781,7 @@ name = "nvidia-cudnn-cu13"
 version = "9.20.0.48"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-cublas", marker = "extra == 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "nvidia-cublas" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/56/c5/83384d846b2fd17c44bd499b36c75a45ed4f095fbbb2252294e89cea5c5c/nvidia_cudnn_cu13-9.20.0.48-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:e31454ae00094b0c55319d9d15b6fa2fc50a9e1c0f5c8c80fb75258234e731e1", size = 444574296, upload-time = "2026-03-09T19:28:27.751Z" },
@@ -1868,7 +1794,7 @@ name = "nvidia-cufft"
 version = "12.0.0.61"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-nvjitlink", marker = "extra == 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "nvidia-nvjitlink" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/8b/ae/f417a75c0259e85c1d2f83ca4e960289a5f814ed0cea74d18c353d3e989d/nvidia_cufft-12.0.0.61-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:2708c852ef8cd89d1d2068bdbece0aa188813a0c934db3779b9b1faa8442e5f5", size = 214053554, upload-time = "2025-09-04T08:31:38.196Z" },
@@ -1933,10 +1859,10 @@ name = "onnxruntime-gpu"
 version = "1.32.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "flatbuffers", marker = "extra == 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "numpy", marker = "extra == 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "packaging", marker = "extra == 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "protobuf", marker = "extra == 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "flatbuffers" },
+    { name = "numpy" },
+    { name = "packaging" },
+    { name = "protobuf" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/ce/8b/c48e90baf9b9389c4c709dae202938e03a01c7ffc792888bafcf60e9a6b6/onnxruntime_gpu-1.32.0-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:09637f3e38a1addc308dec5ef825a36eeb786e9615f45ec76aa29909df5cdd36", size = 251396935, upload-time = "2026-11-13T10:44:22.067Z" },
@@ -1956,13 +1882,13 @@ wheels = [
 
 [package.optional-dependencies]
 cuda = [
-    { name = "nvidia-cuda-nvrtc", marker = "extra == 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "nvidia-cuda-runtime", marker = "extra == 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "nvidia-cufft", marker = "extra == 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "nvidia-curand", marker = "extra == 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "nvidia-cuda-nvrtc" },
+    { name = "nvidia-cuda-runtime" },
+    { name = "nvidia-cufft" },
+    { name = "nvidia-curand" },
 ]
 cudnn = [
-    { name = "nvidia-cudnn-cu13", marker = "extra == 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "nvidia-cudnn-cu13" },
 ]
 
 [[package]]
@@ -2230,57 +2156,7 @@ name = "potpie"
 version = "2.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "aiohttp" },
-    { name = "click" },
-    { name = "fastapi" },
-    { name = "httpx" },
     { name = "potpie-context-engine", extra = ["http", "local"] },
-    { name = "potpie-parsing" },
-    { name = "questionary" },
-    { name = "rich" },
-    { name = "starlette" },
-    { name = "typer" },
-    { name = "uvicorn", extra = ["standard"] },
-]
-
-[package.optional-dependencies]
-all = [
-    { name = "keyring" },
-    { name = "pillow" },
-    { name = "potpie-context-engine", extra = ["all"], marker = "(extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-all') or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-embeddings') or (extra == 'extra-21-potpie-context-engine-all' and extra != 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-all') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-embeddings') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra != 'extra-6-potpie-embeddings-gpu') or (extra != 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all') or (extra != 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings') or (extra != 'extra-21-potpie-context-engine-embeddings-gpu' and extra != 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "potpie-context-engine", extra = ["embeddings"], marker = "(extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-all') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-embeddings') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra != 'extra-6-potpie-embeddings-gpu') or (extra != 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra != 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (extra != 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra != 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "potpie-context-engine", extra = ["github", "http", "local", "observability", "reconciliation-agent"], marker = "extra == 'extra-6-potpie-all' or extra == 'extra-6-potpie-embeddings' or extra != 'extra-6-potpie-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
-    { name = "pydantic-ai-slim" },
-    { name = "pydantic-settings" },
-    { name = "pyjwt" },
-    { name = "sentry-sdk" },
-]
-auth = [
-    { name = "keyring" },
-]
-daemon = [
-    { name = "potpie-context-engine", extra = ["http"] },
-]
-embeddings = [
-    { name = "potpie-context-engine", extra = ["embeddings"], marker = "(extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-embeddings') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra != 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (extra != 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra != 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra != 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-]
-embeddings-gpu = [
-    { name = "potpie-context-engine", extra = ["embeddings-gpu"], marker = "(extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-]
-ingest = [
-    { name = "potpie-context-engine", extra = ["github", "reconciliation-agent"] },
-    { name = "pydantic-ai-slim" },
-    { name = "pyjwt" },
-]
-local = [
-    { name = "potpie-context-engine", extra = ["local"] },
-]
-telemetry = [
-    { name = "potpie-context-engine", extra = ["observability"] },
-    { name = "sentry-sdk" },
-]
-ui = [
-    { name = "pillow" },
 ]
 
 [package.dev-dependencies]
@@ -2298,34 +2174,7 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [
-    { name = "aiohttp", specifier = ">=3.14.3" },
-    { name = "click", specifier = ">=8.1.8" },
-    { name = "fastapi", specifier = ">=0.115.0" },
-    { name = "httpx", specifier = ">=0.28.0" },
-    { name = "keyring", marker = "extra == 'auth'", specifier = ">=25.0.0" },
-    { name = "pillow", marker = "extra == 'ui'", specifier = ">=12.3.0" },
-    { name = "potpie", extras = ["daemon", "local", "auth", "embeddings", "ingest", "telemetry", "ui"], marker = "extra == 'all'" },
-    { name = "potpie-context-engine", extras = ["all"], marker = "extra == 'all'", editable = "potpie/context-engine" },
-    { name = "potpie-context-engine", extras = ["embeddings"], marker = "extra == 'embeddings'", editable = "potpie/context-engine" },
-    { name = "potpie-context-engine", extras = ["embeddings-gpu"], marker = "extra == 'embeddings-gpu'", editable = "potpie/context-engine" },
-    { name = "potpie-context-engine", extras = ["github", "reconciliation-agent"], marker = "extra == 'ingest'", editable = "potpie/context-engine" },
-    { name = "potpie-context-engine", extras = ["http"], marker = "extra == 'daemon'", editable = "potpie/context-engine" },
-    { name = "potpie-context-engine", extras = ["http", "local"], editable = "potpie/context-engine" },
-    { name = "potpie-context-engine", extras = ["local"], marker = "extra == 'local'", editable = "potpie/context-engine" },
-    { name = "potpie-context-engine", extras = ["observability"], marker = "extra == 'telemetry'", editable = "potpie/context-engine" },
-    { name = "potpie-parsing", editable = "potpie/parsing" },
-    { name = "pydantic-ai-slim", marker = "extra == 'ingest'", specifier = ">=2.53.0" },
-    { name = "pydantic-settings", marker = "extra == 'all'", specifier = ">=2.14.2" },
-    { name = "pyjwt", marker = "extra == 'ingest'", specifier = ">=2.15.0" },
-    { name = "questionary", specifier = ">=2.1.0" },
-    { name = "rich", specifier = ">=13.0" },
-    { name = "sentry-sdk", marker = "extra == 'telemetry'", specifier = ">=2.61.1,<3.0.0" },
-    { name = "starlette", specifier = ">=1.3.1" },
-    { name = "typer", specifier = ">=0.15.0" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.0" },
-]
-provides-extras = ["daemon", "local", "auth", "embeddings", "embeddings-gpu", "ingest", "telemetry", "ui", "all"]
+requires-dist = [{ name = "potpie-context-engine", extras = ["http", "local"], editable = "potpie/context-engine" }]
 
 [package.metadata.requires-dev]
 dev = [
@@ -2353,29 +2202,29 @@ dependencies = [
 
 [package.optional-dependencies]
 all = [
-    { name = "aiohttp", marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "falkordb", marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "falkordblite", marker = "(platform_machine != 'x86_64' and sys_platform == 'darwin' and extra == 'extra-21-potpie-context-engine-all') or (platform_machine != 'x86_64' and sys_platform == 'darwin' and extra == 'extra-21-potpie-context-engine-embeddings') or (platform_machine != 'x86_64' and sys_platform == 'darwin' and extra != 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine != 'x86_64' and extra != 'extra-21-potpie-context-engine-all' and extra != 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine != 'x86_64' and extra != 'extra-21-potpie-context-engine-all' and extra != 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'darwin' and sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-all') or (sys_platform != 'darwin' and sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-embeddings') or (sys_platform != 'darwin' and sys_platform != 'win32' and extra != 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'darwin' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'darwin' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'darwin' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'darwin' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'darwin' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'darwin' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'darwin' and extra != 'extra-21-potpie-context-engine-all' and extra != 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'darwin' and extra != 'extra-21-potpie-context-engine-all' and extra != 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "fastapi", marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "fastembed", marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "hatchet-sdk", marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "hiredis", marker = "(sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-all') or (sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-embeddings') or (sys_platform != 'win32' and extra != 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (extra != 'extra-21-potpie-context-engine-all' and extra != 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra != 'extra-21-potpie-context-engine-all' and extra != 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "httpx", marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "ladybug", marker = "(platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'extra-21-potpie-context-engine-all') or (platform_machine == 'x86_64' and sys_platform == 'darwin' and extra == 'extra-21-potpie-context-engine-embeddings') or (platform_machine == 'x86_64' and sys_platform == 'darwin' and extra != 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine != 'x86_64' and sys_platform == 'darwin' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine != 'x86_64' and sys_platform == 'darwin' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine != 'x86_64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine != 'x86_64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine != 'x86_64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine != 'x86_64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine != 'x86_64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine != 'x86_64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'darwin' and sys_platform != 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'darwin' and sys_platform != 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-all') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings') or (sys_platform == 'win32' and extra != 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform != 'darwin' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform != 'darwin' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform != 'darwin' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'darwin' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'darwin' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'darwin' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'darwin' and extra != 'extra-21-potpie-context-engine-all' and extra != 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'darwin' and extra != 'extra-21-potpie-context-engine-all' and extra != 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "opentelemetry-exporter-otlp", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra == 'extra-21-potpie-context-engine-all') or (platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra == 'extra-21-potpie-context-engine-embeddings') or (platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra != 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'ARM64' and sys_platform == 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'ARM64' and sys_platform == 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and sys_platform == 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and sys_platform == 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'arm64' and sys_platform == 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'arm64' and sys_platform == 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'ARM64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'ARM64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'ARM64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'ARM64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'ARM64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'ARM64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-all') or (sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-embeddings') or (sys_platform != 'win32' and extra != 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "opentelemetry-exporter-otlp-proto-http", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'ARM64' and sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-all') or (platform_machine == 'ARM64' and sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings') or (platform_machine == 'ARM64' and sys_platform == 'win32' and extra != 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'aarch64' and sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-all') or (platform_machine == 'aarch64' and sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings') or (platform_machine == 'aarch64' and sys_platform == 'win32' and extra != 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'arm64' and sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-all') or (platform_machine == 'arm64' and sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings') or (platform_machine == 'arm64' and sys_platform == 'win32' and extra != 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'ARM64' and extra != 'extra-21-potpie-context-engine-all' and extra != 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'ARM64' and extra != 'extra-21-potpie-context-engine-all' and extra != 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and extra != 'extra-21-potpie-context-engine-all' and extra != 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and extra != 'extra-21-potpie-context-engine-all' and extra != 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'arm64' and extra != 'extra-21-potpie-context-engine-all' and extra != 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'arm64' and extra != 'extra-21-potpie-context-engine-all' and extra != 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform != 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "opentelemetry-instrumentation-openai", marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "opentelemetry-sdk", marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "psycopg", extra = ["binary", "pool"], marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "pydantic-ai-slim", marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "pydantic-deep", marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "pygithub", marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "qdrant-edge-py", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra == 'extra-21-potpie-context-engine-all') or (platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra == 'extra-21-potpie-context-engine-embeddings') or (platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra != 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'ARM64' and sys_platform == 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'ARM64' and sys_platform == 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and sys_platform == 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and sys_platform == 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'arm64' and sys_platform == 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'arm64' and sys_platform == 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'ARM64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'ARM64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'ARM64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'ARM64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'ARM64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'ARM64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-all') or (sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-embeddings') or (sys_platform != 'win32' and extra != 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "redis", marker = "(sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-all') or (sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-embeddings') or (sys_platform != 'win32' and extra != 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (extra != 'extra-21-potpie-context-engine-all' and extra != 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra != 'extra-21-potpie-context-engine-all' and extra != 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "sentry-sdk", marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "sqlalchemy", marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "starlette", marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "uvicorn", extra = ["standard"], marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "aiohttp" },
+    { name = "falkordb" },
+    { name = "falkordblite", marker = "(platform_machine != 'x86_64' and sys_platform == 'darwin') or (sys_platform != 'darwin' and sys_platform != 'win32')" },
+    { name = "fastapi" },
+    { name = "fastembed" },
+    { name = "hatchet-sdk" },
+    { name = "hiredis", marker = "sys_platform != 'win32'" },
+    { name = "httpx" },
+    { name = "ladybug", marker = "(platform_machine == 'x86_64' and sys_platform == 'darwin') or sys_platform == 'win32'" },
+    { name = "opentelemetry-exporter-otlp", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64') or sys_platform != 'win32'" },
+    { name = "opentelemetry-exporter-otlp-proto-http", marker = "(platform_machine == 'ARM64' and sys_platform == 'win32') or (platform_machine == 'aarch64' and sys_platform == 'win32') or (platform_machine == 'arm64' and sys_platform == 'win32')" },
+    { name = "opentelemetry-instrumentation-openai" },
+    { name = "opentelemetry-sdk" },
+    { name = "psycopg", extra = ["binary", "pool"], marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu'" },
+    { name = "pydantic-ai-slim" },
+    { name = "pydantic-deep" },
+    { name = "pygithub" },
+    { name = "qdrant-edge-py", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64') or sys_platform != 'win32'" },
+    { name = "redis", marker = "sys_platform != 'win32'" },
+    { name = "sentry-sdk" },
+    { name = "sqlalchemy" },
+    { name = "starlette" },
+    { name = "uvicorn", extra = ["standard"], marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu'" },
 ]
 benchmarks = [
     { name = "openai" },
@@ -2387,12 +2236,12 @@ dev = [
     { name = "ruff" },
 ]
 embeddings = [
-    { name = "fastembed", marker = "extra == 'extra-21-potpie-context-engine-embeddings' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra != 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra != 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (extra != 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra != 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "fastembed" },
 ]
 embeddings-gpu = [
-    { name = "fastembed", marker = "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine != 'AMD64' and platform_machine != 'x86_64' and sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine != 'AMD64' and platform_machine != 'x86_64' and sys_platform == 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine != 'AMD64' and platform_machine != 'x86_64' and sys_platform == 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'darwin' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'darwin' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'darwin' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "fastembed-gpu", marker = "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine != 'AMD64' and platform_machine != 'x86_64' and sys_platform == 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine != 'AMD64' and platform_machine != 'x86_64' and sys_platform == 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "onnxruntime-gpu", extra = ["cuda", "cudnn"], marker = "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine != 'AMD64' and platform_machine != 'x86_64' and sys_platform == 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine != 'AMD64' and platform_machine != 'x86_64' and sys_platform == 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "fastembed", marker = "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux') or (platform_machine != 'AMD64' and platform_machine != 'x86_64' and sys_platform == 'win32') or sys_platform == 'darwin'" },
+    { name = "fastembed-gpu", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'x86_64' and sys_platform == 'win32')" },
+    { name = "onnxruntime-gpu", extra = ["cuda", "cudnn"], marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'linux' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
 ]
 github = [
     { name = "pygithub" },
@@ -2412,15 +2261,15 @@ ladybug = [
 ]
 local = [
     { name = "falkordb" },
-    { name = "falkordblite", marker = "(platform_machine != 'x86_64' and sys_platform == 'darwin') or (sys_platform != 'darwin' and sys_platform != 'win32') or (sys_platform == 'darwin' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'darwin' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'darwin' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'darwin' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "hiredis", marker = "sys_platform != 'win32' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "ladybug", marker = "(platform_machine == 'x86_64' and sys_platform == 'darwin') or (platform_machine != 'x86_64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine != 'x86_64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine != 'x86_64' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine != 'x86_64' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or sys_platform == 'win32' or (sys_platform != 'darwin' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform != 'darwin' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform != 'darwin' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'darwin' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "qdrant-edge-py", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64') or (platform_machine == 'ARM64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'ARM64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'ARM64' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'ARM64' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or sys_platform != 'win32'" },
-    { name = "redis", marker = "sys_platform != 'win32' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "falkordblite", marker = "(platform_machine != 'x86_64' and sys_platform == 'darwin') or (sys_platform != 'darwin' and sys_platform != 'win32') or (sys_platform == 'darwin' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'darwin' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
+    { name = "hiredis", marker = "sys_platform != 'win32' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
+    { name = "ladybug", marker = "(platform_machine == 'x86_64' and sys_platform == 'darwin') or (platform_machine != 'x86_64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine != 'x86_64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or sys_platform == 'win32' or (sys_platform != 'darwin' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform != 'darwin' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
+    { name = "qdrant-edge-py", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64') or (platform_machine == 'ARM64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'ARM64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or sys_platform != 'win32'" },
+    { name = "redis", marker = "sys_platform != 'win32' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
 ]
 observability = [
-    { name = "opentelemetry-exporter-otlp", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64') or (platform_machine == 'ARM64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'ARM64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'ARM64' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'ARM64' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or sys_platform != 'win32'" },
-    { name = "opentelemetry-exporter-otlp-proto-http", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_machine == 'ARM64' and sys_platform == 'win32') or (platform_machine == 'aarch64' and sys_platform == 'win32') or (platform_machine == 'arm64' and sys_platform == 'win32') or (sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform != 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform != 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "opentelemetry-exporter-otlp", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64') or (platform_machine == 'ARM64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'ARM64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'aarch64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'arm64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or sys_platform != 'win32'" },
+    { name = "opentelemetry-exporter-otlp-proto-http", marker = "(platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine != 'ARM64' and platform_machine != 'aarch64' and platform_machine != 'arm64' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_machine == 'ARM64' and sys_platform == 'win32') or (platform_machine == 'aarch64' and sys_platform == 'win32') or (platform_machine == 'arm64' and sys_platform == 'win32') or (sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform != 'win32' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
     { name = "opentelemetry-instrumentation-openai" },
     { name = "opentelemetry-sdk" },
     { name = "sentry-sdk" },
@@ -2578,18 +2427,6 @@ wheels = [
 ]
 
 [[package]]
-name = "prompt-toolkit"
-version = "3.0.53"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "wcwidth" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/7d/ea/39b988c938f75cb75d7045b5c69f8bfed47ee2152c8837fb403de29d6fb8/prompt_toolkit-3.0.53.tar.gz", hash = "sha256:9ec8a0ad96d5c56148b3f914aa79c1564c3fde5d2e6b876e7bc327e353cf8fa6", size = 435492, upload-time = "2026-07-26T20:56:14.758Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/54/6f/84908cad2d6aa5144abcf7b42709fe4fdb459bc640ec7ac5786e7693dabc/prompt_toolkit-3.0.53-py3-none-any.whl", hash = "sha256:01c0891d7f9237d5e339f7d3e42cdae80b7534abb1c7c0e3352efba6231492f2", size = 392288, upload-time = "2026-07-26T20:56:12.512Z" },
-]
-
-[[package]]
 name = "propcache"
 version = "0.5.2"
 source = { registry = "https://pypi.org/simple" }
@@ -2731,8 +2568,8 @@ name = "psycopg"
 version = "3.3.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "typing-extensions", marker = "python_full_version < '3.13' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
-    { name = "tzdata", marker = "sys_platform == 'win32' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
+    { name = "tzdata", marker = "sys_platform == 'win32' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/db/2f/cb91e5502ec9de1de6f1b76cfbf69531932725361168bb06963620c77e2e/psycopg-3.3.4.tar.gz", hash = "sha256:e21207764952cff81b6b8bdacad9a3939f2793367fdac2987b3aac36a651b5bc", size = 165799, upload-time = "2026-05-01T23:31:55.179Z" }
 wheels = [
@@ -2741,7 +2578,7 @@ wheels = [
 
 [package.optional-dependencies]
 binary = [
-    { name = "psycopg-binary", marker = "implementation_name != 'pypy' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "psycopg-binary", marker = "implementation_name != 'pypy' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
 ]
 pool = [
     { name = "psycopg-pool" },
@@ -2934,7 +2771,7 @@ dependencies = [
     { name = "opentelemetry-api" },
     { name = "pydantic" },
     { name = "pydantic-graph" },
-    { name = "truststore", marker = "sys_platform != 'emscripten' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "truststore", marker = "sys_platform != 'emscripten' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
     { name = "typing-inspection" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/c7/7e/dd7b065fd90fd1bf3c2a5a3be1657dfdddadc7dc7822f7ca6eeddff49d09/pydantic_ai_slim-2.82.0.tar.gz", hash = "sha256:be9bc7c12e41fdd7c80e3f2fe97de7a6c808c6d9e8bb4550635f933d1e80a878", size = 3409226, upload-time = "2026-12-16T22:56:30.604Z" }
@@ -3117,7 +2954,7 @@ version = "4.0.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "astroid" },
-    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
     { name = "dill" },
     { name = "isort" },
     { name = "mccabe" },
@@ -3134,7 +2971,7 @@ name = "pynacl"
 version = "1.6.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "cffi", marker = "platform_python_implementation != 'PyPy' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "cffi", marker = "platform_python_implementation != 'PyPy' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/d9/9a/4019b524b03a13438637b11538c82781a5eda427394380381af8f04f467a/pynacl-1.6.2.tar.gz", hash = "sha256:018494d6d696ae03c7e656e5e74cdfd8ea1326962cc401bcf018f1ed8436811c", size = 3511692, upload-time = "2026-01-01T17:48:10.851Z" }
 wheels = [
@@ -3169,7 +3006,7 @@ name = "pytest"
 version = "9.0.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
     { name = "iniconfig" },
     { name = "packaging" },
     { name = "pluggy" },
@@ -3186,7 +3023,7 @@ version = "1.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pytest" },
-    { name = "typing-extensions", marker = "python_full_version < '3.13' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/43/7c/d36d04db312ecf4298932ef77e6e4a9e8ad017906e24e34f0b0c361a2473/pytest_asyncio-1.4.0.tar.gz", hash = "sha256:c6c0d2259945122819f171a32ecea2c349ead889ee28176caaf492143424be42", size = 58514, upload-time = "2026-05-26T09:56:04.083Z" }
 wheels = [
@@ -3296,15 +3133,6 @@ wheels = [
 ]
 
 [[package]]
-name = "pywin32-ctypes"
-version = "0.2.3"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/85/9f/01a1a99704853cb63f253eea009390c88e7131c67e66a0a02099a8c917cb/pywin32-ctypes-0.2.3.tar.gz", hash = "sha256:d162dc04946d704503b2edc4d55f3dba5c1d539ead017afa00142c38b9885755", size = 29471, upload-time = "2024-08-14T10:15:34.626Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/de/3d/8161f7711c017e01ac9f008dfddd9410dff3674334c233bde66e7ba65bbf/pywin32_ctypes-0.2.3-py3-none-any.whl", hash = "sha256:8a1513379d709975552d202d942d9837758905c8d01eb82b8bcc30918929e7b8", size = 30756, upload-time = "2024-08-14T10:15:33.187Z" },
-]
-
-[[package]]
 name = "pyyaml"
 version = "6.0.3"
 source = { registry = "https://pypi.org/simple" }
@@ -3363,18 +3191,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/b4/44/43d7efb72a39fe5bb87926d99334d13524f9d52db090ba8471d91d3ad34b/qdrant_edge_py-0.9.0-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:b4757eaad2ec37f42fa3626881f66d13551b2dc20fee0cd9bc032b8abd54a900", size = 13184713, upload-time = "2026-10-22T12:54:57.289Z" },
     { url = "https://files.pythonhosted.org/packages/24/34/cb4586e179425b1a81b642e0aefddf1f3e386a8b4e4a8fa9105da228d358/qdrant_edge_py-0.9.0-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:d1ec708b3806fcd18b664e6262422e8ef216ce16e76105075ae8e921671459c7", size = 14071841, upload-time = "2026-10-22T12:54:59.928Z" },
     { url = "https://files.pythonhosted.org/packages/56/1d/9a5b31feccfcfd2542c1a6ac1221b258afadc50353f780d8ff62e23dd562/qdrant_edge_py-0.9.0-cp310-abi3-win_amd64.whl", hash = "sha256:78bafbe31a7f24a6e8428626b37408b4bbdf4c8a1e1044b102ace6a14d6b4d8c", size = 12624322, upload-time = "2026-10-22T12:55:02.48Z" },
-]
-
-[[package]]
-name = "questionary"
-version = "2.1.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "prompt-toolkit" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/f6/45/eafb0bba0f9988f6a2520f9ca2df2c82ddfa8d67c95d6625452e97b204a5/questionary-2.1.1.tar.gz", hash = "sha256:3d7e980292bb0107abaa79c68dd3eee3c561b83a0f89ae482860b181c8bd412d", size = 25845, upload-time = "2025-08-28T19:00:20.851Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/3c/26/1062c7ec1b053db9e499b4d2d5bc231743201b74051c973dadeac80a8f43/questionary-2.1.1-py3-none-any.whl", hash = "sha256:a51af13f345f1cdea62347589fbb6df3b290306ab8930713bfae4d475a7d4a59", size = 36753, upload-time = "2025-08-28T19:00:19.56Z" },
 ]
 
 [[package]]
@@ -3457,19 +3273,6 @@ wheels = [
 ]
 
 [[package]]
-name = "secretstorage"
-version = "3.5.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "cryptography" },
-    { name = "jeepney" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/1c/03/e834bcd866f2f8a49a85eaff47340affa3bfa391ee9912a952a1faa68c7b/secretstorage-3.5.0.tar.gz", hash = "sha256:f04b8e4689cbce351744d5537bf6b1329c6fc68f91fa666f60a380edddcd11be", size = 19884, upload-time = "2025-11-23T19:02:53.191Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/b7/46/f5af3402b579fd5e11573ce652019a67074317e18c1935cc0b4ba9b35552/secretstorage-3.5.0-py3-none-any.whl", hash = "sha256:0ce65888c0725fcb2c5bc0fdb8e5438eece02c523557ea40ce0703c266248137", size = 15554, upload-time = "2025-11-23T19:02:51.545Z" },
-]
-
-[[package]]
 name = "sentry-sdk"
 version = "2.61.1"
 source = { registry = "https://pypi.org/simple" }
@@ -3532,7 +3335,7 @@ name = "sqlalchemy"
 version = "2.0.50"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "greenlet", marker = "platform_machine == 'AMD64' or platform_machine == 'WIN32' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'ppc64le' or platform_machine == 'win32' or platform_machine == 'x86_64' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "greenlet", marker = "platform_machine == 'AMD64' or platform_machine == 'WIN32' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'ppc64le' or platform_machine == 'win32' or platform_machine == 'x86_64' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
     { name = "typing-extensions" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/57/da/6fbf010c8ebb347679d0d100b22fe9ba5e13fd04046c5df7280d2f0bf706/sqlalchemy-2.0.50.tar.gz", hash = "sha256:af5607d11ef90fd6a5c0549fe0045dce1663d427426bcfb506dcb5346a85a3b9", size = 9907424, upload-time = "2026-05-24T19:20:04.018Z" }
@@ -3574,7 +3377,7 @@ version = "1.3.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
-    { name = "typing-extensions", marker = "python_full_version < '3.13' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/eb/e3/7c1dc7381d9f8ab7d854328ebfa884e62cb3f3d8549ddfd37c7814f42afa/starlette-1.3.1.tar.gz", hash = "sha256:05d0213193f2fbaae60e2ecb593b4add4262ad4e46536b54abe36f11a71724e0", size = 2703240, upload-time = "2026-06-12T09:23:11.602Z" }
 wheels = [
@@ -3656,7 +3459,7 @@ name = "tqdm"
 version = "4.67.3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/09/a9/6ba95a270c6f1fbcd8dac228323f2777d886cb206987444e4bce66338dd4/tqdm-4.67.3.tar.gz", hash = "sha256:7d825f03f89244ef73f1d4ce193cb1774a8179fd96f31d7e1dcde62092b960bb", size = 169598, upload-time = "2026-02-03T17:35:53.048Z" }
 wheels = [
@@ -3678,7 +3481,7 @@ version = "0.26.7"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "annotated-doc" },
-    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "colorama", marker = "sys_platform == 'win32'" },
     { name = "rich" },
     { name = "shellingham" },
 ]
@@ -3741,11 +3544,11 @@ wheels = [
 
 [package.optional-dependencies]
 standard = [
-    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
     { name = "httptools" },
     { name = "python-dotenv" },
     { name = "pyyaml" },
-    { name = "uvloop", marker = "(platform_python_implementation != 'PyPy' and sys_platform != 'cygwin' and sys_platform != 'win32') or (platform_python_implementation == 'PyPy' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_python_implementation == 'PyPy' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_python_implementation == 'PyPy' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (platform_python_implementation == 'PyPy' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'cygwin' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'cygwin' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'cygwin' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'cygwin' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "uvloop", marker = "(platform_python_implementation != 'PyPy' and sys_platform != 'cygwin' and sys_platform != 'win32') or (platform_python_implementation == 'PyPy' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (platform_python_implementation == 'PyPy' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'cygwin' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'cygwin' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-all' and extra == 'extra-21-potpie-context-engine-embeddings-gpu') or (sys_platform == 'win32' and extra == 'extra-21-potpie-context-engine-embeddings' and extra == 'extra-21-potpie-context-engine-embeddings-gpu')" },
     { name = "watchfiles" },
     { name = "websockets" },
 ]
@@ -3882,34 +3685,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/79/3e/c0bdc27cf06f4e47680bd5803a07cb3dfd17de84cde92dd217dcb9e05253/wcmatch-10.1.tar.gz", hash = "sha256:f11f94208c8c8484a16f4f48638a85d771d9513f4ab3f37595978801cb9465af", size = 117421, upload-time = "2025-06-22T19:14:02.49Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/eb/d8/0d1d2e9d3fabcf5d6840362adcf05f8cf3cd06a73358140c3a97189238ae/wcmatch-10.1-py3-none-any.whl", hash = "sha256:5848ace7dbb0476e5e55ab63c6bbd529745089343427caa5537f230cc01beb8a", size = 39854, upload-time = "2025-06-22T19:14:00.978Z" },
-]
-
-[[package]]
-name = "wcwidth"
-version = "0.9.6"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/26/a7/47de4acf6d05145685a9c8ac9de666af935a1cf491197e8add76d4c4f21d/wcwidth-0.9.6.tar.gz", hash = "sha256:17ed780897b9dcc95eb71324425b2bc0500a6f4d4f2461db6ac4fd212daa3f3c", size = 1029157, upload-time = "2026-12-03T15:41:31.089Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/87/e4/7ae068d2f79d9a9251f1dda5e830aa337a233f80b66fe21f971ca0475e82/wcwidth-0.9.6-cp310-abi3-macosx_10_9_x86_64.whl", hash = "sha256:282021de86c9a0df4e256368e23fb3051e125a796e3e1c23a127a0f7facfe08c", size = 636404, upload-time = "2026-12-03T15:40:49.21Z" },
-    { url = "https://files.pythonhosted.org/packages/68/30/899d780b74db3c81ab3ccf0d9b33e9c0ece66d44ef339d57522a27e73d97/wcwidth-0.9.6-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:588d1eca0332b5032ac36d659a429f6a0ed37e30a9160101d08352568d9f7349", size = 643260, upload-time = "2026-12-03T15:40:50.778Z" },
-    { url = "https://files.pythonhosted.org/packages/5e/6b/2b958541fe586272ce88fcce208b05403746a3df57a9ed93cbb07f83bf9c/wcwidth-0.9.6-cp310-abi3-manylinux1_i686.manylinux2014_i686.manylinux_2_17_i686.manylinux_2_5_i686.whl", hash = "sha256:8851572a108e44d248e2b5c20d071c450056e66170398fac7b129284b30cb13a", size = 819166, upload-time = "2026-12-03T15:40:52.165Z" },
-    { url = "https://files.pythonhosted.org/packages/d0/6d/a603120be0b156ad124850be49c4f6aab6a930b400b75fa2ee2e766a5b04/wcwidth-0.9.6-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:8250f11f3f4bf48fe4bacb076ebea90ccf68bd01e95fc93bf2899e28536f9d56", size = 830282, upload-time = "2026-12-03T15:40:53.443Z" },
-    { url = "https://files.pythonhosted.org/packages/b8/5e/bdc1d849bea14c735c8a9f467c7b807e6618b63a7dba2e90bee43a122492/wcwidth-0.9.6-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:d71521ccee1bf117a6cc7d1fed8c8d926e908e5b8cda9bc6f84fef386be7233b", size = 827267, upload-time = "2026-12-03T15:40:55.094Z" },
-    { url = "https://files.pythonhosted.org/packages/47/dd/c7de87459dac47fc536abac2c57f16a4150095c62fc2772b503e20b72c46/wcwidth-0.9.6-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:e9dd836195f96d88671ca00e6ae1df2023c86017210bf6357daebd3ce7f2ebdc", size = 837971, upload-time = "2026-12-03T15:40:56.727Z" },
-    { url = "https://files.pythonhosted.org/packages/4b/4e/5d3043433bfd8e60f61afc48d1d2929f06a43579f662ec2ecbddb5c5f1fb/wcwidth-0.9.6-cp310-abi3-musllinux_1_2_i686.whl", hash = "sha256:31c16847c5eac31d5d3a50236b01a34a4844173cc32d135733306ec8c832c431", size = 833843, upload-time = "2026-12-03T15:40:58.145Z" },
-    { url = "https://files.pythonhosted.org/packages/36/3f/41be4b96de42e7a289249f8b5746480ab751509b71470c72bca08045dcd2/wcwidth-0.9.6-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:eab8b5b9a702918a4ecfc9461005020a6fc358df583c4be25fb198455624bd65", size = 838922, upload-time = "2026-12-03T15:40:59.529Z" },
-    { url = "https://files.pythonhosted.org/packages/3f/1e/8bb63bfe6260551521d22eca6a9e0e01a5949db19b1c6b59d7201118e795/wcwidth-0.9.6-cp310-abi3-win32.whl", hash = "sha256:184a2d155a4d4a3a751a4313f238fbcade384f8dac318ed3a10ddd8cef65e1de", size = 616302, upload-time = "2026-12-03T15:41:00.923Z" },
-    { url = "https://files.pythonhosted.org/packages/79/81/c60d05fc0430850c8d0c775aca04aec293c021ab072f7261337a64eeff8b/wcwidth-0.9.6-cp310-abi3-win_amd64.whl", hash = "sha256:b5ed974aa361ba250d70d00aa03d6d5ba3badfb3c966c9243cc10c3ef7e0621d", size = 620547, upload-time = "2026-12-03T15:41:02.412Z" },
-    { url = "https://files.pythonhosted.org/packages/e2/3c/438c52131a7c6cd12d5e6491d1984d71376a3fa479e57c8bf63fa43b581a/wcwidth-0.9.6-cp310-abi3-win_arm64.whl", hash = "sha256:651cfec43b0d5ac47a27df78223a669769339e50c2c65611c0372ead38d683d7", size = 620513, upload-time = "2026-12-03T15:41:03.968Z" },
-    { url = "https://files.pythonhosted.org/packages/d2/1f/a291f18ddab2e30f1a876ad1c99ae5b62875dda4d1819bcf3007bf565b02/wcwidth-0.9.6-cp314-cp314t-macosx_10_15_x86_64.whl", hash = "sha256:ecc548b03f4746bc1d9a58e2f2905a8a2f466a1de3750dac49038edf8a5387cd", size = 637937, upload-time = "2026-12-03T15:41:05.511Z" },
-    { url = "https://files.pythonhosted.org/packages/de/d5/f97f9301a1e7dcb8721fee12c48f1db7bae0625168878bf9dfb13e94b243/wcwidth-0.9.6-cp314-cp314t-macosx_11_0_arm64.whl", hash = "sha256:953708dc8962586891e3215843b153d2dd48d7ff661a6c87c3d0a937a9d4793e", size = 644087, upload-time = "2026-12-03T15:41:07.025Z" },
-    { url = "https://files.pythonhosted.org/packages/a5/ff/b3aacb7efc4e61d214e41e68cf196261f7bb6339035b06ec4a0843bffc19/wcwidth-0.9.6-cp314-cp314t-manylinux1_i686.manylinux2014_i686.manylinux_2_17_i686.manylinux_2_5_i686.whl", hash = "sha256:a848982eaa43024f13ca2a44f63cf9d56df272ebdebd4b70ac1214a7bcd47434", size = 835802, upload-time = "2026-12-03T15:41:08.295Z" },
-    { url = "https://files.pythonhosted.org/packages/20/08/2f72e5d9147bcf368f675be3ea7e366e5b751eaff775b8a446a69154d1e0/wcwidth-0.9.6-cp314-cp314t-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:f5abf60c3663c16585af59769d54413db6325e74e5bce43708c99cf61e4c85fc", size = 847941, upload-time = "2026-12-03T15:41:09.738Z" },
-    { url = "https://files.pythonhosted.org/packages/3f/db/c9ec44cfd7256c02a83f66b89f5cbb88aea51243bdfed2dcb017bd9e5568/wcwidth-0.9.6-cp314-cp314t-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:6f7d5697e8bf788c3f1a319ba702d2ed4d954c8c070a5249086e7d54399b4a21", size = 844760, upload-time = "2026-12-03T15:41:11.263Z" },
-    { url = "https://files.pythonhosted.org/packages/70/6c/5384eb850623a00d310cc4704cc8cae2add609da6f85eccc879218c15dd7/wcwidth-0.9.6-cp314-cp314t-win32.whl", hash = "sha256:75c7699f57541e954bf497fbaa81207c733e0c765f5b66c98b304b11ecc5bcd0", size = 620549, upload-time = "2026-12-03T15:41:12.855Z" },
-    { url = "https://files.pythonhosted.org/packages/90/d5/ff35b99758d43ccd3436c315907947b34d1e772c2a7ca8d853f67425e3b0/wcwidth-0.9.6-cp314-cp314t-win_amd64.whl", hash = "sha256:eb5cc04dfb8aaa825148fbad9c1641bc0ab839a9bd451c7c7c4c680a58f68915", size = 626586, upload-time = "2026-12-03T15:41:14.305Z" },
-    { url = "https://files.pythonhosted.org/packages/11/91/6a56fa416474e1883c718e95703c48b1633b7057781c02fa5cd6bc20bbd0/wcwidth-0.9.6-cp314-cp314t-win_arm64.whl", hash = "sha256:12b8f1ff92432e94c5089c3a612eaaa1d1637be20409935b1ca19903cccab998", size = 625006, upload-time = "2026-12-03T15:41:15.82Z" },
-    { url = "https://files.pythonhosted.org/packages/d0/fa/11b9b721d6e4026b4552b5f344e1c115b08684bfb42824d790c060434799/wcwidth-0.9.6-py3-none-any.whl", hash = "sha256:a1e564ff7fc57c735e8d798048c2be7ccad6f6e8caa5e2e44979ec56b98aa85c", size = 329650, upload-time = "2026-12-03T15:41:29.774Z" },
 ]
 
 [[package]]

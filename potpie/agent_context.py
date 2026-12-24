@@ -94,8 +94,8 @@ class AgentContextService:
 
     Without it, status reports the daemon as down rather than guessing."""
     settings: Any = None
-    """A :class:`~potpie.config.settings.SettingsResolver` for the ``search.*``
-    settings. Without it code is searched only when a request asks."""
+    """Resolves the ``search.*`` settings: ``resolve(key, pot_id=...)`` returns
+    a ``value`` and its ``source``. Without it code is searched only when a request asks."""
 
     @classmethod
     def for_graph_runtime(

@@ -7,7 +7,7 @@ What people, programs and stores can rely on. `README.md` lists the decisions be
 ### Global Options & Exit Codes
 
 - Global flags: `--json`, `--verbose` / `-v`, `--pot`, `--host local|managed`, `--home`, `--version`.
-- Exit codes (unchanged from `potpie/cli/commands/_common.py`):
+- Exit codes (unchanged from the Python CLI):
   - `0` (`EXIT_OK`): success
   - `1` (`EXIT_VALIDATION`): validation, usage, or cancellation error
   - `2` (`EXIT_UNAVAILABLE`): daemon, backend, or host unavailable
@@ -74,7 +74,7 @@ These differ from the Python CLI on purpose: `setup` has no wizard, a cancelled 
 
 ### Local Explorer UI API (`/ui/api/*`)
 
-- The routes are frozen, with the names and parameters of `potpie/daemon/http/ui/{router,commits}.py`:
+- The routes are frozen, with the names and parameters of the Python daemon:
   `GET /ui/api/pots`, `POST /ui/api/handoff`, `GET /ui/api/catalog`, `GET /ui/api/status`, `GET /ui/api/search`, `GET /ui/api/graph`, `GET /ui/api/neighborhood`, `GET /ui/api/read`, `GET /ui/api/commits`, `GET /ui/api/commit`, `GET /ui/api/journal`, `GET /ui/api/mutation-history`, `POST /ui/api/rollback/preview` and `POST /ui/api/telemetry/session`.
 - The UI can preview a rollback and cannot apply one. The preview names the command that does.
 - Protected at the router level by `require_ui_credential` + `require_same_origin`. Serves prebuilt Vite static assets from `potpie/daemon/http/ui/frontend/dist/`.

@@ -100,24 +100,15 @@ cd potpie/parsing
 maturin develop
 ```
 
-Use the PyPI workflow's `parsing` scope before releasing either package that
-depends on it. The parser release checks native wheels on all target platforms
-and CPython 3.12–3.14. The engine and CLI release preflight checks wheel
-availability on PyPI before proceeding.
+The native CLI uses this crate directly. The Python module stays for a managed
+host, which builds it from this repository. It gets no new releases on PyPI.
 
-### Local release qualification
+### Test fixtures and speed
 
-The installed-wheel fixture suite covers all 19 document formats, including
+The fixture suite covers all 19 document formats, including
 strict and relocated PowerPoint decks, encrypted OpenDocument, sparse XLSX
-rows, and rotated, mixed, and scanned PDFs. The installed CLI acceptance test
-imports each format through a local daemon, searches for its text, resolves
-the revision-pinned citation, and verifies deletion. The CLI test also
-checks that importing the generated staging directory reuses the revision.
-The Linux artifact CI job records parse and stage time, peak process memory,
-and first-query and warm SQLite keyword-search latency. The benchmark accepts
-`--search-sections 10000` for a larger search corpus.
-[Parser fixtures](./tests/test_documents.py) ·
-[Installed product acceptance](../../scripts/test_distributions.py)
+rows, and rotated, mixed, and scanned PDFs.
+[Parser fixtures](./tests/test_documents.py)
 
 An Apple Silicon build on CPython 3.13 produced a 9 MiB wheel and a 39 MiB
 installed native package. Synthetic extraction runs used a 500-page digital

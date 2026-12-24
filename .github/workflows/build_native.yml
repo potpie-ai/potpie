@@ -23,6 +23,7 @@ jobs:
           cache: npm
           cache-dependency-path: potpie/daemon/http/ui/frontend/package-lock.json
       - run: make ui-build-ci
+      - run: npm --prefix potpie/daemon/http/ui/frontend test
       - uses: actions/upload-artifact@v4
         with:
           name: native-ui

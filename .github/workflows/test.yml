@@ -1,4 +1,4 @@
-name: Build and test distributions
+name: Tests
 
 on:
   pull_request:
@@ -13,7 +13,7 @@ permissions:
 
 concurrency:
   # A shared group cancels a pending run even without cancel-in-progress.
-  group: distributions-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: tests-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -24,12 +24,9 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     outputs:
+      rust: ${{ steps.select.outputs.rust }}
       python: ${{ steps.select.outputs.python }}
       engine: ${{ steps.select.outputs.engine }}
-      parsing: ${{ steps.select.outputs.parsing }}
-      rust: ${{ steps.select.outputs.rust }}
-      targets: ${{ steps.select.outputs.targets }}
-      smoke: ${{ steps.select.outputs.smoke }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -85,116 +82,13 @@ jobs:
       - name: Run pre-commit
         run: pre-commit run --all-files --show-diff-on-failure
 
-
-  build-distributions:
-    name: Build product and workspace distributions
+  # The Python that a managed host still imports, and the hosted ledger.
+  python:
+    name: Python contracts and the hosted ledger
     needs: changes
     if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: potpie/daemon/http/ui/frontend/package-lock.json
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.10.7"
-      - name: Build the graph explorer once
-        run: make ui-build-ci
-      - name: Build wheels and source distributions
-        run: |
-          uv pip install --system --requirement .github/requirements/python-release.txt
-          python -m build --outdir dist/root .
-          python -m build --outdir dist/engine potpie/context-engine
-          python -m build --outdir dist/integrations potpie/integrations
-          python -m twine check dist/*/*
-          python scripts/distribution_manifest.py create dist --commit "$GITHUB_SHA"
-      - name: Check what each install downloads on every platform
-        run: |
-          python scripts/check_install_footprint.py \
-            --root dist/root/potpie-*.whl --engine dist/engine/potpie_context_engine-*.whl
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-distributions
-          path: dist/
-          if-no-files-found: error
-
-  build-parsing:
-    needs: changes
-    if: needs.changes.outputs.python == 'true'
-    uses: ./.github/workflows/build_potpie_parsing.yml
-    with:
-      targets: ${{ needs.changes.outputs.targets }}
-      # No test job installs the Intel macOS wheel, so only the nightly run
-      # and releases build it.
-      skip-intel-macos: ${{ github.event_name != 'schedule' }}
-      use-cache: true
-
-  artifact-smoke:
-    name: Artifact smoke (${{ matrix.target }}, Python ${{ matrix.python }}, ${{ matrix.profile }})
-    needs: [changes, build-distributions, build-parsing]
-    if: needs.changes.outputs.python == 'true'
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.changes.outputs.smoke) }}
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.10.7"
-          enable-cache: true
-          prune-cache: false
-          cache-dependency-glob: |
-            **/uv.lock
-            **/pyproject.toml
-          cache-suffix: artifact-smoke-${{ matrix.python }}-${{ matrix.profile }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist-distributions
-          path: artifacts/distributions
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist-parsing-${{ matrix.target }}
-          path: artifacts/parsing
-      - name: Install the exact local artifacts and exercise the product
-        run: |
-          python -m venv "$RUNNER_TEMP/artifact-smoke"
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            artifact_python="$RUNNER_TEMP/artifact-smoke/Scripts/python.exe"
-          else
-            artifact_python="$RUNNER_TEMP/artifact-smoke/bin/python"
-          fi
-          "$artifact_python" scripts/test_distributions.py --artifacts artifacts \
-            --commit "$GITHUB_SHA" --target '${{ matrix.target }}' --profile '${{ matrix.profile }}'
-      - name: Benchmark parsing, memory, and lexical search
-        if: matrix.target == 'linux-x86_64' && matrix.python == '3.13' && matrix.profile == 'base'
-        run: >-
-          "$RUNNER_TEMP/artifact-smoke/bin/python" -I scripts/benchmark_document_ingestion.py
-          --output "$RUNNER_TEMP/document-ingestion-benchmark.json"
-      - uses: actions/upload-artifact@v4
-        if: always() && matrix.target == 'linux-x86_64' && matrix.python == '3.13' && matrix.profile == 'base'
-        with:
-          name: document-ingestion-benchmark
-          path: ${{ runner.temp }}/document-ingestion-benchmark.json
-
-  test-root:
-    name: Root suite (installed artifacts, Python 3.13)
-    needs: [changes, build-distributions, build-parsing]
-    if: needs.changes.outputs.python == 'true'
-    runs-on: ubuntu-latest
+    timeout-minutes: 45
     services:
       ledger-sqs:
         # Moto 5.2.7, the same FIFO implementation used by the ledger outage tests.
@@ -214,39 +108,24 @@ jobs:
           --health-timeout 5s --health-retries 5
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
         with:
-          fetch-depth: 0
-      - uses: actions/setup-python@v5
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          python-version: "3.13"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
+          workspaces: |
+            .
+            potpie/parsing
+          shared-key: python-contracts
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.10.7"
+          python-version: "3.13"
           enable-cache: true
-          prune-cache: false
-          cache-dependency-glob: |
-            **/uv.lock
-            **/pyproject.toml
-          cache-suffix: test-root
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist-distributions
-          path: artifacts/distributions
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist-parsing-linux-x86_64
-          path: artifacts/parsing
-      - name: Install the root and local engine wheel pair
-        run: |
-          python -m venv "$RUNNER_TEMP/root-tests"
-          "$RUNNER_TEMP/root-tests/bin/python" scripts/test_distributions.py \
-            --artifacts artifacts --commit "$GITHUB_SHA" --target linux-x86_64 --profile full --install-only
-          engine_wheels=(artifacts/distributions/engine/*.whl)
-          uv pip install --no-config --python "$RUNNER_TEMP/root-tests/bin/python" pytest pytest-asyncio pytest-xdist \
-            build hatchling packaging "${engine_wheels[0]}[postgres]" ./services/event-ledger
+      - name: Install the workspace
+        run: uv sync --frozen --all-packages --all-extras --no-extra embeddings-gpu
+      - name: Build the native programs that the tests start
+        run: cargo build -p potpie-cli -p potpie-daemon --locked
       - name: Enable certificate-verified connections to the test ledger
         env:
           POSTGRES_CONTAINER: ${{ job.services.ledger-postgres.id }}
@@ -261,35 +140,28 @@ jobs:
           docker exec -i -u postgres "$POSTGRES_CONTAINER" sh -c 'cat > "$PGDATA/server.crt"' < "$cert"
           docker exec -u postgres "$POSTGRES_CONTAINER" psql -U postgres -d ledger_test -v ON_ERROR_STOP=1 \
             -c "ALTER SYSTEM SET ssl TO 'on'" -c 'SELECT pg_reload_conf()'
-      - name: Run root behavior, frontend and source contracts
+      - name: Test the hosting contracts, the parser and the integrations
         env:
+          POTPIE_NATIVE: ${{ github.workspace }}/target/debug
           PGSSLROOTCERT: ${{ runner.temp }}/ledger-postgres.crt
           POTPIE_TEST_SQS_ENDPOINT: http://127.0.0.1:5000
           POTPIE_TEST_LEDGER_DSN: postgresql://postgres:postgres@localhost:5432/ledger_test?sslmode=verify-full
-        run: |
-          "$RUNNER_TEMP/root-tests/bin/python" scripts/test_suites.py root --profile installed --skip-docs
-          "$RUNNER_TEMP/root-tests/bin/python" scripts/test_suites.py root --profile source --checks python
-      - name: Verify the independent integrations wheel
-        run: |
-          python -m venv "$RUNNER_TEMP/integrations-tests"
-          "$RUNNER_TEMP/integrations-tests/bin/python" scripts/test_distributions.py \
-            --artifacts artifacts --commit "$GITHUB_SHA" --target linux-x86_64 --profile integrations --install-only
-          uv pip install --no-config --python "$RUNNER_TEMP/integrations-tests/bin/python" pytest
-          "$RUNNER_TEMP/integrations-tests/bin/python" scripts/test_suites.py integrations --profile installed
+        run: make test-python
 
   engine:
-    name: ${{ matrix.name }} (installed artifact, Python 3.13)
-    needs: [changes, build-distributions, build-parsing]
+    name: ${{ matrix.name }}
+    needs: changes
     if: needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
           - tier: general
-            name: Engine general tier and source contracts
+            name: Python engine
           - tier: graph
-            name: Engine graph and restart tiers
+            name: Python engine graph and restart tiers
     env:
       POTPIE_RELIABILITY_PROFILES: in_memory,embedded,falkordb_lite,falkordb
       PROTOCOL_TEST_FALKORDB_URL: redis://127.0.0.1:6380
@@ -316,42 +188,30 @@ jobs:
         options: >-
           --health-cmd "redis-cli ping" --health-interval 5s
           --health-timeout 5s --health-retries 10
+      qdrant:
+        image: qdrant/qdrant:v1.19.2
+        ports: ["6333:6333"]
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
         with:
-          fetch-depth: 0
-      - uses: actions/setup-python@v5
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          python-version: "3.13"
+          workspaces: |
+            .
+            potpie/parsing
+          shared-key: python-engine
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.10.7"
+          python-version: "3.13"
           enable-cache: true
-          prune-cache: false
-          cache-dependency-glob: |
-            **/uv.lock
-            **/pyproject.toml
-          cache-suffix: engine-${{ matrix.tier }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist-distributions
-          path: artifacts/distributions
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist-parsing-linux-x86_64
-          path: artifacts/parsing
-      - name: Install the independent engine wheel with its test extras
-        run: |
-          python -m venv "$RUNNER_TEMP/engine-tests"
-          "$RUNNER_TEMP/engine-tests/bin/python" scripts/test_distributions.py \
-            --artifacts artifacts --commit "$GITHUB_SHA" --target linux-x86_64 --profile engine-full --install-only
-          uv pip install --no-config --python "$RUNNER_TEMP/engine-tests/bin/python" pytest pytest-asyncio pytest-xdist \
-            build hatchling packaging
-      - name: Run general behavior and source contracts
+      - name: Install the workspace
+        run: uv sync --frozen --all-packages --all-extras --no-extra embeddings-gpu
+      - name: Test the engine
         if: matrix.tier == 'general'
-        run: |
-          "$RUNNER_TEMP/engine-tests/bin/python" scripts/test_suites.py engine --profile installed --tier general
-          "$RUNNER_TEMP/engine-tests/bin/python" scripts/test_suites.py engine --profile source --checks python
+        run: make test-context-engine TEST_TIER=general
       - name: Start the isolated graph crash fixture
         if: matrix.tier == 'graph'
         run: |
@@ -365,272 +225,14 @@ jobs:
           exit 1
       - name: Require graph acceptance without skips
         if: matrix.tier == 'graph'
-        run: >-
-          "$RUNNER_TEMP/engine-tests/bin/python" scripts/test_suites.py engine
-          --profile installed --tier graph
+        run: make test-context-engine TEST_TIER=graph
       - name: Require serial native restart recovery without skips
         if: matrix.tier == 'graph'
         env:
           POTPIE_TEST_FALKORDB_RESTART_CONTAINER: ${{ job.services.protocol-falkordb.id }}
           POTPIE_JOURNAL_CRASH_CONTAINER: pie-journal-crash-ci
           POTPIE_JOURNAL_CRASH_PORT: "6381"
-        run: >-
-          "$RUNNER_TEMP/engine-tests/bin/python" scripts/test_suites.py engine
-          --profile installed --tier restart
-
-
-  test-parsing:
-    name: Parsing Python and Rust suite (Python 3.13)
-    needs: [changes, build-distributions, build-parsing]
-    if: needs.changes.outputs.parsing == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.10.7"
-          enable-cache: true
-          prune-cache: false
-          cache-dependency-glob: |
-            **/uv.lock
-            **/pyproject.toml
-          cache-suffix: test-parsing
-      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
-        with:
-          toolchain: "1.100.1"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: potpie/parsing
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist-parsing-linux-x86_64
-          path: artifacts/parsing
-      - name: Install the selected native wheel and test bindings and algorithms
-        run: |
-          python -m venv "$RUNNER_TEMP/parsing-tests"
-          "$RUNNER_TEMP/parsing-tests/bin/python" scripts/test_distributions.py \
-            --artifacts artifacts --commit "$GITHUB_SHA" --target linux-x86_64 --profile parsing --install-only
-          uv pip install --no-config --python "$RUNNER_TEMP/parsing-tests/bin/python" pytest pytest-asyncio
-          "$RUNNER_TEMP/parsing-tests/bin/python" scripts/test_suites.py parsing --profile installed
-
-  test-windows:
-    name: Windows smoke and product contracts (installed artifacts, Python 3.13)
-    needs: [changes, build-distributions, build-parsing]
-    if: needs.changes.outputs.python == 'true'
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.10.7"
-          enable-cache: true
-          prune-cache: false
-          cache-dependency-glob: |
-            **/uv.lock
-            **/pyproject.toml
-          cache-suffix: test-windows
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist-distributions
-          path: artifacts/distributions
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist-parsing-windows-amd64
-          path: artifacts/parsing
-      - name: Install the exact local artifacts and exercise the product
-        run: |
-          python -m venv "$RUNNER_TEMP/artifact-smoke"
-          "$RUNNER_TEMP/artifact-smoke/Scripts/python.exe" scripts/test_distributions.py \
-            --artifacts artifacts --commit "$GITHUB_SHA" --target windows-amd64 --profile base
-      - name: Install and exercise Windows runtime, persistence and Ladybug
-        run: |
-          python -m venv "$RUNNER_TEMP/windows-tests"
-          artifact_python="$RUNNER_TEMP/windows-tests/Scripts/python.exe"
-          "$artifact_python" scripts/test_distributions.py --artifacts artifacts \
-            --commit "$GITHUB_SHA" --target windows-amd64 --profile native --install-only
-          uv pip install --no-config --python "$artifact_python" pytest pytest-asyncio
-          "$artifact_python" scripts/test_suites.py root --profile windows --checks python
-          "$artifact_python" scripts/test_suites.py engine --profile windows --checks python
-
-  test-native-arm-linux:
-    name: Linux ARM64 acceptance (Python ${{ matrix.python }})
-    needs: [changes, build-distributions, build-parsing]
-    if: needs.changes.outputs.engine == 'true'
-    runs-on: ubuntu-24.04-arm
-    container:
-      image: python:${{ matrix.python }}-bookworm
-      options: --init
-    services:
-      qdrant:
-        image: qdrant/qdrant:v1.19.2
-    env:
-      CONTEXT_ENGINE_QDRANT_URL: http://qdrant:6333
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        # PRs cover 3.12 here, 3.13 in the suites and 3.14 on Windows ARM; main runs all three.
-        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.12"]' || '["3.12", "3.13", "3.14"]') }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Trust the container workspace
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.10.7"
-          enable-cache: true
-          prune-cache: false
-          cache-dependency-glob: |
-            **/uv.lock
-            **/pyproject.toml
-          cache-suffix: test-native-arm-linux-${{ matrix.python }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist-distributions
-          path: artifacts/distributions
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist-parsing-linux-aarch64
-          path: artifacts/parsing
-      - name: Install native runtime libraries
-        run: |
-          apt-get update
-          apt-get install --yes --no-install-recommends libgomp1 ca-certificates
-      - name: Wait for Qdrant
-        run: |
-          python - <<'PY'
-          import os, time, urllib.error, urllib.request
-          endpoint = os.environ['CONTEXT_ENGINE_QDRANT_URL'] + '/readyz'
-          for attempt in range(30):
-              try:
-                  with urllib.request.urlopen(endpoint, timeout=2) as response:
-                      if response.status == 200:
-                          break
-              except (urllib.error.URLError, TimeoutError):
-                  pass
-              time.sleep(1)
-          else:
-              raise SystemExit('Qdrant did not become ready')
-          PY
-      - name: Test the exact repaired wheel on its native host
-        run: |
-          python -m venv "$RUNNER_TEMP/arm-tests"
-          artifact_python="$RUNNER_TEMP/arm-tests/bin/python"
-          "$artifact_python" scripts/test_distributions.py --artifacts artifacts \
-            --commit "$GITHUB_SHA" --target linux-aarch64 --profile native --install-only
-          uv pip install --no-config --python "$artifact_python" pytest pytest-asyncio
-          "$artifact_python" -I scripts/test_arm_wheels.py --repo "$GITHUB_WORKSPACE" \
-            --target linux --reports "$GITHUB_WORKSPACE/reports"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: linux-arm64-results-${{ matrix.python }}
-          path: reports/*.xml
-
-  test-native-arm-windows:
-    name: Windows ARM64 acceptance (Python ${{ matrix.python }})
-    needs: [changes, build-distributions, build-parsing]
-    if: needs.changes.outputs.engine == 'true'
-    runs-on: windows-11-arm
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        # Later 3.12 security releases do not have a setup-python ARM64 binary.
-        # PRs cover 3.14 here (3.12 runs on Linux ARM); main runs all three.
-        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.14"]' || '["3.12.10", "3.13", "3.14"]') }}
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
-          architecture: arm64
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.10.7"
-          enable-cache: true
-          prune-cache: false
-          cache-dependency-glob: |
-            **/uv.lock
-            **/pyproject.toml
-          cache-suffix: test-native-arm-windows-${{ matrix.python }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist-distributions
-          path: artifacts/distributions
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist-parsing-windows-arm64
-          path: artifacts/parsing
-      - name: Test installed artifacts on native Windows ARM
-        run: |
-          python -m venv "$RUNNER_TEMP/arm-tests"
-          artifact_python="$RUNNER_TEMP/arm-tests/Scripts/python.exe"
-          "$artifact_python" scripts/test_distributions.py --artifacts artifacts \
-            --commit "$GITHUB_SHA" --target windows-arm64 --profile native --install-only
-          uv pip install --no-config --python "$artifact_python" pytest pytest-asyncio
-          "$artifact_python" -I scripts/test_arm_wheels.py --repo "$GITHUB_WORKSPACE" \
-            --target windows --reports "$GITHUB_WORKSPACE/reports"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: windows-arm64-results-${{ matrix.python }}
-          path: reports/*.xml
-
-  upgrades:
-    name: Upgrade from published releases (${{ matrix.backend }})
-    needs: [changes, build-distributions, build-parsing]
-    if: needs.changes.outputs.python == 'true'
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        backend: [falkordb, embedded, ladybug]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.10.7"
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist-distributions
-          path: artifacts/distributions
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist-parsing-linux-x86_64
-          path: artifacts/parsing
-      - name: Install this commit's artifacts
-        run: |
-          python -m venv "$RUNNER_TEMP/new"
-          "$RUNNER_TEMP/new/bin/python" scripts/test_distributions.py --artifacts artifacts \
-            --commit "$GITHUB_SHA" --target linux-x86_64 --profile base --install-only
-          if [ '${{ matrix.backend }}' = ladybug ]; then
-            uv pip install --no-config --python "$RUNNER_TEMP/new/bin/python" 'ladybug>=0.20.4,<0.21'
-          fi
-      - name: Write data with each release, then upgrade it to this commit
-        run: >-
-          python -I scripts/test_upgrades.py --new "$RUNNER_TEMP/new/bin/python"
-          --work "$RUNNER_TEMP/upgrades" --backend '${{ matrix.backend }}'
-      - name: Upgrade in place, with each release's daemon still running
-        run: >-
-          python -I scripts/test_upgrades.py --new "$RUNNER_TEMP/new/bin/python"
-          --work "$RUNNER_TEMP/upgrades" --backend '${{ matrix.backend }}'
-          --old-daemon-running
+        run: make test-context-engine TEST_TIER=restart
 
   rust:
     name: Rust workspace (${{ matrix.runner }})
@@ -665,10 +267,6 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.10.7"
-      - name: Run the typed Python client against the Rust daemon
-        env:
-          POTPIE_RUST_DAEMON: ${{ github.workspace }}/target/debug/potpie-daemon
-        run: uv run pytest -q tests/contracts/test_rust_daemon_client.py
       - name: Test the Python SDK on the oldest and newest Python
         run: |
           cargo build -p potpie-cli --locked
@@ -762,10 +360,7 @@ jobs:
 
   ci-ok:
     if: always()
-    needs: [changes, pre-commit, build-distributions, build-parsing, artifact-smoke,
-      test-root, engine, test-parsing, test-windows,
-      test-native-arm-linux, test-native-arm-windows, upgrades,
-      rust, native, native-upgrades, specs, kani]
+    needs: [changes, pre-commit, python, engine, rust, native, native-upgrades, specs, kani]
     runs-on: ubuntu-latest
     steps:
       - name: Fail when a needed job failed or was cancelled

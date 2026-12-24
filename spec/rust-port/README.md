@@ -1,6 +1,6 @@
 # Potpie Rust Port Specifications
 
-This directory specifies the native Rust Potpie: one engine crate, a daemon and a CLI on one machine, and a protocol that any host can serve. The approved migration plan replaces two decisions of Phase 0. Potpie no longer ships as a PyO3 application wheel, and no hosted Python service stays in this repository.
+This directory specifies the native Rust Potpie: one engine crate, a daemon and a CLI on one machine, and a protocol that any host can serve. The approved migration plan replaces two decisions of Phase 0. Potpie no longer ships as a PyO3 application wheel, and hosted Python services leave this repository.
 
 Every crate in the Rust workspace is built **spec-first and proof-first**:
 
@@ -20,6 +20,10 @@ Every crate in the Rust workspace is built **spec-first and proof-first**:
 | Servers | This repository serves one machine. A managed host builds its own server and stores on these crates. |
 | Storage | One LMDB environment for each pot, with its claim vectors in SQ8 files beside it, and SQLite FTS5 for documents. Every store passes the suite in `potpie-store-api`, and the memory store runs it first. |
 | Embeddings | A built-in hash embedder, and ONNX for real ones. |
+
+## Python that is left
+
+A managed host still imports the Python engine from this repository. Until it runs the native one, these stay: `potpie/runtime`, `potpie/pots`, `potpie/skills`, `potpie/agent_context.py`, `potpie/context-engine` and the Python module of `potpie/parsing`. `potpie/integrations`, `services/event-ledger` and `deploy/github-ingestion` stay until their live service moves or is retired. No user installs any of them, and PyPI gets no new version.
 
 ## Crates
 

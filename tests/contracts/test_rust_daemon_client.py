@@ -6,8 +6,7 @@ programs use must accept what the Rust daemon answers. It needs the binary::
     cargo build -p potpie-daemon
     uv run pytest tests/contracts/test_rust_daemon_client.py
 
-``POTPIE_RUST_DAEMON`` names another binary. Without one, the test is skipped,
-or fails when the variable is set.
+``POTPIE_NATIVE`` names another folder with the programs.
 """
 
 # ruff: noqa: S101, S603 - a contract test asserts, and starts the daemon.
@@ -16,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import os
+import json
 import subprocess
 import time
 from collections.abc import AsyncIterator, Iterator
@@ -24,15 +23,20 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from potpie_context_engine import requests as ask
 
-from potpie.daemon.discovery import DaemonDiscoveryError, load_daemon_connection
-from potpie.runtime import DaemonEngineClient, HttpDaemonTransport
-from potpie.runtime.clients import DestructiveConfirmation, EngineClient
+from potpie.runtime.clients import (
+    DaemonEngineClient,
+    DestructiveConfirmation,
+    EngineClient,
+)
+from potpie.runtime.codec import encode_http_body, response_from_document
+from potpie.runtime.protocol import ProtocolRequest, ProtocolResponse
 from potpie.runtime.resource_manager import ContextSelector
+from tests.support.native_programs import native_program
 
-BUILT = Path(__file__).parents[2] / "target" / "debug" / "potpie-daemon"
 SURE = DestructiveConfirmation(confirmed=True)
 POTS = '{"active": "pot-1", "pots": {"pot-1": {"pot_id": "pot-1", "name": "shop"}}}'
 CALLS = {
@@ -46,10 +50,7 @@ CALLS = {
 
 @pytest.fixture
 def home(tmp_path: Path) -> Iterator[Path]:
-    named = os.environ.get("POTPIE_RUST_DAEMON")
-    binary = Path(named) if named else BUILT
-    if not named and not binary.is_file():
-        pytest.skip("cargo build -p potpie-daemon makes the daemon")
+    binary = native_program("potpie-daemon")
     (tmp_path / "pots.json").write_text(POTS)
     (tmp_path / "config.json").write_text('{"embedder": "local"}')
     daemon = subprocess.Popen([binary, "--home", tmp_path])
@@ -58,6 +59,18 @@ def home(tmp_path: Path) -> Iterator[Path]:
     finally:
         daemon.terminate()
         daemon.wait(timeout=20)
+
+
+class Transport:
+    """Sends each request with the codec of this repository."""
+
+    def __init__(self, client: httpx.AsyncClient) -> None:
+        self.client = client
+
+    async def send(self, request: ProtocolRequest) -> ProtocolResponse:
+        content = encode_http_body(request)
+        response = await self.client.post("/v1/operations", content=content)
+        return response_from_document(response.json(), request=request)
 
 
 class Session:
@@ -80,20 +93,21 @@ class Session:
 @asynccontextmanager
 async def connect(home: Path) -> AsyncIterator[Session]:
     deadline = time.monotonic() + 20
-    while True:
-        try:
-            connection = load_daemon_connection(home)
-            break
-        except DaemonDiscoveryError:
-            assert time.monotonic() < deadline, "the daemon did not start"
-            await asyncio.sleep(0.05)
-    async with HttpDaemonTransport(
-        endpoint=connection.discovery.endpoint, bearer_token=connection.bearer_token
-    ) as transport:
+    while not (home / "discovery.json").is_file():
+        assert time.monotonic() < deadline, "the daemon did not start"
+        await asyncio.sleep(0.05)
+    discovery = json.loads((home / "discovery.json").read_text())
+    token = (home / "daemon.credential").read_text().strip()
+    async with httpx.AsyncClient(
+        transport=httpx.AsyncHTTPTransport(uds=discovery["transport"]["address"]),
+        base_url="http://localhost",
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=60,
+    ) as http:
         client = DaemonEngineClient(
             selector=ContextSelector(kind="explicit", value="pot-1"),
-            transport=transport,
-            expected_instance_id=connection.discovery.instance_id,
+            transport=Transport(http),
+            expected_instance_id=discovery["instance_id"],
         )
         handshake = await client.handshake()
         assert handshake.ok, handshake

@@ -1,4 +1,4 @@
-//! Loopback `/ui` and `/ui/api/*` surface matching `potpie/daemon/http/ui/{auth,router,commits}.py`.
+//! Loopback `/ui` and `/ui/api/*` surface, as the Python daemon served it.
 //!
 //! Security defenses (identical to Python daemon):
 //! - `loopback_host_guard`: rejects any request whose `Host` header is not in

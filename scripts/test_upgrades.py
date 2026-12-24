@@ -1,27 +1,22 @@
-"""Upgrade a home written by each published Potpie release to the code under test.
+"""Upgrade a home written by each published Potpie release to the native one.
 
-For every final release since 2.0.0, in a fresh home:
+For every Python release since 2.0.0, in a fresh home:
 
 1. install that release, with its dependencies frozen at its release date;
 2. run ``setup``, record a learning, and leave a graph plan proposed but not
    committed, as a user mid-task would;
-3. stop that release's daemon and start the new one, which upgrades the home,
-   or, with ``--old-daemon-running``, leave it running for the new release's
-   first command to replace (or keep until ``daemon restart`` when compatible
-   or the same release), as an in-place upgrade does;
-4. check the new release reads the old learning, writes a new one, and stamps
-   the home with its format. The plan is not committed: a plan an older release
-   proposed may be refused, and proposing it again is the expected recovery.
+3. stop that release's daemon, or, with ``--old-daemon-running``, let the native
+   ``daemon stop`` do it;
+4. check that every native command except ``setup`` refuses the home, and that
+   ``setup`` upgrades it;
+5. check that the native release reads the old learning, writes a new one, and
+   refuses the old plan and a restore that would lose the new write.
 
 Usage::
 
-    python -I scripts/test_upgrades.py --new <python of a venv with the new
-        potpie> --work <dir> [--backend falkordb|embedded|ladybug]
+    python -I scripts/test_upgrades.py --native <folder with the programs>
+        --work <dir> [--backend falkordb|embedded|ladybug]
         [--from 2.0.1 ...] [--old-daemon-running]
-
-With ``--native <folder with potpie and potpie-daemon>`` instead of ``--new``,
-the code under test is the native release. There, only ``setup`` upgrades a home,
-and everything else refuses until then.
 
 A release's venv is reused when ``<work>/venvs/<version>`` already exists.
 Exits non-zero when any step of any upgrade fails.
@@ -33,7 +28,6 @@ import argparse
 import datetime as dt
 import json
 import os
-import re
 import shutil
 import signal
 import subprocess
@@ -46,30 +40,11 @@ FIRST_RELEASE = (2, 0, 0)
 # Backends an older release did not offer are skipped for it, not failed.
 BACKEND_SINCE = {"falkordb": (2, 0, 0), "embedded": (2, 0, 0), "ladybug": (2, 0, 2)}
 TIMEOUT_S = 300
-_INCOMPATIBLE_ERROR_CODES = frozenset(
-    {"operation_catalog_mismatch", "protocol_version_incompatible"}
-)
 
 
 def _version(text: str) -> tuple[int, ...] | None:
     parts = text.split(".")
     return tuple(map(int, parts)) if all(p.isdigit() for p in parts) else None
-
-
-def _installed_version(python: Path) -> tuple[int, ...] | None:
-    done = subprocess.run(
-        [
-            str(python),
-            "-c",
-            "from importlib.metadata import version; print(version('potpie'))",
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=30,
-    )
-    match = re.match(r"\d+(?:\.\d+)*", done.stdout.strip())
-    return tuple(map(int, match.group().split("."))) if match else None
 
 
 def published_releases() -> dict[str, str]:
@@ -126,14 +101,10 @@ class Upgrade:
         work: Path,
         backend: str | None,
         *,
-        old_daemon_running: bool = False,
-        old_version: tuple[int, ...] | None = None,
-        new_version: tuple[int, ...] | None = None,
+        old_daemon_running: bool,
     ) -> None:
         self.label = label
         self.old_daemon_running = old_daemon_running
-        self.old_version = old_version
-        self.new_version = new_version
         root = work / "homes" / (label + ("-running" if old_daemon_running else ""))
         shutil.rmtree(root, ignore_errors=True)
         self.repo = root / "repo"
@@ -265,45 +236,6 @@ def write_with(old: Path, case: Upgrade) -> tuple[str | None, str | None]:
 
 
 def upgrade(old: Path, new: Path, case: Upgrade) -> list[str]:
-    write_with(old, case)
-    if case.failures:
-        return case.failures
-    if case.old_daemon_running:
-        # As an in-place upgrade leaves it: the new release's first command
-        # finds the old daemon and has to replace it, or say how.
-        replace_running_daemon(old, new, case)
-    else:
-        # Not fatal: 2.0.1's stop sometimes times out after the daemon is gone.
-        # A daemon still running makes the new release's start fail instead.
-        case.run_quietly(old, "old: daemon stop", "daemon", "stop", stdin="")
-        case.run(new, "new: daemon start", "daemon", "start")
-    case.check(
-        "new: reads old learning",
-        "alpha" in case.search(new, "new: search"),
-        "(alpha not found)",
-    )
-    case.run(
-        new,
-        "new: record",
-        "record",
-        "--type",
-        "fix",
-        "--summary",
-        "Upgrade marker beta: the new release wrote this",
-    )
-    found = case.search(new, "new: search again")
-    case.check(
-        "new: reads both learnings",
-        "alpha" in found and "beta" in found,
-        "(alpha or beta missing)",
-    )
-    marker = case.home / "format.json"
-    case.check("new: home stamped", marker.exists(), "(no format.json)")
-    case.run(new, "new: daemon stop", "daemon", "stop")
-    return case.failures
-
-
-def upgrade_to_native(old: Path, new: Path, case: Upgrade) -> list[str]:
     pot_id, plan_id = write_with(old, case)
     if case.failures or pot_id is None or plan_id is None:
         return case.failures
@@ -366,148 +298,6 @@ def upgrade_to_native(old: Path, new: Path, case: Upgrade) -> list[str]:
 
 
 _SEARCH = ("--json", "search", "Upgrade marker")
-
-
-def replace_running_daemon(old: Path, new: Path, case: Upgrade) -> None:
-    """The new release's first command meets the old release's daemon.
-
-    It replaces an incompatible older daemon automatically. One from 2.0.0 it
-    cannot stop: it must say so, name the process, and leave that daemon's
-    records alone, and after the person ends that process the next command must
-    work. A compatible daemon, or an incompatible one from the same or newer
-    release, is left alone until ``potpie daemon restart`` replaces it.
-    """
-    old_pid = _recorded_pid(case.home)
-    # Without a live old daemon, a fresh one would read as a replacement.
-    case.check(
-        "old: daemon still running",
-        old_pid is not None and _alive(old_pid),
-        f"(recorded pid {old_pid})",
-    )
-    if old_pid is None or not _alive(old_pid):
-        return
-    is_legacy = case.label.startswith("2.0.0")
-    compatible_before = False
-    if not is_legacy:
-        before_done = case.run_quietly(
-            new,
-            "new: daemon status before search",
-            "--json",
-            "daemon",
-            "status",
-            stdin="",
-        )
-        before = case.json_of(before_done)
-        before = before.get("result", before)
-        if not isinstance(before, dict):
-            before = {}
-        compatible_before = (
-            before_done.returncode == 0
-            and bool(before.get("ready"))
-            and before.get("compatible") is True
-            and before.get("pid") == old_pid
-        )
-    first = case.run_quietly(
-        new, "new: first command", "--json", "search", "Upgrade marker", stdin=""
-    )
-    if is_legacy:
-        said = first.stdout + first.stderr
-        named = (
-            first.returncode != 0
-            and "2.0.0" in said
-            and str(old_pid) in said
-            and _recorded_pid(case.home) == old_pid
-        )
-        case.check(
-            "new: names the 2.0.0 daemon",
-            named,
-            f"(exit {first.returncode}: {said.strip()[-300:]})",
-        )
-        # Only the daemon this case started, and only once it was named: a
-        # PID read earlier may belong to another process by now.
-        if not named:
-            return
-        if not _is_old_daemon(old_pid):
-            case.failures.append(f"new: 2.0.0 daemon {old_pid} gone before ending it")
-            return
-        _end_process(old_pid)
-        case.run(new, "new: command after ending it", "search", "Upgrade marker")
-    elif first.returncode:
-        same_or_newer = (
-            case.old_version is not None
-            and case.new_version is not None
-            and case.old_version >= case.new_version
-        )
-        if same_or_newer and not compatible_before:
-            payload = case.json_of(first)
-            error = (
-                payload.get("error")
-                if isinstance(payload.get("error"), dict)
-                else payload
-            )
-            code = error.get("code") if isinstance(error, dict) else None
-            detail = error.get("detail") if isinstance(error, dict) else None
-            next_action = (
-                payload.get("recommended_next_action")
-                or (
-                    error.get("recommended_next_action")
-                    if isinstance(error, dict)
-                    else None
-                )
-                or ""
-            )
-            guidance = " ".join(str(next_action).split())
-            asked = (
-                code in _INCOMPATIBLE_ERROR_CODES
-                and "potpie daemon restart" in guidance
-                and str(old_pid) in guidance
-                and isinstance(detail, dict)
-                and detail.get("pid") == old_pid
-                and _recorded_pid(case.home) == old_pid
-                and _alive(old_pid)
-            )
-            case.check(
-                "new: asks to restart same-version daemon",
-                asked,
-                f"(exit {first.returncode}: {(first.stdout + first.stderr).strip()[-300:]})",
-            )
-            if not asked:
-                return
-            case.run(new, "new: daemon restart", "daemon", "restart")
-        else:
-            case.failures.append(f"new: first command exited {first.returncode}")
-            print("    " + (first.stdout + first.stderr).strip()[-1500:], flush=True)
-    status = case.json_of(
-        case.run(new, "new: daemon status", "--json", "daemon", "status")
-    )
-    status = status.get("result", status)
-    if compatible_before:
-        kept = (
-            first.returncode == 0
-            and bool(status.get("ready"))
-            and status.get("compatible") is True
-            and status.get("pid") == old_pid
-            and _alive(old_pid)
-        )
-        case.check(
-            "new: compatible daemon kept",
-            kept,
-            f"(exit {first.returncode}, status {status}, old pid {old_pid} alive: {_alive(old_pid)})",
-        )
-        if not kept:
-            return
-        case.run(new, "new: daemon restart", "daemon", "restart")
-        status = case.json_of(
-            case.run(new, "new: daemon status", "--json", "daemon", "status")
-        )
-        status = status.get("result", status)
-    case.check(
-        "new: old daemon replaced",
-        bool(status.get("ready"))
-        and status.get("pid") != old_pid
-        and not _alive(old_pid),
-        f"(status {status}, old pid {old_pid} alive: {_alive(old_pid)})",
-    )
 
 
 def _recorded_pid(home: Path) -> int | None:
@@ -642,12 +432,11 @@ def _mutation(pot_id: str | None) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    under_test = parser.add_mutually_exclusive_group(required=True)
-    under_test.add_argument(
-        "--new", type=Path, help="python of a venv with the potpie under test"
-    )
-    under_test.add_argument(
-        "--native", type=Path, help="folder with the native programs under test"
+    parser.add_argument(
+        "--native",
+        type=Path,
+        required=True,
+        help="folder with the native programs under test",
     )
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--backend", choices=sorted(BACKEND_SINCE))
@@ -661,15 +450,13 @@ def main() -> int:
         "--old-daemon-running",
         action="store_true",
         help=(
-            "leave the old release's daemon running, as an in-place upgrade "
-            "does, instead of stopping it first"
+            "leave the old release's daemon running for the native release to "
+            "stop, instead of stopping it first"
         ),
     )
     args = parser.parse_args()
-    folder = args.native.resolve() if args.native else args.new.parent
-    new = folder / ("potpie.exe" if os.name == "nt" else "potpie")
-    new_version = _installed_version(args.new) if args.new else None
-    run_upgrade = upgrade_to_native if args.native else upgrade
+    name = "potpie.exe" if os.name == "nt" else "potpie"
+    new = args.native.resolve() / name
     releases = published_releases()
     versions = args.versions or list(releases)
     since = BACKEND_SINCE.get(args.backend or "falkordb", FIRST_RELEASE)
@@ -688,10 +475,8 @@ def main() -> int:
             args.work,
             args.backend,
             old_daemon_running=args.old_daemon_running,
-            old_version=old_version,
-            new_version=new_version,
         )
-        failures = run_upgrade(old, new, case)
+        failures = upgrade(old, new, case)
         if failures:
             failed[label] = failures
     for label, failures in failed.items():
