@@ -38,10 +38,17 @@ impl Plans<'_> {
         self.verified(&self.status(plan)?)
     }
 
-    pub fn verified(
-        &self,
-        commit: &Commit,
-    ) -> Result<GraphIngestionVerificationResult, BoundaryError> {
+    /// The check that goes with a landed commit. If it cannot run, that says
+    /// nothing about the commit (`VFY-4`).
+    pub fn verified_or_deferred(&self, commit: &Commit) -> GraphIngestionVerificationResult {
+        self.verified(commit).unwrap_or_else(|error| {
+            let detail = format!("the check could not run: {}", error.message);
+            let plan_id = &commit.plan.plan_id.0;
+            not_verified(self.pot_id, plan_id, "inconclusive", &detail)
+        })
+    }
+
+    fn verified(&self, commit: &Commit) -> Result<GraphIngestionVerificationResult, BoundaryError> {
         let plan_id = commit.plan.plan_id.0.as_str();
         let landed = commit.plan.committed_revision;
         let Some(landed) = landed.filter(|_| commit.landed()) else {

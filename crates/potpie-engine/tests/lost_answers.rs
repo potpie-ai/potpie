@@ -27,6 +27,8 @@ const FAILS: u8 = 1;
 const LOSES_ANSWER: u8 = 2;
 /// As before, and the receipt cannot be read either.
 const GOES_AWAY: u8 = 3;
+/// The next write works, and the claims cannot be read after it.
+const GOES_BLIND: u8 = 4;
 
 struct Flaky {
     store: MemoryGraphStore,
@@ -55,7 +57,7 @@ impl GraphMutationDoor for Flaky {
         provenance: Option<&ProvenanceContext>,
     ) -> Result<AppliedMutation, StoreError> {
         let fault = self.next.load(Ordering::SeqCst);
-        if fault != GOES_AWAY {
+        if fault != GOES_AWAY && fault != GOES_BLIND {
             self.next.store(WORKS, Ordering::SeqCst);
         }
         if fault == FAILS {
@@ -64,7 +66,7 @@ impl GraphMutationDoor for Flaky {
         let written = self
             .store
             .compare_and_apply(pot_id, expected, prepared, provenance);
-        if fault == WORKS {
+        if fault == WORKS || fault == GOES_BLIND {
             return written;
         }
         written?;
@@ -91,10 +93,17 @@ impl GraphMutationDoor for Flaky {
 }
 
 impl ClaimQuery for Flaky {
+    fn claims_by_id(&self, reader: &Reader, ids: &[String]) -> Result<Vec<ClaimRow>, StoreError> {
+        if self.next.load(Ordering::SeqCst) == GOES_BLIND {
+            self.next.store(WORKS, Ordering::SeqCst);
+            return gone();
+        }
+        self.store.claims_by_id(reader, ids)
+    }
+
     pass! {
         find_claims(reader: &Reader, filter: &ClaimQueryFilter)
             -> Result<Vec<ClaimRow>, StoreError>;
-        claims_by_id(reader: &Reader, ids: &[String]) -> Result<Vec<ClaimRow>, StoreError>;
         entity_labels(reader: &Reader, keys: &[EntityKey])
             -> Result<BTreeMap<EntityKey, Vec<EntityLabel>>, StoreError>;
         entity_properties_many(reader: &Reader, keys: &[EntityKey])
@@ -230,6 +239,28 @@ fn a_receipt_turns_a_failure_into_the_answer() {
     graph.next.store(LOSES_ANSWER, Ordering::SeqCst);
     let answer = ask(&pot, "mutate", uses("service:a")).unwrap();
     assert_eq!(answer["status"], "applied");
+    assert_eq!(claims(&pot), 1);
+}
+
+/// VFY-4.
+#[test]
+fn a_check_that_cannot_run_leaves_the_commit_landed() {
+    let (graph, pot) = pot();
+    let plan = ask(&pot, "propose", uses("service:a")).unwrap();
+    let commit = json!({ "plan_id": plan["plan_id"], "verify": true });
+    graph.next.store(GOES_BLIND, Ordering::SeqCst);
+    let answer = ask(&pot, "commit", commit.clone()).unwrap();
+    assert_eq!(
+        (
+            &answer["ok"],
+            &answer["status"],
+            &answer["verification_state"]
+        ),
+        (&json!(true), &json!("committed"), &json!("deferred"))
+    );
+    assert_eq!(answer["verification"]["outcome"], "inconclusive");
+    let again = ask(&pot, "commit", commit).unwrap();
+    assert_eq!(again["verification"]["outcome"], "matching");
     assert_eq!(claims(&pot), 1);
 }
 

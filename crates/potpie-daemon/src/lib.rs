@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+mod follower;
 pub mod ui;
 
 use std::collections::BTreeMap;
@@ -34,6 +35,7 @@ use potpie_runtime::config::{
 use potpie_runtime::endpoint::{
     CompatibilityPolicy, HostIdentity, OperationEndpoint, ShutdownSignal,
 };
+use potpie_runtime::ledger::Stream;
 use potpie_runtime::local::{
     build_embedder_from_config, local_store_options_from_config, open_stores,
 };
@@ -42,9 +44,10 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tower::Service;
 
+use crate::follower::Following;
 use crate::ui::{build_ui_router, UiAuth, UiState};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DaemonConfig {
     pub home: PathBuf,
     /// When set, bind `POST /v1/operations` to this loopback TCP address instead of UDS.
@@ -54,6 +57,8 @@ pub struct DaemonConfig {
     /// Optional built Vite SPA directory (`potpie/daemon/http/ui/frontend/dist`).
     pub ui_dist_dir: Option<PathBuf>,
     pub durability: DurabilityMode,
+    /// The ledger stream to follow, if there is one.
+    pub ledger: Option<Stream>,
 }
 
 impl DaemonConfig {
@@ -64,6 +69,7 @@ impl DaemonConfig {
             ui_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             ui_dist_dir: None,
             durability: DurabilityMode::Strict,
+            ledger: None,
         }
     }
 }
@@ -83,6 +89,7 @@ pub struct RunningDaemon {
     ops_task: tokio::task::JoinHandle<()>,
     ui_task: tokio::task::JoinHandle<()>,
     uds_path: Option<PathBuf>,
+    following: Option<Following>,
 }
 
 impl RunningDaemon {
@@ -109,6 +116,17 @@ impl RunningDaemon {
         if pots.list_pots().map(|l| l.is_empty()).unwrap_or(false) {
             let _ = pots.create("default", true);
         }
+
+        let ledger = config.ledger.filter(|stream| {
+            let pots = pots.list_pots().unwrap_or_default();
+            let is_there = pots
+                .iter()
+                .any(|pot| pot.pot_id == stream.pot && !pot.archived);
+            if !is_there {
+                eprintln!("potpie-daemon does not follow a ledger: LEDGER_POT_ID names no pot");
+            }
+            is_there
+        });
 
         let shutdown_signal = Arc::new(ShutdownSignal::new());
 
@@ -249,6 +267,11 @@ impl RunningDaemon {
         write_daemon_records(&config.home, &discovery, &token)
             .map_err(|e| format!("failed to write daemon records: {e}"))?;
 
+        let following = ledger.map(|stream| {
+            let pot = engine.pot(stream.pot.as_str().into(), "ledger");
+            Following::start(config.home.clone(), stream, pot)
+        });
+
         Ok(Self {
             instance_id,
             home: config.home,
@@ -263,6 +286,7 @@ impl RunningDaemon {
             ops_task,
             ui_task,
             uds_path,
+            following,
         })
     }
 
@@ -276,6 +300,9 @@ impl RunningDaemon {
     /// Trigger graceful drain (`OperationCoordinator::drain_and_stop`), stop
     /// HTTP/UDS listeners, and clean up owned daemon records.
     pub async fn shutdown(mut self) {
+        if let Some(following) = self.following.take() {
+            following.stop().await;
+        }
         self.engine.coordinator().drain_and_stop().await;
         if let Some(tx) = self.ops_stop.take() {
             let _ = tx.send(());
@@ -563,5 +590,60 @@ mod tests {
         daemon.shutdown().await;
         assert!(!dir.path().join("discovery.json").exists());
         assert!(!dir.path().join("daemon.credential").exists());
+    }
+
+    #[tokio::test]
+    async fn a_daemon_follows_its_ledger_and_stops_while_the_ledger_hangs() {
+        let merge = serde_json::json!({
+            "event_id": "github:6:pr:7:merge", "source_id": "github:6", "provider": "github",
+            "kind": "pr.merged", "occurred_at": "2026-01-01T10:00:00+00:00",
+            "payload": {
+                "repository": "example/pay", "number": 42, "pr_id": 7,
+                "citation": "https://github.com/example/pay/pull/42",
+            },
+        });
+        let page = serde_json::json!({
+            "events": [merge], "next_cursor": "1", "has_more": true,
+        });
+        // It answers the first request, and none after that.
+        let asked = Arc::new(tokio::sync::Semaphore::new(0));
+        let count = Arc::clone(&asked);
+        let ledger = Router::new().fallback(move || {
+            let (page, count) = (page.clone(), Arc::clone(&count));
+            async move {
+                count.add_permits(1);
+                if count.available_permits() > 1 {
+                    std::future::pending::<()>().await;
+                }
+                axum::Json(page)
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, ledger).await });
+
+        let dir = tempdir().unwrap();
+        let (pot, _) = LocalPotCatalog::new(dir.path())
+            .create("pot", true)
+            .unwrap();
+        let mut config = DaemonConfig::for_home(dir.path());
+        config.ledger = Some(Stream {
+            endpoint,
+            token: "secret".to_owned(),
+            source: "github:6".to_owned(),
+            feed: pot.pot_id.clone(),
+            pot: pot.pot_id.clone(),
+        });
+        let daemon = RunningDaemon::start(config).await.unwrap();
+        let engine = daemon.engine.clone();
+        // The second request comes after the first page is in the pot.
+        let second = asked.acquire_many(2);
+        let limit = std::time::Duration::from_secs(10);
+        drop(tokio::time::timeout(limit, second).await.unwrap().unwrap());
+        let status = engine.pot(pot.pot_id.as_str().into(), "test");
+        assert_eq!(status.status().await.unwrap().counts["claims"], 1);
+        tokio::time::timeout(limit, daemon.shutdown())
+            .await
+            .expect("the daemon waits for a ledger that hangs");
     }
 }

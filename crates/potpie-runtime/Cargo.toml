@@ -17,6 +17,8 @@ potpie-engine = { path = "../potpie-engine" }
 potpie-protocol = { path = "../potpie-protocol" }
 potpie-store-api = { path = "../potpie-store-api" }
 potpie-store-lmdb = { path = "../potpie-store-lmdb" }
+reqwest.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -25,6 +27,7 @@ tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
 potpie-store-memory = { path = "../potpie-store-memory" }
 tempfile.workspace = true
 

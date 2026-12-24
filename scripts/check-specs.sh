@@ -120,4 +120,15 @@ expect_violation Retrieval RetrievalRecheck.cfg OneMoment
 expect_violation Retrieval RetrievalSnapshot.cfg OneMoment
 
 echo
+echo "== Rust-port LedgerFollow contract (nothing lost, nothing twice, gaps are said) =="
+run_tlc LedgerFollow LedgerFollow.cfg
+
+echo
+echo "== Rust-port LedgerFollow without each of its four guards (must fail) =="
+expect_violation LedgerFollow LedgerFollowPage.cfg NothingLost
+expect_violation LedgerFollow LedgerFollowGap.cfg NothingLost
+expect_violation LedgerFollow LedgerFollowKey.cfg LandsOnce
+expect_violation LedgerFollow LedgerFollowReceipt.cfg ReceiptIsTrue
+
+echo
 echo "All Rust-port TLA+ specifications passed."

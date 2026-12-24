@@ -368,3 +368,22 @@ A repair without targets does all four. An unknown target is refused.
 - **NDG-2 (A Read Like Any Other):** A nudge reads through `read`, with the same scope rules, limits and visibility. A view that does not take the scope adds nothing.
 - **NDG-3 (Told Once):** One session of one actor hears about a claim once. The engine remembers the 256 sessions that were used last, in memory. After a restart it can say something a second time, which costs a line and loses nothing.
 - **NDG-4 (Bounded):** A nudge names 1 to 50 items, and its first line says where they come from.
+
+## 27. Following a Ledger (`potpie_runtime::ledger`)
+
+A ledger is another service that keeps the deliveries of a provider such as GitHub. The daemon can follow one stream of it and record each public merge in one pot. It does so only if `LEDGER_POT_ID`, `LEDGER_SOURCE`, `POTPIE_LEDGER_URL` and `POTPIE_LEDGER_TOKEN` are set. `POTPIE_LEDGER_FEED_ID` names the feed, and is the pot if it is missing. A URL without TLS is refused, except on the machine itself.
+
+The journal in `<home>/ledger-sync/<stream>/work.sqlite3` is stored data. Its place and its tables are those of the Python follower, so either of the two goes on where the other stopped.
+
+- **LED-1 (One Follower):** A follower holds the lock file of its stream. Another one waits for it.
+- **LED-2 (Page and Cursor):** One transaction saves the deliveries of a page and the cursor after them. Progress therefore never passes a delivery that the journal does not have. A page that does not fit its stream or that does not move the cursor on is refused as a whole.
+- **LED-3 (Work or a Skip):** One transaction turns each delivery into work or marks it as routed without work. Only a merge in a public repository is work. A delivery that revokes access keeps none of its contents.
+- **LED-4 (Grant of Now):** Saved work is published only after the ledger has answered a request for the next page. If the ledger refuses the token, the work stays where it is.
+- **LED-5 (Once):** A merge always asks for its plan with its own idempotency key, also after a replay and with a new journal. The journal saves the ID of the plan before the commit. PLN-3 and PLN-7 do the rest. If a plan ended without a write, or if the pot does not have it, the merge asks for another one, and does so once in a pass.
+- **LED-6 (Receipt):** Work is done when its commit has landed and its check is `ok`. Until then it is tried again in every pass. A merge that the engine refuses does not hold up the others.
+- **LED-7 (New Stream):** If the ledger starts again under another identity, the follower reads it from the start. Work without a receipt is dropped with the old stream, because the replay brings it back if the grant still covers it. Receipts stay.
+- **LED-8 (Gap):** If the ledger no longer has what comes after the cursor, the follower stops and says so. It never skips deliveries by itself. An operator can accept the gap, and the follower then reads from the earliest delivery that is left.
+- **LED-9 (Pauses):** A follower waits 30 s after an empty page and twice as long after each further one, up to 300 s. A failure waits as long, on its own count. It stops if the ledger refuses the token (401 and 403), until the daemon starts again.
+- **LED-10 (Drain):** A daemon that stops gives up a request to the ledger at once, and finishes the merge that it is writing.
+
+`tla/LedgerFollow.tla` checks LED-2, LED-3 and LED-5 to LED-8 with a follower that stops at every step, a ledger that drops old deliveries and starts again, and plans that end without a write. It also checks that all work ends. Four weaker versions must fail: a cursor that is saved before its page, a gap that is skipped in silence, a new key for each attempt, and a receipt before the commit.

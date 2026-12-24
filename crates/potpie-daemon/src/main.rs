@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use clap::Parser;
 use potpie_daemon::{DaemonConfig, RunningDaemon};
 use potpie_runtime::config::default_home;
+use potpie_runtime::ledger::Stream;
 use potpie_store_api::DurabilityMode;
 
 #[derive(Debug, Parser)]
@@ -47,12 +48,18 @@ async fn main() {
         _ => DurabilityMode::Strict,
     };
 
+    let ledger = Stream::from_env(|name| std::env::var(name).ok()).unwrap_or_else(|reason| {
+        eprintln!("potpie-daemon does not follow a ledger: {reason}");
+        None
+    });
+
     let config = DaemonConfig {
         home,
         tcp_addr: args.tcp,
         ui_addr: SocketAddr::from(([127, 0, 0, 1], args.ui_port)),
         ui_dist_dir: args.ui_dist,
         durability,
+        ledger,
     };
 
     let daemon = match RunningDaemon::start(config).await {

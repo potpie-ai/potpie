@@ -753,7 +753,7 @@ impl Plans<'_> {
         verify: bool,
     ) -> Result<GraphMutationCommitResult, BoundaryError> {
         let verification = match verify && commit.landed() {
-            true => Some(self.verified(&commit)?),
+            true => Some(self.verified_or_deferred(&commit)),
             false => None,
         };
         let Commit { plan, change, end } = commit;
