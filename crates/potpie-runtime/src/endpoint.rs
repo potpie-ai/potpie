@@ -944,7 +944,7 @@ mod tests {
             .await;
         assert_eq!(status_after.status, 200);
         let counts = &status_after.json_value().unwrap()["outcome"]["value"]["counts"];
-        assert_eq!(counts["active_claims"], 1);
+        assert_eq!(counts["claims"], 1);
     }
 
     #[tokio::test]

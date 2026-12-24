@@ -9,9 +9,10 @@
 
 pub mod conformance;
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
 
-use potpie_core::claims::{ClaimRow, UtcMicros};
+use potpie_core::claims::{ClaimInterval, ClaimRow, UtcMicros};
 use potpie_core::inbox::refuse_change;
 pub use potpie_core::inbox::{InboxRefusal, InboxStatus};
 use potpie_core::journal::{
@@ -305,6 +306,62 @@ pub struct GraphFreshness {
     pub newest_observed_at: Option<UtcMicros>,
 }
 
+/// The claims of one pot, without the retired ones.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaimSummary {
+    pub claims: u64,
+    /// The entities that a claim names.
+    pub entities: u64,
+    pub predicates: u64,
+    /// The claims that something ended, even if the end is still ahead.
+    pub invalidated: u64,
+    /// The claims with a start.
+    pub stamped: u64,
+    pub oldest: Option<UtcMicros>,
+    pub newest: Option<UtcMicros>,
+}
+
+/// The part of a stored claim that [`ClaimSummary`] reads.
+#[derive(Debug, Deserialize)]
+pub struct ClaimFacts<'a> {
+    #[serde(borrow)]
+    pub subject_key: Cow<'a, str>,
+    #[serde(borrow)]
+    pub predicate: Cow<'a, str>,
+    #[serde(borrow)]
+    pub object_key: Cow<'a, str>,
+    pub interval: ClaimInterval,
+    pub retired: bool,
+}
+
+impl ClaimSummary {
+    /// Reads each claim once.
+    pub fn of<'a>(
+        claims: impl IntoIterator<Item = Result<ClaimFacts<'a>, StoreError>>,
+    ) -> Result<Self, StoreError> {
+        let mut summary = Self::default();
+        let (mut entities, mut predicates) = (HashSet::new(), HashSet::new());
+        for claim in claims {
+            let claim = claim?;
+            if claim.retired {
+                continue;
+            }
+            summary.claims += 1;
+            summary.invalidated += u64::from(claim.interval.invalid_at.is_some());
+            if let Some(start) = claim.interval.valid_at {
+                summary.stamped += 1;
+                summary.oldest = Some(summary.oldest.map_or(start, |oldest| oldest.min(start)));
+                summary.newest = summary.newest.max(Some(start));
+            }
+            entities.extend([claim.subject_key, claim.object_key]);
+            predicates.insert(claim.predicate);
+        }
+        summary.entities = entities.len() as u64;
+        summary.predicates = predicates.len() as u64;
+        Ok(summary)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitSummary {
     pub commit_id: String,
@@ -452,6 +509,8 @@ pub trait GraphInspection: Send + Sync {
 pub trait GraphAnalytics: Send + Sync {
     fn counts(&self, pot_id: &PotId) -> Result<GraphCounts, StoreError>;
     fn freshness(&self, pot_id: &PotId) -> Result<GraphFreshness, StoreError>;
+    /// Sums up the claims of a pot where they are stored.
+    fn claim_summary(&self, pot_id: &PotId) -> Result<ClaimSummary, StoreError>;
 }
 
 pub trait GraphSnapshot: Send + Sync {

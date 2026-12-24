@@ -133,11 +133,11 @@ def test_lmdb_engine_lifecycle_reopen_persistence_and_rollback(tmp_path: Path) -
     assert isinstance(after_close.error, EngineLifecycleError)
     assert after_close.error.code == "engine_closed"
 
-    # 5. Reopen from disk sees exact persisted state (1 active claim)
+    # 5. Reopen from disk sees exact persisted state (1 claim)
     reopened = create_engine(home_dir=home, backend="lmdb", pot_id="pot-billing")
     st = reopened.status()
     assert isinstance(st, Success)
-    assert st.value["counts"]["active_claims"] == 1
+    assert st.value["counts"]["claims"] == 1
     reopened.close()
 
 

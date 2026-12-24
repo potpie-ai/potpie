@@ -140,7 +140,7 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     // 7. `status` confirms the 3 recorded claims remain
     let (code, st) = run_cli(home, &["status"]);
     assert_eq!(code, 0, "{st}");
-    assert_eq!(st["data_plane"]["counts"]["active_claims"], 3);
+    assert_eq!(st["data_plane"]["counts"]["claims"], 3);
 
     // 8. `ui --no-open` mints a one-time handoff URL
     let (code, ui_val) = run_cli(home, &["ui", "--no-open"]);

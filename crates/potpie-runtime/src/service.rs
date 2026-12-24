@@ -22,9 +22,10 @@ use potpie_core::ranking::{
 };
 use potpie_core::snapshot::{normalize_snapshot_v2, validate_snapshot_merge};
 use potpie_embed_onnx::{ConfigurableEmbedder, EmbedderMode};
+use potpie_protocol::results::DataPlaneStatus;
 use potpie_protocol::{
-    BoundaryError, Call, ErrorCategory, Operation, OperationResult, Payload, ResponseValue,
-    RetryPosture,
+    BoundaryError, Call, ErrorCategory, JsonMap, Operation, OperationResult, Payload,
+    ResponseValue, RetryPosture,
 };
 use potpie_store_api::{
     ClaimQuery, ClaimQueryFilter, Embedder, EntityKey, Fingerprint, GraphAnalytics,
@@ -34,6 +35,7 @@ use potpie_store_api::{
     ResourceIndex, ResourceStore, Revision, StoreError, VectorIndex, WriteDisposition,
 };
 use roaring::RoaringBitmap;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::config::ConfigStore;
@@ -387,6 +389,9 @@ where
             }
             Payload::InboxClose(request) => inbox::close(self.require_inbox()?, pot_id, &request)
                 .map(OperationResult::InboxClose),
+            Payload::DataPlaneStatus(_) => self
+                .data_plane_status(pot_id)
+                .map(OperationResult::DataPlaneStatus),
             Payload::Record(request) => {
                 let prepared = record::prepare(pot_id, &request)?;
                 let written = self.write(pot_id, &prepared.request, None, "record", actor_id);
@@ -405,7 +410,6 @@ where
         actor_id: &str,
     ) -> Result<serde_json::Value, BoundaryError> {
         match operation {
-            Operation::DataPlaneStatus => self.op_data_plane_status(pot_id),
             Operation::Catalog => self.op_catalog(pot_id),
             Operation::Mutate => self.op_mutate(pot_id, payload, actor_id),
             Operation::Propose => self.op_propose(pot_id, payload, actor_id),
@@ -469,34 +473,40 @@ where
         Ok(())
     }
 
-    fn op_data_plane_status(&self, pot_id: &PotId) -> Result<serde_json::Value, BoundaryError> {
-        let rev = self.graph.current_version(pot_id).map_err(store_to_proto)?;
-        let counts = self.graph.counts(pot_id).map_err(store_to_proto)?;
-        let freshness = self.graph.freshness(pot_id).map_err(store_to_proto)?;
-        let journal = self.graph.journal_status(pot_id).map_err(store_to_proto)?;
-        let resource_index = match &self.resources {
-            Some(res) => res.resource_index_status(pot_id).ok(),
-            None => None,
-        };
-        let embedder_id = self.embedder.as_ref().map(|e| e.embedder_id().to_string());
-
-        Ok(serde_json::json!({
-            "pot_id": pot_id.as_str(),
-            "backend_profile": self.backend_profile,
-            "backend_ready": true,
-            "embedder_id": embedder_id,
-            "revision": rev.0,
-            "counts": {
-                "entities": counts.entity_count,
-                "active_claims": counts.active_claim_count,
-                "total_claims": counts.total_claim_count,
-                "entities_by_label": counts.entities_by_label,
-                "claims_by_predicate": counts.claims_by_predicate,
+    /// Matches `DefaultGraphService.data_plane_status`.
+    fn data_plane_status(&self, pot_id: &PotId) -> Result<DataPlaneStatus, BoundaryError> {
+        let summary = self.graph.claim_summary(pot_id).map_err(store_to_proto)?;
+        let stamp = |time: Option<UtcMicros>| time.map(UtcMicros::to_iso8601);
+        let counts = [
+            ("claims", summary.claims),
+            ("entities", summary.entities),
+            ("predicates", summary.predicates),
+            ("invalidated", summary.invalidated),
+        ];
+        Ok(DataPlaneStatus {
+            pot_id: pot_id.as_str().to_owned(),
+            backend_profile: self.backend_profile.clone(),
+            backend_ready: true,
+            reader_backed_includes: Vec::new(),
+            counts: counts.map(|(name, n)| (name.to_owned(), n as i64)).into(),
+            freshness: JsonMap::from_iter([
+                ("oldest".to_owned(), json!(stamp(summary.oldest))),
+                ("newest".to_owned(), json!(stamp(summary.newest))),
+                ("stamped_claims".to_owned(), json!(summary.stamped)),
+            ]),
+            quality: JsonMap::from_iter([
+                (
+                    "status".to_owned(),
+                    json!(if summary.claims == 0 { "empty" } else { "ok" }),
+                ),
+                ("claim_count".to_owned(), json!(summary.claims)),
+            ]),
+            match_mode: match self.embedder {
+                Some(_) => "vector".to_owned(),
+                None => "lexical".to_owned(),
             },
-            "freshness": freshness,
-            "journal": journal,
-            "resource_index": resource_index,
-        }))
+            detail: None,
+        })
     }
 
     fn op_catalog(&self, pot_id: &PotId) -> Result<serde_json::Value, BoundaryError> {

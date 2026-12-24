@@ -23,6 +23,7 @@ const NOT_IMPLEMENTED: OperationSet = OperationSet::EMPTY
 
 /// The operations that use their typed payload and result.
 pub const TYPED: OperationSet = OperationSet::EMPTY
+    .with(Operation::DataPlaneStatus)
     .with(Operation::InboxAdd)
     .with(Operation::InboxClaim)
     .with(Operation::InboxClose)

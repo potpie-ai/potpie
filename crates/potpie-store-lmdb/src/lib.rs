@@ -32,13 +32,13 @@ use potpie_core::snapshot::{
     SNAPSHOT_FORMAT_VERSION,
 };
 use potpie_store_api::{
-    AppliedMutation, ClaimQuery, ClaimQueryFilter, CommitDetail, CommitSummary, EntityKey,
-    Fingerprint, GraphAnalytics, GraphCounts, GraphEntity, GraphFreshness, GraphInspection,
-    GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot, InboxChange, InboxFilter,
-    InboxItem, InboxRefusal, InboxStore, LocalStoreOptions, MutationExecutionLookup, MutationId,
-    MutationReceipt, MutationResult, PlanId, PlanRecord, PlanStore, PotId, PreparedMutation,
-    ProvenanceContext, ReserveOutcome, Revision, StoreError, StoredRollbackPreview,
-    WriteDisposition,
+    AppliedMutation, ClaimQuery, ClaimQueryFilter, ClaimSummary, CommitDetail, CommitSummary,
+    EntityKey, Fingerprint, GraphAnalytics, GraphCounts, GraphEntity, GraphFreshness,
+    GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot, InboxChange,
+    InboxFilter, InboxItem, InboxRefusal, InboxStore, LocalStoreOptions, MutationExecutionLookup,
+    MutationId, MutationReceipt, MutationResult, PlanId, PlanRecord, PlanStore, PotId,
+    PreparedMutation, ProvenanceContext, ReserveOutcome, Revision, StoreError,
+    StoredRollbackPreview, WriteDisposition,
 };
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -1219,6 +1219,18 @@ impl GraphInspection for LmdbStore {
 // ---------------------------------------------------------------------------
 
 impl GraphAnalytics for LmdbStore {
+    fn claim_summary(&self, pot_id: &PotId) -> Result<ClaimSummary, StoreError> {
+        let db = self.pool.get_or_open(pot_id)?;
+        db.read_txn(|rtxn| {
+            let claims = db.claims.iter(rtxn).map_err(map_heed_err)?;
+            ClaimSummary::of(claims.map(|item| {
+                let (ordinal, bytes) = item.map_err(map_heed_err)?;
+                serde_json::from_slice(bytes)
+                    .map_err(|e| StoreError::Internal(format!("corrupt claim {ordinal}: {e}")))
+            }))
+        })
+    }
+
     fn counts(&self, pot_id: &PotId) -> Result<GraphCounts, StoreError> {
         let db = self.pool.get_or_open(pot_id)?;
         db.read_txn(|rtxn| {
@@ -2469,6 +2481,7 @@ mod tests {
                     }
                 }
                 prop_assert_eq!(mem.counts(&pot).unwrap(), lmdb.counts(&pot).unwrap());
+                prop_assert_eq!(mem.claim_summary(&pot).unwrap(), lmdb.claim_summary(&pot).unwrap());
             }
         }
     }

@@ -24,7 +24,8 @@ use axum::{Json, Router};
 use potpie_core::identity::entity_key_prefix;
 use potpie_core::journal::RestoreMode;
 use potpie_core::ontology::EntityLabel;
-use potpie_protocol::{BoundaryError, Operation};
+use potpie_protocol::requests::DataPlaneStatusRequest;
+use potpie_protocol::{BoundaryError, Operation, OperationResult, Payload};
 use potpie_runtime::config::{LocalPotCatalog, LocalStateError};
 use potpie_runtime::endpoint::{constant_time_eq, OperationEndpoint};
 use potpie_store_api::{
@@ -547,16 +548,17 @@ where
         Ok(id) => id,
         Err(r) => return r,
     };
-    match state.endpoint.runtime().dispatch(
-        &pot_id,
-        Operation::DataPlaneStatus,
-        &serde_json::json!({}),
-        "ui",
-    ) {
-        Ok(mut val) => {
-            val["origin"] = serde_json::json!("local");
-            Json(val).into_response()
-        }
+    let request = Payload::DataPlaneStatus(DataPlaneStatusRequest {});
+    match state.endpoint.runtime().execute(&pot_id, request, "ui") {
+        Ok(OperationResult::DataPlaneStatus(status)) => Json(serde_json::json!({
+            "pot_id": status.pot_id,
+            "origin": "local",
+            "backend_profile": status.backend_profile,
+            "backend_ready": status.backend_ready,
+            "counts": status.counts,
+        }))
+        .into_response(),
+        Ok(_) => unreachable!("a status request has a status result"),
         Err(e) => proto_to_ui_error(e),
     }
 }

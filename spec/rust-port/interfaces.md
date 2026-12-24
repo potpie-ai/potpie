@@ -155,6 +155,8 @@ pub trait GraphInspection: Send + Sync {
 pub trait GraphAnalytics: Send + Sync {
     fn counts(&self, pot_id: &PotId) -> Result<GraphCounts, StoreError>;
     fn freshness(&self, pot_id: &PotId) -> Result<GraphFreshness, StoreError>;
+    /// Sums up the claims of a pot where they are stored.
+    fn claim_summary(&self, pot_id: &PotId) -> Result<ClaimSummary, StoreError>;
 }
 
 pub trait GraphSnapshot: Send + Sync {

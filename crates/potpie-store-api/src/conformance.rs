@@ -14,10 +14,10 @@ use potpie_core::ontology::EntityLabel;
 use roaring::RoaringBitmap;
 
 use crate::{
-    ClaimQuery, ClaimQueryFilter, EntityKey, Fingerprint, GraphAnalytics, GraphInspection,
-    GraphJournal, GraphMutationDoor, GraphSnapshot, MutationExecutionLookup, MutationId, PlanId,
-    PlanRecord, PlanStatus, PlanStore, PotId, PreparedMutation, ProvenanceContext, ReserveOutcome,
-    Revision, StoreError, VectorIndex, WriteDisposition,
+    ClaimQuery, ClaimQueryFilter, ClaimSummary, EntityKey, Fingerprint, GraphAnalytics,
+    GraphInspection, GraphJournal, GraphMutationDoor, GraphSnapshot, MutationExecutionLookup,
+    MutationId, PlanId, PlanRecord, PlanStatus, PlanStore, PotId, PreparedMutation,
+    ProvenanceContext, ReserveOutcome, Revision, StoreError, VectorIndex, WriteDisposition,
 };
 
 fn sample_batch(service_name: &str, team_name: &str, anchor: UtcMicros) -> MutationBatch {
@@ -323,6 +323,20 @@ pub fn verify_snapshot_and_query_contract<
     let counts = store.counts(&pot_a).unwrap();
     assert_eq!(counts.entity_count, 3);
     assert_eq!(counts.active_claim_count, 2);
+    let summary = store.claim_summary(&pot_a).unwrap();
+    let start = Some(t1);
+    assert_eq!(
+        summary,
+        ClaimSummary {
+            claims: 2,
+            entities: 3,
+            predicates: 2,
+            invalidated: 0,
+            stamped: 2,
+            oldest: start,
+            newest: start,
+        }
+    );
     let fresh = store.freshness(&pot_a).unwrap();
     assert_eq!(fresh.revision, Revision(1));
 

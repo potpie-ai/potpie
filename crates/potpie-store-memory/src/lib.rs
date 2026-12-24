@@ -24,13 +24,13 @@ use potpie_core::snapshot::{
     SNAPSHOT_FORMAT_VERSION,
 };
 use potpie_store_api::{
-    AppliedMutation, ClaimQuery, ClaimQueryFilter, CommitDetail, CommitSummary, Embedder,
-    EntityKey, Fingerprint, GraphAnalytics, GraphCounts, GraphEntity, GraphFreshness,
-    GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot, InboxChange,
-    InboxFilter, InboxItem, InboxRefusal, InboxStore, MutationExecutionLookup, MutationId,
-    MutationReceipt, MutationResult, PlanId, PlanRecord, PlanStore, PotId, PreparedMutation,
-    ProvenanceContext, ReserveOutcome, Revision, StoreError, StoredRollbackPreview, VectorIndex,
-    WriteDisposition,
+    AppliedMutation, ClaimFacts, ClaimQuery, ClaimQueryFilter, ClaimSummary, CommitDetail,
+    CommitSummary, Embedder, EntityKey, Fingerprint, GraphAnalytics, GraphCounts, GraphEntity,
+    GraphFreshness, GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot,
+    InboxChange, InboxFilter, InboxItem, InboxRefusal, InboxStore, MutationExecutionLookup,
+    MutationId, MutationReceipt, MutationResult, PlanId, PlanRecord, PlanStore, PotId,
+    PreparedMutation, ProvenanceContext, ReserveOutcome, Revision, StoreError,
+    StoredRollbackPreview, VectorIndex, WriteDisposition,
 };
 use roaring::RoaringBitmap;
 use sha2::{Digest, Sha256};
@@ -989,6 +989,21 @@ impl GraphInspection for MemoryGraphStore {
 }
 
 impl GraphAnalytics for MemoryGraphStore {
+    fn claim_summary(&self, pot_id: &PotId) -> Result<ClaimSummary, StoreError> {
+        self.with_pot_read(pot_id, |state| {
+            let claims = state.into_iter().flat_map(|state| state.claims.values());
+            ClaimSummary::of(claims.map(|claim| {
+                Ok(ClaimFacts {
+                    subject_key: (&claim.subject_key).into(),
+                    predicate: (&claim.predicate).into(),
+                    object_key: (&claim.object_key).into(),
+                    interval: claim.interval,
+                    retired: claim.retired,
+                })
+            }))
+        })
+    }
+
     fn counts(&self, pot_id: &PotId) -> Result<GraphCounts, StoreError> {
         self.with_pot_read(pot_id, |state| {
             let Some(st) = state else {
