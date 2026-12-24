@@ -30,12 +30,12 @@ use potpie_store_api::restore::{
     self, commit_sequence, AppliedRestore, CommitFilter, CommitPage, JournalView, RestoreRequest,
 };
 use potpie_store_api::{
-    claim_text, AppliedMutation, ClaimIndex, ClaimIndexStatus, ClaimQuery, ClaimQueryFilter,
-    ClaimSummary, Embedder, EntityKey, Fingerprint, GraphAnalytics, GraphCounts, GraphEntity,
-    GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot, InboxChange,
-    InboxFilter, InboxItem, InboxRefusal, InboxStore, MutationExecutionLookup, MutationId,
-    MutationReceipt, MutationResult, Near, PlanId, PlanRecord, PlanStore, PotId, PreparedMutation,
-    ProvenanceContext, Reader, Revision, StoreError, WriteDisposition,
+    claim_text, AppliedMutation, Candidates, ClaimIndex, ClaimIndexStatus, ClaimQuery,
+    ClaimQueryFilter, ClaimSummary, Embedder, EntityKey, Fingerprint, GraphAnalytics, GraphCounts,
+    GraphEntity, GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot,
+    InboxChange, InboxFilter, InboxItem, InboxRefusal, InboxStore, Lookup, MutationExecutionLookup,
+    MutationId, MutationReceipt, MutationResult, Near, PlanId, PlanRecord, PlanStore, PotId,
+    PreparedMutation, ProvenanceContext, Reader, Revision, StoreError, WriteDisposition,
 };
 use sha2::{Digest, Sha256};
 
@@ -1126,6 +1126,29 @@ impl ClaimIndex for MemoryGraphStore {
             Ok(found.into_iter().map(similarity).collect())
         })
     }
+    /// Everything is in memory, so everything is a candidate.
+    fn find_candidates(
+        &self,
+        reader: &Reader,
+        filter: &ClaimQueryFilter,
+        lookup: &Lookup<'_>,
+    ) -> Result<Candidates, StoreError> {
+        let claims = match &lookup.near {
+            Some(near) => {
+                let every = Near {
+                    limit: usize::MAX,
+                    ..*near
+                };
+                self.find_similar_claims(reader, filter, &every)?
+            }
+            None => {
+                let found = self.find_claims(reader, filter)?.into_iter();
+                found.map(|claim| (claim, None)).collect()
+            }
+        };
+        let allowed = claims.len();
+        Ok(Candidates { claims, allowed })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1308,6 +1331,7 @@ mod tests {
     #[test]
     fn memory_graph_passes_claim_index_conformance() {
         conformance::verify_claim_index_contract(&MemoryGraphStore::new());
+        conformance::verify_candidates_contract(&MemoryGraphStore::new());
     }
 
     #[test]

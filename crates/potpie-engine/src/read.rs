@@ -12,8 +12,8 @@ use potpie_core::document::ResourceId;
 use potpie_core::include::{confidence, coverage, Include, Intent, Reads};
 use potpie_core::ontology::EvidenceStrength;
 use potpie_core::ranking::{
-    rank_candidates, Candidate, CoverageStatus, FreshnessPreference, RankedItem, TaskContext,
-    DEFAULT_HALF_LIFE_SECS,
+    rank_candidates, Candidate, CoverageStatus, FreshnessPreference, Place, RankedItem,
+    ScoreBreakdown, TaskContext, DEFAULT_HALF_LIFE_SECS,
 };
 use potpie_core::redaction::redact;
 use potpie_core::scope::CodeScope;
@@ -24,7 +24,8 @@ use potpie_protocol::{BoundaryError, JsonMap, Timestamp};
 use potpie_store_api::{claim_text, ClaimQueryFilter, PotId, ResourceHit};
 use serde_json::{json, Value};
 
-use crate::engine::now_utc_micros;
+use crate::engine::{now_utc_micros, MAX_ANSWER_BYTES};
+use crate::journal::size;
 
 const KNOWLEDGE_SUBGRAPH: &str = "knowledge";
 /// How slowly the score of a passage falls with its place among the hits.
@@ -179,6 +180,17 @@ impl Question {
     /// The one document whose passages to read.
     pub fn document(&self) -> Option<&str> {
         names(&self.scope, "doc").next()
+    }
+
+    /// Whether only the whole of a claim shows if it fits (RET-5).
+    pub fn needs_every_claim(&self) -> bool {
+        self.query.trim().is_empty()
+            || !self.scope.is_empty()
+            || !self.source_refs.is_empty()
+            || self.min_similarity.is_some()
+            || self.as_of.is_some()
+            || self.since.is_some()
+            || self.until.is_some()
     }
 
     /// Selects every claim that one of the families reads, or nothing.
@@ -371,14 +383,84 @@ fn follow(claims: &[&ClaimRow], fits: &mut [Fit]) {
     }
 }
 
-/// One evidence item before it competes with those of other families.
-struct Found {
+/// What the read of the claims left out.
+#[derive(Default)]
+pub(crate) struct Pool {
+    /// How many claims the question allows that nobody read (RET-4).
+    pub unread: usize,
+    /// How many claims of the pot wait for their vectors.
+    pub pending: usize,
+}
+
+/// The metadata that says where a limit cut an answer.
+pub(crate) const LIMITS: [&str; 3] = ["claims_not_read", "vectors_pending", "omitted_by_size"];
+
+/// One piece of evidence before it competes with those of other families.
+struct Found<'a> {
     key: String,
     /// Whether it has every word of the query (RET-3).
     has_words: bool,
     score: f64,
-    breakdown: BTreeMap<String, f64>,
-    payload: JsonMap,
+    parts: ScoreBreakdown,
+    source: Source<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Claim(&'a ClaimRow),
+    Passage(&'a ResourceHit),
+}
+
+/// A piece of evidence of one family.
+struct Contender<'a> {
+    family: Include,
+    weight: f64,
+    status: CoverageStatus,
+    found: Found<'a>,
+}
+
+impl Contender<'_> {
+    fn score(&self) -> f64 {
+        self.found.score * self.weight
+    }
+
+    fn place(&self) -> Place<(&str, &str)> {
+        Place {
+            has_every_word: self.found.has_words,
+            score: self.score(),
+            key: (self.family.as_str(), &self.found.key),
+        }
+    }
+
+    /// Only a winner is worth its payload.
+    fn into_item(self) -> EvidenceItem {
+        let score = self.score();
+        let mut payload = match self.found.source {
+            Source::Claim(claim) => claim_payload(claim),
+            Source::Passage(hit) => passage_payload(hit),
+        };
+        redact(&mut payload);
+        let parts = self.found.parts;
+        let breakdown = [
+            ("strength", parts.strength),
+            ("recency", parts.recency),
+            ("scope_overlap", parts.scope_overlap),
+            ("corroboration", parts.corroboration),
+            ("semantic_similarity", parts.semantic_similarity),
+            ("coverage_quality", parts.coverage_quality),
+            ("reader_score", self.found.score),
+            ("include_weight", self.weight),
+            ("has_every_word", f64::from(u8::from(self.found.has_words))),
+        ];
+        EvidenceItem {
+            include: self.family.as_str().to_owned(),
+            candidate_key: self.found.key,
+            score,
+            payload,
+            coverage_status: status_name(self.status).to_owned(),
+            breakdown: breakdown.map(|(name, part)| (name.to_owned(), part)).into(),
+        }
+    }
 }
 
 /// Ranks what each family found and fills one page with the best (INC-3).
@@ -388,6 +470,7 @@ pub(crate) fn answer(
     pot_id: &PotId,
     question: Question,
     claims: &[ClaimRow],
+    pool: Pool,
     similarity: impl Fn(&ClaimRow) -> Option<f64>,
     passages: &[ResourceHit],
 ) -> AgentEnvelope {
@@ -401,11 +484,12 @@ pub(crate) fn answer(
     };
     let budget = question.max_items;
     let words = QueryWords::new(&question.query);
-    let mut items = Vec::new();
+    let mut contenders = Vec::new();
     let mut reports = Vec::new();
     let mut statuses = Vec::new();
     let mut readers = JsonMap::new();
     for &family in &question.families {
+        let is_bounded = pool.unread > 0 && !matches!(family.reads(), Reads::Documents);
         let (found, pool, unit) = match family.reads() {
             Reads::Claims(_) | Reads::AllClaims => {
                 let read = question.select(family, claims);
@@ -444,7 +528,11 @@ pub(crate) fn answer(
             "candidate_pool": pool,
             "candidate_pool_unit": unit,
             "ranking_omitted": omitted,
-            "completeness": if omitted > 0 { "truncated" } else { "unknown" },
+            "completeness": match omitted {
+                _ if is_bounded => "bounded",
+                0 => "unknown",
+                _ => "truncated",
+            },
         });
         if family == Include::Code {
             meta["match_mode"] = json!("disabled");
@@ -455,38 +543,33 @@ pub(crate) fn answer(
             Include::RawGraph if question.is_open => 1.0,
             family => family.weight(question.intent),
         };
-        items.extend(found.into_iter().take(kept).map(|mut one| {
-            one.breakdown.insert("reader_score".to_owned(), one.score);
-            one.breakdown.insert("include_weight".to_owned(), weight);
-            let has_words = f64::from(u8::from(one.has_words));
-            one.breakdown.insert("has_every_word".to_owned(), has_words);
-            EvidenceItem {
-                include: family.as_str().to_owned(),
-                candidate_key: one.key,
-                score: one.score * weight,
-                payload: one.payload,
-                coverage_status: status_name(status).to_owned(),
-                breakdown: one.breakdown,
-            }
+        contenders.extend(found.into_iter().take(kept).map(|found| Contender {
+            family,
+            weight,
+            status,
+            found,
         }));
     }
-    let has_words = |one: &EvidenceItem| one.breakdown["has_every_word"];
-    items.sort_by(|a, b| {
-        has_words(b)
-            .total_cmp(&has_words(a))
-            .then_with(|| b.score.total_cmp(&a.score))
-            .then_with(|| a.include.cmp(&b.include))
-            .then_with(|| a.candidate_key.cmp(&b.candidate_key))
-    });
+    contenders.sort_by(|a, b| a.place().best_first(&b.place()));
     // Two families can read one claim (RET-2).
     let mut seen = HashSet::new();
-    items.retain(|one| seen.insert(one.candidate_key.clone()));
-    let available = count_by_family(&question.families, &items);
-    items.truncate(budget);
-    for item in &mut items {
-        redact(&mut item.payload);
+    contenders.retain(|one| seen.insert(one.found.key.clone()));
+    let families = contenders.iter().map(|one| one.family.as_str());
+    let available = count_by_family(&question.families, families);
+    let page = contenders.len().min(budget);
+    let mut items: Vec<EvidenceItem> = Vec::with_capacity(page);
+    let mut bytes = 0;
+    for one in contenders.into_iter().take(budget) {
+        let item = one.into_item();
+        bytes += size(&item.payload);
+        if bytes > MAX_ANSWER_BYTES && !items.is_empty() {
+            break;
+        }
+        items.push(item);
     }
-    let returned = count_by_family(&question.families, &items);
+    let too_large = page - items.len();
+    let families = items.iter().map(|item| item.include.as_str());
+    let returned = count_by_family(&question.families, families);
 
     let mut omitted = JsonMap::new();
     let mut more = JsonMap::new();
@@ -525,6 +608,9 @@ pub(crate) fn answer(
         ]
         .map(|(field, value)| (field.to_owned(), value)),
     );
+    let limits = [pool.unread, pool.pending, too_large];
+    let limits = LIMITS.into_iter().zip(limits).filter(|(_, n)| *n > 0);
+    metadata.extend(limits.map(|(field, n)| (field.to_owned(), json!(n))));
     let unsupported = question.unknown.into_iter().map(|name| UnsupportedInclude {
         name,
         reason: "unknown_include".to_owned(),
@@ -546,12 +632,12 @@ pub(crate) fn answer(
     }
 }
 
-fn rank_claims(
-    claims: Vec<(&ClaimRow, Fit)>,
+fn rank_claims<'a>(
+    claims: Vec<(&'a ClaimRow, Fit)>,
     similarity: &impl Fn(&ClaimRow) -> Option<f64>,
     words: &QueryWords,
     context: &TaskContext,
-) -> Vec<Found> {
+) -> Vec<Found<'a>> {
     let candidates = claims.into_iter().map(|(claim, scope_overlap)| Candidate {
         candidate_key: claim.claim_key.clone(),
         payload: claim,
@@ -570,15 +656,15 @@ fn rank_claims(
     ranked.retain(|one| seen.insert(one.candidate.candidate_key.clone()));
     words_first(ranked.into_iter().map(|one| {
         let claim = one.candidate.payload;
-        found(claim_payload(claim), words.all_in(&claim_text(claim)), one)
+        found(Source::Claim(claim), words.all_in(&claim_text(claim)), one)
     }))
 }
 
-fn rank_passages(
-    passages: &[ResourceHit],
+fn rank_passages<'a>(
+    passages: &'a [ResourceHit],
     words: &QueryWords,
     context: &TaskContext,
-) -> Vec<Found> {
+) -> Vec<Found<'a>> {
     let candidates = passages.iter().map(|hit| {
         let place = hit.lexical_rank.into_iter().chain(hit.semantic_rank).min();
         Candidate {
@@ -602,33 +688,24 @@ fn rank_passages(
             "{} {} {} {}",
             hit.id, hit.section_title, hit.label, hit.snippet
         );
-        found(passage_payload(hit), words.all_in(&text), one)
+        found(Source::Passage(hit), words.all_in(&text), one)
     }))
 }
 
 /// Puts what has every word of the query first, and keeps the order otherwise.
-fn words_first(found: impl Iterator<Item = Found>) -> Vec<Found> {
+fn words_first<'a>(found: impl Iterator<Item = Found<'a>>) -> Vec<Found<'a>> {
     let mut found: Vec<_> = found.collect();
     found.sort_by_key(|one| !one.has_words);
     found
 }
 
-fn found<T>(payload: JsonMap, has_words: bool, ranked: RankedItem<T>) -> Found {
-    let parts = ranked.breakdown;
-    let breakdown = [
-        ("strength", parts.strength),
-        ("recency", parts.recency),
-        ("scope_overlap", parts.scope_overlap),
-        ("corroboration", parts.corroboration),
-        ("semantic_similarity", parts.semantic_similarity),
-        ("coverage_quality", parts.coverage_quality),
-    ];
+fn found<T>(source: Source<'_>, has_words: bool, ranked: RankedItem<T>) -> Found<'_> {
     Found {
         key: ranked.candidate.candidate_key,
         has_words,
         score: ranked.score,
-        breakdown: breakdown.map(|(name, part)| (name.to_owned(), part)).into(),
-        payload,
+        parts: ranked.breakdown,
+        source,
     }
 }
 
@@ -700,13 +777,16 @@ pub(crate) fn fields<const N: usize>(fields: [(&str, Value); N]) -> JsonMap {
         .collect()
 }
 
-fn count_by_family(families: &[Include], items: &[EvidenceItem]) -> BTreeMap<String, usize> {
+fn count_by_family<'a>(
+    families: &[Include],
+    found: impl Iterator<Item = &'a str>,
+) -> BTreeMap<String, usize> {
     let mut counts: BTreeMap<_, _> = families
         .iter()
         .map(|family| (family.as_str().to_owned(), 0))
         .collect();
-    for item in items {
-        *counts.entry(item.include.clone()).or_default() += 1;
+    for family in found {
+        *counts.entry(family.to_owned()).or_default() += 1;
     }
     counts
 }

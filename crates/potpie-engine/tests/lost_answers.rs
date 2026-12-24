@@ -110,6 +110,8 @@ impl ClaimIndex for Flaky {
         rebuild_claim_index(pot: &PotId) -> Result<(), StoreError>;
         find_similar_claims(reader: &Reader, filter: &ClaimQueryFilter, near: &Near<'_>)
             -> Result<Vec<(ClaimRow, Option<f32>)>, StoreError>;
+        find_candidates(reader: &Reader, filter: &ClaimQueryFilter, lookup: &Lookup<'_>)
+            -> Result<Candidates, StoreError>;
     }
 }
 

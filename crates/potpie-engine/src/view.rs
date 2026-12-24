@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 use crate::entities::display_labels;
 use crate::graph::ScopedGraph;
-use crate::read::{applies, fields};
+use crate::read::{applies, fields, LIMITS};
 use crate::workbench::refusal;
 
 const MAX_RELATED_KEYS: usize = 10;
@@ -257,7 +257,7 @@ impl Reading {
             metadata.insert("projection_omitted".to_owned(), json!(omitted));
             metadata.insert("returned".to_owned(), json!(returned));
             metadata.insert("page_full".to_owned(), json!(returned >= limit));
-            if omitted > 0 {
+            if omitted > 0 && metadata["completeness"] != "bounded" {
                 metadata.insert("completeness".to_owned(), json!("truncated"));
             }
             shown.items(graph, limit)?
@@ -274,6 +274,10 @@ impl Reading {
             "more_results_by_family",
         ] {
             metadata.insert(name.to_owned(), found.metadata[name].clone());
+        }
+        for name in LIMITS {
+            let limit = found.metadata.get(name).cloned();
+            metadata.extend(limit.map(|limit| (name.to_owned(), limit)));
         }
         coverage.insert("metadata".to_owned(), Value::Object(metadata));
 

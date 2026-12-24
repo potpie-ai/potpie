@@ -18,12 +18,11 @@ use potpie_store_api::{GraphStore, PotId, StoreError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::engine::store_to_proto;
+use crate::engine::{store_to_proto, MAX_ANSWER_BYTES};
 use crate::graph::ScopedGraph;
 
 /// Names this runtime as the owner of its previews. They are stored with the pot.
 const HOST: &str = "local";
-const MAX_ANSWER_BYTES: usize = 1_000_000;
 const MAX_PREVIEW_CHANGES: usize = 100;
 
 type Answer = Result<GraphJournalResult, BoundaryError>;
@@ -52,7 +51,7 @@ fn invalid(message: &str) -> StoreError {
     StoreError::Journal(JournalError::new(INVALID_JOURNAL, message))
 }
 
-fn size(value: &impl Serialize) -> usize {
+pub(crate) fn size(value: &impl Serialize) -> usize {
     serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
 }
 

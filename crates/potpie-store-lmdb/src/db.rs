@@ -100,6 +100,8 @@ pub struct PotDb {
     pub plan_reservations: Database<Str, Str>,
     /// Co-located Graph V2 staging inbox items (`item_id -> JSON`).
     pub inbox: Database<Str, Bytes>,
+    /// The claims with each word of their text (`RET-4`).
+    pub idx_word: Database<Str, Bytes>,
     /// The claims whose vector is not up to date, under their ordinal, and the
     /// revision that made them so (`IDX-1`).
     pub claim_pending: Database<U32<BE>, U64<BE>>,
@@ -198,6 +200,9 @@ impl PotDb {
         let inbox = env
             .create_database(&mut wtxn, Some("inbox"))
             .map_err(map_heed_err)?;
+        let idx_word = env
+            .create_database(&mut wtxn, Some("idx_word"))
+            .map_err(map_heed_err)?;
         let claim_pending = env
             .create_database(&mut wtxn, Some("claim_pending"))
             .map_err(map_heed_err)?;
@@ -226,6 +231,7 @@ impl PotDb {
             plan_changes,
             plan_reservations,
             inbox,
+            idx_word,
             claim_pending,
             bitmap_cache: RwLock::new(HotBitmapCache::default()),
             write_epoch: AtomicU64::new(1),

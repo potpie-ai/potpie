@@ -17,8 +17,8 @@ use potpie_protocol::BoundaryError;
 use potpie_store_api::delta::Delta;
 use potpie_store_api::restore::{CommitFilter, CommitPage};
 use potpie_store_api::{
-    ClaimQueryFilter, ClaimSummary, EntityKey, GraphSlice, GraphStore, Near, PlanRecord, PotId,
-    Reader, Revision, StoreError,
+    Candidates, ClaimQueryFilter, ClaimSummary, EntityKey, GraphSlice, GraphStore, Lookup, Near,
+    PlanRecord, PotId, Reader, Revision, StoreError,
 };
 use serde_json::Value;
 
@@ -59,6 +59,22 @@ impl ScopedGraph<'_> {
         let (claims, scores): (Vec<_>, Vec<_>) = found.map_err(store_to_proto)?.into_iter().unzip();
         let claims = self.clean(Ok(claims)).map_err(store_to_proto)?;
         Ok(claims.into_iter().zip(scores).collect())
+    }
+
+    /// The claims that compete for the answer to a question (`RET-4`).
+    pub fn find_candidates(
+        &self,
+        filter: &ClaimQueryFilter,
+        lookup: &Lookup<'_>,
+    ) -> Result<Candidates, BoundaryError> {
+        let found = self.store.find_candidates(self.reader, filter, lookup);
+        let found = found.map_err(store_to_proto)?;
+        let (claims, scores): (Vec<_>, Vec<_>) = found.claims.into_iter().unzip();
+        let claims = self.clean(Ok(claims)).map_err(store_to_proto)?;
+        Ok(Candidates {
+            claims: claims.into_iter().zip(scores).collect(),
+            ..found
+        })
     }
 
     pub fn entity_labels(

@@ -21,6 +21,7 @@ use potpie_core::journal::{
 };
 use potpie_core::mutations::MutationBatch;
 use potpie_core::ontology::EntityLabel;
+use potpie_core::search::QueryWords;
 use potpie_core::snapshot::{
     normalize_snapshot_v2, validate_snapshot_merge, SnapshotClaim, SnapshotEntity, SnapshotV2,
     SNAPSHOT_FORMAT_VERSION,
@@ -30,12 +31,13 @@ use potpie_store_api::restore::{
     self, commit_sequence, AppliedRestore, CommitFilter, CommitPage, JournalView, RestoreRequest,
 };
 use potpie_store_api::{
-    claim_text, AppliedMutation, ClaimIndex, ClaimIndexStatus, ClaimQuery, ClaimQueryFilter,
-    ClaimSummary, Embedder, EntityKey, Fingerprint, GraphAnalytics, GraphCounts, GraphEntity,
-    GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot, InboxChange,
-    InboxFilter, InboxItem, InboxRefusal, InboxStore, LocalStoreOptions, MutationExecutionLookup,
-    MutationId, MutationReceipt, MutationResult, Near, PlanId, PlanRecord, PlanStore, PotId,
-    PreparedMutation, ProvenanceContext, Reader, Revision, StoreError, WriteDisposition,
+    claim_text, AppliedMutation, Candidates, ClaimIndex, ClaimIndexStatus, ClaimQuery,
+    ClaimQueryFilter, ClaimSummary, Embedder, EntityKey, Fingerprint, GraphAnalytics, GraphCounts,
+    GraphEntity, GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot,
+    InboxChange, InboxFilter, InboxItem, InboxRefusal, InboxStore, LocalStoreOptions, Lookup,
+    MutationExecutionLookup, MutationId, MutationReceipt, MutationResult, Near, PlanId, PlanRecord,
+    PlanStore, PotId, PreparedMutation, ProvenanceContext, Reader, Revision, StoreError,
+    WriteDisposition,
 };
 use roaring::RoaringBitmap;
 use serde::Serialize;
@@ -232,6 +234,7 @@ enum Index {
     Subgraph,
     Environment,
     Minority,
+    Word,
 }
 
 impl IndexMoves {
@@ -258,6 +261,7 @@ impl IndexMoves {
                 Index::Subgraph => &db.idx_subgraph,
                 Index::Environment => &db.idx_environment,
                 Index::Minority => &db.idx_minority,
+                Index::Word => &db.idx_word,
             };
             let mut bitmap = read_bitmap(index, wtxn, &key)?;
             bitmap -= gone;
@@ -285,10 +289,19 @@ fn write_claim(
         Some(ordinal) => ordinal,
         None => db.alloc_ordinal(wtxn)?,
     };
-    if before.map(claim_text) != after.map(claim_text) {
+    let (old_text, new_text) = (before.map(claim_text), after.map(claim_text));
+    if old_text != new_text {
         db.claim_pending
             .put(wtxn, &ordinal, &revision.0)
             .map_err(TxnErr::from_heed)?;
+        let words = |text: Option<String>| QueryWords::new(&text.unwrap_or_default());
+        let (old, new) = (words(old_text), words(new_text));
+        for word in old.iter().filter(|word| is_key(word)) {
+            moves.add(Index::Word, ordinal, Some(word), None);
+        }
+        for word in new.iter().filter(|word| is_key(word)) {
+            moves.add(Index::Word, ordinal, None, Some(word));
+        }
     }
     match after {
         Some(after) => {
@@ -578,17 +591,17 @@ impl GraphMutationDoor for LmdbStore {
 // ClaimQuery (RoaringBitmap multi-axis intersections + minority-set subtraction)
 // ---------------------------------------------------------------------------
 
-/// The claims that `filter` finds, with their ordinals, by record ID.
-fn matching_claims(
+/// The claims that `filter` allows, as far as the bitmaps can tell. Only the
+/// claim itself shows whether it holds at `active_at`, and who may see it.
+fn allowed_claims(
     db: &PotDb,
     rtxn: &RoTxn<'_>,
-    reader: &Reader,
     filter: &ClaimQueryFilter,
-) -> Result<Vec<(u32, ClaimRow)>, StoreError> {
+) -> Result<RoaringBitmap, StoreError> {
     let rev = db.read_revision(rtxn)?;
     let mut candidates = read_bitmap(&db.meta, rtxn, "all_ordinals")?;
     if candidates.is_empty() {
-        return Ok(Vec::new());
+        return Ok(candidates);
     }
 
     // Subtract rare minority bitmaps first (served from revision-keyed hot cache).
@@ -653,8 +666,20 @@ fn matching_claims(
         candidates &= union;
     }
 
-    let mut out = Vec::with_capacity(candidates.len().min(256) as usize);
-    for ord in candidates.iter() {
+    Ok(candidates)
+}
+
+/// The claims of `allowed` that `filter` finds, with their ordinals, by record
+/// ID.
+fn read_allowed(
+    db: &PotDb,
+    rtxn: &RoTxn<'_>,
+    reader: &Reader,
+    filter: &ClaimQueryFilter,
+    allowed: &RoaringBitmap,
+) -> Result<Vec<(u32, ClaimRow)>, StoreError> {
+    let mut out = Vec::with_capacity(allowed.len().min(256) as usize);
+    for ord in allowed {
         if let Some(bytes) = db.claims.get(rtxn, &ord).map_err(map_heed_err)? {
             let row: ClaimRow = serde_json::from_slice(bytes)
                 .map_err(|e| StoreError::Internal(format!("corrupt claim: {e}")))?;
@@ -673,6 +698,40 @@ fn matching_claims(
         out.truncate(limit);
     }
     Ok(out)
+}
+
+fn matching_claims(
+    db: &PotDb,
+    rtxn: &RoTxn<'_>,
+    reader: &Reader,
+    filter: &ClaimQueryFilter,
+) -> Result<Vec<(u32, ClaimRow)>, StoreError> {
+    let allowed = allowed_claims(db, rtxn, filter)?;
+    read_allowed(db, rtxn, reader, filter, &allowed)
+}
+
+/// Up to `limit` of `allowed` that have the words of a query: first those with
+/// every word, and then those with the rarest one. The newest come first.
+fn with_words(
+    db: &PotDb,
+    rtxn: &RoTxn<'_>,
+    words: &QueryWords,
+    allowed: &RoaringBitmap,
+    limit: usize,
+) -> Result<RoaringBitmap, StoreError> {
+    let mut found = Vec::new();
+    for word in words.iter() {
+        found.push(read_bitmap(&db.idx_word, rtxn, word)? & allowed);
+    }
+    found.sort_by_key(RoaringBitmap::len);
+    let every = found.iter().cloned().reduce(|all, one| all & one);
+    let mut picked = RoaringBitmap::new();
+    for claims in every.into_iter().chain(found) {
+        let room = limit.saturating_sub(picked.len() as usize);
+        let new = claims - &picked;
+        picked.extend(new.iter().rev().take(room));
+    }
+    Ok(picked)
 }
 
 impl ClaimQuery for LmdbStore {
@@ -919,6 +978,73 @@ impl ClaimIndex for LmdbStore {
         Ok(found
             .map(|(ordinal, claim)| (claim, similarity.get(&ordinal).copied()))
             .collect())
+    }
+    fn find_candidates(
+        &self,
+        reader: &Reader,
+        filter: &ClaimQueryFilter,
+        lookup: &Lookup<'_>,
+    ) -> Result<Candidates, StoreError> {
+        let db = self.pool.get_or_open(&reader.pot_id)?;
+        let picked = db.read_txn(|rtxn| {
+            let allowed = allowed_claims(&db, rtxn, filter)?;
+            if reader.allowed.is_some() || allowed.len() <= lookup.whole as u64 {
+                return Ok(None);
+            }
+            let mut picked = with_words(&db, rtxn, lookup.words, &allowed, lookup.by_words)?;
+            picked.extend(allowed.iter().rev().take(lookup.newest));
+            let mut waiting = RoaringBitmap::new();
+            for mark in db.claim_pending.iter(rtxn).map_err(map_heed_err)? {
+                waiting.insert(mark.map_err(map_heed_err)?.0);
+            }
+            Ok(Some((picked, allowed - waiting)))
+        })?;
+        let Some((mut picked, measured)) = picked else {
+            let claims = match &lookup.near {
+                Some(near) => {
+                    let every = Near {
+                        limit: usize::MAX,
+                        ..*near
+                    };
+                    self.find_similar_claims(reader, filter, &every)?
+                }
+                None => {
+                    let found = self.find_claims(reader, filter)?.into_iter();
+                    found.map(|claim| (claim, None)).collect()
+                }
+            };
+            let allowed = claims.len();
+            return Ok(Candidates { claims, allowed });
+        };
+        // Outside of a transaction, because this can wait for a drain (`IDX-6`).
+        let mut similarity = BTreeMap::new();
+        if let Some(near) = &lookup.near {
+            let search = |among: &RoaringBitmap, limit| {
+                let vectors = &self.vectors;
+                vectors.search(&reader.pot_id, near.embedder_id, near.vector, among, limit)
+            };
+            similarity.extend(search(&(&picked & &measured), usize::MAX)?);
+            similarity.extend(search(&measured, near.limit)?);
+            picked.extend(similarity.keys());
+        }
+        db.read_txn(|rtxn| {
+            let allowed = allowed_claims(&db, rtxn, filter)?;
+            picked &= &allowed;
+            // A claim that changed since does not have the similarity it had.
+            for ordinal in &picked {
+                let mark = db.claim_pending.get(rtxn, &ordinal);
+                if mark.map_err(map_heed_err)?.is_some() {
+                    similarity.remove(&ordinal);
+                }
+            }
+            let found = read_allowed(&db, rtxn, reader, filter, &picked)?.into_iter();
+            Ok(Candidates {
+                claims: found
+                    .map(|(ordinal, claim)| (claim, similarity.get(&ordinal).copied()))
+                    .collect(),
+                allowed: allowed.len() as usize,
+            })
+        })
     }
 }
 
@@ -1665,6 +1791,12 @@ mod tests {
             let store = LmdbStore::open(dir.path(), options).unwrap();
             conformance::verify_claim_index_contract(&store);
         }
+    }
+
+    #[test]
+    fn lmdb_passes_candidates_conformance() {
+        let (_dir, store) = temp_store();
+        conformance::verify_candidates_contract(&store);
     }
 
     #[test]

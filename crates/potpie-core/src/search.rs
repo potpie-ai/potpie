@@ -252,6 +252,10 @@ impl QueryWords {
         )
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+
     /// Whether each word of the query is a word of `text`, in any case. A query
     /// without words is in no text.
     pub fn all_in(&self, text: &str) -> bool {

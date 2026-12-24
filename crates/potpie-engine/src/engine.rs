@@ -10,7 +10,7 @@ use potpie_core::inspection::{Overview, Walk};
 use potpie_core::journal::RestoreMode;
 use potpie_core::mutations::request_fingerprint;
 use potpie_core::ontology::{GRAPH_CONTRACT_VERSION, ONTOLOGY_VERSION};
-use potpie_core::search::word_similarity;
+use potpie_core::search::{word_similarity, QueryWords};
 use potpie_core::visibility::{Allowed, Origin};
 use potpie_protocol::requests::{
     DataPlaneStatusRequest, NeighborhoodRequest, ReadRequest, RecordRequest, ResolveRequest,
@@ -24,8 +24,9 @@ use potpie_protocol::{
     OperationSet, Payload, RetryPosture, Safety,
 };
 use potpie_store_api::{
-    claim_text, ClaimQueryFilter, Embedder, GraphCounts, GraphSlice, GraphStore, InboxStore, Near,
-    PlanStore, PotId, Reader, ResourceHit, ResourceIndex, ResourceStore, StoreError,
+    claim_text, Candidates, ClaimQueryFilter, Embedder, GraphCounts, GraphSlice, GraphStore,
+    InboxStore, Lookup, Near, PlanStore, PotId, Reader, ResourceHit, ResourceIndex, ResourceStore,
+    StoreError,
 };
 use serde_json::json;
 use tokio::sync::Semaphore;
@@ -42,6 +43,14 @@ use crate::{
 /// The least similarity of a claim that contains the query word for word.
 const QUOTED_SIMILARITY: f64 = 0.85;
 const MAX_SIMILAR_CLAIMS: usize = 500;
+/// Up to how many claims a question reads all of them (RET-4).
+const READ_WHOLE: usize = 1_000;
+/// How many claims the words of a question may bring in, and how many its
+/// meaning. A long page takes twice its length of each.
+const CANDIDATES: usize = 128;
+const NEWEST_CANDIDATES: usize = 64;
+/// The most that the items of one answer hold, as JSON (RET-7).
+pub(crate) const MAX_ANSWER_BYTES: usize = 1_000_000;
 /// How many pending claims a write embeds. It can find more than its own if an
 /// earlier embedding failed, and leaves the rest to the next write.
 const EMBED_ON_WRITE: usize = 256;
@@ -683,10 +692,22 @@ impl ScopedPot {
     /// query once for all families.
     fn read(&self, question: Question) -> Result<AgentEnvelope, BoundaryError> {
         let query = question.query.trim();
+        let mut pool = read::Pool::default();
         let (mut claims, similar) = match question.claims() {
-            Some(filter) => self.similar_claims(&filter, query, MAX_SIMILAR_CLAIMS)?,
+            Some(filter) if question.needs_every_claim() => {
+                self.similar_claims(&filter, query, MAX_SIMILAR_CLAIMS)?
+            }
+            Some(filter) => {
+                let (found, similar) = self.candidates(&filter, query, question.max_items)?;
+                pool.unread = found.allowed.saturating_sub(found.claims.len());
+                (found.claims.into_iter().map(|one| one.0).collect(), similar)
+            }
             None => Default::default(),
         };
+        if self.embedder().is_some() && !query.is_empty() && !self.is_restricted() {
+            let status = self.graph().claim_index_status(self.pot_id());
+            pool.pending = status.map_err(store_to_proto)?.pending;
+        }
         if let Some(least) = question.min_similarity {
             claims.retain(|claim| {
                 let measured = similar.get(&claim.record_id);
@@ -711,9 +732,42 @@ impl ScopedPot {
             self.pot_id(),
             question,
             &claims,
+            pool,
             similarity,
             &passages,
         ))
+    }
+
+    /// The claims that compete for an answer of `max_items`, and how close they
+    /// are to the query, by record ID (RET-4).
+    fn candidates(
+        &self,
+        filter: &ClaimQueryFilter,
+        query: &str,
+        max_items: usize,
+    ) -> Result<(Candidates, BTreeMap<String, f64>), BoundaryError> {
+        let budget = CANDIDATES.max(max_items.saturating_mul(2));
+        let vector = self.embedder().map(|embedder| embedder.embed(query));
+        let vector = vector.transpose().map_err(store_to_proto)?;
+        let near = self.embedder().zip(vector.as_deref());
+        let lookup = Lookup {
+            words: &QueryWords::new(query),
+            near: near.map(|(embedder, vector)| Near {
+                embedder_id: embedder.embedder_id(),
+                vector,
+                limit: budget,
+            }),
+            whole: READ_WHOLE,
+            by_words: budget,
+            newest: NEWEST_CANDIDATES,
+        };
+        let found = self.seen().find_candidates(filter, &lookup)?;
+        let similar = found.claims.iter().filter_map(|(claim, score)| {
+            let score = f64::from((*score)?).clamp(0.0, 1.0);
+            Some((claim.record_id.clone(), score))
+        });
+        let similar = similar.collect();
+        Ok((found, similar))
     }
 
     /// The passages closest to a query, in the documents that the reader sees.
@@ -733,13 +787,19 @@ impl ScopedPot {
         };
         let docs = docs.map(|docs| self.seen().seen_documents(docs));
         let docs = docs.transpose()?;
-        store.search_resources(
+        let found = store.search_resources(
             self.pot_id(),
             query,
             docs.as_deref(),
             self.embedder(),
             limit,
-        )
+        );
+        let mut found = found?;
+        // A document can be hidden while its passages are read (RET-6).
+        let read = found.iter().map(|hit| hit.id.doc.as_str()).collect();
+        let hidden = self.seen().hidden_documents(&read)?;
+        found.retain(|hit| !hidden.contains(&hit.id.doc));
+        Ok(found)
     }
 
     fn read_view(&self, request: ReadRequest) -> Result<GraphReadResult, BoundaryError> {

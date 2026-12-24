@@ -298,6 +298,26 @@ pub(crate) fn finalize_score(weighted: f64, weight_sum: f64, invalidated: bool) 
     score
 }
 
+/// Where one piece of evidence belongs among all others (RET-3, RNK-5).
+#[derive(Debug, Clone, Copy)]
+pub struct Place<K> {
+    pub has_every_word: bool,
+    pub score: f64,
+    /// Decides between equal scores. No two pieces of evidence share it.
+    pub key: K,
+}
+
+impl<K: Ord> Place<K> {
+    /// A total order, so that a page is the same however its pool was read.
+    pub fn best_first(&self, other: &Self) -> Ordering {
+        other
+            .has_every_word
+            .cmp(&self.has_every_word)
+            .then_with(|| other.score.total_cmp(&self.score))
+            .then_with(|| self.key.cmp(&other.key))
+    }
+}
+
 /// Core pure scoring formula factored over already-computed recency so both
 /// runtime scoring and Kani IEEE-754 proofs share the exact same arithmetic.
 #[allow(clippy::too_many_arguments)]
@@ -695,6 +715,29 @@ mod kani_proofs {
         assert!(out >= 0.0 && out <= 1.0);
         if !raw.is_finite() {
             assert!(out == def);
+        }
+    }
+
+    /// RET-3 and RNK-5: the order of the evidence is total for every score, NaN
+    /// included, and only the same key ties. Three pieces are enough for that,
+    /// and a sort by a total order has one result.
+    #[kani::proof]
+    fn prove_rnk5_the_order_of_evidence_is_total() {
+        let any = || Place::<u8> {
+            has_every_word: kani::any(),
+            score: kani::any(),
+            key: kani::any(),
+        };
+        let (a, b, c) = (any(), any(), any());
+        assert!(a.best_first(&b) == b.best_first(&a).reverse());
+        if a.best_first(&b).is_le() && b.best_first(&c).is_le() {
+            assert!(a.best_first(&c).is_le());
+        }
+        if a.best_first(&b).is_eq() {
+            assert!(a.key == b.key);
+        }
+        if a.has_every_word && !b.has_every_word {
+            assert!(a.best_first(&b).is_lt());
         }
     }
 

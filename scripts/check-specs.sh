@@ -110,4 +110,14 @@ expect_violation ClaimIndex ClaimIndexTurnstile.cfg DrainFinishes \
   "Temporal properties were violated"
 
 echo
+echo "== Rust-port Retrieval contract (pick, measure, fetch while claims change) =="
+run_tlc Retrieval Retrieval.cfg
+
+echo
+echo "== Rust-port Retrieval without each of its three guards (must fail) =="
+expect_violation Retrieval RetrievalFilter.cfg BestAllowed
+expect_violation Retrieval RetrievalRecheck.cfg OneMoment
+expect_violation Retrieval RetrievalSnapshot.cfg OneMoment
+
+echo
 echo "All Rust-port TLA+ specifications passed."

@@ -30,6 +30,7 @@ use potpie_core::journal::{
 };
 use potpie_core::mutations::{batch_fingerprint, MutationBatch, MutationRisk};
 use potpie_core::ontology::EntityLabel;
+use potpie_core::search::QueryWords;
 use potpie_core::snapshot::SnapshotV2;
 use potpie_core::visibility::{Allowed, Origin};
 use serde::{Deserialize, Serialize};
@@ -702,6 +703,33 @@ pub struct Near<'a> {
     pub limit: usize,
 }
 
+/// What a question looks for among the claims that its filter allows (`RET-4`).
+#[derive(Debug, Clone, Copy)]
+pub struct Lookup<'a> {
+    pub words: &'a QueryWords,
+    pub near: Option<Near<'a>>,
+    /// Up to this many allowed claims, all of them are candidates.
+    pub whole: usize,
+    /// How many candidates the words may add.
+    pub by_words: usize,
+    /// How many of the newest claims are candidates.
+    pub newest: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Candidates {
+    pub claims: Vec<(ClaimRow, Option<f32>)>,
+    /// How many claims the filter allows.
+    pub allowed: usize,
+}
+
+impl Candidates {
+    /// Whether every allowed claim is a candidate.
+    pub fn is_whole(&self) -> bool {
+        self.claims.len() >= self.allowed
+    }
+}
+
 /// The vectors of a pot's claims (`IDX-1` to `IDX-8`).
 ///
 /// A write marks what it changes as pending in its own transaction, so a store
@@ -730,6 +758,14 @@ pub trait ClaimIndex: Send + Sync {
         filter: &ClaimQueryFilter,
         near: &Near<'_>,
     ) -> Result<Vec<(ClaimRow, Option<f32>)>, StoreError>;
+
+    /// The claims that should compete for an answer (`RET-4` to `RET-6`).
+    fn find_candidates(
+        &self,
+        reader: &Reader,
+        filter: &ClaimQueryFilter,
+        lookup: &Lookup<'_>,
+    ) -> Result<Candidates, StoreError>;
 }
 
 /// The text that the vector of a claim is made from.

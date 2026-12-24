@@ -324,5 +324,24 @@ An agent that saves something must be able to find it with a plain `search`, wit
 - **RET-1 (Everything by Default):** A `search` or `resolve` that names no family and no known intent reads every family except `code`, and also the claims that no family reads. For those, `raw_graph` is the family that the answer names, and a scope narrows them as it narrows decisions. The confidence of such an answer comes from how full the page is, because nobody expects every family to have something.
 - **RET-2 (Once):** One piece of evidence is in an answer once, under the family where it ranks best, also if several families read it.
 - **RET-3 (Exact Words First):** Evidence that contains every word of the query comes before evidence that does not. Inside each of the two groups the score decides. A word is whole, so `PR 12` is not in `PR 123`, and case does not matter. `has_every_word` in the breakdown says to which group an item belongs.
+- **RET-4 (Bounded Candidates):** If the filter of a question allows more than 1,000 claims, the store picks candidates and decodes only those. It takes up to 128 claims with the words of the query, first those with every word and then those with the rarest one, up to 128 that are nearest in meaning, and the 64 newest. A page of more than 64 items takes twice its length instead of 128. Every candidate gets its similarity, however it was found, unless its vector is pending. The families that read claims then say `bounded` instead of claiming that they saw everything, and `claims_not_read` counts the rest.
+- **RET-5 (Exact Where a Claim Must Be Read):** A question without a query, or with a scope, a citation, a time or a least similarity, reads every claim that its filter allows. So does one by a restricted reader. Only the whole claim shows whether it fits. Such a question still costs time in proportion to the pot.
+- **RET-6 (One Moment):** The claims of an answer come from one LMDB transaction, which applies the filter and the reader's sources again. A candidate that no longer passes is dropped, and one that is pending by then loses its similarity. The passages of a document that a restricted reader stopped seeing during the search are dropped too. A question never waits for a lock inside a transaction (IDX-6), so a claim that is changed and embedded again between the scan and the fetch can keep the similarity of its other text. That can change its place, and never what is shown.
+- **RET-7 (Size):** The items of one answer hold at most 1,000,000 bytes of JSON. The rest of the page is left out from the end, and `omitted_by_size` counts it. One item is always returned, so a larger one is not lost. Only the items of the page get their payload.
+- **RET-8 (Lag Is Said):** `vectors_pending` counts the claims of the pot that wait for their vectors. Their words and their age can still find them. A read never embeds a stored claim.
+
+`tla/Retrieval.tla` checks RET-4 and RET-6 while claims change, end and lose their readers. Three weaker versions must fail: one that filters after it picked, one that does not filter again, and one that fetches each claim in its own transaction. Kani proves for every score, also NaN, that the order of the evidence is total and that only equal keys tie. A page is therefore the start of one full sort of its pool.
+
+### What a question costs
+
+A plain `search` with the hash embedder, a release build and strict durability, on the development machine:
+
+| Claims in the pot | All claims read | Candidates (RET-4) |
+| --- | --- | --- |
+| 1,000 | 10 ms | 7 ms, all of them are read |
+| 10,000 | 139 to 153 ms | 3 to 4 ms |
+| 100,000 | 1.8 s | 17 to 19 ms |
+
+`crates/potpie-runtime/tests/retrieval.rs` asks 30 questions of 4,000 claims and compares the first five items with those of an engine that reads every claim. It found 149 of 150. The claims are synthetic, so this says little about real pots.
 
 `crates/potpie-engine/tests/recall.rs` records one item of each of the 15 types and asks for a word of each. Before these rules, a plain `search` had 1 of the 15 in first place.

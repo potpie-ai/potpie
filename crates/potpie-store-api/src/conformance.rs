@@ -17,6 +17,7 @@ use potpie_core::mutations::{
     EdgeUpsert, EntityUpsert, InvalidationOp, MutationBatch, MutationRisk,
 };
 use potpie_core::ontology::EntityLabel;
+use potpie_core::search::QueryWords;
 
 use potpie_core::visibility::{Allowed, Origin};
 
@@ -25,9 +26,9 @@ use crate::restore::{CommitFilter, RestoreRequest};
 use crate::{
     ClaimIndex, ClaimIndexStatus, ClaimQuery, ClaimQueryFilter, ClaimSummary, Documents, Embedder,
     EntityKey, Fingerprint, GraphAnalytics, GraphInspection, GraphJournal, GraphMutationDoor,
-    GraphSlice, GraphSnapshot, MutationExecutionLookup, MutationId, Near, PlanId, PlanRecord,
-    PlanStatus, PlanStore, PotId, PreparedMutation, ProvenanceContext, Reader, ResourceIndex,
-    ResourceStore, Revision, StoreError, WriteDisposition,
+    GraphSlice, GraphSnapshot, Lookup, MutationExecutionLookup, MutationId, Near, PlanId,
+    PlanRecord, PlanStatus, PlanStore, PotId, PreparedMutation, ProvenanceContext, Reader,
+    ResourceIndex, ResourceStore, Revision, StoreError, WriteDisposition,
 };
 
 fn sample_batch(service_name: &str, team_name: &str, anchor: UtcMicros) -> MutationBatch {
@@ -1104,6 +1105,109 @@ where
     assert_eq!(store.embed_claims(&pot, &other, 9).unwrap(), (1, 0));
     let found = search(&other, &every, 9).unwrap();
     assert!(matches!(found.as_slice(), [(_, Some(score))] if *score > 0.0));
+}
+
+/// `RET-4` and `RET-6`: which claims compete for an answer.
+pub fn verify_candidates_contract<S>(store: &S)
+where
+    S: GraphMutationDoor + ClaimQuery + ClaimIndex,
+{
+    let at = UtcMicros(1_720_000_000_000_000);
+    let pot = PotId::from("pot-candidates");
+    let nothing = || Ok(());
+    let embedder = Letters {
+        id: "letters",
+        first: &nothing,
+    };
+    let write = |id: &str, batch: MutationBatch| {
+        let revision = store.current_version(&pot).unwrap();
+        let prepared = PreparedMutation::from_batch(Some(MutationId::from(id)), batch);
+        store
+            .compare_and_apply(&pot, revision, &prepared, None)
+            .unwrap();
+        store.embed_claims(&pot, &embedder, usize::MAX).unwrap();
+    };
+    let say = |service: &str, fact: &str| {
+        let mut batch = sample_batch(service, "t", at);
+        let properties = &mut batch.edge_upserts[0].properties;
+        properties.insert("fact".into(), serde_json::json!(fact));
+        batch
+    };
+    write("rare", say("rare", "Copper latch"));
+    write("half", say("half", "copper wire"));
+    write("near", say("near", "zzzzz zzzzzz zzzzzzz zzzzzzzz"));
+    let mut many = MutationBatch::default();
+    for number in 0..40 {
+        let one = say(&format!("n{number}"), "a plain latch");
+        many.entity_upserts.extend(one.entity_upserts);
+        many.edge_upserts.extend(one.edge_upserts);
+    }
+    write("many", many);
+    write("last", say("last", "a plain door"));
+
+    let filter = ClaimQueryFilter::default();
+    let ask = |reader: &Reader, words: &str, near: &str| {
+        let words = QueryWords::new(words);
+        let vector = embedder.embed(near).unwrap();
+        let lookup = Lookup {
+            words: &words,
+            near: Some(Near {
+                embedder_id: embedder.id,
+                vector: &vector,
+                limit: 1,
+            }),
+            whole: 10,
+            by_words: 2,
+            newest: 1,
+        };
+        let found = store.find_candidates(reader, &filter, &lookup).unwrap();
+        assert!(found.is_whole() || found.claims.len() <= 4);
+        // However it was found, it is measured.
+        assert!(found.claims.iter().all(|(_, score)| score.is_some()));
+        let keys = found.claims.iter().map(|(claim, _)| &claim.subject_key);
+        let keys: BTreeSet<_> = keys.map(|key| key.replace("service:", "")).collect();
+        (keys, found.allowed)
+    };
+    let whole = Reader::whole(&pot);
+    let (found, allowed) = ask(&whole, "COPPER, latch", "zzzz");
+    assert_eq!(allowed, 44);
+    for name in ["rare", "half", "near", "last"] {
+        assert!(found.contains(name), "{name} is not in {found:?}");
+    }
+    // A word that nothing has, and one that no key can hold, find nothing.
+    let long = "x".repeat(2_000);
+    assert!(ask(&whole, &format!("nowhere {long}"), "z")
+        .0
+        .contains("last"));
+
+    // A claim that ended leaves its place to others.
+    let end = InvalidationOp {
+        target_entity_key: Some("service:rare".into()),
+        valid_to: UtcMicros(at.0 + 1),
+        ..Default::default()
+    };
+    write(
+        "end",
+        MutationBatch {
+            invalidations: vec![end],
+            ..Default::default()
+        },
+    );
+    let (found, allowed) = ask(&whole, "copper", "zzzz");
+    assert_eq!(allowed, 43);
+    assert!(found.contains("half") && !found.contains("rare"));
+
+    // A restricted reader has no part in what they do not see (VIS-4).
+    let nobody = Reader {
+        allowed: Some(Arc::new(Allowed::only(vec![], &[]).unwrap())),
+        ..whole
+    };
+    let origin = Origin::new(Some(7), None).unwrap();
+    let mut hidden = say("hidden", "velvet");
+    origin.mark(&mut hidden.edge_upserts[0].properties, None);
+    write("hidden", hidden);
+    let (found, allowed) = ask(&nobody, "velvet", "velvet");
+    assert!(!found.contains("hidden") && allowed == found.len());
 }
 
 /// Verify that `InboxStore` stores items whole, filters and orders them, and
