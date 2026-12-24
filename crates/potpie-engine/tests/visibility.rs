@@ -258,7 +258,11 @@ fn a_restricted_writer_cannot_overrule_what_they_cannot_read() {
     assert_eq!(refused["ok"], false);
     let code = &refused["rejected_operations"][0]["code"];
     assert_eq!(code, "scope_restricted", "{refused}");
-    assert_eq!(get(&all, "propose", request)["ok"], true);
+    // PLN-9: the grants of whoever commits decide.
+    let proposed = get(&all, "propose", request);
+    assert_eq!(proposed["ok"], true);
+    let commit = json!({ "plan_id": proposed["plan_id"] });
+    assert_eq!(get(&reader, "commit", commit)["status"], "not_found");
 
     // The name of a hidden document stays taken, and a delete does not find it.
     let import = document("secret-plan", "mine now");

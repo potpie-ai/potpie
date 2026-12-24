@@ -75,10 +75,12 @@ echo "== Rust-port DurablePlan contract (lands once, approval, deadline, conflic
 run_tlc DurablePlan DurablePlan.cfg
 
 echo
-echo "== Rust-port DurablePlan without each of its three guards (must fail) =="
+echo "== Rust-port DurablePlan without each of its five guards (must fail) =="
 expect_violation DurablePlan DurablePlanExpires.cfg FailedMeansAbsent
 expect_violation DurablePlan DurablePlanRevision.cfg FailedMeansAbsent
 expect_violation DurablePlan DurablePlanSplit.cfg LandsOnce
+expect_violation DurablePlan DurablePlanResend.cfg LandsOnce
+expect_violation DurablePlan DurablePlanGrant.cfg LandsGranted
 
 echo
 echo "== Rust-port DocumentHalf contract (texts and graph in two stores) =="

@@ -21,6 +21,8 @@ use crate::plans::{claim_keys, End, Written};
 /// A checked record and the write that saves it.
 pub(crate) struct Prepared {
     record_id: String,
+    /// The ID that it could have from before 2.1.0.
+    pub earlier_id: Option<String>,
     record_type: RecordType,
     pub request: SemanticMutationRequest,
 }
@@ -89,6 +91,7 @@ pub(crate) fn prepare(pot_id: &PotId, request: &RecordRequest) -> Result<Prepare
             expected_subgraph_versions: BTreeMap::new(),
         },
         record_id,
+        earlier_id: record.earlier_id(),
         record_type,
     })
 }

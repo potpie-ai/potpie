@@ -19,16 +19,16 @@ use potpie_protocol::results::{
     GraphMutationCommitResult, GraphMutationDiff, GraphMutationProposal, SemanticMutationResult,
     SemanticMutationValidationIssue,
 };
-use potpie_protocol::{BoundaryError, JsonMap, Timestamp};
+use potpie_protocol::{BoundaryError, ErrorCategory, JsonMap, RetryPosture, Timestamp};
 use potpie_store_api::delta::{settle_batch, StoredClaims};
 use potpie_store_api::{
     EntityKey, Fingerprint, GraphStore, MutationExecutionLookup, MutationId, PlanApproval, PlanId,
     PlanRecord, PlanStatus, PlanStore, PotId, PreparedMutation, ProvenanceContext, Reader,
-    StoreError, WriteDisposition,
+    Revision, StoreError, WriteDisposition,
 };
 use serde_json::{json, Value};
 
-use crate::engine::{now_utc_micros, store_to_proto, SCOPE_RESTRICTED};
+use crate::engine::{now_utc_micros, outcome_unknown, store_to_proto, SCOPE_RESTRICTED};
 use crate::graph::ScopedGraph;
 use crate::read::fields;
 
@@ -316,7 +316,7 @@ impl Plans<'_> {
             status,
             risk,
             approval,
-            expected_revision: potpie_store_api::Revision(revision),
+            expected_revision: Revision(revision),
             committed_revision: None,
             provenance: ProvenanceContext {
                 actor_user_id: request
@@ -430,9 +430,17 @@ impl Plans<'_> {
 
     fn change(&self, plan: &PlanRecord) -> Result<MutationBatch, BoundaryError> {
         let change = self.plans.change(self.pot_id, &plan.plan_id);
-        change.map_err(store_to_proto)?.ok_or_else(|| {
-            let message = format!("the change of plan {} is missing", plan.plan_id.as_str());
-            store_to_proto(StoreError::Internal(message))
+        let change = change.map_err(store_to_proto)?;
+        // `PLN-10`.
+        let approved =
+            |change: &MutationBatch| batch_fingerprint(change) == plan.batch_fingerprint.as_str();
+        change.filter(approved).ok_or_else(|| {
+            let id = plan.plan_id.as_str();
+            let message = format!("the change of plan {id} is missing or is not the planned one");
+            let error = BoundaryError::new(ErrorCategory::Dependency, "plan_damaged", message);
+            error
+                .retry(RetryPosture::Unsafe)
+                .next_action("Run graph propose again.")
         })
     }
 
@@ -556,15 +564,25 @@ impl Plans<'_> {
                 &prepared,
                 Some(&provenance),
             );
+            let written = match written {
+                Ok(written) => {
+                    let before = written.disposition == WriteDisposition::Replayed;
+                    Ok((written.revision, before))
+                }
+                Err(StoreError::Internal(message)) => self
+                    .receipt(&plan)
+                    .map(|revision| (revision, true))
+                    .ok_or(StoreError::Internal(message)),
+                Err(error) => Err(error),
+            };
             let change = prepared.batch;
             let mut next = plan.clone();
             match written {
-                Ok(written) => {
+                Ok((revision, before)) => {
                     next.status = PlanStatus::Committed;
-                    next.committed_revision = Some(written.revision);
+                    next.committed_revision = Some(revision);
                     // The receipt decides, so a lost status change is harmless.
-                    self.swap(plan, next.clone())?;
-                    let before = written.disposition == WriteDisposition::Replayed;
+                    let _ = self.plans.compare_and_set(&plan, &next);
                     return Ok(Commit {
                         plan: next,
                         change,
@@ -576,8 +594,28 @@ impl Plans<'_> {
                     let (stored, _) = self.swap(plan, next)?;
                     return self.commit_change(stored, change, approved_by, take_over);
                 }
+                Err(error @ StoreError::Internal(_)) => {
+                    let next = format!(
+                        "Do not send the change again. {} It lands at most once.",
+                        commit_command(&plan)
+                    );
+                    return Err(outcome_unknown(store_to_proto(error))
+                        .detail("plan_id", plan.plan_id.as_str())
+                        .next_action(next));
+                }
                 Err(error) => return Err(store_to_proto(error)),
             }
+        }
+    }
+
+    /// The revision at which a plan landed, if its receipt can be read.
+    fn receipt(&self, plan: &PlanRecord) -> Option<Revision> {
+        let found =
+            self.graph
+                .lookup_execution(self.pot_id, &plan.mutation_id, &plan.batch_fingerprint);
+        match found {
+            Ok(MutationExecutionLookup::Found(receipt)) => Some(receipt.revision),
+            _ => None,
         }
     }
 

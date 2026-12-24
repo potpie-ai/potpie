@@ -8,6 +8,7 @@ use potpie_core::claims::{ClaimRow, UtcMicros};
 use potpie_core::include::Include;
 use potpie_core::inspection::{Overview, Walk};
 use potpie_core::journal::RestoreMode;
+use potpie_core::mutations::request_fingerprint;
 use potpie_core::ontology::{GRAPH_CONTRACT_VERSION, ONTOLOGY_VERSION};
 use potpie_core::search::word_similarity;
 use potpie_core::visibility::{Allowed, Origin};
@@ -20,7 +21,7 @@ use potpie_protocol::results::{
 };
 use potpie_protocol::{
     BoundaryError, ErrorCategory, JsonMap, LifecycleState, Operation, OperationResult,
-    OperationSet, Payload, RetryPosture,
+    OperationSet, Payload, RetryPosture, Safety,
 };
 use potpie_store_api::delta::Change;
 use potpie_store_api::{
@@ -36,6 +37,7 @@ use crate::coordinator::{conflict_requirements, OperationCoordinator};
 use crate::graph::ScopedGraph;
 use crate::plans::{self, Ask, Commit, Plans, Written};
 use crate::read::Question;
+use crate::record::Prepared;
 use crate::{
     entities, history, inbox, inspection, journal, quality, read, record, view, workbench,
 };
@@ -361,7 +363,19 @@ impl ScopedPot {
     /// Runs one operation on this thread, without waiting for its turn. The
     /// stores keep each write whole.
     pub fn execute(&self, payload: Payload) -> Result<OperationResult, BoundaryError> {
-        self.check_scope(payload.operation())?;
+        let operation = payload.operation();
+        self.check_scope(operation)?;
+        self.answer(payload).map_err(|error| {
+            // `PLN-8`. The store can have written before it failed.
+            let is_write = operation.spec().safety != Safety::ContextRead;
+            match is_write && error.code == INTERNAL_ERROR {
+                true => outcome_unknown(error),
+                false => error,
+            }
+        })
+    }
+
+    fn answer(&self, payload: Payload) -> Result<OperationResult, BoundaryError> {
         match payload {
             Payload::InboxAdd(request) => inbox::add(self.require_inbox()?, self.pot_id(), request)
                 .map(OperationResult::InboxAdd),
@@ -400,7 +414,7 @@ impl ScopedPot {
                 .map(OperationResult::Resolve),
             Payload::Read(request) => self.read_view(request).map(OperationResult::Read),
             Payload::Record(request) => {
-                let prepared = record::prepare(self.pot_id(), &request)?;
+                let prepared = self.prepare_record(&request)?;
                 let ask = Ask {
                     request: prepared.request.clone(),
                     ttl_seconds: None,
@@ -587,6 +601,26 @@ impl ScopedPot {
                 .map(OperationResult::ResourceIndexRebuild),
             other => Err(unregistered(other.operation().as_str())),
         }
+    }
+
+    /// A record that was saved before 2.1.0 keeps the ID that it had then
+    /// (`REC-1`).
+    fn prepare_record(&self, request: &RecordRequest) -> Result<Prepared, BoundaryError> {
+        let prepared = record::prepare(self.pot_id(), request)?;
+        let Some(earlier) = &prepared.earlier_id else {
+            return Ok(prepared);
+        };
+        let owner = self.stores().plans.owner_of(self.pot_id(), earlier);
+        let Some(owner) = owner.map_err(store_to_proto)? else {
+            return Ok(prepared);
+        };
+        let before = RecordRequest {
+            idempotency_key: Some(earlier.clone()),
+            ..request.clone()
+        };
+        let before = record::prepare(self.pot_id(), &before)?;
+        let is_same = owner.request_fingerprint.as_str() == request_fingerprint(&before.request);
+        Ok(if is_same { before } else { prepared })
     }
 
     fn index_pot_claims(&self) -> Result<(), StoreError> {
@@ -882,6 +916,20 @@ impl ScopedPot {
     }
 }
 
+const INTERNAL_ERROR: &str = "internal_error";
+
+/// A write that failed inside a store, and may have landed (`PLN-8`).
+pub(crate) fn outcome_unknown(error: BoundaryError) -> BoundaryError {
+    BoundaryError::new(
+        ErrorCategory::Dependency,
+        "write_outcome_unknown",
+        format!("the write may have landed: {}", error.message),
+    )
+    .detail("outcome_unknown", true)
+    .next_action("Look whether the change is there before you ask for it again.")
+    .retry(RetryPosture::Unknown)
+}
+
 pub fn store_to_proto(err: StoreError) -> BoundaryError {
     match err {
         StoreError::VersionConflict { expected, actual } => BoundaryError::domain(
@@ -926,7 +974,7 @@ pub fn store_to_proto(err: StoreError) -> BoundaryError {
         .detail("actual", actual)
         .next_action("Run `potpie resource index rebuild` (or reindex) after switching embedders")
         .retry(RetryPosture::Unsafe),
-        StoreError::Internal(msg) => unavailable("internal_error", msg),
+        StoreError::Internal(msg) => unavailable(INTERNAL_ERROR, msg),
     }
 }
 

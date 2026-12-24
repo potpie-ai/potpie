@@ -56,6 +56,17 @@ impl Record<'_> {
         if let Some(key) = self.idempotency_key.and_then(stripped) {
             return key.to_owned();
         }
+        self.content_id(self.details)
+    }
+
+    /// The ID that this record had before 2.1.0, when its details were not
+    /// part of it (REC-1). Nothing if that is the same or a caller chose it.
+    pub fn earlier_id(&self) -> Option<String> {
+        let is_own = !self.details.is_empty() && self.id() == self.content_id(self.details);
+        is_own.then(|| self.content_id(&JsonMap::new()))
+    }
+
+    fn content_id(&self, details: &JsonMap) -> String {
         let name = self.record_type.spec().name;
         let mut content = json!({
             "record_type": name,
@@ -63,8 +74,8 @@ impl Record<'_> {
             "scope": self.scope,
             "source_refs": self.source_refs,
         });
-        if !self.details.is_empty() {
-            content["details"] = json!(self.details);
+        if !details.is_empty() {
+            content["details"] = json!(details);
         }
         let digest = sha256_hex_prefix(reference_json(&content).as_bytes(), 24);
         format!("context_record:{name}:{digest}")

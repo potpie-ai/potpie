@@ -102,7 +102,7 @@ Kani proves INB-1 to INB-3 on `refuse_change`, which every store calls. The stor
 
 `record` takes a record type, a summary, details and a scope. It turns them into `assert_claim` operations. `core/record_to_semantic.py`, `core/context_records.py` and `core/agent_context_port.py` are the reference.
 
-- **REC-1 (Stable Identity):** The record ID is the caller's idempotency key, or `context_record:<type>:<24 hex digits>`. The digits are a SHA-256 over the type, summary, scope, source refs and details in the reference's own JSON form. A record therefore has the same ID here as in Potpie 2.1.0. A key is used without the space around it, and a blank key is no key.
+- **REC-1 (Stable Identity):** The record ID is the caller's idempotency key, or `context_record:<type>:<24 hex digits>`. The digits are a SHA-256 over the type, summary, scope, source refs and details in the reference's own JSON form. A record therefore has the same ID here as in Potpie 2.1.0. Earlier releases left the details out. If a plan has that earlier ID as its key and the same content, the record keeps the earlier ID and is a duplicate of it. A key is used without the space around it, and a blank key is no key.
 - **REC-2 (Checked Details):** `fix`, `bug_pattern`, `preference`, `policy`, `decision` and `verification` check their details before anything is written. The other nine types store the summary only.
 - **REC-3 (Same Operations):** The operations equal the reference's, field by field. Entity keys come from the content and never from a clock or a random value, so a retry names the same entities. The entities and claims that they write are equal too.
 - **REC-4 (Occurrences):** Two bugs with one summary are two entities if their target, scope or source refs differ. The order and the repetition of source refs do not matter.
@@ -237,11 +237,15 @@ Kani proves SCP-1, SCP-2 and the bounds of SCP-6 for every combination of kinds.
 - **PLN-6 (Final):** A plan that ended never changes its status again.
 - **PLN-7 (One Request, One Key):** An idempotency key finds the plan of the first request, before anything is settled again. Another request with that key is refused. A plan that ended as `conflict` or `expired` gives its key to the next plan of the same request (`IdempotencyKeyV2.tla`). A request that is refused stores no plan, so its key stays free.
 
+- **PLN-8 (Unknown Outcome):** If the store fails during a write and the receipt is not there, the answer is `write_outcome_unknown` with the plan ID and the retry posture `unknown`. The write can still have landed. Nobody sends the request again. A commit of the same plan is the safe way on, because it lands at most once. If the receipt is there, the write has landed, and a later failure to update the plan does not turn it into an error. Every other write that fails inside a store has an unknown outcome too.
+- **PLN-9 (Grants of Now):** The grants of the caller who commits decide, and not those of whoever proposed. A plan that this caller may not see (VIS-6) does not exist for them.
+- **PLN-10 (Approved Content):** The plan names the fingerprint of its frozen change. A change that does not have it is never written, so an approval always means the content that was approved.
+
 `mutate` and `record` plan again, up to three times, if another write comes first. They store their plan as started, which saves one transaction.
 
 The status and the change of a plan are separate records. The change is written once, so a step of the status costs the same for every size of change.
 
-`tla/DurablePlan.tla` checks PLN-2 to PLN-6 with three callers that can stop at every step. Three weaker versions must fail: a started plan that expires, a revision that is compared before the receipt, and a comparison outside the transaction of the write.
+`tla/DurablePlan.tla` checks PLN-2 to PLN-6, PLN-8 and PLN-9 with callers that can stop at every step, lose the answer of the store and lose their grant. Five weaker versions must fail: a started plan that expires, a revision that is compared before the receipt, a comparison outside the transaction of the write, a caller who sends the request again after an unknown outcome, and a grant that only the proposal checks.
 
 ## 19. Documents (`potpie_core::document`)
 

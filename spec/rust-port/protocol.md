@@ -89,7 +89,6 @@ These parts are still missing, whatever the design:
 - **Size of an answer.** An answer has no limit in bytes. Checkpoint 5 adds one.
 - **Code.** The `code` family is empty and says `match_mode: disabled`.
 - **Integrity.** The `integrity` report of `quality` is `partial`. The check belongs with `repair`, in checkpoint 6.
-- **Records from before 2.1.0.** Their IDs left out the details, so the draft can save one a second time. Checkpoint 3 looks for both IDs.
 
 - **Documents and snapshots in the CLI.** `resource discover` and `resource parse` do not exist yet, `resource import` takes only a chunk directory, and `graph export` writes a JSON file and no folder. Checkpoint 6 brings the parser, and checkpoint 7 the rest.
 
