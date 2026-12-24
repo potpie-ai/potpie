@@ -19,6 +19,7 @@ from potpie_context_engine.core.claim_codec import (
     CONTRACT_EDGE_KEYS,
     RESERVED_EDGE_KEYS,
     _as_utc,
+    claim_is_applicable,
     iso,
     parse_dt,
     row_from_record,
@@ -59,28 +60,6 @@ def claim_query_params(
         "subject_label": filter_.subject_label,
         "object_label": filter_.object_label,
     }
-
-
-def claim_is_applicable(row: ClaimRow, *, as_of: datetime | None = None) -> bool:
-    """Return whether a claim applies in the half-open valid-time interval."""
-    # Malformed persisted times cannot establish applicability. Diagnostic
-    # reads with include_invalidated retain the row for explicit inspection.
-    if any(
-        value is not None and (value.tzinfo is None or value.utcoffset() is None)
-        for value in (row.valid_at, row.valid_until, row.invalid_at)
-    ):
-        return False
-    point = _as_utc(as_of or datetime.now(timezone.utc))
-    start = _as_utc(row.valid_at) if row.valid_at is not None else None
-    valid_until = _as_utc(row.valid_until) if row.valid_until is not None else None
-    invalid_at = _as_utc(row.invalid_at) if row.invalid_at is not None else None
-    if start is not None and start > point:
-        return False
-    if valid_until is not None and point >= valid_until:
-        return False
-    if invalid_at is not None and point >= invalid_at:
-        return False
-    return True
 
 
 def claim_matches_time_filter(
@@ -341,9 +320,11 @@ def visible_cypher(element: str) -> str:
     records no source holds too. On the claim edge a source also passes when
     it opened the edge's predicate (``$opened_ids`` / ``$opened_repos``,
     ``"id|PREDICATE"`` and ``"repository|PREDICATE"``); the bridge then cuts
-    such a claim to its structure.
+    such a claim to its structure. With ``$only_opened`` the claim edge holds
+    only when it needs such an opening.
     """
     opened_id = opened_repo = "false"
+    needs_opening = ""
     if element == _CLAIM_EDGE:
         # One that has ended is not opened: when it ended is not structure.
         current = f"{element}.invalid_at IS NULL AND coalesce({element}.retired, false) = false"
@@ -360,6 +341,11 @@ def visible_cypher(element: str) -> str:
         _unreadable_cypher(f"{element}.{name}", ids=name == "prov_sources")
         for name in ("prov_sources", "prov_repositories")
     )
+    if element == _CLAIM_EDGE:
+        needs_opening = (
+            f" AND NOT ($only_opened AND all(prov_id IN {ids} WHERE prov_id IN $allowed_ids)"
+            f" AND all(prov_repo IN {names} WHERE prov_repo IN $allowed_repos))"
+        )
     authors = _stored_list_cypher(f"{element}.prov_authors", ids=False)
     return (
         f"(NOT ({unreadable}) AND ((size({ids}) = 0 AND size({names}) = 0"
@@ -371,7 +357,8 @@ def visible_cypher(element: str) -> str:
         f" AND all(prov_id IN {ids} WHERE $any_source OR prov_id IN $allowed_ids"
         f" OR {opened_id})"
         f" AND all(prov_repo IN {names} WHERE NOT prov_repo IN $hidden_repos"
-        f" AND ($any_source OR prov_repo IN $allowed_repos OR {opened_repo})))))"
+        f" AND ($any_source OR prov_repo IN $allowed_repos OR {opened_repo}))))"
+        f"{needs_opening})"
     )
 
 
@@ -384,6 +371,7 @@ def allowed_params(allowed: AllowedSources) -> dict[str, object]:
         "require_ids": allowed.require_source_ids,
         "viewer": allowed.viewer,
         "complete_notes_only": allowed.complete_notes_only,
+        "only_opened": allowed.only_opened,
         "opened_ids": sorted(f"{i}|{p}" for i, p in allowed.opened_ids),
         "opened_repos": sorted(f"{n}|{p}" for n, p in allowed.opened_repositories),
     }

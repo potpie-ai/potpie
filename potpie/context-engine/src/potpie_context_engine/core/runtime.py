@@ -23,6 +23,10 @@ from datetime import timedelta
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from potpie_context_engine.core.claim_codec import (
+    claim_is_applicable,
+    row_from_record,
+)
 from potpie_context_engine.core.commit_service import (
     UNNAMED_COMMIT_ACTOR,
     GraphCommitService,
@@ -276,7 +280,7 @@ class _ClaimQueryPortBridge:
         self, filter_: ClaimQueryFilter, allowed: AllowedSources
     ) -> ClaimQueryFilter:
         if self._in_query:
-            return replace(filter_, allowed=_others(allowed))
+            return replace(filter_, allowed=replace(allowed, only_opened=True))
         # The port cannot tell opened claims apart: look at all of them.
         return replace(filter_, limit=None)
 
@@ -452,6 +456,13 @@ _CONTENT_FILTERS = (
 )
 
 
+def _asks_content(filter_: ClaimQueryFilter | None) -> bool:
+    """Whether which claims ``filter_`` finds depends on what their source wrote."""
+    return filter_ is not None and bool(
+        filter_.fact_query or any(getattr(filter_, name) for name in _CONTENT_FILTERS)
+    )
+
+
 def _own(allowed: AllowedSources) -> AllowedSources:
     """``allowed`` without what other sources opened."""
     if not (allowed.opened_ids or allowed.opened_repositories):
@@ -470,7 +481,7 @@ def _opened_filter(
     opened = {name for _, name in allowed.opened_ids}
     if filter_.predicate_in:
         opened &= set(filter_.predicate_in)
-    if not opened or any(getattr(filter_, name) for name in _CONTENT_FILTERS):
+    if not opened or _asks_content(replace(filter_, fact_query=None)):
         return None
     return replace(
         filter_,
@@ -479,17 +490,6 @@ def _opened_filter(
         include_retired=False,
         fact_query=None,
         limit=_OPENED_LIMIT,
-    )
-
-
-def _others(allowed: AllowedSources) -> AllowedSources:
-    """``allowed`` with only what other sources opened, so the reader's own
-    claims do not fill the page it is looked for in."""
-    return replace(
-        allowed,
-        ids=frozenset(),
-        repositories=frozenset(),
-        viewer=allowed.viewer or "nobody",
     )
 
 
@@ -607,6 +607,8 @@ def _shown_slice(graph_slice: Any, allowed: AllowedSources | None) -> Any:
     structures: set[str] = set()
     for edge in graph_slice.edges:
         if opened_only(edge.properties, allowed, edge.predicate):
+            if not claim_is_applicable(row_from_record({"props": edge.properties})):
+                continue  # Only what holds now is opened.
             kept = _structure(
                 graph_slice.pot_id,
                 edge.from_key,
@@ -727,49 +729,61 @@ class _InspectionPortBridge:
         self._claims = claims
         self._in_query = _hides_in_query(target)
 
+    def _allowed_for(
+        self, pot_id: str, kwargs: dict[str, Any]
+    ) -> AllowedSources | None:
+        allowed = allowed_for_read(self._allowed, pot_id)
+        if allowed is not None and _asks_content(kwargs.get("filter_")):
+            return _own(allowed)
+        return allowed
+
     def _args(self, pot_id: str, kwargs: dict[str, Any]) -> dict[str, Any]:
         """A call's arguments, with the allowed sources for a port that takes them."""
-        allowed = allowed_for_read(self._allowed, pot_id)
+        allowed = self._allowed_for(pot_id, kwargs)
         if allowed is not None and self._in_query:
             return {"pot_id": pot_id, **kwargs, "allowed": allowed}
         return {"pot_id": pot_id, **kwargs}
 
-    def _slice(self, graph_slice: Any, pot_id: str) -> Any:
-        allowed = allowed_for_read(self._allowed, pot_id)
+    def _slice(self, graph_slice: Any, pot_id: str, kwargs: dict[str, Any]) -> Any:
+        allowed = self._allowed_for(pot_id, kwargs)
         if allowed is None:
             return graph_slice
         if not self._in_query:
             graph_slice = _visible_slice(graph_slice, allowed)
         return _shown_slice(graph_slice, allowed)
 
-    def _path(self, graph_slice: Any, pot_id: str) -> Any:
+    def _path(self, graph_slice: Any, pot_id: str, kwargs: dict[str, Any]) -> Any:
         # A path with a hidden step is no path the caller may see.
-        shown = self._slice(graph_slice, pot_id)
+        shown = self._slice(graph_slice, pot_id, kwargs)
         whole = len(shown.nodes) == len(graph_slice.nodes) and len(shown.edges) == len(
             graph_slice.edges
         )
-        return graph_slice if whole else replace(graph_slice, nodes=(), edges=())
+        return shown if whole else replace(graph_slice, nodes=(), edges=())
 
     def neighborhood(self, *, pot_id: str, **kwargs: Any) -> Any:
         return self._slice(
-            self._bridge.call("neighborhood", **self._args(pot_id, kwargs)), pot_id
+            self._bridge.call("neighborhood", **self._args(pot_id, kwargs)),
+            pot_id,
+            kwargs,
         )
 
     async def neighborhood_async(self, *, pot_id: str, **kwargs: Any) -> Any:
         return self._slice(
             await self._bridge.call_async("neighborhood", **self._args(pot_id, kwargs)),
             pot_id,
+            kwargs,
         )
 
     def path(self, *, pot_id: str, **kwargs: Any) -> Any:
         return self._path(
-            self._bridge.call("path", **self._args(pot_id, kwargs)), pot_id
+            self._bridge.call("path", **self._args(pot_id, kwargs)), pot_id, kwargs
         )
 
     async def path_async(self, *, pot_id: str, **kwargs: Any) -> Any:
         return self._path(
             await self._bridge.call_async("path", **self._args(pot_id, kwargs)),
             pot_id,
+            kwargs,
         )
 
     def labels(self, *, pot_id: str, entity_keys: Any) -> Any:
@@ -805,13 +819,14 @@ class _InspectionPortBridge:
 
     def slice(self, *, pot_id: str, **kwargs: Any) -> Any:
         return self._slice(
-            self._bridge.call("slice", **self._args(pot_id, kwargs)), pot_id
+            self._bridge.call("slice", **self._args(pot_id, kwargs)), pot_id, kwargs
         )
 
     async def slice_async(self, *, pot_id: str, **kwargs: Any) -> Any:
         return self._slice(
             await self._bridge.call_async("slice", **self._args(pot_id, kwargs)),
             pot_id,
+            kwargs,
         )
 
 

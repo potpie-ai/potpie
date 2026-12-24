@@ -116,7 +116,9 @@ from .mutation_verification import _verify_ingestion_commit as _verify_prepared_
 from .mutation_verification import inconclusive_verification
 
 
-def _verify_ingestion_commit(backend, *, pot_id, record, before_quality, definition):
+def _verify_ingestion_commit(
+    backend, *, pot_id, record, before_quality, definition, allowed
+):
     return _verify_prepared_commit(
         backend,
         pot_id=pot_id,
@@ -124,6 +126,7 @@ def _verify_ingestion_commit(backend, *, pot_id, record, before_quality, definit
         before_quality=before_quality,
         definition=definition,
         quality_snapshot=_verification_quality_snapshot,
+        allowed=allowed,
     )
 
 
@@ -379,7 +382,11 @@ class GraphWorkbenchService(GraphCommitSurface):
         )
         next_until = (last.committed_at or last.created_at) if last else None
         records = records[: request.limit]
-        entries = [_history_entry_from_plan(record) for record in records]
+        # The pot's revision moves when any source writes.
+        whole_pot = not documents_hidden(allowed)
+        entries = [
+            _history_entry_from_plan(record, versions=whole_pot) for record in records
+        ]
 
         rows, unsupported = (
             _history_claim_rows(self.backend, request, records)
@@ -418,11 +425,8 @@ class GraphWorkbenchService(GraphCommitSurface):
             unsupported=unsupported,
             detail=detail,
             recommended_next_action=recommended,
-            # The pot's revision moves when any source writes.
             subgraph_versions=(
-                {}
-                if documents_hidden(allowed)
-                else _subgraph_versions(self.backend, pot_id)
+                _subgraph_versions(self.backend, pot_id) if whole_pot else {}
             ),
             next_until=next_until,
             next_until_plan_id=last.plan_id if last else None,
@@ -1029,7 +1033,9 @@ def _record_matches_history_filter(
     return True
 
 
-def _history_entry_from_plan(record: GraphMutationPlanRecord) -> GraphHistoryEntry:
+def _history_entry_from_plan(
+    record: GraphMutationPlanRecord, *, versions: bool
+) -> GraphHistoryEntry:
     source_refs = _source_refs_from_record(record)
     claim_keys = _claim_keys_from_record(record)
     payload = {
@@ -1043,9 +1049,15 @@ def _history_entry_from_plan(record: GraphMutationPlanRecord) -> GraphHistoryEnt
         "committed_at": record.committed_at.isoformat()
         if record.committed_at
         else None,
-        "expected_subgraph_versions": dict(record.expected_subgraph_versions),
-        "current_subgraph_versions": dict(record.current_subgraph_versions),
-        "final_subgraph_versions": dict(record.final_subgraph_versions),
+        "expected_subgraph_versions": (
+            dict(record.expected_subgraph_versions) if versions else {}
+        ),
+        "current_subgraph_versions": (
+            dict(record.current_subgraph_versions) if versions else {}
+        ),
+        "final_subgraph_versions": (
+            dict(record.final_subgraph_versions) if versions else {}
+        ),
         "diff": record.diff.to_dict(),
         "claim_keys": list(claim_keys),
     }

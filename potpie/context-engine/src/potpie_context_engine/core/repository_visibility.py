@@ -471,7 +471,8 @@ def opened_only(
     """Whether a claim shows only because a source opened its predicate.
 
     Such a claim is shown by its structure alone: its subject, predicate and
-    object, never the words or details its source wrote.
+    object, and the sources behind it, each of them allowed or opened to the
+    reader; never the words or details its source wrote.
     """
     return is_hidden(properties, allowed) and not is_hidden(
         properties, allowed, predicate
@@ -938,11 +939,25 @@ def visible_receipt(
 def disallowed_knew(
     states: Iterable[Mapping[str, Any] | None], allowed: AllowedSources | None
 ) -> bool:
-    """Whether any of an element's recorded states names a source not allowed.
+    """Whether any of an element's recorded states names a source not allowed,
+    or, when notes are their authors' own, an author other than the reader.
 
-    The one test for withholding values in commits and restore previews.
+    The one test for withholding values in commits, restore previews and
+    verification.
     """
-    return any(knows_disallowed(state, allowed) for state in states)
+    if allowed is None:
+        return False
+    return any(
+        knows_disallowed(state, allowed)
+        or (
+            allowed.viewer is not None
+            and (
+                NO_REPOSITORY in repositories_of(state)
+                or any(author != allowed.viewer for author in authors_of(state))
+            )
+        )
+        for state in states
+    )
 
 
 def only_allowed_sources(change: RecordChange, allowed: AllowedSources) -> RecordChange:

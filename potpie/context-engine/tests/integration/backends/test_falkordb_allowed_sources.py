@@ -570,6 +570,37 @@ def test_a_read_through_an_opened_source_shows_claims_by_structure_alone(graph):
     assert {row.object_key for row in reads.claim_query.find_claims(dated)} == {
         "service:auth"
     }
+    # Neither does a slice that asks about the words, nor one that includes
+    # what has ended, once the claim no longer holds.
+    slice_ = reads.inspection.slice
+    for asked in (
+        {"exact_text_in": ("since the dec 12 outage",)},
+        {"fact_query": "december outage"},
+    ):
+        edges = slice_(pot_id=POT, filter_=ClaimQueryFilter(pot_id=POT, **asked)).edges
+        assert "service:ledger" not in {edge.to_key for edge in edges}, asked
+    ledger = "MATCH ()-[r:RELATES_TO]->(o:Entity {entity_key: 'service:ledger'}) "
+    ended = ClaimQueryFilter(pot_id=POT, include_invalidated=True)
+
+    def ledger_edges() -> int:
+        edges = slice_(pot_id=POT, filter_=ended).edges
+        return sum(edge.to_key == "service:ledger" for edge in edges)
+
+    assert ledger_edges() == 1
+    graph.query(ledger + "SET r.valid_until = '2020-01-01T00:00:00+00:00'")
+    assert ledger_edges() == 0
+    graph.query(ledger + "SET r.valid_until = null")
+    # One the reader's own source knows too needs both: their own and the
+    # opened. Every read finds it alike.
+    graph.query(
+        ledger + "SET r.prov_sources = [1, 2], "
+        "r.prov_repositories = ['github.com/acme/a', 'github.com/acme/b']"
+    )
+    claims, found, around = shown()
+    assert {row.object_key for row in claims} == {"service:auth", "service:ledger"}
+    assert "service:ledger" in {row.object_key for row in found}
+    assert "service:ledger" in {edge.to_key for edge in around.edges}
+    assert "outage" not in repr((claims, found, around))
     # Who may see a claim is judged by its sources however many they are.
     many = list(range(100, 150))
     graph.query(

@@ -43,6 +43,7 @@ from .mutation_state import (
     _conflict_message,
     _errored_commit_result,
     _execution_matches_record,
+    _hidden_from_writer,
     _lookup_mutation_execution,
     _provenance_for_commit,
     _subgraph_versions,
@@ -91,7 +92,7 @@ def commit_mutation(
     """
     now = datetime.now(timezone.utc)
     record = self.plan_store.get(pot_id=pot_id, plan_id=plan_id)
-    if record is None:
+    if record is None or _hidden_from_writer(self, record):
         return GraphMutationCommitResult(
             ok=False,
             plan_id=plan_id,
@@ -233,7 +234,7 @@ def commit_mutation(
         if answer is not None:
             return answer
         landed, landed_count = _commits_landed_since(
-            self.plan_store,
+            self,
             pot_id=pot_id,
             since=record.created_at,
             exclude_plan_id=record.plan_id,
@@ -600,6 +601,10 @@ def _complete_execution(
             pot_id=record.pot_id,
             record=committed,
             definition=self.definition,
+            # The write reads everything; its answer is for this caller.
+            allowed=(
+                self.allowed_sources(record.pot_id) if self.allowed_sources else None
+            ),
         )
         if verify and not defer_verification
         else None

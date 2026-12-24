@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from collections.abc import Mapping
 from dataclasses import replace
@@ -28,12 +29,9 @@ from potpie_context_engine.core.semantic_mutations import (
 
 from .graph_mutations import ProvenanceContext
 from .claim_preparation import prepare_claim_assertions
-from .repository_identity import normalize_repo_ref
 from .repository_visibility import (
     HiddenFromWriter,
-    checked_author,
     guard_writes,
-    checked_source_id,
     record_sources,
     writing,
 )
@@ -52,6 +50,7 @@ from .mutation_state import (
     _commit_next_action,
     _conflict_message,
     _expected_versions,
+    _hidden_from_writer,
     _lowered_operation_summary,
     _plan_for_idempotency_key,
     _proposal_from_record,
@@ -59,6 +58,7 @@ from .mutation_state import (
     _status_for_proposal,
     _subgraph_versions,
     _version_conflict,
+    _writer_of,
 )
 from .mutation_workflow import MutationWorkflow
 
@@ -107,6 +107,14 @@ def propose_mutation(
         matching = _plan_for_idempotency_key(
             self.plan_store, pot_id=pot_id, idempotency_key=idempotency_key
         )
+        if matching is not None and _hidden_from_writer(self, matching):
+            # Someone else's plan holds the key, and this caller may not learn
+            # of it: the write goes on under a key of the caller's own.
+            idempotency_key = _own_key(self, idempotency_key, pot_id)
+            payload_with_pot["idempotency_key"] = idempotency_key
+            matching = _plan_for_idempotency_key(
+                self.plan_store, pot_id=pot_id, idempotency_key=idempotency_key
+            )
         if matching is not None:
             if _request_fingerprint(matching.original_payload) == _request_fingerprint(
                 payload_with_pot
@@ -368,12 +376,30 @@ def propose_mutation(
     try:
         stored, inserted = _persist_preparation(self, record, idempotency_key)
     except ValueError as exc:
-        return _proposal_from_record(
-            replace(
-                record, status=GraphMutationPlanStatus.invalid.value, detail=str(exc)
-            ),
-            ok=False,
-            recommended_next_action="Use a new idempotency_key for different content.",
+        holder = _plan_for_idempotency_key(
+            self.plan_store, pot_id=pot_id, idempotency_key=idempotency_key
+        )
+        if holder is None or not _hidden_from_writer(self, holder):
+            return _proposal_from_record(
+                replace(
+                    record,
+                    status=GraphMutationPlanStatus.invalid.value,
+                    detail=str(exc),
+                ),
+                ok=False,
+                recommended_next_action="Use a new idempotency_key for different content.",
+            )
+        stored, inserted = holder, False
+    if not inserted and _hidden_from_writer(self, stored):
+        # A plan the caller may not see took the key since it was looked up.
+        return propose_mutation(
+            self,
+            payload,
+            pot_id=pot_id,
+            ttl_seconds=ttl_seconds,
+            approved_by=approved_by,
+            provenance_context=provenance_context,
+            resolve_operations=resolve_operations,
         )
     return _proposal_from_record(
         stored,
@@ -388,30 +414,21 @@ def propose_mutation(
     )
 
 
+def _own_key(self: MutationWorkflow, key: str, pot_id: str) -> str:
+    allowed = self.allowed_sources(pot_id) if self.allowed_sources else None
+    caller = (*_writer_of(self, pot_id), allowed.viewer if allowed else None)
+    return f"{key}:own:{hashlib.sha256(repr(caller).encode()).hexdigest()[:12]}"
+
+
 def _persist_preparation(
     self: MutationWorkflow, record: GraphMutationPlanRecord, key: str
 ) -> tuple[GraphMutationPlanRecord, bool]:
     # A plan holds the write's content whether or not it is ever applied,
     # so it is hidden with the source it came from.
-    if self.source_repository is not None:
-        record = replace(
-            record,
-            source_repository=normalize_repo_ref(
-                self.source_repository(record.pot_id) or ""
-            )
-            or None,
-        )
-    if self.source_id is not None:
-        record = replace(
-            record, source_id=checked_source_id(self.source_id(record.pot_id))
-        )
-    if (
-        self.note_author is not None
-        and record.source_id is None
-        and record.source_repository is None
-    ):
-        author = checked_author(self.note_author(record.pot_id))
-        record = replace(record, note_author=author.actor if author else None)
+    source_id, repository, author = _writer_of(self, record.pot_id)
+    record = replace(
+        record, source_id=source_id, source_repository=repository, note_author=author
+    )
     if not key:
         self.plan_store.save(record)
         return record, True

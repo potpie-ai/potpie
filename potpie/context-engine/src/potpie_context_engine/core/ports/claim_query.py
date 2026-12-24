@@ -104,6 +104,9 @@ class AllowedSources:
     #: ``repository_visibility.opened_only``.
     opened_ids: frozenset[tuple[int, str]] = frozenset()
     opened_repositories: frozenset[tuple[str, str]] = frozenset()
+    #: A claim query finds only what shows through an opened source, so the
+    #: reader's own claims do not fill its page.
+    only_opened: bool = False
 
     def allows_id(self, source_id: int, predicate: str | None = None) -> bool:
         return (

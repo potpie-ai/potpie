@@ -1439,6 +1439,196 @@ def test_a_write_ends_only_what_its_writer_can_see():
     assert current([1, 2]) == {"team:c"}
 
 
+def _link(name: str, description: str = "a uses b") -> dict:
+    return {
+        "op": "link_entities",
+        "subgraph": "infra_topology",
+        "subject": {"key": "service:a", "type": "Service"},
+        "predicate": "DEPENDS_ON",
+        "object": {"key": "service:b", "type": "Service", "name": name},
+        "truth": "source_observation",
+        "evidence": [{"source_ref": "repo:manifest"}],
+        "description": description,
+    }
+
+
+@pytest.mark.parametrize("notes", [True, False])
+def test_a_plan_a_caller_may_not_see_can_be_neither_used_nor_learned_of(notes):
+    host = _Host()
+
+    def as_(who: str) -> None:
+        if notes:
+            host.author = NoteAuthor(who)
+            host.viewer = who
+        else:
+            host.source, host.source_id = {
+                "bob": (REPO_B, 2),
+                "alice": (REPO_A, 1),
+            }[who]
+            host.allowed, host.allowed_ids = [host.source], [host.source_id]
+
+    def propose(name: str, **extra):
+        return host.runtime.propose({"operations": [_link(name)], **extra}, pot_id=POT)
+
+    as_("bob")
+    pending = propose("bobs draft")
+    applied = propose("bobs name", idempotency_key="k")
+    assert host.runtime.commit(applied.plan_id, pot_id=POT).ok
+
+    as_("alice")
+    for plan in (pending, applied):
+        answer = host.runtime.commit(plan.plan_id, pot_id=POT, verify=True)
+        missing = host.runtime.commit("mutation-plan:none", pot_id=POT, verify=True)
+        assert json.dumps(answer.to_dict(), default=str) == json.dumps(
+            missing.to_dict(), default=str
+        ).replace("mutation-plan:none", plan.plan_id)
+    # The same key, with the same content or other content, is a plan of her
+    # own, and a retry finds it.
+    for name in ("bobs name", "alices name"):
+        key = {"idempotency_key": "k"} if name == "bobs name" else {}
+        mine = propose(name, **key)
+        assert mine.ok and mine.plan_id != applied.plan_id
+        assert applied.plan_id not in json.dumps(mine.to_dict(), default=str)
+    retried = propose("bobs name", idempotency_key="k")
+    again = propose("bobs name", idempotency_key="k")
+    assert retried.plan_id == again.plan_id != applied.plan_id
+    other = propose("something else", idempotency_key="k")
+    assert not other.ok and applied.plan_id not in str(other.to_dict())
+    # A conflict does not name the plan that caused it.
+    as_("bob")
+    assert host.runtime.commit(propose("bobs next").plan_id, pot_id=POT).ok
+    named = [plan.plan_id for plan in host.runtime.plan_store.list(pot_id=POT)]
+    as_("alice")
+    conflict = host.runtime.commit(retried.plan_id, pot_id=POT)
+    assert conflict.status == "conflict"
+    assert not any(plan in conflict.detail for plan in named)
+
+
+class _RacedPlans(InMemoryGraphPlanStore):
+    """The next lookup of a key misses, as when its plan is saved just after."""
+
+    miss = False
+
+    def get_reservation(self, *, pot_id: str, idempotency_key: str):
+        if self.miss:
+            self.miss = False
+            return None
+        for plan in self.list(pot_id=pot_id):
+            if plan.original_payload.get("idempotency_key") == idempotency_key:
+                return plan
+        return None
+
+
+def test_a_key_taken_by_a_hidden_plan_during_a_proposal_is_not_told():
+    host = _Host(plan_store=_RacedPlans())
+
+    def propose(who: str, name: str):
+        host.author, host.viewer = NoteAuthor(who), who
+        return host.runtime.propose(
+            {"operations": [_link(name)], "idempotency_key": "k"}, pot_id=POT
+        )
+
+    bobs = propose("bob", "b")
+    for who, name in (("alice", "b"), ("carol", "other")):
+        host.stores[1].miss = True
+        mine = propose(who, name)
+        assert not host.stores[1].miss
+        assert mine.ok and bobs.plan_id not in str(mine.to_dict())
+
+
+def test_an_import_can_commit_its_own_plan_whatever_its_caller_may_read():
+    host = _Host()
+    host.allowed, host.allowed_ids = [REPO_A], [1]
+    host.write(REPO_B, "service:b", source_id=2)
+
+
+@pytest.mark.parametrize("notes", [True, False])
+def test_verification_tells_only_that_a_hidden_writer_changed_the_content(notes):
+    host = _Host()
+
+    def write(who: str, name: str) -> str:
+        if notes:
+            host.author, host.viewer = NoteAuthor(who), who
+        else:
+            host.source, host.source_id = {"b": (REPO_B, 2), "a": (REPO_A, 1)}[who]
+        plan = host.runtime.propose({"operations": [_link(name)]}, pot_id=POT)
+        assert plan.ok and host.runtime.commit(plan.plan_id, pot_id=POT).ok
+        return plan.plan_id
+
+    mine = write("a", "my name")
+    write("b", "their secret")
+    if notes:
+        host.author, host.viewer = NoteAuthor("a"), "a"
+    else:
+        host.source, host.source_id = REPO_A, 1
+        host.allowed, host.allowed_ids = [REPO_A], [1]
+
+    verified = host.runtime.verify_commit(mine, pot_id=POT)
+    committed = host.runtime.commit(mine, pot_id=POT, verify=True)
+    for result in (verified, committed.verification):
+        (entity,) = [
+            item
+            for item in result.content_readback["mismatches"]
+            if item.get("entity_key") == "service:b"
+        ]
+        assert entity["fields"]["properties.name"] == {
+            "expected": "my name",
+            "actual": "[redacted]",
+        }
+        shown = json.dumps(result.to_dict(), default=str)
+        assert "their secret" not in shown and REPO_B not in shown
+        # Counts over the whole pot are for a reader of the whole pot.
+        assert bool(result.quality_counts) is notes
+    # A reader of everything still sees what is stored.
+    host.viewer = host.allowed = host.allowed_ids = None
+    assert "their secret" in str(host.runtime.verify_commit(mine, pot_id=POT))
+
+
+async def test_commit_details_withhold_another_authors_previous_note(tmp_path):
+    host = _Host(LocalCommitMirror(tmp_path / "commits.sqlite"))
+    host.runtime.backend.journal.activate(pot_id=POT, rollback_enabled=True)
+    commits = host.runtime.commit_service
+    commits.previews = LocalRollbackPreviews(tmp_path / "previews.sqlite")
+    host.author = NoteAuthor("bob")
+    host.write(None, "service:b", name="bobs private name")
+    host.author = NoteAuthor("alice")
+    host.write(None, "service:b", name="alices name")
+    host.viewer = "alice"
+
+    page = await commits.commits_async(pot_id=POT)
+    head = page["headers"][0]["commit_id"]
+    details = await commits.commit_show_async(head, pot_id=POT)
+    preview = await commits.revert_preview_async(head, pot_id=POT, expected_head=head)
+
+    assert "alices name" in journal_json(details)
+    assert details["ok"] and preview["ok"]
+    assert "bobs private name" not in journal_json([page, details, preview["changes"]])
+
+
+def test_history_gives_the_pots_revisions_only_to_a_reader_of_the_whole_pot():
+    host = _Host()
+    host.write(REPO_A, "service:b", source_id=1)
+
+    def revisions() -> list:
+        page = host.runtime.history(pot_id=POT, include_claims=False)
+        return [
+            page.subgraph_versions,
+            *(
+                entry.payload[name]
+                for entry in page.entries
+                for name in (
+                    "expected_subgraph_versions",
+                    "current_subgraph_versions",
+                    "final_subgraph_versions",
+                )
+            ),
+        ]
+
+    assert len(revisions()) == 4 and all(revisions())
+    host.allowed, host.allowed_ids = [REPO_A], [1]
+    assert len(revisions()) == 4 and not any(revisions())
+
+
 def test_an_opened_source_shows_only_the_structure_of_the_claims_it_opened():
     host = _Host()
     host.write(REPO_A, "service:b", source_id=1)
@@ -1494,6 +1684,16 @@ def test_an_opened_source_shows_only_the_structure_of_the_claims_it_opened():
     assert edges["service:c"].properties["fact"] == "service:a depends on service:c"
     assert "service:c" not in {node.key for node in around.nodes}
 
+    # A path through it shows no more than that. Its ends must be the
+    # reader's own, or there is no path to show.
+    for key in ("service:a", "service:c"):
+        host.stores[0].store.entity_property_index[(POT, key)].update(
+            prov_sources=[1], prov_repositories=[REPO_A]
+        )
+    path = backend.inspection.path(pot_id=POT, from_key="service:a", to_key="service:c")
+    assert len(path.edges) == 1 and path.edges[0].properties["opened"] is True
+    assert "repo:manifest" not in repr(path)
+
     # A write never sees through an opening: the opened claim is not the
     # writer's to end.
     host.source, host.source_id = REPO_A, 1
@@ -1539,6 +1739,10 @@ def test_what_an_opened_claim_hides_cannot_be_found_out_by_asking():
         {"predicate_in": ("OWNED_BY",)},
     ):
         assert found(**asked) == [], asked
+        around = host.runtime.backend.inspection.slice(
+            pot_id=POT, filter_=ClaimQueryFilter(pot_id=POT, **asked)
+        )
+        assert around.edges == (), asked
     # A search meets its structure, never the words its source wrote.
     assert [r.object_key for r in found(fact_query="what does service c do")]
     assert found(fact_query="december outage") == []

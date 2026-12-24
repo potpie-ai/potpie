@@ -11,6 +11,7 @@ from typing import Any, Callable
 from .definition import GraphDefinition
 from .errors import CapabilityNotImplemented
 from .graph_plans import GraphIngestionVerificationResult, GraphMutationPlanRecord
+from .ports.claim_query import AllowedSources
 from .ports.graph.backend import GraphBackend
 from .mutation_state import (
     _claim_keys_from_record,
@@ -20,6 +21,7 @@ from .mutation_state import (
     _unsupported_from_exception,
 )
 from .mutation_verification_content import claim_content_readback
+from .repository_visibility import documents_hidden
 
 _LOG = logging.getLogger(__name__)
 
@@ -39,7 +41,9 @@ def inconclusive_verification(*, plan_id, pot_id, detail, unsupported=(), status
     )
 
 
-def verify_completed_execution(verify_receipt, backend, *, pot_id, record, definition):
+def verify_completed_execution(
+    verify_receipt, backend, *, pot_id, record, definition, allowed
+):
     """Contain only post-receipt checks; execution success remains authoritative."""
     try:
         return verify_receipt(
@@ -48,6 +52,7 @@ def verify_completed_execution(verify_receipt, backend, *, pot_id, record, defin
             record=record,
             before_quality=record.verification_quality_before,
             definition=definition,
+            allowed=allowed,
         )
     except CapabilityNotImplemented as exc:
         return inconclusive_verification(
@@ -88,6 +93,7 @@ def _verify_ingestion_commit(
     before_quality: Mapping[str, Any] | None,
     definition: GraphDefinition,
     quality_snapshot: Callable[..., Mapping[str, Any]],
+    allowed: AllowedSources | None,
 ) -> GraphIngestionVerificationResult:
     query_time = datetime.now(timezone.utc)
     before_versions = _subgraph_versions(backend, pot_id)
@@ -102,7 +108,11 @@ def _verify_ingestion_commit(
         )
     claim_keys = _claim_keys_from_record(record)
     content = claim_content_readback(
-        backend, pot_id=pot_id, record=record, query_time=query_time
+        backend,
+        pot_id=pot_id,
+        record=record,
+        query_time=query_time,
+        allowed=allowed,
     )
     if "protocols" in definition.extensions:
         from .protocol_validation import protocol_content_readback
@@ -192,9 +202,10 @@ def _verify_ingestion_commit(
         readback_count=content.get("readback_count", 0),
         content_readback=content,
         quality_status=str(after_quality["status"]),
-        quality_counts=after_counts,
-        quality_delta=deltas,
-        quality_regressions=regressions,
+        # Counts over the whole pot move with what any source writes.
+        quality_counts={} if documents_hidden(allowed) else after_counts,
+        quality_delta={} if documents_hidden(allowed) else deltas,
+        quality_regressions={} if documents_hidden(allowed) else regressions,
         checked_reports=tuple(after_quality["checked_reports"]),
         warnings=tuple(warnings),
         unsupported=unsupported,

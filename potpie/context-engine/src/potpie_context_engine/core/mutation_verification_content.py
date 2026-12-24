@@ -20,7 +20,8 @@ from .claim_codec import (
 )
 from .claim_lifecycle import REVIEW_FIELDS
 from .claim_preparation import assertion_row
-from .ports.claim_query import ClaimQueryFilter
+from .ports.claim_query import AllowedSources, ClaimQueryFilter
+from .repository_visibility import WITHHELD, disallowed_knew
 
 
 @dataclass
@@ -131,7 +132,15 @@ def _expected_claims(record):
     return expected, tuple(dict.fromkeys(unresolved))
 
 
-def claim_content_readback(backend, *, pot_id, record, query_time: datetime):
+def claim_content_readback(
+    backend, *, pot_id, record, query_time: datetime, allowed: AllowedSources | None
+):
+    """Compare the plan's content with what is stored now.
+
+    The comparison reads everything. Of an element that a source or author
+    ``allowed`` hides has known since, only that it differs is told, not what
+    is stored or when it holds.
+    """
     batch = record.lowered_batch
     if batch is None:
         return {
@@ -199,6 +208,12 @@ def claim_content_readback(backend, *, pot_id, record, query_time: datetime):
                     "state": "unknown",
                     "temporal_diagnostics": dict(row.temporal_diagnostics),
                 }
+            if disallowed_knew((row.properties,), allowed):
+                properties = differences.pop("properties", None)
+                differences = _withheld(differences)
+                if properties:
+                    differences["properties"] = _withheld(properties)
+                lifecycle = None
         if differences:
             outcome = "mismatched"
             mismatches.append(
@@ -216,7 +231,7 @@ def claim_content_readback(backend, *, pot_id, record, query_time: datetime):
                 "lifecycle": lifecycle,
             }
         )
-    entity_mismatches = _entity_readback(backend, pot_id, batch.entity_upserts)
+    entity_mismatches = _entity_readback(backend, pot_id, batch.entity_upserts, allowed)
     mismatches.extend(entity_mismatches)
     # Soft ontology repair can drop a requested edge before the batch is frozen,
     # so the expectations above never include it. A write missing an edge it
@@ -314,7 +329,7 @@ def _claim_differences(intended, row):
     return differences
 
 
-def _entity_readback(backend, pot_id, entities):
+def _entity_readback(backend, pot_id, entities, allowed):
     mismatches = []
     if not entities:
         return mismatches
@@ -341,9 +356,18 @@ def _entity_readback(backend, pot_id, entities):
                 "expected": sorted(wanted_labels),
                 "actual": labels.get(key, ()),
             }
+        if disallowed_knew((actual,), allowed):
+            differences = _withheld(differences)
         if differences:
             mismatches.append({"entity_key": key, "fields": differences})
     return mismatches
+
+
+def _withheld(differences):
+    return {
+        name: {**difference, "actual": WITHHELD.value}
+        for name, difference in differences.items()
+    }
 
 
 def _property_differences(expected, actual):
