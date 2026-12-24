@@ -44,7 +44,7 @@ What people, programs and stores can rely on. `README.md` lists the decisions be
 - Transport: local private Unix domain socket (`<home>/daemon.sock`, `0600`) or loopback TCP on Windows; HTTPS for managed hosts.
 - Auth: `Authorization: Bearer <token>` (256-bit per-boot local secret in `<home>/daemon.credential`).
 - Payload limit: `DEFAULT_MAX_REQUEST_BYTES = 64 MiB`; oversized payloads return `request_too_large`.
-- Handshake: `daemon.handshake` exchanges `protocol_min..=protocol_max`, `instance_id`, `lifecycle_state`, `operation_catalog_fingerprint`, and `compatibility_ticket` (control-scoped when fingerprints differ, allowing `daemon.status` and `daemon.shutdown`).
+- Handshake: `daemon.handshake` exchanges `protocol_min..=protocol_max`, `instance_id`, `lifecycle_state`, `capabilities`, `operation_catalog_fingerprint` and `compatibility_ticket` (PRO-11 and PRO-13 in `protocol.md`).
 - Evolution rules (matching `potpie/runtime/codec.py` and `tests/contracts/operation_schema_baseline.json`):
   - Requests omit default-valued fields recursively.
   - Servers reject unknown request fields with `request_fields_unsupported` naming each dotted path and reject unknown operations with `operation_unknown`.

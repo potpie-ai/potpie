@@ -22,7 +22,7 @@ use potpie_protocol::{
     decode_request, encode_failure, encode_success, http_status, is_confirmed, request_identity,
     BoundaryError, Call, Control, DaemonBuild, DaemonStatusResult, ErrorCategory, HandshakePayload,
     HandshakeResult, Operation, OperationRequest, OperationResult, OperationSet, Payload,
-    RequestBody, ResponseValue, RetryPosture, Selector, Served, ShutdownResult, TicketScope,
+    RequestBody, ResponseValue, RetryPosture, Selector, Served, ShutdownResult,
     CATALOG_FINGERPRINT, DEFAULT_MAX_REQUEST_BYTES, PROTOCOL_RANGE, PROTOCOL_VERSION,
 };
 
@@ -102,35 +102,26 @@ impl EndpointResponse {
     }
 }
 
-const fn scope_name(scope: TicketScope) -> &'static str {
-    match scope {
-        TicketScope::Full => "full",
-        TicketScope::Control => "control",
-    }
-}
-
+/// How a host decides that a caller has met it (PRO-11).
 #[derive(Debug, Clone)]
 pub enum CompatibilityPolicy {
-    /// Local daemon lock-step policy: HMAC-signed per-boot tickets (`full` or `control`).
+    /// A local daemon signs each ticket with a key that only this boot has.
     PerBoot {
         instance_id: String,
-        catalog_fingerprint: String,
         secret: [u8; 32],
     },
-    /// Managed/stateless host policy: no per-boot tickets; `daemon.shutdown` refused (403).
+    /// Any replica of a managed host answers any request, so it needs no
+    /// ticket. No caller can stop such a host.
     Stateless,
 }
 
 impl CompatibilityPolicy {
     pub fn per_boot(instance_id: impl Into<String>) -> Self {
-        let u1 = uuid::Uuid::new_v4();
-        let u2 = uuid::Uuid::new_v4();
         let mut secret = [0u8; 32];
-        secret[..16].copy_from_slice(u1.as_bytes());
-        secret[16..].copy_from_slice(u2.as_bytes());
+        secret[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        secret[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
         Self::PerBoot {
             instance_id: instance_id.into(),
-            catalog_fingerprint: CATALOG_FINGERPRINT.to_owned(),
             secret,
         }
     }
@@ -139,60 +130,37 @@ impl CompatibilityPolicy {
         matches!(self, Self::PerBoot { .. })
     }
 
-    pub fn issue_ticket(&self, payload: &HandshakePayload) -> String {
+    /// The ticket that a handshake answers with. Released clients keep the
+    /// `full.<nonce>.<signature>` form without reading it.
+    pub fn issue_ticket(&self) -> String {
         match self {
-            Self::Stateless => STATELESS_TICKET.to_string(),
+            Self::Stateless => STATELESS_TICKET.to_owned(),
             Self::PerBoot {
                 instance_id,
-                catalog_fingerprint,
                 secret,
             } => {
-                let scope = TicketScope::for_catalogs(
-                    &payload.client_operation_catalog_fingerprint,
-                    catalog_fingerprint,
-                );
                 let nonce = uuid::Uuid::new_v4().simple().to_string();
-                let msg = format!(
-                    "{instance_id}:{PROTOCOL_VERSION}:{catalog_fingerprint}:{}:{nonce}",
-                    scope_name(scope)
-                );
-                let sig = hmac_sha256_hex(secret, msg.as_bytes());
-                format!("{}.{nonce}.{sig}", scope_name(scope))
+                format!("full.{nonce}.{}", sign(secret, instance_id, &nonce))
             }
         }
     }
 
-    fn verify_ticket(&self, ticket: Option<&str>) -> Option<TicketScope> {
+    fn is_from_this_boot(&self, ticket: Option<&str>) -> bool {
         match self {
-            Self::Stateless => Some(TicketScope::Full),
+            Self::Stateless => true,
             Self::PerBoot {
                 instance_id,
-                catalog_fingerprint,
                 secret,
-            } => {
-                let ticket = ticket?;
-                let mut parts = ticket.splitn(3, '.');
-                let scope_str = parts.next()?;
-                let nonce = parts.next()?;
-                let sig = parts.next()?;
-                let scope = [TicketScope::Full, TicketScope::Control]
-                    .into_iter()
-                    .find(|scope| scope_name(*scope) == scope_str)?;
-                let msg = format!(
-                    "{instance_id}:{PROTOCOL_VERSION}:{catalog_fingerprint}:{}:{nonce}",
-                    scope_name(scope)
-                );
-                let expected = hmac_sha256_hex(secret, msg.as_bytes());
-                if constant_time_eq(sig.as_bytes(), expected.as_bytes()) {
-                    Some(scope)
-                } else {
-                    None
-                }
-            }
+            } => ticket
+                .and_then(|ticket| ticket.strip_prefix("full.")?.split_once('.'))
+                .is_some_and(|(nonce, signature)| {
+                    let expected = sign(secret, instance_id, nonce);
+                    constant_time_eq(signature.as_bytes(), expected.as_bytes())
+                }),
         }
     }
 
-    /// Refuses a request whose ticket does not allow it, with an HTTP status.
+    /// Refuses a request that this host must not run, with an HTTP status.
     /// `control` is `None` for an engine operation.
     fn check(
         &self,
@@ -200,44 +168,33 @@ impl CompatibilityPolicy {
         operation: &str,
         ticket: Option<&str>,
     ) -> Result<(), (u16, BoundaryError)> {
-        if matches!(self, Self::Stateless) {
-            if control == Some(Control::Shutdown) {
-                let error = BoundaryError::new(
-                    ErrorCategory::Authorization,
-                    HOST_CONTROL_REFUSED,
-                    "this host is not stopped through the protocol",
-                );
-                return Err((403, error.detail("operation", operation)));
-            }
-            return Ok(());
-        }
-        let Some(scope) = self.verify_ticket(ticket) else {
-            let error = BoundaryError::protocol(
-                "compatibility_ticket_invalid",
-                "a ticket from a compatible handshake is required before this operation",
+        if control == Some(Control::Shutdown) && !self.serves_shutdown() {
+            let error = BoundaryError::new(
+                ErrorCategory::Authorization,
+                HOST_CONTROL_REFUSED,
+                "this host is not stopped through the protocol",
             );
-            return Err((
-                409,
-                error
-                    .next_action("perform an authenticated handshake")
-                    .retry(RetryPosture::Safe),
-            ));
-        };
-        if scope.allows(control) {
+            return Err((403, error.detail("operation", operation)));
+        }
+        if self.is_from_this_boot(ticket) {
             return Ok(());
         }
         let error = BoundaryError::protocol(
-            "operation_catalog_mismatch",
-            "this daemon serves a different operation catalog; its ticket allows only daemon \
-             status and shutdown",
+            "compatibility_ticket_invalid",
+            "a ticket from a compatible handshake is required before this operation",
         );
         Err((
             409,
             error
-                .detail("operation", operation)
-                .next_action("restart the daemon with 'potpie daemon restart'"),
+                .next_action("perform an authenticated handshake")
+                .retry(RetryPosture::Safe),
         ))
     }
+}
+
+fn sign(secret: &[u8; 32], instance_id: &str, nonce: &str) -> String {
+    let message = format!("{instance_id}:{PROTOCOL_VERSION}:{nonce}");
+    hmac_sha256_hex(secret, message.as_bytes())
 }
 
 /// Latch + notify pair for shutdown signals so notifications sent before a
@@ -481,7 +438,7 @@ impl OperationEndpoint {
             lifecycle_state: self.engine.coordinator().lifecycle_state(),
             capabilities: self.capabilities(),
             operation_catalog_fingerprint: CATALOG_FINGERPRINT.to_owned(),
-            compatibility_ticket: self.compatibility.issue_ticket(payload),
+            compatibility_ticket: self.compatibility.issue_ticket(),
         })
     }
 
@@ -669,11 +626,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn control_ticket_allows_status_but_blocks_engine_ops() {
+    async fn a_client_with_another_catalog_is_checked_by_name_and_field() {
         let (_dir, ep, token) = test_endpoint();
         let headers = auth_headers(&token);
 
-        // Handshake with mismatched catalog fingerprint -> control-scoped ticket.
+        // Another catalog is no reason to refuse a client (PRO-13).
         let hs_body = serde_json::to_vec(&serde_json::json!({
             "protocol_version": PROTOCOL_VERSION,
             "request_id": "hs-1",
@@ -691,9 +648,8 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        assert!(ticket.starts_with("control."));
 
-        // daemon.status succeeds with control ticket.
+        // The controls work.
         let status_body = serde_json::to_vec(&serde_json::json!({
             "protocol_version": PROTOCOL_VERSION,
             "request_id": "st-1",
@@ -705,22 +661,40 @@ mod tests {
         let st = ep.handle(&status_body, &headers).await;
         assert_eq!(st.status, 200);
 
-        // Engine operation is rejected with 409 operation_catalog_mismatch.
-        let cat_body = serde_json::to_vec(&serde_json::json!({
-            "protocol_version": PROTOCOL_VERSION,
-            "request_id": "cat-1",
-            "operation": "catalog",
-            "selector": { "kind": "active", "value": null },
-            "payload": {},
-            "compatibility_ticket": ticket
-        }))
-        .unwrap();
-        let cat = ep.handle(&cat_body, &headers).await;
-        assert_eq!(cat.status, 409);
-        assert_eq!(
-            cat.json_value().unwrap()["outcome"]["error"]["code"],
-            "operation_catalog_mismatch"
-        );
+        let call = |operation: &str, payload: serde_json::Value, ticket: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "request_id": "op-1",
+                "operation": operation,
+                "selector": { "kind": "active", "value": null },
+                "payload": payload,
+                "compatibility_ticket": ticket
+            }))
+            .unwrap()
+        };
+        let served = call("catalog", serde_json::json!({}), &ticket);
+        assert_eq!(ep.handle(&served, &headers).await.status, 200);
+
+        // What this host does not know is refused by its name, before a write.
+        let newer = serde_json::json!({ "record_type": "fix", "summary": "x", "newer": 1 });
+        let newer = ep.handle(&call("record", newer, &ticket), &headers).await;
+        let error = &newer.json_value().unwrap()["outcome"]["error"];
+        assert_eq!(error["code"], "request_fields_unsupported");
+        assert_eq!(error["details"]["fields"], serde_json::json!(["newer"]));
+        let unknown = call("newer_operation", serde_json::json!({}), &ticket);
+        let unknown = ep.handle(&unknown, &headers).await.json_value().unwrap();
+        assert_eq!(unknown["outcome"]["error"]["code"], "operation_unknown");
+
+        // The next boot has another key.
+        let restarted = OperationEndpoint {
+            compatibility: CompatibilityPolicy::per_boot("inst-test-1"),
+            ..ep
+        };
+        let stale = restarted.handle(&served, &headers).await;
+        assert_eq!(stale.status, 409);
+        let stale = stale.json_value().unwrap();
+        let code = &stale["outcome"]["error"]["code"];
+        assert_eq!(code, "compatibility_ticket_invalid");
     }
 
     #[tokio::test]

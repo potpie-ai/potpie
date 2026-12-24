@@ -1,6 +1,6 @@
-//! Decisions that every host must take the same way (PRO-8 to PRO-11).
+//! Decisions that every host must take the same way (PRO-8 to PRO-10).
 
-use crate::catalog::{Control, Operation};
+use crate::catalog::Operation;
 use crate::envelope::{DestructiveIntent, Selector};
 use crate::error::ErrorCategory;
 
@@ -69,34 +69,6 @@ impl ProtocolRange {
 
     pub const fn overlaps(self, other: Self) -> bool {
         self.min <= other.max && other.min <= self.max
-    }
-}
-
-/// What a compatibility ticket allows (PRO-11).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(kani, derive(kani::Arbitrary))]
-pub enum TicketScope {
-    /// Every operation the host serves.
-    Full,
-    /// Only reading the status of the daemon and stopping it.
-    Control,
-}
-
-impl TicketScope {
-    pub fn for_catalogs(client: &str, host: &str) -> Self {
-        if client == host {
-            Self::Full
-        } else {
-            Self::Control
-        }
-    }
-
-    /// Whether the ticket allows a call. `None` is any call but a control.
-    pub const fn allows(self, control: Option<Control>) -> bool {
-        match self {
-            Self::Full => true,
-            Self::Control => matches!(control, Some(Control::Status | Control::Shutdown)),
-        }
     }
 }
 
@@ -182,15 +154,5 @@ mod proofs {
         }
         assert!(client.overlaps(host) == host.overlaps(client));
         kani::cover!(client.overlaps(host));
-    }
-
-    #[kani::proof]
-    fn a_control_ticket_never_runs_an_operation() {
-        assert!(!TicketScope::Control.allows(None));
-        let control: Control = kani::any();
-        assert!(
-            TicketScope::Control.allows(Some(control)) == !matches!(control, Control::Handshake)
-        );
-        assert!(TicketScope::Full.allows(None) && TicketScope::Full.allows(Some(control)));
     }
 }

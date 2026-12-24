@@ -35,10 +35,12 @@ An extension is named `ext.<vendor>.<operation>`, in lower case. The crate defin
 - **PRO-8 (Status by category).** `authentication` is 401, `authorization` 403, `protocol` 400, `protocol_transport` 503 and `daemon_internal` 500. **Every other category is HTTP 200 with `ok: false`.** A managed host's gateway may treat any other status as an outage, so a missing pot must be 200 with `pot_not_found`. The endpoint alone may answer 409 for a compatibility refusal and 413 for an oversized body.
 - **PRO-9 (Confirmation).** A destructive operation runs only with an intent that is confirmed and names the same operation, selector and request ID.
 - **PRO-10 (Range).** Two peers are compatible when their protocol ranges overlap. An empty or reversed range is malformed.
-- **PRO-11 (Ticket scope).** A control ticket allows only `daemon.status` and `daemon.shutdown`. Checkpoint 7 replaces exact catalog equality with capability negotiation. Until then an unequal fingerprint gets a control ticket.
+- **PRO-11 (Ticket).** A local daemon runs an operation, `daemon.status` or `daemon.shutdown` only with a ticket from a handshake with the same boot. Its signing key lives in memory, so a restart ends every ticket. A bad ticket is `compatibility_ticket_invalid` with HTTP 409, and nothing ran. A managed host needs no ticket, and refuses `daemon.shutdown`.
 - **PRO-12 (Pot status).** `host.pot_status` answers with the selected pot in `active_pot`. If the caller cannot see the pot, the answer is the same as for a pot that does not exist.
+- **PRO-13 (Mixed catalogs).** Peers with overlapping ranges work together although their catalogs differ. The catalog fingerprint is information for released clients and decides nothing. A host refuses an operation (PRO-7) or a field (PRO-3) that it does not know, by name and before it runs anything. A client does not send an operation that the handshake does not list in `capabilities`. In each of these cases it reports `not_implemented` with exit code 2 and names what the host lacks.
+- **PRO-14 (Lost reply).** A client sends a request once. After a lost reply, a request that may have changed something is **unknown**, and the client never sends it again by itself. Only `compatibility_ticket_invalid` and a connection that never opened prove that nothing ran, so only then may a client handshake and send again.
 
-PRO-8 to PRO-11 are pure functions, and Kani proves them on the real code.
+PRO-8 to PRO-10 are pure functions, and Kani proves them on the real code. `HostTicket.tla` checks PRO-11, PRO-13 and PRO-14 while the daemon restarts as another version.
 
 ## Pot selection
 

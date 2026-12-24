@@ -29,7 +29,7 @@ pub use envelope::{
     ResponseValue, Selector, ShutdownResult,
 };
 pub use error::{BoundaryError, ErrorCategory, RetryPosture};
-pub use policy::{http_status, is_confirmed, ProtocolRange, TicketScope};
+pub use policy::{http_status, is_confirmed, ProtocolRange};
 pub use timestamp::Timestamp;
 pub use wire::{JsonMap, NonBlank};
 

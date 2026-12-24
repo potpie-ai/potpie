@@ -131,4 +131,14 @@ expect_violation LedgerFollow LedgerFollowKey.cfg LandsOnce
 expect_violation LedgerFollow LedgerFollowReceipt.cfg ReceiptIsTrue
 
 echo
+echo "== Rust-port HostTicket contract (mixed versions, restarts, lost replies) =="
+run_tlc HostTicket HostTicket.cfg
+
+echo
+echo "== Rust-port HostTicket without each of its three guards (must fail) =="
+expect_violation HostTicket HostTicketBoot.cfg RunsWhereItWasMet
+expect_violation HostTicket HostTicketStrict.cfg RunsAsAsked
+expect_violation HostTicket HostTicketResend.cfg RunsAtMostOnce
+
+echo
 echo "All Rust-port TLA+ specifications passed."
