@@ -2310,7 +2310,7 @@ dependencies = [
 
 [[package]]
 name = "potpie-cli"
-version = "3.0.0"
+version = "2.2.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -2343,7 +2343,7 @@ dependencies = [
 
 [[package]]
 name = "potpie-core"
-version = "3.0.0"
+version = "2.2.0"
 dependencies = [
  "proptest",
  "serde",
@@ -2355,7 +2355,7 @@ dependencies = [
 
 [[package]]
 name = "potpie-daemon"
-version = "3.0.0"
+version = "2.2.0"
 dependencies = [
  "axum",
  "clap",
@@ -2378,7 +2378,7 @@ dependencies = [
 
 [[package]]
 name = "potpie-embed-onnx"
-version = "3.0.0"
+version = "2.2.0"
 dependencies = [
  "ort",
  "potpie-store-api",
@@ -2390,7 +2390,7 @@ dependencies = [
 
 [[package]]
 name = "potpie-engine"
-version = "3.0.0"
+version = "2.2.0"
 dependencies = [
  "indexmap",
  "potpie-core",
@@ -2407,7 +2407,7 @@ dependencies = [
 
 [[package]]
 name = "potpie-protocol"
-version = "3.0.0"
+version = "2.2.0"
 dependencies = [
  "memchr",
  "serde",
@@ -2417,7 +2417,7 @@ dependencies = [
 
 [[package]]
 name = "potpie-runtime"
-version = "3.0.0"
+version = "2.2.0"
 dependencies = [
  "axum",
  "fs4",
@@ -2442,7 +2442,7 @@ dependencies = [
 
 [[package]]
 name = "potpie-store-api"
-version = "3.0.0"
+version = "2.2.0"
 dependencies = [
  "potpie-core",
  "serde",
@@ -2452,7 +2452,7 @@ dependencies = [
 
 [[package]]
 name = "potpie-store-lmdb"
-version = "3.0.0"
+version = "2.2.0"
 dependencies = [
  "heed",
  "memmap2",
@@ -2470,7 +2470,7 @@ dependencies = [
 
 [[package]]
 name = "potpie-store-memory"
-version = "3.0.0"
+version = "2.2.0"
 dependencies = [
  "potpie-core",
  "potpie-store-api",

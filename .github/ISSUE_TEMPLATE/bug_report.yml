@@ -45,7 +45,7 @@ body:
       options:
         - Install script
         - Archive from the releases page
-        - Python release (2.x) from PyPI
+        - Python release (2.1 or earlier) from PyPI
         - Source checkout
         - Other
     validations:

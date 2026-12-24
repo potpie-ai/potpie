@@ -30,7 +30,7 @@ On Windows, run this command in PowerShell:
 irm https://github.com/potpie-ai/potpie/releases/latest/download/install.ps1 | iex
 ```
 
-Potpie is two native programs, and needs no Python. To move from Potpie 2.x, which is a Python package, follow [Move from a Python release](https://github.com/potpie-ai/potpie/blob/main/docs/installation.md#move-from-a-python-release).
+Potpie is two native programs, and needs no Python. To move from Potpie 2.1 or earlier, which is a Python package, follow [Move from a Python release](https://github.com/potpie-ai/potpie/blob/main/docs/installation.md#move-from-a-python-release).
 
 In the repository that you want your coding agent to work on, run setup, and name the agent: `claude`, `codex`, `cursor`, or `opencode`:
 

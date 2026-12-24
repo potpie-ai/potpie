@@ -7,7 +7,7 @@ sidebar:
 
 ## What is collected
 
-Nothing. The `potpie` and `potpie-daemon` programs send no crash reports, usage metrics, or analytics. Potpie 2.x, the Python release, sends them unless you turn them off.
+Nothing. The `potpie` and `potpie-daemon` programs send no crash reports, usage metrics, or analytics. Potpie 2.1 and earlier, the Python releases, send them unless you turn them off.
 
 Potpie uses the network only for these tasks:
 
@@ -18,7 +18,7 @@ Potpie uses the network only for these tasks:
 
 ## Your saved choice
 
-The setting that Potpie 2.x uses still exists, so one choice applies to both releases on your machine:
+The setting that Potpie 2.1 and earlier use still exists, so one choice applies to both releases on your machine:
 
 ```bash
 potpie telemetry status

@@ -3,7 +3,7 @@
 #
 #   curl -fsSL https://github.com/potpie-ai/potpie/releases/latest/download/install.sh | sh
 #
-# POTPIE_VERSION      a release such as 3.0.0. Default: the newest one.
+# POTPIE_VERSION      a release such as 2.2.0. Default: the newest one.
 # POTPIE_INSTALL_DIR  Default: ~/.local/share/potpie. Each release has a folder.
 # POTPIE_ARCHIVE      an archive on this machine, instead of a download.
 #

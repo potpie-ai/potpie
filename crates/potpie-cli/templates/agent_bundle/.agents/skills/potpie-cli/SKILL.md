@@ -14,8 +14,8 @@ ordinary project-memory context, prefer the relevant use-case skill first.
 Potpie is two native programs in one folder, `potpie` and `potpie-daemon`.
 Install or upgrade them with the script from <https://docs.potpie.ai>; no
 Python package provides them. `which -a potpie` and `potpie --version` give the
-install facts. A `potpie` of version 2 is the old Python release. If it comes
-first on `PATH`, report that and leave its removal to the user. When a command
+install facts. A `potpie` of version 2.1 or older is a Python release. If it
+comes first on `PATH`, report that and leave its removal to the user. When a command
 fails with `home_needs_upgrade`, `potpie setup` upgrades the data of the old
 release; ask the user before you run it.
 

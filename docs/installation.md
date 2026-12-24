@@ -27,7 +27,7 @@ On Windows, run this command in PowerShell:
 irm https://github.com/potpie-ai/potpie/releases/latest/download/install.ps1 | iex
 ```
 
-The script downloads the release for your system, compares it with the SHA-256 that the release publishes, and installs two programs: `potpie` and `potpie-daemon`. You run `potpie`, which starts `potpie-daemon` when it needs it. To install one release, set `POTPIE_VERSION`, such as `POTPIE_VERSION=3.0.0`, for the shell that runs the script.
+The script downloads the release for your system, compares it with the SHA-256 that the release publishes, and installs two programs: `potpie` and `potpie-daemon`. You run `potpie`, which starts `potpie-daemon` when it needs it. To install one release, set `POTPIE_VERSION`, such as `POTPIE_VERSION=2.2.0`, for the shell that runs the script.
 
 Check the install:
 
@@ -37,7 +37,7 @@ potpie --version
 
 If your shell cannot find `potpie`, put the folder that the script printed on your `PATH`, and open a new terminal.
 
-To move from Potpie 2.x, follow [Move from a Python release](#move-from-a-python-release).
+To move from Potpie 2.1 or earlier, follow [Move from a Python release](#move-from-a-python-release).
 
 ### Install without the script
 
@@ -82,7 +82,7 @@ Replace `<agent>` with `claude`, `codex`, `cursor`, or `opencode`. This command 
 
 ## Move from a Python release
 
-Potpie 2.x is a Python package, and it stores its data in another format. `potpie setup` converts that data once. Until then, every other command of the new release refuses with `home_needs_upgrade` and changes nothing.
+Potpie 2.1 and earlier are Python packages, and they store their data in another format. `uv tool upgrade` and `pip` do not install 2.2 or later. `potpie setup` converts that data once. Until then, every other command of the new release refuses with `home_needs_upgrade` and changes nothing.
 
 1. Keep the Python release installed. If its graph is in FalkorDB or Ladybug, which are the defaults, only that release can read it.
 

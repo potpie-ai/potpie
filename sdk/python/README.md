@@ -86,4 +86,4 @@ items = outcome.value["items"]
 - A request object becomes keyword arguments with the same names.
 - There is nothing to close.
 
-The published versions of `potpie-context-engine` stay on PyPI. Its data is not shared with the daemon. To move a home of Potpie 2.x, run `potpie setup`.
+The published versions of `potpie-context-engine` stay on PyPI. Its data is not shared with the daemon. To move a home of Potpie 2.1 or earlier, run `potpie setup`.

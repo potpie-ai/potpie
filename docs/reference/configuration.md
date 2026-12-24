@@ -85,7 +85,7 @@ that starts the daemon, then restart the daemon.
 
 Potpie stores each pot in its own [LMDB](https://www.symas.com/lmdb) database under `stores/graphs` in the Potpie home directory. The vectors for semantic search are in files beside it. Commands and coding agents read and write them through the daemon. To check the store, run `potpie backend status`.
 
-Potpie 2.x stored graphs in FalkorDB, Ladybug, or a JSON file. To convert them, see [Move from a Python release](/products/potpie/installation/#move-from-a-python-release).
+Potpie 2.1 and earlier stored graphs in FalkorDB, Ladybug, or a JSON file. To convert them, see [Move from a Python release](/products/potpie/installation/#move-from-a-python-release).
 
 ## Document search index
 

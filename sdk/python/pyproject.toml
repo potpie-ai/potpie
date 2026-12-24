@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "potpie-sdk"
-version = "3.0.0"
+version = "2.2.0"
 description = "Python client for the Potpie context graph"
 readme = "README.md"
 requires-python = ">=3.10"
