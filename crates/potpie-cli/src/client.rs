@@ -1,4 +1,6 @@
-//! Async UDS/TCP client for `POST /v1/operations` + daemon auto-start.
+//! One client for each host: the daemon of this machine, over its socket, or a
+//! managed host over HTTPS. PRO-13 and PRO-14 in `protocol.md` say what it does
+//! with another version and with a lost reply.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -9,20 +11,27 @@ use hyper::body::Bytes;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use potpie_protocol::{
-    decode_payload, decode_response, BoundaryError, Call, DaemonStatusResult, DestructiveIntent,
-    ErrorCategory, HandshakePayload, Operation, OperationRequest, OperationResult, Payload,
-    Request as WireRequest, RequestBody, ResponseValue, Selector, ShutdownResult,
+    decode_response, BoundaryError, Call, DaemonStatusResult, DestructiveIntent, ErrorCategory,
+    HandshakePayload, LifecycleState, Operation, OperationRequest, OperationResult, Payload,
+    Request as WireRequest, RequestBody, ResponseValue, Safety, Selector, ShutdownResult,
     CATALOG_FINGERPRINT,
 };
 use potpie_runtime::config::{read_daemon_connection, DaemonDiscovery, LocalStateError};
+use serde_json::{json, Value};
+
+use crate::hosts::ManagedHost;
+
+const MANAGED_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub struct ClientError {
     pub code: String,
     pub message: String,
-    pub detail: Option<serde_json::Value>,
+    pub detail: Option<Value>,
     pub next_action: Option<String>,
     pub exit_code: i32,
+    /// Whether a change may have happened although the call failed (PRO-14).
+    pub outcome_unknown: bool,
 }
 
 impl ClientError {
@@ -32,7 +41,8 @@ impl ClientError {
             message: message.into(),
             detail: None,
             next_action: None,
-            exit_code: 1,
+            exit_code: crate::EXIT_VALIDATION,
+            outcome_unknown: false,
         }
     }
 
@@ -42,210 +52,265 @@ impl ClientError {
         next_action: Option<String>,
     ) -> Self {
         Self {
-            code: code.into(),
-            message: message.into(),
-            detail: None,
             next_action,
-            exit_code: 2,
+            exit_code: crate::EXIT_UNAVAILABLE,
+            ..Self::validation(code, message)
         }
     }
 
     pub fn auth(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
-            code: code.into(),
-            message: message.into(),
-            detail: None,
-            next_action: Some("run 'potpie daemon restart'".to_string()),
-            exit_code: 4,
+            next_action: Some("run 'potpie daemon restart'".to_owned()),
+            exit_code: crate::EXIT_AUTH,
+            ..Self::validation(code, message)
         }
     }
 
-    pub fn from_protocol(err: BoundaryError) -> Self {
-        let exit_code = match err.category {
-            ErrorCategory::Authentication | ErrorCategory::Authorization => 4,
-            ErrorCategory::EngineLifecycle
-            | ErrorCategory::ProtocolTransport
-            | ErrorCategory::DaemonInternal => 2,
-            _ => 1,
+    #[must_use]
+    pub fn next(mut self, action: impl Into<String>) -> Self {
+        self.next_action = Some(action.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_detail(mut self, detail: Value) -> Self {
+        self.detail = Some(detail);
+        self
+    }
+
+    /// What `--json` prints for an error (CLI-2).
+    pub fn to_json(&self) -> Value {
+        json!({
+            "code": self.code,
+            "message": self.message,
+            "detail": self.detail,
+            "recommended_next_action": self.next_action,
+        })
+    }
+
+    /// What a person reads.
+    pub fn lines(&self) -> Vec<String> {
+        let next = self.next_action.iter().map(|next| format!("next: {next}"));
+        std::iter::once(format!("error [{}]: {}", self.code, self.message))
+            .chain(next)
+            .collect()
+    }
+
+    pub fn from_protocol(mut error: BoundaryError) -> Self {
+        let exit_code = match error.category {
+            // An archived pot is a wrong target and not a missing permission.
+            _ if error.code == "pot_archived" => crate::EXIT_VALIDATION,
+            ErrorCategory::Authentication | ErrorCategory::Authorization => crate::EXIT_AUTH,
+            ErrorCategory::Selection | ErrorCategory::Domain => crate::EXIT_VALIDATION,
+            _ => crate::EXIT_UNAVAILABLE,
         };
-        let detail = if err.details.is_empty() {
-            None
-        } else {
-            Some(serde_json::Value::Object(err.details))
-        };
+        let detail = error.details.remove("detail").or_else(|| {
+            let details = std::mem::take(&mut error.details);
+            (!details.is_empty()).then_some(Value::Object(details))
+        });
         Self {
-            code: err.code,
-            message: err.message,
             detail,
-            next_action: err.recommended_next_action,
+            next_action: error.recommended_next_action,
             exit_code,
+            ..Self::validation(error.code, error.message)
         }
     }
 }
 
-pub struct DaemonClient {
+impl From<BoundaryError> for ClientError {
+    fn from(error: BoundaryError) -> Self {
+        Self::from_protocol(error)
+    }
+}
+
+impl From<LocalStateError> for ClientError {
+    fn from(error: LocalStateError) -> Self {
+        Self::from_protocol(error.into())
+    }
+}
+
+/// The answer of a host that does not have what a request needs (PRO-13).
+fn outdated(host: &str, operation: &str, fields: Option<&Value>) -> ClientError {
+    let named = fields
+        .and_then(Value::as_array)
+        .filter(|all| !all.is_empty());
+    let missing = match named {
+        Some(fields) => {
+            let names: Vec<_> = fields.iter().filter_map(Value::as_str).collect();
+            format!("'{}' for this call", names.join("', '"))
+        }
+        None => format!("the operation '{operation}'"),
+    };
+    let message = format!("{host} runs an older Potpie that does not support {missing}");
+    ClientError::unavailable(
+        "not_implemented",
+        format!("Capability not implemented: {operation} — {message}"),
+        Some(
+            "update that host to this client's Potpie version; until then, everything it already \
+             supports keeps working (for the local daemon, run 'potpie daemon restart')"
+                .to_owned(),
+        ),
+    )
+    .with_detail(message.into())
+}
+
+/// A request that a host may have received, without an answer to read.
+fn lost(request: &WireRequest, code: &str, message: String) -> ClientError {
+    let changes = match &request.body {
+        RequestBody::Operation(operation) => match &operation.call {
+            Call::Catalog(payload) => payload.operation().spec().safety != Safety::ContextRead,
+            Call::Extension { .. } => true,
+        },
+        RequestBody::Shutdown { .. } => true,
+        RequestBody::Handshake(_) | RequestBody::Status { .. } => false,
+    };
+    let next = match changes {
+        true => "the change may or may not have happened; look before you run the command again",
+        false => "run the command again",
+    };
+    ClientError {
+        outcome_unknown: changes,
+        ..ClientError::unavailable(code, message, Some(next.to_owned()))
+    }
+    .with_detail(json!({ "dispatched": true, "outcome_unknown": changes }))
+}
+
+/// The daemon of a home, after a handshake.
+pub struct Daemon {
     discovery: DaemonDiscovery,
     token: String,
     ticket: String,
+    capabilities: Vec<String>,
 }
 
-impl DaemonClient {
-    /// Connect to a running daemon in `home`, optionally auto-starting `potpie-daemon`
-    /// when `auto_start` is true and no daemon is reachable.
+impl Daemon {
+    /// Connects to the daemon in `home`. With `auto_start` it starts one if
+    /// none answers.
     pub async fn connect(home: &Path, auto_start: bool) -> Result<Self, ClientError> {
-        if let Ok(client) = Self::try_connect_once(home).await {
-            return Ok(client);
+        let refused = match Self::try_connect(home).await {
+            Ok(daemon) => return Ok(daemon),
+            Err(error) => error,
+        };
+        // Another daemon cannot help a file that nobody can read.
+        if !auto_start || refused.code == "local_state_unreadable" {
+            return Err(refused);
         }
-        if !auto_start {
-            return Err(ClientError::unavailable(
-                "daemon_unavailable",
-                format!("no reachable Potpie daemon in {}", home.display()),
-                Some("run 'potpie daemon start'".to_string()),
-            ));
-        }
-
         spawn_daemon_process(home)?;
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if let Ok(client) = Self::try_connect_once(home).await {
-                return Ok(client);
+            if let Ok(daemon) = Self::try_connect(home).await {
+                return Ok(daemon);
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         Err(ClientError::unavailable(
             "daemon_start_timeout",
             "potpie-daemon did not become ready within 5 seconds",
-            Some("run 'potpie daemon status' or inspect daemon logs".to_string()),
+            Some("run 'potpie daemon status' or read 'potpie daemon logs'".to_owned()),
         ))
     }
 
-    async fn try_connect_once(home: &Path) -> Result<Self, ClientError> {
-        let (discovery, token) = read_daemon_connection(home).map_err(|e| match e {
+    async fn try_connect(home: &Path) -> Result<Self, ClientError> {
+        let (discovery, token) = read_daemon_connection(home).map_err(|error| match error {
             LocalStateError::Io { .. } | LocalStateError::Discovery(_) => ClientError::unavailable(
                 "daemon_not_running",
-                format!("local daemon is not running: {e}"),
-                Some("run 'potpie daemon start'".to_string()),
+                format!("local daemon is not running: {error}"),
+                Some("run 'potpie daemon start'".to_owned()),
             ),
-            other => ClientError::unavailable("local_state_unreadable", other.to_string(), None),
+            other => other.into(),
         })?;
-
+        let mut daemon = Self {
+            discovery,
+            token,
+            ticket: String::new(),
+            capabilities: Vec::new(),
+        };
         let handshake = RequestBody::Handshake(HandshakePayload {
-            expected_instance_id: Some(discovery.instance_id.clone()),
+            expected_instance_id: Some(daemon.discovery.instance_id.clone()),
             client_operation_catalog_fingerprint: CATALOG_FINGERPRINT.to_owned(),
             ..Default::default()
         });
-        let ResponseValue::Handshake(answer) = exchange(&discovery, &token, handshake).await?
-        else {
+        let ResponseValue::Handshake(answer) = daemon.exchange(handshake).await? else {
             return Err(wrong_answer());
         };
-        let ticket = answer.compatibility_ticket;
-
-        Ok(Self {
-            discovery,
-            token,
-            ticket,
-        })
+        daemon.ticket = answer.compatibility_ticket;
+        daemon.capabilities = answer.capabilities;
+        Ok(daemon)
     }
 
-    pub async fn daemon_status(&self) -> Result<DaemonStatusResult, ClientError> {
+    pub async fn status(&self) -> Result<DaemonStatusResult, ClientError> {
         let body = RequestBody::Status {
             compatibility_ticket: Some(self.ticket.clone()),
         };
-        match exchange(&self.discovery, &self.token, body).await? {
+        match self.exchange(body).await? {
             ResponseValue::Status(status) => Ok(status),
             _ => Err(wrong_answer()),
         }
     }
 
-    pub async fn daemon_shutdown(&self, reason: &str) -> Result<ShutdownResult, ClientError> {
+    pub async fn shutdown(&self, reason: &str) -> Result<ShutdownResult, ClientError> {
         let body = RequestBody::Shutdown {
             reason: reason.to_owned(),
             compatibility_ticket: Some(self.ticket.clone()),
         };
-        match exchange(&self.discovery, &self.token, body).await? {
+        match self.exchange(body).await? {
             ResponseValue::Shutdown(result) => Ok(result),
             _ => Err(wrong_answer()),
         }
     }
 
-    /// Runs an operation that uses its typed payload and result.
-    pub async fn run(
-        &self,
-        pot: Option<&str>,
-        payload: Payload,
-    ) -> Result<OperationResult, ClientError> {
-        let operation = payload.operation();
-        match self
-            .send(operation, pot, Call::Catalog(payload), false)
+    async fn exchange(&self, body: RequestBody) -> Result<ResponseValue, ClientError> {
+        let request = WireRequest::new(new_request_id(), body);
+        self.send(&request)
             .await?
-        {
-            ResponseValue::Operation(result) => Ok(result),
-            _ => Err(wrong_answer()),
-        }
-    }
-
-    /// Runs an operation. The daemon refuses a destructive one, which needs
-    /// [`Self::call_confirmed`].
-    pub async fn call(
-        &self,
-        operation: Operation,
-        pot: Option<&str>,
-        payload: serde_json::Value,
-    ) -> Result<serde_json::Value, ClientError> {
-        self.send_json(operation, pot, payload, false).await
-    }
-
-    /// Runs a destructive operation that the user has confirmed.
-    pub async fn call_confirmed(
-        &self,
-        operation: Operation,
-        pot: Option<&str>,
-        payload: serde_json::Value,
-    ) -> Result<serde_json::Value, ClientError> {
-        self.send_json(operation, pot, payload, true).await
-    }
-
-    async fn send_json(
-        &self,
-        operation: Operation,
-        pot: Option<&str>,
-        payload: serde_json::Value,
-        confirmed: bool,
-    ) -> Result<serde_json::Value, ClientError> {
-        let payload = decode_payload(operation, &payload.to_string());
-        let call = Call::Catalog(payload.map_err(ClientError::from_protocol)?);
-        match self.send(operation, pot, call, confirmed).await? {
-            ResponseValue::Operation(result) => serde_json::to_value(result)
-                .map_err(|e| ClientError::validation("encode_error", e.to_string())),
-            _ => Err(wrong_answer()),
-        }
+            .map_err(ClientError::from_protocol)
     }
 
     async fn send(
         &self,
-        operation: Operation,
-        pot: Option<&str>,
-        call: Call,
-        confirmed: bool,
-    ) -> Result<ResponseValue, ClientError> {
-        let selector = match pot.map(str::trim).filter(|name| !name.is_empty()) {
-            Some(name) => Selector::Explicit(name.to_owned()),
-            None => Selector::Active,
+        request: &WireRequest,
+    ) -> Result<Result<ResponseValue, BoundaryError>, ClientError> {
+        let http = Request::builder()
+            .method("POST")
+            .uri("/v1/operations")
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {}", self.token))
+            .body(Full::new(Bytes::from(encode(request)?)))
+            .map_err(|e| ClientError::validation("request_build_error", e.to_string()))?;
+        let transport = &self.discovery.transport;
+        let unreachable = |address: &str, error: std::io::Error| {
+            ClientError::unavailable(
+                "daemon_unreachable",
+                format!("cannot connect to {address}: {error}"),
+                Some("run 'potpie daemon start'".to_owned()),
+            )
         };
-        let request_id = new_request_id();
-        let body = RequestBody::Operation(OperationRequest {
-            destructive_intent: confirmed.then(|| DestructiveIntent {
-                confirmed,
-                operation: operation.as_str().to_owned(),
-                selector: selector.clone(),
-                request_id: request_id.clone(),
-            }),
-            selector,
-            call,
-            compatibility_ticket: Some(self.ticket.clone()),
-        });
-        let request = WireRequest::new(request_id, body);
-        send_request(&self.discovery, &self.token, &request).await
+        let body = match transport.kind.as_str() {
+            #[cfg(unix)]
+            "uds" => {
+                let address = &transport.address;
+                let stream = tokio::net::UnixStream::connect(address).await;
+                post(stream.map_err(|e| unreachable(address, e))?, http).await?
+            }
+            "tcp" => {
+                let port = transport.port.ok_or_else(|| {
+                    ClientError::unavailable("discovery_invalid", "TCP transport has no port", None)
+                })?;
+                let address = format!("{}:{port}", transport.address);
+                let stream = tokio::net::TcpStream::connect(&address).await;
+                post(stream.map_err(|e| unreachable(&address, e))?, http).await?
+            }
+            other => {
+                return Err(ClientError::unavailable(
+                    "unsupported_transport",
+                    format!("unsupported transport kind '{other}'"),
+                    None,
+                ));
+            }
+        };
+        let body = body.map_err(|e| lost(request, "daemon_connection_lost", e.to_string()))?;
+        read_answer(request, &body)
     }
 
     /// Mint a single-use UI handoff code via `POST /ui/api/handoff`.
@@ -310,6 +375,197 @@ impl DaemonClient {
     }
 }
 
+/// Sends one HTTP request over a new connection. The outer error means that
+/// nothing was sent, and the inner one that the answer is missing.
+async fn post<S>(
+    stream: S,
+    request: Request<Full<Bytes>>,
+) -> Result<Result<Bytes, hyper::Error>, ClientError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|e| ClientError::unavailable("transport_error", e.to_string(), None))?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let answer = async {
+        let response = sender.send_request(request).await?;
+        Ok(response.into_body().collect().await?.to_bytes())
+    };
+    Ok(answer.await)
+}
+
+/// A host that is reached over HTTPS with a key.
+pub struct Remote {
+    host: ManagedHost,
+    http: reqwest::Client,
+}
+
+impl Remote {
+    pub fn new(host: ManagedHost) -> Result<Self, ClientError> {
+        host.warn_if_insecure();
+        // A redirect could take the key to an address that nobody checked.
+        let http = reqwest::Client::builder()
+            .timeout(MANAGED_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("potpie/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| ClientError::unavailable("host_transport_failed", e.to_string(), None))?;
+        Ok(Self { host, http })
+    }
+
+    /// Refuses a host that is not ready or speaks another protocol.
+    pub async fn check(&self) -> Result<(), ClientError> {
+        let body = RequestBody::Handshake(HandshakePayload::default());
+        let request = WireRequest::new(new_request_id(), body);
+        let answer = self.send(&request).await?;
+        match answer.map_err(ClientError::from_protocol)? {
+            ResponseValue::Handshake(answer) if answer.lifecycle_state == LifecycleState::Ready => {
+                Ok(())
+            }
+            ResponseValue::Handshake(answer) => Err(ClientError::unavailable(
+                "host_not_ready",
+                format!(
+                    "the managed host is not ready ({:?})",
+                    answer.lifecycle_state
+                ),
+                Some("retry shortly".to_owned()),
+            )),
+            _ => Err(wrong_answer()),
+        }
+    }
+
+    async fn send(
+        &self,
+        request: &WireRequest,
+    ) -> Result<Result<ResponseValue, BoundaryError>, ClientError> {
+        let mut http = self
+            .http
+            .post(self.host.operations_url())
+            .header("content-type", "application/json")
+            .header("x-request-id", &request.request_id)
+            .body(encode(request)?);
+        if !self.host.token.is_empty() {
+            http = http.bearer_auth(&self.host.token);
+        }
+        let label = self.host.label();
+        let unanswered = |error: reqwest::Error| {
+            // The address is in the label. An error can repeat it with more.
+            let error = error.without_url();
+            if error.is_connect() || error.is_builder() {
+                return ClientError::unavailable(
+                    "host_unavailable",
+                    format!("cannot connect to {label}: {error}"),
+                    Some("check the host with 'potpie host list'".to_owned()),
+                );
+            }
+            lost(
+                request,
+                "host_connection_lost",
+                format!("{label} did not answer: {error}"),
+            )
+        };
+        let response = http.send().await.map_err(unanswered)?;
+        let status = response.status().as_u16();
+        let body = response.bytes().await.map_err(unanswered)?;
+        // A path that does not exist never reached an operation.
+        if status == 404 && decode_response(&body, request).is_err() {
+            return Err(ClientError::unavailable(
+                "host_route_not_found",
+                format!("{label} does not serve Potpie at this address"),
+                Some("check the address with 'potpie host list'".to_owned()),
+            ));
+        }
+        read_answer(request, &body)
+    }
+}
+
+fn encode(request: &WireRequest) -> Result<Vec<u8>, ClientError> {
+    serde_json::to_vec(request).map_err(|e| ClientError::validation("encode_error", e.to_string()))
+}
+
+/// The answer to `request`. One that cannot be read says nothing about what
+/// the host did.
+fn read_answer(
+    request: &WireRequest,
+    body: &[u8],
+) -> Result<Result<ResponseValue, BoundaryError>, ClientError> {
+    let response = decode_response(body, request)
+        .map_err(|error| lost(request, &error.code, error.message.clone()))?;
+    if response.request_id != request.request_id {
+        let message = "the host answered a different request".to_owned();
+        return Err(lost(request, "response_malformed", message));
+    }
+    Ok(response.outcome)
+}
+
+pub enum Client {
+    Daemon(Daemon),
+    Remote(Remote),
+}
+
+impl Client {
+    fn label(&self) -> String {
+        match self {
+            Self::Daemon(_) => "The local daemon".to_owned(),
+            Self::Remote(remote) => remote.host.label(),
+        }
+    }
+
+    /// Runs one operation, once. The host refuses a destructive one that the
+    /// user has not confirmed.
+    pub async fn run(
+        &self,
+        selector: Selector,
+        payload: Payload,
+        confirmed: bool,
+    ) -> Result<OperationResult, ClientError> {
+        let operation: Operation = payload.operation();
+        let name = operation.as_str();
+        let request_id = new_request_id();
+        let ticket = match self {
+            Self::Daemon(daemon) => {
+                if !daemon.capabilities.iter().any(|served| served == name) {
+                    return Err(outdated(&self.label(), name, None));
+                }
+                Some(daemon.ticket.clone())
+            }
+            Self::Remote(_) => None,
+        };
+        let body = RequestBody::Operation(OperationRequest {
+            destructive_intent: confirmed.then(|| DestructiveIntent {
+                confirmed,
+                operation: name.to_owned(),
+                selector: selector.clone(),
+                request_id: request_id.clone(),
+            }),
+            selector,
+            call: Call::Catalog(payload),
+            compatibility_ticket: ticket,
+        });
+        let request = WireRequest::new(request_id, body);
+        let answer = match self {
+            Self::Daemon(daemon) => daemon.send(&request).await?,
+            Self::Remote(remote) => remote.send(&request).await?,
+        };
+        match answer {
+            Ok(ResponseValue::Operation(result)) => Ok(result),
+            Ok(_) => Err(wrong_answer()),
+            Err(error)
+                if matches!(
+                    error.code.as_str(),
+                    "operation_unknown" | "request_fields_unsupported"
+                ) =>
+            {
+                Err(outdated(&self.label(), name, error.details.get("fields")))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
 fn new_request_id() -> String {
     format!("req-{}", uuid::Uuid::new_v4().simple())
 }
@@ -317,136 +573,59 @@ fn new_request_id() -> String {
 pub fn wrong_answer() -> ClientError {
     ClientError::unavailable(
         "response_malformed",
-        "the daemon answered a different request",
+        "the host answered a different request",
         None,
     )
 }
 
-async fn exchange(
-    discovery: &DaemonDiscovery,
-    token: &str,
-    body: RequestBody,
-) -> Result<ResponseValue, ClientError> {
-    send_request(discovery, token, &WireRequest::new(new_request_id(), body)).await
+/// The log that `potpie daemon logs` reads.
+pub fn log_path(home: &Path) -> PathBuf {
+    home.join("logs").join("potpied.log")
 }
 
-async fn send_request(
-    discovery: &DaemonDiscovery,
-    token: &str,
-    request: &WireRequest,
-) -> Result<ResponseValue, ClientError> {
-    let bytes = serde_json::to_vec(request)
-        .map_err(|e| ClientError::validation("encode_error", e.to_string()))?;
-
-    let req = Request::builder()
-        .method("POST")
-        .uri("/v1/operations")
-        .header("host", "localhost")
-        .header("content-type", "application/json")
-        .header("authorization", format!("Bearer {token}"))
-        .body(Full::new(Bytes::from(bytes)))
-        .map_err(|e| ClientError::validation("request_build_error", e.to_string()))?;
-
-    let resp = match discovery.transport.kind.as_str() {
-        #[cfg(unix)]
-        "uds" => {
-            let stream = tokio::net::UnixStream::connect(&discovery.transport.address)
-                .await
-                .map_err(|e| {
-                    ClientError::unavailable(
-                        "daemon_unreachable",
-                        format!("cannot connect to UDS {}: {e}", discovery.transport.address),
-                        Some("run 'potpie daemon start'".to_string()),
-                    )
-                })?;
-            let io = TokioIo::new(stream);
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-                .await
-                .map_err(|e| ClientError::unavailable("transport_error", e.to_string(), None))?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            sender
-                .send_request(req)
-                .await
-                .map_err(|e| ClientError::unavailable("transport_error", e.to_string(), None))?
-        }
-        "tcp" => {
-            let port = discovery.transport.port.ok_or_else(|| {
-                ClientError::unavailable("discovery_invalid", "TCP transport missing port", None)
-            })?;
-            let addr = format!("{}:{port}", discovery.transport.address);
-            let stream = tokio::net::TcpStream::connect(&addr).await.map_err(|e| {
-                ClientError::unavailable(
-                    "daemon_unreachable",
-                    format!("cannot connect to {addr}: {e}"),
-                    Some("run 'potpie daemon start'".to_string()),
-                )
-            })?;
-            let io = TokioIo::new(stream);
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-                .await
-                .map_err(|e| ClientError::unavailable("transport_error", e.to_string(), None))?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            sender
-                .send_request(req)
-                .await
-                .map_err(|e| ClientError::unavailable("transport_error", e.to_string(), None))?
-        }
-        other => {
-            return Err(ClientError::unavailable(
-                "unsupported_transport",
-                format!("unsupported transport kind '{other}'"),
-                None,
-            ));
-        }
-    };
-
-    let body = resp
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| ClientError::unavailable("transport_error", e.to_string(), None))?
-        .to_bytes();
-
-    let response = decode_response(&body, request)
-        .map_err(|error| ClientError::unavailable(error.code, error.message, None))?;
-    if response.request_id != request.request_id {
-        return Err(wrong_answer());
-    }
-    response.outcome.map_err(ClientError::from_protocol)
-}
-
-/// Locate and spawn `potpie-daemon` detached with `--home <home>`.
-pub fn spawn_daemon_process(home: &Path) -> Result<(), ClientError> {
-    let bin = find_daemon_binary();
-    std::process::Command::new(&bin)
+/// Starts `potpie-daemon` for `home`. Its output goes to its log.
+fn spawn_daemon_process(home: &Path) -> Result<(), ClientError> {
+    let log = log_path(home);
+    let open = std::fs::create_dir_all(home.join("logs")).and_then(|()| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+    });
+    let output = open.and_then(|file| Ok((file.try_clone()?, file)));
+    let (stdout, stderr) = output.map_err(|e| {
+        ClientError::unavailable(
+            "daemon_start_failed",
+            format!("cannot write {}: {e}", log.display()),
+            None,
+        )
+    })?;
+    let program = find_daemon_binary().unwrap_or_else(|| "potpie-daemon".into());
+    std::process::Command::new(&program)
         .arg("--home")
         .arg(home)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
         .spawn()
         .map_err(|e| {
             ClientError::unavailable(
                 "daemon_spawn_failed",
-                format!("failed to start {}: {e}", bin.display()),
-                Some("ensure 'potpie-daemon' is installed alongside 'potpie'".to_string()),
+                format!("failed to start {}: {e}", program.display()),
+                Some("ensure 'potpie-daemon' is installed alongside 'potpie'".to_owned()),
             )
         })?;
     Ok(())
 }
 
-fn find_daemon_binary() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("potpie-daemon");
-            if sibling.exists() {
-                return sibling;
-            }
-        }
-    }
-    PathBuf::from("potpie-daemon")
+/// `potpie-daemon` next to this program, or on `PATH`.
+pub fn find_daemon_binary() -> Option<PathBuf> {
+    let name = format!("potpie-daemon{}", std::env::consts::EXE_SUFFIX);
+    let own = std::env::current_exe().ok();
+    let own = own.and_then(|exe| Some(exe.parent()?.to_owned()));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    own.into_iter()
+        .chain(std::env::split_paths(&path))
+        .map(|folder| folder.join(&name))
+        .find(|program| program.is_file())
 }

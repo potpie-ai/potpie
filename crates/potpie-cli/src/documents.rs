@@ -15,6 +15,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::client::ClientError;
+use crate::session::{current_remote, working_folder, Session};
+use potpie_runtime::config::ConfigStore;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// A larger blob cannot be a parsed document.
@@ -96,6 +98,91 @@ fn search(root: &Path, query: &str, limit: usize, paths: bool) -> Result<Vec<Val
         item
     });
     Ok(items.collect())
+}
+
+/// Adds what the code of this checkout says to an answer of `search` or
+/// `resolve` (CLI-5). The code is read here, because the daemon and a managed
+/// host may not see the checkout, and it is never sent anywhere.
+pub async fn add_code(
+    session: &Session,
+    query: &str,
+    limit: i64,
+    asked: Option<bool>,
+    share: &str,
+    mut answer: Value,
+) -> Result<Value, ClientError> {
+    let settings = ConfigStore::new(&session.home);
+    let setting = |key: &str| settings.resolve(key, None, None).map(|item| item.value);
+    let wanted = match asked {
+        Some(wanted) => wanted,
+        None => setting("search.code")?.is_some_and(|value| value != "off"),
+    };
+    if !wanted || setting("search.code.profile")?.as_deref() == Some("none") {
+        return Ok(answer);
+    }
+    let folder = working_folder()?;
+    let root = git(&folder, &["rev-parse", "--show-toplevel"]).await;
+    let remote = current_remote().await;
+    let Some(root) = root.map(PathBuf::from) else {
+        return Ok(answer);
+    };
+    let repo = remote.unwrap_or_else(|| root.display().to_string());
+    // A checkout of another project says nothing about this pot.
+    if !crate::pots::has_repository(session, &repo).await? {
+        if asked == Some(true) {
+            let warning = "the pot does not have the repository of this folder, so its code was \
+                           not searched; run 'potpie source add repo .'";
+            match answer["warnings"].as_array_mut() {
+                Some(warnings) => warnings.push(warning.into()),
+                None => answer["warnings"] = json!([warning]),
+            }
+        }
+        return Ok(answer);
+    }
+    let share: f64 = setting(share)?
+        .and_then(|one| one.parse().ok())
+        .unwrap_or(0.25);
+    let limit = usize::try_from(limit).unwrap_or(1);
+    let most = ((limit as f64 * share.clamp(0.0, 1.0)) as usize).max(1);
+    let hits = search(&root, text(query)?, most, false)?;
+    let Some(items) = answer["items"].as_array_mut() else {
+        return Ok(answer);
+    };
+    items.truncate(limit.saturating_sub(hits.len()));
+    let count = hits.len();
+    for (rank, hit) in hits.into_iter().enumerate() {
+        let path = hit["path"].as_str().unwrap_or_default();
+        let anchor = match hit["symbol"].as_str() {
+            Some(symbol) => format!("{path}#{symbol}"),
+            None => path.to_owned(),
+        };
+        let file = root.join(path).display().to_string();
+        items.push(json!({
+            "include": "code",
+            "candidate_key": format!("code:{repo}:{anchor}"),
+            // The rank decays as that of a passage does.
+            "score": 10.0 / (10.0 + rank as f64),
+            "payload": {
+                "kind": "code_match",
+                "repo": repo,
+                "path": path,
+                "line": hit["line"],
+                "symbol": hit["symbol"],
+                "snippet": hit["snippet"],
+                "follow_up_commands": {
+                    "outline": format!("potpie code outline {}", crate::graph::quote(&file)),
+                },
+            },
+        }));
+    }
+    if let Some(unsupported) = answer["unsupported_includes"].as_array_mut() {
+        unsupported.retain(|one| one["name"] != "code");
+    }
+    if let Some(coverage) = answer["coverage"].as_array_mut() {
+        let status = if count == 0 { "empty" } else { "complete" };
+        coverage.push(json!({ "include": "code", "status": status, "candidate_pool": count }));
+    }
+    Ok(answer)
 }
 
 fn symbol(one: &Symbol) -> Value {
@@ -225,7 +312,7 @@ async fn source_ref(source: &Path, sha256: &str) -> Option<String> {
     Some(format!("{remote}@worktree:{relative}"))
 }
 
-async fn git(folder: &Path, arguments: &[&str]) -> Option<String> {
+pub async fn git(folder: &Path, arguments: &[&str]) -> Option<String> {
     let output = git_bytes(folder, arguments).await?;
     Some(String::from_utf8_lossy(&output).trim().to_owned()).filter(|text| !text.is_empty())
 }

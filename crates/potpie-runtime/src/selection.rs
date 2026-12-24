@@ -41,7 +41,10 @@ pub(crate) fn catalog_unavailable() -> BoundaryError {
     .retry(RetryPosture::Safe)
 }
 
-fn explicit<'a>(state: &'a PotsFile, value: &str) -> Result<&'a PotRecord, BoundaryError> {
+pub(crate) fn explicit<'a>(
+    state: &'a PotsFile,
+    value: &str,
+) -> Result<&'a PotRecord, BoundaryError> {
     let pot = find_pot_in_state(state, value).map_err(|_| {
         BoundaryError::selection("pot_not_found", format!("No pot matching '{value}'."))
             .next_action("run 'potpie pot list'")
@@ -63,29 +66,85 @@ fn repository<'a>(
     if identity.is_none() && value.contains("://") {
         return Err(catalog_unavailable());
     }
-    let default = default_pot(state, value, identity.as_ref())
-        .and_then(|pot_id| state.pots.get(pot_id))
-        .filter(|pot| !pot.archived);
     // Bare text matches a source only in its canonical form. Lowering a local
     // path could merge two directories.
-    let sought = identity.filter(|one| value.contains("://") || one.key() == value);
-    let has_repository = |pot: &PotRecord| {
+    let sought = identity
+        .as_ref()
+        .filter(|one| value.contains("://") || one.key() == value);
+    route(state, value, identity.as_ref(), active, |reference| {
+        sought.is_some_and(|sought| sought.matches(reference))
+    })
+}
+
+/// The pot of the repository in `folder` on this machine (SEL-3). Its sources
+/// can name the remote, or a folder on the way to or below this one.
+pub(crate) fn checkout<'a>(
+    state: &'a PotsFile,
+    remote: Option<&str>,
+    folder: &Path,
+) -> Result<&'a PotRecord, BoundaryError> {
+    let active = state
+        .active
+        .as_ref()
+        .and_then(|active| state.pots.get(active));
+    let folder_name = folder.to_string_lossy();
+    let identity = remote.and_then(RepositoryIdentity::parse);
+    let value = match &identity {
+        Some(_) => remote.unwrap_or_default(),
+        None => &*folder_name,
+    };
+    route(state, value, identity.as_ref(), active, |reference| {
+        is_checkout(reference, identity.as_ref(), folder)
+    })
+}
+
+/// Whether a stored source means the repository that is checked out here.
+pub(crate) fn is_checkout(
+    reference: &str,
+    remote: Option<&RepositoryIdentity>,
+    folder: &Path,
+) -> bool {
+    if remote.is_some_and(|remote| remote.matches(reference)) {
+        return true;
+    }
+    is_local(reference)
+        .then(|| local_key(reference))
+        .flatten()
+        .is_some_and(|source| {
+            let source = Path::new(&source);
+            folder.starts_with(source) || source.starts_with(folder)
+        })
+}
+
+pub(crate) fn is_local(reference: &str) -> bool {
+    reference.starts_with(['.', '~']) || Path::new(reference).is_absolute()
+}
+
+/// The live pots with a repository source that `is_source` accepts.
+pub(crate) fn pots_with(state: &PotsFile, is_source: impl Fn(&str) -> bool) -> Vec<&PotRecord> {
+    let has_source = |pot: &&PotRecord| {
         let sources = state.sources.get(&pot.pot_id).into_iter().flatten();
-        let mut references = sources
+        sources
             .filter(|source| source.kind == "repo")
             .flat_map(|source| [Some(&source.name), source.location.as_ref()])
-            .flatten();
-        sought
-            .as_ref()
-            .is_some_and(|sought| references.any(|reference| sought.matches(reference)))
+            .flatten()
+            .any(|reference| is_source(reference))
     };
-    let matches: Vec<&PotRecord> = match default {
+    let live = state.pots.values().filter(|pot| !pot.archived);
+    live.filter(has_source).collect()
+}
+
+fn route<'a>(
+    state: &'a PotsFile,
+    value: &str,
+    identity: Option<&RepositoryIdentity>,
+    active: Option<&'a PotRecord>,
+    is_source: impl Fn(&str) -> bool,
+) -> Result<&'a PotRecord, BoundaryError> {
+    let default = live_default(state, value, identity);
+    let matches = match default {
         Some(_) => Vec::new(),
-        None => state
-            .pots
-            .values()
-            .filter(|pot| !pot.archived && has_repository(pot))
-            .collect(),
+        None => pots_with(state, is_source),
     };
     match route_repository(default, &matches, active) {
         RepositoryRoute::Pot(pot) => Ok(pot),
@@ -110,6 +169,36 @@ fn repository<'a>(
     }
 }
 
+/// The default pot of a repository, unless it is gone or archived.
+pub(crate) fn live_default<'a>(
+    state: &'a PotsFile,
+    value: &str,
+    identity: Option<&RepositoryIdentity>,
+) -> Option<&'a PotRecord> {
+    default_pot(state, value, identity)
+        .and_then(|pot_id| state.pots.get(pot_id))
+        .filter(|pot| !pot.archived)
+}
+
+/// The key under which a home stores the default of a remote or a folder.
+pub(crate) fn repository_key(value: &str) -> Option<String> {
+    let value = value.trim();
+    if is_local(value) {
+        return local_key(value);
+    }
+    RepositoryIdentity::parse(value).map(|one| one.key().to_owned())
+}
+
+/// Whether `stored` is `key` with the user of a URL in front, as in
+/// `git@github.com/acme/api`. Old releases stored such keys.
+pub(crate) fn is_older_key(stored: &str, key: &str) -> bool {
+    let split = |(host, path): (&str, &str)| {
+        let host = host.rsplit_once('@')?.1;
+        Some(key.strip_prefix(host)?.strip_prefix('/')? == path)
+    };
+    stored.split_once('/').and_then(split).unwrap_or(false)
+}
+
 /// The stored default of a remote or of a local checkout.
 fn default_pot<'a>(
     state: &'a PotsFile,
@@ -117,20 +206,15 @@ fn default_pot<'a>(
     identity: Option<&RepositoryIdentity>,
 ) -> Option<&'a String> {
     let value = value.trim();
-    let local = (value.starts_with(['.', '~']) || Path::new(value).is_absolute())
-        .then(|| local_key(value))
-        .flatten();
+    let local = is_local(value).then(|| local_key(value)).flatten();
     let key = match &local {
         Some(path) => path.as_str(),
         None => identity?.key(),
     };
-    state.repo_defaults.get(key).or_else(|| {
-        // Old keys may start with the URL's user: `git@github.com/acme/api`.
-        state.repo_defaults.iter().find_map(|(stored, pot_id)| {
-            let (host, path) = stored.split_once('/')?;
-            let host = host.rsplit_once('@')?.1;
-            (key.strip_prefix(host)?.strip_prefix('/')? == path).then_some(pot_id)
-        })
+    let defaults = &state.repo_defaults;
+    defaults.get(key).or_else(|| {
+        let mut older = defaults.iter();
+        older.find_map(|(stored, pot_id)| is_older_key(stored, key).then_some(pot_id))
     })
 }
 

@@ -373,25 +373,70 @@ impl ConfigStore {
                 message: "setting is global-only and cannot be set per pot".into(),
             });
         }
-        let mut cfg = self.load()?;
-        if let Some(pid) = pot_id {
-            cfg.pots
-                .entry(pid.to_string())
-                .or_default()
-                .insert(key.to_string(), value.to_string());
-        } else {
-            cfg.global.insert(key.to_string(), value.to_string());
+        if let Some(pot_id) = pot_id {
+            return self.change_pot_settings(pot_id, |settings| {
+                settings.insert(key.to_owned(), value.into());
+            });
         }
+        let mut cfg = self.load()?;
+        cfg.global.insert(key.to_string(), value.to_string());
         self.save(&cfg)
     }
 
-    pub fn unset(&self, key: &str, pot_id: Option<&str>) -> Result<bool, LocalStateError> {
-        let mut cfg = self.load()?;
-        let removed = if let Some(pid) = pot_id {
-            cfg.pots.get_mut(pid).and_then(|m| m.remove(key)).is_some()
-        } else {
-            cfg.global.remove(key).is_some()
+    /// The settings that one pot has of its own. They are in its row of
+    /// `pots.json`, where the Python release keeps them.
+    pub fn pot_settings(&self, pot_id: &str) -> Result<BTreeMap<String, String>, LocalStateError> {
+        let state = LocalPotCatalog::new(&self.home).load()?;
+        let settings = state
+            .pots
+            .get(pot_id)
+            .and_then(|pot| pot.other.get("settings"));
+        let settings = settings.and_then(|settings| settings.as_object());
+        let text = |value: &serde_json::Value| match value {
+            serde_json::Value::String(text) => text.clone(),
+            other => other.to_string(),
         };
+        Ok(settings
+            .into_iter()
+            .flatten()
+            .filter(|(_, value)| !value.is_null())
+            .map(|(key, value)| (key.clone(), text(value)))
+            .collect())
+    }
+
+    fn change_pot_settings<T>(
+        &self,
+        pot_id: &str,
+        change: impl FnOnce(&mut JsonMap) -> T,
+    ) -> Result<T, LocalStateError> {
+        let catalog = LocalPotCatalog::new(&self.home);
+        catalog.update(|state| {
+            let pot = state.pots.get_mut(pot_id).filter(|pot| !pot.archived);
+            let pot = pot.ok_or_else(|| LocalStateError::PotNotFound(pot_id.to_owned()))?;
+            let settings = pot
+                .other
+                .entry("settings")
+                .or_insert(serde_json::Value::Null);
+            if settings.is_null() {
+                *settings = JsonMap::new().into();
+            }
+            // A value that nobody can read is not replaced.
+            let settings = settings.as_object_mut();
+            settings
+                .map(change)
+                .ok_or_else(|| LocalStateError::CorruptJson {
+                    path: catalog.path(),
+                    message: format!("the settings of pot {pot_id:?} are not a JSON object"),
+                })
+        })
+    }
+
+    pub fn unset(&self, key: &str, pot_id: Option<&str>) -> Result<bool, LocalStateError> {
+        if let Some(pot_id) = pot_id {
+            return self.change_pot_settings(pot_id, |settings| settings.remove(key).is_some());
+        }
+        let mut cfg = self.load()?;
+        let removed = cfg.global.remove(key).is_some();
         if removed {
             self.save(&cfg)?;
         }
@@ -418,10 +463,10 @@ impl ConfigStore {
         }
         let cfg = self.load()?;
         if let Some(pid) = pot_id {
-            if let Some(v) = cfg.pots.get(pid).and_then(|m| m.get(key)) {
+            if let Some(v) = self.pot_settings(pid)?.remove(key) {
                 return Ok(ResolvedSetting {
                     key: key.to_string(),
-                    value: Some(v.clone()),
+                    value: Some(v),
                     source: format!("pot:{pid}"),
                 });
             }
@@ -548,7 +593,7 @@ impl LocalPotCatalog {
 
     /// Reads the catalog, changes it and replaces it under the lock that the
     /// Python release takes too. An error leaves the file as it was.
-    fn update<T>(
+    pub(crate) fn update<T>(
         &self,
         change: impl FnOnce(&mut PotsFile) -> Result<T, LocalStateError>,
     ) -> Result<T, LocalStateError> {
@@ -694,7 +739,7 @@ impl LocalPotCatalog {
     }
 }
 
-fn summary(state: &PotsFile, pot_id: &str) -> PotSummary {
+pub(crate) fn summary(state: &PotsFile, pot_id: &str) -> PotSummary {
     let record = &state.pots[pot_id];
     PotSummary {
         pot_id: record.pot_id.clone(),

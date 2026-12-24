@@ -6,25 +6,46 @@ What people, programs and stores can rely on. `README.md` lists the decisions be
 
 ### Global Options & Exit Codes
 
-- Global flags: `--json`, `--verbose` / `-v`, `--host local|managed`, `--version`.
+- Global flags: `--json`, `--verbose` / `-v`, `--pot`, `--host local|managed`, `--home`, `--version`.
 - Exit codes (unchanged from `potpie/cli/commands/_common.py`):
   - `0` (`EXIT_OK`): success
   - `1` (`EXIT_VALIDATION`): validation, usage, or cancellation error
   - `2` (`EXIT_UNAVAILABLE`): daemon, backend, or host unavailable
   - `3` (`EXIT_DEGRADED`): partial/degraded answer
   - `4` (`EXIT_AUTH`): authentication or authorization failure
-- Structured JSON error shape when `--json` is set:
-  ```json
-  {
-    "ok": false,
-    "error": {
-      "code": "string",
-      "message": "string",
-      "detail": "optional string or object",
-      "recommended_next_action": "optional string"
-    }
-  }
-  ```
+
+| Rule | What holds |
+| --- | --- |
+| CLI-1 | Every command and flag in `tests/contracts/cli_surface.json` exists. A script for the Python CLI finds it, also when the flag does nothing here. |
+| CLI-2 | With `--json`, stdout has exactly one JSON value. An error outside `graph` is `{code, message, detail, recommended_next_action}`, without a wrapper. Prompts, progress and warnings go to stderr. |
+| CLI-3 | Each `graph` command answers with one envelope: `ok`, `command`, `graph_contract_version`, `pot_id`, `result`, `warnings`, `unsupported`, `recommended_next_action`, and `error` only when `ok` is false. |
+| CLI-4 | `graph bulk apply` cuts its input into the same chunks each time. With `--idempotency-key`, each chunk gets a key of its own from it, so the same command after a failure writes nothing twice. A chunk whose plan conflicts gets a new plan, at most twice, because a conflict wrote nothing. A dry run commits nothing. |
+| CLI-5 | Only this machine reads the code of a checkout, and it sends none of it to a host. An answer without code still counts when the code cannot be read. |
+| CLI-6 | `telemetry` keeps the choice in the file that the Python release reads. An unreadable file counts as a refusal. This CLI sends nothing itself, so its sinks report `disabled`. |
+| CLI-7 | `setup` can run again at any time. It asks nothing, keeps a default pot that the user chose, and exits 3 if a hard step fails. It writes nothing to a home of another format. `--dry-run` writes nothing at all. |
+| CLI-8 | `skills` replaces an edited skill only when the user asks for it. In the instructions of an agent it changes only its own note. |
+
+These differ from the Python CLI on purpose: `setup` has no wizard, a cancelled prompt exits 1 and not 130, `linear logout` without an account succeeds, and no command loads a `.env` file from the working directory.
+
+### Hosts
+
+| Rule | What holds |
+| --- | --- |
+| HOST-1 | The pot reference `managed:api` names the host. Without a prefix, `--host` does, and then the host that `host use` saved. |
+| HOST-2 | A managed host that is configured and cannot be used is an error. The command never falls back to the local host, because a write would reach a graph that nobody chose. |
+| HOST-3 | A managed host gets the remote of a checkout, without credentials, and never a local path. |
+| HOST-4 | A key goes only to the address it was stored for, over HTTPS or to loopback. Plain HTTP elsewhere needs an opt-in that names that host. The client follows no redirect. |
+| HOST-5 | `host set` stores an address and its key together, after the host answered. Nothing writes over a `cli_hosts.json` that cannot be read. |
+
+### Accounts
+
+| Rule | What holds |
+| --- | --- |
+| ACC-1 | Accounts are in `credentials.json` and `integration_secrets.json`, which the Python release also reads. A change holds a lock, writes the token first, keeps unknown fields and never replaces a file that cannot be read. |
+| ACC-2 | A token goes only to HTTPS or loopback, and no redirect is followed. |
+| ACC-3 | The browser returns to a loopback address. Only the right path with the right state ends the sign-in. |
+| ACC-4 | A token is stored only after the service accepted it. |
+| ACC-5 | A sign-out removes the token here. A Potpie API key is first revoked on the server. |
 
 ### Supported Command Groups
 

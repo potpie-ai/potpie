@@ -3,6 +3,8 @@
 //! - `config`: the files of the Potpie home, written atomically and read
 //!   strictly.
 //! - `local`: the stores of a home.
+//! - `directory`: the pots, sources and repository defaults of a home, behind
+//!   the `host.*` operations.
 //! - `endpoint`: `POST /v1/operations` without a transport. It authenticates,
 //!   decodes, selects the pot and calls `potpie-engine`.
 //! - `ledger`: the follower that records the merges of a ledger stream.
@@ -10,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod directory;
 pub mod endpoint;
 pub mod ledger;
 pub mod local;

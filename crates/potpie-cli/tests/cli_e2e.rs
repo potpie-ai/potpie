@@ -26,7 +26,27 @@ fn run_cli(home: &Path, args: &[&str]) -> (i32, serde_json::Value) {
     let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
         panic!("invalid JSON stdout (exit {code}): {e}\nstdout: {stdout}\nstderr: {stderr}")
     });
-    (code, parsed)
+    match args.first() {
+        Some(&"graph") => (code, open_envelope(parsed)),
+        _ => (code, parsed),
+    }
+}
+
+/// Checks the envelope of a `graph` command (CLI-3), and takes out its result
+/// or the detail of its error.
+fn open_envelope(mut envelope: serde_json::Value) -> serde_json::Value {
+    let command = envelope["command"].as_str().unwrap();
+    assert!(command.starts_with("graph."), "{envelope}");
+    assert_eq!(envelope["graph_contract_version"], "v2");
+    assert!(envelope["warnings"].is_array() && envelope["unsupported"].is_array());
+    if envelope["ok"] == true {
+        assert!(envelope["pot_id"].is_string(), "{envelope}");
+        assert!(envelope.get("error").is_none(), "{envelope}");
+        return envelope["result"].take();
+    }
+    assert!(envelope["result"].is_null(), "{envelope}");
+    assert!(!envelope["error"]["message"].as_str().unwrap().is_empty());
+    envelope["error"]["detail"].take()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -47,17 +67,17 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
         .unwrap();
 
     // 1. `pot list` and `pot create`
-    let (code, val) = run_cli(home, &["pot", "create", "payments"]);
+    let (code, val) = run_cli(home, &["pot", "create", "payments", "--use"]);
     assert_eq!(code, 0, "{val}");
     assert_eq!(val["created"], true);
-    assert_eq!(val["pot"]["name"], "payments");
-    assert_eq!(val["pot"]["active"], true);
+    assert_eq!(val["name"], "payments");
+    assert_eq!(val["active"], true);
 
     // 2. `config set` / `config get`
     let (code, val) = run_cli(home, &["config", "set", "embedder", "local"]);
     assert_eq!(code, 0, "{val}");
     assert_eq!(val["value"], "local");
-    assert_eq!(val["source"], "global");
+    assert_eq!(val["persisted"], true);
 
     // 3. `record` saves once, and refuses what the record type does not allow
     let record = |args: &[&str]| run_cli(home, &[&["record"], args].concat());
@@ -155,14 +175,15 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(code, 1, "{unknown}");
     assert_eq!(unknown["status"], "not_found");
 
-    let walk = ["graph", "neighborhood", "service:checkout-web"];
+    let walk = ["graph", "neighborhood", "--entity", "service:checkout-web"];
     let (code, around) = run_cli(
         home,
         &[&walk[..], &["--direction", "out", "--depth", "1"]].concat(),
     );
     assert_eq!(code, 0, "{around}");
-    assert_eq!(around["edges"].as_array().unwrap().len(), 1);
-    assert_eq!(around["edges"][0]["to_key"], "service:payments-api");
+    assert_eq!(around["identity_status"], "exact");
+    assert_eq!(around["relations"].as_array().unwrap().len(), 1);
+    assert_eq!(around["relations"][0]["to_key"], "service:payments-api");
 
     let find = ["graph", "search-entities"];
     let by_key = ["Service:Checkout-Web", "--type", "service"];
@@ -198,11 +219,9 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(code, 0, "{history}");
     assert_eq!(history["entries"].as_array().unwrap().len(), 2, "{history}");
 
-    let (code, health) = run_cli(home, &["graph", "quality"]);
+    let (code, health) = run_cli(home, &["graph", "quality", "summary"]);
     assert_eq!(code, 0, "{health}");
     assert_eq!(health["metrics"]["counts"]["claims"], 4);
-    let (code, health) = run_cli(home, &["graph", "quality", "vibes"]);
-    assert_eq!(code, 1, "{health}");
 
     // 6. `graph revert` shows a change, and `graph apply-preview` writes it once.
     let head = &commit_id;
@@ -259,7 +278,7 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     // 8. `ui --no-open` mints a one-time handoff URL
     let (code, ui_val) = run_cli(home, &["ui", "--no-open"]);
     assert_eq!(code, 0, "{ui_val}");
-    assert!(ui_val["handoff_url"].as_str().unwrap().contains("?k="));
+    assert!(ui_val["url"].as_str().unwrap().contains("&k="));
 
     // 9. Validation error exits with code 1 and exact JSON envelope
     let wrong = serde_json::json!({
@@ -275,7 +294,7 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     // 10. `doctor` reports healthy daemon and checks filesystem warnings
     let (code, doc) = run_cli(home, &["doctor"]);
     assert_eq!(code, 0, "{doc}");
-    assert_eq!(doc["daemon"]["reachable"], true);
+    assert_eq!(doc["daemon"]["up"], true);
     assert!(doc["warnings"].is_array());
 
     // 11. `graph disable-rollback` stops every later restore.
@@ -342,7 +361,7 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(code, 1, "an export never replaces a file by itself");
     let (code, info) = run_cli(home, &["pot", "info"]);
     assert_eq!(code, 0, "{info}");
-    let pot = info["pot_id"].as_str().unwrap();
+    let pot = info["active_pot"]["id"].as_str().unwrap();
     let (code, refused) = run_cli(home, &["pot", "reset", pot]);
     assert_eq!(code, 1, "{refused}");
     let (code, reset) = run_cli(home, &["pot", "reset", pot, "--confirm"]);

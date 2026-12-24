@@ -10,6 +10,7 @@ name = "potpie"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
 clap.workspace = true
 http.workspace = true
 http-body-util.workspace = true
@@ -17,14 +18,19 @@ hyper.workspace = true
 hyper-util.workspace = true
 parsing_rs = { path = "../../potpie/parsing", default-features = false, features = ["documents"] }
 potpie-core = { path = "../potpie-core" }
+potpie-embed-onnx = { path = "../potpie-embed-onnx" }
+potpie-engine = { path = "../potpie-engine" }
 potpie-protocol = { path = "../potpie-protocol" }
 potpie-runtime = { path = "../potpie-runtime" }
 potpie-store-api = { path = "../potpie-store-api" }
+reqwest.workspace = true
+rpassword = "7"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

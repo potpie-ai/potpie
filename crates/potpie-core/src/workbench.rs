@@ -51,7 +51,8 @@ pub struct View {
     /// `<subgraph>.<view>`.
     pub name: String,
     pub subgraph: String,
-    view: String,
+    /// The name inside its subgraph.
+    pub view: String,
     /// The context family that `search` and `resolve` read it by.
     #[serde(rename = "v1_include")]
     include: String,
@@ -76,6 +77,11 @@ impl View {
 
     pub fn family(&self) -> Include {
         Include::from_name(&self.include).expect("a test compares the families with the views")
+    }
+
+    /// The deepest walk of a view that has a limit for it.
+    pub fn max_depth(&self) -> Option<i64> {
+        self.contract.get("extra")?.get("max_depth")?.as_i64()
     }
 }
 
@@ -333,6 +339,11 @@ impl Catalog {
         }
         Ok(views)
     }
+}
+
+/// The view that shows a context family.
+pub fn view_of(family: Include) -> Option<&'static View> {
+    WORKBENCH.views.iter().find(|view| view.family() == family)
 }
 
 /// The view to read, by any of its exact spellings (VW-1).

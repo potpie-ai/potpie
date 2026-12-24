@@ -1,0 +1,365 @@
+//! `potpie setup`: prepares this machine, and can run again at any time
+//! (CLI-7 in `spec/rust-port/interfaces.md`).
+
+use clap::Args;
+use potpie_core::repository::RepositoryIdentity;
+use potpie_embed_onnx::{ConfigurableEmbedder, EmbedderMode};
+use potpie_runtime::config::{find_setting, ConfigStore};
+use potpie_runtime::local::build_embedder_from_config;
+use serde_json::{json, Value};
+
+use crate::answer::Answer;
+use crate::client::{find_daemon_binary, ClientError, Daemon};
+use crate::session::{current_remote, working_folder, Session};
+use crate::skills::{self, Place, SkillsCmd};
+use crate::{accounts, pots};
+
+const DEFAULT_POT: &str = "default";
+
+#[derive(Debug, Args)]
+pub struct SetupArgs {
+    /// The repository to register in the pot.
+    #[arg(long, default_value = ".")]
+    repo: String,
+    /// The coding agent that gets the skills, or `default` for none.
+    #[arg(long, default_value = "claude")]
+    agent: String,
+    /// The storage profile that the daemon uses.
+    #[arg(long)]
+    backend: Option<String>,
+    /// Kept for old scripts. Setup never scans a repository.
+    #[arg(long)]
+    scan: bool,
+    /// Show the steps and run none.
+    #[arg(long)]
+    dry_run: bool,
+    /// Kept for old scripts. Setup asks nothing.
+    #[arg(long, short)]
+    yes: bool,
+    /// Start the daemon. This is the default.
+    #[arg(long, overrides_with = "in_process")]
+    daemon: bool,
+    /// Start no daemon. The first command that needs one starts it.
+    #[arg(long)]
+    in_process: bool,
+    /// `auto`, `onnx`, `local` or `none`.
+    #[arg(long)]
+    embeddings: Option<String>,
+    #[arg(long)]
+    embedding_model: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Done,
+    Skipped,
+    Failed,
+}
+
+/// What a step did, in words.
+type Outcome = Result<(State, String), ClientError>;
+
+fn done(detail: impl Into<String>) -> Outcome {
+    Ok((State::Done, detail.into()))
+}
+
+fn skipped(detail: impl Into<String>) -> Outcome {
+    Ok((State::Skipped, detail.into()))
+}
+
+/// The steps in order, what each does, and whether setup fails without it.
+const STEPS: [(&str, &str, bool); 8] = [
+    ("migrator.migrate", "check the format of the home", true),
+    ("config", "write the settings", true),
+    ("installer", "find potpie-daemon", true),
+    ("embeddings.model", "load the embedding model", false),
+    ("pot.default", "create the pot and make it active", true),
+    ("daemon", "start the daemon, which opens the stores", true),
+    ("source", "register the repository in the pot", false),
+    ("skills", "install the skills of the agent", false),
+];
+
+struct Setup<'a> {
+    session: &'a Session,
+    arguments: SetupArgs,
+    pot: String,
+    steps: Vec<Value>,
+}
+
+/// The name of a mode of the Python release, as this one knows it.
+fn mode(typed: &str) -> &str {
+    match typed.trim() {
+        "sentence-transformers" | "sentence_transformers" | "fastembed" | "minilm" => "onnx",
+        typed => typed,
+    }
+}
+
+pub async fn run(session: &Session, arguments: SetupArgs) -> Result<Answer, ClientError> {
+    let config = ConfigStore::new(&session.home);
+    // A wrong value must not stop halfway.
+    for (key, value) in [
+        ("backend", arguments.backend.as_deref()),
+        ("embedder", arguments.embeddings.as_deref().map(mode)),
+    ] {
+        let choices = find_setting(key).map_or(&[][..], |setting| setting.choices);
+        if let Some(value) = value.filter(|value| !choices.contains(value)) {
+            let message = format!("'{value}' is not a value of '{key}'");
+            return Err(ClientError::validation("validation_error", message)
+                .next(format!("use one of: {}", choices.join(", "))));
+        }
+    }
+    let effective = |key: &str, given: Option<&str>| -> Result<Option<String>, ClientError> {
+        let given = given.map(str::to_owned);
+        Ok(given.or(config.resolve(key, None, None)?.value))
+    };
+    let host_mode = match arguments.in_process {
+        true => "in_process",
+        false => "daemon",
+    };
+    let pot = session
+        .pot
+        .clone()
+        .unwrap_or_else(|| DEFAULT_POT.to_owned());
+    let plan = json!({
+        "mode": "local",
+        "host_mode": host_mode,
+        "backend": effective("backend", arguments.backend.as_deref())?,
+        "repo": arguments.repo,
+        "pot": pot,
+        "agent": arguments.agent,
+        "scan": arguments.scan,
+        "embeddings": effective("embedder", arguments.embeddings.as_deref().map(mode))?,
+        "embedding_model": effective("embedding_model", arguments.embedding_model.as_deref())?,
+    });
+    if arguments.dry_run {
+        let steps = STEPS.map(|(step, action, hard)| {
+            let skips = arguments.in_process && matches!(step, "installer" | "daemon");
+            json!({
+                "step": step,
+                "hard": hard && !skips,
+                "action": action,
+                "skip_reason": skips.then_some("setup starts no daemon"),
+            })
+        });
+        let preview = json!({ "dry_run": true, "ok_to_run": true, "plan": plan, "steps": steps });
+        return Ok(preview.into());
+    }
+    let mut setup = Setup {
+        session,
+        arguments,
+        pot,
+        steps: Vec::new(),
+    };
+    let ok = setup.run_steps(&config).await;
+    let report = json!({
+        "ok": ok,
+        "plan": plan,
+        "steps": setup.steps,
+        "next_steps": setup.next_steps(),
+    });
+    Ok(Answer {
+        exit: if ok {
+            crate::EXIT_OK
+        } else {
+            crate::EXIT_DEGRADED
+        },
+        // A person has seen each step already.
+        shown: Some(json!({ "ok": ok, "next_steps": report["next_steps"] })),
+        ..report.into()
+    })
+}
+
+impl Setup<'_> {
+    /// Runs every step that can still help. Only a home in another format
+    /// stops the rest, because they would write to it.
+    async fn run_steps(&mut self, config: &ConfigStore) -> bool {
+        let mut ok = true;
+        for (step, _, hard) in STEPS {
+            let starts = !self.arguments.in_process;
+            let outcome = match step {
+                "migrator.migrate" => self.check_home(),
+                "config" => self.write_settings(config),
+                "installer" | "daemon" if !starts => skipped("setup starts no daemon"),
+                "installer" => match find_daemon_binary() {
+                    Some(path) => done(path.display().to_string()),
+                    None => Err(ClientError::unavailable(
+                        "daemon_not_installed",
+                        "potpie-daemon is neither next to potpie nor on PATH",
+                        None,
+                    )),
+                },
+                "embeddings.model" => load_model(config),
+                "pot.default" => self.create_pot(),
+                "daemon" => self.start_daemon().await,
+                "source" => self.register_repository().await,
+                _ => self.install_skills(),
+            };
+            let hard = hard && (starts || !matches!(step, "installer" | "daemon"));
+            let failed = !self.report(step, hard, outcome);
+            ok &= !(failed && hard);
+            if failed && step == "migrator.migrate" {
+                break;
+            }
+        }
+        ok
+    }
+
+    /// Keeps the outcome of a step, and tells a person at once.
+    fn report(&mut self, step: &str, hard: bool, outcome: Outcome) -> bool {
+        let (state, detail) = outcome.unwrap_or_else(|error| {
+            let next = error.next_action.map(|next| format!("; {next}"));
+            (State::Failed, error.message + &next.unwrap_or_default())
+        });
+        let state_name = match state {
+            State::Done => "done",
+            State::Skipped => "skipped",
+            State::Failed => "failed",
+        };
+        if !self.session.json {
+            eprintln!(
+                "{state_name:>8}  {step}: {}",
+                crate::answer::printable(&detail)
+            );
+        }
+        self.steps.push(json!({
+            "step": step,
+            "state": state_name,
+            "detail": detail,
+            "hard": hard,
+            "metadata": {},
+        }));
+        state != State::Failed
+    }
+
+    fn check_home(&self) -> Outcome {
+        let home = &self.session.home;
+        let foreign = ["format.json", "context_graph", "graph.json"];
+        match foreign.iter().find(|name| home.join(name).exists()) {
+            None => skipped("the home has no data of another release"),
+            Some(name) => Err(ClientError::unavailable(
+                "home_needs_upgrade",
+                format!(
+                    "{} was written by the Python release",
+                    home.join(name).display()
+                ),
+                Some("use another --home, and keep this one for that release".to_owned()),
+            )),
+        }
+    }
+
+    fn write_settings(&self, config: &ConfigStore) -> Outcome {
+        config.set("profile", "local", None)?;
+        let arguments = &self.arguments;
+        for (key, value) in [
+            ("backend", arguments.backend.as_deref()),
+            ("embedder", arguments.embeddings.as_deref().map(mode)),
+            ("embedding_model", arguments.embedding_model.as_deref()),
+        ] {
+            if let Some(value) = value {
+                config.set(key, value, None)?;
+            }
+        }
+        done(config.path().display().to_string())
+    }
+
+    fn create_pot(&self) -> Outcome {
+        let (pot, created) = self.session.pots().create(&self.pot, true)?;
+        let word = if created { "created" } else { "found" };
+        done(format!(
+            "{word} '{}' ({}), now the active pot",
+            pot.name, pot.pot_id
+        ))
+    }
+
+    async fn start_daemon(&self) -> Outcome {
+        let daemon = Daemon::connect(&self.session.home, true).await?;
+        let status = daemon.status().await?;
+        let (runs, wanted) = (&status.backend_profile, &self.arguments.backend);
+        if let Some(wanted) = wanted.as_ref().filter(|wanted| *wanted != runs) {
+            return Err(ClientError::unavailable(
+                "backend_mismatch",
+                format!("the daemon runs with the profile '{runs}' and not '{wanted}'"),
+                Some("run 'potpie daemon restart'".to_owned()),
+            ));
+        }
+        done(format!(
+            "ready with the profile '{runs}' (pid {})",
+            status.pid
+        ))
+    }
+
+    async fn register_repository(&self) -> Outcome {
+        let typed = self.arguments.repo.trim();
+        if typed.is_empty() {
+            return skipped("no repository was named");
+        }
+        if matches!(typed, "." | "current") && current_remote().await.is_none() {
+            let folder = working_folder()?;
+            let root = crate::documents::git(&folder, &["rev-parse", "--show-toplevel"]).await;
+            if root.is_none() {
+                return skipped(format!("{} is not a git repository", folder.display()));
+            }
+        }
+        let session = self.session;
+        let pot = session.pots().resolve_live_pot(Some(&self.pot))?.pot_id;
+        let location = pots::repository(session, typed).await?;
+        // People run setup again after a failure. That must not undo a choice
+        // that they made with `pot default set`.
+        let listed = pots::listing(session, Some(location.clone())).await?;
+        let default = listed.repo_default_pot_id;
+        let is_live = |id: &str| session.pots().resolve_live_pot(Some(id)).is_ok();
+        let keeps = default.as_deref().is_some_and(is_live);
+        let shown = RepositoryIdentity::parse(&location);
+        let shown = shown.map_or(location.clone(), |one| one.key().to_owned());
+        pots::register(session, &pot, location, None, !keeps).await?;
+        done(match default.filter(|default| keeps && *default != pot) {
+            Some(other) => format!("registered {shown}; its default pot stays {other}"),
+            None => format!("registered {shown}"),
+        })
+    }
+
+    fn install_skills(&self) -> Outcome {
+        let agent = self.arguments.agent.trim();
+        if agent.eq_ignore_ascii_case("default") {
+            return skipped("no agent was named");
+        }
+        let place = Place {
+            agent: agent.to_owned(),
+            scope: "global".to_owned(),
+            path: None,
+        };
+        let action = SkillsCmd::Install {
+            skill_id: None,
+            place,
+        };
+        let answer = skills::run(&self.session.home, action)?;
+        let changed = answer["changed"].as_array().map_or(0, Vec::len);
+        done(format!("{changed} skills written for {agent}"))
+    }
+
+    /// What setup leaves to the user, because it needs a decision.
+    fn next_steps(&self) -> Vec<&'static str> {
+        let mut next = vec!["run 'potpie status' to see what the pot has"];
+        let accounts = accounts::Store::open().load();
+        if !accounts.is_ok_and(|accounts| accounts::has_github(&accounts)) {
+            next.push("run 'potpie github login' to read your repositories");
+        }
+        next
+    }
+}
+
+/// Loads the model as the daemon will, so that a missing file shows here.
+fn load_model(config: &ConfigStore) -> Outcome {
+    let wanted = config.resolve("embedder", None, None)?.value;
+    let wanted = wanted.as_deref().and_then(EmbedderMode::parse);
+    if matches!(wanted, Some(EmbedderMode::None | EmbedderMode::Local)) {
+        return skipped("this embedding mode needs no model");
+    }
+    let loaded = build_embedder_from_config(config).map_err(|error| {
+        ClientError::unavailable("embedding_model_unavailable", error.to_string(), None)
+    })?;
+    match loaded {
+        Some(ConfigurableEmbedder::Onnx(_)) => done("the ONNX model is ready"),
+        _ => skipped("no ONNX model is installed, so the built-in hashing embedder is used"),
+    }
+}

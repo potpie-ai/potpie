@@ -102,7 +102,7 @@ impl Stream {
         home.join("ledger-sync").join(format!("{name:x}"))
     }
 
-    fn events_url(&self, group: &str) -> Result<Url, Trouble> {
+    fn url(&self, group: &str, what: &str) -> Result<Url, Trouble> {
         let url = Url::parse(&self.endpoint).ok();
         let url = url.and_then(|mut url| {
             url.path_segments_mut().ok()?.pop_if_empty().extend([
@@ -111,7 +111,7 @@ impl Stream {
                 &self.feed,
                 "streams",
                 &self.source,
-                "events",
+                what,
             ]);
             Some(url)
         });
@@ -606,7 +606,7 @@ impl Ledger {
     ) -> Result<(StatusCode, Value), Trouble> {
         let request = self
             .http
-            .get(self.stream.events_url(group)?)
+            .get(self.stream.url(group, "events")?)
             .query(&[("after", after), ("after_instance", instance)])
             .query(&[("limit", PAGE)])
             .bearer_auth(&self.stream.token);
@@ -649,11 +649,7 @@ impl<P: Pot + Sync> Follower<P> {
             Err(fs::TryLockError::Error(error)) => return Err(failed(error)),
         }
         let journal = Journal::open(&directory.join("work.sqlite3"));
-        let http = reqwest::Client::builder()
-            .connect_timeout(TIMEOUT)
-            .read_timeout(TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build();
+        let http = http_client();
         Ok(Some(Self {
             ledger: Ledger {
                 stream,
@@ -777,6 +773,47 @@ impl<P: Pot + Sync> Follower<P> {
             "the pot changed during every attempt".to_owned(),
         ))
     }
+}
+
+fn http_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(TIMEOUT)
+        .read_timeout(TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
+/// How far the ledger itself is with a stream.
+pub async fn captured_position(stream: &Stream) -> Result<Value, Trouble> {
+    let http = http_client()?;
+    let get = |url| http.get(url).bearer_auth(&stream.token).send();
+    let mut answer = get(stream.url("feeds", "status")?).await?;
+    if answer.status() == StatusCode::NOT_FOUND {
+        answer = get(stream.url("bindings", "status")?).await?;
+    }
+    match answer.status() {
+        status if status.is_success() => {}
+        status @ (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+            return Err(Trouble::Denied(status.as_u16()));
+        }
+        status => return Err(Trouble::Http(status.as_u16())),
+    }
+    let body: Value = serde_json::from_slice(&answer.bytes().await?).unwrap_or_default();
+    Ok(body["captured_position"].clone())
+}
+
+/// How far the journal of a stream is. A follower can be at work on it.
+pub fn progress(home: &Path, stream: &Stream) -> Result<Progress, Trouble> {
+    let path = stream.directory(home).join("work.sqlite3");
+    if !path.exists() {
+        return Ok(Progress {
+            downloaded_cursor: START.to_owned(),
+            downloaded: 0,
+            pending: 0,
+            verified: 0,
+        });
+    }
+    Ok(Journal::open(&path)?.progress()?)
 }
 
 struct Publisher<P>(P);
