@@ -141,4 +141,15 @@ expect_violation HostTicket HostTicketStrict.cfg RunsAsAsked
 expect_violation HostTicket HostTicketResend.cfg RunsAtMostOnce
 
 echo
+echo "== Rust-port HomeUpgrade contract (old or new home, late writes, going back) =="
+run_tlc HomeUpgrade HomeUpgrade.cfg
+
+echo
+echo "== Rust-port HomeUpgrade without each of its four guards (must fail) =="
+expect_violation HomeUpgrade HomeUpgradeSync.cfg CompleteHome
+expect_violation HomeUpgrade HomeUpgradeRecheck.cfg NothingLostInSilence
+expect_violation HomeUpgrade HomeUpgradeFence.cfg CompleteHome
+expect_violation HomeUpgrade HomeUpgradeRestore.cfg NewWritesStay
+
+echo
 echo "All Rust-port TLA+ specifications passed."

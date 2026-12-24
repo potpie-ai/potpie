@@ -414,3 +414,20 @@ The CLI parses documents and reads code on the machine where it runs. The daemon
 `resource parse` is the preview of an import: it writes the chunk directory that `resource import` reads, so a person or an agent can check it and add summaries. An import of the document itself takes the same path without the stop.
 
 `potpie/parsing/tests/mutations.rs` damages every fixture and samples of source code and expects an answer within 20 s. `POTPIE_FUZZ_ROUNDS` and `POTPIE_FUZZ_SEED` make a longer run from the same test.
+
+## 29. Upgrading a Home (`potpie_runtime::upgrade`)
+
+Python releases wrote homes in format 1, 2 and 3. The native release writes format 4: its graphs and documents are in `<home>/stores`, a name that no Python release uses. `format.json` names the format. Data without that file is in format 1.
+
+- **UPG-1 (Asked For):** Only `potpie setup` upgrades a home. Whatever else opens the stores of an older home refuses with `home_needs_upgrade`, and refuses a newer format too. It never makes empty stores beside old data.
+- **UPG-2 (Alone):** An upgrade holds `migration.lock` and `daemon.runtime.lock`, the locks of the Python releases. A native daemon holds the second one too. The upgrade refuses while a daemon or a graph server has the old stores open.
+- **UPG-3 (Copies):** The upgrade never opens an old store to write. JSON, SQLite and document files are read as they are. FalkorDB Lite and Ladybug files are copied first, and the Python environment that wrote them reads the copy, because only it has the matching engine. Without such an environment the upgrade stops and says how to name one.
+- **UPG-4 (One Switch):** The new stores are complete and synced before `format.json` is replaced. That one rename switches the home. Before it the old home is whole, and after it the new one is. What a stopped attempt left is dropped.
+- **UPG-5 (Late Writes):** Just before the switch the old files are compared with what was read, and a difference stops the upgrade. After the switch the old stores move to `<home>/backups/<time>-f<from>-to-f4`, and something that an old release cannot open takes their place. They are then compared once more. A write that came in between is reported and stays in the backup. No store opens until that report is on the disk.
+- **UPG-6 (Complete or Refused):** Pot and record IDs, revisions, ended, retired and parallel claims, receipts, plans with their idempotency keys, inbox items, and every revision of a document are kept. The upgrade counts and hashes them on both sides, and a difference stops it. A home with journal entries is refused, because no release could make them and the upgrade cannot convert them. Vectors and other indexes are made again.
+- **UPG-7 (Old Plans):** A plan with a receipt is committed, and a retry with its key finds it, because its fingerprint is worked out again from the stored request. Any other plan becomes a `conflict`: its frozen change cannot be proven here, so its key is free and the caller asks for a new proposal.
+- **UPG-8 (Going Back):** `potpie setup --restore-backup` puts the old home back, `format.json` last. It refuses once the new stores have a write, because the old ones do not have it. After that a problem is repaired in the new home.
+
+A home can hold the data of several backends. The upgrade converts the one that its settings name. The others go to the backup, and the answer names each that has data.
+
+`tla/HomeUpgrade.tla` checks UPG-4, UPG-5 and UPG-8 with an old writer that takes no lock, an upgrade that stops at every step, and power failures. Four weaker versions must fail: a switch before the sync, a switch without the comparison, old stores that move before the switch, and a restore after a new write.

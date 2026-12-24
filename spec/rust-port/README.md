@@ -42,6 +42,7 @@ Every crate in the Rust workspace is built **spec-first and proof-first**:
 - `tla/JournalRestore.tla` — Commit chain integrity, active resource guard blocking resets, and server-only `RestorePlan` verification.
 - `tla/DurablePlan.tla`: The commit of a stored plan by several callers and across crashes, with three weakened versions that must fail.
 - `tla/LedgerFollow.tla`: A follower that copies a ledger stream into a pot across crashes, replays and expired history.
+- `tla/HomeUpgrade.tla`: The switch from a Python home to a native one, which leaves one of the two whole at every moment.
 
 ## Verification Command
 
