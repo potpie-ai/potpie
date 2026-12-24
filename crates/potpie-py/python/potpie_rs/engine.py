@@ -295,14 +295,24 @@ class ContextEngine:
     def apply_preview(self, preview_id: str) -> Outcome[dict[str, Any]]:
         return self.call("apply_preview", {"preview_id": preview_id})
 
-    def export_snapshot(self) -> Outcome[dict[str, Any]]:
-        return self.call("export_snapshot")
+    def export_snapshot(
+        self, *, include_resources: bool = True
+    ) -> Outcome[dict[str, Any]]:
+        """The pot as data, in the ``payload`` of the result."""
+        return self.call(
+            "export_snapshot", {"version": 2, "include_resources": include_resources}
+        )
 
-    def import_snapshot(self, snapshot: Mapping[str, Any]) -> Outcome[dict[str, Any]]:
-        return self.call("import_snapshot", {"snapshot": dict(snapshot)})
+    def import_snapshot(
+        self, payload: Mapping[str, Any], *, mutation_id: str | None = None
+    ) -> Outcome[dict[str, Any]]:
+        return self.call(
+            "import_snapshot",
+            {"version": 2, "payload": dict(payload), "mutation_id": mutation_id},
+        )
 
-    def reset(self) -> Outcome[dict[str, Any]]:
-        return self.call("reset_context")
+    def reset(self, *, mutation_id: str | None = None) -> Outcome[dict[str, Any]]:
+        return self.call("reset_context", {"mutation_id": mutation_id})
 
     # --- Inbox convenience methods (7 ops) ---
 
@@ -393,36 +403,40 @@ class ContextEngine:
 
     def resource_import(
         self,
-        slug: str,
+        doc: str,
+        files: Mapping[str, str],
         *,
-        title: str | None = None,
-        body: str | None = None,
-        chunks: list[dict[str, Any]] | None = None,
-        source_kind: str = "markdown",
         source_ref: str | None = None,
+        source_kind: str | None = None,
+        allow_degraded: bool = False,
     ) -> Outcome[dict[str, Any]]:
-        payload: dict[str, Any] = {
-            "slug": slug,
-            "source_kind": source_kind,
-        }
-        if title is not None:
-            payload["title"] = title
-        if body is not None:
-            payload["body"] = body
-        if chunks is not None:
-            payload["chunks"] = chunks
-        if source_ref is not None:
-            payload["source_ref"] = source_ref
-        return self.call("resource_import", payload)
+        """Import ``meta.json`` and its ``<section>/<seq>.txt`` chunks."""
+        return self.call(
+            "resource_import",
+            {
+                "doc": doc,
+                "files": dict(files),
+                "source_ref": source_ref,
+                "source_kind": source_kind,
+                "allow_degraded": allow_degraded,
+            },
+        )
 
-    def resource_get(self, slug: str) -> Outcome[dict[str, Any]]:
-        return self.call("resource_get", {"slug": slug})
+    def resource_get(
+        self, resource_ids: Sequence[str], *, with_neighbors: bool = False
+    ) -> Outcome[dict[str, Any]]:
+        return self.call(
+            "resource_get",
+            {"resource_ids": list(resource_ids), "with_neighbors": with_neighbors},
+        )
 
-    def resource_list(self) -> Outcome[dict[str, Any]]:
-        return self.call("resource_list")
+    def resource_list(
+        self, doc: str, *, section: str | None = None
+    ) -> Outcome[dict[str, Any]]:
+        return self.call("resource_list", {"doc": doc, "section": section})
 
-    def resource_rm(self, slug: str) -> Outcome[dict[str, Any]]:
-        return self.call("resource_rm", {"slug": slug})
+    def resource_rm(self, doc: str) -> Outcome[dict[str, Any]]:
+        return self.call("resource_rm", {"doc": doc})
 
     def resource_status(self) -> Outcome[dict[str, Any]]:
         return self.call("resource_status")
@@ -430,11 +444,13 @@ class ContextEngine:
     def resource_index_status(self) -> Outcome[dict[str, Any]]:
         return self.call("resource_index_status")
 
-    def resource_index_build(self) -> Outcome[dict[str, Any]]:
-        return self.call("resource_index_build")
+    def resource_index_build(
+        self, doc: str | None = None, *, wait: bool = False
+    ) -> Outcome[dict[str, Any]]:
+        return self.call("resource_index_build", {"doc": doc, "wait": wait})
 
-    def resource_index_rebuild(self) -> Outcome[dict[str, Any]]:
-        return self.call("resource_index_rebuild")
+    def resource_index_rebuild(self, doc: str | None = None) -> Outcome[dict[str, Any]]:
+        return self.call("resource_index_rebuild", {"doc": doc})
 
     # --- Persistent pot catalog helpers ---
 

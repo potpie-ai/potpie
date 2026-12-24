@@ -16,6 +16,7 @@
 
 pub mod config;
 pub mod coordinator;
+mod documents;
 pub mod endpoint;
 mod entities;
 mod history;
@@ -29,5 +30,6 @@ mod read;
 mod record;
 mod selection;
 pub mod service;
+mod snapshots;
 pub mod view;
 mod workbench;

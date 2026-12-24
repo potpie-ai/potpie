@@ -28,7 +28,7 @@ use potpie_runtime::coordinator::OperationCoordinator;
 use potpie_runtime::endpoint::{
     CompatibilityPolicy, HostIdentity, OperationEndpoint, ShutdownSignal,
 };
-use potpie_runtime::protocol::{draft_catalog_fingerprint, TYPED};
+use potpie_runtime::protocol::draft_catalog_fingerprint;
 use potpie_runtime::service::{
     build_embedder_from_config, local_store_options_from_config, EngineRuntime,
 };
@@ -253,21 +253,7 @@ impl NativeEngine {
         let payload_owned = payload_json.to_string();
         let actor_owned = actor_id.to_string();
         let result = py.detach(move || {
-            let call = if TYPED.contains(op) {
-                decode_payload(op, &payload_owned).map(Call::Catalog)
-            } else {
-                serde_json::from_str(&payload_owned)
-                    .map(|payload| Call::Extension {
-                        name: operation,
-                        payload,
-                    })
-                    .map_err(|e| {
-                        BoundaryError::domain(
-                            "validation_error",
-                            format!("invalid JSON payload: {e}"),
-                        )
-                    })
-            };
+            let call = decode_payload(op, &payload_owned).map(Call::Catalog);
             match call.and_then(|call| backend.call(&PotId(pot_id), call, &actor_owned)) {
                 Ok(val) => (true, serde_json::to_string(&val).unwrap_or_default()),
                 Err(err) => (false, serde_json::to_string(&err).unwrap_or_default()),

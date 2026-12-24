@@ -9,8 +9,8 @@ use hyper::body::Bytes;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use potpie_protocol::{
-    decode_response, BoundaryError, Call, DaemonStatusResult, DestructiveIntent, ErrorCategory,
-    HandshakePayload, JsonMap, Operation, OperationRequest, OperationResult, Payload,
+    decode_payload, decode_response, BoundaryError, Call, DaemonStatusResult, DestructiveIntent,
+    ErrorCategory, HandshakePayload, Operation, OperationRequest, OperationResult, Payload,
     Request as WireRequest, RequestBody, ResponseValue, Selector, ShutdownResult,
 };
 use potpie_runtime::config::{read_daemon_connection, DaemonDiscovery, LocalStateError};
@@ -192,7 +192,7 @@ impl DaemonClient {
         pot: Option<&str>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, ClientError> {
-        self.send_untyped(operation, pot, payload, false).await
+        self.send_json(operation, pot, payload, false).await
     }
 
     /// Runs a destructive operation that the user has confirmed.
@@ -202,24 +202,21 @@ impl DaemonClient {
         pot: Option<&str>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, ClientError> {
-        self.send_untyped(operation, pot, payload, true).await
+        self.send_json(operation, pot, payload, true).await
     }
 
-    async fn send_untyped(
+    async fn send_json(
         &self,
         operation: Operation,
         pot: Option<&str>,
         payload: serde_json::Value,
         confirmed: bool,
     ) -> Result<serde_json::Value, ClientError> {
-        let payload: JsonMap = serde_json::from_value(payload)
-            .map_err(|e| ClientError::validation("invalid_json", e.to_string()))?;
-        let call = Call::Extension {
-            name: operation.as_str().to_owned(),
-            payload,
-        };
+        let payload = decode_payload(operation, &payload.to_string());
+        let call = Call::Catalog(payload.map_err(ClientError::from_protocol)?);
         match self.send(operation, pot, call, confirmed).await? {
-            ResponseValue::Extension(value) => Ok(value),
+            ResponseValue::Operation(result) => serde_json::to_value(result)
+                .map_err(|e| ClientError::validation("encode_error", e.to_string())),
             _ => Err(wrong_answer()),
         }
     }

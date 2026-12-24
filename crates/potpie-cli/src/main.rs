@@ -9,12 +9,13 @@
 
 mod client;
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
 use potpie_protocol::requests::{
-    InboxAddRequest, InboxClaimRequest, InboxCloseRequest, InboxListRequest,
+    ExportSnapshotRequest, InboxAddRequest, InboxClaimRequest, InboxCloseRequest, InboxListRequest,
     InboxMarkAppliedRequest, InboxMarkRejectedRequest, InboxShowRequest, RecordRequest,
 };
 use potpie_protocol::{JsonMap, Operation, OperationResult, Payload, Timestamp};
@@ -27,6 +28,8 @@ pub const EXIT_VALIDATION: i32 = 1;
 pub const EXIT_UNAVAILABLE: i32 = 2;
 pub const EXIT_DEGRADED: i32 = 3;
 pub const EXIT_AUTH: i32 = 4;
+/// The most text that one `resource import` sends.
+const MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -124,7 +127,7 @@ enum Commands {
     /// Graph workbench commands (`catalog`, `describe`, `read`, `propose`, `commit`, ...).
     Graph {
         #[command(subcommand)]
-        action: GraphCmd,
+        action: Box<GraphCmd>,
     },
     /// Stored document resource & hybrid FTS5+SQ8 index commands (`import`, `get`, `list`, `rm`, `status`, `index`).
     Resource {
@@ -214,29 +217,43 @@ enum InboxCmd {
 
 #[derive(Debug, Subcommand)]
 enum ResourceCmd {
+    /// Import a chunk directory as one document.
     Import {
-        slug: String,
+        /// The directory with `meta.json` and `<section>/<seq>.txt`.
+        source: PathBuf,
+        /// The document slug, such as q3-review.
         #[arg(long)]
-        title: Option<String>,
-        /// Path to a markdown/text file (or `-` for stdin).
-        #[arg(long)]
-        file: Option<String>,
-        /// Inline body text when `--file` is omitted.
-        #[arg(long)]
-        body: Option<String>,
-        #[arg(long, default_value = "markdown")]
-        source_kind: String,
+        doc: String,
+        /// Where the document came from; overrides meta.json.
         #[arg(long)]
         source_ref: Option<String>,
-    },
-    Get {
-        slug: String,
-    },
-    List,
-    Rm {
-        slug: String,
+        /// The format, such as pdf or spreadsheet.
         #[arg(long)]
-        yes: bool,
+        source_kind: Option<String>,
+        /// Import a document although some of its pages need OCR.
+        #[arg(long)]
+        allow_degraded: bool,
+    },
+    /// Read chunks by their `potpie://res/...` IDs.
+    Get {
+        #[arg(required = true)]
+        resource_ids: Vec<String>,
+        /// Also read the chunk before and after each one.
+        #[arg(long)]
+        with_neighbors: bool,
+    },
+    /// List the sections of a document.
+    List {
+        #[arg(long)]
+        doc: String,
+        #[arg(long)]
+        section: Option<String>,
+    },
+    /// Delete a document.
+    Rm {
+        doc: String,
+        #[arg(long)]
+        confirm: bool,
     },
     Status,
     Index {
@@ -248,8 +265,21 @@ enum ResourceCmd {
 #[derive(Debug, Subcommand)]
 enum ResourceIndexCmd {
     Status,
-    Build,
-    Rebuild,
+    /// Embed the passages that still wait for it.
+    Build {
+        #[arg(long)]
+        doc: Option<String>,
+        /// Embed all of them before the command returns.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Make the index again from the stored text.
+    Rebuild {
+        #[arg(long)]
+        doc: Option<String>,
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -269,9 +299,12 @@ enum PotCmd {
     Archive {
         pot_ref: String,
     },
+    /// Remove all claims and documents of a pot.
     Reset {
+        /// The pot. Reset never falls back to the active one.
+        pot_ref: String,
         #[arg(long)]
-        yes: bool,
+        confirm: bool,
     },
 }
 
@@ -447,13 +480,26 @@ enum GraphCmd {
         #[arg(long, default_value_t = 50)]
         limit: i64,
     },
+    /// Write a snapshot of the pot to a JSON file.
     Export {
+        file: PathBuf,
+        /// Replace the file when it exists.
         #[arg(long)]
-        output: Option<PathBuf>,
+        overwrite: bool,
+        /// Leave the text of documents out.
+        #[arg(long, visible_alias = "no-resources")]
+        graph_only: bool,
     },
+    /// Merge a snapshot from a JSON file into the pot.
     Import {
         file: PathBuf,
+        /// Leave the documents of the snapshot out.
+        #[arg(long, visible_alias = "no-resources")]
+        graph_only: bool,
+        /// The identity of this import. Reuse it only to retry the import.
         #[arg(long)]
+        mutation_id: Option<String>,
+        #[arg(long, short = 'y')]
         yes: bool,
     },
     JournalStatus,
@@ -635,7 +681,7 @@ async fn run(cli: Cli, home: &Path) -> Result<serde_json::Value, ClientError> {
         Commands::Pot { action } => run_pot(home, pot_ref, action).await,
         Commands::Config { action } => run_config(home, pot_ref, action),
         Commands::Daemon { action } => run_daemon(home, action).await,
-        Commands::Graph { action } => run_graph(home, pot_ref, action).await.map(document),
+        Commands::Graph { action } => run_graph(home, pot_ref, *action).await.map(document),
         Commands::Resource { action } => run_resource(home, pot_ref, action).await,
         Commands::Ui { no_open: _ } => {
             let client = DaemonClient::connect(home, true).await?;
@@ -679,23 +725,35 @@ async fn run_pot(
             let summary = pots.archive(&pot_ref).map_err(local_err)?;
             Ok(serde_json::json!({ "archived": summary }))
         }
-        PotCmd::Reset { yes } => {
-            require_yes(yes, "pot reset wipes all live entities and claims")?;
+        PotCmd::Reset { pot_ref, confirm } => {
+            require(
+                confirm,
+                "--confirm",
+                "pot reset removes all claims and documents",
+            )?;
             let client = DaemonClient::connect(home, true).await?;
             client
-                .call_confirmed(Operation::ResetContext, pot_ref, serde_json::json!({}))
+                .call_confirmed(
+                    Operation::ResetContext,
+                    Some(&pot_ref),
+                    serde_json::json!({}),
+                )
                 .await
         }
     }
 }
 
 fn require_yes(yes: bool, effect: &str) -> Result<(), ClientError> {
-    if yes {
+    require(yes, "--yes", effect)
+}
+
+fn require(given: bool, flag: &str, effect: &str) -> Result<(), ClientError> {
+    if given {
         return Ok(());
     }
     Err(ClientError::validation(
         "destructive_confirmation_required",
-        format!("{effect}; pass --yes to confirm"),
+        format!("{effect}; pass {flag} to confirm"),
     ))
 }
 
@@ -978,33 +1036,74 @@ async fn run_graph(
                 )
                 .await
         }
-        GraphCmd::Export { output } => {
-            let snap = client
-                .call(Operation::ExportSnapshot, pot_ref, serde_json::json!({}))
-                .await?;
-            if let Some(path) = output {
-                let bytes = serde_json::to_vec_pretty(&snap)
-                    .map_err(|e| ClientError::validation("encode_error", e.to_string()))?;
-                std::fs::write(&path, bytes)
-                    .map_err(|e| ClientError::validation("io_error", e.to_string()))?;
-                Ok(serde_json::json!({ "exported_to": path.display().to_string() }))
-            } else {
-                Ok(snap)
+        GraphCmd::Export {
+            file,
+            overwrite,
+            graph_only,
+        } => {
+            if file.exists() && !overwrite {
+                return Err(ClientError::validation(
+                    "validation_error",
+                    format!("{} exists; pass --overwrite to replace it", file.display()),
+                ));
             }
-        }
-        GraphCmd::Import { file, yes } => {
-            require_yes(yes, "importing a snapshot changes the graph")?;
-            let text = std::fs::read_to_string(&file)
+            let request = Payload::ExportSnapshot(ExportSnapshotRequest {
+                version: 2,
+                include_resources: !graph_only,
+                ..Default::default()
+            });
+            let OperationResult::ExportSnapshot(snapshot) = client.run(pot_ref, request).await?
+            else {
+                return Err(wrong_answer());
+            };
+            let bytes = serde_json::to_vec_pretty(&snapshot.payload)
+                .map_err(|e| ClientError::validation("encode_error", e.to_string()))?;
+            // A failure leaves the file from before as it was.
+            let partial = PathBuf::from(format!("{}.partial", file.display()));
+            std::fs::write(&partial, bytes)
+                .and_then(|()| std::fs::rename(&partial, &file))
                 .map_err(|e| ClientError::validation("io_error", e.to_string()))?;
-            let snap: serde_json::Value = serde_json::from_str(&text)
-                .map_err(|e| ClientError::validation("invalid_json", e.to_string()))?;
-            client
+            Ok(snapshot_answer(
+                &file,
+                &snapshot.format_version,
+                snapshot.entity_count,
+                snapshot.claim_count,
+                snapshot.metadata,
+            ))
+        }
+        GraphCmd::Import {
+            file,
+            graph_only,
+            mutation_id,
+            yes,
+        } => {
+            require_yes(yes, "importing a snapshot changes the graph")?;
+            let mut snapshot = read_json(Some(&file))?;
+            if graph_only {
+                if let Some(snapshot) = snapshot.as_object_mut() {
+                    snapshot.remove("resources");
+                }
+            }
+            let manifest = client
                 .call_confirmed(
                     Operation::ImportSnapshot,
                     pot_ref,
-                    serde_json::json!({ "snapshot": snap }),
+                    serde_json::json!({
+                        "version": 2,
+                        "payload": snapshot,
+                        "mutation_id": mutation_id,
+                    }),
                 )
-                .await
+                .await?;
+            let count = |name: &str| manifest[name].as_i64().unwrap_or_default();
+            let metadata = manifest["metadata"].as_object().cloned();
+            Ok(snapshot_answer(
+                &file,
+                manifest["format_version"].as_str().unwrap_or_default(),
+                count("entity_count"),
+                count("claim_count"),
+                metadata.unwrap_or_default(),
+            ))
         }
         GraphCmd::JournalStatus => {
             client
@@ -1273,118 +1372,154 @@ fn parse_pair<'a>(
         })
 }
 
+/// What `graph export` and `graph import` print.
+fn snapshot_answer(
+    file: &Path,
+    format_version: &str,
+    entities: i64,
+    claims: i64,
+    metadata: JsonMap,
+) -> serde_json::Value {
+    let mut answer = serde_json::json!({
+        "path": file.display().to_string(),
+        "location": file.display().to_string(),
+        "format_version": format_version,
+        "entities": entities,
+        "claims": claims,
+    });
+    for name in ["documents", "warnings"] {
+        if let Some(value) = metadata.get(name) {
+            answer[name] = value.clone();
+        }
+    }
+    answer
+}
+
 async fn run_resource(
     home: &Path,
     pot_ref: Option<&str>,
     action: ResourceCmd,
 ) -> Result<serde_json::Value, ClientError> {
-    let client = DaemonClient::connect(home, true).await?;
-    match action {
+    let (operation, payload) = match action {
         ResourceCmd::Import {
-            slug,
-            title,
-            file,
-            body,
-            source_kind,
+            source,
+            doc,
             source_ref,
-        } => {
-            let content = match (file, body) {
-                (Some(path), _) => read_text_or_stdin(&path)?,
-                (None, Some(text)) => text,
-                (None, None) => {
-                    return Err(ClientError::validation(
-                        "validation_error",
-                        "pass --file <path|-> or --body <text> to import a resource",
-                    ));
-                }
-            };
-            client
-                .call(
-                    Operation::ResourceImport,
-                    pot_ref,
-                    serde_json::json!({
-                        "slug": slug,
-                        "title": title,
-                        "body": content,
-                        "source_kind": source_kind,
-                        "source_ref": source_ref,
-                    }),
-                )
-                .await
+            source_kind,
+            allow_degraded,
+        } => (
+            Operation::ResourceImport,
+            serde_json::json!({
+                "doc": doc,
+                "files": read_import_files(&source)?,
+                "source_ref": source_ref,
+                "source_kind": source_kind,
+                "allow_degraded": allow_degraded,
+            }),
+        ),
+        ResourceCmd::Get {
+            resource_ids,
+            with_neighbors,
+        } => (
+            Operation::ResourceGet,
+            serde_json::json!({
+                "resource_ids": resource_ids,
+                "with_neighbors": with_neighbors,
+            }),
+        ),
+        ResourceCmd::List { doc, section } => (
+            Operation::ResourceList,
+            serde_json::json!({ "doc": doc, "section": section }),
+        ),
+        ResourceCmd::Rm { doc, confirm } => {
+            require(confirm, "--confirm", "removing a document deletes its text")?;
+            let client = DaemonClient::connect(home, true).await?;
+            let payload = serde_json::json!({ "doc": doc });
+            return client
+                .call_confirmed(Operation::ResourceRm, pot_ref, payload)
+                .await;
         }
-        ResourceCmd::Get { slug } => {
-            client
-                .call(
-                    Operation::ResourceGet,
-                    pot_ref,
-                    serde_json::json!({ "slug": slug }),
-                )
-                .await
-        }
-        ResourceCmd::List => {
-            client
-                .call(Operation::ResourceList, pot_ref, serde_json::json!({}))
-                .await
-        }
-        ResourceCmd::Rm { slug, yes } => {
-            require_yes(yes, "removing a document deletes its text")?;
-            client
-                .call_confirmed(
-                    Operation::ResourceRm,
-                    pot_ref,
-                    serde_json::json!({ "slug": slug }),
-                )
-                .await
-        }
-        ResourceCmd::Status => {
-            client
-                .call(Operation::ResourceStatus, pot_ref, serde_json::json!({}))
-                .await
-        }
+        ResourceCmd::Status => (Operation::ResourceStatus, serde_json::json!({})),
         ResourceCmd::Index { action } => match action {
-            ResourceIndexCmd::Status => {
-                client
-                    .call(
-                        Operation::ResourceIndexStatus,
-                        pot_ref,
-                        serde_json::json!({}),
-                    )
-                    .await
-            }
-            ResourceIndexCmd::Build => {
-                client
-                    .call(
-                        Operation::ResourceIndexBuild,
-                        pot_ref,
-                        serde_json::json!({}),
-                    )
-                    .await
-            }
-            ResourceIndexCmd::Rebuild => {
-                client
-                    .call(
-                        Operation::ResourceIndexRebuild,
-                        pot_ref,
-                        serde_json::json!({}),
-                    )
-                    .await
+            ResourceIndexCmd::Status => (Operation::ResourceIndexStatus, serde_json::json!({})),
+            ResourceIndexCmd::Build { doc, wait } => (
+                Operation::ResourceIndexBuild,
+                serde_json::json!({ "doc": doc, "wait": wait }),
+            ),
+            ResourceIndexCmd::Rebuild { doc, confirm } => {
+                require(confirm, "--confirm", "a rebuild replaces the index")?;
+                (
+                    Operation::ResourceIndexRebuild,
+                    serde_json::json!({ "doc": doc }),
+                )
             }
         },
-    }
+    };
+    let client = DaemonClient::connect(home, true).await?;
+    client.call(operation, pot_ref, payload).await
 }
 
-fn read_text_or_stdin(path: &str) -> Result<String, ClientError> {
-    if path == "-" {
-        let mut buf = String::new();
-        std::io::stdin().read_to_string(&mut buf).map_err(|e| {
-            ClientError::validation("io_error", format!("failed reading stdin: {e}"))
-        })?;
-        Ok(buf)
-    } else {
-        std::fs::read_to_string(path).map_err(|e| {
-            ClientError::validation("io_error", format!("failed reading '{path}': {e}"))
-        })
+/// The files of a chunk directory, by their path in it. They travel with the
+/// call, because the host may see another file system. Hidden files stay out,
+/// and so does a link that leads out of the directory.
+fn read_import_files(root: &Path) -> Result<BTreeMap<String, String>, ClientError> {
+    let refuse = |message: String| ClientError::validation("resource_import_invalid", message);
+    let base = root.canonicalize().ok().filter(|base| base.is_dir());
+    let base = base.ok_or_else(|| {
+        let message = format!("import directory not found: {}", root.display());
+        ClientError {
+            next_action: Some(
+                "point 'resource import' at a directory with meta.json and <section>/<seq>.txt"
+                    .to_owned(),
+            ),
+            ..ClientError::validation("resource_manifest_invalid", message)
+        }
+    })?;
+    let mut files = BTreeMap::new();
+    let mut left = MAX_IMPORT_BYTES;
+    let mut folders = vec![(base.clone(), String::new())];
+    while let Some((folder, prefix)) = folders.pop() {
+        let failed = |e: std::io::Error| refuse(format!("cannot read {}: {e}", folder.display()));
+        for entry in std::fs::read_dir(&folder).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            let name = entry.file_name();
+            let name = name
+                .to_str()
+                .ok_or_else(|| refuse(format!("import file name is not UTF-8: {name:?}")))?;
+            if name.starts_with('.') {
+                continue;
+            }
+            let name = format!("{prefix}{name}");
+            // Only a real folder is entered, so a link cannot make a cycle.
+            if entry.file_type().map_err(failed)?.is_dir() {
+                folders.push((entry.path(), format!("{name}/")));
+                continue;
+            }
+            let path = entry.path().canonicalize().map_err(failed)?;
+            if !path.is_file() {
+                continue;
+            }
+            if !path.starts_with(&base) {
+                return Err(refuse(format!(
+                    "{name} points outside the import directory"
+                )));
+            }
+            let mut bytes = Vec::new();
+            let file = std::fs::File::open(&path).map_err(failed)?;
+            file.take(left + 1)
+                .read_to_end(&mut bytes)
+                .map_err(failed)?;
+            left = left.checked_sub(bytes.len() as u64).ok_or_else(|| {
+                refuse(format!(
+                    "import directory exceeds {MAX_IMPORT_BYTES} bytes; split the document"
+                ))
+            })?;
+            let text = String::from_utf8(bytes)
+                .map_err(|_| refuse(format!("{name} is not UTF-8 text")))?;
+            files.insert(name, text);
+        }
     }
+    Ok(files)
 }
 
 /// Reads a JSON file, or stdin without a path or with `-`.

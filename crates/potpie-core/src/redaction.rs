@@ -33,7 +33,7 @@ fn redact_value(value: &mut Value) {
 
 /// `text` without the credentials in its JSON, or nothing if it has none
 /// (RED-2).
-fn redact_text(text: &str) -> Option<String> {
+pub fn redact_text(text: &str) -> Option<String> {
     if !text.contains('"') || !text.contains(':') {
         return None;
     }

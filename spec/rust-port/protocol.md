@@ -68,10 +68,10 @@ A request that uses any of these is refused. It is never read as another value.
 
 The runtime, the daemon, the CLI and the draft wheel use the crate's envelope, selectors, confirmations, statuses, tickets and refusals. Two parts of the contract are still open:
 
-- **Payloads and results.** `apply_preview`, `catalog`, `commit`, `commit_show`, `commit_status`, `commits`, `data_plane_status`, `describe`, `disable_rollback`, `graph_slice`, `history`, `inspect`, `journal_status`, `mutate`, `neighborhood`, `propose`, `quality`, `read`, `record`, `resolve`, `revert_preview`, `rollback_preview`, `search`, `search_entities` and the seven `inbox_*` operations use their typed payload and result. For the other 11, `EngineRuntime` still reads and writes its own shapes, so the endpoint registers them as untyped ones. `TYPED` in `crates/potpie-runtime/src/protocol.rs` is the list. The endpoint publishes its own catalog fingerprint until every operation is on it. A released client therefore gets a control ticket and can only read the daemon's status and stop it.
+- **Missing operations.** All 42 operations that the runtime serves use their typed payload and result. It refuses the other seven with `operation_unknown` until checkpoint 6: `nudge`, `processing_status`, `rebuild_commits`, `repair`, `submit_artifact`, `submit_event` and `verify_commit`. The endpoint publishes its own catalog fingerprint until it serves all 49. A released client therefore gets a control ticket and can only read the daemon's status and stop it.
 - **Host operations.** The local daemon answers `operation_unknown` to every `host.*` operation, as the reference does. Managed hosts serve them.
 
-`potpie-protocol::CATALOG_FINGERPRINT` replaces the draft fingerprint when every operation uses its typed payload and result.
+`potpie-protocol::CATALOG_FINGERPRINT` replaces the draft fingerprint when the runtime serves every operation.
 
 ## What has to match the Python engine
 
@@ -90,6 +90,8 @@ These parts are still missing, whatever the design:
 - **Code.** The `code` family is empty and says `match_mode: disabled`.
 - **Integrity.** The `integrity` report of `quality` is `partial`. The check belongs with `repair`, in checkpoint 6.
 - **Records from before 2.1.0.** Their IDs left out the details, so the draft can save one a second time. Checkpoint 3 looks for both IDs.
+
+- **Documents and snapshots in the CLI.** `resource discover` and `resource parse` do not exist yet, `resource import` takes only a chunk directory, and `graph export` writes a JSON file and no folder. Checkpoint 6 brings the parser, and checkpoint 7 the rest.
 
 ## Evidence
 

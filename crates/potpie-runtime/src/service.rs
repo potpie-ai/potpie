@@ -10,21 +10,20 @@ use potpie_core::include::Include;
 use potpie_core::journal::RestoreMode;
 use potpie_core::ontology::{GRAPH_CONTRACT_VERSION, ONTOLOGY_VERSION};
 use potpie_core::search::word_similarity;
-use potpie_core::snapshot::{normalize_snapshot_v2, validate_snapshot_merge};
 use potpie_embed_onnx::{ConfigurableEmbedder, EmbedderMode};
 use potpie_protocol::requests::{NeighborhoodRequest, ReadRequest, SearchEntitiesRequest};
 use potpie_protocol::results::{
     AgentEnvelope, DataPlaneStatus, GraphEntitySearchResult, GraphReadResult,
 };
 use potpie_protocol::{
-    BoundaryError, Call, ErrorCategory, JsonMap, Operation, OperationResult, Payload,
-    ResponseValue, RetryPosture,
+    BoundaryError, Call, ErrorCategory, JsonMap, OperationResult, Payload, ResponseValue,
+    RetryPosture,
 };
 use potpie_store_api::delta::Change;
 use potpie_store_api::{
     ClaimQuery, ClaimQueryFilter, Embedder, GraphAnalytics, GraphInspection, GraphJournal,
-    GraphMutationDoor, GraphSnapshot, InboxStore, LocalStoreOptions, MutationId, PlanStore, PotId,
-    ResourceChunk, ResourceDocument, ResourceIndex, ResourceStore, StoreError, VectorIndex,
+    GraphMutationDoor, GraphSnapshot, InboxStore, LocalStoreOptions, PlanStore, PotId,
+    ResourceIndex, ResourceStore, StoreError, VectorIndex,
 };
 use roaring::RoaringBitmap;
 use serde_json::json;
@@ -314,7 +313,7 @@ where
         &self.backend_profile
     }
 
-    fn embedder_dyn(&self) -> Option<&dyn Embedder> {
+    pub(crate) fn embedder_dyn(&self) -> Option<&dyn Embedder> {
         self.embedder.as_deref().map(|e| e as &dyn Embedder)
     }
 
@@ -329,17 +328,11 @@ where
             Call::Catalog(payload) => self
                 .execute(pot_id, payload, actor_id)
                 .map(ResponseValue::Operation),
-            Call::Extension { name, payload } => {
-                let operation = Operation::from_name(&name).ok_or_else(|| unregistered(&name))?;
-                self.dispatch(pot_id, operation, &payload.into())
-                    .map(ResponseValue::Extension)
-            }
+            Call::Extension { name, .. } => Err(unregistered(&name)),
         }
     }
 
-    /// Runs an operation that uses its typed payload and result.
-    ///
-    /// `crate::protocol::typed` names them.
+    /// Runs one operation of the catalog.
     pub fn execute(
         &self,
         pot_id: &PotId,
@@ -385,6 +378,7 @@ where
                     ttl_seconds: None,
                     actor: actor_id,
                     message: "record",
+                    settle: None,
                 };
                 let written = self.write(pot_id, &ask)?;
                 let receipt = record::receipt(pot_id, &prepared, written);
@@ -396,6 +390,7 @@ where
                     ttl_seconds: None,
                     actor: actor_id,
                     message: "mutate",
+                    settle: None,
                 };
                 let answer = match plans::parse(pot_id, &request.mutation, None) {
                     Ok(request) => {
@@ -421,6 +416,7 @@ where
                             ttl_seconds: request.ttl_seconds,
                             actor: actor_id,
                             message: "commit",
+                            settle: None,
                         };
                         writes.prepare(&ask, false)?
                     }
@@ -527,30 +523,40 @@ where
             }
             Payload::DisableRollback(_) => journal::disable_rollback(&*self.graph, pot_id)
                 .map(OperationResult::DisableRollback),
+            Payload::ExportSnapshot(request) => self
+                .export_snapshot(pot_id, &request)
+                .map(OperationResult::ExportSnapshot),
+            Payload::ImportSnapshot(request) => self
+                .import_snapshot(pot_id, request, actor_id)
+                .map(OperationResult::ImportSnapshot),
+            Payload::ResetContext(request) => self
+                .reset_context(pot_id, request.mutation_id, actor_id)
+                .map(OperationResult::ResetContext),
+            Payload::ResourceImport(request) => self
+                .import_document(pot_id, request, actor_id)
+                .map(OperationResult::ResourceImport),
+            Payload::ResourceGet(request) => self
+                .get_chunks(pot_id, &request)
+                .map(OperationResult::ResourceGet),
+            Payload::ResourceList(request) => self
+                .list_sections(pot_id, &request)
+                .map(OperationResult::ResourceList),
+            Payload::ResourceRm(request) => self
+                .delete_document(pot_id, &request.doc, actor_id)
+                .map(OperationResult::ResourceRm),
+            Payload::ResourceStatus(_) => self
+                .store_status(pot_id)
+                .map(OperationResult::ResourceStatus),
+            Payload::ResourceIndexStatus(_) => self
+                .index_status(pot_id)
+                .map(OperationResult::ResourceIndexStatus),
+            Payload::ResourceIndexBuild(request) => self
+                .build_index(pot_id, &request)
+                .map(OperationResult::ResourceIndexBuild),
+            Payload::ResourceIndexRebuild(request) => self
+                .rebuild_index(pot_id, request.doc.as_deref())
+                .map(OperationResult::ResourceIndexRebuild),
             other => Err(unregistered(other.operation().as_str())),
-        }
-    }
-
-    /// Runs an operation that still reads and writes the draft's own shapes.
-    pub fn dispatch(
-        &self,
-        pot_id: &PotId,
-        operation: Operation,
-        payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        match operation {
-            Operation::ExportSnapshot => self.op_export_snapshot(pot_id),
-            Operation::ImportSnapshot => self.op_import_snapshot(pot_id, payload),
-            Operation::ResetContext => self.op_reset_context(pot_id, payload),
-            Operation::ResourceImport => self.op_resource_import(pot_id, payload),
-            Operation::ResourceGet => self.op_resource_get(pot_id, payload),
-            Operation::ResourceList => self.op_resource_list(pot_id),
-            Operation::ResourceRm => self.op_resource_rm(pot_id, payload),
-            Operation::ResourceStatus => self.op_resource_status(pot_id),
-            Operation::ResourceIndexStatus => self.op_resource_index_status(pot_id),
-            Operation::ResourceIndexBuild => self.op_resource_index_build(pot_id),
-            Operation::ResourceIndexRebuild => self.op_resource_index_rebuild(pot_id),
-            other => Err(unregistered(other.as_str())),
         }
     }
 
@@ -567,7 +573,11 @@ where
         self.index_claims(pot_id, &claims)
     }
 
-    fn index_claims(&self, pot_id: &PotId, claims: &[ClaimRow]) -> Result<(), StoreError> {
+    pub(crate) fn index_claims(
+        &self,
+        pot_id: &PotId,
+        claims: &[ClaimRow],
+    ) -> Result<(), StoreError> {
         let Some(embedder) = &self.embedder else {
             return Ok(());
         };
@@ -614,7 +624,7 @@ where
         self.index_claims(pot_id, &claims).map_err(store_to_proto)
     }
 
-    fn writes<'a>(&'a self, pot_id: &'a PotId) -> Plans<'a, G, P> {
+    pub(crate) fn writes<'a>(&'a self, pot_id: &'a PotId) -> Plans<'a, G, P> {
         Plans {
             graph: &self.graph,
             plans: &self.plans,
@@ -623,7 +633,7 @@ where
     }
 
     /// Plans and commits in one call.
-    fn write(&self, pot_id: &PotId, ask: &Ask<'_>) -> Result<Written, BoundaryError> {
+    pub(crate) fn write(&self, pot_id: &PotId, ask: &Ask<'_>) -> Result<Written, BoundaryError> {
         let written = self.writes(pot_id).write(ask)?;
         if let Written::Ended(commit) = &written {
             self.index_written(pot_id, commit)?;
@@ -687,15 +697,18 @@ where
                 measured.is_some_and(|&measured| measured >= least)
             });
         }
-        let mut passages = match (&self.resources, question.passages()) {
+        let passages = match (&self.resources, question.passages()) {
             (Some(resources), Some(limit)) => resources
-                .search_resources(pot_id, query, self.embedder_dyn(), limit)
+                .search_resources(
+                    pot_id,
+                    query,
+                    question.document(),
+                    self.embedder_dyn(),
+                    limit,
+                )
                 .map_err(store_to_proto)?,
             _ => Vec::new(),
         };
-        if let Some(document) = question.document() {
-            passages.retain(|hit| hit.doc_slug == document);
-        }
         let words = query.to_lowercase();
         let similarity = |claim: &ClaimRow| {
             let measured = similar.get(&claim_vector_id(claim)).copied();
@@ -815,66 +828,6 @@ where
             .collect())
     }
 
-    fn op_export_snapshot(&self, pot_id: &PotId) -> Result<serde_json::Value, BoundaryError> {
-        let snap = self.graph.export_snapshot(pot_id).map_err(store_to_proto)?;
-        serde_json::to_value(snap)
-            .map_err(|e| BoundaryError::domain("snapshot_error", e.to_string()))
-    }
-
-    fn op_import_snapshot(
-        &self,
-        pot_id: &PotId,
-        payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let raw_snap = payload.get("snapshot").unwrap_or(payload);
-        let normalized = normalize_snapshot_v2(raw_snap, pot_id.as_str())
-            .map_err(|e| BoundaryError::domain("validation_error", e.to_string()))?;
-
-        let existing = self.graph.export_snapshot(pot_id).map_err(store_to_proto)?;
-        if !existing.entities.is_empty() || !existing.claims.is_empty() {
-            validate_snapshot_merge(&existing.entities, &existing.claims, &normalized)
-                .map_err(|e| BoundaryError::domain("snapshot_merge_conflict", e.to_string()))?;
-        }
-
-        let expected = self.graph.current_version(pot_id).map_err(store_to_proto)?;
-        let applied = self
-            .graph
-            .import_snapshot(pot_id, &normalized, expected)
-            .map_err(store_to_proto)?;
-
-        self.index_pot_claims(pot_id).map_err(store_to_proto)?;
-
-        Ok(serde_json::json!({
-            "ok": true,
-            "disposition": applied.disposition,
-            "revision": applied.revision.0,
-            "entities_written": applied.result.entities_written,
-            "claims_written": applied.result.claims_written,
-            "commit_id": applied.result.commit_id,
-        }))
-    }
-
-    fn op_reset_context(
-        &self,
-        pot_id: &PotId,
-        payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let mid = payload
-            .get("mutation_id")
-            .and_then(serde_json::Value::as_str)
-            .map(|s| MutationId(s.to_string()));
-        let applied = self
-            .graph
-            .reset_pot(pot_id, mid.as_ref())
-            .map_err(store_to_proto)?;
-        let _ = self.vectors.clear_pot(pot_id);
-        Ok(serde_json::json!({
-            "ok": true,
-            "disposition": applied.disposition,
-            "revision": applied.revision.0,
-        }))
-    }
-
     fn require_inbox(&self) -> Result<&dyn InboxStore, BoundaryError> {
         self.inbox.as_deref().ok_or_else(|| {
             BoundaryError::domain(
@@ -886,219 +839,6 @@ where
             .next_action("Use a host profile that wires GraphInboxStorePort.")
         })
     }
-
-    // -----------------------------------------------------------------------
-    // Resource store & hybrid FTS5+SQ8 index operations (8 ops)
-    // -----------------------------------------------------------------------
-
-    fn require_resources(&self) -> Result<&Arc<dyn ResourceBackend>, BoundaryError> {
-        self.resources.as_ref().ok_or_else(|| {
-            unavailable(
-                "resource_store_unavailable",
-                "no resource store configured on runtime",
-            )
-        })
-    }
-
-    fn op_resource_import(
-        &self,
-        pot_id: &PotId,
-        payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let resources = self.require_resources()?;
-        let slug = payload
-            .get("slug")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| BoundaryError::domain("validation_error", "slug is required"))?
-            .to_string();
-        let title = payload
-            .get("title")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(&slug)
-            .to_string();
-        let source_kind = payload
-            .get("source_kind")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("markdown")
-            .to_string();
-        let source_ref = payload
-            .get("source_ref")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
-
-        let chunks: Vec<ResourceChunk> = if let Some(arr) = payload.get("chunks") {
-            serde_json::from_value(arr.clone()).map_err(|e| {
-                BoundaryError::domain("validation_error", format!("invalid chunks: {e}"))
-            })?
-        } else {
-            let body = payload
-                .get("body")
-                .or_else(|| payload.get("content"))
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| {
-                    BoundaryError::domain("validation_error", "chunks or body/content is required")
-                })?;
-            chunk_markdown_document(body)
-        };
-
-        let doc = ResourceDocument {
-            pot_id: pot_id.clone(),
-            slug,
-            title,
-            source_kind,
-            source_ref,
-            imported_at: now_utc_micros(),
-            chunks,
-        };
-        let summary = resources
-            .import_resource(doc, self.embedder_dyn())
-            .map_err(store_to_proto)?;
-        serde_json::to_value(summary)
-            .map_err(|e| BoundaryError::domain("internal_error", e.to_string()))
-    }
-
-    fn op_resource_get(
-        &self,
-        pot_id: &PotId,
-        payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let resources = self.require_resources()?;
-        let slug = payload
-            .get("slug")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| BoundaryError::domain("validation_error", "slug is required"))?;
-        let doc = resources
-            .get_resource(pot_id, slug)
-            .map_err(store_to_proto)?
-            .ok_or_else(|| {
-                BoundaryError::domain("not_found", format!("resource '{slug}' not found"))
-            })?;
-        serde_json::to_value(doc)
-            .map_err(|e| BoundaryError::domain("internal_error", e.to_string()))
-    }
-
-    fn op_resource_list(&self, pot_id: &PotId) -> Result<serde_json::Value, BoundaryError> {
-        let resources = self.require_resources()?;
-        let items = resources.list_resources(pot_id).map_err(store_to_proto)?;
-        Ok(serde_json::json!({
-            "pot_id": pot_id.as_str(),
-            "count": items.len(),
-            "resources": items,
-        }))
-    }
-
-    fn op_resource_rm(
-        &self,
-        pot_id: &PotId,
-        payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let resources = self.require_resources()?;
-        let slug = payload
-            .get("slug")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| BoundaryError::domain("validation_error", "slug is required"))?;
-        let removed = resources
-            .remove_resource(pot_id, slug)
-            .map_err(store_to_proto)?;
-        Ok(serde_json::json!({
-            "pot_id": pot_id.as_str(),
-            "slug": slug,
-            "removed": removed,
-        }))
-    }
-
-    fn op_resource_status(&self, pot_id: &PotId) -> Result<serde_json::Value, BoundaryError> {
-        let resources = self.require_resources()?;
-        let status = resources
-            .resource_index_status(pot_id)
-            .map_err(store_to_proto)?;
-        let docs = resources.list_resources(pot_id).map_err(store_to_proto)?;
-        Ok(serde_json::json!({
-            "pot_id": pot_id.as_str(),
-            "index": status,
-            "resources": docs,
-        }))
-    }
-
-    fn op_resource_index_status(&self, pot_id: &PotId) -> Result<serde_json::Value, BoundaryError> {
-        let resources = self.require_resources()?;
-        let status = resources
-            .resource_index_status(pot_id)
-            .map_err(store_to_proto)?;
-        serde_json::to_value(status)
-            .map_err(|e| BoundaryError::domain("internal_error", e.to_string()))
-    }
-
-    fn op_resource_index_build(&self, pot_id: &PotId) -> Result<serde_json::Value, BoundaryError> {
-        let resources = self.require_resources()?;
-        let status = resources
-            .build_resource_index(pot_id, self.embedder_dyn())
-            .map_err(store_to_proto)?;
-        serde_json::to_value(status)
-            .map_err(|e| BoundaryError::domain("internal_error", e.to_string()))
-    }
-
-    fn op_resource_index_rebuild(
-        &self,
-        pot_id: &PotId,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let resources = self.require_resources()?;
-        let status = resources
-            .rebuild_resource_index(pot_id, self.embedder_dyn())
-            .map_err(store_to_proto)?;
-        serde_json::to_value(status)
-            .map_err(|e| BoundaryError::domain("internal_error", e.to_string()))
-    }
-}
-
-/// Split raw markdown/text into heading-scoped `ResourceChunk`s when the caller
-/// passes `body`/`content` rather than pre-split `chunks`.
-fn chunk_markdown_document(body: &str) -> Vec<ResourceChunk> {
-    let mut chunks = Vec::new();
-    let mut current_heading: Option<String> = None;
-    let mut current_lines: Vec<&str> = Vec::new();
-
-    let flush =
-        |chunks: &mut Vec<ResourceChunk>, heading: &Option<String>, lines: &mut Vec<&str>| {
-            let text = lines.join("\n").trim().to_string();
-            lines.clear();
-            if text.is_empty() {
-                return;
-            }
-            let ord = chunks.len() as u32;
-            chunks.push(ResourceChunk {
-                chunk_id: format!("c-{}", ord + 1),
-                heading: heading.clone(),
-                body: text,
-                ordinal: ord,
-            });
-        };
-
-    for line in body.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('#') {
-            flush(&mut chunks, &current_heading, &mut current_lines);
-            let h = trimmed.trim_start_matches('#').trim();
-            current_heading = if h.is_empty() {
-                None
-            } else {
-                Some(h.to_string())
-            };
-        } else {
-            current_lines.push(line);
-        }
-    }
-    flush(&mut chunks, &current_heading, &mut current_lines);
-
-    if chunks.is_empty() && !body.trim().is_empty() {
-        chunks.push(ResourceChunk {
-            chunk_id: "c-1".to_string(),
-            heading: None,
-            body: body.trim().to_string(),
-            ordinal: 0,
-        });
-    }
-    chunks
 }
 
 pub fn store_to_proto(err: StoreError) -> BoundaryError {
@@ -1124,6 +864,17 @@ pub fn store_to_proto(err: StoreError) -> BoundaryError {
             BoundaryError::domain("validation_error", msg)
         }
         StoreError::Journal(refusal) => BoundaryError::domain(refusal.code, refusal.message),
+        StoreError::Document(refusal) => {
+            let error = BoundaryError::domain(refusal.code, refusal.message);
+            let error = match refusal.detail {
+                Some(detail) => error.detail("detail", detail),
+                None => error,
+            };
+            match refusal.next_action {
+                Some(action) => error.next_action(action),
+                None => error,
+            }
+        }
         StoreError::EmbedderMismatch { expected, actual } => BoundaryError::domain(
             "embedder_mismatch",
             format!(

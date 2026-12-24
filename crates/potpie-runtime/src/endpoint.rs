@@ -1167,59 +1167,69 @@ mod tests {
         assert_eq!(shown["ok"], false);
         assert_eq!(shown["item"], serde_json::Value::Null);
 
-        // 2. All 8 resource ops + hybrid search
-        let imp = call(
+        // 2. The documents, and a search that finds one
+        let meta = serde_json::json!({ "sections": [
+            { "slug": "tokens", "title": "Tokens", "summary": "How tokens expire",
+              "chunks": [{ "seq": 0, "label": "Expiry" }] },
+            { "slug": "rotation", "title": "Rotation", "summary": "When keys rotate",
+              "chunks": [{ "seq": 0, "label": "Schedule" }] },
+        ]});
+        let imported = call(
             "res-1",
             "resource_import",
             serde_json::json!({
-                "slug": "auth-rfc",
-                "title": "Auth Gateway RFC",
-                "body": "# Tokens\nExpired JWTs return ERR_TOKEN_EXPIRED with HTTP 401.\n# Rotation\nRotate keys every 30 days."
+                "doc": "auth-rfc",
+                "files": {
+                    "meta.json": meta.to_string(),
+                    "tokens/0000.txt": "Expired JWTs return ERR_TOKEN_EXPIRED with HTTP 401.",
+                    "rotation/0000.txt": "Rotate keys every 30 days.",
+                }
             }),
         )
         .await;
-        assert_eq!(imp["chunk_count"], 2);
+        assert_eq!(imported["manifest"]["revision"], 1);
+        assert_eq!(imported["graph"]["ok"], true);
+        assert_eq!(imported["missing_claim_keys"], serde_json::json!([]));
+        assert_eq!(imported["index"]["chunks"], 2);
 
         let got = call(
             "res-2",
             "resource_get",
-            serde_json::json!({ "slug": "auth-rfc" }),
+            serde_json::json!({ "resource_ids": ["potpie://res/auth-rfc/rotation/0000@rev1"] }),
         )
         .await;
-        assert_eq!(got["chunks"].as_array().unwrap().len(), 2);
+        assert_eq!(got["status"], "success");
+        assert_eq!(got["chunks"][0]["text"], "Rotate keys every 30 days.");
 
-        let rlist = call("res-3", "resource_list", serde_json::json!({})).await;
-        assert_eq!(rlist["count"], 1);
+        let doc = serde_json::json!({ "doc": "auth-rfc" });
+        let listed = call("res-3", "resource_list", doc.clone()).await;
+        assert_eq!(listed["sections"][1]["slug"], "rotation");
 
-        let rstatus = call("res-4", "resource_status", serde_json::json!({})).await;
-        assert_eq!(rstatus["index"]["indexed_windows"], 2);
+        let none = serde_json::json!({});
+        let status = call("res-4", "resource_status", none.clone()).await;
+        assert_eq!(status["documents"], 1);
+        let index = call("res-5", "resource_index_status", none.clone()).await;
+        assert_eq!(
+            (&index["chunks"], &index["ready"]),
+            (&2.into(), &true.into())
+        );
+        let built = call("res-6", "resource_index_build", none.clone()).await;
+        assert_eq!(built["remaining"], 0);
+        let rebuilt = call("res-7", "resource_index_rebuild", none).await;
+        assert_eq!(rebuilt["reports"][0]["chunks"], 2);
 
-        let ridx_status = call("res-5", "resource_index_status", serde_json::json!({})).await;
-        assert_eq!(ridx_status["backend"], "sqlite-wal-fts5+sq8");
-
-        let ridx_build = call("res-6", "resource_index_build", serde_json::json!({})).await;
-        assert_eq!(ridx_build["pending_windows"], 0);
-
-        let ridx_rebuild = call("res-7", "resource_index_rebuild", serde_json::json!({})).await;
-        assert_eq!(ridx_rebuild["indexed_windows"], 2);
-
-        // Hybrid search returns resource hits alongside graph claims!
         let search = call(
             "res-search",
             "search",
             serde_json::json!({ "query": "ERR_TOKEN_EXPIRED" }),
         )
         .await;
-        assert_eq!(search["items"][0]["include"], "resources");
-        assert_eq!(search["items"][0]["payload"]["doc"], "auth-rfc");
+        let items = search["items"].as_array().unwrap();
+        let passage = items.iter().find(|item| item["include"] == "resources");
+        assert_eq!(passage.unwrap()["payload"]["doc"], "auth-rfc");
 
-        let rm = call(
-            "res-8",
-            "resource_rm",
-            serde_json::json!({ "slug": "auth-rfc" }),
-        )
-        .await;
-        assert_eq!(rm["removed"], true);
+        let removed = call("res-8", "resource_rm", doc).await;
+        assert_eq!(removed["removed"], true, "{removed}");
     }
 
     #[tokio::test]

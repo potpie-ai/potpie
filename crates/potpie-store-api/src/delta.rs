@@ -17,7 +17,7 @@ use potpie_core::journal::{
     changed_fields, AccessLevel, CommitHeader, JournalError, JournalRecord, JournalRecordKind,
     JournalState, RecordChange, RestoreRecord, INVALID_JOURNAL,
 };
-use potpie_core::mutations::{ClosedClaim, EdgeUpsert, InvalidationOp, MutationBatch};
+use potpie_core::mutations::{ClosedClaim, EdgeUpsert, InvalidationOp, MutationBatch, ReviewMark};
 use potpie_core::ontology::{EntityLabel, EvidenceStrength, TruthClass};
 use potpie_core::settle::{settle, settled_row};
 use potpie_core::snapshot::SnapshotV2;
@@ -186,6 +186,9 @@ impl Delta {
         let mut claims_closed = 0;
         for invalidation in &batch.invalidations {
             claims_closed += write.invalidate(invalidation)?.len();
+        }
+        for mark in &batch.reviews {
+            write.ask_for_review(mark)?;
         }
         let mut scopes = BTreeSet::new();
         for (index, edge) in batch.edge_upserts.iter().enumerate() {
@@ -513,6 +516,22 @@ impl<'a, V: ClaimView> Write<'a, V> {
             }
         }
         Ok(closed)
+    }
+
+    /// Marks a claim that is still open (`DOC-5`).
+    fn ask_for_review(&mut self, mark: &ReviewMark) -> Result<(), V::Error> {
+        let Some(mut claim) = self.claim(&mark.record_id)? else {
+            return Ok(());
+        };
+        if claim.interval.end().is_some() {
+            return Ok(());
+        }
+        claim.properties.extend([
+            ("evidence_review_required".to_owned(), json!(true)),
+            ("evidence_review_reason".to_owned(), json!(mark.reason)),
+            ("evidence_review_refs".to_owned(), json!(mark.refs)),
+        ]);
+        self.set_claim(claim)
     }
 
     /// Stores `row` as it was settled, and closes what it supersedes.

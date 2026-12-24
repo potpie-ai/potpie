@@ -81,4 +81,14 @@ expect_violation DurablePlan DurablePlanRevision.cfg FailedMeansAbsent
 expect_violation DurablePlan DurablePlanSplit.cfg LandsOnce
 
 echo
+echo "== Rust-port DocumentHalf contract (texts and graph in two stores) =="
+run_tlc DocumentHalf DocumentHalf.cfg
+
+echo
+echo "== Rust-port DocumentHalf without each part of its stamp (must fail) =="
+expect_violation DocumentHalf DocumentHalfReplay.cfg NewerChangeStays
+expect_violation DocumentHalf DocumentHalfUpTo.cfg NewerChangeStays
+expect_violation DocumentHalf DocumentHalfStamp.cfg DoneIsDone
+
+echo
 echo "All Rust-port TLA+ specifications passed."

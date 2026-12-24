@@ -242,3 +242,24 @@ Kani proves SCP-1, SCP-2 and the bounds of SCP-6 for every combination of kinds.
 The status and the change of a plan are separate records. The change is written once, so a step of the status costs the same for every size of change.
 
 `tla/DurablePlan.tla` checks PLN-2 to PLN-6 with three callers that can stop at every step. Three weaker versions must fail: a started plan that expires, a revision that is compared before the receipt, and a comparison outside the transaction of the write.
+
+## 19. Documents (`potpie_core::document`)
+
+A document is a set of sections, and a section is a list of numbered chunks of text. The files of an import and of a snapshot are the contract. How a store keeps the texts is its own choice.
+
+- **DOC-1 (One Spelling):** A chunk ID is `potpie://res/<doc>/<section>/<seq>`, with a sequence of at least four digits, and `@rev<n>` for one revision. Every other spelling is refused, so equal chunks have equal IDs. An ID without a revision is refused as ambiguous once the document has had more than one, because the reader cannot know which text the ID was written for.
+- **DOC-2 (Checked First):** An import is checked as a whole before anything is stored: names, sizes, slugs, labels, and one text for every chunk that the manifest names.
+- **DOC-3 (New Revision for New Content):** An import with the same content is the same revision. A summary that an agent wrote survives an import that has none.
+- **DOC-4 (Never Back):** The revisions of a slug only go up, also after the document was deleted. A chunk ID therefore never comes to mean another text.
+- **DOC-5 (Review):** If a new revision changes or removes a section, the graph write of that import marks every open claim that cites a chunk of the section. The claim stays open. A stored revision names the sections that still wait for this, so an import that was interrupted marks them when it is repeated.
+- **DOC-6 (Checked Snapshot):** A snapshot of documents is stored only if each file belongs to a manifest and each manifest has its files, for every revision. A document that is stored already must be identical.
+
+## 20. Two Stores, One Call (`potpie_runtime::documents`)
+
+The texts and the graph are in two stores that share no transaction.
+
+- **DOC-7 (Order):** An import stores the texts first and then writes the graph, so a claim never cites a text that is not there. A deletion, a reset and a snapshot import write the graph first. If the process stops between the two halves, the same call again completes them. The graph half lands once: an import and a deletion have a key made from the document and its revision, and a reset and a snapshot import have the caller's mutation ID.
+- **DOC-8 (Late Half):** The texts carry the graph revision at which they last changed. The second half of a reset or a snapshot import that landed at revision `R` acts only on documents that last changed before `R`, and stamps them with `R`, also if they are already as it wants them. A late retry therefore never removes a newer import and never brings back a document that was deleted since.
+- **DOC-9 (Index in the Same Write):** The word index changes in the transaction that stores the texts, so a search never misses a stored text and never finds a deleted one. Only changed chunks are indexed again. Vectors follow after it. A window without a vector is pending, and a failure to embed never fails an import.
+
+`tla/DocumentHalf.tla` checks DOC-7 and DOC-8 with two resets, two snapshot imports and a caller that can stop between the halves. Three weaker versions must fail: a retry that compares no revision, one that also acts on documents of its own revision, and one that stamps only what it changes.

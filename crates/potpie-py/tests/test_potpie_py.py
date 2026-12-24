@@ -399,13 +399,19 @@ def test_inbox_and_sqlite_fts5_resources_persist_across_reopen(tmp_path: Path) -
         assert isinstance(applied_out, Success)
         assert applied_out.value["item"]["status"] == "applied"
 
+        section = {"title": "Errors", "summary": "What each error means"}
+        chunks = [{"seq": 0, "label": "Expiry"}, {"seq": 1, "label": "Refresh"}]
+        meta = {"sections": [{"slug": "errors", "chunks": chunks, **section}]}
         imp_out = eng.resource_import(
             "oauth-spec",
-            title="OAuth Token Spec",
-            body="# Errors\nExpired tokens return ERR_OAUTH_EXPIRED.\n# Refresh\nUse refresh tokens.",
+            {
+                "meta.json": json.dumps(meta),
+                "errors/0000.txt": "Expired tokens return ERR_OAUTH_EXPIRED.",
+                "errors/0001.txt": "Use refresh tokens.",
+            },
         )
         assert isinstance(imp_out, Success)
-        assert imp_out.value["chunk_count"] == 2
+        assert imp_out.value["graph"]["ok"] is True
 
     # Reopen from disk and confirm LMDB inbox + SQLite FTS5 + disk SQ8 vectors survive.
     with create_engine(home_dir=home, pot_id="pot-full", memory_budget_mb=0) as eng2:
@@ -416,20 +422,17 @@ def test_inbox_and_sqlite_fts5_resources_persist_across_reopen(tmp_path: Path) -
 
         idx_out = eng2.resource_index_status()
         assert isinstance(idx_out, Success)
-        assert idx_out.value["backend"] == "sqlite-wal-fts5+sq8"
-        assert idx_out.value["indexed_windows"] == 2
+        assert idx_out.value["chunks"] == 2
 
         res_out = eng2.search("ERR_OAUTH_EXPIRED")
         assert isinstance(res_out, Success)
-        found = res_out.value["items"][0]
-        assert (found["include"], found["payload"]["doc"]) == (
-            "resources",
-            "oauth-spec",
-        )
+        items = res_out.value["items"]
+        passages = [one for one in items if one["include"] == "resources"]
+        assert passages[0]["payload"]["doc"] == "oauth-spec"
 
         rebuilt_out = eng2.resource_index_rebuild()
         assert isinstance(rebuilt_out, Success)
-        assert rebuilt_out.value["indexed_windows"] == 2
+        assert rebuilt_out.value["reports"][0]["chunks"] == 2
 
         removed_out = eng2.resource_rm("oauth-spec")
         assert isinstance(removed_out, Success)

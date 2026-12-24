@@ -1,10 +1,6 @@
 //! What the runtime serves of the wire protocol, and what each operation locks.
 //!
-//! `potpie-protocol` owns the contract. An operation in [`TYPED`] follows it.
-//! The runtime still reads and writes its own shapes for the others, so it
-//! registers them as untyped ones until each group moves.
-
-use std::borrow::Cow;
+//! `potpie-protocol` owns the contract.
 
 use potpie_protocol::{Operation, OperationSet, Safety, Served, PROTOCOL_VERSION};
 use sha2::{Digest, Sha256};
@@ -20,41 +16,7 @@ const NOT_IMPLEMENTED: OperationSet = OperationSet::EMPTY
     .with(Operation::SubmitArtifact)
     .with(Operation::ProcessingStatus);
 
-/// The operations that use their typed payload and result.
-pub const TYPED: OperationSet = OperationSet::EMPTY
-    .with(Operation::ApplyPreview)
-    .with(Operation::Catalog)
-    .with(Operation::Commit)
-    .with(Operation::CommitShow)
-    .with(Operation::CommitStatus)
-    .with(Operation::Commits)
-    .with(Operation::DataPlaneStatus)
-    .with(Operation::Describe)
-    .with(Operation::DisableRollback)
-    .with(Operation::GraphSlice)
-    .with(Operation::History)
-    .with(Operation::InboxAdd)
-    .with(Operation::InboxClaim)
-    .with(Operation::InboxClose)
-    .with(Operation::InboxList)
-    .with(Operation::InboxMarkApplied)
-    .with(Operation::InboxMarkRejected)
-    .with(Operation::InboxShow)
-    .with(Operation::Inspect)
-    .with(Operation::JournalStatus)
-    .with(Operation::Mutate)
-    .with(Operation::Neighborhood)
-    .with(Operation::Propose)
-    .with(Operation::Quality)
-    .with(Operation::Read)
-    .with(Operation::Record)
-    .with(Operation::Resolve)
-    .with(Operation::RevertPreview)
-    .with(Operation::RollbackPreview)
-    .with(Operation::Search)
-    .with(Operation::SearchEntities);
-
-/// The engine operations that `EngineRuntime::call` answers.
+/// The engine operations that `EngineRuntime::execute` answers.
 pub fn implemented() -> impl Iterator<Item = Operation> {
     OperationSet::ENGINE
         .iter()
@@ -63,26 +25,21 @@ pub fn implemented() -> impl Iterator<Item = Operation> {
 
 pub fn served() -> Served {
     Served {
-        operations: TYPED,
-        extensions: implemented()
-            .filter(|operation| !TYPED.contains(*operation))
-            .map(|operation| Cow::Borrowed(operation.as_str()))
-            .collect(),
+        operations: implemented().fold(OperationSet::EMPTY, OperationSet::with),
+        extensions: Default::default(),
     }
 }
 
 /// Identifies this build's catalog.
 ///
-/// It must differ from `potpie_protocol::CATALOG_FINGERPRINT` while any payload
-/// differs from the contract: a released client that saw the published value
-/// would get a full ticket and then misread the answers.
+/// It must differ from `potpie_protocol::CATALOG_FINGERPRINT` while an operation
+/// is missing: a released client that saw the published value would rely on it.
 pub fn draft_catalog_fingerprint() -> String {
     let mut hasher = Sha256::new();
     hasher.update(format!("draft-v{PROTOCOL_VERSION}:"));
     for operation in implemented() {
         hasher.update(operation.as_str());
-        // A build that types more operations has another catalog.
-        hasher.update(if TYPED.contains(operation) { ":" } else { "," });
+        hasher.update(":");
     }
     hasher
         .finalize()

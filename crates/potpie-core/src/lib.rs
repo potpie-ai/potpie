@@ -8,6 +8,7 @@
 
 pub mod checks;
 pub mod claims;
+pub mod document;
 pub mod fts;
 pub mod identity;
 pub mod inbox;

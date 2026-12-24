@@ -304,23 +304,25 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(code, 0, "{applied}");
     assert_eq!(applied["item"]["status"], "applied");
 
-    let (code, rimp) = run_cli(
-        home,
-        &[
-            "resource",
-            "import",
-            "payments-runbook",
-            "--title",
-            "Payments Runbook",
-            "--body",
-            "# Errors\nTimeouts emit ERR_PAY_TIMEOUT.",
-        ],
-    );
-    assert_eq!(code, 0, "{rimp}");
-    let (code, ridx) = run_cli(home, &["resource", "index", "status"]);
-    assert_eq!(code, 0, "{ridx}");
-    assert_eq!(ridx["backend"], "sqlite-wal-fts5+sq8");
-    assert_eq!(ridx["indexed_windows"], 1);
+    let folder = home.join("runbook");
+    std::fs::create_dir_all(folder.join("errors")).unwrap();
+    let meta = serde_json::json!({ "sections": [{
+        "slug": "errors", "title": "Errors", "summary": "What each error means",
+        "chunks": [{ "seq": 0, "label": "Timeouts" }],
+    }]});
+    std::fs::write(folder.join("meta.json"), meta.to_string()).unwrap();
+    std::fs::write(folder.join(".DS_Store"), [0xff]).unwrap();
+    let chunk = folder.join("errors/0000.txt");
+    std::fs::write(chunk, "Timeouts emit ERR_PAY_TIMEOUT.").unwrap();
+    let folder = folder.to_str().unwrap();
+    let import = ["resource", "import", folder, "--doc", "payments-runbook"];
+    let (code, imported) = run_cli(home, &import);
+    assert_eq!(code, 0, "{imported}");
+    assert_eq!(imported["manifest"]["sections_added"][0], "errors");
+    let id = "potpie://res/payments-runbook/errors/0000@rev1";
+    let (code, got) = run_cli(home, &["resource", "get", id]);
+    assert_eq!(code, 0, "{got}");
+    assert_eq!(got["chunks"][0]["text"], "Timeouts emit ERR_PAY_TIMEOUT.");
     let (code, rsearch) = run_cli(home, &["search", "ERR_PAY_TIMEOUT"]);
     assert_eq!(code, 0, "{rsearch}");
     let passages = rsearch["items"].as_array().unwrap().iter();
@@ -329,6 +331,31 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
         passages.next().unwrap()["payload"]["doc"],
         "payments-runbook"
     );
+
+    // 11c. A snapshot brings back what a reset removed.
+    let snapshot = home.join("snapshot.json");
+    let snapshot = snapshot.to_str().unwrap();
+    let (code, exported) = run_cli(home, &["graph", "export", snapshot]);
+    assert_eq!(code, 0, "{exported}");
+    assert_eq!(exported["documents"], 1);
+    let (code, _) = run_cli(home, &["graph", "export", snapshot]);
+    assert_eq!(code, 1, "an export never replaces a file by itself");
+    let (code, info) = run_cli(home, &["pot", "info"]);
+    assert_eq!(code, 0, "{info}");
+    let pot = info["pot_id"].as_str().unwrap();
+    let (code, refused) = run_cli(home, &["pot", "reset", pot]);
+    assert_eq!(code, 1, "{refused}");
+    let (code, reset) = run_cli(home, &["pot", "reset", pot, "--confirm"]);
+    assert_eq!(code, 0, "{reset}");
+    assert_eq!(reset["resources_purged"], true);
+    let (code, _) = run_cli(home, &["resource", "get", id]);
+    assert_ne!(code, 2);
+    let (code, merged) = run_cli(home, &["graph", "import", snapshot, "--yes"]);
+    assert_eq!(code, 0, "{merged}");
+    assert_eq!(merged["claims"], exported["claims"]);
+    let (code, got) = run_cli(home, &["resource", "get", id]);
+    assert_eq!(code, 0, "{got}");
+    assert_eq!(got["chunks"][0]["text"], "Timeouts emit ERR_PAY_TIMEOUT.");
 
     // 12. Graceful shutdown via `daemon stop`
     let (code, stop_val) = run_cli(home, &["daemon", "stop"]);

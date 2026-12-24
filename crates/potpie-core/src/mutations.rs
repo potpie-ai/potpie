@@ -257,6 +257,10 @@ pub struct SemanticMutation {
     /// Facts about the claim itself, such as its code scope.
     #[serde(default)]
     pub extra: BTreeMap<String, serde_json::Value>,
+    /// Tells the claim apart from others between the same ends, in place of its
+    /// first evidence. Only the engine sets it, for evidence that changes.
+    #[serde(skip)]
+    pub discriminator: Option<String>,
 }
 
 impl SemanticMutation {
@@ -385,6 +389,16 @@ impl InvalidationOp {
     }
 }
 
+/// Marks an open claim whose evidence changed (`DOC-5`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewMark {
+    pub record_id: String,
+    pub claim_key: String,
+    pub reason: String,
+    /// The chunks that changed.
+    pub refs: Vec<String>,
+}
+
 /// Backend-bound canonical mutation batch produced by lowering semantic mutations.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MutationBatch {
@@ -396,6 +410,8 @@ pub struct MutationBatch {
     pub invalidations: Vec<InvalidationOp>,
     #[serde(default)]
     pub claim_resolutions: Vec<ClaimWriteResolution>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviews: Vec<ReviewMark>,
 }
 
 impl MutationBatch {
@@ -403,6 +419,7 @@ impl MutationBatch {
         !self.entity_upserts.is_empty()
             || !self.edge_upserts.is_empty()
             || !self.invalidations.is_empty()
+            || !self.reviews.is_empty()
     }
 }
 
@@ -629,6 +646,7 @@ pub fn lower_semantic_request(
         edge_upserts: distinct_edges(edge_upserts),
         invalidations,
         claim_resolutions: Vec::new(),
+        reviews: Vec::new(),
     })
 }
 
@@ -1111,9 +1129,9 @@ fn lower_claim(
     };
 
     let disc = op
-        .evidence
-        .first()
-        .map(|e| e.source_ref.as_str())
+        .discriminator
+        .as_deref()
+        .or_else(|| op.evidence.first().map(|e| e.source_ref.as_str()))
         .or(request.idempotency_key.as_deref());
 
     let claim_key = make_claim_key(

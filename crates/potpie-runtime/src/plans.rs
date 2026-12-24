@@ -43,7 +43,12 @@ pub(crate) struct Ask<'a> {
     pub actor: &'a str,
     /// What the journal says about the write.
     pub message: &'a str,
+    /// Adds what follows from the claims that are stored now. It runs again
+    /// when the write is planned again, and its part is not in the fingerprint.
+    pub settle: Option<Settle<'a>>,
 }
+
+type Settle<'a> = &'a dyn Fn(&mut MutationBatch, UtcMicros) -> Result<(), StoreError>;
 
 /// Why a request gave no plan.
 pub(crate) struct Refusal {
@@ -233,6 +238,9 @@ impl<G: GraphMutationDoor + ClaimQuery, P: PlanStore> Plans<'_, G, P> {
                 return Ok(Err(Refusal::invalid(issues, risk)));
             }
         };
+        if let Some(settle) = ask.settle {
+            settle(&mut change, now).map_err(store_to_proto)?;
+        }
         let mutation_id = MutationId(uuid::Uuid::new_v4().simple().to_string());
         let named: Vec<_> = change
             .invalidations
@@ -1007,6 +1015,7 @@ mod tests {
             ttl_seconds: None,
             actor: "test",
             message: "test",
+            settle: None,
         }
     }
 

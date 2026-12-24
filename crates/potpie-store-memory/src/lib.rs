@@ -7,6 +7,10 @@
 
 #![forbid(unsafe_code)]
 
+mod documents;
+
+pub use documents::MemoryResourceStore;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Mutex, PoisonError, RwLock};
 
@@ -346,6 +350,7 @@ impl GraphMutationDoor for MemoryGraphStore {
         &self,
         pot_id: &PotId,
         mutation_id: Option<&MutationId>,
+        provenance: Option<&ProvenanceContext>,
     ) -> Result<AppliedMutation, StoreError> {
         let reset_fp = Fingerprint::from("reset_pot");
         self.with_pot_write(pot_id, |state| {
@@ -375,7 +380,7 @@ impl GraphMutationDoor for MemoryGraphStore {
             let entities = state.entities.values().cloned();
             let delta = Delta::removal(entities, state.claims.values().cloned());
             // Prior receipts are preserved (`ReceiptsNeverLost`).
-            let header = commit(state, delta, None, false, reset_fp.as_str())?;
+            let header = commit(state, delta, provenance, false, reset_fp.as_str())?;
             let result = MutationResult {
                 commit_id: Some(header.commit_id),
                 ..MutationResult::default()
@@ -834,6 +839,8 @@ impl GraphSnapshot for MemoryGraphStore {
         pot_id: &PotId,
         snapshot: &SnapshotV2,
         expected_version: Revision,
+        execution: Option<(&MutationId, &Fingerprint)>,
+        provenance: Option<&ProvenanceContext>,
     ) -> Result<AppliedMutation, StoreError> {
         let raw =
             serde_json::to_value(snapshot).map_err(|e| StoreError::Snapshot(e.to_string()))?;
@@ -841,6 +848,20 @@ impl GraphSnapshot for MemoryGraphStore {
             .map_err(|e| StoreError::Snapshot(e.to_string()))?;
 
         self.with_pot_write(pot_id, |state| {
+            if let Some((mutation_id, fingerprint)) = execution {
+                if let Some(before) = state.receipts.get(mutation_id.as_str()) {
+                    if &before.batch_fingerprint != fingerprint {
+                        return Err(StoreError::MutationExecutionReuse {
+                            mutation_id: mutation_id.0.clone(),
+                        });
+                    }
+                    return Ok(AppliedMutation {
+                        disposition: WriteDisposition::Replayed,
+                        revision: before.revision,
+                        result: before.result.clone(),
+                    });
+                }
+            }
             if state.revision != expected_version {
                 return Err(StoreError::VersionConflict {
                     expected: expected_version,
@@ -853,7 +874,18 @@ impl GraphSnapshot for MemoryGraphStore {
                 .map_err(|e| StoreError::Snapshot(e.to_string()))?;
 
             let (delta, mut result) = Delta::of_snapshot(state, pot_id, &normalized)?;
-            result.commit_id = Some(commit(state, delta, None, true, "snapshot-import")?.commit_id);
+            let written = execution.map_or("snapshot-import", |(_, one)| one.as_str());
+            result.commit_id = Some(commit(state, delta, provenance, true, written)?.commit_id);
+            if let Some((mutation_id, fingerprint)) = execution {
+                let receipt = MutationReceipt {
+                    pot_id: pot_id.clone(),
+                    mutation_id: mutation_id.clone(),
+                    batch_fingerprint: fingerprint.clone(),
+                    revision: state.revision,
+                    result: result.clone(),
+                };
+                state.receipts.insert(mutation_id.0.clone(), receipt);
+            }
             Ok(AppliedMutation {
                 disposition: WriteDisposition::Applied,
                 revision: state.revision,
@@ -1321,360 +1353,6 @@ impl InboxStore for MemoryInboxStore {
             let refusal = item.apply(change);
             (item.clone(), refusal)
         }))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// MemoryResourceStore (Hybrid lexical + dense reference oracle)
-// ---------------------------------------------------------------------------
-
-/// One embedded chunk window: `(pot_id, slug, chunk_id, window_idx)`.
-type WindowKey = (String, String, String, usize);
-
-/// Fused score with the lexical and semantic ranks that produced it.
-type FusedRank = (f64, Option<usize>, Option<usize>);
-
-#[derive(Debug, Default)]
-pub struct MemoryResourceStore {
-    docs: RwLock<BTreeMap<(String, String), potpie_store_api::ResourceDocument>>,
-    windows: RwLock<BTreeMap<WindowKey, Vec<f32>>>,
-    embedder_ids: RwLock<BTreeMap<String, String>>,
-}
-
-impl MemoryResourceStore {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn index_doc_windows(
-        &self,
-        doc: &potpie_store_api::ResourceDocument,
-        embedder: Option<&dyn Embedder>,
-    ) -> Result<(), StoreError> {
-        use potpie_core::fts::{
-            split_embedding_windows, EMBED_WINDOW_CHARS, EMBED_WINDOW_OVERLAP_CHARS,
-        };
-        let Some(emb) = embedder else {
-            return Ok(());
-        };
-        {
-            let mut eids = self
-                .embedder_ids
-                .write()
-                .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-            if let Some(existing) = eids.get(doc.pot_id.as_str()) {
-                if existing != emb.embedder_id() {
-                    return Err(StoreError::EmbedderMismatch {
-                        expected: existing.clone(),
-                        actual: emb.embedder_id().to_string(),
-                    });
-                }
-            } else {
-                eids.insert(doc.pot_id.0.clone(), emb.embedder_id().to_string());
-            }
-        }
-        let mut wguard = self
-            .windows
-            .write()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-        wguard.retain(|(p, s, _, _), _| !(p == doc.pot_id.as_str() && s == &doc.slug));
-        for ch in &doc.chunks {
-            let text = match &ch.heading {
-                Some(h) if !h.is_empty() => format!("{h}\n{}", ch.body),
-                _ => ch.body.clone(),
-            };
-            let wins =
-                split_embedding_windows(&text, EMBED_WINDOW_CHARS, EMBED_WINDOW_OVERLAP_CHARS);
-            for (idx, win) in wins.into_iter().enumerate() {
-                let vec = emb.embed(&win)?;
-                wguard.insert(
-                    (
-                        doc.pot_id.0.clone(),
-                        doc.slug.clone(),
-                        ch.chunk_id.clone(),
-                        idx,
-                    ),
-                    vec,
-                );
-            }
-        }
-        Ok(())
-    }
-}
-
-impl potpie_store_api::ResourceStore for MemoryResourceStore {
-    fn import_resource(
-        &self,
-        doc: potpie_store_api::ResourceDocument,
-        embedder: Option<&dyn Embedder>,
-    ) -> Result<potpie_store_api::ResourceSummary, StoreError> {
-        let summary = potpie_store_api::ResourceSummary {
-            pot_id: doc.pot_id.clone(),
-            slug: doc.slug.clone(),
-            title: doc.title.clone(),
-            source_kind: doc.source_kind.clone(),
-            source_ref: doc.source_ref.clone(),
-            imported_at: doc.imported_at,
-            chunk_count: doc.chunks.len(),
-        };
-        {
-            let mut guard = self
-                .docs
-                .write()
-                .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-            guard.insert((doc.pot_id.0.clone(), doc.slug.clone()), doc.clone());
-        }
-        self.index_doc_windows(&doc, embedder)?;
-        Ok(summary)
-    }
-
-    fn get_resource(
-        &self,
-        pot_id: &PotId,
-        slug: &str,
-    ) -> Result<Option<potpie_store_api::ResourceDocument>, StoreError> {
-        let guard = self
-            .docs
-            .read()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-        Ok(guard.get(&(pot_id.0.clone(), slug.to_string())).cloned())
-    }
-
-    fn list_resources(
-        &self,
-        pot_id: &PotId,
-    ) -> Result<Vec<potpie_store_api::ResourceSummary>, StoreError> {
-        let guard = self
-            .docs
-            .read()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-        Ok(guard
-            .iter()
-            .filter(|((p, _), _)| p == pot_id.as_str())
-            .map(|(_, d)| potpie_store_api::ResourceSummary {
-                pot_id: d.pot_id.clone(),
-                slug: d.slug.clone(),
-                title: d.title.clone(),
-                source_kind: d.source_kind.clone(),
-                source_ref: d.source_ref.clone(),
-                imported_at: d.imported_at,
-                chunk_count: d.chunks.len(),
-            })
-            .collect())
-    }
-
-    fn remove_resource(&self, pot_id: &PotId, slug: &str) -> Result<bool, StoreError> {
-        let removed = {
-            let mut guard = self
-                .docs
-                .write()
-                .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-            guard
-                .remove(&(pot_id.0.clone(), slug.to_string()))
-                .is_some()
-        };
-        if removed {
-            if let Ok(mut wguard) = self.windows.write() {
-                wguard.retain(|(p, s, _, _), _| !(p == pot_id.as_str() && s == slug));
-            }
-        }
-        Ok(removed)
-    }
-}
-
-impl potpie_store_api::ResourceIndex for MemoryResourceStore {
-    fn resource_index_status(
-        &self,
-        pot_id: &PotId,
-    ) -> Result<potpie_store_api::ResourceIndexStatus, StoreError> {
-        let dguard = self
-            .docs
-            .read()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-        let mut doc_count = 0usize;
-        let mut chunk_count = 0usize;
-        for ((p, _), d) in dguard.iter() {
-            if p == pot_id.as_str() {
-                doc_count += 1;
-                chunk_count += d.chunks.len();
-            }
-        }
-        let wguard = self
-            .windows
-            .read()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-        let indexed_windows = wguard
-            .keys()
-            .filter(|(p, _, _, _)| p == pot_id.as_str())
-            .count();
-        let embedder_id = self
-            .embedder_ids
-            .read()
-            .ok()
-            .and_then(|g| g.get(pot_id.as_str()).cloned());
-        Ok(potpie_store_api::ResourceIndexStatus {
-            pot_id: pot_id.clone(),
-            backend: "memory".to_string(),
-            document_count: doc_count,
-            chunk_count,
-            indexed_windows,
-            pending_windows: 0,
-            embedder_id,
-        })
-    }
-
-    fn build_resource_index(
-        &self,
-        pot_id: &PotId,
-        embedder: Option<&dyn Embedder>,
-    ) -> Result<potpie_store_api::ResourceIndexStatus, StoreError> {
-        let docs: Vec<_> = {
-            let guard = self
-                .docs
-                .read()
-                .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-            guard
-                .iter()
-                .filter(|((p, _), _)| p == pot_id.as_str())
-                .map(|(_, d)| d.clone())
-                .collect()
-        };
-        for d in &docs {
-            self.index_doc_windows(d, embedder)?;
-        }
-        self.resource_index_status(pot_id)
-    }
-
-    fn rebuild_resource_index(
-        &self,
-        pot_id: &PotId,
-        embedder: Option<&dyn Embedder>,
-    ) -> Result<potpie_store_api::ResourceIndexStatus, StoreError> {
-        if let Ok(mut wguard) = self.windows.write() {
-            wguard.retain(|(p, _, _, _), _| p != pot_id.as_str());
-        }
-        if let Ok(mut eids) = self.embedder_ids.write() {
-            eids.remove(pot_id.as_str());
-        }
-        self.build_resource_index(pot_id, embedder)
-    }
-
-    fn search_resources(
-        &self,
-        pot_id: &PotId,
-        query: &str,
-        embedder: Option<&dyn Embedder>,
-        limit: usize,
-    ) -> Result<Vec<potpie_store_api::ResourceHit>, StoreError> {
-        use potpie_core::fts::tokenize_fts_query;
-        use potpie_core::ranking::RRF_K;
-
-        let q_tokens: Vec<String> = tokenize_fts_query(query)
-            .into_iter()
-            .map(|t| t.to_ascii_lowercase())
-            .collect();
-        if q_tokens.is_empty() || limit == 0 {
-            return Ok(Vec::new());
-        }
-
-        let dguard = self
-            .docs
-            .read()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-
-        // Lexical arm
-        let mut lex_scores: Vec<((String, String), f64)> = Vec::new();
-        let mut chunk_meta: BTreeMap<(String, String), (String, Option<String>, String)> =
-            BTreeMap::new();
-        for ((p, slug), d) in dguard.iter() {
-            if p != pot_id.as_str() {
-                continue;
-            }
-            for ch in &d.chunks {
-                let hay = format!(
-                    "{} {} {}",
-                    d.title,
-                    ch.heading.as_deref().unwrap_or(""),
-                    ch.body
-                )
-                .to_ascii_lowercase();
-                let hits = q_tokens.iter().filter(|t| hay.contains(t.as_str())).count();
-                chunk_meta.insert(
-                    (slug.clone(), ch.chunk_id.clone()),
-                    (d.title.clone(), ch.heading.clone(), ch.body.clone()),
-                );
-                if hits > 0 {
-                    lex_scores.push(((slug.clone(), ch.chunk_id.clone()), hits as f64));
-                }
-            }
-        }
-        lex_scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-        // Semantic arm (best window per chunk)
-        let mut sem_best: BTreeMap<(String, String), f32> = BTreeMap::new();
-        if let Some(emb) = embedder {
-            let qvec = emb.embed(query)?;
-            let wguard = self
-                .windows
-                .read()
-                .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-            for ((p, slug, cid, _), vec) in wguard.iter() {
-                if p != pot_id.as_str() {
-                    continue;
-                }
-                let sim = cosine_similarity(&qvec, vec);
-                let key = (slug.clone(), cid.clone());
-                sem_best
-                    .entry(key)
-                    .and_modify(|s| {
-                        if sim > *s {
-                            *s = sim;
-                        }
-                    })
-                    .or_insert(sim);
-            }
-        }
-        let mut sem_scores: Vec<((String, String), f32)> = sem_best.into_iter().collect();
-        sem_scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-        // RRF fusion
-        let mut fused: BTreeMap<(String, String), FusedRank> = BTreeMap::new();
-        for (idx, (k, _)) in lex_scores.iter().enumerate() {
-            let entry = fused.entry(k.clone()).or_insert((0.0, None, None));
-            entry.0 += 1.0 / ((RRF_K + idx + 1) as f64);
-            entry.1 = Some(idx + 1);
-        }
-        for (idx, (k, sim)) in sem_scores.iter().enumerate() {
-            if *sim <= 0.0 {
-                continue;
-            }
-            let entry = fused.entry(k.clone()).or_insert((0.0, None, None));
-            entry.0 += 1.0 / ((RRF_K + idx + 1) as f64);
-            entry.2 = Some(idx + 1);
-        }
-
-        let mut ranked: Vec<_> = fused.into_iter().collect();
-        ranked.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0).then_with(|| a.0.cmp(&b.0)));
-        ranked.truncate(limit);
-
-        let mut out = Vec::with_capacity(ranked.len());
-        for ((slug, cid), (score, lrank, srank)) in ranked {
-            if let Some((title, heading, body)) = chunk_meta.get(&(slug.clone(), cid.clone())) {
-                let snippet: String = body.chars().take(240).collect();
-                out.push(potpie_store_api::ResourceHit {
-                    pot_id: pot_id.clone(),
-                    doc_slug: slug,
-                    doc_title: title.clone(),
-                    chunk_id: cid,
-                    heading: heading.clone(),
-                    snippet,
-                    score,
-                    lexical_rank: lrank,
-                    semantic_rank: srank,
-                });
-            }
-        }
-        Ok(out)
     }
 }
 

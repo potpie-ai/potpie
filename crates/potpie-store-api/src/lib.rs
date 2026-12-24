@@ -18,6 +18,8 @@ use delta::Delta;
 use restore::{AppliedRestore, CommitFilter, CommitPage, RestoreRequest};
 
 use potpie_core::claims::{ClaimInterval, ClaimRow, UtcMicros};
+use potpie_core::document::{self, DocumentError, Imported, Manifest, ResourceId, Source};
+use potpie_core::fts::{split_embedding_windows, EMBED_WINDOW_CHARS, EMBED_WINDOW_OVERLAP_CHARS};
 use potpie_core::inbox::refuse_change;
 pub use potpie_core::inbox::{InboxRefusal, InboxStatus};
 use potpie_core::inspection::{Drawn, Overview, Walk};
@@ -147,6 +149,8 @@ pub enum StoreError {
     Snapshot(String),
     #[error(transparent)]
     Journal(#[from] JournalError),
+    #[error(transparent)]
+    Document(#[from] DocumentError),
     #[error("embedder mismatch: index bound to {expected:?}, active embedder is {actual:?}")]
     EmbedderMismatch { expected: String, actual: String },
     #[error("internal store error: {0}")]
@@ -488,6 +492,7 @@ pub trait GraphMutationDoor: Send + Sync {
         &self,
         pot_id: &PotId,
         mutation_id: Option<&MutationId>,
+        provenance: Option<&ProvenanceContext>,
     ) -> Result<AppliedMutation, StoreError>;
 }
 
@@ -543,11 +548,15 @@ pub trait GraphAnalytics: Send + Sync {
 
 pub trait GraphSnapshot: Send + Sync {
     fn export_snapshot(&self, pot_id: &PotId) -> Result<SnapshotV2, StoreError>;
+    /// Merges a snapshot. With `execution`, a repeated call finds its receipt
+    /// before anything else is checked, and writes nothing.
     fn import_snapshot(
         &self,
         pot_id: &PotId,
         snapshot: &SnapshotV2,
         expected_version: Revision,
+        execution: Option<(&MutationId, &Fingerprint)>,
+        provenance: Option<&ProvenanceContext>,
     ) -> Result<AppliedMutation, StoreError>;
 }
 
@@ -839,95 +848,135 @@ pub trait InboxStore: Send + Sync {
 }
 
 // ---------------------------------------------------------------------------
-// Resource Store & Hybrid Resource Index (BM25 + SQ8 dense windows)
+// Documents and their hybrid index (BM25 + SQ8 windows)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResourceChunk {
-    pub chunk_id: String,
-    pub heading: Option<String>,
-    pub body: String,
-    pub ordinal: u32,
+/// What the index holds of one document after a write.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Indexed {
+    pub chunks: usize,
+    pub windows: usize,
+    /// The windows that have no vector yet.
+    pub pending: usize,
+    /// The chunks that left the index, also the ones that changed.
+    pub removed_chunks: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResourceDocument {
-    pub pot_id: PotId,
-    pub slug: String,
-    pub title: String,
-    pub source_kind: String,
-    pub source_ref: Option<String>,
-    pub imported_at: UtcMicros,
-    pub chunks: Vec<ResourceChunk>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResourceSummary {
-    pub pot_id: PotId,
-    pub slug: String,
-    pub title: String,
-    pub source_kind: String,
-    pub source_ref: Option<String>,
-    pub imported_at: UtcMicros,
-    pub chunk_count: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// One chunk that a search found.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ResourceHit {
-    pub pot_id: PotId,
-    pub doc_slug: String,
-    pub doc_title: String,
-    pub chunk_id: String,
-    pub heading: Option<String>,
+    pub id: ResourceId,
+    pub section_title: String,
+    pub label: String,
+    pub source_ref: Option<String>,
     pub snippet: String,
+    pub chars: usize,
     pub score: f64,
     pub lexical_rank: Option<usize>,
     pub semantic_rank: Option<usize>,
+    /// The cosine of the best window, if the vectors found the chunk.
+    pub similarity: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResourceIndexStatus {
-    pub pot_id: PotId,
-    pub backend: String,
-    pub document_count: usize,
-    pub chunk_count: usize,
-    pub indexed_windows: usize,
-    pub pending_windows: usize,
-    pub embedder_id: Option<String>,
+    pub documents: usize,
+    pub chunks: usize,
+    pub windows: usize,
+    pub pending: usize,
+    /// The embedder that made the vectors, and their size.
+    pub embedder: Option<(String, usize)>,
 }
 
+/// The texts of a pot's documents (`DOC-1` to `DOC-8`).
+///
+/// `at` is the revision of the graph when a document changes.
 pub trait ResourceStore: Send + Sync {
-    fn import_resource(
-        &self,
-        doc: ResourceDocument,
-        embedder: Option<&dyn Embedder>,
-    ) -> Result<ResourceSummary, StoreError>;
-    fn get_resource(
+    /// Where the texts are, if they outlive the process.
+    fn location(&self) -> Option<String>;
+
+    fn documents(&self, pot_id: &PotId) -> Result<Vec<String>, StoreError>;
+
+    /// One revision of a document, or the current one.
+    fn manifest(
         &self,
         pot_id: &PotId,
-        slug: &str,
-    ) -> Result<Option<ResourceDocument>, StoreError>;
-    fn list_resources(&self, pot_id: &PotId) -> Result<Vec<ResourceSummary>, StoreError>;
-    fn remove_resource(&self, pot_id: &PotId, slug: &str) -> Result<bool, StoreError>;
+        doc: &str,
+        revision: Option<u32>,
+    ) -> Result<Option<Manifest>, StoreError>;
+
+    /// The texts of chunks that a manifest of their revision names. An ID
+    /// without a revision means the current one.
+    fn texts(&self, pot_id: &PotId, ids: &[ResourceId]) -> Result<Vec<Option<String>>, StoreError>;
+
+    /// Stores and indexes the revision that [`document::import`] makes.
+    fn import(
+        &self,
+        pot_id: &PotId,
+        doc: &str,
+        source: Source,
+        at: Revision,
+    ) -> Result<(Imported, Indexed), StoreError>;
+
+    /// Says that the claims about `revision` are marked (`DOC-5`).
+    fn reviewed(&self, pot_id: &PotId, doc: &str, revision: u32) -> Result<(), StoreError>;
+
+    fn remove(&self, pot_id: &PotId, doc: &str, at: Revision) -> Result<bool, StoreError>;
+
+    /// Removes the documents that last changed before the reset that landed at
+    /// `landed`, and returns how many (`DOC-8`).
+    fn purge(&self, pot_id: &PotId, landed: Revision) -> Result<usize, StoreError>;
+
+    /// Every revision of every document, oldest first.
+    fn export(&self, pot_id: &PotId) -> Result<Documents, StoreError>;
+
+    /// Refuses documents that differ from the stored ones (`DOC-6`).
+    fn check_publish(&self, pot_id: &PotId, documents: &Documents) -> Result<(), StoreError>;
+
+    /// Stores the documents of a snapshot that landed at `landed` (`DOC-8`).
+    fn publish(
+        &self,
+        pot_id: &PotId,
+        documents: &Documents,
+        landed: Revision,
+    ) -> Result<(), StoreError>;
 }
+
+/// Every revision of some documents, by their slug.
+pub type Documents = BTreeMap<String, Vec<document::Revision>>;
 
 pub trait ResourceIndex: Send + Sync {
     fn resource_index_status(&self, pot_id: &PotId) -> Result<ResourceIndexStatus, StoreError>;
-    fn build_resource_index(
+
+    /// Embeds up to `budget` pending windows, and returns how many it embedded
+    /// and how many are left.
+    fn embed_pending(
         &self,
         pot_id: &PotId,
-        embedder: Option<&dyn Embedder>,
-    ) -> Result<ResourceIndexStatus, StoreError>;
+        embedder: &dyn Embedder,
+        budget: usize,
+    ) -> Result<(usize, usize), StoreError>;
+
+    /// Makes the index of one document, or of all, from the texts again. The
+    /// vectors are pending after it.
     fn rebuild_resource_index(
         &self,
         pot_id: &PotId,
-        embedder: Option<&dyn Embedder>,
-    ) -> Result<ResourceIndexStatus, StoreError>;
+        doc: Option<&str>,
+    ) -> Result<Vec<(String, Indexed)>, StoreError>;
+
     fn search_resources(
         &self,
         pot_id: &PotId,
         query: &str,
+        doc: Option<&str>,
         embedder: Option<&dyn Embedder>,
         limit: usize,
     ) -> Result<Vec<ResourceHit>, StoreError>;
+}
+
+/// The text that a chunk's vectors are made from, in windows.
+pub fn embedding_windows(title: &str, label: &str, body: &str) -> Vec<String> {
+    let whole = format!("{title}\n{label}\n{body}");
+    split_embedding_windows(&whole, EMBED_WINDOW_CHARS, EMBED_WINDOW_OVERLAP_CHARS)
 }

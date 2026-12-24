@@ -8,6 +8,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use potpie_core::claims::{ClaimRow, UtcMicros};
+use potpie_core::document::ResourceId;
 use potpie_core::include::{confidence, coverage, Include, Intent, Reads};
 use potpie_core::ontology::EvidenceStrength;
 use potpie_core::ranking::{
@@ -536,7 +537,7 @@ fn rank_passages(passages: &[ResourceHit], context: &TaskContext) -> Vec<Found> 
     let candidates = passages.iter().map(|hit| {
         let place = hit.lexical_rank.into_iter().chain(hit.semantic_rank).min();
         Candidate {
-            candidate_key: format!("{}/{}", hit.doc_slug, hit.chunk_id),
+            candidate_key: hit.id.to_string(),
             payload: hit,
             strength: Some(EvidenceStrength::Attested),
             valid_at: None,
@@ -608,18 +609,27 @@ fn claim_payload(claim: &ClaimRow) -> JsonMap {
 }
 
 fn passage_payload(hit: &ResourceHit) -> JsonMap {
+    let ResourceId { doc, section, .. } = &hit.id;
     fields([
         ("kind", json!("resource_chunk")),
-        ("resource_id", json!(hit.chunk_id)),
-        ("doc", json!(hit.doc_slug)),
-        ("doc_title", json!(hit.doc_title)),
-        ("section_title", json!(hit.heading)),
+        ("resource_id", json!(hit.id.to_string())),
+        ("doc", json!(doc)),
+        ("section", json!(section)),
+        ("seq", json!(hit.id.seq)),
+        ("revision", json!(hit.id.revision)),
+        ("document_key", json!(format!("document:{doc}"))),
+        ("section_key", json!(format!("docsection:{doc}:{section}"))),
+        ("section_title", json!(hit.section_title)),
+        ("label", json!(hit.label)),
+        ("source_ref", json!(hit.source_ref)),
         ("snippet", json!(hit.snippet)),
+        ("chars", json!(hit.chars)),
         (
             "retrieval",
             json!({
                 "lexical_rank": hit.lexical_rank,
                 "semantic_rank": hit.semantic_rank,
+                "similarity": hit.similarity,
             }),
         ),
     ])

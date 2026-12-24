@@ -1,34 +1,36 @@
-//! Per-pot SQLite WAL + FTS5 `ResourceStore` and hybrid BM25 + SQ8 `ResourceIndex`.
+//! The texts of documents in one SQLite file per pot, with their hybrid index.
 //!
-//! Each pot stores its resource documents, chunks, FTS5 inverted index
-//! (`tokenize="unicode61 tokenchars '_'"`), and 900-char/150-overlap embedding
-//! windows in `<root>/<pot_dir>/resources.sqlite`. Semantic vectors for windows
-//! are stored in a dedicated disk-backed [`Sq8VectorIndex`] rooted at
-//! `<root>/_resource_vectors` so claim IDs and window IDs never share an ID space.
+//! The rules are `DOC-1` to `DOC-9` in `spec/rust-port/core-invariants.md`.
+//! Each text is stored once, from the revision on that it is new in. FTS5 reads
+//! it through a view, and the vectors of its windows are in a separate
+//! [`Sq8VectorIndex`], so that window and claim IDs never meet.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use potpie_core::claims::UtcMicros;
-use potpie_core::fts::{
-    build_fts5_match_expression, split_embedding_windows, EMBED_WINDOW_CHARS,
-    EMBED_WINDOW_OVERLAP_CHARS,
+use potpie_core::document::{
+    self, came_before, DocumentError, Imported, Manifest, ResourceId, Source,
 };
+use potpie_core::fts::build_fts5_match_expression;
 use potpie_core::identity::pot_dir_name;
+use potpie_core::redaction::redact_text;
 use potpie_store_api::{
-    DurabilityMode, Embedder, LocalStoreOptions, PotId, ResourceChunk, ResourceDocument,
-    ResourceHit, ResourceIndex, ResourceIndexStatus, ResourceStore, ResourceSummary, StoreError,
+    embedding_windows, Documents, DurabilityMode, Embedder, Indexed, LocalStoreOptions, PotId,
+    ResourceHit, ResourceIndex, ResourceIndexStatus, ResourceStore, Revision, StoreError,
     VectorIndex,
 };
 use roaring::RoaringBitmap;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use crate::vector::Sq8VectorIndex;
 
 const RRF_K: f64 = 60.0;
+/// How many windows one call to the embedder takes.
+const EMBED_BATCH: usize = 64;
+const SNIPPET_CHARS: usize = 240;
 
 struct PotSqlite {
     conn: Connection,
@@ -40,7 +42,7 @@ impl PotSqlite {
         fs::create_dir_all(dir).map_err(|e| {
             StoreError::Internal(format!("create resource dir {}: {e}", dir.display()))
         })?;
-        let db_path = dir.join("resources.sqlite");
+        let db_path = dir.join("documents.sqlite");
         let conn = Connection::open(&db_path)
             .map_err(|e| StoreError::Internal(format!("open {}: {e}", db_path.display())))?;
 
@@ -53,41 +55,70 @@ impl PotSqlite {
              PRAGMA synchronous = {sync_mode};
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
+             CREATE TABLE IF NOT EXISTS pot (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 -- The graph revision of the last reset.
+                 purged INTEGER NOT NULL
+             );
+             INSERT OR IGNORE INTO pot VALUES (1, 0);
              CREATE TABLE IF NOT EXISTS documents (
                  slug TEXT PRIMARY KEY,
-                 title TEXT NOT NULL,
-                 source_kind TEXT NOT NULL,
-                 source_ref TEXT,
-                 imported_at INTEGER NOT NULL
+                 -- NULL after the document was deleted.
+                 current INTEGER,
+                 highest INTEGER NOT NULL,
+                 -- The graph revision at which the document last changed.
+                 changed INTEGER NOT NULL,
+                 source_ref TEXT
              );
-             CREATE TABLE IF NOT EXISTS chunks (
-                 chunk_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
-                 doc_slug TEXT NOT NULL REFERENCES documents(slug) ON DELETE CASCADE,
-                 chunk_id TEXT NOT NULL,
-                 heading TEXT,
+             CREATE TABLE IF NOT EXISTS revisions (
+                 slug TEXT NOT NULL,
+                 revision INTEGER NOT NULL,
+                 manifest TEXT NOT NULL,
+                 PRIMARY KEY (slug, revision)
+             );
+             CREATE TABLE IF NOT EXISTS texts (
+                 text_id INTEGER PRIMARY KEY,
+                 slug TEXT NOT NULL,
+                 section TEXT NOT NULL,
+                 seq INTEGER NOT NULL,
+                 -- The first revision with this text. It holds until the next.
+                 since INTEGER NOT NULL,
                  body TEXT NOT NULL,
-                 ordinal INTEGER NOT NULL,
-                 UNIQUE(doc_slug, chunk_id)
+                 UNIQUE (slug, section, seq, since)
              );
-             CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
-                 doc_slug UNINDEXED,
-                 chunk_id UNINDEXED,
+             -- The chunks of the current revisions.
+             CREATE TABLE IF NOT EXISTS chunks (
+                 chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 slug TEXT NOT NULL,
+                 section TEXT NOT NULL,
+                 seq INTEGER NOT NULL,
+                 title TEXT NOT NULL,
+                 label TEXT NOT NULL,
+                 text_id INTEGER NOT NULL,
+                 -- The text without its credentials, if it has any.
+                 safe TEXT,
+                 UNIQUE (slug, section, seq)
+             );
+             CREATE VIEW IF NOT EXISTS shown AS
+                 SELECT chunk_id, title, label, COALESCE(safe, body) AS body
+                 FROM chunks JOIN texts USING (text_id);
+             CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(
                  title,
-                 heading,
+                 label,
                  body,
+                 content = 'shown',
+                 content_rowid = 'chunk_id',
                  tokenize = \"unicode61 tokenchars '_'\"
              );
              CREATE TABLE IF NOT EXISTS windows (
                  window_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 doc_slug TEXT NOT NULL REFERENCES documents(slug) ON DELETE CASCADE,
-                 chunk_id TEXT NOT NULL,
-                 window_ordinal INTEGER NOT NULL,
-                 window_text TEXT NOT NULL,
-                 indexed INTEGER NOT NULL DEFAULT 0
+                 chunk_id INTEGER NOT NULL REFERENCES chunks ON DELETE CASCADE,
+                 ordinal INTEGER NOT NULL,
+                 embedded INTEGER NOT NULL DEFAULT 0
              );
-             CREATE INDEX IF NOT EXISTS idx_chunks_slug ON chunks(doc_slug, ordinal);
-             CREATE INDEX IF NOT EXISTS idx_windows_slug ON windows(doc_slug);
-             CREATE INDEX IF NOT EXISTS idx_windows_indexed ON windows(indexed);"
+             CREATE INDEX IF NOT EXISTS windows_by_chunk ON windows (chunk_id);
+             CREATE INDEX IF NOT EXISTS windows_pending ON windows (window_id)
+                 WHERE embedded = 0;"
         ))
         .map_err(map_sql_err)?;
 
@@ -102,7 +133,14 @@ fn map_sql_err(err: rusqlite::Error) -> StoreError {
     StoreError::Internal(format!("SQLite error: {err}"))
 }
 
-/// Persistent per-pot SQLite WAL + FTS5 + SQ8 hybrid resource store and index.
+type Handle = Arc<Mutex<PotSqlite>>;
+
+fn lock(handle: &Handle) -> MutexGuard<'_, PotSqlite> {
+    // A panic rolled its transaction back, so the connection is usable.
+    handle.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The documents of each pot in SQLite, with BM25 and SQ8 search.
 pub struct SqliteResourceStore {
     root: PathBuf,
     options: LocalStoreOptions,
@@ -166,628 +204,661 @@ impl SqliteResourceStore {
         Ok(handle)
     }
 
-    fn embed_pending_windows(
+    /// Changes a pot in one transaction, and then drops the vectors of the
+    /// windows that `change` says are gone. A vector that is left behind after a
+    /// crash is harmless, because no window gets its ID again.
+    fn write<T>(
         &self,
         pot_id: &PotId,
-        conn: &mut Connection,
-        embedder: &dyn Embedder,
-    ) -> Result<(), StoreError> {
-        self.vectors.check_or_bind_embedder(
-            pot_id,
-            embedder.embedder_id(),
-            embedder.dimensions(),
-        )?;
-
-        let pending: Vec<(u32, String)> = {
-            let mut stmt = conn
-                .prepare("SELECT window_id, window_text FROM windows WHERE indexed = 0 ORDER BY window_id ASC")
-                .map_err(map_sql_err)?;
-            let rows = stmt
-                .query_map([], |row| {
-                    let id: i64 = row.get(0)?;
-                    let text: String = row.get(1)?;
-                    Ok((id as u32, text))
-                })
-                .map_err(map_sql_err)?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(map_sql_err)?);
-            }
-            out
-        };
-
-        if pending.is_empty() {
-            return Ok(());
+        change: impl FnOnce(&Transaction<'_>, &mut Vec<u32>) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let handle = self.get_or_open(pot_id)?;
+        let mut pot = lock(&handle);
+        let mut gone = Vec::new();
+        let txn = pot.conn.transaction().map_err(map_sql_err)?;
+        let answer = change(&txn, &mut gone)?;
+        txn.commit().map_err(map_sql_err)?;
+        for window in gone {
+            self.vectors.remove(pot_id, window)?;
         }
-
-        let refs: Vec<&str> = pending.iter().map(|(_, t)| t.as_str()).collect();
-        let vecs = embedder.embed_batch(&refs)?;
-        for ((wid, _), vec) in pending.iter().zip(vecs.iter()) {
-            self.vectors.upsert(pot_id, *wid, vec)?;
-        }
-
-        let tx = conn.transaction().map_err(map_sql_err)?;
-        {
-            let mut upd = tx
-                .prepare("UPDATE windows SET indexed = 1 WHERE window_id = ?1")
-                .map_err(map_sql_err)?;
-            for (wid, _) in &pending {
-                upd.execute(params![*wid as i64]).map_err(map_sql_err)?;
-            }
-        }
-        tx.commit().map_err(map_sql_err)?;
-        Ok(())
+        Ok(answer)
     }
 
-    fn status_from_conn(
+    fn read<T>(
         &self,
         pot_id: &PotId,
-        conn: &Connection,
-    ) -> Result<ResourceIndexStatus, StoreError> {
-        let document_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM documents", [], |r| r.get(0))
-            .map_err(map_sql_err)?;
-        let chunk_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
-            .map_err(map_sql_err)?;
-        let indexed_windows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM windows WHERE indexed = 1", [], |r| {
-                r.get(0)
-            })
-            .map_err(map_sql_err)?;
-        let pending_windows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM windows WHERE indexed = 0", [], |r| {
-                r.get(0)
-            })
-            .map_err(map_sql_err)?;
-        let embedder_id = self.vectors.bound_embedder(pot_id)?.map(|(id, _)| id);
+        read: impl FnOnce(&Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let handle = self.get_or_open(pot_id)?;
+        let pot = lock(&handle);
+        read(&pot.conn)
+    }
+}
 
-        Ok(ResourceIndexStatus {
-            pot_id: pot_id.clone(),
-            backend: "sqlite-wal-fts5+sq8".to_string(),
-            document_count: document_count.max(0) as usize,
-            chunk_count: chunk_count.max(0) as usize,
-            indexed_windows: indexed_windows.max(0) as usize,
-            pending_windows: pending_windows.max(0) as usize,
-            embedder_id,
+fn rows<T>(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    row: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, StoreError> {
+    let mut statement = conn.prepare_cached(sql).map_err(map_sql_err)?;
+    let found = statement.query_map(params, row).map_err(map_sql_err)?;
+    found.collect::<Result<_, _>>().map_err(map_sql_err)
+}
+
+fn run(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<usize, StoreError> {
+    let mut statement = conn.prepare_cached(sql).map_err(map_sql_err)?;
+    statement.execute(params).map_err(map_sql_err)
+}
+
+fn count(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<usize, StoreError> {
+    let found: i64 = conn
+        .query_row(sql, params, |row| row.get(0))
+        .map_err(map_sql_err)?;
+    Ok(usize::try_from(found).unwrap_or(0))
+}
+
+/// What a pot knows of one slug, also after its document was deleted.
+struct Entry {
+    current: Option<u32>,
+    highest: u32,
+    changed: u64,
+}
+
+fn entry(conn: &Connection, slug: &str) -> Result<Option<Entry>, StoreError> {
+    let sql = "SELECT current, highest, changed FROM documents WHERE slug = ?1";
+    let found = rows(conn, sql, [slug], |row| {
+        Ok(Entry {
+            current: row.get(0)?,
+            highest: row.get(1)?,
+            changed: row.get::<_, i64>(2)? as u64,
+        })
+    });
+    Ok(found?.pop())
+}
+
+fn purged(conn: &Connection) -> Result<u64, StoreError> {
+    count(conn, "SELECT purged FROM pot", []).map(|revision| revision as u64)
+}
+
+fn manifest(
+    conn: &Connection,
+    slug: &str,
+    revision: Option<u32>,
+) -> Result<Option<Manifest>, StoreError> {
+    let sql = "SELECT manifest FROM revisions JOIN documents USING (slug)
+               WHERE slug = ?1 AND revision = COALESCE(?2, current)";
+    let stored: Option<String> = conn
+        .query_row(sql, params![slug, revision], |row| row.get(0))
+        .optional()
+        .map_err(map_sql_err)?;
+    stored
+        .map(|text| {
+            serde_json::from_str(&text)
+                .map_err(|error| StoreError::Internal(format!("manifest of {slug}: {error}")))
+        })
+        .transpose()
+}
+
+fn text(
+    conn: &Connection,
+    slug: &str,
+    section: &str,
+    seq: u32,
+    revision: Option<u32>,
+) -> Result<Option<(i64, String)>, StoreError> {
+    let sql = "SELECT text_id, body FROM texts
+               WHERE slug = ?1 AND section = ?2 AND seq = ?3 AND since <= ?4
+               ORDER BY since DESC LIMIT 1";
+    let revision = revision.unwrap_or(u32::MAX);
+    let params = params![slug, section, seq, revision];
+    let found = rows(conn, sql, params, |row| Ok((row.get(0)?, row.get(1)?)));
+    Ok(found?.pop())
+}
+
+fn load(conn: &Connection, manifest: Manifest) -> Result<document::Revision, StoreError> {
+    let mut texts = BTreeMap::new();
+    for section in &manifest.sections {
+        for chunk in &section.chunks {
+            let revision = Some(manifest.revision);
+            let found = text(conn, &manifest.doc, &section.slug, chunk.seq, revision)?;
+            let (_, body) = found.ok_or_else(|| {
+                let id = manifest.id(section, chunk);
+                StoreError::Internal(format!("the text of {id} is missing"))
+            })?;
+            texts.insert((section.slug.clone(), chunk.seq), body);
+        }
+    }
+    Ok(document::Revision { manifest, texts })
+}
+
+fn history(conn: &Connection, slug: &str) -> Result<Vec<document::Revision>, StoreError> {
+    let sql = "SELECT revision FROM revisions WHERE slug = ?1 ORDER BY revision";
+    let numbers: Vec<u32> = rows(conn, sql, [slug], |row| row.get(0))?;
+    let mut revisions = Vec::with_capacity(numbers.len());
+    for number in numbers {
+        if let Some(manifest) = manifest(conn, slug, Some(number))? {
+            revisions.push(load(conn, manifest)?);
+        }
+    }
+    Ok(revisions)
+}
+
+/// Stores the next revision, and only the texts that are new in it.
+fn store(conn: &Connection, revision: &document::Revision, at: Revision) -> Result<(), StoreError> {
+    let document::Revision { manifest, texts } = revision;
+    let (slug, number) = (&manifest.doc, manifest.revision);
+    for ((section, seq), body) in texts {
+        let before = text(conn, slug, section, *seq, None)?;
+        if before.is_none_or(|(_, before)| &before != body) {
+            let sql = "INSERT INTO texts (slug, section, seq, since, body)
+                       VALUES (?1, ?2, ?3, ?4, ?5)";
+            run(conn, sql, params![slug, section, seq, number, body])?;
+        }
+    }
+    write_manifest(conn, manifest)?;
+    let sql = "INSERT INTO documents (slug, current, highest, changed, source_ref)
+               VALUES (?1, ?2, ?2, ?3, ?4)
+               ON CONFLICT (slug) DO UPDATE SET current = ?2,
+                   highest = MAX(highest, ?2), changed = ?3, source_ref = ?4";
+    let changed = at.0 as i64;
+    run(
+        conn,
+        sql,
+        params![slug, number, changed, manifest.source_ref],
+    )?;
+    Ok(())
+}
+
+fn write_manifest(conn: &Connection, manifest: &Manifest) -> Result<(), StoreError> {
+    let text =
+        serde_json::to_string(manifest).map_err(|error| StoreError::Internal(error.to_string()))?;
+    let sql = "INSERT OR REPLACE INTO revisions (slug, revision, manifest) VALUES (?1, ?2, ?3)";
+    run(conn, sql, params![manifest.doc, manifest.revision, text])?;
+    Ok(())
+}
+
+/// Takes one chunk out of the index.
+fn forget(conn: &Connection, chunk_id: i64, gone: &mut Vec<u32>) -> Result<(), StoreError> {
+    let sql = "INSERT INTO words (words, rowid, title, label, body)
+               SELECT 'delete', chunk_id, title, label, body FROM shown WHERE chunk_id = ?1";
+    run(conn, sql, [chunk_id])?;
+    let sql = "SELECT window_id FROM windows WHERE chunk_id = ?1";
+    gone.extend(rows(conn, sql, [chunk_id], |row| row.get::<_, u32>(0))?);
+    // The windows go with it.
+    run(conn, "DELETE FROM chunks WHERE chunk_id = ?1", [chunk_id])?;
+    Ok(())
+}
+
+/// Brings the index of a document up to date (`DOC-9`). It leaves the chunks
+/// alone that did not change, unless `anew` is set.
+fn index(
+    conn: &Connection,
+    revision: &document::Revision,
+    anew: bool,
+    gone: &mut Vec<u32>,
+) -> Result<Indexed, StoreError> {
+    let document::Revision { manifest, texts } = revision;
+    let slug = &manifest.doc;
+    let mut indexed = Indexed::default();
+    let sql = "SELECT chunk_id, section, seq, title, label, text_id FROM chunks WHERE slug = ?1";
+    let stored = rows(conn, sql, [slug], |row| {
+        let key: (String, u32) = (row.get(1)?, row.get(2)?);
+        let shown: (String, String, i64) = (row.get(3)?, row.get(4)?, row.get(5)?);
+        Ok((key, (row.get::<_, i64>(0)?, shown)))
+    })?;
+    let mut stored: HashMap<_, _> = stored.into_iter().collect();
+    for section in &manifest.sections {
+        for chunk in &section.chunks {
+            indexed.chunks += 1;
+            let key = (section.slug.clone(), chunk.seq);
+            let current = Some(manifest.revision);
+            let Some((text_id, _)) = text(conn, slug, &section.slug, chunk.seq, current)? else {
+                continue;
+            };
+            let wanted = (section.title.clone(), chunk.label.clone(), text_id);
+            if let Some((chunk_id, shown)) = stored.remove(&key) {
+                if !anew && shown == wanted {
+                    continue;
+                }
+                forget(conn, chunk_id, gone)?;
+                indexed.removed_chunks += 1;
+            }
+            let body = &texts[&key];
+            let safe = redact_text(body);
+            let sql = "INSERT INTO chunks (slug, section, seq, title, label, text_id, safe)
+                       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+            let (title, label, text_id) = &wanted;
+            let params = params![slug, section.slug, chunk.seq, title, label, text_id, safe];
+            run(conn, sql, params)?;
+            let chunk_id = conn.last_insert_rowid();
+            let body = safe.as_deref().unwrap_or(body);
+            let sql = "INSERT INTO words (rowid, title, label, body) VALUES (?1, ?2, ?3, ?4)";
+            run(conn, sql, params![chunk_id, title, label, body])?;
+            for ordinal in 0..embedding_windows(title, label, body).len() {
+                let sql = "INSERT INTO windows (chunk_id, ordinal) VALUES (?1, ?2)";
+                run(conn, sql, params![chunk_id, ordinal as i64])?;
+            }
+        }
+    }
+    for (chunk_id, _) in stored.into_values() {
+        forget(conn, chunk_id, gone)?;
+        indexed.removed_chunks += 1;
+    }
+    let sql = "SELECT COUNT(*) FROM windows JOIN chunks USING (chunk_id) WHERE slug = ?1";
+    indexed.windows = count(conn, sql, [slug])?;
+    indexed.pending = count(conn, &format!("{sql} AND embedded = 0"), [slug])?;
+    Ok(indexed)
+}
+
+/// Deletes a document, but not its highest revision.
+fn delete(
+    conn: &Connection,
+    slug: &str,
+    at: Revision,
+    gone: &mut Vec<u32>,
+) -> Result<(), StoreError> {
+    let sql = "SELECT chunk_id FROM chunks WHERE slug = ?1";
+    for chunk_id in rows(conn, sql, [slug], |row| row.get(0))? {
+        forget(conn, chunk_id, gone)?;
+    }
+    run(conn, "DELETE FROM texts WHERE slug = ?1", [slug])?;
+    run(conn, "DELETE FROM revisions WHERE slug = ?1", [slug])?;
+    let sql = "UPDATE documents SET current = NULL, source_ref = NULL, changed = ?2
+               WHERE slug = ?1";
+    run(conn, sql, params![slug, at.0 as i64])?;
+    Ok(())
+}
+
+fn live(conn: &Connection) -> Result<Vec<String>, StoreError> {
+    let sql = "SELECT slug FROM documents WHERE current IS NOT NULL ORDER BY slug";
+    rows(conn, sql, [], |row| row.get(0))
+}
+
+fn check_same(
+    conn: &Connection,
+    slug: &str,
+    revisions: &[document::Revision],
+) -> Result<(), StoreError> {
+    let stored = history(conn, slug)?;
+    if stored.is_empty() || stored == revisions {
+        return Ok(());
+    }
+    let message = format!("snapshot document conflicts with target: {slug}");
+    Err(DocumentError::new("validation_error", message).into())
+}
+
+impl ResourceStore for SqliteResourceStore {
+    fn location(&self) -> Option<String> {
+        Some(self.root.display().to_string())
+    }
+
+    fn documents(&self, pot_id: &PotId) -> Result<Vec<String>, StoreError> {
+        self.read(pot_id, live)
+    }
+
+    fn manifest(
+        &self,
+        pot_id: &PotId,
+        doc: &str,
+        revision: Option<u32>,
+    ) -> Result<Option<Manifest>, StoreError> {
+        self.read(pot_id, |conn| manifest(conn, doc, revision))
+    }
+
+    fn texts(&self, pot_id: &PotId, ids: &[ResourceId]) -> Result<Vec<Option<String>>, StoreError> {
+        self.read(pot_id, |conn| {
+            ids.iter()
+                .map(|id| {
+                    let found = text(conn, &id.doc, &id.section, id.seq, id.revision)?;
+                    Ok(found.map(|(_, body)| body))
+                })
+                .collect()
+        })
+    }
+
+    fn import(
+        &self,
+        pot_id: &PotId,
+        doc: &str,
+        source: Source,
+        at: Revision,
+    ) -> Result<(Imported, Indexed), StoreError> {
+        self.write(pot_id, |txn, gone| {
+            let prior = manifest(txn, doc, None)?;
+            let prior = prior.map(|one| load(txn, one)).transpose()?;
+            let highest = entry(txn, doc)?.map_or(0, |entry| entry.highest);
+            let imported = document::import(doc, source, prior.as_ref(), highest);
+            if imported.is_new {
+                store(txn, &imported.revision, at)?;
+            }
+            let indexed = index(txn, &imported.revision, false, gone)?;
+            Ok((imported, indexed))
+        })
+    }
+
+    fn reviewed(&self, pot_id: &PotId, doc: &str, revision: u32) -> Result<(), StoreError> {
+        self.write(pot_id, |txn, _| {
+            let Some(mut stored) = manifest(txn, doc, Some(revision))? else {
+                return Ok(());
+            };
+            stored.clear_review();
+            write_manifest(txn, &stored)
+        })
+    }
+
+    fn remove(&self, pot_id: &PotId, doc: &str, at: Revision) -> Result<bool, StoreError> {
+        self.write(pot_id, |txn, gone| {
+            let is_live = entry(txn, doc)?.is_some_and(|entry| entry.current.is_some());
+            if is_live {
+                delete(txn, doc, at, gone)?;
+            }
+            Ok(is_live)
+        })
+    }
+
+    fn purge(&self, pot_id: &PotId, landed: Revision) -> Result<usize, StoreError> {
+        self.write(pot_id, |txn, gone| {
+            let mut removed = 0;
+            for slug in live(txn)? {
+                let changed = entry(txn, &slug)?.map_or(0, |entry| entry.changed);
+                if came_before(changed, 0, landed.0) {
+                    delete(txn, &slug, landed, gone)?;
+                    removed += 1;
+                }
+            }
+            let sql = "UPDATE pot SET purged = MAX(purged, ?1)";
+            run(txn, sql, [landed.0 as i64])?;
+            Ok(removed)
+        })
+    }
+
+    fn export(&self, pot_id: &PotId) -> Result<Documents, StoreError> {
+        self.read(pot_id, |conn| {
+            let slugs = live(conn)?.into_iter();
+            slugs
+                .map(|slug| Ok((slug.clone(), history(conn, &slug)?)))
+                .collect()
+        })
+    }
+
+    fn check_publish(&self, pot_id: &PotId, documents: &Documents) -> Result<(), StoreError> {
+        self.read(pot_id, |conn| {
+            let mut documents = documents.iter();
+            documents.try_for_each(|(slug, revisions)| check_same(conn, slug, revisions))
+        })
+    }
+
+    fn publish(
+        &self,
+        pot_id: &PotId,
+        documents: &Documents,
+        landed: Revision,
+    ) -> Result<(), StoreError> {
+        self.write(pot_id, |txn, gone| {
+            let purged = purged(txn)?;
+            for (slug, revisions) in documents {
+                let known = entry(txn, slug)?;
+                let changed = known.as_ref().map_or(0, |entry| entry.changed);
+                if !came_before(changed, purged, landed.0) {
+                    continue;
+                }
+                check_same(txn, slug, revisions)?;
+                if known.is_some_and(|entry| entry.current.is_some()) {
+                    // It is there already, but a late reset must spare it.
+                    let sql = "UPDATE documents SET changed = ?2 WHERE slug = ?1";
+                    run(txn, sql, params![slug, landed.0 as i64])?;
+                    continue;
+                }
+                for revision in revisions {
+                    store(txn, revision, landed)?;
+                }
+                if let Some(current) = revisions.last() {
+                    index(txn, current, false, gone)?;
+                }
+            }
+            Ok(())
         })
     }
 }
 
-impl ResourceStore for SqliteResourceStore {
-    fn import_resource(
-        &self,
-        doc: ResourceDocument,
-        embedder: Option<&dyn Embedder>,
-    ) -> Result<ResourceSummary, StoreError> {
-        if doc.slug.trim().is_empty() {
-            return Err(StoreError::Validation(
-                "resource slug cannot be empty".into(),
-            ));
-        }
-        if doc.title.trim().is_empty() {
-            return Err(StoreError::Validation(
-                "resource title cannot be empty".into(),
-            ));
-        }
+/// A chunk that one or both of the searches found.
+#[derive(Default)]
+struct Candidate {
+    lexical_rank: Option<usize>,
+    semantic_rank: Option<usize>,
+    similarity: Option<f64>,
+    snippet: Option<String>,
+}
 
-        // Fail fast on embedder mismatch before modifying SQLite state.
-        if let Some(emb) = embedder {
-            self.vectors.check_or_bind_embedder(
-                &doc.pot_id,
-                emb.embedder_id(),
-                emb.dimensions(),
-            )?;
-        }
+impl Candidate {
+    fn score(&self) -> f64 {
+        let ranks = [self.lexical_rank, self.semantic_rank]
+            .into_iter()
+            .flatten();
+        ranks.map(|rank| 1.0 / (RRF_K + rank as f64)).sum()
+    }
+}
 
-        let handle = self.get_or_open(&doc.pot_id)?;
-        let mut guard = handle
-            .lock()
-            .map_err(|_| StoreError::Internal("poisoned sqlite pot lock".into()))?;
-
-        // Collect existing window IDs for this slug so we can evict old vectors.
-        let old_window_ids: Vec<u32> = {
-            let mut stmt = guard
-                .conn
-                .prepare("SELECT window_id FROM windows WHERE doc_slug = ?1")
-                .map_err(map_sql_err)?;
-            let rows = stmt
-                .query_map(params![&doc.slug], |r| {
-                    let id: i64 = r.get(0)?;
-                    Ok(id as u32)
-                })
-                .map_err(map_sql_err)?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(map_sql_err)?);
-            }
-            out
-        };
-
-        let tx = guard.conn.transaction().map_err(map_sql_err)?;
-        tx.execute(
-            "DELETE FROM chunks_fts WHERE doc_slug = ?1",
-            params![&doc.slug],
-        )
-        .map_err(map_sql_err)?;
-        tx.execute("DELETE FROM documents WHERE slug = ?1", params![&doc.slug])
-            .map_err(map_sql_err)?;
-
-        tx.execute(
-            "INSERT INTO documents (slug, title, source_kind, source_ref, imported_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                &doc.slug,
-                &doc.title,
-                &doc.source_kind,
-                &doc.source_ref,
-                doc.imported_at.0,
-            ],
-        )
-        .map_err(map_sql_err)?;
-
-        {
-            let mut ins_chunk = tx
-                .prepare(
-                    "INSERT INTO chunks (doc_slug, chunk_id, heading, body, ordinal)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                )
-                .map_err(map_sql_err)?;
-            let mut ins_fts = tx
-                .prepare(
-                    "INSERT INTO chunks_fts (doc_slug, chunk_id, title, heading, body)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                )
-                .map_err(map_sql_err)?;
-            let mut ins_win = tx
-                .prepare(
-                    "INSERT INTO windows (doc_slug, chunk_id, window_ordinal, window_text, indexed)
-                     VALUES (?1, ?2, ?3, ?4, 0)",
-                )
-                .map_err(map_sql_err)?;
-
-            for chunk in &doc.chunks {
-                let heading_str = chunk.heading.as_deref().unwrap_or("");
-                ins_chunk
-                    .execute(params![
-                        &doc.slug,
-                        &chunk.chunk_id,
-                        &chunk.heading,
-                        &chunk.body,
-                        chunk.ordinal as i64,
-                    ])
-                    .map_err(map_sql_err)?;
-                ins_fts
-                    .execute(params![
-                        &doc.slug,
-                        &chunk.chunk_id,
-                        &doc.title,
-                        heading_str,
-                        &chunk.body,
-                    ])
-                    .map_err(map_sql_err)?;
-
-                let composite = if heading_str.is_empty() {
-                    format!("{}\n{}", doc.title, chunk.body)
-                } else {
-                    format!("{}\n{}\n{}", doc.title, heading_str, chunk.body)
-                };
-                let windows = split_embedding_windows(
-                    &composite,
-                    EMBED_WINDOW_CHARS,
-                    EMBED_WINDOW_OVERLAP_CHARS,
-                );
-                let win_list: Vec<String> = if windows.is_empty() {
-                    vec![composite]
-                } else {
-                    windows
-                };
-                for (w_ord, w_text) in win_list.iter().enumerate() {
-                    ins_win
-                        .execute(params![
-                            &doc.slug,
-                            &chunk.chunk_id,
-                            w_ord as i64,
-                            w_text.as_str(),
-                        ])
-                        .map_err(map_sql_err)?;
-                }
-            }
-        }
-        tx.commit().map_err(map_sql_err)?;
-
-        for wid in old_window_ids {
-            self.vectors.remove(&doc.pot_id, wid)?;
-        }
-
-        if let Some(emb) = embedder {
-            self.embed_pending_windows(&doc.pot_id, &mut guard.conn, emb)?;
-        }
-
-        Ok(ResourceSummary {
-            pot_id: doc.pot_id,
-            slug: doc.slug,
-            title: doc.title,
-            source_kind: doc.source_kind,
-            source_ref: doc.source_ref,
-            imported_at: doc.imported_at,
-            chunk_count: doc.chunks.len(),
+impl SqliteResourceStore {
+    /// The next pending windows and their texts.
+    fn pending(&self, pot_id: &PotId, limit: usize) -> Result<Vec<(u32, String)>, StoreError> {
+        self.read(pot_id, |conn| {
+            let sql = "SELECT window_id, ordinal, title, label, body
+                       FROM windows JOIN shown USING (chunk_id)
+                       WHERE embedded = 0 ORDER BY window_id LIMIT ?1";
+            rows(conn, sql, [limit as i64], |row| {
+                let texts: [String; 3] = [row.get(2)?, row.get(3)?, row.get(4)?];
+                let [title, label, body] = &texts;
+                let ordinal: i64 = row.get(1)?;
+                let windows = embedding_windows(title, label, body);
+                let window = windows.into_iter().nth(ordinal as usize);
+                Ok((row.get(0)?, window.unwrap_or_default()))
+            })
         })
     }
 
-    fn get_resource(
+    /// The chunks whose windows are nearest to the query, best first.
+    fn nearest(
         &self,
         pot_id: &PotId,
-        slug: &str,
-    ) -> Result<Option<ResourceDocument>, StoreError> {
-        let handle = self.get_or_open(pot_id)?;
-        let guard = handle
-            .lock()
-            .map_err(|_| StoreError::Internal("poisoned sqlite pot lock".into()))?;
-        let header: Option<(String, String, Option<String>, i64)> = guard
-            .conn
-            .query_row(
-                "SELECT title, source_kind, source_ref, imported_at FROM documents WHERE slug = ?1",
-                params![slug],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .optional()
-            .map_err(map_sql_err)?;
-        let Some((title, source_kind, source_ref, imported_at)) = header else {
-            return Ok(None);
-        };
-        let mut stmt = guard
-            .conn
-            .prepare(
-                "SELECT chunk_id, heading, body, ordinal
-                 FROM chunks WHERE doc_slug = ?1 ORDER BY ordinal ASC, chunk_rowid ASC",
-            )
-            .map_err(map_sql_err)?;
-        let rows = stmt
-            .query_map(params![slug], |r| {
-                let ord: i64 = r.get(3)?;
-                Ok(ResourceChunk {
-                    chunk_id: r.get(0)?,
-                    heading: r.get(1)?,
-                    body: r.get(2)?,
-                    ordinal: ord.max(0) as u32,
-                })
-            })
-            .map_err(map_sql_err)?;
-        let mut chunks = Vec::new();
-        for r in rows {
-            chunks.push(r.map_err(map_sql_err)?);
+        conn: &Connection,
+        vector: &[f32],
+        doc: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(i64, f64)>, StoreError> {
+        let sql = "SELECT window_id FROM windows JOIN chunks USING (chunk_id)
+                   WHERE embedded = 1 AND (?1 IS NULL OR slug = ?1)";
+        let windows = rows(conn, sql, [doc], |row| row.get::<_, u32>(0))?;
+        let windows: RoaringBitmap = windows.into_iter().collect();
+        if windows.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(Some(ResourceDocument {
-            pot_id: pot_id.clone(),
-            slug: slug.to_string(),
-            title,
-            source_kind,
-            source_ref,
-            imported_at: UtcMicros(imported_at),
-            chunks,
-        }))
-    }
-
-    fn list_resources(&self, pot_id: &PotId) -> Result<Vec<ResourceSummary>, StoreError> {
-        let handle = self.get_or_open(pot_id)?;
-        let guard = handle
-            .lock()
-            .map_err(|_| StoreError::Internal("poisoned sqlite pot lock".into()))?;
-        let mut stmt = guard
-            .conn
-            .prepare(
-                "SELECT d.slug, d.title, d.source_kind, d.source_ref, d.imported_at,
-                        (SELECT COUNT(*) FROM chunks c WHERE c.doc_slug = d.slug)
-                 FROM documents d
-                 ORDER BY d.slug ASC",
-            )
-            .map_err(map_sql_err)?;
-        let rows = stmt
-            .query_map([], |r| {
-                let imported_at: i64 = r.get(4)?;
-                let chunk_count: i64 = r.get(5)?;
-                Ok(ResourceSummary {
-                    pot_id: pot_id.clone(),
-                    slug: r.get(0)?,
-                    title: r.get(1)?,
-                    source_kind: r.get(2)?,
-                    source_ref: r.get(3)?,
-                    imported_at: UtcMicros(imported_at),
-                    chunk_count: chunk_count.max(0) as usize,
-                })
-            })
-            .map_err(map_sql_err)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(map_sql_err)?);
-        }
-        Ok(out)
-    }
-
-    fn remove_resource(&self, pot_id: &PotId, slug: &str) -> Result<bool, StoreError> {
-        let handle = self.get_or_open(pot_id)?;
-        let mut guard = handle
-            .lock()
-            .map_err(|_| StoreError::Internal("poisoned sqlite pot lock".into()))?;
-
-        let window_ids: Vec<u32> = {
-            let mut stmt = guard
-                .conn
-                .prepare("SELECT window_id FROM windows WHERE doc_slug = ?1")
-                .map_err(map_sql_err)?;
-            let rows = stmt
-                .query_map(params![slug], |r| {
-                    let id: i64 = r.get(0)?;
-                    Ok(id as u32)
-                })
-                .map_err(map_sql_err)?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(map_sql_err)?);
+        let near = self
+            .vectors
+            .search_filtered(pot_id, vector, &windows, limit)?;
+        let mut found: Vec<(i64, f64)> = Vec::new();
+        for (window, similarity) in near {
+            let sql = "SELECT chunk_id FROM windows WHERE window_id = ?1";
+            let chunk = rows(conn, sql, [window], |row| row.get(0))?.pop();
+            if let Some(chunk) = chunk.filter(|chunk| found.iter().all(|(one, _)| one != chunk)) {
+                found.push((chunk, f64::from(similarity)));
             }
-            out
-        };
-
-        let tx = guard.conn.transaction().map_err(map_sql_err)?;
-        tx.execute("DELETE FROM chunks_fts WHERE doc_slug = ?1", params![slug])
-            .map_err(map_sql_err)?;
-        let deleted = tx
-            .execute("DELETE FROM documents WHERE slug = ?1", params![slug])
-            .map_err(map_sql_err)?;
-        tx.commit().map_err(map_sql_err)?;
-
-        for wid in window_ids {
-            self.vectors.remove(pot_id, wid)?;
         }
-        Ok(deleted > 0)
+        Ok(found)
     }
 }
 
 impl ResourceIndex for SqliteResourceStore {
     fn resource_index_status(&self, pot_id: &PotId) -> Result<ResourceIndexStatus, StoreError> {
-        let handle = self.get_or_open(pot_id)?;
-        let guard = handle
-            .lock()
-            .map_err(|_| StoreError::Internal("poisoned sqlite pot lock".into()))?;
-        self.status_from_conn(pot_id, &guard.conn)
+        let mut status = self.read(pot_id, |conn| {
+            let sql = "SELECT COUNT(*) FROM documents WHERE current IS NOT NULL";
+            Ok(ResourceIndexStatus {
+                documents: count(conn, sql, [])?,
+                chunks: count(conn, "SELECT COUNT(*) FROM chunks", [])?,
+                windows: count(conn, "SELECT COUNT(*) FROM windows", [])?,
+                pending: count(conn, "SELECT COUNT(*) FROM windows WHERE embedded = 0", [])?,
+                embedder: None,
+            })
+        })?;
+        status.embedder = self.vectors.bound_embedder(pot_id)?;
+        Ok(status)
     }
 
-    fn build_resource_index(
+    /// It embeds without the lock of the pot, so searches go on meanwhile.
+    fn embed_pending(
         &self,
         pot_id: &PotId,
-        embedder: Option<&dyn Embedder>,
-    ) -> Result<ResourceIndexStatus, StoreError> {
-        let handle = self.get_or_open(pot_id)?;
-        let mut guard = handle
-            .lock()
-            .map_err(|_| StoreError::Internal("poisoned sqlite pot lock".into()))?;
-        if let Some(emb) = embedder {
-            self.embed_pending_windows(pot_id, &mut guard.conn, emb)?;
+        embedder: &dyn Embedder,
+        budget: usize,
+    ) -> Result<(usize, usize), StoreError> {
+        let mut embedded = 0;
+        while embedded < budget {
+            let batch = self.pending(pot_id, EMBED_BATCH.min(budget - embedded))?;
+            if batch.is_empty() {
+                break;
+            }
+            self.vectors.check_or_bind_embedder(
+                pot_id,
+                embedder.embedder_id(),
+                embedder.dimensions(),
+            )?;
+            let texts: Vec<_> = batch.iter().map(|(_, text)| text.as_str()).collect();
+            let vectors = embedder.embed_batch(&texts)?;
+            for ((window, _), vector) in batch.iter().zip(&vectors) {
+                self.vectors.upsert(pot_id, *window, vector)?;
+            }
+            self.write(pot_id, |txn, gone| {
+                for (window, _) in &batch {
+                    let sql = "UPDATE windows SET embedded = 1 WHERE window_id = ?1";
+                    if run(txn, sql, [window])? == 0 {
+                        gone.push(*window);
+                    }
+                }
+                Ok(())
+            })?;
+            embedded += batch.len();
         }
-        self.status_from_conn(pot_id, &guard.conn)
+        let sql = "SELECT COUNT(*) FROM windows WHERE embedded = 0";
+        let left = self.read(pot_id, |conn| count(conn, sql, []))?;
+        Ok((embedded, left))
     }
 
     fn rebuild_resource_index(
         &self,
         pot_id: &PotId,
-        embedder: Option<&dyn Embedder>,
-    ) -> Result<ResourceIndexStatus, StoreError> {
-        let handle = self.get_or_open(pot_id)?;
-        let mut guard = handle
-            .lock()
-            .map_err(|_| StoreError::Internal("poisoned sqlite pot lock".into()))?;
-
-        let tx = guard.conn.transaction().map_err(map_sql_err)?;
-        tx.execute("DELETE FROM chunks_fts", [])
-            .map_err(map_sql_err)?;
-        tx.execute(
-            "INSERT INTO chunks_fts (doc_slug, chunk_id, title, heading, body)
-             SELECT c.doc_slug, c.chunk_id, d.title, COALESCE(c.heading, ''), c.body
-             FROM chunks c
-             JOIN documents d ON d.slug = c.doc_slug",
-            [],
-        )
-        .map_err(map_sql_err)?;
-        tx.execute("UPDATE windows SET indexed = 0", [])
-            .map_err(map_sql_err)?;
-        tx.commit().map_err(map_sql_err)?;
-
-        self.vectors.clear_pot(pot_id)?;
-        if let Some(emb) = embedder {
-            self.embed_pending_windows(pot_id, &mut guard.conn, emb)?;
+        doc: Option<&str>,
+    ) -> Result<Vec<(String, Indexed)>, StoreError> {
+        let rebuilt = self.write(pot_id, |txn, gone| {
+            let slugs = match doc {
+                Some(doc) => vec![doc.to_owned()],
+                None => live(txn)?,
+            };
+            let mut rebuilt = Vec::new();
+            for slug in slugs {
+                if let Some(current) = manifest(txn, &slug, None)? {
+                    let current = load(txn, current)?;
+                    rebuilt.push((slug, index(txn, &current, true, gone)?));
+                }
+            }
+            Ok(rebuilt)
+        })?;
+        // Every window is pending now, so another embedder may take over.
+        if doc.is_none() {
+            self.vectors.clear_pot(pot_id)?;
         }
-        self.status_from_conn(pot_id, &guard.conn)
+        Ok(rebuilt)
     }
 
     fn search_resources(
         &self,
         pot_id: &PotId,
         query: &str,
+        doc: Option<&str>,
         embedder: Option<&dyn Embedder>,
         limit: usize,
     ) -> Result<Vec<ResourceHit>, StoreError> {
         if limit == 0 || query.trim().is_empty() {
             return Ok(Vec::new());
         }
-
-        let handle = self.get_or_open(pot_id)?;
-        let guard = handle
-            .lock()
-            .map_err(|_| StoreError::Internal("poisoned sqlite pot lock".into()))?;
-
-        struct CandidateAcc {
-            doc_slug: String,
-            doc_title: String,
-            chunk_id: String,
-            heading: Option<String>,
-            snippet: String,
-            lexical_rank: Option<usize>,
-            semantic_rank: Option<usize>,
-            rrf_score: f64,
-        }
-
-        let mut merged: HashMap<(String, String), CandidateAcc> = HashMap::new();
-        let fetch_limit = (limit.saturating_mul(4)).max(20);
-
-        // Stage 1: Exact FTS5 BM25 lexical search using Kani-verified safe MATCH expression.
-        if let Some(match_expr) = build_fts5_match_expression(query) {
-            let mut stmt = guard
-                .conn
-                .prepare(
-                    "SELECT c.doc_slug, d.title, c.chunk_id, c.heading,
-                            snippet(chunks_fts, 4, '', '', '...', 24) AS snip,
-                            bm25(chunks_fts, 0.0, 0.0, 2.0, 1.5, 1.0) AS rank_score
-                     FROM chunks_fts
-                     JOIN chunks c
-                       ON c.doc_slug = chunks_fts.doc_slug AND c.chunk_id = chunks_fts.chunk_id
-                     JOIN documents d ON d.slug = c.doc_slug
-                     WHERE chunks_fts MATCH ?1
-                     ORDER BY rank_score ASC
-                     LIMIT ?2",
-                )
-                .map_err(map_sql_err)?;
-
-            let rows = stmt
-                .query_map(params![match_expr, fetch_limit as i64], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, String>(4)?,
-                    ))
-                })
-                .map_err(map_sql_err)?;
-
-            for (idx, row) in rows.enumerate() {
-                let (doc_slug, doc_title, chunk_id, heading, snippet) = row.map_err(map_sql_err)?;
-                let rank = idx + 1;
-                let key = (doc_slug.clone(), chunk_id.clone());
-                let entry = merged.entry(key).or_insert_with(|| CandidateAcc {
-                    doc_slug,
-                    doc_title,
-                    chunk_id,
-                    heading,
-                    snippet,
-                    lexical_rank: None,
-                    semantic_rank: None,
-                    rrf_score: 0.0,
-                });
-                if entry.lexical_rank.is_none() {
-                    entry.lexical_rank = Some(rank);
-                    entry.rrf_score += 1.0 / (RRF_K + rank as f64);
+        // Only a pot with vectors needs the query as one.
+        let vector = match embedder {
+            Some(embedder) if self.vectors.bound_embedder(pot_id)?.is_some() => {
+                let (id, size) = (embedder.embedder_id(), embedder.dimensions());
+                self.vectors.check_or_bind_embedder(pot_id, id, size)?;
+                Some(embedder.embed(query)?)
+            }
+            _ => None,
+        };
+        let pool = limit.saturating_mul(4).max(20);
+        self.read(pot_id, |conn| {
+            let mut found: HashMap<i64, Candidate> = HashMap::new();
+            if let Some(words) = build_fts5_match_expression(query) {
+                let sql = "SELECT words.rowid, snippet(words, 2, '', '', '...', 24)
+                           FROM words JOIN chunks ON chunk_id = words.rowid
+                           WHERE words MATCH ?1 AND (?2 IS NULL OR slug = ?2)
+                           ORDER BY bm25(words, 2.0, 1.5, 1.0), words.rowid LIMIT ?3";
+                let hits = rows(conn, sql, params![words, doc, pool as i64], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?;
+                for (place, (chunk, snippet)) in hits.into_iter().enumerate() {
+                    let candidate = found.entry(chunk).or_default();
+                    candidate.lexical_rank = Some(place + 1);
+                    candidate.snippet = Some(snippet);
                 }
             }
-        }
-
-        // Stage 2: SQ8 semantic search over indexed embedding windows.
-        if let Some(emb) = embedder {
-            let mut candidates = RoaringBitmap::new();
-            {
-                let mut stmt = guard
-                    .conn
-                    .prepare("SELECT window_id FROM windows WHERE indexed = 1")
-                    .map_err(map_sql_err)?;
-                let rows = stmt
-                    .query_map([], |r| {
-                        let id: i64 = r.get(0)?;
-                        Ok(id as u32)
-                    })
-                    .map_err(map_sql_err)?;
-                for r in rows {
-                    candidates.insert(r.map_err(map_sql_err)?);
+            if let Some(vector) = &vector {
+                let near = self.nearest(pot_id, conn, vector, doc, pool)?;
+                for (place, (chunk, similarity)) in near.into_iter().enumerate() {
+                    let candidate = found.entry(chunk).or_default();
+                    candidate.semantic_rank = Some(place + 1);
+                    candidate.similarity = Some(similarity);
                 }
             }
-
-            if !candidates.is_empty() {
-                self.vectors
-                    .check_or_bind_embedder(pot_id, emb.embedder_id(), emb.dimensions())?;
-                let q_vec = emb.embed(query)?;
-                let hits =
-                    self.vectors
-                        .search_filtered(pot_id, &q_vec, &candidates, fetch_limit)?;
-
-                let mut seen_chunks: HashMap<(String, String), usize> = HashMap::new();
-                let mut sem_rank = 0usize;
-                let mut stmt = guard
-                    .conn
-                    .prepare(
-                        "SELECT w.doc_slug, d.title, w.chunk_id, c.heading, c.body
-                         FROM windows w
-                         JOIN chunks c ON c.doc_slug = w.doc_slug AND c.chunk_id = w.chunk_id
-                         JOIN documents d ON d.slug = w.doc_slug
-                         WHERE w.window_id = ?1",
-                    )
-                    .map_err(map_sql_err)?;
-
-                for (wid, _sim) in hits {
-                    let row: Option<(String, String, String, Option<String>, String)> = stmt
-                        .query_row(params![wid as i64], |r| {
-                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                        })
-                        .optional()
-                        .map_err(map_sql_err)?;
-                    let Some((doc_slug, doc_title, chunk_id, heading, body)) = row else {
-                        continue;
-                    };
-                    let key = (doc_slug.clone(), chunk_id.clone());
-                    if seen_chunks.contains_key(&key) {
-                        continue;
-                    }
-                    sem_rank += 1;
-                    seen_chunks.insert(key.clone(), sem_rank);
-
-                    let snippet = if body.len() > 240 {
-                        let end = body
-                            .char_indices()
-                            .take_while(|(i, _)| *i <= 240)
-                            .last()
-                            .map(|(i, c)| i + c.len_utf8())
-                            .unwrap_or(body.len());
-                        format!("{}...", &body[..end])
-                    } else {
-                        body
-                    };
-
-                    let entry = merged.entry(key).or_insert_with(|| CandidateAcc {
-                        doc_slug,
-                        doc_title,
-                        chunk_id,
-                        heading,
-                        snippet,
-                        lexical_rank: None,
-                        semantic_rank: None,
-                        rrf_score: 0.0,
-                    });
-                    entry.semantic_rank = Some(sem_rank);
-                    entry.rrf_score += 1.0 / (RRF_K + sem_rank as f64);
-                }
-            }
-        }
-
-        let mut out: Vec<ResourceHit> = merged
-            .into_values()
-            .map(|c| ResourceHit {
-                pot_id: pot_id.clone(),
-                doc_slug: c.doc_slug,
-                doc_title: c.doc_title,
-                chunk_id: c.chunk_id,
-                heading: c.heading,
-                snippet: c.snippet,
-                score: c.rrf_score,
-                lexical_rank: c.lexical_rank,
-                semantic_rank: c.semantic_rank,
-            })
-            .collect();
-
-        out.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.doc_slug.cmp(&b.doc_slug))
-                .then_with(|| a.chunk_id.cmp(&b.chunk_id))
-        });
-        out.truncate(limit);
-        Ok(out)
+            let mut found: Vec<_> = found.into_iter().collect();
+            found.sort_by(|(a, x), (b, y)| y.score().total_cmp(&x.score()).then(a.cmp(b)));
+            found.truncate(limit);
+            let hits = found.into_iter().map(|(chunk, one)| hit(conn, chunk, one));
+            hits.collect()
+        })
     }
+}
+
+fn hit(conn: &Connection, chunk: i64, found: Candidate) -> Result<ResourceHit, StoreError> {
+    let sql = "SELECT slug, section, seq, current, chunks.title, chunks.label, source_ref,
+                      length(body), substr(body, 1, ?2)
+               FROM chunks JOIN documents USING (slug) JOIN shown USING (chunk_id)
+               WHERE chunk_id = ?1";
+    let params = params![chunk, SNIPPET_CHARS as i64];
+    let hit = conn.query_row(sql, params, |row| {
+        let chars: i64 = row.get(7)?;
+        let start: String = row.get(8)?;
+        let cut = if chars as usize > SNIPPET_CHARS {
+            "..."
+        } else {
+            ""
+        };
+        Ok(ResourceHit {
+            id: ResourceId {
+                doc: row.get(0)?,
+                section: row.get(1)?,
+                seq: row.get(2)?,
+                revision: row.get(3)?,
+            },
+            section_title: row.get(4)?,
+            label: row.get(5)?,
+            source_ref: row.get(6)?,
+            snippet: start + cut,
+            chars: chars as usize,
+            score: found.score(),
+            lexical_rank: found.lexical_rank,
+            semantic_rank: found.semantic_rank,
+            similarity: found.similarity,
+        })
+    });
+    let mut hit = hit.map_err(map_sql_err)?;
+    if let Some(snippet) = found.snippet {
+        hit.snippet = snippet;
+    }
+    Ok(hit)
 }

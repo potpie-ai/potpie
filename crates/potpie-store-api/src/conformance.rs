@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use potpie_core::claims::UtcMicros;
+use potpie_core::document::{ResourceId, Source};
 use potpie_core::identity::claim_record_id;
 use potpie_core::inspection::{Overview, Walk};
 use potpie_core::journal::{ResourceGuard, RestoreMode};
@@ -18,10 +19,11 @@ use roaring::RoaringBitmap;
 use crate::delta::{settle_batch, StoredClaims};
 use crate::restore::{CommitFilter, RestoreRequest};
 use crate::{
-    ClaimQuery, ClaimQueryFilter, ClaimSummary, EntityKey, Fingerprint, GraphAnalytics,
-    GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot,
+    ClaimQuery, ClaimQueryFilter, ClaimSummary, Documents, Embedder, EntityKey, Fingerprint,
+    GraphAnalytics, GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot,
     MutationExecutionLookup, MutationId, PlanId, PlanRecord, PlanStatus, PlanStore, PotId,
-    PreparedMutation, ProvenanceContext, Revision, StoreError, VectorIndex, WriteDisposition,
+    PreparedMutation, ProvenanceContext, ResourceIndex, ResourceStore, Revision, StoreError,
+    VectorIndex, WriteDisposition,
 };
 
 fn sample_batch(service_name: &str, team_name: &str, anchor: UtcMicros) -> MutationBatch {
@@ -72,6 +74,7 @@ fn sample_batch(service_name: &str, team_name: &str, anchor: UtcMicros) -> Mutat
         }],
         invalidations: vec![],
         claim_resolutions: vec![],
+        reviews: vec![],
     }
 }
 
@@ -156,14 +159,14 @@ pub fn verify_mutation_door_contract<S: GraphMutationDoor + GraphJournal + Claim
         )
         .unwrap();
     assert!(matches!(
-        store.reset_pot(&pot, Some(&MutationId::from("mut-reset"))),
+        store.reset_pot(&pot, Some(&MutationId::from("mut-reset")), None),
         Err(StoreError::ResourceGuardActive { .. })
     ));
 
     // Clearing guard allows reset_pot; wipes live claims but preserves prior receipts!
     store.set_resource_guard(&pot, None).unwrap();
     let reset_res = store
-        .reset_pot(&pot, Some(&MutationId::from("mut-reset")))
+        .reset_pot(&pot, Some(&MutationId::from("mut-reset")), None)
         .unwrap();
     assert_eq!(reset_res.disposition, WriteDisposition::Applied);
     assert_eq!(reset_res.revision, Revision(2));
@@ -476,11 +479,40 @@ pub fn verify_snapshot_and_query_contract<
     assert_eq!(exported.claims.len(), 2);
 
     let imported = store
-        .import_snapshot(&pot_b, &exported, Revision(0))
+        .import_snapshot(&pot_b, &exported, Revision(0), None, None)
         .unwrap();
     assert_eq!(imported.disposition, WriteDisposition::Applied);
     assert_eq!(store.counts(&pot_b).unwrap().entity_count, 3);
     assert_eq!(store.counts(&pot_b).unwrap().active_claim_count, 2);
+
+    // A repeated import finds its receipt, also after the pot has moved on.
+    let pot_c = PotId::from("pot-snap-c");
+    let id = MutationId::from("import-1");
+    let import = |content: &str| {
+        let content = Fingerprint::from(content);
+        let provenance = ProvenanceContext {
+            committed_at: Some(t1),
+            ..Default::default()
+        };
+        store.import_snapshot(
+            &pot_c,
+            &exported,
+            Revision(0),
+            Some((&id, &content)),
+            Some(&provenance),
+        )
+    };
+    let first = import("a").unwrap();
+    let again = import("a").unwrap();
+    assert_eq!(again.disposition, WriteDisposition::Replayed);
+    assert_eq!(
+        (again.revision, &again.result),
+        (first.revision, &first.result)
+    );
+    assert!(matches!(
+        import("b"),
+        Err(StoreError::MutationExecutionReuse { .. })
+    ));
 }
 
 /// Verify `INS-1`, `INS-3`, `INS-4` and `INS-5`: what a drawing of the graph
@@ -877,7 +909,7 @@ pub fn verify_journal_restore_contract<
         .unwrap();
     let first = first.result.commit_id.unwrap();
     let reset = store
-        .reset_pot(&pot, None)
+        .reset_pot(&pot, None, None)
         .unwrap()
         .result
         .commit_id
@@ -1101,89 +1133,146 @@ pub fn verify_inbox_store_contract<I: crate::InboxStore>(store: &I) {
     assert_eq!(stored.claimed_by.as_deref(), Some(winners[0]));
 }
 
-/// Verify `ResourceStore` + `ResourceIndex` hybrid BM25 + semantic retrieval,
-/// identifier preservation (`ERR_QUOTA_EXCEEDED`), FTS5 hostile query safety, and removal.
-pub fn verify_resource_store_and_index_contract<
-    R: crate::ResourceStore + crate::ResourceIndex,
-    E: crate::Embedder,
->(
+fn guide(intro: &str) -> Source {
+    let meta = serde_json::json!({
+        "source_ref": "docs/limits.md",
+        "sections": [
+            { "slug": "errors", "title": "Error Codes", "summary": "Codes",
+              "chunks": [{ "seq": 0, "label": "Quota" }] },
+            { "slug": "retry", "title": "Retry Budget", "summary": "Backoff",
+              "chunks": [{ "seq": 0, "label": "Backoff" }] },
+        ]
+    });
+    let files = [
+        ("meta.json", meta.to_string()),
+        ("errors/0000.txt", intro.to_owned()),
+        (
+            "retry/0000.txt",
+            "Use exponential backoff.\n\"api_key\": \"hunter2secret\"".to_owned(),
+        ),
+    ];
+    let files = files.map(|(name, text)| (name.to_owned(), text));
+    Source::read(&files.into(), false).unwrap()
+}
+
+/// Verify `DOC-3`, `DOC-4` and `DOC-6` to `DOC-9`: revisions, the late half of
+/// a reset and of a snapshot import, and an index that follows the texts.
+pub fn verify_resource_store_and_index_contract<R: ResourceStore + ResourceIndex>(
     store: &R,
-    embedder: &E,
+    embedder: &dyn Embedder,
 ) {
-    use crate::{ResourceChunk, ResourceDocument};
+    let (pot, other) = (PotId::from("pot-res"), PotId::from("pot-res-other"));
+    let quota = "The gateway returns ERR_QUOTA_EXCEEDED with HTTP 429.";
+    let id = |text: &str| ResourceId::parse(text).unwrap();
+    let find = |pot: &PotId, query: &str| -> Vec<String> {
+        let hits = store.search_resources(pot, query, None, None, 5).unwrap();
+        hits.iter().map(|hit| hit.id.to_string()).collect()
+    };
 
-    let pot = PotId::from("pot-res");
-    let other_pot = PotId::from("pot-res-other");
-    let t0 = UtcMicros::from_secs(1_700_000_000);
-
-    let summary = store
-        .import_resource(
-            ResourceDocument {
-                pot_id: pot.clone(),
-                slug: "rfc-rate-limits".to_string(),
-                title: "API Rate Limit RFC".to_string(),
-                source_kind: "markdown".to_string(),
-                source_ref: Some("docs/rfc-rate-limits.md".to_string()),
-                imported_at: t0,
-                chunks: vec![
-                    ResourceChunk {
-                        chunk_id: "c-1".to_string(),
-                        heading: Some("Error Codes".to_string()),
-                        body: "When callers exhaust the token bucket the gateway returns ERR_QUOTA_EXCEEDED with HTTP 429.".to_string(),
-                        ordinal: 0,
-                    },
-                    ResourceChunk {
-                        chunk_id: "c-2".to_string(),
-                        heading: Some("Retry Budget".to_string()),
-                        body: "Clients should use exponential backoff with jitter capped at 30 seconds.".to_string(),
-                        ordinal: 1,
-                    },
-                ],
-            },
-            Some(embedder),
-        )
+    let (first, indexed) = store
+        .import(&pot, "limits", guide(quota), Revision(3))
         .unwrap();
-    assert_eq!(summary.chunk_count, 2);
+    assert_eq!((first.is_new, first.revision.manifest.revision), (true, 1));
+    assert_eq!((indexed.chunks, indexed.pending), (2, 2));
+    assert_eq!(store.embed_pending(&pot, embedder, 1).unwrap(), (1, 1));
+    assert_eq!(store.embed_pending(&pot, embedder, 9).unwrap(), (1, 0));
 
-    // Get & list.
-    let loaded = store
-        .get_resource(&pot, "rfc-rate-limits")
-        .unwrap()
-        .unwrap();
-    assert_eq!(loaded.chunks.len(), 2);
-    assert_eq!(store.list_resources(&pot).unwrap().len(), 1);
-    assert!(store.list_resources(&other_pot).unwrap().is_empty());
-
-    // Exact underscored identifier search finds c-1 even with hostile FTS5 punctuation!
+    // Punctuation of the query language is no error, and pots do not mix.
+    let query = r#"ERR_QUOTA_EXCEEDED "unclosed:foo* NOT NEAR"#;
     let hits = store
-        .search_resources(
+        .search_resources(&pot, query, None, Some(embedder), 5)
+        .unwrap();
+    assert_eq!(
+        hits[0].id.to_string(),
+        "potpie://res/limits/errors/0000@rev1"
+    );
+    assert_eq!(hits[0].source_ref.as_deref(), Some("docs/limits.md"));
+    assert!(hits[0].lexical_rank == Some(1) && hits[0].similarity.is_some());
+    assert!(find(&other, "ERR_QUOTA_EXCEEDED").is_empty());
+    let elsewhere = store.search_resources(&pot, query, Some("none"), Some(embedder), 5);
+    assert!(elsewhere.unwrap().is_empty());
+    // The index never sees a credential.
+    assert!(find(&pot, "hunter2secret").is_empty());
+
+    // The same content is the same revision. A changed chunk is indexed alone.
+    let (again, indexed) = store
+        .import(&pot, "limits", guide(quota), Revision(4))
+        .unwrap();
+    assert!(!again.is_new);
+    assert_eq!((indexed.pending, indexed.removed_chunks), (0, 0));
+    let (second, indexed) = store
+        .import(
             &pot,
-            r#"ERR_QUOTA_EXCEEDED "unclosed:foo* NOT NEAR"#,
-            Some(embedder),
-            5,
+            "limits",
+            guide("Now ERR_LIMIT with HTTP 429."),
+            Revision(5),
         )
         .unwrap();
-    assert!(!hits.is_empty());
-    assert_eq!(hits[0].chunk_id, "c-1");
+    assert_eq!(second.revision.manifest.revision, 2);
+    assert_eq!((indexed.pending, indexed.removed_chunks), (1, 1));
+    assert!(find(&pot, "ERR_QUOTA_EXCEEDED").is_empty());
+    assert_eq!(
+        find(&pot, "ERR_LIMIT"),
+        ["potpie://res/limits/errors/0000@rev2"]
+    );
+    let ids = ["errors/0000@rev1", "errors/0000@rev2", "errors/0001"];
+    let ids = ids.map(|rest| id(&format!("potpie://res/limits/{rest}")));
+    let texts = store.texts(&pot, &ids).unwrap();
+    assert_eq!(texts[0].as_deref(), Some(quota));
+    assert_eq!(texts[1].as_deref(), Some("Now ERR_LIMIT with HTTP 429."));
+    assert_eq!(texts[2], None);
 
-    // Pot isolation: other_pot sees zero hits.
-    assert!(store
-        .search_resources(&other_pot, "ERR_QUOTA_EXCEEDED", Some(embedder), 5)
-        .unwrap()
-        .is_empty());
+    let pending = |revision| {
+        let manifest = store.manifest(&pot, "limits", revision).unwrap().unwrap();
+        manifest.pending_review_sections
+    };
+    assert_eq!(pending(None), ["errors"]);
+    store.reviewed(&pot, "limits", 2).unwrap();
+    assert!(pending(None).is_empty() && pending(Some(1)).is_empty());
 
-    // Status + rebuild.
-    let status = store.rebuild_resource_index(&pot, Some(embedder)).unwrap();
-    assert_eq!(status.document_count, 1);
-    assert_eq!(status.chunk_count, 2);
-    assert!(status.indexed_windows >= 2);
-    assert_eq!(status.pending_windows, 0);
+    // A snapshot gives back every revision.
+    let saved = store.export(&pot).unwrap();
+    assert_eq!(saved["limits"].len(), 2);
+    store.publish(&other, &saved, Revision(1)).unwrap();
+    assert_eq!(store.export(&other).unwrap(), saved);
+    assert_eq!(find(&other, "ERR_LIMIT").len(), 1);
+    let (third, _) = store
+        .import(&other, "limits", guide("x"), Revision(2))
+        .unwrap();
+    assert_eq!(third.revision.manifest.revision, 3);
+    assert!(store.check_publish(&other, &saved).is_err());
 
-    // Removal removes document and index entries.
-    assert!(store.remove_resource(&pot, "rfc-rate-limits").unwrap());
-    assert!(!store.remove_resource(&pot, "rfc-rate-limits").unwrap());
-    assert!(store
-        .search_resources(&pot, "ERR_QUOTA_EXCEEDED", Some(embedder), 5)
-        .unwrap()
-        .is_empty());
+    // The late half of a snapshot import leaves a newer change alone.
+    store.publish(&other, &saved, Revision(1)).unwrap();
+    assert_eq!(store.export(&other).unwrap()["limits"].len(), 3);
+    assert!(store.remove(&other, "limits", Revision(4)).unwrap());
+    assert!(!store.remove(&other, "limits", Revision(5)).unwrap());
+    store.publish(&other, &saved, Revision(4)).unwrap();
+    assert!(store.documents(&other).unwrap().is_empty());
+    assert!(find(&other, "x backoff").is_empty());
+
+    // Revisions go on after a deletion.
+    let (fourth, _) = store
+        .import(&other, "limits", guide("y"), Revision(6))
+        .unwrap();
+    assert_eq!(fourth.revision.manifest.revision, 4);
+
+    // So does the late half of a reset, and an older snapshot stays gone.
+    assert_eq!(store.purge(&other, Revision(6)).unwrap(), 0);
+    assert_eq!(store.purge(&other, Revision(7)).unwrap(), 1);
+    store.publish(&other, &saved, Revision(6)).unwrap();
+    let unknown = Documents::from([("notes".to_owned(), saved["limits"].clone())]);
+    store.publish(&other, &unknown, Revision(6)).unwrap();
+    assert!(store.documents(&other).unwrap().is_empty());
+
+    // A document that a snapshot finds as it should be is stamped too.
+    store.publish(&pot, &saved, Revision(9)).unwrap();
+    assert_eq!(store.purge(&pot, Revision(8)).unwrap(), 0);
+
+    let rebuilt = store.rebuild_resource_index(&pot, None).unwrap();
+    assert_eq!((rebuilt.len(), rebuilt[0].1.pending), (1, 2));
+    let status = store.resource_index_status(&pot).unwrap();
+    assert_eq!((status.documents, status.chunks, status.windows), (1, 2, 2));
+    assert_eq!((status.pending, status.embedder), (2, None));
+    assert_eq!(find(&pot, "ERR_LIMIT").len(), 1);
 }

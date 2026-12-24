@@ -275,6 +275,49 @@ fn write_claim(db: &PotDb, wtxn: &mut RwTxn<'_>, change: &Change<ClaimRow>) -> R
     Ok(())
 }
 
+/// What an earlier write with this ID did.
+fn replay(
+    db: &PotDb,
+    txn: &RoTxn<'_>,
+    mutation_id: &MutationId,
+    fingerprint: &Fingerprint,
+) -> Result<Option<AppliedMutation>, StoreError> {
+    let Some(bytes) = lookup(&db.receipts, txn, mutation_id.as_str())? else {
+        return Ok(None);
+    };
+    let receipt: MutationReceipt = decode(bytes)?;
+    if &receipt.batch_fingerprint != fingerprint {
+        return Err(StoreError::MutationExecutionReuse {
+            mutation_id: mutation_id.0.clone(),
+        });
+    }
+    Ok(Some(AppliedMutation {
+        disposition: WriteDisposition::Replayed,
+        revision: receipt.revision,
+        result: receipt.result,
+    }))
+}
+
+fn keep_receipt(
+    db: &PotDb,
+    wtxn: &mut RwTxn<'_>,
+    mutation_id: &MutationId,
+    fingerprint: &Fingerprint,
+    revision: Revision,
+    result: &MutationResult,
+) -> Result<(), TxnErr> {
+    let receipt = MutationReceipt {
+        pot_id: PotId(db.pot_id.clone()),
+        mutation_id: mutation_id.clone(),
+        batch_fingerprint: fingerprint.clone(),
+        revision,
+        result: result.clone(),
+    };
+    db.receipts
+        .put(wtxn, mutation_id.as_str(), &encode(&receipt)?)
+        .map_err(TxnErr::from_heed)
+}
+
 /// Applies `delta`, moves the revision on and adds the commit to the journal.
 /// Returns the new revision and the commit.
 fn commit(
@@ -373,23 +416,8 @@ impl GraphMutationDoor for LmdbStore {
         db.write_txn(|wtxn| {
             // Step 1 (GraphWrite.tla): Check receipt BEFORE expected_version CAS.
             if let Some(mid) = &prepared.mutation_id {
-                if let Some(bytes) = db
-                    .receipts
-                    .get(wtxn, mid.as_str())
-                    .map_err(TxnErr::from_heed)?
-                {
-                    let existing: MutationReceipt = serde_json::from_slice(bytes)
-                        .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
-                    if existing.batch_fingerprint == prepared.batch_fingerprint {
-                        return Ok(AppliedMutation {
-                            disposition: WriteDisposition::Replayed,
-                            revision: existing.revision,
-                            result: existing.result,
-                        });
-                    }
-                    return Err(TxnErr::Store(StoreError::MutationExecutionReuse {
-                        mutation_id: mid.0.clone(),
-                    }));
+                if let Some(before) = replay(&db, wtxn, mid, &prepared.batch_fingerprint)? {
+                    return Ok(before);
                 }
             }
 
@@ -405,18 +433,14 @@ impl GraphMutationDoor for LmdbStore {
             if !prepared.batch.has_work() {
                 let result = MutationResult::default();
                 if let Some(mid) = &prepared.mutation_id {
-                    let rec = MutationReceipt {
-                        pot_id: pot_id.clone(),
-                        mutation_id: mid.clone(),
-                        batch_fingerprint: prepared.batch_fingerprint.clone(),
-                        revision: current_rev,
-                        result: result.clone(),
-                    };
-                    let bytes = serde_json::to_vec(&rec)
-                        .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
-                    db.receipts
-                        .put(wtxn, mid.as_str(), &bytes)
-                        .map_err(TxnErr::from_heed)?;
+                    keep_receipt(
+                        &db,
+                        wtxn,
+                        mid,
+                        &prepared.batch_fingerprint,
+                        current_rev,
+                        &result,
+                    )?;
                 }
                 return Ok(AppliedMutation {
                     disposition: WriteDisposition::Applied,
@@ -433,18 +457,14 @@ impl GraphMutationDoor for LmdbStore {
             let (next_rev, header) = commit(&db, wtxn, &delta, provenance, true, fingerprint)?;
             result.commit_id = Some(header.commit_id);
             if let Some(mid) = &prepared.mutation_id {
-                let rec = MutationReceipt {
-                    pot_id: pot_id.clone(),
-                    mutation_id: mid.clone(),
-                    batch_fingerprint: prepared.batch_fingerprint.clone(),
-                    revision: next_rev,
-                    result: result.clone(),
-                };
-                let bytes = serde_json::to_vec(&rec)
-                    .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
-                db.receipts
-                    .put(wtxn, mid.as_str(), &bytes)
-                    .map_err(TxnErr::from_heed)?;
+                keep_receipt(
+                    &db,
+                    wtxn,
+                    mid,
+                    &prepared.batch_fingerprint,
+                    next_rev,
+                    &result,
+                )?;
             }
 
             Ok(AppliedMutation {
@@ -459,6 +479,7 @@ impl GraphMutationDoor for LmdbStore {
         &self,
         pot_id: &PotId,
         mutation_id: Option<&MutationId>,
+        provenance: Option<&ProvenanceContext>,
     ) -> Result<AppliedMutation, StoreError> {
         let reset_fp = Fingerprint::from("reset_pot");
         let db = self.pool.get_or_open(pot_id)?;
@@ -471,46 +492,21 @@ impl GraphMutationDoor for LmdbStore {
             }
 
             if let Some(mid) = mutation_id {
-                if let Some(bytes) = db
-                    .receipts
-                    .get(wtxn, mid.as_str())
-                    .map_err(TxnErr::from_heed)?
-                {
-                    let existing: MutationReceipt = serde_json::from_slice(bytes)
-                        .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
-                    if existing.batch_fingerprint == reset_fp {
-                        return Ok(AppliedMutation {
-                            disposition: WriteDisposition::Replayed,
-                            revision: existing.revision,
-                            result: existing.result,
-                        });
-                    }
-                    return Err(TxnErr::Store(StoreError::MutationExecutionReuse {
-                        mutation_id: mid.0.clone(),
-                    }));
+                if let Some(before) = replay(&db, wtxn, mid, &reset_fp)? {
+                    return Ok(before);
                 }
             }
 
             let entities = load_all_entities(&db, wtxn)?.into_values();
             let delta = Delta::removal(entities, load_all_claims(&db, wtxn)?.into_values());
-            let (next_rev, header) = commit(&db, wtxn, &delta, None, false, reset_fp.as_str())?;
+            let (next_rev, header) =
+                commit(&db, wtxn, &delta, provenance, false, reset_fp.as_str())?;
             let result = MutationResult {
                 commit_id: Some(header.commit_id),
                 ..MutationResult::default()
             };
             if let Some(mid) = mutation_id {
-                let rec = MutationReceipt {
-                    pot_id: pot_id.clone(),
-                    mutation_id: mid.clone(),
-                    batch_fingerprint: reset_fp.clone(),
-                    revision: next_rev,
-                    result: result.clone(),
-                };
-                let bytes = serde_json::to_vec(&rec)
-                    .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
-                db.receipts
-                    .put(wtxn, mid.as_str(), &bytes)
-                    .map_err(TxnErr::from_heed)?;
+                keep_receipt(&db, wtxn, mid, &reset_fp, next_rev, &result)?;
             }
 
             Ok(AppliedMutation {
@@ -1082,6 +1078,8 @@ impl GraphSnapshot for LmdbStore {
         pot_id: &PotId,
         snapshot: &SnapshotV2,
         expected_version: Revision,
+        execution: Option<(&MutationId, &Fingerprint)>,
+        provenance: Option<&ProvenanceContext>,
     ) -> Result<AppliedMutation, StoreError> {
         let raw =
             serde_json::to_value(snapshot).map_err(|e| StoreError::Snapshot(e.to_string()))?;
@@ -1090,6 +1088,11 @@ impl GraphSnapshot for LmdbStore {
 
         let db = self.pool.get_or_open(pot_id)?;
         db.write_txn(|wtxn| {
+            if let Some((mutation_id, fingerprint)) = execution {
+                if let Some(before) = replay(&db, wtxn, mutation_id, fingerprint)? {
+                    return Ok(before);
+                }
+            }
             let current_rev = db.read_revision(wtxn).map_err(TxnErr::Store)?;
             if current_rev != expected_version {
                 return Err(TxnErr::Store(StoreError::VersionConflict {
@@ -1106,8 +1109,12 @@ impl GraphSnapshot for LmdbStore {
                 .map_err(|e| TxnErr::Store(StoreError::Snapshot(e.to_string())))?;
             let mut view = TxnView { db: &db, txn: wtxn };
             let (delta, mut result) = Delta::of_snapshot(&mut view, pot_id, &normalized)?;
-            let (revision, header) = commit(&db, wtxn, &delta, None, true, "snapshot-import")?;
+            let written = execution.map_or("snapshot-import", |(_, one)| one.as_str());
+            let (revision, header) = commit(&db, wtxn, &delta, provenance, true, written)?;
             result.commit_id = Some(header.commit_id);
+            if let Some((mutation_id, fingerprint)) = execution {
+                keep_receipt(&db, wtxn, mutation_id, fingerprint, revision, &result)?;
+            }
             Ok(AppliedMutation {
                 disposition: WriteDisposition::Applied,
                 revision,
@@ -1448,7 +1455,7 @@ impl InboxStore for LmdbStore {
 mod tests {
     use super::*;
     use potpie_core::mutations::{EdgeUpsert, EntityUpsert, MutationBatch};
-    use potpie_store_api::{conformance, ResourceIndex, ResourceStore, VectorIndex};
+    use potpie_store_api::{conformance, ResourceIndex, VectorIndex};
     use potpie_store_memory::{HashEmbedder, MemoryGraphStore};
     use proptest::prelude::*;
     use tempfile::TempDir;
@@ -1502,59 +1509,23 @@ mod tests {
             let store =
                 SqliteResourceStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
             conformance::verify_resource_store_and_index_contract(&store, &embedder);
-
-            // Re-import a document to verify reopen persistence.
-            store
-                .import_resource(
-                    potpie_store_api::ResourceDocument {
-                        pot_id: PotId::from("pot-persist"),
-                        slug: "runbook-auth".to_string(),
-                        title: "Auth Token Runbook".to_string(),
-                        source_kind: "markdown".to_string(),
-                        source_ref: None,
-                        imported_at: UtcMicros::from_secs(1_700_000_000),
-                        chunks: vec![potpie_store_api::ResourceChunk {
-                            chunk_id: "c-1".to_string(),
-                            heading: Some("Rotation".to_string()),
-                            body: "Rotate SIGNING_KEY_PRIMARY every 30 days.".to_string(),
-                            ordinal: 0,
-                        }],
-                    },
-                    Some(&embedder),
-                )
-                .unwrap();
         }
 
+        let pot = PotId::from("pot-res");
         let reopened = SqliteResourceStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
-        let hits = reopened
-            .search_resources(
-                &PotId::from("pot-persist"),
-                "SIGNING_KEY_PRIMARY",
-                Some(&embedder),
-                5,
-            )
-            .unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].doc_slug, "runbook-auth");
+        let search = |embedder: &HashEmbedder| {
+            reopened.search_resources(&pot, "ERR_LIMIT", None, Some(embedder), 5)
+        };
+        assert_eq!(reopened.embed_pending(&pot, &embedder, 99).unwrap(), (2, 0));
+        assert!(search(&embedder).unwrap()[0].similarity.is_some());
 
-        // Different embedder is refused with EmbedderMismatch until explicit rebuild.
-        let wrong_embedder = HashEmbedder::new(128);
-        let err = reopened
-            .search_resources(
-                &PotId::from("pot-persist"),
-                "rotation",
-                Some(&wrong_embedder),
-                5,
-            )
-            .unwrap_err();
-        assert!(matches!(err, StoreError::EmbedderMismatch { .. }));
-
-        // Explicit rebuild binds the new embedder and succeeds.
-        let rebuilt = reopened
-            .rebuild_resource_index(&PotId::from("pot-persist"), Some(&wrong_embedder))
-            .unwrap();
-        assert_eq!(rebuilt.indexed_windows, 1);
-        assert_eq!(rebuilt.embedder_id.as_deref(), Some("hash:v1:128"));
+        // Another embedder is refused until the index is made anew.
+        let another = HashEmbedder::new(128);
+        let refused = search(&another).unwrap_err();
+        assert!(matches!(refused, StoreError::EmbedderMismatch { .. }));
+        reopened.rebuild_resource_index(&pot, None).unwrap();
+        assert_eq!(reopened.embed_pending(&pot, &another, 99).unwrap(), (2, 0));
+        assert!(search(&another).unwrap()[0].similarity.is_some());
     }
 
     #[test]
@@ -1670,6 +1641,7 @@ mod tests {
             }],
             invalidations: vec![],
             claim_resolutions: vec![],
+reviews: vec![],
         };
         let prepared = PreparedMutation::from_batch(Some(MutationId::from("m-persist")), batch);
 
@@ -1723,6 +1695,7 @@ mod tests {
                 edge_upserts: vec![],
                 invalidations: vec![],
                 claim_resolutions: vec![],
+                reviews: vec![],
             };
             let prep = PreparedMutation::from_batch(Some(MutationId(format!("m-{i}"))), batch);
             store
@@ -1782,93 +1755,94 @@ mod tests {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(32))]
+            #![proptest_config(ProptestConfig::with_cases(32))]
 
-        #[test]
-        fn differential_parity_lmdb_matches_memory_oracle(
-            ops in prop::collection::vec(
-                prop_oneof![
-                    (0u8..5, 0u8..6, any::<bool>()).prop_map(|(s, m, stale)| DiffOp::Write { svc_idx: s, mid: m, stale }),
-                    (10u8..13).prop_map(|m| DiffOp::Reset { mid: m }),
-                ],
-                1..12
-            )
-        ) {
-            let dir = TempDir::new().unwrap();
-            let lmdb = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
-            let mem = MemoryGraphStore::new();
-            let pot = PotId::from("pot-diff");
+            #[test]
+            fn differential_parity_lmdb_matches_memory_oracle(
+                ops in prop::collection::vec(
+                    prop_oneof![
+                        (0u8..5, 0u8..6, any::<bool>()).prop_map(|(s, m, stale)| DiffOp::Write { svc_idx: s, mid: m, stale }),
+                        (10u8..13).prop_map(|m| DiffOp::Reset { mid: m }),
+                    ],
+                    1..12
+                )
+            ) {
+                let dir = TempDir::new().unwrap();
+                let lmdb = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+                let mem = MemoryGraphStore::new();
+                let pot = PotId::from("pot-diff");
 
-            for (step, op) in ops.into_iter().enumerate() {
-                match op {
-                    DiffOp::Write { svc_idx, mid, stale } => {
-                        let rev = mem.current_version(&pot).unwrap();
-                        prop_assert_eq!(lmdb.current_version(&pot).unwrap(), rev);
-                        let expected = if stale && rev.0 > 0 { Revision(rev.0 - 1) } else { rev };
-                        let svc = format!("service:s{svc_idx}");
-                        let env_key = format!("environment:e{svc_idx}");
-                        let ts = UtcMicros::from_secs(1_700_000_000 + (step as i64) * 10);
-                        let batch = MutationBatch {
-                            entity_upserts: vec![
-                                EntityUpsert {
-                                    entity_key: svc.clone(),
-                                    labels: vec![EntityLabel::Service],
-                                    properties: BTreeMap::new(),
-                                },
-                                EntityUpsert {
-                                    entity_key: env_key.clone(),
-                                    labels: vec![EntityLabel::Environment],
-                                    properties: BTreeMap::new(),
-                                },
-                            ],
-                            edge_upserts: vec![EdgeUpsert {
-                                edge_type: "DEPLOYED_TO".into(),
-                                from_entity_key: svc.clone(),
-                                to_entity_key: env_key.clone(),
-                                properties: BTreeMap::from([
-                                    ("claim_key".into(), serde_json::json!(format!("claim:pot-diff:infra:{svc}:DEPLOYED_TO:{env_key}:m{mid}"))),
-                                    ("subgraph".into(), serde_json::json!("infra_topology")),
-                                    ("truth".into(), serde_json::json!("agent_claim")),
-                                    ("evidence_strength".into(), serde_json::json!("stated")),
-                                    ("valid_at".into(), serde_json::json!(ts.to_iso8601())),
-                                ]),
-                            }],
-                            invalidations: vec![],
-                            claim_resolutions: vec![],
-                        };
-                        let prepared = PreparedMutation::from_batch(Some(MutationId(format!("m-{mid}"))), batch);
-                        let r_mem = mem.compare_and_apply(&pot, expected, &prepared, None);
-                        let r_lmdb = lmdb.compare_and_apply(&pot, expected, &prepared, None);
-                        match (r_mem, r_lmdb) {
-                            (Ok(a), Ok(b)) => {
-                                prop_assert_eq!(a.disposition, b.disposition);
-                                prop_assert_eq!(a.revision, b.revision);
+                for (step, op) in ops.into_iter().enumerate() {
+                    match op {
+                        DiffOp::Write { svc_idx, mid, stale } => {
+                            let rev = mem.current_version(&pot).unwrap();
+                            prop_assert_eq!(lmdb.current_version(&pot).unwrap(), rev);
+                            let expected = if stale && rev.0 > 0 { Revision(rev.0 - 1) } else { rev };
+                            let svc = format!("service:s{svc_idx}");
+                            let env_key = format!("environment:e{svc_idx}");
+                            let ts = UtcMicros::from_secs(1_700_000_000 + (step as i64) * 10);
+                            let batch = MutationBatch {
+                                entity_upserts: vec![
+                                    EntityUpsert {
+                                        entity_key: svc.clone(),
+                                        labels: vec![EntityLabel::Service],
+                                        properties: BTreeMap::new(),
+                                    },
+                                    EntityUpsert {
+                                        entity_key: env_key.clone(),
+                                        labels: vec![EntityLabel::Environment],
+                                        properties: BTreeMap::new(),
+                                    },
+                                ],
+                                edge_upserts: vec![EdgeUpsert {
+                                    edge_type: "DEPLOYED_TO".into(),
+                                    from_entity_key: svc.clone(),
+                                    to_entity_key: env_key.clone(),
+                                    properties: BTreeMap::from([
+                                        ("claim_key".into(), serde_json::json!(format!("claim:pot-diff:infra:{svc}:DEPLOYED_TO:{env_key}:m{mid}"))),
+                                        ("subgraph".into(), serde_json::json!("infra_topology")),
+                                        ("truth".into(), serde_json::json!("agent_claim")),
+                                        ("evidence_strength".into(), serde_json::json!("stated")),
+                                        ("valid_at".into(), serde_json::json!(ts.to_iso8601())),
+                                    ]),
+                                }],
+                                invalidations: vec![],
+                                claim_resolutions: vec![],
+    reviews: vec![],
+                            };
+                            let prepared = PreparedMutation::from_batch(Some(MutationId(format!("m-{mid}"))), batch);
+                            let r_mem = mem.compare_and_apply(&pot, expected, &prepared, None);
+                            let r_lmdb = lmdb.compare_and_apply(&pot, expected, &prepared, None);
+                            match (r_mem, r_lmdb) {
+                                (Ok(a), Ok(b)) => {
+                                    prop_assert_eq!(a.disposition, b.disposition);
+                                    prop_assert_eq!(a.revision, b.revision);
+                                }
+                                (Err(e1), Err(e2)) => {
+                                    prop_assert_eq!(std::mem::discriminant(&e1), std::mem::discriminant(&e2));
+                                }
+                                (a, b) => prop_assert!(false, "oracle mismatch: mem={a:?} vs lmdb={b:?}"),
                             }
-                            (Err(e1), Err(e2)) => {
-                                prop_assert_eq!(std::mem::discriminant(&e1), std::mem::discriminant(&e2));
+                        }
+                        DiffOp::Reset { mid } => {
+                            let m = MutationId(format!("m-{mid}"));
+                            let r_mem = mem.reset_pot(&pot, Some(&m), None);
+                            let r_lmdb = lmdb.reset_pot(&pot, Some(&m), None);
+                            match (r_mem, r_lmdb) {
+                                (Ok(a), Ok(b)) => {
+                                    prop_assert_eq!(a.disposition, b.disposition);
+                                    prop_assert_eq!(a.revision, b.revision);
+                                }
+                                (Err(e1), Err(e2)) => {
+                                    prop_assert_eq!(std::mem::discriminant(&e1), std::mem::discriminant(&e2));
+                                }
+                                (a, b) => prop_assert!(false, "reset mismatch: mem={a:?} vs lmdb={b:?}"),
                             }
-                            (a, b) => prop_assert!(false, "oracle mismatch: mem={a:?} vs lmdb={b:?}"),
                         }
                     }
-                    DiffOp::Reset { mid } => {
-                        let m = MutationId(format!("m-{mid}"));
-                        let r_mem = mem.reset_pot(&pot, Some(&m));
-                        let r_lmdb = lmdb.reset_pot(&pot, Some(&m));
-                        match (r_mem, r_lmdb) {
-                            (Ok(a), Ok(b)) => {
-                                prop_assert_eq!(a.disposition, b.disposition);
-                                prop_assert_eq!(a.revision, b.revision);
-                            }
-                            (Err(e1), Err(e2)) => {
-                                prop_assert_eq!(std::mem::discriminant(&e1), std::mem::discriminant(&e2));
-                            }
-                            (a, b) => prop_assert!(false, "reset mismatch: mem={a:?} vs lmdb={b:?}"),
-                        }
-                    }
+                    prop_assert_eq!(mem.counts(&pot).unwrap(), lmdb.counts(&pot).unwrap());
+                    prop_assert_eq!(mem.claim_summary(&pot).unwrap(), lmdb.claim_summary(&pot).unwrap());
                 }
-                prop_assert_eq!(mem.counts(&pot).unwrap(), lmdb.counts(&pot).unwrap());
-                prop_assert_eq!(mem.claim_summary(&pot).unwrap(), lmdb.claim_summary(&pot).unwrap());
             }
         }
-    }
 }
