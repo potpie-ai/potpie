@@ -217,7 +217,7 @@ A request can name a repository, a service, a project, a path, a language, a fra
 - **SCP-2 (Shared Place):** If the request names a repository, a service, a project or a path, a claim must share at least one of them. A rule (`POLICY_APPLIES_TO`) is the exception: it also holds if it names no place, or if only one of the two names a repository, a service or a project.
 - **SCP-3 (Rules for Everything):** A rule on `scope:any` names no place. Neither does a rule on the pot itself, which is where `record` puts a preference without a repository, a service or a project. A rule on something else that is no code place, such as a data store, is left out when the request names a repository, a service or a project.
 - **SCP-4 (Paths by Containment):** Two paths agree if one holds the other, by whole segments and in any case. A pattern counts as the folder before its first wildcard. An explicit `file_path` wins over the path in the key of a code asset, which can be relative to a package.
-- **SCP-5 (Repository Spellings):** Two spellings of one remote agree. `owner/name` agrees with the same repository on any host.
+- **SCP-5 (Repository Spellings):** Two spellings of one remote agree. `owner/name` agrees with the same repository on any host. The key of a GitHub pull request, `activity:github:pr:<owner>/<name>:<number>`, names its repository, because a slug such as `repo:acme-web` cannot.
 - **SCP-6 (Fit):** The fit is between 0.5 and 1. It grows with the share of the named kinds on which both agree. An audience and an environment only filter, and an audience of `global` agrees with every audience.
 - **SCP-7 (A Bug and Its Fixes):** If a claim about a bug fits, so do the fixes of that bug and the checks of those fixes, with the fit of the bug.
 

@@ -106,6 +106,14 @@ impl CodeScope {
             "scope" => rest == "any",
             "repo" if slugify(pot_id).is_ok_and(|pot| pot == rest) => true,
             "repo" | "service" | "project" => self.add(kind, rest),
+            // The key of its repository, such as `repo:acme-web`, no longer
+            // says where the owner ends.
+            "activity" => match rest.strip_prefix("github:pr:") {
+                Some(pull) => pull
+                    .rsplit_once(':')
+                    .is_some_and(|(name, _)| self.add("repo", &format!("github.com/{name}"))),
+                None => false,
+            },
             "code" => {
                 let rest = rest.strip_prefix("repo:").unwrap_or(rest);
                 match rest.split_once(':') {
@@ -287,6 +295,26 @@ mod tests {
 
     fn rule(object: &str, scope: serde_json::Value) -> ClaimRow {
         claim(POLICY, object, scope)
+    }
+
+    #[test]
+    fn a_pull_request_belongs_to_the_repository_in_its_key() {
+        let merge = ClaimRow {
+            subject_key: "activity:github:pr:acme/web-app:42".to_owned(),
+            ..claim("TOUCHED", "repo:acme-web-app", serde_json::json!({}))
+        };
+        for (repository, expected) in [
+            ("repo:github.com/acme/web-app", true),
+            ("https://github.com/Acme/Web-App.git", true),
+            ("acme/web-app", true),
+            ("repo:acme-web-app", true),
+            // It has the same slug.
+            ("github.com/acme-web/app", false),
+            ("gitlab.com/acme/web-app", false),
+        ] {
+            let holds = asked(&[("repo", repository)]).fit(&merge).is_some();
+            assert_eq!(holds, expected, "{repository}");
+        }
     }
 
     #[test]
