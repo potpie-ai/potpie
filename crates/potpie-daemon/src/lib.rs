@@ -10,6 +10,19 @@
 
 #![forbid(unsafe_code)]
 
+/// Writes a line of the daemon's log, with its time.
+#[macro_export]
+macro_rules! log {
+    ($($text:tt)*) => {
+        eprintln!(
+            "{} {}",
+            // One word, as `potpie daemon logs --since` reads it.
+            potpie_protocol::Timestamp::now().to_string().replace(' ', "T"),
+            format_args!($($text)*)
+        )
+    };
+}
+
 mod follower;
 pub mod ui;
 
@@ -32,7 +45,7 @@ use potpie_engine::{Engine, ScopedPot};
 use potpie_protocol::{LifecycleState, OperationResult, Payload};
 use potpie_runtime::config::{
     generate_bearer_token, remove_daemon_records, write_daemon_records, ConfigStore,
-    DaemonDiscovery, DiscoveryTransport, LocalPotCatalog,
+    DaemonDiscovery, DiscoveryTransport, LocalPotCatalog, LocalStateError,
 };
 #[cfg(unix)]
 use potpie_runtime::config::{private_folder, select_uds_path};
@@ -105,6 +118,17 @@ impl RunningDaemon {
     /// Start the daemon: open `LmdbStore`, bind UI and operations listeners,
     /// mark coordinator `Ready`, and publish `discovery.json` + `daemon.credential`.
     pub async fn start(config: DaemonConfig) -> Result<Self, String> {
+        let mut config = config;
+        for (what, address) in [("--tcp", config.tcp_addr), ("the UI", Some(config.ui_addr))] {
+            // The credential and the graph would cross the network in the open.
+            if let Some(other) = address.filter(|address| !address.ip().is_loopback()) {
+                return Err(format!(
+                    "{what} can listen only on this machine, and {other} is not a loopback address"
+                ));
+            }
+        }
+        // Clients in other folders read this path in `discovery.json`.
+        config.home = std::path::absolute(&config.home).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&config.home)
             .map_err(|e| format!("failed to create home dir {}: {e}", config.home.display()))?;
 
@@ -114,7 +138,8 @@ impl RunningDaemon {
         let token = generate_bearer_token();
 
         let cfg_store = ConfigStore::new(&config.home);
-        let mut store_opts = local_store_options_from_config(&cfg_store);
+        let mut store_opts = local_store_options_from_config(&cfg_store)
+            .map_err(|e| format!("failed to read the settings: {e}"))?;
         store_opts.durability = config.durability;
         let embedder = build_embedder_from_config(&cfg_store)
             .map_err(|e| format!("failed to initialize embedder: {e}"))?;
@@ -124,23 +149,24 @@ impl RunningDaemon {
 
         let pots = LocalPotCatalog::new(&config.home);
         // Ensure a default pot exists if catalog is completely empty so first-run works immediately.
-        if pots.list_pots().map(|l| l.is_empty()).unwrap_or(false) {
-            let _ = pots.create("default", true);
+        let unreadable = |e: LocalStateError| format!("failed to read the pots: {e}");
+        if pots.list_pots().map_err(unreadable)?.is_empty() {
+            pots.create("default", true)
+                .map_err(|e| format!("failed to create the default pot: {e}"))?;
         }
+        let known = pots.list_pots().map_err(unreadable)?;
 
         let ledger = config.ledger.filter(|stream| {
-            let pots = pots.list_pots().unwrap_or_default();
-            let is_there = pots
+            let is_there = known
                 .iter()
                 .any(|pot| pot.pot_id == stream.pot && !pot.archived);
             if !is_there {
-                eprintln!("potpie-daemon does not follow a ledger: LEDGER_POT_ID names no pot");
+                log!("potpie-daemon does not follow a ledger: LEDGER_POT_ID names no pot");
             }
             is_there
         });
 
-        let live = pots.list_pots().unwrap_or_default();
-        let live = live.into_iter().filter(|pot| !pot.archived);
+        let live = known.iter().filter(|pot| !pot.archived);
         let live: Vec<_> = live
             .map(|pot| engine.pot(pot.pot_id.as_str().into(), "daemon"))
             .collect();
@@ -362,12 +388,12 @@ async fn clear_archived(engine: &Engine, pots: &LocalPotCatalog) {
             Ok(_) => continue,
             Err(error) => {
                 let why = error.message;
-                eprintln!("potpie-daemon could not clear the archived pot {id}: {why}");
+                log!("potpie-daemon could not clear the archived pot {id}: {why}");
                 continue;
             }
         };
         if let Err(error) = done {
-            eprintln!("potpie-daemon could not note that the pot {id} is clear: {error}");
+            log!("potpie-daemon could not note that the pot {id} is clear: {error}");
         }
     }
 }
@@ -385,7 +411,7 @@ fn embed_waiting(pots: &[ScopedPot], is_stopping: &AtomicBool) {
                 Ok(false) => break,
                 Err(error) => {
                     let id = pot.pot_id().as_str();
-                    eprintln!("potpie-daemon left claims of {id} without vectors: {error}");
+                    log!("potpie-daemon left claims of {id} without vectors: {error}");
                     break;
                 }
             }
@@ -631,9 +657,11 @@ mod tests {
         let handoff: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let code = handoff["code"].as_str().unwrap();
 
-        let (st, hdrs, _) =
-            http_tcp(ui_addr, "GET", &format!("/ui?k={code}"), &host, &[], vec![]).await;
+        // The page goes on with the pot that the address names.
+        let asked = format!("/ui?host=local&pot=a%26b&k={code}");
+        let (st, hdrs, _) = http_tcp(ui_addr, "GET", &asked, &host, &[], vec![]).await;
         assert_eq!(st, 303);
+        assert_eq!(hdrs["location"], "/ui?host=local&pot=a%26b");
         let set_cookie = hdrs
             .get("set-cookie")
             .unwrap()
@@ -668,6 +696,31 @@ mod tests {
         daemon.shutdown().await;
         assert!(!dir.path().join("discovery.json").exists());
         assert!(!dir.path().join("daemon.credential").exists());
+    }
+
+    #[tokio::test]
+    async fn a_daemon_starts_only_with_state_that_it_can_read() {
+        let start = |home: &std::path::Path| RunningDaemon::start(DaemonConfig::for_home(home));
+        for file in ["pots.json", "config.json"] {
+            let dir = tempdir().unwrap();
+            start(dir.path()).await.unwrap().shutdown().await;
+            std::fs::write(dir.path().join(file), "{").unwrap();
+            let refused = start(dir.path()).await.err().unwrap();
+            assert!(refused.contains(file), "{refused}");
+            assert!(!dir.path().join("discovery.json").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_daemon_listens_only_on_this_machine() {
+        let dir = tempdir().unwrap();
+        let open = SocketAddr::from(([0, 0, 0, 0], 0));
+        let mut config = DaemonConfig::for_home(dir.path());
+        config.tcp_addr = Some(open);
+        assert!(RunningDaemon::start(config).await.is_err());
+        let mut config = DaemonConfig::for_home(dir.path());
+        config.ui_addr = open;
+        assert!(RunningDaemon::start(config).await.is_err());
     }
 
     #[cfg(unix)]

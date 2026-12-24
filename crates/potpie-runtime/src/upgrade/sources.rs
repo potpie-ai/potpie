@@ -247,7 +247,7 @@ pub fn hash(
 
 /// A Python that can import `module`: the named one, or that of an installed
 /// Potpie.
-fn find_reader(named: Option<&Path>, module: &str) -> Result<PathBuf, UpgradeError> {
+pub(super) fn find_reader(named: Option<&Path>, module: &str) -> Result<PathBuf, UpgradeError> {
     let can_read = |python: &PathBuf| {
         let check = Command::new(python)
             .args(["-I", "-c", &format!("import {module}")])
@@ -257,6 +257,14 @@ fn find_reader(named: Option<&Path>, module: &str) -> Result<PathBuf, UpgradeErr
             .status();
         check.is_ok_and(|status| status.success())
     };
+    // It runs in another folder. A bare name is looked up on PATH. The path is not
+    // resolved, because the link in an environment says which packages it has.
+    let is_path = |named: &Path| named.components().count() > 1;
+    let named = named.map(|named| match is_path(named) {
+        true => std::path::absolute(named).unwrap_or_else(|_| named.to_owned()),
+        false => named.to_owned(),
+    });
+    let named = named.as_deref();
     let places = match named {
         Some(named) => vec![named.to_owned()],
         None => installed_pythons(),
@@ -266,11 +274,15 @@ fn find_reader(named: Option<&Path>, module: &str) -> Result<PathBuf, UpgradeErr
             Some(named) => format!("{} cannot import {module}", named.display()),
             None => format!("no installed Python release of Potpie has {module}"),
         };
-        UpgradeError::new("old_release_needed", message).next(
+        let python = match cfg!(windows) {
+            true => r"old\Scripts\python.exe",
+            false => "old/bin/python",
+        };
+        UpgradeError::new("old_release_needed", message).next(format!(
             "install the release that wrote this home in an environment of its own, such as \
              'uv venv old && uv pip install --python old potpie==2.1.0', and run \
-             'potpie setup --reader old/bin/python'",
-        )
+             'potpie setup --reader {python}'",
+        ))
     })
 }
 

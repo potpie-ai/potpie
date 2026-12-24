@@ -2373,6 +2373,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower",
+ "url",
  "uuid",
 ]
 
@@ -2431,6 +2432,7 @@ dependencies = [
  "potpie-store-memory",
  "reqwest",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2438,6 +2440,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

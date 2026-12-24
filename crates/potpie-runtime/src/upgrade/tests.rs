@@ -515,3 +515,22 @@ fn an_upgrade_asks_which_graph_is_meant() {
     let report = upgrade(dir.path(), None, &env).unwrap().unwrap();
     assert_eq!(report.claims, 3);
 }
+
+/// The reader runs in another folder than the command that names it.
+#[cfg(unix)]
+#[test]
+fn a_relative_reader_is_found_from_every_folder() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let folder = tempfile::tempdir_in(".").unwrap();
+    let here = std::env::current_dir().unwrap();
+    let folder = folder.path().strip_prefix(&here).unwrap_or(folder.path());
+    let real = folder.join("real");
+    fs::write(&real, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink("real", folder.join("python")).unwrap();
+    let found = sources::find_reader(Some(&folder.join("python")), "anything").unwrap();
+    assert!(
+        found.is_absolute() && found.ends_with("python"),
+        "{found:?}"
+    );
+}

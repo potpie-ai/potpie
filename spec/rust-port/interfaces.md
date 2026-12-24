@@ -96,9 +96,14 @@ A refusal never looks like an outage: it has a code, and the same request gets i
 - Preserved JSON files (atomic temp-file + `fsync` + rename, `0600` on sensitive files, fail-closed on unreadable/corrupt JSON):
   - `config.json` (17 typed settings in `SETTINGS`, 5-layer precedence `request > pot > env > global > default`)
   - `cli_hosts.json` (active origin `local|managed`, managed endpoint + token + insecure opt-in, `.corrupt` quarantine on `host clear`)
-  - `discovery.json` (`schema_version: 1`), `daemon.credential`, `daemon.pid`, `daemon.runtime.lock`
+  - `discovery.json` (`schema_version: 1`), `daemon.credential`, `daemon.pid`, `daemon.runtime.lock`, `daemon.start.lock`
   - `skill_manifest_<agent>_<scope>.json`
   - `format.json` (home data format version + backup metadata)
+- **HOME-1 (Private files).** Only the owner can open these files, on Windows through an access list of their own. A client and the SDK refuse a `discovery.json` or a `daemon.credential` that belongs to another user, or that others can open on Unix, and one that names another machine. A linked file stays a link, and the permissions of the folder that it leads to do not change.
+- **HOME-2 (One start).** A client holds `daemon.start.lock` while it starts a daemon, and looks again for a running one first. So one stop ends what any number of starts began. The client reports why a daemon ended early, and `home_in_use` if a daemon that `discovery.json` does not lead to has the stores.
+- **HOME-3 (Bounded waits).** A daemon that does not answer a handshake or a control within 5 seconds is `daemon_unresponsive`. An operation has 15 minutes, and a change that got no answer is unknown (PRO-14).
+- **HOME-4 (Readable state).** A daemon is ready only after it read `config.json` and `pots.json`. A default is for a setting that is absent. In `pots.json`, each key equals the ID in its record.
+- **HOME-5 (Local listeners).** The daemon listens only on loopback addresses. It resolves its home first, so its socket has the same path for every client. A path that is too long for a socket is replaced by one in a private temporary folder.
 - Portable snapshot format: **Snapshot v2** (`format_version: "2"`, deterministic sorted entities and claims with physical `record_id` incarnation identities).
 
 ## 4. Engine (`potpie-engine`)

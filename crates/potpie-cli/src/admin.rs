@@ -8,6 +8,7 @@ use clap::Subcommand;
 use potpie_protocol::requests::PotStatusRequest;
 use potpie_protocol::{OperationResult, Payload, Timestamp};
 use potpie_runtime::config::{find_setting, ConfigStore, SETTINGS};
+use potpie_runtime::upgrade::is_in_use;
 use serde_json::{json, Value};
 
 use crate::client::{log_path, wrong_answer, ClientError, Daemon};
@@ -351,9 +352,16 @@ pub async fn run_daemon(session: &Session, action: DaemonCmd) -> Result<Value, C
             to_json(daemon.shutdown("cli_stop").await?)
         }
         DaemonCmd::Restart => {
-            if let Ok(daemon) = Daemon::connect_to_stop(home).await {
-                daemon.shutdown("cli_restart").await?;
-                wait_until_gone(home).await?;
+            match Daemon::connect_to_stop(home).await {
+                Ok(daemon) => {
+                    daemon.shutdown("cli_restart").await?;
+                    wait_until_gone(home).await?;
+                }
+                // Something runs that this command cannot stop.
+                Err(error) if error.code != "daemon_not_running" && is_in_use(home) => {
+                    return Err(error);
+                }
+                Err(_) => {}
             }
             to_json(Daemon::connect(home, true).await?.status().await?)
         }
@@ -428,8 +436,9 @@ fn read_tail(
         0 => 0,
         tail => lines.len().saturating_sub(tail),
     };
-    // A line without a time belongs to the one before it.
-    let mut wanted = since.is_none();
+    // A line without a time belongs to the one before it. Without one, nobody
+    // knows how old it is, and it can be the failure that someone looks for.
+    let mut wanted = true;
     let kept = lines[first..].iter().filter(|line| {
         if let (Some(since), Some(time)) = (since, line_time(line)) {
             wanted = time >= since;

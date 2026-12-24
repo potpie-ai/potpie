@@ -405,6 +405,13 @@ pub fn hold_as_daemon(home: &Path) -> Result<File, UpgradeError> {
     lock(&home.join("daemon.runtime.lock"), Duration::from_secs(5))
 }
 
+/// Whether a daemon or an upgrade has the stores of `home`.
+pub fn is_in_use(home: &Path) -> bool {
+    let path = home.join("daemon.runtime.lock");
+    let file = path.exists().then(|| open_lock(&path).ok()).flatten();
+    file.is_some_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+}
+
 /// Nobody else changes the home while this lives (`UPG-2`).
 fn alone(home: &Path) -> Result<Vec<File>, UpgradeError> {
     let mut held = vec![

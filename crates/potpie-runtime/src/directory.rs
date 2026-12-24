@@ -43,6 +43,8 @@ impl From<LocalStateError> for BoundaryError {
                 Self::domain("local_state_unreadable", message)
                     .next_action(format!("repair {} or move it aside", path.display()))
             }
+            LocalStateError::Unsafe { .. } => Self::domain("local_state_unreadable", message)
+                .next_action("repair it, then run 'potpie daemon restart'"),
             LocalStateError::PotNotFound(_) => {
                 Self::selection("pot_not_found", message).next_action("run 'potpie pot list'")
             }
@@ -279,7 +281,9 @@ impl LocalPotCatalog {
                     other.pot_id
                 ))));
             }
-            state.pots[&pot_id].name = new_name.to_owned();
+            let pot = state.pots.get_mut(&pot_id);
+            let pot = pot.ok_or_else(|| LocalStateError::PotNotFound(pot_id.clone()))?;
+            pot.name = new_name.to_owned();
             Ok(Ok(summary(state, &pot_id)))
         })?;
         renamed
