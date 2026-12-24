@@ -727,7 +727,7 @@ jobs:
           command -v cargo-kani || cargo install --locked kani-verifier --version "$KANI_VERSION"
           cargo kani setup
       - name: Prove the core rules
-        run: cargo kani -p potpie-core --output-format terse
+        run: cargo kani -p potpie-core -p potpie-protocol --output-format terse
 
   ci-ok:
     if: always()

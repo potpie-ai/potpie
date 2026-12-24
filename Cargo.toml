@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/potpie-protocol",
     "crates/potpie-core",
     "crates/potpie-store-api",
     "crates/potpie-store-memory",
