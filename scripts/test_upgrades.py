@@ -9,7 +9,9 @@ For every Python release since 2.0.0, in a fresh home:
    ``daemon stop`` do it;
 4. check that every native command except ``setup`` refuses the home, and that
    ``setup`` upgrades it;
-5. check that the native release reads the old learning, writes a new one, and
+5. put the backup back, let the old release read and write again, and upgrade
+   once more;
+6. check that the native release reads the old learning, writes a new one, and
    refuses the old plan and a restore that would lose the new write.
 
 Usage::
@@ -269,10 +271,13 @@ def upgrade(old: Path, new: Path, case: Upgrade) -> list[str]:
 
     if case.run(new, "new: setup", *setup).returncode:
         return case.failures
+    if go_back(old, new, case) or case.run(new, "new: setup again", *setup).returncode:
+        return case.failures
+    kept = case.search(new, "new: search")
     case.check(
-        "new: reads old learning",
-        "alpha" in case.search(new, "new: search"),
-        "(alpha not found)",
+        "new: reads what the old release wrote",
+        "alpha" in kept and "gamma" in kept,
+        "(alpha or gamma missing)",
     )
     commit = ["--json", "graph", "commit", plan_id, "--pot", pot_id]
     refused("the old plan", "conflict", *commit)
@@ -294,6 +299,27 @@ def upgrade(old: Path, new: Path, case: Upgrade) -> list[str]:
         "setup",
         "--restore-backup",
     )
+    return case.failures
+
+
+def go_back(old: Path, new: Path, case: Upgrade) -> list[str]:
+    """Undo the upgrade, and use the old release as if it never happened."""
+    case.run_quietly(new, "new: daemon stop", "daemon", "stop", stdin="")
+    case.run(new, "new: restore", "--json", "setup", "--restore-backup")
+    if case.backend:
+        # 2.0.0 to 2.0.2 forget the backend of `setup` when their daemon stops.
+        case.env["CONTEXT_ENGINE_BACKEND"] = case.backend
+    # They also do not start a daemon for a command.
+    case.run_quietly(old, "old again: daemon start", "daemon", "start", stdin="")
+    case.check(
+        "old again: reads its learning",
+        "alpha" in case.search(old, "old again: search"),
+        "(alpha not found)",
+    )
+    gamma = "Upgrade marker gamma: the old release wrote this after going back"
+    case.run(old, "old again: record", "record", "--type", "fix", "--summary", gamma)
+    case.run_quietly(old, "old again: daemon stop", "daemon", "stop", stdin="")
+    case.env.pop("CONTEXT_ENGINE_BACKEND", None)
     return case.failures
 
 
