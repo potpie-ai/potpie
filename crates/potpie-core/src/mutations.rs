@@ -190,8 +190,6 @@ pub struct InvalidationOp {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MutationBatch {
     #[serde(default)]
-    pub reset_pot: bool,
-    #[serde(default)]
     pub entity_upserts: Vec<EntityUpsert>,
     #[serde(default)]
     pub edge_upserts: Vec<EdgeUpsert>,
@@ -203,8 +201,7 @@ pub struct MutationBatch {
 
 impl MutationBatch {
     pub fn has_work(&self) -> bool {
-        self.reset_pot
-            || !self.entity_upserts.is_empty()
+        !self.entity_upserts.is_empty()
             || !self.edge_upserts.is_empty()
             || !self.invalidations.is_empty()
     }
@@ -639,7 +636,6 @@ pub fn lower_semantic_request(
     }
 
     Ok(MutationBatch {
-        reset_pot: false,
         entity_upserts: distinct_entities(entity_by_key),
         edge_upserts: distinct_edges(edge_upserts),
         invalidations,

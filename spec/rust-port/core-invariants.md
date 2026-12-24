@@ -72,6 +72,8 @@ Matches `potpie_context_engine/domain/ranking.py` exactly:
 - **SNP-2 (Merge Safety):** `validate_snapshot_merge` rejects any reassigned physical `record_id`, any modified existing entity/claim incarnation, and any overlapping claim incarnation history across existing + incoming rows (CLM-5).
 - **JRN-1 (Server-Only Restore Types):** `RestorePlan` and `RestoreRecord` are constructed solely from verified journal hashes and do not implement `serde::Deserialize` on wire request envelopes.
 - **JRN-2 (Canonical Inverse Hash):** Computing `inverse_hash` over a `RestorePlan`'s records is deterministic and sensitive to any field/key/record change.
+- **JRN-3 (Cost of a Write):** A write reads and stores only the records that it names, and the claims that share a subject and a predicate with a claim it makes. Its cost does not depend on the size of the pot. `potpie_store_api::delta` works out the change for every store.
+- **JRN-4 (Undo from Changes):** The journal keeps each record that a commit changed, as it was before and after. A restore undoes the selected commits, newest first. It is refused if a later commit changed one of their records again. The pot is then equal to the target, also in its indexes.
 
 ## 7. Inbox Claims (`potpie_core::inbox`)
 

@@ -50,7 +50,6 @@ fn sample_batch(service_name: &str, team_name: &str, anchor: UtcMicros) -> Mutat
     edge_props.insert("observed_at".into(), serde_json::json!(anchor.to_iso8601()));
 
     MutationBatch {
-        reset_pot: false,
         entity_upserts: vec![
             EntityUpsert {
                 entity_key: svc_key.clone(),
@@ -519,7 +518,9 @@ pub fn verify_inspection_contract<S: GraphMutationDoor + GraphInspection>(store:
 }
 
 /// Verify `JournalRestore.tla`: commit history, preview, stale-HEAD refusal, and revert.
-pub fn verify_journal_restore_contract<S: GraphMutationDoor + GraphJournal + GraphAnalytics>(
+pub fn verify_journal_restore_contract<
+    S: GraphMutationDoor + GraphJournal + GraphAnalytics + ClaimQuery + GraphSnapshot,
+>(
     store: &S,
 ) {
     let pot = PotId::from("pot-journal");
@@ -586,6 +587,60 @@ pub fn verify_journal_restore_contract<S: GraphMutationDoor + GraphJournal + Gra
         store.apply_restore_preview(&pot, &preview_rb.preview_id),
         Err(StoreError::PreviewStale { .. })
     ));
+
+    // A rollback over a commit that closed a claim, changed an entity and added
+    // records gives back exactly the pot of the target, also in its indexes.
+    let open = ClaimQueryFilter {
+        pot_id: pot.0.clone(),
+        predicates: vec!["OWNED_BY".into()],
+        ..Default::default()
+    };
+    let exported = store.export_snapshot(&pot).unwrap();
+    let open_claims = store.find_claims(&open).unwrap();
+    let target = store.list_commits(&pot, 1).unwrap()[0].commit_id.clone();
+    let closed_at = UtcMicros::from_secs(1_700_000_400);
+    let mut closing = sample_batch("ledger", "payments", closed_at);
+    closing.entity_upserts.push(EntityUpsert {
+        entity_key: "service:search".into(),
+        labels: vec![],
+        properties: BTreeMap::from([("name".to_owned(), serde_json::json!("renamed"))]),
+    });
+    closing
+        .invalidations
+        .push(potpie_core::mutations::InvalidationOp {
+            target_entity_key: None,
+            target_edge: Some((
+                "OWNED_BY".into(),
+                "service:search".into(),
+                "team:infra".into(),
+            )),
+            reason: "moved".into(),
+            superseded_by_key: None,
+            valid_to: closed_at,
+            replacement_claim_key: None,
+            target_claim_keys: vec![],
+            target_claim_record_ids: vec![],
+        });
+    for (id, batch) in [
+        ("jm-4", closing),
+        ("jm-5", sample_batch("mail", "infra", closed_at)),
+    ] {
+        let revision = store.current_version(&pot).unwrap();
+        let write = PreparedMutation::from_batch(Some(MutationId::from(id)), batch);
+        store
+            .compare_and_apply(&pot, revision, &write, None)
+            .unwrap();
+    }
+    assert_ne!(store.find_claims(&open).unwrap(), open_claims);
+    let preview = store
+        .create_restore_preview(&pot, &target, RestoreMode::Rollback)
+        .unwrap();
+    assert_eq!(preview.plan.selected_commit_ids.len(), 2);
+    store
+        .apply_restore_preview(&pot, &preview.preview_id)
+        .unwrap();
+    assert_eq!(store.export_snapshot(&pot).unwrap(), exported);
+    assert_eq!(store.find_claims(&open).unwrap(), open_claims);
 }
 
 /// Verify pre-filtered `RoaringBitmap` vector search contract + `embedder_id` guard.

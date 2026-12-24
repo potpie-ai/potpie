@@ -18,20 +18,15 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 
 use heed::{RoTxn, RwTxn};
-use potpie_core::claims::{
-    apply_claim_to_rows, close_claim_at, default_singleton_predicates,
-    validate_incarnation_history, ClaimInterval, ClaimRow, UtcMicros,
-};
+use potpie_core::claims::{ClaimRow, UtcMicros};
 use potpie_core::inspection::{Overview, Walk, MAX_NODES};
-use potpie_core::journal::{
-    AccessLevel, CommitReceipt, JournalRecord, JournalRecordKind, RecordChange, ResourceGuard,
-    RestoreMode, RestorePlan, RestoreRecord,
-};
-use potpie_core::ontology::{EntityLabel, EvidenceStrength, TruthClass};
+use potpie_core::journal::{AccessLevel, CommitReceipt, ResourceGuard, RestoreMode, RestorePlan};
+use potpie_core::ontology::EntityLabel;
 use potpie_core::snapshot::{
     normalize_snapshot_v2, validate_snapshot_merge, SnapshotClaim, SnapshotEntity, SnapshotV2,
     SNAPSHOT_FORMAT_VERSION,
 };
+use potpie_store_api::delta::{Change, Delta, GraphView};
 use potpie_store_api::{
     AppliedMutation, ClaimQuery, ClaimQueryFilter, ClaimSummary, CommitDetail, CommitSummary,
     EntityKey, Fingerprint, GraphAnalytics, GraphCounts, GraphEntity, GraphFreshness,
@@ -45,8 +40,8 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 
 use crate::db::{
-    bitmap_insert, bitmap_remove, lookup, map_heed_err, read_bitmap, write_bitmap, BitmapBucket,
-    PotDb, PotPool, TxnErr,
+    bitmap_insert, bitmap_remove, is_key, lookup, map_heed_err, read_bitmap, BitmapBucket, PotDb,
+    PotPool, TxnErr,
 };
 pub use crate::resources::SqliteResourceStore;
 pub use crate::vector::Sq8VectorIndex;
@@ -66,12 +61,6 @@ impl LmdbStore {
         let db = self.pool.get_or_open(pot_id)?;
         db.force_sync()
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CommitSnapshotPayload {
-    entities: BTreeMap<String, GraphEntity>,
-    claims: BTreeMap<String, ClaimRow>,
 }
 
 /// Persisted metadata for a server-generated rollback preview.
@@ -119,396 +108,162 @@ fn load_all_claims(db: &PotDb, txn: &RoTxn<'_>) -> Result<BTreeMap<String, Claim
     Ok(out)
 }
 
-fn clear_live_graph(db: &PotDb, wtxn: &mut RwTxn<'_>) -> Result<(), TxnErr> {
-    db.entities.clear(wtxn).map_err(TxnErr::from_heed)?;
-    db.claims.clear(wtxn).map_err(TxnErr::from_heed)?;
+struct TxnView<'a, 'env> {
+    db: &'a PotDb,
+    txn: &'a mut RwTxn<'env>,
+}
+
+impl GraphView for TxnView<'_, '_> {
+    type Error = TxnErr;
+
+    fn entity(&mut self, key: &str) -> Result<Option<GraphEntity>, TxnErr> {
+        Ok(read_entity(self.db, self.txn, key)?)
+    }
+
+    fn claim(&mut self, record_id: &str) -> Result<Option<ClaimRow>, TxnErr> {
+        let Some(ordinal) = claim_ordinal(self.db, self.txn, record_id)? else {
+            return Ok(None);
+        };
+        let stored = self.db.claims.get(self.txn, &ordinal);
+        let stored = stored.map_err(TxnErr::from_heed)?;
+        Ok(stored.map(decode).transpose()?)
+    }
+
+    fn claims_from(&mut self, subject: &str, predicate: &str) -> Result<Vec<ClaimRow>, TxnErr> {
+        let mut found = read_bitmap(&self.db.idx_subject, self.txn, subject)?;
+        if !found.is_empty() {
+            found &= read_bitmap(&self.db.idx_predicate, self.txn, predicate)?;
+        }
+        Ok(read_claims(self.db, self.txn, &found)?)
+    }
+
+    fn claims_touching(&mut self, entity: &str) -> Result<Vec<ClaimRow>, TxnErr> {
+        let mut found = read_bitmap(&self.db.idx_subject, self.txn, entity)?;
+        found |= read_bitmap(&self.db.idx_object, self.txn, entity)?;
+        Ok(read_claims(self.db, self.txn, &found)?)
+    }
+
+    fn new_id(&mut self, prefix: &str) -> Result<String, TxnErr> {
+        self.db.alloc_id(self.txn, prefix)
+    }
+}
+
+fn claim_ordinal(db: &PotDb, txn: &RoTxn<'_>, record_id: &str) -> Result<Option<u32>, StoreError> {
+    if !is_key(record_id) {
+        return Ok(None);
+    }
     db.claim_by_record_id
-        .clear(wtxn)
-        .map_err(TxnErr::from_heed)?;
-    db.idx_predicate.clear(wtxn).map_err(TxnErr::from_heed)?;
-    db.idx_subject.clear(wtxn).map_err(TxnErr::from_heed)?;
-    db.idx_object.clear(wtxn).map_err(TxnErr::from_heed)?;
-    db.idx_subgraph.clear(wtxn).map_err(TxnErr::from_heed)?;
-    db.idx_environment.clear(wtxn).map_err(TxnErr::from_heed)?;
-    db.idx_minority.clear(wtxn).map_err(TxnErr::from_heed)?;
-    write_bitmap(&db.meta, wtxn, "all_ordinals", &RoaringBitmap::new())?;
-    Ok(())
+        .get(txn, record_id)
+        .map_err(map_heed_err)
 }
 
-fn index_claim(
-    db: &PotDb,
-    wtxn: &mut RwTxn<'_>,
-    ordinal: u32,
-    row: &ClaimRow,
-) -> Result<(), TxnErr> {
-    let bytes =
-        serde_json::to_vec(row).map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
-    db.claims
-        .put(wtxn, &ordinal, &bytes)
-        .map_err(TxnErr::from_heed)?;
-    db.claim_by_record_id
-        .put(wtxn, &row.record_id, &ordinal)
-        .map_err(TxnErr::from_heed)?;
-    bitmap_insert(&db.meta, wtxn, "all_ordinals", ordinal)?;
-    bitmap_insert(&db.idx_predicate, wtxn, &row.predicate, ordinal)?;
-    bitmap_insert(&db.idx_subject, wtxn, &row.subject_key, ordinal)?;
-    bitmap_insert(&db.idx_object, wtxn, &row.object_key, ordinal)?;
-    if let Some(sub) = &row.subgraph {
-        bitmap_insert(&db.idx_subgraph, wtxn, sub, ordinal)?;
-    }
-    if let Some(env) = &row.environment {
-        bitmap_insert(&db.idx_environment, wtxn, env, ordinal)?;
-    }
-    // Minority-set indexing: only index rare invalidated/retired claims (~2.4%).
-    if row.interval.end().is_some() {
-        bitmap_insert(&db.idx_minority, wtxn, "_invalidated", ordinal)?;
-    } else {
-        bitmap_remove(&db.idx_minority, wtxn, "_invalidated", ordinal)?;
-    }
-    if row.retired {
-        bitmap_insert(&db.idx_minority, wtxn, "_retired", ordinal)?;
-    } else {
-        bitmap_remove(&db.idx_minority, wtxn, "_retired", ordinal)?;
-    }
-    Ok(())
+fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreError> {
+    serde_json::to_vec(value).map_err(|error| StoreError::Internal(error.to_string()))
 }
 
-fn replace_live_graph(
-    db: &PotDb,
-    wtxn: &mut RwTxn<'_>,
-    entities: &BTreeMap<String, GraphEntity>,
-    claims: &BTreeMap<String, ClaimRow>,
-) -> Result<(), TxnErr> {
-    clear_live_graph(db, wtxn)?;
-    for (k, ent) in entities {
-        let bytes = serde_json::to_vec(ent)
-            .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
-        db.entities
-            .put(wtxn, k, &bytes)
-            .map_err(TxnErr::from_heed)?;
-    }
-    for row in claims.values() {
-        let ord = db.alloc_ordinal(wtxn)?;
-        index_claim(db, wtxn, ord, row)?;
-    }
-    Ok(())
-}
-
-fn entity_to_journal_record(pot_id: &str, entity: &GraphEntity, active: bool) -> JournalRecord {
-    let mut fields = BTreeMap::new();
-    fields.insert("active".into(), serde_json::Value::Bool(active));
-    fields.insert(
-        "labels".into(),
-        serde_json::json!(entity
-            .labels
-            .iter()
-            .map(|l| l.spec().name)
-            .collect::<Vec<_>>()),
-    );
-    fields.insert(
-        "properties".into(),
-        serde_json::to_value(&entity.properties).unwrap_or(serde_json::Value::Null),
-    );
-    JournalRecord {
-        record_id: entity.record_id.clone(),
-        pot_id: pot_id.to_string(),
-        logical_key: entity.key.0.clone(),
-        kind: JournalRecordKind::Entity,
-        fields,
-    }
-}
-
-fn claim_to_journal_record(claim: &ClaimRow, active: bool) -> JournalRecord {
-    let mut fields = BTreeMap::new();
-    fields.insert("active".into(), serde_json::Value::Bool(active));
-    fields.insert("predicate".into(), serde_json::json!(claim.predicate));
-    fields.insert("subject_key".into(), serde_json::json!(claim.subject_key));
-    fields.insert("object_key".into(), serde_json::json!(claim.object_key));
-    fields.insert(
-        "valid_at".into(),
-        claim
-            .interval
-            .valid_at
-            .map(|t| serde_json::json!(t.to_iso8601()))
-            .unwrap_or(serde_json::Value::Null),
-    );
-    fields.insert(
-        "invalid_at".into(),
-        claim
-            .interval
-            .invalid_at
-            .map(|t| serde_json::json!(t.to_iso8601()))
-            .unwrap_or(serde_json::Value::Null),
-    );
-    fields.insert(
-        "properties".into(),
-        serde_json::to_value(&claim.properties).unwrap_or(serde_json::Value::Null),
-    );
-    JournalRecord {
-        record_id: claim.record_id.clone(),
-        pot_id: claim.pot_id.clone(),
-        logical_key: claim.claim_key.clone(),
-        kind: JournalRecordKind::Claim,
-        fields,
-    }
-}
-
-fn build_diff_patches(
-    pot_id: &str,
-    before_entities: &BTreeMap<String, GraphEntity>,
-    before_claims: &BTreeMap<String, ClaimRow>,
-    after_entities: &BTreeMap<String, GraphEntity>,
-    after_claims: &BTreeMap<String, ClaimRow>,
-) -> Vec<RestoreRecord> {
-    let mut patches = Vec::new();
-    let entity_keys: BTreeSet<&str> = before_entities
-        .keys()
-        .chain(after_entities.keys())
-        .map(String::as_str)
-        .collect();
-    for key in entity_keys {
-        match (before_entities.get(key), after_entities.get(key)) {
-            (Some(b), Some(a)) if b != a => patches.push(RestoreRecord {
-                before: entity_to_journal_record(pot_id, b, true),
-                after: entity_to_journal_record(pot_id, a, true),
-            }),
-            (Some(b), None) => patches.push(RestoreRecord {
-                before: entity_to_journal_record(pot_id, b, true),
-                after: entity_to_journal_record(pot_id, b, false),
-            }),
-            (None, Some(a)) => patches.push(RestoreRecord {
-                before: entity_to_journal_record(pot_id, a, false),
-                after: entity_to_journal_record(pot_id, a, true),
-            }),
-            _ => {}
+/// Stores one changed claim and moves it only in the indexes whose key changed.
+fn write_claim(db: &PotDb, wtxn: &mut RwTxn<'_>, change: &Change<ClaimRow>) -> Result<(), TxnErr> {
+    let (before, after) = (change.before.as_ref(), change.after.as_ref());
+    let Some(claim) = after.or(before) else {
+        return Ok(());
+    };
+    let ordinal = match claim_ordinal(db, wtxn, &claim.record_id)? {
+        Some(ordinal) => ordinal,
+        None => db.alloc_ordinal(wtxn)?,
+    };
+    match after {
+        Some(after) => {
+            let bytes = encode(after)?;
+            db.claims
+                .put(wtxn, &ordinal, &bytes)
+                .map_err(TxnErr::from_heed)?;
+            db.claim_by_record_id
+                .put(wtxn, &after.record_id, &ordinal)
+                .map_err(TxnErr::from_heed)?;
+        }
+        None => {
+            db.claims
+                .delete(wtxn, &ordinal)
+                .map_err(TxnErr::from_heed)?;
+            db.claim_by_record_id
+                .delete(wtxn, &claim.record_id)
+                .map_err(TxnErr::from_heed)?;
         }
     }
-    let claim_ids: BTreeSet<&str> = before_claims
-        .keys()
-        .chain(after_claims.keys())
-        .map(String::as_str)
-        .collect();
-    for cid in claim_ids {
-        match (before_claims.get(cid), after_claims.get(cid)) {
-            (Some(b), Some(a)) if b != a => patches.push(RestoreRecord {
-                before: claim_to_journal_record(b, !b.retired),
-                after: claim_to_journal_record(a, !a.retired),
-            }),
-            (Some(b), None) => patches.push(RestoreRecord {
-                before: claim_to_journal_record(b, !b.retired),
-                after: claim_to_journal_record(b, false),
-            }),
-            (None, Some(a)) => patches.push(RestoreRecord {
-                before: claim_to_journal_record(a, false),
-                after: claim_to_journal_record(a, !a.retired),
-            }),
-            _ => {}
+    // The few claims that ended or were retired have an index of their own.
+    type Key = for<'a> fn(&'a ClaimRow) -> Option<&'a str>;
+    let indexes: [(_, Key); 8] = [
+        (&db.meta, |_| Some("all_ordinals")),
+        (&db.idx_predicate, |one| Some(&one.predicate)),
+        (&db.idx_subject, |one| Some(&one.subject_key)),
+        (&db.idx_object, |one| Some(&one.object_key)),
+        (&db.idx_subgraph, |one| one.subgraph.as_deref()),
+        (&db.idx_environment, |one| one.environment.as_deref()),
+        (&db.idx_minority, |one| {
+            one.interval.end().map(|_| "_invalidated")
+        }),
+        (&db.idx_minority, |one| one.retired.then_some("_retired")),
+    ];
+    for (index, key) in indexes {
+        let (old, new) = (before.and_then(key), after.and_then(key));
+        if old == new {
+            continue;
+        }
+        if let Some(old) = old {
+            bitmap_remove(index, wtxn, old, ordinal)?;
+        }
+        if let Some(new) = new {
+            bitmap_insert(index, wtxn, new, ordinal)?;
         }
     }
-    patches
+    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_commit_in_txn(
+/// Applies `delta`, moves the revision on and adds the commit to the journal.
+/// Returns the new revision and the ID of the commit.
+fn commit(
     db: &PotDb,
     wtxn: &mut RwTxn<'_>,
+    delta: &Delta,
     provenance: Option<&ProvenanceContext>,
-    before_entities: &BTreeMap<String, GraphEntity>,
-    before_claims: &BTreeMap<String, ClaimRow>,
-    after_entities: &BTreeMap<String, GraphEntity>,
-    after_claims: &BTreeMap<String, ClaimRow>,
     rollback_supported: bool,
     fingerprint: &str,
-) -> Result<String, TxnErr> {
-    let mut jstate = db.read_journal_state(wtxn).map_err(TxnErr::Store)?;
-    let seq = jstate.sequence + 1;
-    let commit_id = format!("commit-{}-{seq}", jstate.generation);
-    let parent = jstate.head.clone();
-
-    let patches = build_diff_patches(
-        &db.pot_id,
-        before_entities,
-        before_claims,
-        after_entities,
-        after_claims,
-    );
-    let semantic_changes: Vec<RecordChange> = patches
-        .into_iter()
-        .map(|p| {
-            let before_active = p
-                .before
-                .fields
-                .get("active")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(true);
-            let after_active = p
-                .after
-                .fields
-                .get("active")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(true);
-            let action = match (before_active, after_active) {
-                (false, true) => "create",
-                (true, false) => "retire",
-                _ => "update",
-            };
-            RecordChange {
-                record_id: p.after.record_id.clone(),
-                logical_key: p.after.logical_key.clone(),
-                kind: p.after.kind,
-                action: action.to_string(),
-                fields: Vec::new(),
-                before_record: if before_active { Some(p.before) } else { None },
-                after_record: if after_active { Some(p.after) } else { None },
+) -> Result<(Revision, String), TxnErr> {
+    for change in &delta.entities {
+        match (&change.before, &change.after) {
+            (_, Some(entity)) => {
+                let bytes = encode(entity)?;
+                db.entities
+                    .put(wtxn, entity.key.as_str(), &bytes)
+                    .map_err(TxnErr::from_heed)?;
             }
-        })
-        .collect();
-
-    let receipt = CommitReceipt {
-        commit_id: commit_id.clone(),
-        pot_id: db.pot_id.clone(),
-        journal_generation: jstate.generation.clone(),
-        sequence: seq,
-        parent_commit_id: parent,
-        fingerprint: fingerprint.to_string(),
-        committed_at: provenance
-            .and_then(|p| p.committed_at)
-            .unwrap_or(UtcMicros(0)),
-        actor: provenance
-            .and_then(|p| p.actor_user_id.clone())
-            .unwrap_or_else(|| "system".to_string()),
-        message: provenance
-            .and_then(|p| p.message.clone())
-            .unwrap_or_else(|| "graph mutation".to_string()),
-        origin: provenance
-            .and_then(|p| p.origin.clone())
-            .unwrap_or_else(|| "mutation".to_string()),
-        required_access: provenance
-            .and_then(|p| p.required_access)
-            .unwrap_or(AccessLevel::Write),
-        rollback_supported,
-        diff_complete: rollback_supported,
-        semantic_changes,
-    };
-
-    let receipt_bytes = serde_json::to_vec(&receipt)
-        .map_err(|e| TxnErr::Store(StoreError::Journal(e.to_string())))?;
-    db.commits
-        .put(wtxn, &seq, &receipt_bytes)
-        .map_err(TxnErr::from_heed)?;
-
-    let snap = CommitSnapshotPayload {
-        entities: after_entities.clone(),
-        claims: after_claims.clone(),
-    };
-    let snap_bytes =
-        serde_json::to_vec(&snap).map_err(|e| TxnErr::Store(StoreError::Journal(e.to_string())))?;
-    db.commit_snapshots
-        .put(wtxn, &commit_id, &snap_bytes)
-        .map_err(TxnErr::from_heed)?;
-
-    jstate.sequence = seq;
-    jstate.head = Some(commit_id.clone());
-    db.write_journal_state(wtxn, &jstate)?;
-    Ok(commit_id)
-}
-
-fn edge_upsert_to_claim_row(
-    pot_id: &str,
-    record_id: String,
-    mutation_id: Option<&MutationId>,
-    edge: &potpie_core::mutations::EdgeUpsert,
-) -> Result<ClaimRow, StoreError> {
-    let str_prop = |k: &str| -> Option<String> {
-        edge.properties
-            .get(k)
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-    };
-    let ts_prop = |k: &str| -> Result<Option<UtcMicros>, StoreError> {
-        match edge.properties.get(k) {
-            None | Some(serde_json::Value::Null) => Ok(None),
-            Some(serde_json::Value::String(s)) => UtcMicros::parse_iso8601(s)
-                .map(Some)
-                .map_err(|e| StoreError::Validation(format!("{k}: {e}"))),
-            _ => Err(StoreError::Validation(format!("{k}: expected string"))),
+            (Some(entity), None) => {
+                db.entities
+                    .delete(wtxn, entity.key.as_str())
+                    .map_err(TxnErr::from_heed)?;
+            }
+            (None, None) => {}
         }
-    };
+    }
+    for change in &delta.claims {
+        write_claim(db, wtxn, change)?;
+    }
+    let revision = Revision(db.read_revision(wtxn)?.0 + 1);
+    db.write_revision(wtxn, revision)?;
 
-    let truth = str_prop("truth")
-        .as_deref()
-        .and_then(TruthClass::from_str_opt);
-    let strength = str_prop("evidence_strength")
-        .as_deref()
-        .and_then(EvidenceStrength::from_str_opt)
-        .or_else(|| truth.map(TruthClass::evidence_strength))
-        .unwrap_or(EvidenceStrength::Stated);
-
-    let interval = ClaimInterval {
-        valid_at: ts_prop("valid_at")?.or(ts_prop("valid_from")?),
-        invalid_at: ts_prop("invalid_at")?,
-        valid_until: ts_prop("valid_until")?,
-    };
-    interval
-        .validate()
-        .map_err(|e| StoreError::Lifecycle(e.to_string()))?;
-
-    let claim_key = str_prop("claim_key").unwrap_or_else(|| {
-        format!(
-            "claim:{pot_id}:{}:{}:{}:{}",
-            str_prop("subgraph").unwrap_or_else(|| "memory".into()),
-            edge.from_entity_key,
-            edge.edge_type,
-            edge.to_entity_key
-        )
-    });
-
-    let source_refs = edge
-        .properties
-        .get("source_refs")
-        .and_then(serde_json::Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let evidence = edge
-        .properties
-        .get("evidence")
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    Ok(ClaimRow {
-        record_id,
-        claim_key,
-        pot_id: pot_id.to_string(),
-        subgraph: str_prop("subgraph"),
-        subject_key: edge.from_entity_key.clone(),
-        predicate: edge.edge_type.clone(),
-        object_key: edge.to_entity_key.clone(),
-        environment: str_prop("environment"),
-        source_system: str_prop("source_system"),
-        source_ref: str_prop("source_ref"),
-        fact: str_prop("fact"),
-        description: str_prop("description"),
-        truth,
-        evidence_strength: strength,
-        confidence: edge
-            .properties
-            .get("confidence")
-            .and_then(serde_json::Value::as_f64),
-        mutation_id: mutation_id.map(|m| m.0.clone()),
-        interval,
-        observed_at: ts_prop("observed_at")?,
-        retired: false,
-        source_refs,
-        evidence,
-        fact_embedding: None,
-        properties: edge.properties.clone(),
-    })
+    let mut journal = db.read_journal_state(wtxn)?;
+    let receipt = delta.receipt(&journal, provenance, rollback_supported, fingerprint);
+    let (receipt_bytes, delta_bytes) = (encode(&receipt)?, encode(delta)?);
+    db.commits
+        .put(wtxn, &receipt.sequence, &receipt_bytes)
+        .map_err(TxnErr::from_heed)?;
+    db.commit_deltas
+        .put(wtxn, &receipt.sequence, &delta_bytes)
+        .map_err(TxnErr::from_heed)?;
+    journal.sequence = receipt.sequence;
+    journal.head = Some(receipt.commit_id.clone());
+    db.write_journal_state(wtxn, &journal)?;
+    Ok((revision, receipt.commit_id))
 }
 
 // ---------------------------------------------------------------------------
@@ -608,129 +363,13 @@ impl GraphMutationDoor for LmdbStore {
                 });
             }
 
-            let before_entities = load_all_entities(&db, wtxn).map_err(TxnErr::Store)?;
-            let before_claims = load_all_claims(&db, wtxn).map_err(TxnErr::Store)?;
-
-            let mut next_entities = before_entities.clone();
-            let mut next_claims_vec: Vec<ClaimRow> = before_claims.values().cloned().collect();
-
-            if prepared.batch.reset_pot {
-                let jstate = db.read_journal_state(wtxn).map_err(TxnErr::Store)?;
-                if let Some(guard) = jstate.resource_guard {
-                    return Err(TxnErr::Store(StoreError::ResourceGuardActive {
-                        operation_id: guard.operation_id,
-                    }));
-                }
-                next_entities.clear();
-                next_claims_vec.clear();
-            }
-
-            let mut entities_written = 0usize;
-            for upsert in &prepared.batch.entity_upserts {
-                if !next_entities.contains_key(&upsert.entity_key) {
-                    let rid = db.alloc_id(wtxn, "ent")?;
-                    next_entities.insert(
-                        upsert.entity_key.clone(),
-                        GraphEntity {
-                            key: EntityKey(upsert.entity_key.clone()),
-                            record_id: rid,
-                            labels: Vec::new(),
-                            properties: BTreeMap::new(),
-                        },
-                    );
-                }
-                let entry = next_entities.get_mut(&upsert.entity_key).expect("inserted");
-                for &lbl in &upsert.labels {
-                    if !entry.labels.contains(&lbl) {
-                        entry.labels.push(lbl);
-                    }
-                }
-                for (k, v) in &upsert.properties {
-                    entry.properties.insert(k.clone(), v.clone());
-                }
-                entities_written += 1;
-            }
-
-            let mut claims_closed = 0usize;
-            for inv in &prepared.batch.invalidations {
-                for row in &mut next_claims_vec {
-                    let target_match = if !inv.target_claim_record_ids.is_empty() {
-                        inv.target_claim_record_ids.contains(&row.record_id)
-                    } else if let Some((pred, subj, obj)) = &inv.target_edge {
-                        &row.predicate == pred && &row.subject_key == subj && &row.object_key == obj
-                    } else if let Some(ek) = &inv.target_entity_key {
-                        &row.subject_key == ek || &row.object_key == ek
-                    } else {
-                        false
-                    };
-                    if target_match && row.interval.end().is_none() {
-                        let closed = close_claim_at(row, inv.valid_to, inv.valid_to)
-                            .map_err(|e| TxnErr::Store(StoreError::Lifecycle(e.to_string())))?;
-                        if closed.interval.invalid_at != row.interval.invalid_at {
-                            *row = closed;
-                            claims_closed += 1;
-                        }
-                    }
-                }
-            }
-
-            let mut claims_written = 0usize;
-            for (idx, edge) in prepared.batch.edge_upserts.iter().enumerate() {
-                if let Some(res) = prepared.batch.claim_resolutions.get(idx) {
-                    let row = edge_upsert_to_claim_row(
-                        &pot_id.0,
-                        res.record_id.clone(),
-                        prepared.mutation_id.as_ref(),
-                        edge,
-                    )
-                    .map_err(TxnErr::Store)?;
-                    next_claims_vec = apply_claim_to_rows(&next_claims_vec, &row, res);
-                } else {
-                    let rid = db.alloc_id(wtxn, "clm")?;
-                    let row = edge_upsert_to_claim_row(
-                        &pot_id.0,
-                        rid,
-                        prepared.mutation_id.as_ref(),
-                        edge,
-                    )
-                    .map_err(TxnErr::Store)?;
-                    next_claims_vec.push(row);
-                }
-                claims_written += 1;
-            }
-
-            validate_incarnation_history(&next_claims_vec, &default_singleton_predicates())
-                .map_err(|e| TxnErr::Store(StoreError::Lifecycle(e.to_string())))?;
-
-            let next_claims_map: BTreeMap<String, ClaimRow> = next_claims_vec
-                .into_iter()
-                .map(|r| (r.record_id.clone(), r))
-                .collect();
-
-            // Persist entities, claims, and RoaringBitmap indexes atomically.
-            replace_live_graph(&db, wtxn, &next_entities, &next_claims_map)?;
-
-            let next_rev = Revision(current_rev.0 + 1);
-            db.write_revision(wtxn, next_rev)?;
-
-            let commit_id = record_commit_in_txn(
-                &db,
-                wtxn,
-                provenance,
-                &before_entities,
-                &before_claims,
-                &next_entities,
-                &next_claims_map,
-                !prepared.batch.reset_pot,
-                prepared.batch_fingerprint.as_str(),
-            )?;
-
-            let result = MutationResult {
-                entities_written,
-                claims_written,
-                claims_closed,
-                commit_id: Some(commit_id),
-            };
+            let mut view = TxnView { db: &db, txn: wtxn };
+            let mutation_id = prepared.mutation_id.as_ref();
+            let (delta, mut result) =
+                Delta::of_batch(&mut view, pot_id, mutation_id, &prepared.batch)?;
+            let fingerprint = prepared.batch_fingerprint.as_str();
+            let (next_rev, commit_id) = commit(&db, wtxn, &delta, provenance, true, fingerprint)?;
+            result.commit_id = Some(commit_id);
             if let Some(mid) = &prepared.mutation_id {
                 let rec = MutationReceipt {
                     pot_id: pot_id.clone(),
@@ -790,32 +429,12 @@ impl GraphMutationDoor for LmdbStore {
                 }
             }
 
-            let before_entities = load_all_entities(&db, wtxn).map_err(TxnErr::Store)?;
-            let before_claims = load_all_claims(&db, wtxn).map_err(TxnErr::Store)?;
-            clear_live_graph(&db, wtxn)?;
-
-            let next_rev = Revision(db.read_revision(wtxn).map_err(TxnErr::Store)?.0 + 1);
-            db.write_revision(wtxn, next_rev)?;
-
-            let empty_e = BTreeMap::new();
-            let empty_c = BTreeMap::new();
-            let commit_id = record_commit_in_txn(
-                &db,
-                wtxn,
-                None,
-                &before_entities,
-                &before_claims,
-                &empty_e,
-                &empty_c,
-                false,
-                reset_fp.as_str(),
-            )?;
-
+            let entities = load_all_entities(&db, wtxn)?.into_values();
+            let delta = Delta::removal(entities, load_all_claims(&db, wtxn)?.into_values());
+            let (next_rev, commit_id) = commit(&db, wtxn, &delta, None, false, reset_fp.as_str())?;
             let result = MutationResult {
-                entities_written: 0,
-                claims_written: 0,
-                claims_closed: 0,
                 commit_id: Some(commit_id),
+                ..MutationResult::default()
             };
             if let Some(mid) = mutation_id {
                 let rec = MutationReceipt {
@@ -1405,77 +1024,20 @@ impl GraphSnapshot for LmdbStore {
                 }));
             }
 
-            let before_entities = load_all_entities(&db, wtxn).map_err(TxnErr::Store)?;
-            let before_claims = load_all_claims(&db, wtxn).map_err(TxnErr::Store)?;
-            let (existing_entities, existing_claims) =
-                maps_to_snapshot_parts(&before_entities, &before_claims);
+            let (existing_entities, existing_claims) = maps_to_snapshot_parts(
+                &load_all_entities(&db, wtxn)?,
+                &load_all_claims(&db, wtxn)?,
+            );
             validate_snapshot_merge(&existing_entities, &existing_claims, &normalized)
                 .map_err(|e| TxnErr::Store(StoreError::Snapshot(e.to_string())))?;
-
-            let mut next_entities = before_entities.clone();
-            let mut next_claims = before_claims.clone();
-
-            let mut entities_written = 0usize;
-            for ent in &normalized.entities {
-                let mut props = ent.properties.clone();
-                let rid = props
-                    .remove("record_id")
-                    .and_then(|v| v.as_str().map(str::to_string))
-                    .unwrap_or(db.alloc_id(wtxn, "ent")?);
-                let labels: Vec<EntityLabel> = ent
-                    .labels
-                    .iter()
-                    .filter_map(|name| EntityLabel::from_name(name))
-                    .collect();
-                next_entities.insert(
-                    ent.key.clone(),
-                    GraphEntity {
-                        key: EntityKey(ent.key.clone()),
-                        record_id: rid,
-                        labels,
-                        properties: props,
-                    },
-                );
-                entities_written += 1;
-            }
-
-            let mut claims_written = 0usize;
-            for claim in &normalized.claims {
-                let mut row = claim
-                    .to_claim_row(pot_id.as_str())
-                    .map_err(|e| TxnErr::Store(StoreError::Snapshot(e.to_string())))?;
-                if row.record_id.is_empty() {
-                    row.record_id = db.alloc_id(wtxn, "clm")?;
-                }
-                next_claims.insert(row.record_id.clone(), row);
-                claims_written += 1;
-            }
-
-            replace_live_graph(&db, wtxn, &next_entities, &next_claims)?;
-            let next_rev = Revision(current_rev.0 + 1);
-            db.write_revision(wtxn, next_rev)?;
-
-            let commit_id = record_commit_in_txn(
-                &db,
-                wtxn,
-                None,
-                &before_entities,
-                &before_claims,
-                &next_entities,
-                &next_claims,
-                true,
-                "snapshot-import",
-            )?;
-
+            let mut view = TxnView { db: &db, txn: wtxn };
+            let (delta, mut result) = Delta::of_snapshot(&mut view, pot_id, &normalized)?;
+            let (revision, commit_id) = commit(&db, wtxn, &delta, None, true, "snapshot-import")?;
+            result.commit_id = Some(commit_id);
             Ok(AppliedMutation {
                 disposition: WriteDisposition::Applied,
-                revision: next_rev,
-                result: MutationResult {
-                    entities_written,
-                    claims_written,
-                    claims_closed: 0,
-                    commit_id: Some(commit_id),
-                },
+                revision,
+                result,
             })
         })
     }
@@ -1485,15 +1047,65 @@ impl GraphSnapshot for LmdbStore {
 // GraphJournal
 // ---------------------------------------------------------------------------
 
-fn load_all_commits(db: &PotDb, txn: &RoTxn<'_>) -> Result<Vec<CommitReceipt>, StoreError> {
-    let mut out = Vec::new();
-    for item in db.commits.iter(txn).map_err(map_heed_err)? {
-        let (_, bytes) = item.map_err(map_heed_err)?;
-        let c: CommitReceipt = serde_json::from_slice(bytes)
-            .map_err(|e| StoreError::Journal(format!("corrupt commit: {e}")))?;
-        out.push(c);
+/// The commit with this ID. The ID ends in the sequence number of the commit.
+fn find_commit(
+    db: &PotDb,
+    txn: &RoTxn<'_>,
+    commit_id: &str,
+) -> Result<Option<CommitReceipt>, StoreError> {
+    let sequence = commit_id.rsplit('-').next();
+    let Some(sequence) = sequence.and_then(|text| text.parse().ok()) else {
+        return Ok(None);
+    };
+    let stored = db.commits.get(txn, &sequence).map_err(map_heed_err)?;
+    let commit: Option<CommitReceipt> = stored.map(decode).transpose()?;
+    Ok(commit.filter(|commit| commit.commit_id == commit_id))
+}
+
+/// What a restore changes, and the commits that it undoes.
+fn restore_delta(
+    db: &PotDb,
+    wtxn: &mut RwTxn<'_>,
+    head: &str,
+    target: &CommitReceipt,
+    mode: RestoreMode,
+) -> Result<(Delta, Vec<String>), TxnErr> {
+    let selected = match mode {
+        RestoreMode::Revert if target.commit_id != head => {
+            return Err(TxnErr::Store(StoreError::Journal(
+                "revert currently requires HEAD commit; use rollback for ancestors".into(),
+            )));
+        }
+        RestoreMode::Revert => target.sequence..=target.sequence,
+        RestoreMode::Rollback => target.sequence + 1..=u64::MAX,
+    };
+    let mut commit_ids = Vec::new();
+    for item in db
+        .commits
+        .range(wtxn, &selected)
+        .map_err(TxnErr::from_heed)?
+    {
+        let (_, bytes) = item.map_err(TxnErr::from_heed)?;
+        let commit: CommitReceipt = decode(bytes)?;
+        if !commit.can_undo() {
+            return Err(TxnErr::Store(StoreError::Journal(format!(
+                "non-revertible barrier: {}",
+                commit.commit_id
+            ))));
+        }
+        commit_ids.push(commit.commit_id);
     }
-    Ok(out)
+    let mut undone: Vec<Delta> = Vec::with_capacity(commit_ids.len());
+    for item in db
+        .commit_deltas
+        .range(wtxn, &selected)
+        .map_err(TxnErr::from_heed)?
+    {
+        let (_, bytes) = item.map_err(TxnErr::from_heed)?;
+        undone.push(decode(bytes)?);
+    }
+    let mut view = TxnView { db, txn: wtxn };
+    Ok((Delta::undoing(&mut view, &undone)?, commit_ids))
 }
 
 impl GraphJournal for LmdbStore {
@@ -1530,22 +1142,23 @@ impl GraphJournal for LmdbStore {
     fn list_commits(&self, pot_id: &PotId, limit: usize) -> Result<Vec<CommitSummary>, StoreError> {
         let db = self.pool.get_or_open(pot_id)?;
         db.read_txn(|rtxn| {
-            let commits = load_all_commits(&db, rtxn)?;
-            Ok(commits
-                .into_iter()
-                .rev()
-                .take(limit)
-                .map(|c| CommitSummary {
-                    commit_id: c.commit_id,
-                    sequence: c.sequence,
-                    parent_commit_id: c.parent_commit_id,
-                    committed_at: c.committed_at,
-                    actor: c.actor,
-                    message: c.message,
-                    origin: c.origin,
-                    rollback_supported: c.rollback_supported,
-                })
-                .collect())
+            let mut summaries = Vec::new();
+            let newest = db.commits.rev_iter(rtxn).map_err(map_heed_err)?;
+            for item in newest.take(limit) {
+                let (_, bytes) = item.map_err(map_heed_err)?;
+                let commit: CommitReceipt = decode(bytes)?;
+                summaries.push(CommitSummary {
+                    commit_id: commit.commit_id,
+                    sequence: commit.sequence,
+                    parent_commit_id: commit.parent_commit_id,
+                    committed_at: commit.committed_at,
+                    actor: commit.actor,
+                    message: commit.message,
+                    origin: commit.origin,
+                    rollback_supported: commit.rollback_supported,
+                });
+            }
+            Ok(summaries)
         })
     }
 
@@ -1556,11 +1169,8 @@ impl GraphJournal for LmdbStore {
     ) -> Result<Option<CommitDetail>, StoreError> {
         let db = self.pool.get_or_open(pot_id)?;
         db.read_txn(|rtxn| {
-            let commits = load_all_commits(&db, rtxn)?;
-            Ok(commits
-                .into_iter()
-                .find(|c| c.commit_id == commit_id)
-                .map(|receipt| CommitDetail { receipt }))
+            let found = find_commit(&db, rtxn, commit_id)?;
+            Ok(found.map(|receipt| CommitDetail { receipt }))
         })
     }
 
@@ -1588,72 +1198,15 @@ impl GraphJournal for LmdbStore {
                 .clone()
                 .ok_or_else(|| TxnErr::Store(StoreError::NotFound("journal has no head".into())))?;
 
-            let commits = load_all_commits(&db, wtxn).map_err(TxnErr::Store)?;
-            let target_idx = commits
-                .iter()
-                .position(|c| c.commit_id == target_commit_id)
-                .ok_or_else(|| {
-                    TxnErr::Store(StoreError::NotFound(format!("commit {target_commit_id}")))
-                })?;
-
-            let selected: Vec<&CommitReceipt> = match mode {
-                RestoreMode::Revert => vec![&commits[target_idx]],
-                RestoreMode::Rollback => commits[target_idx + 1..].iter().collect(),
-            };
-            for receipt in &selected {
-                if !receipt.rollback_supported || !receipt.diff_complete {
-                    return Err(TxnErr::Store(StoreError::Journal(format!(
-                        "non-revertible barrier: {}",
-                        receipt.commit_id
-                    ))));
-                }
-            }
-
-            let restore_state_id = match mode {
-                RestoreMode::Rollback => Some(target_commit_id.to_string()),
-                RestoreMode::Revert => {
-                    if target_commit_id != expected_head {
-                        return Err(TxnErr::Store(StoreError::Journal(
-                            "revert currently requires HEAD commit; use rollback for ancestors"
-                                .into(),
-                        )));
-                    }
-                    commits[target_idx].parent_commit_id.clone()
-                }
-            };
-
-            let (target_entities, target_claims) = match restore_state_id {
-                Some(id) => {
-                    let bytes = db
-                        .commit_snapshots
-                        .get(wtxn, &id)
-                        .map_err(TxnErr::from_heed)?
-                        .ok_or_else(|| {
-                            TxnErr::Store(StoreError::NotFound(format!("snapshot {id}")))
-                        })?;
-                    let payload: CommitSnapshotPayload = serde_json::from_slice(bytes)
-                        .map_err(|e| TxnErr::Store(StoreError::Journal(e.to_string())))?;
-                    (payload.entities, payload.claims)
-                }
-                None => (BTreeMap::new(), BTreeMap::new()),
-            };
-
-            let curr_entities = load_all_entities(&db, wtxn).map_err(TxnErr::Store)?;
-            let curr_claims = load_all_claims(&db, wtxn).map_err(TxnErr::Store)?;
-            let patches = build_diff_patches(
-                &pot_id.0,
-                &curr_entities,
-                &curr_claims,
-                &target_entities,
-                &target_claims,
-            );
-            let selected_ids = selected.iter().map(|c| c.commit_id.clone()).collect();
+            let target = find_commit(&db, wtxn, target_commit_id)?
+                .ok_or_else(|| StoreError::NotFound(format!("commit {target_commit_id}")))?;
+            let (delta, selected_ids) = restore_delta(&db, wtxn, &expected_head, &target, mode)?;
             let plan = RestorePlan::new(
                 pot_id.0.clone(),
                 jstate.generation.clone(),
                 jstate.resource_generation,
                 expected_head.clone(),
-                patches,
+                delta.patches(pot_id),
                 selected_ids,
                 AccessLevel::Write,
                 mode,
@@ -1720,56 +1273,20 @@ impl GraphJournal for LmdbStore {
                 }));
             }
 
-            let commits = load_all_commits(&db, wtxn).map_err(TxnErr::Store)?;
-            let target_idx = commits
-                .iter()
-                .position(|c| c.commit_id == meta.target_commit_id)
-                .ok_or_else(|| {
-                    TxnErr::Store(StoreError::PreviewStale {
-                        preview_id: preview_id.to_string(),
-                    })
-                })?;
-
-            let restore_state_id = match meta.mode {
-                RestoreMode::Rollback => Some(meta.target_commit_id.clone()),
-                RestoreMode::Revert => commits[target_idx].parent_commit_id.clone(),
+            let stale = || StoreError::PreviewStale {
+                preview_id: preview_id.to_string(),
             };
-            let (target_entities, target_claims) = match restore_state_id {
-                Some(id) => {
-                    let sbytes = db
-                        .commit_snapshots
-                        .get(wtxn, &id)
-                        .map_err(TxnErr::from_heed)?
-                        .ok_or_else(|| {
-                            TxnErr::Store(StoreError::PreviewStale {
-                                preview_id: preview_id.to_string(),
-                            })
-                        })?;
-                    let payload: CommitSnapshotPayload = serde_json::from_slice(sbytes)
-                        .map_err(|e| TxnErr::Store(StoreError::Journal(e.to_string())))?;
-                    (payload.entities, payload.claims)
-                }
-                None => (BTreeMap::new(), BTreeMap::new()),
-            };
-
-            let before_entities = load_all_entities(&db, wtxn).map_err(TxnErr::Store)?;
-            let before_claims = load_all_claims(&db, wtxn).map_err(TxnErr::Store)?;
-
-            // Recompute inverse_hash from live state -> target state and verify exact match!
-            let patches = build_diff_patches(
-                &pot_id.0,
-                &before_entities,
-                &before_claims,
-                &target_entities,
-                &target_claims,
-            );
+            let target = find_commit(&db, wtxn, &meta.target_commit_id)?.ok_or_else(stale)?;
+            // The restore is worked out again and has to be the one shown.
+            let (delta, selected_ids) =
+                restore_delta(&db, wtxn, &meta.expected_head, &target, meta.mode)?;
             let recomputed = RestorePlan::new(
                 pot_id.0.clone(),
                 jstate.generation.clone(),
                 jstate.resource_generation,
                 meta.expected_head.clone(),
-                patches,
-                vec![meta.target_commit_id.clone()],
+                delta.patches(pot_id),
+                selected_ids,
                 AccessLevel::Write,
                 meta.mode,
                 meta.target_commit_id.clone(),
@@ -1778,33 +1295,16 @@ impl GraphJournal for LmdbStore {
             .map_err(|e| TxnErr::Store(StoreError::Journal(e.to_string())))?;
 
             if recomputed.inverse_hash != meta.inverse_hash {
-                return Err(TxnErr::Store(StoreError::PreviewStale {
-                    preview_id: preview_id.to_string(),
-                }));
+                return Err(stale().into());
             }
-
-            replace_live_graph(&db, wtxn, &target_entities, &target_claims)?;
-            let next_rev = Revision(db.read_revision(wtxn).map_err(TxnErr::Store)?.0 + 1);
-            db.write_revision(wtxn, next_rev)?;
-
-            let commit_id = record_commit_in_txn(
-                &db,
-                wtxn,
-                None,
-                &before_entities,
-                &before_claims,
-                &target_entities,
-                &target_claims,
-                true,
-                &recomputed.inverse_hash,
-            )?;
-
+            let (revision, commit_id) =
+                commit(&db, wtxn, &delta, None, true, &recomputed.inverse_hash)?;
             Ok(AppliedMutation {
                 disposition: WriteDisposition::Applied,
-                revision: next_rev,
+                revision,
                 result: MutationResult {
-                    entities_written: target_entities.len(),
-                    claims_written: target_claims.len(),
+                    entities_written: delta.entities.len(),
+                    claims_written: delta.claims.len(),
                     claims_closed: 0,
                     commit_id: Some(commit_id),
                 },
@@ -2250,7 +1750,6 @@ mod tests {
         let t1 = UtcMicros::from_secs(1_700_000_000);
 
         let batch = MutationBatch {
-            reset_pot: false,
             entity_upserts: vec![
                 EntityUpsert {
                     entity_key: "service:auth".into(),
@@ -2322,7 +1821,6 @@ mod tests {
         for i in 0..5 {
             let pot = PotId(format!("pot-lru-{i}"));
             let batch = MutationBatch {
-                reset_pot: false,
                 entity_upserts: vec![EntityUpsert {
                     entity_key: format!("service:svc-{i}"),
                     labels: vec![EntityLabel::Service],
@@ -2420,7 +1918,6 @@ mod tests {
                         let env_key = format!("environment:e{svc_idx}");
                         let ts = UtcMicros::from_secs(1_700_000_000 + (step as i64) * 10);
                         let batch = MutationBatch {
-                            reset_pot: false,
                             entity_upserts: vec![
                                 EntityUpsert {
                                     entity_key: svc.clone(),

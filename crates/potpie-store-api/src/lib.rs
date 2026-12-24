@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod conformance;
+pub mod delta;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};

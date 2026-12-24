@@ -90,7 +90,8 @@ pub struct PotDb {
     pub idx_minority: Database<Str, Bytes>,
     pub receipts: Database<Str, Bytes>,
     pub commits: Database<U64<BE>, Bytes>,
-    pub commit_snapshots: Database<Str, Bytes>,
+    /// What each commit changed, under the sequence number of the commit.
+    pub commit_deltas: Database<U64<BE>, Bytes>,
     pub previews: Database<Str, Bytes>,
     pub plans: Database<Str, Bytes>,
     pub plan_reservations: Database<Str, Str>,
@@ -163,8 +164,8 @@ impl PotDb {
         let commits = env
             .create_database(&mut wtxn, Some("commits"))
             .map_err(map_heed_err)?;
-        let commit_snapshots = env
-            .create_database(&mut wtxn, Some("commit_snapshots"))
+        let commit_deltas = env
+            .create_database(&mut wtxn, Some("commit_deltas"))
             .map_err(map_heed_err)?;
         let previews = env
             .create_database(&mut wtxn, Some("previews"))
@@ -195,7 +196,7 @@ impl PotDb {
             idx_minority,
             receipts,
             commits,
-            commit_snapshots,
+            commit_deltas,
             previews,
             plans,
             plan_reservations,
@@ -430,13 +431,17 @@ pub fn map_heed_err(err: heed::Error) -> StoreError {
 /// LMDB refuses an empty key and a longer one, so none is stored.
 const MAX_KEY_BYTES: usize = 511;
 
+pub fn is_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= MAX_KEY_BYTES
+}
+
 /// The value under `key`, which a caller may have made up.
 pub fn lookup<'txn>(
     db: &Database<Str, Bytes>,
     txn: &'txn RoTxn<'_>,
     key: &str,
 ) -> Result<Option<&'txn [u8]>, StoreError> {
-    if key.is_empty() || key.len() > MAX_KEY_BYTES {
+    if !is_key(key) {
         return Ok(None);
     }
     db.get(txn, key).map_err(map_heed_err)

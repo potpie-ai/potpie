@@ -188,6 +188,12 @@ pub struct CommitReceipt {
     pub semantic_changes: Vec<RecordChange>,
 }
 
+impl CommitReceipt {
+    pub const fn can_undo(&self) -> bool {
+        self.rollback_supported && self.diff_complete
+    }
+}
+
 /// JRN-1: Server-only restore patch. Deliberately does NOT implement `serde::Deserialize`
 /// so untrusted wire requests can never inject arbitrary restore records.
 #[derive(Debug, Clone, PartialEq, Serialize)]
