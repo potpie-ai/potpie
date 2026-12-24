@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from typing import Any
@@ -17,6 +18,12 @@ from potpie.daemon.http.ui.router import (
     _node_type,
     _parse_scope,
     _slice_to_graph,
+)
+from potpie_context_engine.adapters.outbound.graph.backends.stub_backend import (
+    StubGraphBackend,
+)
+from potpie_context_engine.application.services.graph_service import (
+    DefaultGraphService,
 )
 from potpie_context_engine.core.ports.graph.inspection import (
     GraphEdge,
@@ -216,6 +223,26 @@ def test_pots_api_omits_counts_a_pot_could_not_read() -> None:
     empty, broken = body["pots"]
     assert empty["counts"] == {"claims": 0}
     assert "counts" not in broken
+    assert body["counts_complete"] is False
+
+
+def test_pots_api_omits_counts_the_backend_cannot_provide() -> None:
+    class Pots:
+        def list_pots(self):
+            return [SimpleNamespace(pot_id="p1", name="alpha", active=True)]
+
+        def active_pot(self):
+            return None
+
+        def list_sources(self, *, pot_id):
+            return []
+
+    backend = StubGraphBackend("chroma")
+    client = _client(pots=Pots(), graph=DefaultGraphService(backend), backend=backend)
+
+    body = client.get("/ui/api/pots").json()
+
+    assert "counts" not in body["pots"][0]
     assert body["counts_complete"] is False
 
 
