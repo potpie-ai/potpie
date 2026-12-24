@@ -17,6 +17,7 @@ use potpie_protocol::{
     CATALOG_FINGERPRINT,
 };
 use potpie_runtime::config::{read_daemon_connection, DaemonDiscovery, LocalStateError};
+use potpie_runtime::upgrade::{stores_folder, UpgradeError};
 use serde_json::{json, Value};
 
 use crate::hosts::ManagedHost;
@@ -129,6 +130,12 @@ impl From<LocalStateError> for ClientError {
     }
 }
 
+impl From<UpgradeError> for ClientError {
+    fn from(error: UpgradeError) -> Self {
+        Self::unavailable(error.code, error.message, error.next_action)
+    }
+}
+
 /// The answer of a host that does not have what a request needs (PRO-13).
 fn outdated(host: &str, operation: &str, fields: Option<&Value>) -> ClientError {
     let named = fields
@@ -195,6 +202,8 @@ impl Daemon {
         if !auto_start || refused.code == "local_state_unreadable" {
             return Err(refused);
         }
+        // The daemon would stop at once, where nobody sees why.
+        stores_folder(home)?;
         spawn_daemon_process(home)?;
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {

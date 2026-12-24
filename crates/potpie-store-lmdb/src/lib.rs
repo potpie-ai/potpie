@@ -4,6 +4,7 @@
 //! Several processes can use one home. `spec/rust-port/core-invariants.md`
 //! section 22 has the rules for that.
 
+pub mod adopt;
 pub mod db;
 pub mod resources;
 mod vector;

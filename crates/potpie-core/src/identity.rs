@@ -498,10 +498,15 @@ fn encode_hex(bytes: &[u8]) -> String {
 ///
 /// It is the version 5 UUID that Potpie 2.1.0 gives the same claim.
 pub fn claim_record_id(pot_id: &str, mutation_id: &str, index: usize) -> String {
+    url_uuid(&format!("potpie:claim:{pot_id}:{mutation_id}:{index}"))
+}
+
+/// The UUID of version 5 for `name` in the namespace of URLs.
+pub fn url_uuid(name: &str) -> String {
     const NAMESPACE_URL: u128 = 0x6ba7b811_9dad_11d1_80b4_00c04fd430c8;
     let digest = Sha1::new()
         .chain_update(NAMESPACE_URL.to_be_bytes())
-        .chain_update(format!("potpie:claim:{pot_id}:{mutation_id}:{index}"))
+        .chain_update(name)
         .finalize();
     let mut bytes = [0; 16];
     bytes.copy_from_slice(&digest[..16]);

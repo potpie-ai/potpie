@@ -1,0 +1,298 @@
+//! The homes in `tests/homes` were written by the releases that they are named
+//! after. The plans of 2.1.0 are a list here, and go into its database.
+
+use std::collections::BTreeSet;
+
+use potpie_engine::Engine;
+use potpie_protocol::{decode_payload, Operation};
+use tempfile::TempDir;
+
+use super::*;
+use crate::local::open_stores;
+
+const POT_1: &str = "pot_e558ed18112f";
+const POT_3: &str = "pot_a42832706d8a";
+
+fn no_env(_: &str) -> Option<String> {
+    None
+}
+
+fn home(release: &str) -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/homes");
+    sources::copy(&from.join(release), dir.path()).unwrap();
+    let list = dir.path().join("plans.json");
+    if let Some(plans) = read_json::<Vec<Value>>(&list).unwrap() {
+        fs::remove_file(&list).unwrap();
+        let database = dir.path().join("graph_plans.sqlite");
+        let database = rusqlite::Connection::open(database).unwrap();
+        let table = "CREATE TABLE plans (pot TEXT, plan_id TEXT, record TEXT)";
+        database.execute(table, []).unwrap();
+        for plan in plans {
+            let row = [
+                plan["pot_id"].as_str().unwrap().to_owned(),
+                plan["plan_id"].as_str().unwrap().to_owned(),
+                plan.to_string(),
+            ];
+            let add = "INSERT INTO plans VALUES (?, ?, ?)";
+            database.execute(add, row).unwrap();
+        }
+    }
+    dir
+}
+
+fn old_rows(home: &Path) -> Vec<Value> {
+    let graph: Value = read_json(&home.join("graph.json")).unwrap().unwrap();
+    graph["rows"].as_array().unwrap().clone()
+}
+
+/// The hash of each file, but not of locks and backups.
+fn files(home: &Path) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    sources::hash(home, "", &mut found).unwrap();
+    found.retain(|name, _| !name.starts_with("/backups"));
+    found
+}
+
+fn ask(home: &Path, pot: &str, operation: &str, payload: Value) -> Value {
+    let stores = open_stores(home, LocalStoreOptions::default(), None).unwrap();
+    let operation = Operation::from_name(operation).unwrap();
+    let payload = decode_payload(operation, &payload.to_string()).unwrap();
+    let answer = Engine::new(stores)
+        .pot(PotId(pot.to_owned()), "agent")
+        .execute(payload);
+    serde_json::to_value(answer.unwrap()).unwrap()
+}
+
+/// The request that made the committed plan of both homes.
+fn old_request() -> Value {
+    let repo = serde_json::json!({ "key": "repo:github.com/acme/widget", "type": "Repository" });
+    let text = "Upgrade marker plan";
+    let mut named = repo.clone();
+    named["name"] = "widget".into();
+    named["summary"] = text.into();
+    named["description"] = text.into();
+    serde_json::json!({ "mutation": {
+        "idempotency_key": "upgrade:committed:1",
+        "created_by": { "surface": "cli", "harness": "ci" },
+        "operations": [
+            { "op": "upsert_entity", "subject": named },
+            {
+                "op": "assert_claim",
+                "subject": repo,
+                "predicate": "PROVIDES",
+                "object": {
+                    "key": "feature:checkout", "type": "Feature", "name": "checkout",
+                    "summary": text, "description": text,
+                },
+                "truth": "source_observation",
+                "confidence": 0.9,
+                "description": text,
+                "evidence": [{
+                    "source_ref": "repo:acme/widget#README",
+                    "authority": "repository_metadata",
+                }],
+            },
+        ],
+    } })
+}
+
+/// UPG-6 and UPG-7.
+#[test]
+fn an_upgrade_keeps_what_a_release_wrote() {
+    let cases = [
+        (
+            "2.0.0",
+            POT_1,
+            1,
+            [5, 3, 3, 1, 0],
+            "mutation-plan:d7e342b8afd2",
+        ),
+        (
+            "2.1.0",
+            POT_3,
+            3,
+            [12, 9, 8, 1, 1],
+            "mutation-plan:197fb6fee5a7",
+        ),
+    ];
+    for (release, pot, from, counts, committed) in cases {
+        let dir = home(release);
+        let old = old_rows(dir.path());
+        let refused = stores_folder(dir.path()).unwrap_err();
+        assert_eq!(refused.code, "home_needs_upgrade");
+        assert!(!dir.path().join(STORES).exists());
+
+        let report = upgrade(dir.path(), None, &no_env).unwrap().unwrap();
+        let found = [
+            report.entities,
+            report.claims,
+            report.plans,
+            report.inbox_items,
+            report.documents,
+        ];
+        assert_eq!((report.from_format, found), (from, counts), "{release}");
+        assert_eq!(report.to_propose_again, 1, "{release}");
+        assert_eq!(report.late_writes, [""; 0], "{release}");
+        assert_eq!(upgrade(dir.path(), None, &no_env), Ok(None));
+
+        {
+            let options = LocalStoreOptions::default();
+            let store = LmdbStore::open(dir.path().join("stores/graphs"), options).unwrap();
+            let whole = store.whole(&PotId(pot.to_owned())).unwrap();
+            let kept: BTreeSet<_> = whole.claims.iter().map(|one| &*one.record_id).collect();
+            for row in &old {
+                if let Some(id) = row["record_id"].as_str() {
+                    assert!(kept.contains(id), "{release}: {id}");
+                }
+            }
+            assert_eq!(kept.len(), old.len());
+            let ended = |row: &&Value| {
+                !row["invalid_at"].is_null() || row["retired"].as_bool().unwrap_or(false)
+            };
+            let still = whole
+                .claims
+                .iter()
+                .filter(|one| one.interval.invalid_at.is_some());
+            assert_eq!(still.count(), old.iter().filter(ended).count(), "{release}");
+        }
+
+        // A caller that lost its answer finds the old commit.
+        let again = ask(dir.path(), pot, "propose", old_request());
+        assert_eq!(again["plan_id"], committed, "{release}: {again}");
+        assert_eq!(again["status"], "committed", "{release}");
+    }
+}
+
+/// UPG-4 and UPG-5: an upgrade that stops anywhere after its switch goes on
+/// when somebody opens the stores.
+#[test]
+fn an_upgrade_that_stopped_goes_on() {
+    let counts = |home: &Path| ask(home, POT_3, "data_plane_status", serde_json::json!({}));
+    let whole = home("2.1.0");
+    upgrade(whole.path(), None, &no_env).unwrap();
+    let expected = counts(whole.path())["counts"].clone();
+    for moved in 0..=OLD.len() {
+        let dir = home("2.1.0");
+        let home = &fs::canonicalize(dir.path()).unwrap();
+        // One that stopped before its switch leaves the old home current.
+        drop(Attempt::convert(home, 3, None, &no_env).unwrap());
+        assert!(matches!(find(home).unwrap(), Found::Old(3)));
+
+        let attempt = Attempt::convert(home, 3, None, &no_env).unwrap();
+        let switched = attempt.switched.clone();
+        let backup = home.join("backups").join(&switched.backup);
+        fs::create_dir_all(&backup).unwrap();
+        fs::rename(home.join(PARTIAL), home.join(STORES)).unwrap();
+        let marker = Marker {
+            upgrade: Some(switched),
+            ..Marker::new()
+        };
+        marker.write(home).unwrap();
+        for (name, ..) in &OLD[..moved] {
+            if home.join(name).exists() {
+                fs::rename(home.join(name), backup.join(name)).unwrap();
+            }
+        }
+        assert_eq!(counts(home)["counts"], expected, "after {moved}");
+        let Found::Current(marker) = find(home).unwrap() else {
+            panic!("the switch is gone");
+        };
+        assert_eq!(marker.upgrade.unwrap().late, Some(Vec::new()));
+        assert!(home.join("graph.json").is_dir());
+    }
+}
+
+/// UPG-5: an old release that takes no lock writes while the upgrade runs.
+#[test]
+fn a_write_during_the_upgrade_is_never_lost_in_silence() {
+    let dir = home("2.1.0");
+    let home = &fs::canonicalize(dir.path()).unwrap();
+    let graph = home.join("graph.json");
+
+    let attempt = Attempt::convert(home, 3, None, &no_env).unwrap();
+    let old = fs::read(&graph).unwrap();
+    fs::write(&graph, b"{}").unwrap();
+    assert_eq!(attempt.check().unwrap_err().code, "home_in_use");
+    assert!(matches!(find(home).unwrap(), Found::Old(3)));
+    fs::write(&graph, old).unwrap();
+
+    let attempt = Attempt::convert(home, 3, None, &no_env).unwrap();
+    attempt.check().unwrap();
+    fs::write(&graph, b"{}").unwrap();
+    let folder = home.join("resources/pot-new");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("meta.json"), b"{}").unwrap();
+    let report = attempt.switch().unwrap();
+    let late = ["graph.json", "resources/pot-new/meta.json"];
+    assert_eq!(report.late_writes, late);
+    assert_eq!(fs::read(report.backup.join("graph.json")).unwrap(), b"{}");
+}
+
+/// UPG-8.
+#[test]
+fn a_restore_gives_the_old_home_until_there_is_a_new_write() {
+    for (release, pot) in [("2.0.0", POT_1), ("2.1.0", POT_3)] {
+        let dir = home(release);
+        let before = files(dir.path());
+        assert_eq!(restore(dir.path()).unwrap_err().code, "no_backup");
+        upgrade(dir.path(), None, &no_env).unwrap();
+        restore(dir.path()).unwrap();
+        assert_eq!(files(dir.path()), before, "{release}");
+
+        upgrade(dir.path(), None, &no_env).unwrap();
+        let payload = serde_json::json!({ "summary": "Something new" });
+        ask(dir.path(), pot, "inbox_add", payload);
+        let refused = restore(dir.path()).unwrap_err();
+        assert_eq!(refused.code, "home_has_new_writes", "{release}");
+        assert!(stores_folder(dir.path()).is_ok());
+    }
+}
+
+/// UPG-2 and UPG-1.
+#[test]
+fn a_home_in_use_or_from_the_future_is_left_alone() {
+    let dir = home("2.1.0");
+    let before = files(dir.path());
+    let daemon = hold_as_daemon(dir.path()).unwrap();
+    let refused = upgrade(dir.path(), None, &no_env).unwrap_err();
+    assert_eq!(refused.code, "home_in_use");
+    drop(daemon);
+    assert_eq!(files(dir.path()), before);
+
+    let marker = br#"{"format": 5, "written_by": "potpie 9"}"#;
+    fs::write(dir.path().join(FORMAT_FILE), marker).unwrap();
+    for refused in [
+        stores_folder(dir.path()).unwrap_err(),
+        upgrade(dir.path(), None, &no_env).unwrap_err(),
+    ] {
+        assert_eq!(refused.code, "home_too_new");
+    }
+}
+
+#[test]
+fn an_upgrade_needs_room_for_four_copies() {
+    let needed = 4 * 1_000 + SPARE_BYTES;
+    assert!(check_space(1_000, needed).is_ok());
+    let refused = check_space(1_000, needed - 1).unwrap_err();
+    assert_eq!(refused.code, "disk_full");
+}
+
+/// UPG-3: without the release that wrote a graph, nothing changes.
+#[test]
+fn a_graph_that_nobody_can_read_stops_the_upgrade() {
+    let dir = home("2.1.0");
+    fs::write(
+        dir.path().join(CONFIG_FILENAME),
+        br#"{"backend":"ladybug"}"#,
+    )
+    .unwrap();
+    fs::create_dir(dir.path().join("context_graph")).unwrap();
+    fs::write(dir.path().join("context_graph/ladybug.db"), b"graph").unwrap();
+    let before = files(dir.path());
+    let reader = Path::new("/no/such/python");
+    let refused = upgrade(dir.path(), Some(reader), &no_env).unwrap_err();
+    assert_eq!(refused.code, "old_release_needed");
+    assert_eq!(files(dir.path()), before);
+    assert!(matches!(find(dir.path()).unwrap(), Found::Old(3)));
+}

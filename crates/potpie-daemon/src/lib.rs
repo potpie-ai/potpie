@@ -39,6 +39,7 @@ use potpie_runtime::ledger::Stream;
 use potpie_runtime::local::{
     build_embedder_from_config, local_store_options_from_config, open_stores,
 };
+use potpie_runtime::upgrade::hold_as_daemon;
 use potpie_store_api::DurabilityMode;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -90,6 +91,8 @@ pub struct RunningDaemon {
     ui_task: tokio::task::JoinHandle<()>,
     uds_path: Option<PathBuf>,
     following: Option<Following>,
+    /// Tells an upgrade that the stores are open (`UPG-2`).
+    _in_use: std::fs::File,
 }
 
 impl RunningDaemon {
@@ -98,6 +101,8 @@ impl RunningDaemon {
     pub async fn start(config: DaemonConfig) -> Result<Self, String> {
         std::fs::create_dir_all(&config.home)
             .map_err(|e| format!("failed to create home dir {}: {e}", config.home.display()))?;
+
+        let in_use = hold_as_daemon(&config.home).map_err(|e| e.to_string())?;
 
         let instance_id = format!("potpie-{}", uuid::Uuid::new_v4().simple());
         let token = generate_bearer_token();
@@ -287,6 +292,7 @@ impl RunningDaemon {
             ui_task,
             uds_path,
             following,
+            _in_use: in_use,
         })
     }
 

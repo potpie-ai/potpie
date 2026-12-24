@@ -27,6 +27,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 [workspace.dependencies]
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
+fs4 = { version = "0.13", default-features = false, features = ["sync"] }
 http = "1"
 http-body-util = "0.1"
 indexmap = { version = "2", features = ["serde"] }

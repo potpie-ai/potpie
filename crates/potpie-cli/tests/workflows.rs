@@ -167,6 +167,8 @@ async fn setup_prepares_a_machine_and_can_run_again() {
     let sources = user.ok(&["source", "list", "--pot", "default"]);
     assert_eq!(sources["source_count"], 1, "{sources}");
     assert!(!sources.to_string().contains("secret"), "{sources}");
+    // One of these commands started it.
+    user.ok(&["daemon", "stop"]);
 
     // The home of the Python release stays as it is.
     let other = User::new();
@@ -175,6 +177,28 @@ async fn setup_prepares_a_machine_and_can_run_again() {
     assert_eq!((code, &refused["ok"]), (3, &false.into()), "{refused}");
     let left = std::fs::read_dir(other.path("potpie")).unwrap().count();
     assert_eq!(left, 1, "setup wrote to a home that it refused");
+}
+
+/// UPG-1 and UPG-8, as a person meets them.
+#[test]
+fn setup_upgrades_a_python_home_and_puts_it_back() {
+    let user = User::new();
+    let old = Path::new(env!("CARGO_MANIFEST_DIR")).join("../potpie-runtime/tests/homes/2.0.0");
+    for file in std::fs::read_dir(old).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), user.path("potpie").join(file.file_name())).unwrap();
+    }
+    let (code, refused) = user.run(&["search", "queue"]);
+    assert_eq!((code, &refused["code"]), (2, &json!("home_needs_upgrade")));
+
+    let setup = ["setup", "--in-process", "--agent", "default"];
+    let step = &user.ok(&setup)["steps"][0];
+    assert_eq!(step["state"], "done", "{step}");
+    assert_eq!(user.ok(&setup)["steps"][0]["state"], "skipped");
+    let back = user.ok(&["setup", "--restore-backup"]);
+    assert_eq!(back["restored_format"], 1);
+    let (_, refused) = user.run(&["search", "queue"]);
+    assert_eq!(refused["code"], "home_needs_upgrade");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

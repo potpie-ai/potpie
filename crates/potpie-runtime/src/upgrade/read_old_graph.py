@@ -42,6 +42,19 @@ def unpacked(text):
     return text
 
 
+def decoded(props):
+    """Undo how a snapshot import stored values that FalkorDB cannot hold."""
+    props = plain(props)
+    props.pop("__potpie_snapshot_claim_fields_v2", None)
+    markers = json.loads(props.pop("__potpie_snapshot_properties_v2", None) or "{}")
+    for key, stored in markers.items():
+        if stored is None:
+            props.setdefault(key, None)
+        elif props.get(key) == stored:
+            props[key] = json.loads(stored)
+    return props
+
+
 def pages(graph, match, fields):
     """Every row of a match, in the order of the internal IDs."""
     after = -1
@@ -59,15 +72,22 @@ def pages(graph, match, fields):
 
 def read_falkordb_graph(graph, wanted, out):
     """Add the records of one graph. `wanted` says which pots count."""
+    known = wanted
+
+    def wanted(pot):
+        if not isinstance(pot, str):
+            out["strays"] += 1
+        return known(pot)
+
     for labels, props in pages(graph, "(x:Entity)", "labels(x), properties(x)"):
         pot, key = props.pop("group_id", None), props.pop("entity_key", None)
         if wanted(pot):
             out["labels"].append([pot, key, [one for one in labels if one != "Entity"]])
-            out["entity_properties"].append([pot, key, plain(props)])
+            out["entity_properties"].append([pot, key, decoded(props)])
     for (props,) in pages(graph, "()-[x:RELATES_TO]->()", "properties(x)"):
         pot = props.pop("group_id", None)
         if wanted(pot):
-            row = plain(props)
+            row = decoded(props)
             row.pop("exact_text_tokens", None)
             row["predicate"] = row.pop("name", None)
             out["rows"].append({"pot_id": pot, "native": True, **row})
@@ -103,6 +123,7 @@ def read_falkordb(database, client, base):
         "graph_revisions": {},
         "mutation_receipts": [],
         "journals": [],
+        "strays": 0,
     }
     names = {
         one.decode() if isinstance(one, bytes) else one

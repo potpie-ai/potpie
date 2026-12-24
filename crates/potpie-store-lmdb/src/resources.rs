@@ -206,7 +206,7 @@ impl SqliteResourceStore {
     /// Changes a pot in one transaction, and then drops the vectors of the
     /// windows that `change` says are gone. A vector that is left behind is
     /// harmless, because no window gets its ID again.
-    fn write<T>(
+    pub(crate) fn write<T>(
         &self,
         pot_id: &PotId,
         change: impl FnOnce(&Transaction<'_>, &mut Vec<u32>) -> Result<T, StoreError>,
@@ -236,7 +236,7 @@ impl SqliteResourceStore {
         Ok((answer, gone))
     }
 
-    fn read<T>(
+    pub(crate) fn read<T>(
         &self,
         pot_id: &PotId,
         read: impl FnOnce(&Connection) -> Result<T, StoreError>,
@@ -247,7 +247,7 @@ impl SqliteResourceStore {
     }
 }
 
-fn rows<T>(
+pub(crate) fn rows<T>(
     conn: &Connection,
     sql: &str,
     params: impl rusqlite::Params,
@@ -258,7 +258,11 @@ fn rows<T>(
     found.collect::<Result<_, _>>().map_err(map_sql_err)
 }
 
-fn run(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<usize, StoreError> {
+pub(crate) fn run(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<usize, StoreError> {
     let mut statement = conn.prepare_cached(sql).map_err(map_sql_err)?;
     statement.execute(params).map_err(map_sql_err)
 }
@@ -289,7 +293,7 @@ fn entry(conn: &Connection, slug: &str) -> Result<Option<Entry>, StoreError> {
     Ok(found?.pop())
 }
 
-fn purged(conn: &Connection) -> Result<u64, StoreError> {
+pub(crate) fn purged(conn: &Connection) -> Result<u64, StoreError> {
     count(conn, "SELECT purged FROM pot", []).map(|revision| revision as u64)
 }
 

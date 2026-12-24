@@ -10,23 +10,22 @@ use potpie_store_lmdb::{LmdbStore, SqliteResourceStore};
 
 use crate::config::ConfigStore;
 
-/// Opens the stores under `home`, and makes them if they are not there.
+/// Opens the stores under `home`, and makes them if they are not there. A home
+/// of an older release is refused (`UPG-1`).
 pub fn open_stores(
     home: &Path,
     options: LocalStoreOptions,
     embedder: Option<ConfigurableEmbedder>,
 ) -> Result<Stores, StoreError> {
-    std::fs::create_dir_all(home).map_err(|error| {
-        let home = home.display();
-        StoreError::Internal(format!("cannot create the Potpie home {home}: {error}"))
-    })?;
-    let store = Arc::new(LmdbStore::open(home.join("graphs"), options)?);
+    let folder = crate::upgrade::stores_folder(home)
+        .map_err(|error| StoreError::Validation(error.to_string()))?;
+    let store = Arc::new(LmdbStore::open(folder.join("graphs"), options)?);
     Ok(Stores {
         graph: store.clone(),
         plans: store.clone(),
         inbox: Some(store),
         resources: Some(Arc::new(SqliteResourceStore::open(
-            home.join("resources"),
+            folder.join("documents"),
             options,
         )?)),
         embedder: embedder.map(|one| Arc::new(one) as Arc<dyn Embedder>),

@@ -1,11 +1,14 @@
 //! `potpie setup`: prepares this machine, and can run again at any time
 //! (CLI-7 in `spec/rust-port/interfaces.md`).
 
+use std::path::PathBuf;
+
 use clap::Args;
 use potpie_core::repository::RepositoryIdentity;
 use potpie_embed_onnx::{ConfigurableEmbedder, EmbedderMode};
 use potpie_runtime::config::{find_setting, ConfigStore};
 use potpie_runtime::local::build_embedder_from_config;
+use potpie_runtime::upgrade;
 use serde_json::{json, Value};
 
 use crate::answer::Answer;
@@ -47,6 +50,13 @@ pub struct SetupArgs {
     embeddings: Option<String>,
     #[arg(long)]
     embedding_model: Option<String>,
+    /// The Python of the release that wrote this home, to read its FalkorDB or
+    /// Ladybug graph. Without it, setup looks for an installed one.
+    #[arg(long, value_name = "PYTHON")]
+    reader: Option<PathBuf>,
+    /// Put back the home as it was before its upgrade, and do nothing else.
+    #[arg(long)]
+    restore_backup: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -69,7 +79,11 @@ fn skipped(detail: impl Into<String>) -> Outcome {
 
 /// The steps in order, what each does, and whether setup fails without it.
 const STEPS: [(&str, &str, bool); 8] = [
-    ("migrator.migrate", "check the format of the home", true),
+    (
+        "migrator.migrate",
+        "upgrade the data of an older release",
+        true,
+    ),
     ("config", "write the settings", true),
     ("installer", "find potpie-daemon", true),
     ("embeddings.model", "load the embedding model", false),
@@ -95,6 +109,11 @@ fn mode(typed: &str) -> &str {
 }
 
 pub async fn run(session: &Session, arguments: SetupArgs) -> Result<Answer, ClientError> {
+    if arguments.restore_backup {
+        let format = upgrade::restore(&session.home)?;
+        let next = "use the release that wrote it; this one upgrades it again with 'potpie setup'";
+        return Ok(json!({ "restored_format": format, "next_steps": [next] }).into());
+    }
     let config = ConfigStore::new(&session.home);
     // A wrong value must not stop halfway.
     for (key, value) in [
@@ -177,7 +196,7 @@ impl Setup<'_> {
         for (step, _, hard) in STEPS {
             let starts = !self.arguments.in_process;
             let outcome = match step {
-                "migrator.migrate" => self.check_home(),
+                "migrator.migrate" => self.upgrade_home(),
                 "config" => self.write_settings(config),
                 "installer" | "daemon" if !starts => skipped("setup starts no daemon"),
                 "installer" => match find_daemon_binary() {
@@ -231,19 +250,12 @@ impl Setup<'_> {
         state != State::Failed
     }
 
-    fn check_home(&self) -> Outcome {
-        let home = &self.session.home;
-        let foreign = ["format.json", "context_graph", "graph.json"];
-        match foreign.iter().find(|name| home.join(name).exists()) {
-            None => skipped("the home has no data of another release"),
-            Some(name) => Err(ClientError::unavailable(
-                "home_needs_upgrade",
-                format!(
-                    "{} was written by the Python release",
-                    home.join(name).display()
-                ),
-                Some("use another --home, and keep this one for that release".to_owned()),
-            )),
+    fn upgrade_home(&self) -> Outcome {
+        let reader = self.arguments.reader.as_deref();
+        let env = |name: &str| std::env::var(name).ok();
+        match upgrade::upgrade(&self.session.home, reader, &env)? {
+            Some(report) => done(report.summary()),
+            None => skipped("the home is in the format of this release"),
         }
     }
 

@@ -1,3 +1,5 @@
+# Homes that released versions wrote, byte for byte.
+exclude: ^crates/potpie-runtime/tests/homes/
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0

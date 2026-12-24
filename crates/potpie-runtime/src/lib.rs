@@ -7,6 +7,7 @@
 //!   the `host.*` operations.
 //! - `endpoint`: `POST /v1/operations` without a transport. It authenticates,
 //!   decodes, selects the pot and calls `potpie-engine`.
+//! - `upgrade`: a home of a Python release, made into a native one.
 //! - `ledger`: the follower that records the merges of a ledger stream.
 
 #![forbid(unsafe_code)]
@@ -17,3 +18,4 @@ pub mod endpoint;
 pub mod ledger;
 pub mod local;
 mod selection;
+pub mod upgrade;

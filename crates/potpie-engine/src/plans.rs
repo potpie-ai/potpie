@@ -170,6 +170,13 @@ pub(crate) fn parse(
     Ok(request)
 }
 
+/// The fingerprint that a request gets which an older release stored
+/// (`UPG-7`). Nothing if this release would refuse the request.
+pub fn stored_request_fingerprint(pot_id: &PotId, mutation: &JsonMap) -> Option<Fingerprint> {
+    let request = parse(pot_id, mutation, None).ok()?;
+    Some(Fingerprint(request_fingerprint(&request)))
+}
+
 fn named(name: Option<&str>) -> Option<String> {
     let name = name.map(str::trim).filter(|name| !name.is_empty());
     name.map(str::to_owned)
@@ -926,6 +933,12 @@ const REPLAN: &str = "Run `potpie graph propose` again, then commit the new plan
                       this plan was applied.";
 
 fn moved(expected: u64, current: u64) -> String {
+    if expected == current {
+        // Only an upgrade leaves such a plan (`UPG-7`).
+        return "an older release proposed this plan, and its change cannot be checked any more; \
+                nothing from it was applied."
+            .to_owned();
+    }
     format!(
         "the pot moved from revision {expected} to {current} after this plan was proposed. A plan \
          pins the revision of the whole pot, so any commit in between conflicts; nothing from \
