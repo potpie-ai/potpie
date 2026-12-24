@@ -12,6 +12,7 @@ import json
 import os
 import socketserver
 import subprocess
+import sys
 import tempfile
 import threading
 from collections.abc import Iterator
@@ -65,11 +66,11 @@ def test_it_starts_the_daemon_and_survives_a_restart(home: Path) -> None:
 def test_a_change_of_everything_needs_a_confirmation(home: Path) -> None:
     client = PotpieClient(home=home, pot="shop")
     assert client.record("decision", DECISION, details={"rationale": "x"}).ok
-    refused = client.call("reset_context")
+    refused = client.reset_context()
     assert not refused.ok
     assert refused.error.code == "destructive_intent_invalid"
     assert DECISION in json.dumps(client.search("webhooks").value)
-    assert client.call("reset_context", confirm=True).ok
+    assert client.reset_context(confirm=True).ok
     assert DECISION not in json.dumps(client.search("webhooks").value)
 
 
@@ -78,7 +79,8 @@ def test_a_host_names_what_is_wrong(home: Path) -> None:
     assert missing.error.code == "pot_not_found"
     unknown = PotpieClient(home=home).call("host.pot_list")
     assert unknown.error.code == "not_implemented"
-    field = PotpieClient(home=home).search("webhooks", colour="red")
+    asked = {"query": "webhooks", "colour": "red"}
+    field = PotpieClient(home=home).call("search", asked)
     assert field.error.code == "request_fields_unsupported"
 
 
@@ -116,15 +118,33 @@ def test_a_key_never_goes_over_plain_http(url: str) -> None:
         PotpieClient(url=url, token="key")  # noqa: S106
 
 
+def test_a_method_sends_only_what_it_was_given() -> None:
+    sent = []
+
+    class Recorded(PotpieClient):
+        def call(self, operation, payload=None, *, confirm=False):
+            sent.append((operation, payload, confirm))
+
+    client = Recorded()
+    client.search("webhooks", max_items=0, include=[])
+    client.host_repo_default_clear(repo="acme/web")
+    client.resource_rm(doc="runbook", confirm=True)
+    assert sent == [
+        ("search", {"query": "webhooks", "include": [], "max_items": 0}, False),
+        ("host.repo_default_clear", {"repo": "acme/web"}, False),
+        ("resource_rm", {"doc": "runbook"}, True),
+    ]
+
+
 def test_the_client_knows_the_catalog() -> None:
-    contracts = ROOT / "tests" / "contracts"
-    catalog = json.loads((contracts / "operation_schema_baseline.json").read_text())
-    reads = {
-        name
-        for name, operation in catalog["operations"].items()
-        if operation["safety"] == "shared_context_read"
-    }
-    assert reads == _client.READS
-    released = contracts / "protocol_requests" / "potpie-2.1.0.json"
+    schema = subprocess.run([PROGRAMS / "potpie", "schema"], capture_output=True)
+    generated = subprocess.run(
+        [sys.executable, ROOT / "sdk" / "python" / "generate.py", "--check"],
+        input=schema.stdout,
+        capture_output=True,
+    )
+    assert generated.returncode == 0, generated.stderr.decode()
+    contracts = ROOT / "tests" / "contracts" / "protocol_requests"
+    released = contracts / "potpie-2.1.0.json"
     released = json.loads(released.read_text())
     assert released["operation_catalog_fingerprint"] == _client.CATALOG_FINGERPRINT

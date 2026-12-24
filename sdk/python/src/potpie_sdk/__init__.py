@@ -14,6 +14,7 @@ It talks to the local ``potpie-daemon``, which it starts through the installed
         print(found.error.message, found.error.recommended_next_action)
 """
 
-from potpie_sdk._client import Error, Failure, Outcome, PotpieClient, Success
+from potpie_sdk._client import PotpieClient
+from potpie_sdk._outcome import Error, Failure, Outcome, Success
 
 __all__ = ["Error", "Failure", "Outcome", "PotpieClient", "Success"]

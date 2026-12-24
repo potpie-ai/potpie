@@ -2,9 +2,13 @@
 
 `crates/potpie-protocol` owns this contract for the engine, the daemon, the CLI and managed hosts. The reference is `potpie/runtime/codec.py`. Where this page and a recorded reference decision disagree, the record wins.
 
-## The catalog is frozen at the 2.1.0 release
+## The catalog only grows from the 2.1.0 release
 
-`tests/contracts/operation_schema_baseline.json` is the catalog: 49 engine operations and 13 host operations. Potpie 2.1.0 publishes the same document. The Rust crate exports its schema in the same format, and a test requires the two to be equal.
+`tests/contracts/operation_schema_baseline.json` is the catalog: 49 engine operations and 13 host operations. Potpie 2.1.0 publishes the same document. The Rust crate exports its schema in the same format, and a test requires it to be that document with additions only.
+
+One key was added: `required_access` says what a caller needs in the pot, `read`, `write` or `admin` (`ACC-1`).
+
+`potpie schema` prints the document, and each release has it as `potpie-schema.json`. `sdk/python/generate.py` makes the methods and the types of the Python SDK from it, and a test of the SDK fails if they differ. A managed host's client in another language generates from the same file.
 
 The three daemon controls (`daemon.handshake`, `daemon.status`, `daemon.shutdown`) are not catalog entries. Their shape changes only with a protocol version.
 

@@ -19,8 +19,8 @@ mod timestamp;
 mod wire;
 
 pub use catalog::{
-    is_extension_name, schema_document, Control, LockedResource, Operation, OperationResult,
-    OperationSet, OperationSpec, Payload, Safety, Served,
+    is_extension_name, schema_document, Access, Control, LockedResource, Operation,
+    OperationResult, OperationSet, OperationSpec, Payload, Safety, Served,
 };
 pub use envelope::{
     decode_payload, decode_request, decode_response, encode_failure, encode_success,

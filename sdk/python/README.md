@@ -36,7 +36,11 @@ else:
 
 `pot` is a name or an ID. With `repository="https://github.com/acme/shop"` instead, the client uses the default pot of that repository. Without both, it uses the active pot.
 
-`resolve`, `search`, `record` and `status` have methods. `call` runs any other operation by its name in the wire protocol, such as `client.call("graph_slice", {...})`. An operation that deletes or replaces data also needs `confirm=True`.
+Every operation of the wire protocol has a method, such as `client.graph_slice(limit=50)` and `client.host_pot_list()`. Its parameters and its result are typed. A field that you leave out has the default of the host. An operation that deletes or replaces data also needs `confirm=True`.
+
+`call` runs an operation by its name, such as `client.call("graph_slice", {"limit": 50})`. Use it for an extension of a managed host, or for a field that is newer than this package.
+
+A key of a result that its type marks as not required can be missing if the host is older than this package. Read it with `.get`.
 
 To call a managed host, name its address and your key:
 
@@ -82,7 +86,7 @@ outcome = client.search("webhook retries")
 items = outcome.value["items"]
 ```
 
-- `ok`, `value` and `error` stay. A `value` is a dictionary with the same field names.
+- `ok`, `value` and `error` stay. A `value` is a typed dictionary with the same field names.
 - A request object becomes keyword arguments with the same names.
 - There is nothing to close.
 

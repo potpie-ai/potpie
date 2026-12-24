@@ -280,6 +280,14 @@ A host can fill a pot from several repositories, or from other sources that it n
 - **VIS-6 (History):** A restricted reader sees a commit only if allowed sources alone knew each record that it changed, before and after it. They see a plan if its origin is allowed and they see every claim that it ends. A hidden plan reads as one that does not exist. The revision and the head of the pot are always shown, because a write has to expect them.
 - **VIS-7 (Whole Pot):** An export, an import, a reset, a restore and its preview, the end of rollback, and the index of the documents act on records of every source. An inbox item names no source, so nobody can tell who may read it. All of these are refused for a restricted reader with `scope_restricted`. Adding an inbox item is allowed.
 - **VIS-8 (Writes):** A write is checked against all claims, because a hidden claim can conflict with it or be the same claim. A write that would end a hidden claim is refused with `scope_restricted`, because nobody should overrule what they cannot read. The refusal names no hidden record. A document's own structure is the exception: an import or a delete ends all of it (DOC-3), and its answer names only claims that the reader sees.
+- **VIS-9 (In a Query):** A networked store applies VIS-2 inside its own query. `Allowed::parts` gives the lists of the reader, and `known_by` the sources of a record. The store keeps `ids`, `repositories` and `elsewhere` beside each record when it writes it, and marks a record whose sources cannot be read, because some older records hold a list as its JSON text. It never compares the raw properties. In Cypher the rule is:
+
+  ```cypher
+  r.readable AND (r.elsewhere OR (
+    ($ids IS NULL OR all(id IN r.ids WHERE id IN $ids))
+    AND ($repositories IS NULL OR all(name IN r.repositories WHERE name IN $repositories))
+    AND none(name IN r.repositories WHERE name IN $hidden)))
+  ```
 
 The conformance suite in `potpie-store-api` runs VIS-4 against each store: the answer for a restricted reader must equal the answer from a pot that never had the hidden records.
 

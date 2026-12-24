@@ -80,7 +80,34 @@ pub struct Allowed {
     hidden: Vec<String>,
 }
 
+/// An [`Allowed`] as the parameters of a query (`VIS-9`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AllowedParts<'a> {
+    /// The allowed source IDs, sorted. Every ID if it is nothing.
+    pub ids: Option<&'a [i64]>,
+    /// The allowed repositories, sorted. Every repository if it is nothing.
+    pub repositories: Option<&'a [String]>,
+    /// Repositories that are hidden, whatever else is allowed.
+    pub hidden: &'a [String],
+}
+
 impl Allowed {
+    /// The lists that a store sends with a query, so that it filters where the
+    /// records are. Together with [`known_by`] they decide `VIS-2`.
+    pub fn parts(&self) -> AllowedParts<'_> {
+        fn listed<T>(limit: &Limit<T>) -> Option<&[T]> {
+            match limit {
+                Limit::All => None,
+                Limit::Only(values) => Some(values),
+            }
+        }
+        AllowedParts {
+            ids: listed(&self.ids),
+            repositories: listed(&self.repositories),
+            hidden: &self.hidden,
+        }
+    }
+
     /// Only these sources. Two empty lists allow no source.
     pub fn only(ids: Vec<i64>, repositories: &[String]) -> Result<Self, VisibilityError> {
         if ids.len() > MAX_ALLOWED {
@@ -176,18 +203,21 @@ fn names(repositories: &[String]) -> Result<Vec<String>, VisibilityError> {
 }
 
 /// The sources that a record keeps.
-#[derive(Default)]
-struct Known<'a> {
-    ids: Vec<i64>,
-    repositories: Vec<std::borrow::Cow<'a, str>>,
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Known<'a> {
+    pub ids: Vec<i64>,
+    pub repositories: Vec<std::borrow::Cow<'a, str>>,
     /// Also known outside of all sources.
-    elsewhere: bool,
+    pub elsewhere: bool,
 }
 
-/// Reads the sources of a record, or nothing if they cannot be read.
+/// Reads the sources of a record, or nothing if they cannot be read. A record
+/// that cannot be read is hidden from every restricted reader.
 ///
-/// Some older stores kept a list as its JSON text.
-fn known_by(properties: &Properties) -> Option<Known<'_>> {
+/// Some older stores kept a list as its JSON text. A store that filters in a
+/// query therefore writes these fields beside the record, and does not compare
+/// the raw properties (`VIS-9`).
+pub fn known_by(properties: &Properties) -> Option<Known<'_>> {
     let mut known = Known::default();
     let parsed;
     match properties.get(SOURCES) {
@@ -373,6 +403,56 @@ mod tests {
         assert_eq!(older, record(json!([1]), json!(["NONE"])));
         let unreadable = record(json!("1,2"), json!(["a/b"]));
         assert_eq!(mark(Some(1), None, Some(&unreadable)), unreadable);
+    }
+
+    /// VIS-9: the rule that a query expresses, written out from the parts alone.
+    #[test]
+    fn the_parts_decide_as_the_reader_does() {
+        let web = "github.com/acme/web";
+        let readers = [
+            only(&[], &[]),
+            only(&[1, 2], &[web]),
+            Allowed::except(&[web.to_owned()]).unwrap(),
+            only(&[1], &[web, "github.com/acme/api"])
+                .and(Allowed::except(&[web.to_owned()]).unwrap()),
+        ];
+        let ids = [
+            json!(null),
+            json!([1]),
+            json!([1, 3]),
+            json!("[2]"),
+            json!("1"),
+        ];
+        let names = [
+            json!(null),
+            json!([web]),
+            json!([web, "github.com/acme/api"]),
+            json!(["github.com/acme/api"]),
+            json!([web, "NONE"]),
+            json!(7),
+        ];
+        let mut answers = [0; 2];
+        for reader in &readers {
+            let parts = reader.parts();
+            for (ids, names) in ids.iter().flat_map(|id| names.iter().map(move |n| (id, n))) {
+                let record = record(ids.clone(), names.clone());
+                let shown = known_by(&record).is_some_and(|known| {
+                    let in_ids = |id: &i64| parts.ids.is_none_or(|all| all.contains(id));
+                    let in_names = |name: &str| {
+                        parts
+                            .repositories
+                            .is_none_or(|all| all.iter().any(|one| one == name))
+                            && !parts.hidden.iter().any(|one| one == name)
+                    };
+                    known.elsewhere
+                        || known.ids.iter().all(in_ids)
+                            && known.repositories.iter().all(|name| in_names(name))
+                });
+                assert_eq!(shown, reader.shows(&record), "{parts:?} {record:?}");
+                answers[usize::from(shown)] += 1;
+            }
+        }
+        assert!(answers.iter().all(|&count| count > 20), "{answers:?}");
     }
 
     /// VIS-3, for every pair of limits on three repositories and three IDs.

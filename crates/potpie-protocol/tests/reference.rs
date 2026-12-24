@@ -38,11 +38,37 @@ fn entries(value: &Value) -> impl Iterator<Item = (&String, &Value)> {
 }
 
 #[test]
-fn the_catalog_is_the_frozen_one() {
-    let (ours, frozen) = (
+fn the_catalog_is_the_frozen_one_with_additions() {
+    let (mut ours, frozen) = (
         schema_document(),
         contract("operation_schema_baseline.json"),
     );
+    // Added after 2.1.0. A released reader ignores it.
+    let mut needed = std::collections::BTreeMap::<String, Vec<&str>>::new();
+    for (name, _) in entries(&frozen["operations"]) {
+        let operation = ours["operations"][name].as_object_mut().unwrap();
+        let access = operation.remove("required_access").unwrap();
+        let access = access.as_str().unwrap().to_owned();
+        needed.entry(access).or_default().push(name);
+    }
+    assert_eq!(
+        needed["admin"],
+        [
+            "apply_preview",
+            "disable_rollback",
+            "host.grant_revoke",
+            "host.grant_set",
+            "import_snapshot",
+            "rebuild_commits",
+            "repair",
+            "reset_context",
+        ]
+    );
+    // A reader may do what changes nothing, and nothing else.
+    for (name, operation) in entries(&frozen["operations"]) {
+        let is_read = operation["safety"] == "shared_context_read" || name == "nudge";
+        assert_eq!(needed["read"].contains(&name.as_str()), is_read, "{name}");
+    }
     for section in ["operations", "types"] {
         for (name, expected) in entries(&frozen[section]) {
             assert_eq!(&ours[section][name], expected, "{section}.{name}");

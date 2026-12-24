@@ -50,6 +50,7 @@ Document scope requires `--include resources` alone because the summary reader d
 | --- | --- |
 | `potpie setup` | Prepare the settings, embedding model, pot, daemon, repository source, and skills, and convert the data of a Python release. Asks nothing, and is safe to run again. Options: `--repo` (default `.`), `--pot`, `--agent` (default `claude`), `--embeddings auto\|onnx\|local\|none`, `--embedding-model`, `--in-process`, `--dry-run`, `--reader`, `--restore-backup`. |
 | `potpie doctor` | Diagnose the daemon, graph storage, active pot, repository default pot, and document parser. |
+| `potpie schema` | Print the wire contract of every operation as JSON, to generate a client from. Each release has it as `potpie-schema.json`. |
 | `potpie ui` | Open the graph explorer. Options: `--pot`, `--no-open`. |
 | `potpie config list\|get\|set\|unset\|explain` | Read and write `config.json` and per-pot settings (`--pot`), and explain where a value comes from. See [Config keys in the configuration reference](/products/potpie/reference/configuration/#config-keys). |
 | `potpie telemetry status\|enable\|disable` | Show or change the telemetry setting. See [Telemetry and privacy](/products/potpie/reference/telemetry/). |

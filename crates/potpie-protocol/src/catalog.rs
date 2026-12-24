@@ -33,6 +33,24 @@ impl Safety {
     }
 }
 
+/// What a caller needs in the pot before an operation runs (`ACC-1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+    Admin,
+}
+
+impl Access {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Admin => "admin",
+        }
+    }
+}
+
 /// The resource an operation locks besides its pot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LockedResource {
@@ -49,12 +67,28 @@ pub struct OperationSpec {
     /// Whether it runs in one selected pot.
     pub context_required: bool,
     pub resource: Option<LockedResource>,
+    pub required_access: Access,
 }
 
 #[derive(Clone, Copy)]
 enum Flag {
     Destructive,
     Contextless,
+    /// It acts on a whole pot, or on who may use it.
+    Admin,
+    /// It changes nothing that a reader could see, although it takes the lock
+    /// of a write.
+    Reader,
+}
+
+const fn required_access(safety: Safety, flags: &[Flag]) -> Access {
+    if has(flags, Flag::Admin) {
+        Access::Admin
+    } else if has(flags, Flag::Reader) || matches!(safety, Safety::ContextRead) {
+        Access::Read
+    } else {
+        Access::Write
+    }
 }
 
 macro_rules! operations {
@@ -94,6 +128,7 @@ macro_rules! operations {
                             destructive: has(FLAGS, Flag::Destructive),
                             context_required: !has(FLAGS, Flag::Contextless),
                             resource: RESOURCE,
+                            required_access: required_access(Safety::$safety, FLAGS),
                         }
                     }
                 )*}
@@ -175,7 +210,7 @@ const fn has(flags: &[Flag], wanted: Flag) -> bool {
 }
 
 operations! {
-    ApplyPreview = "apply_preview": ApplyPreviewRequest => GraphJournalResult, ContextMutation [Destructive];
+    ApplyPreview = "apply_preview": ApplyPreviewRequest => GraphJournalResult, ContextMutation [Destructive, Admin];
     Catalog = "catalog": CatalogRequest => GraphCatalogResult, ContextRead;
     Commit = "commit": CommitRequest => GraphMutationCommitResult, ContextMutation;
     CommitShow = "commit_show": CommitShowRequest => GraphJournalResult, ContextRead;
@@ -183,11 +218,11 @@ operations! {
     Commits = "commits": CommitsRequest => GraphJournalResult, ContextRead;
     DataPlaneStatus = "data_plane_status": DataPlaneStatusRequest => DataPlaneStatus, ContextRead;
     Describe = "describe": DescribeRequest => DescribeResult, ContextRead [Contextless];
-    DisableRollback = "disable_rollback": DisableRollbackRequest => GraphJournalResult, ContextMutation;
+    DisableRollback = "disable_rollback": DisableRollbackRequest => GraphJournalResult, ContextMutation [Admin];
     ExportSnapshot = "export_snapshot": ExportSnapshotRequest => ExportSnapshotResult, ContextReadResourceWrite on "snapshot_destination" by "destination";
     GraphSlice = "graph_slice": GraphSliceRequest => GraphSlice, ContextRead;
     History = "history": HistoryRequest => GraphHistoryResult, ContextRead;
-    ImportSnapshot = "import_snapshot": ImportSnapshotRequest => SnapshotManifest, ContextMutation [Destructive];
+    ImportSnapshot = "import_snapshot": ImportSnapshotRequest => SnapshotManifest, ContextMutation [Destructive, Admin];
     InboxAdd = "inbox_add": InboxAddRequest => GraphInboxResult, ContextMutation;
     InboxClaim = "inbox_claim": InboxClaimRequest => GraphInboxResult, ContextMutation;
     InboxClose = "inbox_close": InboxCloseRequest => GraphInboxResult, ContextMutation;
@@ -199,15 +234,15 @@ operations! {
     JournalStatus = "journal_status": JournalStatusRequest => GraphJournalResult, ContextRead;
     Mutate = "mutate": MutateRequest => SemanticMutationResult, ContextMutation;
     Neighborhood = "neighborhood": NeighborhoodRequest => GraphSlice, ContextRead;
-    Nudge = "nudge": NudgeRequest => GraphNudgeResult, ContextMutation;
+    Nudge = "nudge": NudgeRequest => GraphNudgeResult, ContextMutation [Reader];
     ProcessingStatus = "processing_status": ProcessingStatusRequest => IngestionEvent, ContextRead;
     Propose = "propose": ProposeRequest => GraphMutationProposal, ContextMutation;
     Quality = "quality": QualityRequest => GraphQualityResult, ContextRead;
     Read = "read": ReadRequest => GraphReadResult, ContextRead;
-    RebuildCommits = "rebuild_commits": RebuildCommitsRequest => GraphJournalResult, ContextMutation;
+    RebuildCommits = "rebuild_commits": RebuildCommitsRequest => GraphJournalResult, ContextMutation [Admin];
     Record = "record": RecordRequest => RecordReceipt, ContextMutation;
-    Repair = "repair": RepairRequest => RepairReport, ContextMutation [Destructive];
-    ResetContext = "reset_context": ResetContextRequest => ResetContextResult, ContextMutation [Destructive];
+    Repair = "repair": RepairRequest => RepairReport, ContextMutation [Destructive, Admin];
+    ResetContext = "reset_context": ResetContextRequest => ResetContextResult, ContextMutation [Destructive, Admin];
     Resolve = "resolve": ResolveRequest => AgentEnvelope, ContextRead;
     ResourceGet = "resource_get": ResourceGetRequest => ResourceBatchResult, ContextRead;
     ResourceImport = "resource_import": ResourceImportRequest => ResourceImportResult, ContextMutation;
@@ -225,8 +260,8 @@ operations! {
     SubmitEvent = "submit_event": SubmitEventRequest => EventReceipt, ContextMutation;
     VerifyCommit = "verify_commit": VerifyCommitRequest => GraphIngestionVerificationResult, ContextRead;
     HostGrantList = "host.grant_list": GrantListRequest => GrantListResult, ContextRead;
-    HostGrantRevoke = "host.grant_revoke": GrantRevokeRequest => GrantRevokeResult, ResourceMutation on "pot_grant" by "actor_id";
-    HostGrantSet = "host.grant_set": GrantSetRequest => PotGrantInfo, ResourceMutation on "pot_grant" by "actor_id";
+    HostGrantRevoke = "host.grant_revoke": GrantRevokeRequest => GrantRevokeResult, ResourceMutation [Admin] on "pot_grant" by "actor_id";
+    HostGrantSet = "host.grant_set": GrantSetRequest => PotGrantInfo, ResourceMutation [Admin] on "pot_grant" by "actor_id";
     HostPotCreate = "host.pot_create": PotCreateRequest => PotInfo, ResourceMutation [Contextless] on "pot_name" by "name";
     HostPotList = "host.pot_list": PotListRequest => PotListResult, ContextRead [Contextless];
     HostPotStatus = "host.pot_status": PotStatusRequest => PotAggregateStatus, ContextRead;
@@ -337,8 +372,9 @@ impl Served {
     }
 }
 
-/// The wire contract of every operation, in the format of
-/// `tests/contracts/operation_schema_baseline.json`.
+/// The wire contract of every operation. It is
+/// `tests/contracts/operation_schema_baseline.json`, the document of Potpie
+/// 2.1.0, with additions only.
 pub fn schema_document() -> Value {
     let mut types = SchemaTypes::new();
     let mut operations = serde_json::Map::new();
@@ -352,6 +388,7 @@ pub fn schema_document() -> Value {
                 "safety": spec.safety.as_str(),
                 "destructive": spec.destructive,
                 "context_required": spec.context_required,
+                "required_access": spec.required_access.as_str(),
                 "resource_type": spec.resource.map(|resource| resource.kind),
                 "resource_identity_fields":
                     spec.resource.map(|resource| resource.field).as_slice(),

@@ -169,6 +169,8 @@ enum Commands {
     },
     /// Check local state, daemon health, and storage readiness.
     Doctor,
+    /// Print the wire contract as JSON, to generate a client from.
+    Schema,
     /// Look up a known phrase or entity.
     Search {
         query: String,
@@ -402,6 +404,11 @@ async fn run(cli: Cli, name: String) -> Result<Answer, ClientError> {
             return answer.map(Answer::from);
         }
         Commands::Code { action } => return documents::run_code(action).map(Answer::from),
+        // A program reads it, with or without `--json`.
+        Commands::Schema => {
+            say(format!("{:#}", potpie_protocol::schema_document()));
+            return Ok(serde_json::Value::Null.into());
+        }
         Commands::Skills { action } => return skills::run(&home, action).map(Answer::from),
         Commands::Telemetry { action } => return telemetry::run(action).map(Answer::from),
         Commands::Account(action) => {
@@ -446,6 +453,7 @@ async fn answer(session: &Session, command: Commands) -> Result<serde_json::Valu
     match command {
         Commands::Host { .. }
         | Commands::Code { .. }
+        | Commands::Schema
         | Commands::Skills { .. }
         | Commands::Graph { .. }
         | Commands::Timeline { .. }

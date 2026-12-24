@@ -37,6 +37,7 @@ impl JournalError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum AccessLevel {
     Read,
     Write,
@@ -49,6 +50,40 @@ impl AccessLevel {
             Self::Read => 0,
             Self::Write => 1,
             Self::Admin => 2,
+        }
+    }
+}
+
+/// What a host lets a caller do in one pot (`ACC-1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+pub struct Grants {
+    pub access: AccessLevel,
+    /// Whether the caller may approve a plan of medium or high risk.
+    pub may_approve: bool,
+}
+
+impl Grants {
+    /// Everything, as the only user of a laptop has.
+    pub const FULL: Self = Self {
+        access: AccessLevel::Admin,
+        may_approve: true,
+    };
+
+    pub const fn allows(self, needed: AccessLevel) -> bool {
+        self.access.rank() >= needed.rank()
+    }
+
+    /// What both allow (`ACC-2`).
+    #[must_use]
+    pub const fn and(self, other: Self) -> Self {
+        Self {
+            access: if self.allows(other.access) {
+                other.access
+            } else {
+                self.access
+            },
+            may_approve: self.may_approve && other.may_approve,
         }
     }
 }
@@ -505,6 +540,19 @@ mod tests {
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
+
+    /// ACC-2 for every pair of grants: a second limit takes away, and never adds.
+    #[kani::proof]
+    fn prove_acc2_two_grants_allow_exactly_what_both_allow() {
+        let (host, asked): (Grants, Grants) = (kani::any(), kani::any());
+        let both = host.and(asked);
+        let needed: AccessLevel = kani::any();
+        assert!(both.allows(needed) == (host.allows(needed) && asked.allows(needed)));
+        assert!(both.may_approve == (host.may_approve && asked.may_approve));
+        assert!(both == asked.and(host));
+        assert!(Grants::FULL.and(host) == host);
+        assert!(Grants::FULL.allows(needed));
+    }
 
     /// JRN-5 and JRN-6 for every request that a preview can meet.
     #[kani::proof]

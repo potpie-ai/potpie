@@ -12,11 +12,14 @@ import subprocess
 import threading
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Any, Literal, Union
+from typing import Any
 from urllib.parse import urlsplit
+
+from potpie_sdk._operations import READS, DataPlaneStatus, Operations
+from potpie_sdk._outcome import Error, Failure, Outcome, Success
 
 PROTOCOL = 3
 # The catalog of Potpie 2.1.0. A daemon of that release asks for it, and a
@@ -29,48 +32,6 @@ INSTALL = (
 # How a daemon refuses the token or the ticket of the one before it. It checks
 # both before it runs anything.
 RESTARTED = ("daemon_authentication_failed", "compatibility_ticket_invalid")
-# These change nothing, so a caller can safely repeat them (PRO-14).
-READS = frozenset(
-    """
-    catalog commit_show commit_status commits data_plane_status describe
-    graph_slice history host.grant_list host.pot_list host.pot_status
-    host.source_list host.whoami inbox_list inbox_show inspect journal_status
-    neighborhood processing_status quality read resolve resource_get
-    resource_index_status resource_list resource_status search search_entities
-    verify_commit
-    """.split()
-)
-
-
-@dataclass(frozen=True)
-class Error:
-    """Why an operation failed.
-
-    With ``retry_posture == "unknown"``, a change may have happened. Look before
-    you run the operation again.
-    """
-
-    code: str
-    message: str
-    details: Mapping[str, Any] = field(default_factory=dict)
-    recommended_next_action: str | None = None
-    retry_posture: str = "not_applicable"
-    category: str = "protocol_transport"
-
-
-@dataclass(frozen=True)
-class Success:
-    value: dict[str, Any]
-    ok: Literal[True] = True
-
-
-@dataclass(frozen=True)
-class Failure:
-    error: Error
-    ok: Literal[False] = False
-
-
-Outcome = Union[Success, Failure]
 
 
 class _Failed(Exception):
@@ -104,7 +65,7 @@ class _Session:
     capabilities: frozenset[str] = frozenset()
 
 
-class PotpieClient:
+class PotpieClient(Operations):
     """Calls one pot. Threads can share a client.
 
     ``pot`` is a name or an ID. ``repository`` is a remote URL, and selects the
@@ -143,22 +104,9 @@ class PotpieClient:
         self._session: _Session | None = None
         self._lock = threading.Lock()
 
-    def resolve(self, task: str, **fields: Any) -> Outcome:
-        """Gets the context for a task."""
-        return self.call("resolve", {"task": task, **fields})
-
-    def search(self, query: str, **fields: Any) -> Outcome:
-        """Looks up a phrase or an entity."""
-        return self.call("search", {"query": query, **fields})
-
-    def record(self, record_type: str, summary: str, **fields: Any) -> Outcome:
-        """Writes a decision, a fix, a preference or another fact."""
-        named = {"record_type": record_type, "summary": summary}
-        return self.call("record", {**named, **fields})
-
-    def status(self) -> Outcome:
+    def status(self) -> Outcome[DataPlaneStatus]:
         """Says whether the pot is ready and what it holds."""
-        return self.call("data_plane_status")
+        return self.data_plane_status()
 
     def call(
         self,
@@ -166,8 +114,8 @@ class PotpieClient:
         payload: Mapping[str, Any] | None = None,
         *,
         confirm: bool = False,
-    ) -> Outcome:
-        """Runs any operation of the catalog, once.
+    ) -> Outcome[Any]:
+        """Runs any operation of the catalog by its name, once.
 
         An operation that deletes or replaces data needs ``confirm=True``.
         """
