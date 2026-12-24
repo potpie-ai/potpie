@@ -1,0 +1,1265 @@
+[
+  {
+    "name": "a fix with every detail",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "fix",
+      "summary": "Raise the pool size",
+      "details": {
+        "symptom_signature": "Pool timeout after 30s",
+        "fix_steps": [
+          "Set pool_size=20",
+          " ",
+          "Restart"
+        ],
+        "root_cause": "Pool of 5",
+        "verification_status": "worked",
+        "attempted_failed_fixes": [
+          "Retry twice",
+          "Bigger host"
+        ],
+        "scope_kind": "service"
+      },
+      "scope": {
+        "service": "Service:payments-api",
+        "environment": "prod",
+        "path": "src/db.py"
+      },
+      "source_refs": [
+        "gh:pr:7"
+      ],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:fix:6eefd9bcfbb47069cd573e18",
+      "operations": [
+        {
+          "evidence": [
+            {
+              "source_ref": "gh:pr:7"
+            }
+          ],
+          "extra": {
+            "file_path": "src/db.py",
+            "service": "payments-api",
+            "environment": "prod"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "REPRODUCES",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "bug_pattern:service-payments-api-cb329c519c4a6dc8",
+            "type": "BugPattern",
+            "description": "Pool timeout after 30s"
+          },
+          "object": {
+            "key": "service:Service:payments-api",
+            "type": "Service"
+          },
+          "description": "Raise the pool size • Pool timeout after 30s"
+        },
+        {
+          "evidence": [
+            {
+              "source_ref": "gh:pr:7"
+            }
+          ],
+          "extra": {
+            "file_path": "src/db.py",
+            "service": "payments-api",
+            "environment": "prod"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "RESOLVED",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "fix:service-payments-api-cb329c519c4a6dc8",
+            "type": "Fix",
+            "description": "Raise the pool size",
+            "properties": {
+              "fix_steps": [
+                "Set pool_size=20",
+                "Restart"
+              ],
+              "verification_status": "worked",
+              "root_cause": "Pool of 5",
+              "file_path": "src/db.py",
+              "service": "payments-api",
+              "environment": "prod"
+            }
+          },
+          "object": {
+            "key": "bug_pattern:service-payments-api-cb329c519c4a6dc8",
+            "type": "BugPattern",
+            "description": "Pool timeout after 30s"
+          },
+          "description": "Raise the pool size • Pool timeout after 30s"
+        },
+        {
+          "evidence": [
+            {
+              "source_ref": "gh:pr:7"
+            }
+          ],
+          "extra": {
+            "file_path": "src/db.py",
+            "service": "payments-api",
+            "environment": "prod"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "ATTEMPTED_FIX_FAILED",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "fix:service-payments-api-cb329c519c4a6dc8-retry-twice",
+            "type": "Fix",
+            "description": "Retry twice",
+            "properties": {
+              "fix_steps": [
+                "Retry twice"
+              ],
+              "verification_status": "failed",
+              "resolution_status": "failed",
+              "file_path": "src/db.py",
+              "service": "payments-api",
+              "environment": "prod"
+            }
+          },
+          "object": {
+            "key": "bug_pattern:service-payments-api-cb329c519c4a6dc8",
+            "type": "BugPattern",
+            "description": "Pool timeout after 30s"
+          },
+          "description": "Retry twice • failed attempt for Pool timeout after 30s"
+        },
+        {
+          "evidence": [
+            {
+              "source_ref": "gh:pr:7"
+            }
+          ],
+          "extra": {
+            "file_path": "src/db.py",
+            "service": "payments-api",
+            "environment": "prod"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "ATTEMPTED_FIX_FAILED",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "fix:service-payments-api-cb329c519c4a6dc8-bigger-host",
+            "type": "Fix",
+            "description": "Bigger host",
+            "properties": {
+              "fix_steps": [
+                "Bigger host"
+              ],
+              "verification_status": "failed",
+              "resolution_status": "failed",
+              "file_path": "src/db.py",
+              "service": "payments-api",
+              "environment": "prod"
+            }
+          },
+          "object": {
+            "key": "bug_pattern:service-payments-api-cb329c519c4a6dc8",
+            "type": "BugPattern",
+            "description": "Pool timeout after 30s"
+          },
+          "description": "Bigger host • failed attempt for Pool timeout after 30s"
+        }
+      ]
+    }
+  },
+  {
+    "name": "a fix from a summary",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "fix",
+      "summary": "Réessayer ☕ 😀\n\"now\"",
+      "details": {},
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:fix:363e54fa9cdf95b94c21dbe7",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {},
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "REPRODUCES",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "bug_pattern:pot-1a2b-644881085cb7e230",
+            "type": "BugPattern",
+            "description": "Réessayer ☕ 😀\n\"now\""
+          },
+          "object": {
+            "key": "repo:pot-1a2b",
+            "type": "Repository"
+          },
+          "description": "Réessayer ☕ 😀\n\"now\" • Réessayer ☕ 😀\n\"now\""
+        },
+        {
+          "evidence": [],
+          "extra": {},
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "RESOLVED",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "fix:pot-1a2b-644881085cb7e230",
+            "type": "Fix",
+            "description": "Réessayer ☕ 😀\n\"now\"",
+            "properties": {
+              "verification_status": "unverified"
+            }
+          },
+          "object": {
+            "key": "bug_pattern:pot-1a2b-644881085cb7e230",
+            "type": "BugPattern",
+            "description": "Réessayer ☕ 😀\n\"now\""
+          },
+          "description": "Réessayer ☕ 😀\n\"now\" • Réessayer ☕ 😀\n\"now\""
+        }
+      ]
+    }
+  },
+  {
+    "name": "a fix that failed, by incident",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "fix",
+      "summary": "Clear the cache",
+      "details": {
+        "verification_status": "Didnt_Work",
+        "incident_id": "INC-42",
+        "bug_pattern_id": "bug_pattern:cache",
+        "fix_steps": "Clear it"
+      },
+      "scope": {
+        "repo": "https://user:secret@GitHub.com:443/Acme/API.git"
+      },
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:fix:9d9056dd4d241e1a73ee2fa0",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {
+            "repo": "github.com/acme/api"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "REPRODUCES",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "bug_pattern:cache",
+            "type": "BugPattern",
+            "description": "Clear the cache"
+          },
+          "object": {
+            "key": "repo:github.com/acme/api",
+            "type": "Repository"
+          },
+          "description": "Clear the cache • Clear the cache"
+        },
+        {
+          "evidence": [],
+          "extra": {
+            "repo": "github.com/acme/api"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "ATTEMPTED_FIX_FAILED",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "fix:INC-42",
+            "type": "Fix",
+            "description": "Clear the cache",
+            "properties": {
+              "fix_steps": [
+                "Clear it"
+              ],
+              "verification_status": "Didnt_Work",
+              "repo": "github.com/acme/api"
+            }
+          },
+          "object": {
+            "key": "bug_pattern:cache",
+            "type": "BugPattern",
+            "description": "Clear the cache"
+          },
+          "description": "Clear the cache • Clear the cache"
+        }
+      ]
+    }
+  },
+  {
+    "name": "a fix with no steps in its list",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "fix",
+      "summary": "s",
+      "details": {
+        "fix_steps": []
+      },
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:fix:92008518e5d4cb1d064b9406",
+      "error": "fix: 'fix_steps' must have at least one entry"
+    }
+  },
+  {
+    "name": "a fix with a step that is not text",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "fix",
+      "summary": "s",
+      "details": {
+        "fix_steps": [
+          "a",
+          3
+        ]
+      },
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:fix:8a2c7dd6093ca385bd1537b7",
+      "error": "fix: 'fix_steps' contains a non-string item: 3"
+    }
+  },
+  {
+    "name": "a fix in an unknown kind of scope",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "fix",
+      "summary": "s",
+      "details": {
+        "scope_kind": "planet"
+      },
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:fix:f4a868cf74e47704f7aecff2",
+      "error": "fix: scope_kind must be one of ['component', 'feature', 'framework', 'global', 'language', 'module', 'service']"
+    }
+  },
+  {
+    "name": "a bug by its source refs, in order",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "bug_pattern",
+      "summary": "Login loops",
+      "details": {
+        "kind": "auth"
+      },
+      "scope": {
+        "repo_name": "git@github.com:acme/web.git"
+      },
+      "source_refs": [
+        "gh:issue:1",
+        "gh:issue:2"
+      ],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:bug_pattern:8db2d1adfa55c16486225db3",
+      "operations": [
+        {
+          "evidence": [
+            {
+              "source_ref": "gh:issue:1"
+            },
+            {
+              "source_ref": "gh:issue:2"
+            }
+          ],
+          "extra": {
+            "repo": "github.com/acme/web"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "REPRODUCES",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "bug_pattern:github-com-acme-web-eca586950678b0fa",
+            "type": "BugPattern",
+            "description": "Login loops",
+            "properties": {
+              "symptom_signature": "Login loops",
+              "kind": "auth",
+              "repo": "github.com/acme/web"
+            }
+          },
+          "object": {
+            "key": "repo:github.com/acme/web",
+            "type": "Repository"
+          },
+          "description": "Login loops • Login loops"
+        }
+      ]
+    }
+  },
+  {
+    "name": "the same bug with repeated refs in another order",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "bug_pattern",
+      "summary": "Login loops",
+      "details": {
+        "kind": "auth"
+      },
+      "scope": {
+        "repo_name": "git@github.com:acme/web.git"
+      },
+      "source_refs": [
+        "gh:issue:2",
+        " gh:issue:1",
+        "gh:issue:2"
+      ],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:bug_pattern:a64f63d6b45e6f217770a3e4",
+      "operations": [
+        {
+          "evidence": [
+            {
+              "source_ref": "gh:issue:2"
+            },
+            {
+              "source_ref": " gh:issue:1"
+            },
+            {
+              "source_ref": "gh:issue:2"
+            }
+          ],
+          "extra": {
+            "repo": "github.com/acme/web"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "REPRODUCES",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "bug_pattern:github-com-acme-web-eca586950678b0fa",
+            "type": "BugPattern",
+            "description": "Login loops",
+            "properties": {
+              "symptom_signature": "Login loops",
+              "kind": "auth",
+              "repo": "github.com/acme/web"
+            }
+          },
+          "object": {
+            "key": "repo:github.com/acme/web",
+            "type": "Repository"
+          },
+          "description": "Login loops • Login loops"
+        }
+      ]
+    }
+  },
+  {
+    "name": "the same summary in another scope",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "bug_pattern",
+      "summary": "Login loops",
+      "details": {
+        "kind": "auth"
+      },
+      "scope": {
+        "repo_name": "git@github.com:acme/app.git"
+      },
+      "source_refs": [
+        "gh:issue:1",
+        "gh:issue:2"
+      ],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:bug_pattern:0cbbc5c030258cf2061021c4",
+      "operations": [
+        {
+          "evidence": [
+            {
+              "source_ref": "gh:issue:1"
+            },
+            {
+              "source_ref": "gh:issue:2"
+            }
+          ],
+          "extra": {
+            "repo": "github.com/acme/app"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "REPRODUCES",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "bug_pattern:github-com-acme-app-429df48954283741",
+            "type": "BugPattern",
+            "description": "Login loops",
+            "properties": {
+              "symptom_signature": "Login loops",
+              "kind": "auth",
+              "repo": "github.com/acme/app"
+            }
+          },
+          "object": {
+            "key": "repo:github.com/acme/app",
+            "type": "Repository"
+          },
+          "description": "Login loops • Login loops"
+        }
+      ]
+    }
+  },
+  {
+    "name": "a bug by its content",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "bug_pattern",
+      "summary": "Login loops",
+      "details": {
+        "kind": "auth",
+        "reproduction_steps": [
+          "open"
+        ],
+        "seen": [
+          1,
+          2.0,
+          1e+16,
+          1.5e-07,
+          -0.0,
+          1e+22,
+          3.3e-300,
+          null,
+          true
+        ]
+      },
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:bug_pattern:015305f3c9aaa71811b30fa2",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {},
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "REPRODUCES",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "bug_pattern:pot-1a2b-a5dcfef01b29381f",
+            "type": "BugPattern",
+            "description": "Login loops",
+            "properties": {
+              "symptom_signature": "Login loops",
+              "kind": "auth"
+            }
+          },
+          "object": {
+            "key": "repo:pot-1a2b",
+            "type": "Repository"
+          },
+          "description": "Login loops • Login loops"
+        }
+      ]
+    }
+  },
+  {
+    "name": "a bug by its retry key",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "bug_pattern",
+      "summary": "Login loops",
+      "details": {
+        "kind": "auth"
+      },
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": " retry-1 "
+    },
+    "answer": {
+      "id": "retry-1",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {},
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "REPRODUCES",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "bug_pattern:pot-1a2b-958c8d1b4d5acefe",
+            "type": "BugPattern",
+            "description": "Login loops",
+            "properties": {
+              "symptom_signature": "Login loops",
+              "kind": "auth"
+            }
+          },
+          "object": {
+            "key": "repo:pot-1a2b",
+            "type": "Repository"
+          },
+          "description": "Login loops • Login loops"
+        }
+      ]
+    }
+  },
+  {
+    "name": "a bug without a kind",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "bug_pattern",
+      "summary": "Login loops",
+      "details": {},
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:bug_pattern:d9c9086e0b1a83a6e0fe180e",
+      "error": "bug_pattern: 'kind' must be a non-empty string"
+    }
+  },
+  {
+    "name": "a preference",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "preference",
+      "summary": "Use httpx",
+      "details": {
+        "policy_kind": " library ",
+        "prescription": " Use httpx, not requests ",
+        "strength": "hard",
+        "audience": "service",
+        "code_scope": {
+          "language": "python",
+          "n": 3,
+          "blank": " "
+        }
+      },
+      "scope": {
+        "language": "py",
+        "audience": "backend"
+      },
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:preference:64613bc05e729ac1a9ee5acd",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {
+            "language": "py",
+            "audience": "backend"
+          },
+          "op": "assert_claim",
+          "subgraph": "decisions",
+          "predicate": "POLICY_APPLIES_TO",
+          "truth": "preference",
+          "subject": {
+            "key": "preference:use-httpx-not-requests",
+            "type": "Preference",
+            "description": "Use httpx",
+            "properties": {
+              "policy_kind": "library",
+              "prescription": "Use httpx, not requests",
+              "strength": "hard",
+              "audience": "backend",
+              "language": "python"
+            }
+          },
+          "object": {
+            "key": "repo:pot-1a2b",
+            "type": "Repository"
+          },
+          "description": "Use httpx"
+        }
+      ]
+    }
+  },
+  {
+    "name": "a policy",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "policy",
+      "summary": "No force pushes",
+      "details": {
+        "policy_kind": "git"
+      },
+      "scope": {
+        "project": "Project:Core Platform"
+      },
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:policy:ce328bb0a9005a7705f8c2e9",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {
+            "project": "core-platform"
+          },
+          "op": "assert_claim",
+          "subgraph": "decisions",
+          "predicate": "POLICY_APPLIES_TO",
+          "truth": "preference",
+          "subject": {
+            "key": "policy:no-force-pushes",
+            "type": "Policy",
+            "description": "No force pushes",
+            "properties": {
+              "policy_kind": "git",
+              "prescription": "No force pushes",
+              "strength": "soft",
+              "audience": "team",
+              "project": "core-platform"
+            }
+          },
+          "object": {
+            "key": "code:project:core-platform",
+            "type": "CodeAsset",
+            "properties": {
+              "project": "core-platform"
+            }
+          },
+          "description": "No force pushes"
+        }
+      ]
+    }
+  },
+  {
+    "name": "a policy without a kind",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "policy",
+      "summary": "No force pushes",
+      "details": {},
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:policy:b32a3bfd404d824ed29e73f1",
+      "error": "preference: 'policy_kind' must be a non-empty string"
+    }
+  },
+  {
+    "name": "a preference of unknown strength",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "preference",
+      "summary": "s",
+      "details": {
+        "policy_kind": "k",
+        "strength": "iron"
+      },
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:preference:aad904a17ac5bc071ccb665b",
+      "error": "preference: strength must be one of ['hard', 'soft', 'strong']"
+    }
+  },
+  {
+    "name": "a preference with a scope that is not an object",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "preference",
+      "summary": "s",
+      "details": {
+        "policy_kind": "k",
+        "code_scope": [
+          1
+        ]
+      },
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:preference:a4805a8efdf49710a3bea183",
+      "error": "preference: code_scope must be an object"
+    }
+  },
+  {
+    "name": "a decision that affects entities",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "decision",
+      "summary": "Move to LMDB",
+      "details": {
+        "title": "ADR 7: LMDB",
+        "rationale": "One writer",
+        "alternatives_rejected": [
+          "SQLite"
+        ],
+        "affects_refs": [
+          "service:graph",
+          "unknown:thing",
+          "The CLI"
+        ]
+      },
+      "scope": {
+        "service": "graph"
+      },
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:decision:3407262eea5d7f40321c73ca",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {
+            "service": "graph"
+          },
+          "op": "assert_claim",
+          "subgraph": "decisions",
+          "predicate": "DECIDED",
+          "truth": "user_decision",
+          "subject": {
+            "key": "decision:adr-7-lmdb",
+            "type": "Decision",
+            "description": "Move to LMDB",
+            "properties": {
+              "title": "ADR 7: LMDB",
+              "rationale": "One writer",
+              "alternatives_rejected": [
+                "SQLite"
+              ]
+            }
+          },
+          "object": {
+            "key": "service:graph",
+            "type": "Service"
+          },
+          "description": "Move to LMDB • ADR 7: LMDB"
+        },
+        {
+          "evidence": [],
+          "extra": {
+            "service": "graph"
+          },
+          "op": "assert_claim",
+          "subgraph": "decisions",
+          "predicate": "AFFECTS",
+          "truth": "user_decision",
+          "subject": {
+            "key": "decision:adr-7-lmdb",
+            "type": "Decision",
+            "description": "Move to LMDB",
+            "properties": {
+              "title": "ADR 7: LMDB",
+              "rationale": "One writer",
+              "alternatives_rejected": [
+                "SQLite"
+              ]
+            }
+          },
+          "object": {
+            "key": "service:graph",
+            "type": "Service"
+          },
+          "description": "Move to LMDB • affects service:graph"
+        },
+        {
+          "evidence": [],
+          "extra": {
+            "service": "graph"
+          },
+          "op": "assert_claim",
+          "subgraph": "decisions",
+          "predicate": "AFFECTS",
+          "truth": "user_decision",
+          "subject": {
+            "key": "decision:adr-7-lmdb",
+            "type": "Decision",
+            "description": "Move to LMDB",
+            "properties": {
+              "title": "ADR 7: LMDB",
+              "rationale": "One writer",
+              "alternatives_rejected": [
+                "SQLite"
+              ]
+            }
+          },
+          "object": {
+            "key": "observation:unknown-thing",
+            "type": "Observation"
+          },
+          "description": "Move to LMDB • affects unknown:thing"
+        },
+        {
+          "evidence": [],
+          "extra": {
+            "service": "graph"
+          },
+          "op": "assert_claim",
+          "subgraph": "decisions",
+          "predicate": "AFFECTS",
+          "truth": "user_decision",
+          "subject": {
+            "key": "decision:adr-7-lmdb",
+            "type": "Decision",
+            "description": "Move to LMDB",
+            "properties": {
+              "title": "ADR 7: LMDB",
+              "rationale": "One writer",
+              "alternatives_rejected": [
+                "SQLite"
+              ]
+            }
+          },
+          "object": {
+            "key": "observation:the-cli",
+            "type": "Observation"
+          },
+          "description": "Move to LMDB • affects The CLI"
+        }
+      ]
+    }
+  },
+  {
+    "name": "a decision without a rationale",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "decision",
+      "summary": "Move to LMDB",
+      "details": {},
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:decision:1c1b9746029b1af751e913c4",
+      "error": "decision: 'rationale' must be a non-empty string"
+    }
+  },
+  {
+    "name": "a check of a fix",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "verification",
+      "summary": "Held for a week",
+      "details": {
+        "target_ref": "fix:pool",
+        "outcome": "worked"
+      },
+      "scope": {
+        "environment": "prod"
+      },
+      "source_refs": [
+        "ci:9"
+      ],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:verification:24e779de7978c685f5101da3",
+      "operations": [
+        {
+          "evidence": [
+            {
+              "source_ref": "ci:9"
+            }
+          ],
+          "extra": {
+            "environment": "prod",
+            "outcome": "worked"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "VERIFIED",
+          "truth": "timeline_event",
+          "subject": {
+            "key": "activity:verification:context-record-verification-24e779de7978c685f5101da3",
+            "type": "Activity",
+            "description": "Held for a week",
+            "properties": {
+              "verb_class": "verified",
+              "outcome": "worked"
+            }
+          },
+          "object": {
+            "key": "fix:pool",
+            "type": "Fix"
+          },
+          "description": "Held for a week"
+        }
+      ]
+    }
+  },
+  {
+    "name": "a check of a fix by its name",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "verification",
+      "summary": "Broke again",
+      "details": {
+        "target_ref": "Pool Size",
+        "outcome": "didnt_work",
+        "verification_id": 77
+      },
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:verification:04e0eaed8466628b1b152623",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {
+            "outcome": "didnt_work"
+          },
+          "op": "assert_claim",
+          "subgraph": "debugging",
+          "predicate": "VERIFIED",
+          "truth": "timeline_event",
+          "subject": {
+            "key": "activity:77",
+            "type": "Activity",
+            "description": "Broke again",
+            "properties": {
+              "verb_class": "verified",
+              "outcome": "didnt_work"
+            }
+          },
+          "object": {
+            "key": "fix:pool-size",
+            "type": "Fix"
+          },
+          "description": "Broke again"
+        }
+      ]
+    }
+  },
+  {
+    "name": "a check with an unknown outcome",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "verification",
+      "summary": "s",
+      "details": {
+        "target_ref": "fix:pool",
+        "outcome": "maybe"
+      },
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:verification:5501b3c8d26d283a18180c61",
+      "error": "verification: outcome must be one of ['didnt_work', 'partial', 'worked']"
+    }
+  },
+  {
+    "name": "a note drops its details",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "runbook_note",
+      "summary": "Restart the worker",
+      "details": {
+        "step": 1
+      },
+      "scope": {
+        "repo": 0,
+        "repo_name": "ignored/because-repo-is-falsy"
+      },
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:runbook_note:85fead39b2318c083881f640",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {
+            "repo": "ignored/because-repo-is-falsy"
+          },
+          "op": "assert_claim",
+          "subgraph": "admin",
+          "predicate": "RELATED_TO",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "document:restart-the-worker",
+            "type": "Document",
+            "description": "Restart the worker",
+            "properties": {
+              "record_type": "runbook_note"
+            }
+          },
+          "object": {
+            "key": "repo:ignored/because-repo-is-falsy",
+            "type": "Repository"
+          },
+          "description": "Restart the worker"
+        }
+      ]
+    }
+  },
+  {
+    "name": "a signal is an observation",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "diagnostic_signal",
+      "summary": "p99 doubled",
+      "details": {},
+      "scope": {
+        "service": 7
+      },
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:diagnostic_signal:3da9d15e947b6a5aaa086294",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {},
+          "op": "assert_claim",
+          "subgraph": "admin",
+          "predicate": "RELATED_TO",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "observation:p99-doubled",
+            "type": "Observation",
+            "description": "p99 doubled",
+            "properties": {
+              "record_type": "diagnostic_signal"
+            }
+          },
+          "object": {
+            "key": "repo:pot-1a2b",
+            "type": "Repository"
+          },
+          "description": "p99 doubled"
+        }
+      ]
+    }
+  },
+  {
+    "name": "a document reference",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "doc_reference",
+      "summary": "Read the ADRs",
+      "details": {},
+      "scope": {
+        "repo": "token@github.com/acme/api"
+      },
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:doc_reference:2b29689b7c46ef8ecb9fc4d9",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {},
+          "op": "assert_claim",
+          "subgraph": "knowledge",
+          "predicate": "DOCUMENTS",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "document:read-the-adrs",
+            "type": "Document",
+            "description": "Read the ADRs",
+            "properties": {
+              "record_type": "doc_reference"
+            }
+          },
+          "object": {
+            "key": "repo:pot-1a2b",
+            "type": "Repository"
+          },
+          "description": "Read the ADRs"
+        }
+      ]
+    }
+  },
+  {
+    "name": "a summary without letters or digits",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "workflow",
+      "summary": "☕",
+      "details": {},
+      "scope": {},
+      "source_refs": [],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:workflow:361dd54ebd41f323c51d2134",
+      "operations": [
+        {
+          "evidence": [],
+          "extra": {},
+          "op": "assert_claim",
+          "subgraph": "admin",
+          "predicate": "RELATED_TO",
+          "truth": "agent_claim",
+          "subject": {
+            "key": "document:untitled",
+            "type": "Document",
+            "description": "☕",
+            "properties": {
+              "record_type": "workflow"
+            }
+          },
+          "object": {
+            "key": "repo:pot-1a2b",
+            "type": "Repository"
+          },
+          "description": "☕"
+        }
+      ]
+    }
+  },
+  {
+    "name": "a blank source ref",
+    "given": {
+      "pot_id": "pot_1a2b",
+      "record_type": "workflow",
+      "summary": "s",
+      "details": {},
+      "scope": {},
+      "source_refs": [
+        "gh:pr:1",
+        " "
+      ],
+      "idempotency_key": null
+    },
+    "answer": {
+      "id": "context_record:workflow:62669a575ef4fbd2235f972c",
+      "error": "evidence is missing 'source_ref'"
+    }
+  }
+]

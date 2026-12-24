@@ -81,3 +81,16 @@ An inbox item is graph work that waits for an agent. A claim is a lease: it keep
 - **INB-4 (One Winner):** The store reads the item, applies INB-1 to INB-3 and writes it in one transaction. Of any number of competing claims, exactly one succeeds.
 
 Kani proves INB-1 to INB-3 on `refuse_change`, which every store calls. The store conformance suite checks INB-4 with competing threads. It needs no TLA+ model, because one transaction leaves no step to interleave.
+
+## 8. Record Translation (`potpie_core::record`)
+
+`record` takes a record type, a summary, details and a scope. It turns them into `assert_claim` operations. `core/record_to_semantic.py`, `core/context_records.py` and `core/agent_context_port.py` are the reference.
+
+- **REC-1 (Stable Identity):** The record ID is the caller's idempotency key, or `context_record:<type>:<24 hex digits>`. The digits are a SHA-256 over the type, summary, scope, source refs and details in the reference's own JSON form. A record that Potpie 2.x saved therefore has the same ID here, and saving it again finds it.
+- **REC-2 (Checked Details):** `fix`, `bug_pattern`, `preference`, `policy`, `decision` and `verification` check their details before anything is written. The other nine types store the summary only.
+- **REC-3 (Same Operations):** The operations equal the reference's, field by field. Entity keys come from the content and never from a clock or a random value, so a retry names the same entities.
+- **REC-4 (Occurrences):** Two bugs with one summary are two entities if their target, scope or source refs differ. The order and the repetition of source refs do not matter.
+
+`tests/contracts/record_cases.json` holds inputs with the reference's answers. A Python test keeps the answers true, and a Rust test reads the same file. The rules build strings and JSON, which Kani cannot bound usefully, so random comparison with the reference covers them instead of a proof.
+
+One difference is deliberate. Where the reference expects text and gets a list or an object, it stores Python's `repr` of it. The Rust translation refuses it.
