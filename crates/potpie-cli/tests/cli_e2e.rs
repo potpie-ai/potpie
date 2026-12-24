@@ -365,3 +365,94 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     daemon.wait_and_shutdown().await;
     assert!(!home.join("discovery.json").exists());
 }
+
+fn git(folder: &Path, args: &[&str]) {
+    let done = Command::new("git")
+        .arg("-C")
+        .arg(folder)
+        .args(["-c", "user.name=a", "-c", "user.email=a@example.com"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn documents_and_code_are_read_on_this_machine() {
+    let (dir, checkout) = (tempdir().unwrap(), tempdir().unwrap());
+    let (home, root) = (dir.path(), checkout.path());
+    let at = |name: &str| root.join(name).to_str().unwrap().to_owned();
+    std::fs::write(root.join(".gitignore"), "secret.md\n").unwrap();
+    std::fs::write(root.join("secret.md"), "# No\n\ntext").unwrap();
+    std::fs::write(
+        root.join("guide.md"),
+        "# Retries\n\nWait for ERR_BACKOFF.\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("rows.csv"), "code,meaning\n7,late\n").unwrap();
+    std::fs::write(
+        root.join("pay.py"),
+        "class Pay:\n    def retry(self):\n        return backoff()\n",
+    )
+    .unwrap();
+    git(root, &["init", "-q"]);
+    let origin = "https://user:token@github.com/Example/Pay.git";
+    git(root, &["remote", "add", "origin", origin]);
+    git(root, &["add", "guide.md"]);
+    git(root, &["commit", "-qm", "a"]);
+
+    // None of these needs a daemon.
+    let (code, found) = run_cli(home, &["resource", "discover", &at("")]);
+    assert_eq!(code, 0, "{found}");
+    let expected = serde_json::json!({ "paths": ["guide.md", "rows.csv"], "truncated": false });
+    assert_eq!(found, expected);
+    let (_, found) = run_cli(home, &["resource", "discover", &at(""), "--limit", "1"]);
+    assert_eq!(found["truncated"], true);
+
+    let (code, outline) = run_cli(home, &["code", "outline", &at("pay.py")]);
+    assert_eq!(code, 0, "{outline}");
+    assert_eq!(outline["items"][1]["name"], "retry");
+    assert_eq!(outline["items"][1]["line"], 2);
+    let (_, symbols) = run_cli(home, &["code", "symbols", "RETRY", "--root", &at("")]);
+    assert_eq!(symbols["items"][0]["path"], "pay.py");
+    let (_, hits) = run_cli(home, &["code", "search", "backoff", "--root", &at("")]);
+    let hits = hits["items"].as_array().unwrap();
+    let hit = hits.iter().find(|hit| hit["path"] == "pay.py").unwrap();
+    assert_eq!((&hit["line"], &hit["symbol"]), (&3.into(), &"retry".into()));
+
+    let staged = at("staged");
+    let parse = |source: &str| run_cli(home, &["resource", "parse", source, "--out", &staged]);
+    let (code, parsed) = parse(&at("guide.md"));
+    assert_eq!(code, 0, "{parsed}");
+    let cited = parsed["source_ref"].as_str().unwrap();
+    let commit = cited.strip_prefix("github.com/example/pay@").unwrap();
+    assert_eq!(commit.strip_suffix(":guide.md").unwrap().len(), 40);
+    let (code, again) = parse(&at("rows.csv"));
+    assert_eq!(
+        (code, &again["code"]),
+        (1, &"resource_output_exists".into())
+    );
+
+    // A changed file is not what the commit has.
+    std::fs::write(root.join("guide.md"), "# Retries\n\nWait for ERR_LATER.\n").unwrap();
+    let daemon = RunningDaemon::start(DaemonConfig::for_home(home))
+        .await
+        .unwrap();
+    let import = ["resource", "import", &at("guide.md"), "--doc", "guide"];
+    let (code, imported) = run_cli(home, &import);
+    assert_eq!(code, 0, "{imported}");
+    assert_eq!(imported["parsing"]["source_kind"], "markdown");
+    let worktree = "github.com/example/pay@worktree:guide.md";
+    assert_eq!(imported["parsing"]["source_ref"], worktree);
+    let (_, found) = run_cli(home, &["search", "ERR_LATER"]);
+    assert!(found.to_string().contains(worktree), "{found}");
+
+    std::fs::write(root.join("broken.pdf"), "%PDF-1.7\n1 0 obj <<").unwrap();
+    let import = ["resource", "import", &at("broken.pdf"), "--doc", "broken"];
+    let (code, refused) = run_cli(home, &import);
+    assert_eq!(
+        (code, &refused["code"]),
+        (1, &"resource_document_invalid".into())
+    );
+    daemon.shutdown().await;
+}

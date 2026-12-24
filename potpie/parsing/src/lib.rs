@@ -1,8 +1,10 @@
+#[cfg(feature = "python")]
 pub mod bindings;
 mod code;
 pub mod documents;
 pub mod workspace;
 
+#[cfg(feature = "python")]
 pub use bindings::{
     register_parsing_submodule, GitParseError, GitRefNotFoundError, GitRepositoryNotFoundError,
 };
@@ -12,3 +14,4 @@ pub use code::{
     search_content, search_files, CodeFile, ContentIndex, ContentSearchResult, FffSearchError,
     FileEntry, FileIndex, FileSearchResult, GitError, IndexedFileContent, WorkspaceIndex,
 };
+pub use code::{find_symbols, outline, Symbol};

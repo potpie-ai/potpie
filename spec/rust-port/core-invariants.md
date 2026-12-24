@@ -387,3 +387,30 @@ The journal in `<home>/ledger-sync/<stream>/work.sqlite3` is stored data. Its pl
 - **LED-10 (Drain):** A daemon that stops gives up a request to the ledger at once, and finishes the merge that it is writing.
 
 `tla/LedgerFollow.tla` checks LED-2, LED-3 and LED-5 to LED-8 with a follower that stops at every step, a ledger that drops old deliveries and starts again, and plans that end without a write. It also checks that all work ends. Four weaker versions must fail: a cursor that is saved before its page, a gap that is skipped in silence, a new key for each attempt, and a receipt before the commit.
+
+## 28. Reading a Checkout (`parsing_rs`, `potpie-cli`)
+
+The CLI parses documents and reads code on the machine where it runs. The daemon and the engine never open a file that a request names, so a document travels as its chunks (DOC-1). The parser is a Rust library, and its Python module is optional.
+
+- **PAR-1 (By Content):** The bytes say what a document is, and the name decides only between plain text formats. If the two disagree, the document is refused.
+- **PAR-2 (Whole or Not at All):** A chunk directory appears under its name when it is complete. An existing one is never changed.
+- **PAR-3 (Missing Pages Are Said):** Pages of a PDF that need OCR are named. Without `--allow-degraded` such a document is refused.
+- **PAR-4 (Origin):** The parser hashes the bytes that it read. A citation names a commit only if the file in that commit has exactly those bytes. Otherwise it names the worktree. The URL of a remote loses its credentials.
+- **PAR-5 (Damaged Files):** A document that cannot be read gives an error with a code. A defect in a parser gives the same error and never ends the command without an answer.
+- **PAR-6 (Ignored Files):** Discovery and code search follow the ignore files of the checkout and no links. They read nothing under `.git`.
+- **PAR-7 (Fixed Limits):** These limits hold on every platform:
+
+| What | Limit |
+| --- | --- |
+| Source file, and all staged text of one document | 64 MiB |
+| One chunk | 8,000 characters, with 4,000 as the target |
+| Pages of a PDF, slides of a presentation | 2,000 |
+| Entries of a zipped document | 10,000 |
+| Unpacked size of a zipped document, and of one entry | 256 MiB, 64 MiB |
+| HTML | 8 MiB, 128 levels |
+| A file in code search or symbol search | 1 MiB |
+| Answers of `resource discover`, `code symbols` and `code search` | 2,000, 200 and 200 |
+
+`resource parse` is the preview of an import: it writes the chunk directory that `resource import` reads, so a person or an agent can check it and add summaries. An import of the document itself takes the same path without the stop.
+
+`potpie/parsing/tests/mutations.rs` damages every fixture and samples of source code and expects an answer within 20 s. `POTPIE_FUZZ_ROUNDS` and `POTPIE_FUZZ_SEED` make a longer run from the same test.

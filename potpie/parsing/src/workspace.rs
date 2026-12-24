@@ -34,6 +34,17 @@ pub fn workspace_files(root: &Path) -> Result<Vec<PathBuf>, WorkspaceWalkError> 
     Ok(paths)
 }
 
+/// Up to `limit` paths of documents that can be parsed, relative to `root`.
+pub fn discover_documents(root: &Path, limit: usize) -> Result<Vec<String>, WorkspaceWalkError> {
+    let paths = workspace_files(root)?.into_iter();
+    let paths = paths.filter(|path| crate::documents::is_document_path(path));
+    let relative = paths.filter_map(|path| {
+        let path = path.strip_prefix(root).ok()?;
+        Some(path.to_string_lossy().replace('\\', "/"))
+    });
+    Ok(relative.take(limit).collect())
+}
+
 #[cfg(all(test, unix))]
 #[test]
 fn workspace_files_reports_unreadable_subdirectories() {

@@ -53,9 +53,22 @@ What people, programs and stores can rely on. `README.md` lists the decisions be
 
 ### Local Explorer UI API (`/ui/api/*`)
 
-- Routes preserved verbatim from `potpie/daemon/http/ui/router.py`:
-  `GET /ui/api/pots`, `POST /ui/api/handoff`, `GET /ui/api/catalog`, `GET /ui/api/status`, `GET /ui/api/search`, `GET /ui/api/graph`, `GET /ui/api/neighborhood`, `GET /ui/api/read`, `POST /ui/api/telemetry/session`, and commit/preview routes under `/ui/api/commits/*`.
+- The routes are frozen, with the names and parameters of `potpie/daemon/http/ui/{router,commits}.py`:
+  `GET /ui/api/pots`, `POST /ui/api/handoff`, `GET /ui/api/catalog`, `GET /ui/api/status`, `GET /ui/api/search`, `GET /ui/api/graph`, `GET /ui/api/neighborhood`, `GET /ui/api/read`, `GET /ui/api/commits`, `GET /ui/api/commit`, `GET /ui/api/journal`, `GET /ui/api/mutation-history`, `POST /ui/api/rollback/preview` and `POST /ui/api/telemetry/session`.
+- The UI can preview a rollback and cannot apply one. The preview names the command that does.
 - Protected at the router level by `require_ui_credential` + `require_same_origin`. Serves prebuilt Vite static assets from `potpie/daemon/http/ui/frontend/dist/`.
+
+### What Each Host Serves
+
+| Operations | Embedded engine | Local daemon | Managed host |
+| --- | --- | --- | --- |
+| The 46 engine operations that read or write a pot | Yes | Yes | Yes |
+| `submit_event`, `submit_artifact`, `processing_status` | Refused as `unavailable` | Refused as `unavailable` | If it processes events |
+| The 13 `host.*` operations | None, because the caller is the host | Refused as `operation_unknown` | Yes |
+| `daemon.handshake`, `daemon.status`, `daemon.shutdown` | None | Yes | Only `daemon.handshake` |
+| `ext.*` | None | Refused as `operation_unknown` | Its own |
+
+A refusal never looks like an outage: it has a code, and the same request gets it again. The CLI keeps the pots of this machine in the home, so it needs no `host.*` from the local daemon.
 
 ## 3. Home Directory & On-Disk Compatibility (`$CONTEXT_ENGINE_HOME` / `~/.potpie`)
 

@@ -15,18 +15,20 @@ http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+parsing_rs = { path = "../../potpie/parsing", default-features = false, features = ["documents"] }
 potpie-core = { path = "../potpie-core" }
 potpie-protocol = { path = "../potpie-protocol" }
 potpie-runtime = { path = "../potpie-runtime" }
 potpie-store-api = { path = "../potpie-store-api" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 potpie-daemon = { path = "../potpie-daemon" }
-tempfile.workspace = true
 
 [lints]
 workspace = true

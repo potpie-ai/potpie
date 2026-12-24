@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod client;
+mod documents;
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -22,6 +23,7 @@ use potpie_protocol::{JsonMap, Operation, OperationResult, Payload, Timestamp};
 use potpie_runtime::config::{default_home, ConfigStore, LocalPotCatalog, LocalStateError};
 
 use crate::client::{spawn_daemon_process, wrong_answer, ClientError, DaemonClient};
+use crate::documents::{limit, CodeCmd};
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_VALIDATION: i32 = 1;
@@ -134,6 +136,11 @@ enum Commands {
         #[command(subcommand)]
         action: ResourceCmd,
     },
+    /// Find code symbols, paths, and text in a local workspace.
+    Code {
+        #[command(subcommand)]
+        action: CodeCmd,
+    },
     /// Print or open an authenticated one-time URL for the local graph explorer UI.
     Ui {
         #[arg(long)]
@@ -217,9 +224,26 @@ enum InboxCmd {
 
 #[derive(Debug, Subcommand)]
 enum ResourceCmd {
-    /// Import a chunk directory as one document.
+    /// List candidate documents in a local workspace.
+    Discover {
+        #[arg(default_value = ".")]
+        root: PathBuf,
+        #[arg(long, default_value_t = 200, value_parser = limit(2_000))]
+        limit: u64,
+    },
+    /// Prepare a chunk directory for review, summaries, and later import.
+    Parse {
+        source: PathBuf,
+        /// A new directory for the chunks.
+        #[arg(long)]
+        out: PathBuf,
+        /// Parse only the readable pages if others need OCR.
+        #[arg(long)]
+        allow_degraded: bool,
+    },
+    /// Import a document or chunk directory as one resource.
     Import {
-        /// The directory with `meta.json` and `<section>/<seq>.txt`.
+        /// A document, or a directory with `meta.json` and `<section>/<seq>.txt`.
         source: PathBuf,
         /// The document slug, such as q3-review.
         #[arg(long)]
@@ -683,6 +707,7 @@ async fn run(cli: Cli, home: &Path) -> Result<serde_json::Value, ClientError> {
         Commands::Daemon { action } => run_daemon(home, action).await,
         Commands::Graph { action } => run_graph(home, pot_ref, *action).await.map(document),
         Commands::Resource { action } => run_resource(home, pot_ref, action).await,
+        Commands::Code { action } => documents::run_code(action),
         Commands::Ui { no_open: _ } => {
             let client = DaemonClient::connect(home, true).await?;
             let status = client.daemon_status().await?;
@@ -1401,22 +1426,53 @@ async fn run_resource(
     action: ResourceCmd,
 ) -> Result<serde_json::Value, ClientError> {
     let (operation, payload) = match action {
+        ResourceCmd::Discover { root, limit } => {
+            return documents::discover(&root, limit as usize);
+        }
+        ResourceCmd::Parse {
+            source,
+            out,
+            allow_degraded,
+        } => {
+            let mut report = documents::parse(&source, &out, allow_degraded, true).await?;
+            report["output"] = serde_json::json!(out);
+            return Ok(report);
+        }
         ResourceCmd::Import {
             source,
             doc,
             source_ref,
             source_kind,
             allow_degraded,
-        } => (
-            Operation::ResourceImport,
-            serde_json::json!({
+        } => {
+            let staging = tempfile::tempdir();
+            let staging =
+                staging.map_err(|e| ClientError::validation("io_error", e.to_string()))?;
+            let (folder, report) = match source.is_file() {
+                true => {
+                    let folder = staging.path().join("document");
+                    let report =
+                        documents::parse(&source, &folder, allow_degraded, source_ref.is_none());
+                    let report = report.await?;
+                    (folder, Some(report))
+                }
+                false => (source, None),
+            };
+            let payload = serde_json::json!({
                 "doc": doc,
-                "files": read_import_files(&source)?,
+                "files": read_import_files(&folder)?,
                 "source_ref": source_ref,
                 "source_kind": source_kind,
                 "allow_degraded": allow_degraded,
-            }),
-        ),
+            });
+            let client = DaemonClient::connect(home, true).await?;
+            let operation = Operation::ResourceImport;
+            let mut imported = client.call(operation, pot_ref, payload).await?;
+            if let Some(report) = report {
+                imported["parsing"] = report;
+            }
+            return Ok(imported);
+        }
         ResourceCmd::Get {
             resource_ids,
             with_neighbors,

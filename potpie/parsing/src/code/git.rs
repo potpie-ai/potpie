@@ -39,21 +39,14 @@ pub enum GitError {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[pyo3::pyclass]
+#[cfg_attr(feature = "python", pyo3::pyclass(get_all))]
 pub struct FileEntry {
-    #[pyo3(get)]
     pub path: String,
-    #[pyo3(get)]
     pub name: String,
-    #[pyo3(get)]
     pub dir: String,
-    #[pyo3(get)]
     pub ext: String,
-    #[pyo3(get)]
     pub depth: u16,
-    #[pyo3(get)]
     pub kind: String,
-    #[pyo3(get)]
     pub sha: String,
 }
 
