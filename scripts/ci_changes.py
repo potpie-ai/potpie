@@ -33,6 +33,9 @@ RULES = (
     (DEPS, ("pyproject.toml", "uv.lock")),
 )
 
+#: Paths outside EVERYTHING that the Rust workspace's models or tests read.
+RUST_INPUTS = ("spec/*", "tests/contracts/*")
+
 ALL_TARGETS = (
     "linux-x86_64",
     "linux-aarch64",
@@ -86,6 +89,8 @@ def outputs(paths: list[str], *, full: bool) -> dict[str, str]:
         "python": scope >= ROOT,
         "engine": scope >= ENGINE,
         "parsing": scope == EVERYTHING,
+        "rust": scope == EVERYTHING
+        or any(fnmatchcase(path, item) for path in paths for item in RUST_INPUTS),
     }
     return {
         **{name: str(value).lower() for name, value in flags.items()},

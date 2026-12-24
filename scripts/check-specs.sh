@@ -26,7 +26,7 @@ run_tlc() {
   local module="$1" cfg="$2"
   "$JAVA_BIN" -XX:+UseParallelGC -jar "$JAR" \
     -deadlock \
-    -workers 1 \
+    -workers auto \
     -cleanup \
     -metadir "$ROOT/spec/graph-write/.tools/tlc-rust-port" \
     -config "$TLA_DIR/$cfg" \

@@ -23,6 +23,7 @@ def _run(*paths: str, full: bool = False) -> dict:
         "python": result["python"] == "true",
         "engine": result["engine"] == "true",
         "parsing": result["parsing"] == "true",
+        "rust": result["rust"] == "true",
         "targets": set(json.loads(result["targets"])),
         "smoke": {
             (leg["target"], leg["python"], leg["profile"])
@@ -35,6 +36,7 @@ NONE = {
     "python": False,
     "engine": False,
     "parsing": False,
+    "rust": False,
     "targets": set(),
     "smoke": set(),
 }
@@ -42,6 +44,7 @@ ROOT = {
     "python": True,
     "engine": False,
     "parsing": False,
+    "rust": False,
     "targets": {"linux-x86_64", "windows-amd64"},
     "smoke": {("linux-x86_64", "3.13", "base")},
 }
@@ -49,6 +52,7 @@ ENGINE = {
     "python": True,
     "engine": True,
     "parsing": False,
+    "rust": False,
     "targets": {"linux-x86_64", "linux-aarch64", "windows-amd64", "windows-arm64"},
     "smoke": ROOT["smoke"] | {("linux-x86_64", "3.13", "engine")},
 }
@@ -58,10 +62,11 @@ DEPS = {
     "python": True,
     "engine": True,
     "parsing": False,
+    "rust": False,
     "targets": ALL_TARGETS,
     "smoke": PULL_REQUEST_SMOKE,
 }
-EVERYTHING = {**DEPS, "parsing": True}
+EVERYTHING = {**DEPS, "parsing": True, "rust": True}
 FULL = {
     **EVERYTHING,
     "smoke": PULL_REQUEST_SMOKE
@@ -74,7 +79,11 @@ FULL = {
     [
         (["docs/context-graph/index.md", "README.md", "assets/logo.svg"], NONE),
         (["tests/docs/docs-check.mjs", ".github/workflows/docs-check.yml"], NONE),
-        (["spec/changes/x.md", ".github/CONTRIBUTING.md"], NONE),
+        ([".github/CONTRIBUTING.md"], NONE),
+        (["spec/rust-port/tla/x.tla"], {**NONE, "rust": True}),
+        (["tests/contracts/x.json"], {**ROOT, "rust": True}),
+        (["crates/potpie-core/src/lib.rs"], EVERYTHING),
+        (["Cargo.lock"], EVERYTHING),
         ([".github/workflows/release_potpie_pypi.yml"], NONE),
         (["potpie/cli/main.py", "docs/reference/cli.md"], ROOT),
         (["tests/cli/test_x.py", "services/event-ledger/app.py"], ROOT),

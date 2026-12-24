@@ -27,6 +27,7 @@ jobs:
       python: ${{ steps.select.outputs.python }}
       engine: ${{ steps.select.outputs.engine }}
       parsing: ${{ steps.select.outputs.parsing }}
+      rust: ${{ steps.select.outputs.rust }}
       targets: ${{ steps.select.outputs.targets }}
       smoke: ${{ steps.select.outputs.smoke }}
     steps:
@@ -631,11 +632,109 @@ jobs:
           --work "$RUNNER_TEMP/upgrades" --backend '${{ matrix.backend }}'
           --old-daemon-running
 
+  rust:
+    name: Rust workspace (${{ matrix.runner }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Lint every target
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test the workspace
+        run: cargo test --workspace --exclude potpie-py --locked
+      - name: Build and lint with ONNX Runtime embeddings
+        run: >-
+          cargo clippy -p potpie-embed-onnx -p potpie-daemon --all-targets --locked
+          --features potpie-embed-onnx/onnx-runtime -- -D warnings
+
+  rust-wheel:
+    name: Draft PyO3 wheel
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build, install and test the wheel
+        run: |
+          python -m venv "$RUNNER_TEMP/wheel"
+          "$RUNNER_TEMP/wheel/bin/pip" install maturin==1.16.0 pytest
+          "$RUNNER_TEMP/wheel/bin/maturin" build --locked \
+            --manifest-path crates/potpie-py/Cargo.toml --out "$RUNNER_TEMP/dist"
+          "$RUNNER_TEMP/wheel/bin/pip" install "$RUNNER_TEMP"/dist/*.whl
+          "$RUNNER_TEMP/wheel/bin/python" -m pytest -c /dev/null --rootdir crates/potpie-py crates/potpie-py/tests
+
+  specs:
+    name: TLA+ models
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4.8.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Check every model and its negative controls
+        run: ./scripts/check-specs.sh
+
+  kani:
+    name: Kani proofs
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      KANI_VERSION: "0.69.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          toolchain: "1.100.1"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: kani-${{ runner.os }}-${{ env.KANI_VERSION }}
+      - name: Install Kani
+        run: |
+          command -v cargo-kani || cargo install --locked kani-verifier --version "$KANI_VERSION"
+          cargo kani setup
+      - name: Prove the core rules
+        run: cargo kani -p potpie-core --output-format terse
+
   ci-ok:
     if: always()
     needs: [changes, pre-commit, build-distributions, build-parsing, artifact-smoke,
       test-root, engine, test-parsing, test-windows,
-      test-native-arm-linux, test-native-arm-windows, upgrades]
+      test-native-arm-linux, test-native-arm-windows, upgrades,
+      rust, rust-wheel, specs, kani]
     runs-on: ubuntu-latest
     steps:
       - name: Fail when a needed job failed or was cancelled
