@@ -326,9 +326,7 @@ pub fn decode_request(body: &[u8], served: &Served) -> Result<Request, BoundaryE
         }
         let destructive_intent = decode_intent(intent.unwrap_or("null"))?;
         let call = match operation {
-            Some(operation) => Call::Catalog(
-                Payload::decode(operation, payload).map_err(|error| refuse(&name, error))?,
-            ),
+            Some(operation) => Call::Catalog(decode_payload(operation, payload)?),
             None => Call::Extension {
                 payload: parse(payload)
                     .filter(|_| !has_wide_integer(payload.as_bytes()))
@@ -351,6 +349,12 @@ pub fn decode_request(body: &[u8], served: &Served) -> Result<Request, BoundaryE
         request_id,
         body,
     })
+}
+
+/// Decodes the payload of `operation` on its own (PRO-5 to PRO-7), for a caller
+/// that has no envelope.
+pub fn decode_payload(operation: Operation, raw: &str) -> Result<Payload, BoundaryError> {
+    Payload::decode(operation, raw).map_err(|error| refuse(operation.as_str(), error))
 }
 
 fn refuse(operation: &str, error: PayloadError) -> BoundaryError {

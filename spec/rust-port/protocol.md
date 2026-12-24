@@ -53,7 +53,7 @@ A request that uses any of these is refused. It is never read as another value.
 
 The runtime, the daemon, the CLI and the draft wheel use the crate's envelope, selectors, confirmations, statuses, tickets and refusals. Two parts of the contract are still open:
 
-- **Payloads and results.** `EngineRuntime` still reads and writes its own shapes, so the endpoint registers its 41 operations as untyped ones. It publishes its own catalog fingerprint. A released client therefore gets a control ticket and can only read the daemon's status and stop it.
+- **Payloads and results.** The seven `inbox_*` operations use their typed payload and result. For the other 34, `EngineRuntime` still reads and writes its own shapes, so the endpoint registers them as untyped ones. `TYPED` in `crates/potpie-runtime/src/protocol.rs` is the list. The endpoint publishes its own catalog fingerprint until every operation is on it. A released client therefore gets a control ticket and can only read the daemon's status and stop it.
 - **`repository` selectors.** The daemon refuses one with `context_selection_unavailable`. It must not use the active pot instead, which may belong to another repository.
 
 `potpie-protocol::CATALOG_FINGERPRINT` replaces the draft fingerprint when every operation uses its typed payload and result.

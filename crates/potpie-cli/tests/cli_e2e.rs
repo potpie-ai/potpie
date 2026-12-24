@@ -186,16 +186,20 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(code, 1, "{rev_denied}");
     assert_eq!(rev_denied["code"], "rollback_disabled");
 
-    // 11b. `inbox` and `resource` CLI commands over live UDS daemon (LMDB + SQLite FTS5 + SQ8)
-    let (code, inb) = run_cli(home, &["inbox", "add", "Check payment retries"]);
-    assert_eq!(code, 0, "{inb}");
-    let item_id = inb["item_id"].as_str().unwrap().to_string();
-    let (code, clm) = run_cli(home, &["inbox", "claim", &item_id, "--actor", "cli-test"]);
-    assert_eq!(code, 0, "{clm}");
-    assert_eq!(clm["status"], "claimed");
-    let (code, app) = run_cli(home, &["inbox", "mark-applied", &item_id]);
-    assert_eq!(code, 0, "{app}");
-    assert_eq!(app["status"], "applied");
+    // 11b. `graph inbox` and `resource` over the live daemon (LMDB + SQLite FTS5 + SQ8)
+    let inbox = |args: &[&str]| run_cli(home, &[&["graph", "inbox"], args].concat());
+    let (code, added) = inbox(&["add", "--summary", "Check payment retries"]);
+    assert_eq!(code, 0, "{added}");
+    let item_id = added["item"]["item_id"].as_str().unwrap();
+    let (code, claimed) = inbox(&["claim", item_id, "--by", "agent-1"]);
+    assert_eq!(code, 0, "{claimed}");
+    assert_eq!(claimed["item"]["status"], "claimed");
+    let (code, refused) = inbox(&["close", item_id, "--by", "agent-2", "--reason", "old"]);
+    assert_eq!(code, 1, "{refused}");
+    assert_eq!(refused["item"]["status"], "claimed");
+    let (code, applied) = inbox(&["mark-applied", item_id, "--by", "agent-1", "--plan", "p-1"]);
+    assert_eq!(code, 0, "{applied}");
+    assert_eq!(applied["item"]["status"], "applied");
 
     let (code, rimp) = run_cli(
         home,

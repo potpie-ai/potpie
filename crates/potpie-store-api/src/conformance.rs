@@ -489,103 +489,154 @@ pub fn verify_vector_index_contract<V: VectorIndex>(index: &V) {
         .unwrap();
 }
 
-/// Verify `InboxStore` lease semantics, status transitions, and terminal immutability.
+/// Verify that `InboxStore` stores items whole, filters and orders them, and
+/// changes each one by the rules INB-1 to INB-4.
 pub fn verify_inbox_store_contract<I: crate::InboxStore>(store: &I) {
-    use crate::{InboxStatus, NewInboxItem};
+    use crate::{InboxChange, InboxFilter, InboxItem, InboxRefusal, InboxStatus, InboxStep};
 
     let pot = PotId::from("pot-inbox");
-    let t0 = UtcMicros::from_secs(1_700_000_000);
-    let item = store
-        .add_inbox_item(
-            &pot,
-            NewInboxItem {
-                item_id: Some("inb-1".to_string()),
-                summary: "PR #848 updated billing retry budget".to_string(),
-                details: Some("Verify DEPENDS_ON and timeout policy".to_string()),
-                evidence: vec!["github:pr:848".to_string()],
-                source_refs: vec!["https://github.com/org/repo/pull/848".to_string()],
-                suspected_subgraphs: vec!["architecture".to_string()],
-                created_by: "webhook".to_string(),
-                created_at: t0,
-            },
-        )
-        .unwrap();
-    assert_eq!(item.status, InboxStatus::Pending);
+    let at = |secs| UtcMicros::from_secs(1_700_000_000 + secs);
+    let item = |id: &str, created: i64| InboxItem {
+        item_id: id.to_owned(),
+        pot_id: pot.clone(),
+        status: InboxStatus::Pending,
+        summary: format!("summary of {id}"),
+        details: Some("Verify the timeout policy".to_owned()),
+        evidence: vec!["github:pr:848".to_owned()],
+        source_refs: vec![format!("ref:{id}")],
+        suspected_subgraphs: vec!["architecture".to_owned()],
+        created_by: [("actor".to_owned(), serde_json::json!({"tags": ["x", 1.5]}))]
+            .into_iter()
+            .collect(),
+        created_at: at(created),
+        claimed_by: None,
+        claimed_at: None,
+        claim_expires_at: None,
+        closed_by: None,
+        closed_at: None,
+        linked_plan_id: None,
+        linked_mutation_id: None,
+        rejection_reason: None,
+    };
+    let change = |id: &str, actor: &str, now: i64, step: InboxStep| {
+        let change = InboxChange {
+            actor: actor.to_owned(),
+            now: at(now),
+            step,
+        };
+        store.change_inbox_item(&pot, id, &change).unwrap()
+    };
+    let claim = |id: &str, actor: &str, now: i64| {
+        let lease_end = at(now + 60);
+        change(id, actor, now, InboxStep::Claim { lease_end }).unwrap()
+    };
+    let reject = || InboxStep::Reject {
+        reason: "duplicate".to_owned(),
+    };
 
-    // Claim by worker-a with 60s lease.
-    let claimed = store
-        .claim_inbox_item(&pot, "inb-1", "worker-a", t0, 60)
-        .unwrap();
-    assert_eq!(claimed.status, InboxStatus::Claimed);
-    assert_eq!(claimed.claimed_by.as_deref(), Some("worker-a"));
-
-    // worker-b cannot steal an active lease before expiry.
-    let t_mid = UtcMicros::from_secs(1_700_000_030);
-    assert!(store
-        .claim_inbox_item(&pot, "inb-1", "worker-b", t_mid, 60)
-        .is_err());
-
-    // After lease expires, worker-b takes over cleanly.
-    let t_exp = UtcMicros::from_secs(1_700_000_120);
-    let stolen = store
-        .claim_inbox_item(&pot, "inb-1", "worker-b", t_exp, 60)
-        .unwrap();
-    assert_eq!(stolen.claimed_by.as_deref(), Some("worker-b"));
-
-    // Mark applied links plan + mutation and becomes terminal.
-    let applied = store
-        .mark_inbox_applied(
-            &pot,
-            "inb-1",
-            "worker-b",
-            t_exp,
-            Some("plan-99".to_string()),
-            Some("mut-99".to_string()),
-        )
-        .unwrap();
-    assert_eq!(applied.status, InboxStatus::Applied);
-    assert_eq!(applied.linked_plan_id.as_deref(), Some("plan-99"));
-
-    // Terminal item cannot be re-claimed or rejected.
-    assert!(store
-        .claim_inbox_item(&pot, "inb-1", "worker-c", t_exp, 60)
-        .is_err());
-    assert!(store
-        .mark_inbox_rejected(&pot, "inb-1", "worker-c", t_exp, "late".to_string())
-        .is_err());
-
-    // Filter by status.
-    let item2 = store
-        .add_inbox_item(
-            &pot,
-            NewInboxItem {
-                item_id: Some("inb-2".to_string()),
-                summary: "Check stale cache".to_string(),
-                details: None,
-                evidence: vec![],
-                source_refs: vec![],
-                suspected_subgraphs: vec![],
-                created_by: "cli".to_string(),
-                created_at: t_exp,
-            },
-        )
-        .unwrap();
-    assert_eq!(item2.status, InboxStatus::Pending);
+    let first = item("inb-1", 0);
+    store.add_inbox_item(&first).unwrap();
+    assert_eq!(
+        store.get_inbox_item(&pot, "inb-1").unwrap(),
+        Some(first.clone())
+    );
+    assert!(store.add_inbox_item(&first).is_err(), "an ID is used once");
     assert_eq!(
         store
-            .list_inbox_items(&pot, Some(InboxStatus::Pending), 10)
-            .unwrap()
-            .len(),
-        1
+            .get_inbox_item(&PotId::from("pot-other"), "inb-1")
+            .unwrap(),
+        None
     );
-    assert_eq!(store.list_inbox_items(&pot, None, 10).unwrap().len(), 2);
+    for missing in ["", "inb-9", &"long".repeat(500)] {
+        assert_eq!(store.get_inbox_item(&pot, missing).unwrap(), None);
+        assert_eq!(change(missing, "a", 0, reject()), None);
+    }
 
-    // Reject + close flows on separate items.
-    let rej = store
-        .mark_inbox_rejected(&pot, "inb-2", "reviewer", t_exp, "duplicate".to_string())
-        .unwrap();
-    assert_eq!(rej.status, InboxStatus::Rejected);
-    assert_eq!(rej.rejection_reason.as_deref(), Some("duplicate"));
+    // The lease keeps others out until the moment it ends.
+    assert_eq!(claim("inb-1", "a", 0).1, None);
+    assert_eq!(claim("inb-1", "a", 30).1, None, "the holder may renew");
+    let (held, refusal) = claim("inb-1", "b", 89);
+    assert_eq!(refusal, Some(InboxRefusal::Held));
+    assert_eq!(held.claimed_by.as_deref(), Some("a"));
+    let (_, refusal) = change("inb-1", "b", 89, reject()).unwrap();
+    assert_eq!(refusal, Some(InboxRefusal::Held));
+    assert_eq!(store.get_inbox_item(&pot, "inb-1").unwrap(), Some(held));
+    assert_eq!(claim("inb-1", "b", 90).1, None);
+
+    let apply = InboxStep::Apply {
+        plan_id: Some("plan-99".to_owned()),
+        mutation_id: Some("mut-99".to_owned()),
+    };
+    let (applied, refusal) = change("inb-1", "b", 100, apply).unwrap();
+    assert_eq!(refusal, None);
+    assert_eq!(applied.status, InboxStatus::Applied);
+    assert_eq!(applied.closed_by.as_deref(), Some("b"));
+    assert_eq!(applied.linked_plan_id.as_deref(), Some("plan-99"));
+    assert_eq!(applied.linked_mutation_id.as_deref(), Some("mut-99"));
+    assert_eq!(claim("inb-1", "b", 500).1, Some(InboxRefusal::Final));
+    assert_eq!(store.get_inbox_item(&pot, "inb-1").unwrap(), Some(applied));
+
+    // Newest change first: `inb-1` closed at 100, after `inb-3` was created.
+    for (id, created) in [("inb-2", 10), ("inb-3", 50)] {
+        store.add_inbox_item(&item(id, created)).unwrap();
+    }
+    let ids = |filter: &InboxFilter, limit| -> Vec<String> {
+        let found = store.list_inbox_items(&pot, filter, limit).unwrap();
+        found.into_iter().map(|item| item.item_id).collect()
+    };
+    let every = InboxFilter::default();
+    assert_eq!(ids(&every, 10), ["inb-1", "inb-3", "inb-2"]);
+    assert_eq!(ids(&every, 2), ["inb-1", "inb-3"]);
+    let filtered = |edit: &dyn Fn(&mut InboxFilter)| {
+        let mut filter = InboxFilter::default();
+        edit(&mut filter);
+        ids(&filter, 10)
+    };
+    assert_eq!(
+        filtered(&|f| f.statuses = vec![InboxStatus::Pending]),
+        ["inb-3", "inb-2"]
+    );
+    assert_eq!(
+        filtered(&|f| f.claimed_by = Some("b".to_owned())),
+        ["inb-1"]
+    );
+    assert_eq!(
+        filtered(&|f| f.source_ref = Some("ref:inb-2".to_owned())),
+        ["inb-2"]
+    );
+    assert_eq!(
+        filtered(&|f| f.source_ref = Some("github:pr:848".to_owned())).len(),
+        3
+    );
+    assert!(filtered(&|f| f.suspected_subgraph = Some("other".to_owned())).is_empty());
+    // `inb-1` was created before the window and closed after it, but it was
+    // claimed at 90.
+    assert_eq!(
+        filtered(&|f| (f.since, f.until) = (Some(at(50)), Some(at(90)))),
+        ["inb-1", "inb-3"]
+    );
+
+    // INB-4: of competing workers, one takes the item.
+    let (claim, start) = (&claim, std::sync::Barrier::new(4));
+    let winners: Vec<&str> = std::thread::scope(|scope| {
+        let workers: Vec<_> = ["w1", "w2", "w3", "w4"]
+            .into_iter()
+            .map(|worker| {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    claim("inb-2", worker, 200).1.is_none().then_some(worker)
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .filter_map(|worker| worker.join().unwrap())
+            .collect()
+    });
+    let stored = store.get_inbox_item(&pot, "inb-2").unwrap().unwrap();
+    assert_eq!(winners.len(), 1);
+    assert_eq!(stored.claimed_by.as_deref(), Some(winners[0]));
 }
 
 /// Verify `ResourceStore` + `ResourceIndex` hybrid BM25 + semantic retrieval,

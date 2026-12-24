@@ -200,6 +200,14 @@ pub trait PlanStore: Send + Sync {
     ) -> Result<ReserveOutcome, StoreError>;
 }
 
+pub trait InboxStore: Send + Sync {
+    fn add_inbox_item(&self, item: &InboxItem) -> Result<(), StoreError>;
+    fn get_inbox_item(&self, pot_id: &PotId, item_id: &str) -> Result<Option<InboxItem>, StoreError>;
+    fn list_inbox_items(&self, pot_id: &PotId, filter: &InboxFilter, limit: usize) -> Result<Vec<InboxItem>, StoreError>;
+    /// Claims or closes an item by INB-1 to INB-4, in one transaction.
+    fn change_inbox_item(&self, pot_id: &PotId, item_id: &str, change: &InboxChange) -> Result<Option<(InboxItem, Option<InboxRefusal>)>, StoreError>;
+}
+
 pub trait VectorIndex: Send + Sync {
     fn upsert(&self, pot_id: &PotId, id: u32, vector: &[f32]) -> Result<(), StoreError>;
     fn remove(&self, pot_id: &PotId, id: u32) -> Result<(), StoreError>;

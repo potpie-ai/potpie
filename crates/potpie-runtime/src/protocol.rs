@@ -1,8 +1,8 @@
 //! What the runtime serves of the wire protocol, and what each operation locks.
 //!
-//! `potpie-protocol` owns the contract. The runtime still reads and writes its
-//! own payload shapes, so it registers its operations as untyped ones. Each
-//! operation moves to its typed payload on its own.
+//! `potpie-protocol` owns the contract. An operation in [`TYPED`] follows it.
+//! The runtime still reads and writes its own shapes for the others, so it
+//! registers them as untyped ones until each group moves.
 
 use std::borrow::Cow;
 
@@ -21,7 +21,17 @@ const NOT_IMPLEMENTED: OperationSet = OperationSet::EMPTY
     .with(Operation::SubmitArtifact)
     .with(Operation::ProcessingStatus);
 
-/// The engine operations that `EngineRuntime::dispatch` answers.
+/// The operations that use their typed payload and result.
+pub const TYPED: OperationSet = OperationSet::EMPTY
+    .with(Operation::InboxAdd)
+    .with(Operation::InboxClaim)
+    .with(Operation::InboxClose)
+    .with(Operation::InboxList)
+    .with(Operation::InboxMarkApplied)
+    .with(Operation::InboxMarkRejected)
+    .with(Operation::InboxShow);
+
+/// The engine operations that `EngineRuntime::call` answers.
 pub fn implemented() -> impl Iterator<Item = Operation> {
     OperationSet::ENGINE
         .iter()
@@ -30,8 +40,9 @@ pub fn implemented() -> impl Iterator<Item = Operation> {
 
 pub fn served() -> Served {
     Served {
-        operations: OperationSet::EMPTY,
+        operations: TYPED,
         extensions: implemented()
+            .filter(|operation| !TYPED.contains(*operation))
             .map(|operation| Cow::Borrowed(operation.as_str()))
             .collect(),
     }
@@ -47,7 +58,8 @@ pub fn draft_catalog_fingerprint() -> String {
     hasher.update(format!("draft-v{PROTOCOL_VERSION}:"));
     for operation in implemented() {
         hasher.update(operation.as_str());
-        hasher.update(b",");
+        // A build that types more operations has another catalog.
+        hasher.update(if TYPED.contains(operation) { ":" } else { "," });
     }
     hasher
         .finalize()

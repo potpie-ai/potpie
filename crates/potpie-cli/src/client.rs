@@ -10,8 +10,8 @@ use hyper::Request;
 use hyper_util::rt::TokioIo;
 use potpie_protocol::{
     decode_response, BoundaryError, Call, DaemonStatusResult, DestructiveIntent, ErrorCategory,
-    HandshakePayload, JsonMap, Operation, OperationRequest, Request as WireRequest, RequestBody,
-    ResponseValue, Selector, ShutdownResult,
+    HandshakePayload, JsonMap, Operation, OperationRequest, OperationResult, Payload,
+    Request as WireRequest, RequestBody, ResponseValue, Selector, ShutdownResult,
 };
 use potpie_runtime::config::{read_daemon_connection, DaemonDiscovery, LocalStateError};
 use potpie_runtime::protocol::draft_catalog_fingerprint;
@@ -168,6 +168,22 @@ impl DaemonClient {
         }
     }
 
+    /// Runs an operation that uses its typed payload and result.
+    pub async fn run(
+        &self,
+        pot: Option<&str>,
+        payload: Payload,
+    ) -> Result<OperationResult, ClientError> {
+        let operation = payload.operation();
+        match self
+            .send(operation, pot, Call::Catalog(payload), false)
+            .await?
+        {
+            ResponseValue::Operation(result) => Ok(result),
+            _ => Err(wrong_answer()),
+        }
+    }
+
     /// Runs an operation. The daemon refuses a destructive one, which needs
     /// [`Self::call_confirmed`].
     pub async fn call(
@@ -176,7 +192,7 @@ impl DaemonClient {
         pot: Option<&str>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, ClientError> {
-        self.send(operation, pot, payload, false).await
+        self.send_untyped(operation, pot, payload, false).await
     }
 
     /// Runs a destructive operation that the user has confirmed.
@@ -186,22 +202,39 @@ impl DaemonClient {
         pot: Option<&str>,
         payload: serde_json::Value,
     ) -> Result<serde_json::Value, ClientError> {
-        self.send(operation, pot, payload, true).await
+        self.send_untyped(operation, pot, payload, true).await
     }
 
-    async fn send(
+    async fn send_untyped(
         &self,
         operation: Operation,
         pot: Option<&str>,
         payload: serde_json::Value,
         confirmed: bool,
     ) -> Result<serde_json::Value, ClientError> {
+        let payload: JsonMap = serde_json::from_value(payload)
+            .map_err(|e| ClientError::validation("invalid_json", e.to_string()))?;
+        let call = Call::Extension {
+            name: operation.as_str().to_owned(),
+            payload,
+        };
+        match self.send(operation, pot, call, confirmed).await? {
+            ResponseValue::Extension(value) => Ok(value),
+            _ => Err(wrong_answer()),
+        }
+    }
+
+    async fn send(
+        &self,
+        operation: Operation,
+        pot: Option<&str>,
+        call: Call,
+        confirmed: bool,
+    ) -> Result<ResponseValue, ClientError> {
         let selector = match pot.map(str::trim).filter(|name| !name.is_empty()) {
             Some(name) => Selector::Explicit(name.to_owned()),
             None => Selector::Active,
         };
-        let payload: JsonMap = serde_json::from_value(payload)
-            .map_err(|e| ClientError::validation("invalid_json", e.to_string()))?;
         let request_id = new_request_id();
         let body = RequestBody::Operation(OperationRequest {
             destructive_intent: confirmed.then(|| DestructiveIntent {
@@ -211,17 +244,11 @@ impl DaemonClient {
                 request_id: request_id.clone(),
             }),
             selector,
-            call: Call::Extension {
-                name: operation.as_str().to_owned(),
-                payload,
-            },
+            call,
             compatibility_ticket: Some(self.ticket.clone()),
         });
         let request = WireRequest::new(request_id, body);
-        match send_request(&self.discovery, &self.token, &request).await? {
-            ResponseValue::Extension(value) => Ok(value),
-            _ => Err(wrong_answer()),
-        }
+        send_request(&self.discovery, &self.token, &request).await
     }
 
     /// Mint a single-use UI handoff code via `POST /ui/api/handoff`.

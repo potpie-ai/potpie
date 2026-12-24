@@ -34,10 +34,11 @@ use potpie_core::snapshot::{
 use potpie_store_api::{
     AppliedMutation, ClaimQuery, ClaimQueryFilter, CommitDetail, CommitSummary, EntityKey,
     Fingerprint, GraphAnalytics, GraphCounts, GraphEntity, GraphFreshness, GraphInspection,
-    GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot, InboxItem, InboxStatus, InboxStore,
-    LocalStoreOptions, MutationExecutionLookup, MutationId, MutationReceipt, MutationResult,
-    NewInboxItem, PlanId, PlanRecord, PlanStore, PotId, PreparedMutation, ProvenanceContext,
-    ReserveOutcome, Revision, StoreError, StoredRollbackPreview, WriteDisposition,
+    GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot, InboxChange, InboxFilter,
+    InboxItem, InboxRefusal, InboxStore, LocalStoreOptions, MutationExecutionLookup, MutationId,
+    MutationReceipt, MutationResult, PlanId, PlanRecord, PlanStore, PotId, PreparedMutation,
+    ProvenanceContext, ReserveOutcome, Revision, StoreError, StoredRollbackPreview,
+    WriteDisposition,
 };
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -1957,57 +1958,47 @@ impl PlanStore for LmdbStore {
 // InboxStore (co-located per-pot LMDB named database `inbox`)
 // ---------------------------------------------------------------------------
 
+/// LMDB refuses a longer key, so no item can have one.
+const MAX_KEY_BYTES: usize = 511;
+
+fn read_inbox_item(
+    db: &PotDb,
+    txn: &RoTxn<'_>,
+    item_id: &str,
+) -> Result<Option<InboxItem>, StoreError> {
+    if item_id.is_empty() || item_id.len() > MAX_KEY_BYTES {
+        return Ok(None);
+    }
+    db.inbox
+        .get(txn, item_id)
+        .map_err(map_heed_err)?
+        .map(decode_inbox_item)
+        .transpose()
+}
+
+fn decode_inbox_item(bytes: &[u8]) -> Result<InboxItem, StoreError> {
+    serde_json::from_slice(bytes)
+        .map_err(|e| StoreError::Internal(format!("corrupt inbox item: {e}")))
+}
+
+fn write_inbox_item(db: &PotDb, txn: &mut RwTxn<'_>, item: &InboxItem) -> Result<(), TxnErr> {
+    let bytes = serde_json::to_vec(item).map_err(|e| StoreError::Internal(e.to_string()))?;
+    db.inbox
+        .put(txn, &item.item_id, &bytes)
+        .map_err(TxnErr::from_heed)
+}
+
 impl InboxStore for LmdbStore {
-    fn add_inbox_item(&self, pot_id: &PotId, item: NewInboxItem) -> Result<InboxItem, StoreError> {
-        if item.summary.trim().is_empty() {
-            return Err(StoreError::Validation(
-                "inbox item summary cannot be empty".into(),
-            ));
-        }
-        let db = self.pool.get_or_open(pot_id)?;
+    fn add_inbox_item(&self, item: &InboxItem) -> Result<(), StoreError> {
+        let db = self.pool.get_or_open(&item.pot_id)?;
         db.write_txn(|wtxn| {
-            let item_id = match &item.item_id {
-                Some(id) if !id.trim().is_empty() => {
-                    if db
-                        .inbox
-                        .get(wtxn, id.as_str())
-                        .map_err(TxnErr::from_heed)?
-                        .is_some()
-                    {
-                        return Err(TxnErr::Store(StoreError::Validation(format!(
-                            "inbox item {id:?} already exists"
-                        ))));
-                    }
-                    id.clone()
-                }
-                _ => db.alloc_id(wtxn, "inb")?,
-            };
-            let stored = InboxItem {
-                item_id: item_id.clone(),
-                pot_id: pot_id.clone(),
-                status: InboxStatus::Pending,
-                summary: item.summary.clone(),
-                details: item.details.clone(),
-                evidence: item.evidence.clone(),
-                source_refs: item.source_refs.clone(),
-                suspected_subgraphs: item.suspected_subgraphs.clone(),
-                created_by: item.created_by.clone(),
-                created_at: item.created_at,
-                claimed_by: None,
-                claimed_at: None,
-                claim_expires_at: None,
-                closed_by: None,
-                closed_at: None,
-                linked_plan_id: None,
-                linked_mutation_id: None,
-                rejection_reason: None,
-            };
-            let bytes = serde_json::to_vec(&stored)
-                .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
-            db.inbox
-                .put(wtxn, item_id.as_str(), &bytes)
-                .map_err(TxnErr::from_heed)?;
-            Ok(stored)
+            if read_inbox_item(&db, wtxn, &item.item_id)?.is_some() {
+                return Err(TxnErr::Store(StoreError::Validation(format!(
+                    "inbox item '{}' already exists",
+                    item.item_id
+                ))));
+            }
+            write_inbox_item(&db, wtxn, item)
         })
     }
 
@@ -2017,218 +2008,45 @@ impl InboxStore for LmdbStore {
         item_id: &str,
     ) -> Result<Option<InboxItem>, StoreError> {
         let db = self.pool.get_or_open(pot_id)?;
-        db.read_txn(
-            |rtxn| match db.inbox.get(rtxn, item_id).map_err(map_heed_err)? {
-                Some(bytes) => serde_json::from_slice(bytes)
-                    .map(Some)
-                    .map_err(|e| StoreError::Internal(format!("corrupt inbox item: {e}"))),
-                None => Ok(None),
-            },
-        )
+        db.read_txn(|rtxn| read_inbox_item(&db, rtxn, item_id))
     }
 
     fn list_inbox_items(
         &self,
         pot_id: &PotId,
-        status: Option<InboxStatus>,
+        filter: &InboxFilter,
         limit: usize,
     ) -> Result<Vec<InboxItem>, StoreError> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
         let db = self.pool.get_or_open(pot_id)?;
+        let mut found = Vec::new();
         db.read_txn(|rtxn| {
-            let mut out = Vec::new();
             for entry in db.inbox.iter(rtxn).map_err(map_heed_err)? {
-                let (_, bytes) = entry.map_err(map_heed_err)?;
-                let item: InboxItem = serde_json::from_slice(bytes)
-                    .map_err(|e| StoreError::Internal(format!("corrupt inbox item: {e}")))?;
-                if status.is_none_or(|st| item.status == st) {
-                    out.push(item);
+                let item = decode_inbox_item(entry.map_err(map_heed_err)?.1)?;
+                if filter.matches(&item) {
+                    found.push(item);
                 }
             }
-            out.sort_by(|a, b| {
-                b.created_at
-                    .cmp(&a.created_at)
-                    .then_with(|| a.item_id.cmp(&b.item_id))
-            });
-            out.truncate(limit);
-            Ok(out)
-        })
+            Ok(())
+        })?;
+        Ok(InboxFilter::newest(found, limit))
     }
 
-    fn claim_inbox_item(
+    fn change_inbox_item(
         &self,
         pot_id: &PotId,
         item_id: &str,
-        actor: &str,
-        now: UtcMicros,
-        lease_secs: i64,
-    ) -> Result<InboxItem, StoreError> {
-        if actor.trim().is_empty() {
-            return Err(StoreError::Validation("actor cannot be empty".into()));
-        }
+        change: &InboxChange,
+    ) -> Result<Option<(InboxItem, Option<InboxRefusal>)>, StoreError> {
         let db = self.pool.get_or_open(pot_id)?;
         db.write_txn(|wtxn| {
-            let bytes = db
-                .inbox
-                .get(wtxn, item_id)
-                .map_err(TxnErr::from_heed)?
-                .ok_or_else(|| {
-                    TxnErr::Store(StoreError::NotFound(format!("inbox item {item_id:?}")))
-                })?;
-            let mut item: InboxItem = serde_json::from_slice(bytes).map_err(|e| {
-                TxnErr::Store(StoreError::Internal(format!("corrupt inbox item: {e}")))
-            })?;
-            if item.status.is_terminal() {
-                return Err(TxnErr::Store(StoreError::Validation(format!(
-                    "inbox item {item_id:?} is already terminal ({:?})",
-                    item.status
-                ))));
+            let Some(mut item) = read_inbox_item(&db, wtxn, item_id)? else {
+                return Ok(None);
+            };
+            let refusal = item.apply(change);
+            if refusal.is_none() {
+                write_inbox_item(&db, wtxn, &item)?;
             }
-            if item.status == InboxStatus::Claimed {
-                let active_other = item.claimed_by.as_deref() != Some(actor)
-                    && item.claim_expires_at.is_none_or(|exp| exp.0 > now.0);
-                if active_other {
-                    return Err(TxnErr::Store(StoreError::Validation(format!(
-                        "inbox item {item_id:?} is actively claimed by {:?}",
-                        item.claimed_by
-                    ))));
-                }
-            }
-            let lease_us = lease_secs.max(1).saturating_mul(1_000_000);
-            item.status = InboxStatus::Claimed;
-            item.claimed_by = Some(actor.to_string());
-            item.claimed_at = Some(now);
-            item.claim_expires_at = Some(UtcMicros(now.0.saturating_add(lease_us)));
-            let updated = serde_json::to_vec(&item)
-                .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
-            db.inbox
-                .put(wtxn, item_id, &updated)
-                .map_err(TxnErr::from_heed)?;
-            Ok(item)
-        })
-    }
-
-    fn mark_inbox_applied(
-        &self,
-        pot_id: &PotId,
-        item_id: &str,
-        actor: &str,
-        now: UtcMicros,
-        plan_id: Option<String>,
-        mutation_id: Option<String>,
-    ) -> Result<InboxItem, StoreError> {
-        let db = self.pool.get_or_open(pot_id)?;
-        db.write_txn(|wtxn| {
-            let bytes = db
-                .inbox
-                .get(wtxn, item_id)
-                .map_err(TxnErr::from_heed)?
-                .ok_or_else(|| {
-                    TxnErr::Store(StoreError::NotFound(format!("inbox item {item_id:?}")))
-                })?;
-            let mut item: InboxItem = serde_json::from_slice(bytes).map_err(|e| {
-                TxnErr::Store(StoreError::Internal(format!("corrupt inbox item: {e}")))
-            })?;
-            if item.status.is_terminal() {
-                return Err(TxnErr::Store(StoreError::Validation(format!(
-                    "inbox item {item_id:?} is already terminal ({:?})",
-                    item.status
-                ))));
-            }
-            item.status = InboxStatus::Applied;
-            item.closed_by = Some(actor.to_string());
-            item.closed_at = Some(now);
-            item.linked_plan_id = plan_id.clone();
-            item.linked_mutation_id = mutation_id.clone();
-            let updated = serde_json::to_vec(&item)
-                .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
-            db.inbox
-                .put(wtxn, item_id, &updated)
-                .map_err(TxnErr::from_heed)?;
-            Ok(item)
-        })
-    }
-
-    fn mark_inbox_rejected(
-        &self,
-        pot_id: &PotId,
-        item_id: &str,
-        actor: &str,
-        now: UtcMicros,
-        reason: String,
-    ) -> Result<InboxItem, StoreError> {
-        if reason.trim().is_empty() {
-            return Err(StoreError::Validation(
-                "rejection reason cannot be empty".into(),
-            ));
-        }
-        let db = self.pool.get_or_open(pot_id)?;
-        db.write_txn(|wtxn| {
-            let bytes = db
-                .inbox
-                .get(wtxn, item_id)
-                .map_err(TxnErr::from_heed)?
-                .ok_or_else(|| {
-                    TxnErr::Store(StoreError::NotFound(format!("inbox item {item_id:?}")))
-                })?;
-            let mut item: InboxItem = serde_json::from_slice(bytes).map_err(|e| {
-                TxnErr::Store(StoreError::Internal(format!("corrupt inbox item: {e}")))
-            })?;
-            if item.status.is_terminal() {
-                return Err(TxnErr::Store(StoreError::Validation(format!(
-                    "inbox item {item_id:?} is already terminal ({:?})",
-                    item.status
-                ))));
-            }
-            item.status = InboxStatus::Rejected;
-            item.closed_by = Some(actor.to_string());
-            item.closed_at = Some(now);
-            item.rejection_reason = Some(reason.clone());
-            let updated = serde_json::to_vec(&item)
-                .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
-            db.inbox
-                .put(wtxn, item_id, &updated)
-                .map_err(TxnErr::from_heed)?;
-            Ok(item)
-        })
-    }
-
-    fn close_inbox_item(
-        &self,
-        pot_id: &PotId,
-        item_id: &str,
-        actor: &str,
-        now: UtcMicros,
-    ) -> Result<InboxItem, StoreError> {
-        let db = self.pool.get_or_open(pot_id)?;
-        db.write_txn(|wtxn| {
-            let bytes = db
-                .inbox
-                .get(wtxn, item_id)
-                .map_err(TxnErr::from_heed)?
-                .ok_or_else(|| {
-                    TxnErr::Store(StoreError::NotFound(format!("inbox item {item_id:?}")))
-                })?;
-            let mut item: InboxItem = serde_json::from_slice(bytes).map_err(|e| {
-                TxnErr::Store(StoreError::Internal(format!("corrupt inbox item: {e}")))
-            })?;
-            if item.status.is_terminal() {
-                return Err(TxnErr::Store(StoreError::Validation(format!(
-                    "inbox item {item_id:?} is already terminal ({:?})",
-                    item.status
-                ))));
-            }
-            item.status = InboxStatus::Closed;
-            item.closed_by = Some(actor.to_string());
-            item.closed_at = Some(now);
-            let updated = serde_json::to_vec(&item)
-                .map_err(|e| TxnErr::Store(StoreError::Internal(e.to_string())))?;
-            db.inbox
-                .put(wtxn, item_id, &updated)
-                .map_err(TxnErr::from_heed)?;
-            Ok(item)
+            Ok(Some((item, refusal)))
         })
     }
 }
@@ -2271,7 +2089,7 @@ mod tests {
         let reopened = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
         let pot = PotId::from("pot-inbox");
         let item = reopened.get_inbox_item(&pot, "inb-1").unwrap().unwrap();
-        assert_eq!(item.status, InboxStatus::Applied);
+        assert_eq!(item.status, potpie_store_api::InboxStatus::Applied);
         assert_eq!(item.linked_plan_id.as_deref(), Some("plan-99"));
     }
 

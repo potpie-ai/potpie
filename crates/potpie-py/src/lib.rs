@@ -19,13 +19,16 @@ use potpie_core::ontology::{
     EdgeType, EntityLabel, RecordType, GRAPH_CONTRACT_VERSION, ONTOLOGY_VERSION,
 };
 use potpie_embed_onnx::{ConfigurableEmbedder, EmbedderMode};
-use potpie_protocol::{BoundaryError, ErrorCategory, LifecycleState, Operation, PROTOCOL_VERSION};
+use potpie_protocol::{
+    decode_payload, BoundaryError, Call, ErrorCategory, LifecycleState, Operation, ResponseValue,
+    PROTOCOL_VERSION,
+};
 use potpie_runtime::config::{ConfigStore, LocalPotCatalog, LocalStateError};
 use potpie_runtime::coordinator::OperationCoordinator;
 use potpie_runtime::endpoint::{
     CompatibilityPolicy, HostIdentity, OperationEndpoint, ShutdownSignal,
 };
-use potpie_runtime::protocol::draft_catalog_fingerprint;
+use potpie_runtime::protocol::{draft_catalog_fingerprint, TYPED};
 use potpie_runtime::service::{
     build_embedder_from_config, local_store_options_from_config, EngineRuntime,
 };
@@ -56,16 +59,15 @@ enum RuntimeBackend {
 }
 
 impl RuntimeBackend {
-    fn dispatch(
+    fn call(
         &self,
         pot_id: &PotId,
-        op: Operation,
-        payload: &serde_json::Value,
+        call: Call,
         actor_id: &str,
-    ) -> Result<serde_json::Value, BoundaryError> {
+    ) -> Result<ResponseValue, BoundaryError> {
         match self {
-            Self::Lmdb { runtime, .. } => runtime.dispatch(pot_id, op, payload, actor_id),
-            Self::Memory { runtime } => runtime.dispatch(pot_id, op, payload, actor_id),
+            Self::Lmdb { runtime, .. } => runtime.call(pot_id, call, actor_id),
+            Self::Memory { runtime } => runtime.call(pot_id, call, actor_id),
         }
     }
 
@@ -251,17 +253,22 @@ impl NativeEngine {
         let payload_owned = payload_json.to_string();
         let actor_owned = actor_id.to_string();
         let result = py.detach(move || {
-            let payload: serde_json::Value = match serde_json::from_str(&payload_owned) {
-                Ok(v) => v,
-                Err(e) => {
-                    let err = BoundaryError::domain(
-                        "validation_error",
-                        format!("invalid JSON payload: {e}"),
-                    );
-                    return (false, serde_json::to_string(&err).unwrap_or_default());
-                }
+            let call = if TYPED.contains(op) {
+                decode_payload(op, &payload_owned).map(Call::Catalog)
+            } else {
+                serde_json::from_str(&payload_owned)
+                    .map(|payload| Call::Extension {
+                        name: operation,
+                        payload,
+                    })
+                    .map_err(|e| {
+                        BoundaryError::domain(
+                            "validation_error",
+                            format!("invalid JSON payload: {e}"),
+                        )
+                    })
             };
-            match backend.dispatch(&PotId(pot_id), op, &payload, &actor_owned) {
+            match call.and_then(|call| backend.call(&PotId(pot_id), call, &actor_owned)) {
                 Ok(val) => (true, serde_json::to_string(&val).unwrap_or_default()),
                 Err(err) => (false, serde_json::to_string(&err).unwrap_or_default()),
             }

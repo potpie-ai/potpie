@@ -70,3 +70,14 @@ Matches `potpie_context_engine/domain/ranking.py` exactly:
 - **SNP-2 (Merge Safety):** `validate_snapshot_merge` rejects any reassigned physical `record_id`, any modified existing entity/claim incarnation, and any overlapping claim incarnation history across existing + incoming rows (CLM-5).
 - **JRN-1 (Server-Only Restore Types):** `RestorePlan` and `RestoreRecord` are constructed solely from verified journal hashes and do not implement `serde::Deserialize` on wire request envelopes.
 - **JRN-2 (Canonical Inverse Hash):** Computing `inverse_hash` over a `RestorePlan`'s records is deterministic and sensitive to any field/key/record change.
+
+## 7. Inbox Claims (`potpie_core::inbox`)
+
+An inbox item is graph work that waits for an agent. A claim is a lease: it keeps other agents off the item until it ends. `core/workbench_service.py` is the reference.
+
+- **INB-1 (Final):** An applied, rejected or closed item never changes again.
+- **INB-2 (Exclusive Lease):** While a claim's lease runs, only its holder may renew the claim or close the item. A lease has ended when `claim_expires_at <= now`. A claim without an end never lapses.
+- **INB-3 (No Stranded Item):** Any actor may claim or close an item that is pending, or whose lease has ended.
+- **INB-4 (One Winner):** The store reads the item, applies INB-1 to INB-3 and writes it in one transaction. Of any number of competing claims, exactly one succeeds.
+
+Kani proves INB-1 to INB-3 on `refuse_change`, which every store calls. The store conformance suite checks INB-4 with competing threads. It needs no TLA+ model, because one transaction leaves no step to interleave.

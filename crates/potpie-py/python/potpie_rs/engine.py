@@ -6,7 +6,7 @@ import asyncio
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from potpie_rs import _native
 from potpie_rs.outcomes import Failure, Outcome, Success, decode_error
@@ -194,70 +194,83 @@ class ContextEngine:
         summary: str,
         *,
         details: str | None = None,
-        evidence: list[str] | None = None,
-        source_refs: list[str] | None = None,
-        suspected_subgraphs: list[str] | None = None,
-        item_id: str | None = None,
+        evidence: Sequence[str] = (),
+        source_refs: Sequence[str] = (),
+        suspected_subgraphs: Sequence[str] = (),
+        created_by: Mapping[str, Any] | None = None,
     ) -> Outcome[dict[str, Any]]:
-        payload: dict[str, Any] = {"summary": summary}
-        if details is not None:
-            payload["details"] = details
-        if evidence is not None:
-            payload["evidence"] = list(evidence)
-        if source_refs is not None:
-            payload["source_refs"] = list(source_refs)
-        if suspected_subgraphs is not None:
-            payload["suspected_subgraphs"] = list(suspected_subgraphs)
-        if item_id is not None:
-            payload["item_id"] = item_id
-        return self.call("inbox_add", payload)
+        return self.call(
+            "inbox_add",
+            {
+                "summary": summary,
+                "details": details,
+                "evidence": list(evidence),
+                "source_refs": list(source_refs),
+                "suspected_subgraphs": list(suspected_subgraphs),
+                "created_by": dict(created_by or {}),
+            },
+        )
 
     def inbox_list(
-        self, *, status: str | None = None, limit: int = 50
+        self, *, status: Sequence[str] = (), limit: int = 50
     ) -> Outcome[dict[str, Any]]:
-        return self.call("inbox_list", {"status": status, "limit": limit})
+        return self.call("inbox_list", {"status": list(status), "limit": limit})
 
     def inbox_show(self, item_id: str) -> Outcome[dict[str, Any]]:
         return self.call("inbox_show", {"item_id": item_id})
 
-    def inbox_claim(
-        self, item_id: str, *, actor: str | None = None, lease_secs: int = 300
-    ) -> Outcome[dict[str, Any]]:
-        return self.call(
-            "inbox_claim",
-            {"item_id": item_id, "actor": actor, "lease_secs": lease_secs},
-        )
+    def inbox_claim(self, item_id: str, *, claimed_by: str) -> Outcome[dict[str, Any]]:
+        return self.call("inbox_claim", {"item_id": item_id, "claimed_by": claimed_by})
 
     def inbox_mark_applied(
         self,
         item_id: str,
         *,
-        actor: str | None = None,
-        plan_id: str | None = None,
-        mutation_id: str | None = None,
+        closed_by: str,
+        linked_plan_id: str | None = None,
+        linked_mutation_id: str | None = None,
     ) -> Outcome[dict[str, Any]]:
         return self.call(
             "inbox_mark_applied",
             {
                 "item_id": item_id,
-                "actor": actor,
-                "plan_id": plan_id,
-                "mutation_id": mutation_id,
+                "closed_by": closed_by,
+                "linked_plan_id": linked_plan_id,
+                "linked_mutation_id": linked_mutation_id,
             },
         )
 
     def inbox_mark_rejected(
-        self, item_id: str, *, reason: str, actor: str | None = None
+        self, item_id: str, *, closed_by: str, rejection_reason: str
     ) -> Outcome[dict[str, Any]]:
         return self.call(
             "inbox_mark_rejected",
-            {"item_id": item_id, "reason": reason, "actor": actor},
+            {
+                "item_id": item_id,
+                "closed_by": closed_by,
+                "rejection_reason": rejection_reason,
+            },
         )
 
     def inbox_close(
-        self, item_id: str, *, actor: str | None = None
+        self,
+        item_id: str,
+        *,
+        closed_by: str,
+        linked_plan_id: str | None = None,
+        linked_mutation_id: str | None = None,
+        rejection_reason: str | None = None,
     ) -> Outcome[dict[str, Any]]:
-        return self.call("inbox_close", {"item_id": item_id, "actor": actor})
+        return self.call(
+            "inbox_close",
+            {
+                "item_id": item_id,
+                "closed_by": closed_by,
+                "linked_plan_id": linked_plan_id,
+                "linked_mutation_id": linked_mutation_id,
+                "rejection_reason": rejection_reason,
+            },
+        )
 
     # --- Resource & hybrid FTS5+SQ8 index convenience methods (8 ops) ---
 

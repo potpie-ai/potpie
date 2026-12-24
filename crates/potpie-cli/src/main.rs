@@ -13,7 +13,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
-use potpie_protocol::Operation;
+use potpie_protocol::requests::{
+    InboxAddRequest, InboxClaimRequest, InboxCloseRequest, InboxListRequest,
+    InboxMarkAppliedRequest, InboxMarkRejectedRequest, InboxShowRequest,
+};
+use potpie_protocol::{JsonMap, Operation, Payload, Timestamp};
 use potpie_runtime::config::{default_home, ConfigStore, LocalPotCatalog, LocalStateError};
 
 use crate::client::{spawn_daemon_process, ClientError, DaemonClient};
@@ -117,11 +121,6 @@ enum Commands {
         #[command(subcommand)]
         action: GraphCmd,
     },
-    /// Staging inbox commands (`add`, `list`, `show`, `claim`, `mark-applied`, `mark-rejected`, `close`).
-    Inbox {
-        #[command(subcommand)]
-        action: InboxCmd,
-    },
     /// Stored document resource & hybrid FTS5+SQ8 index commands (`import`, `get`, `list`, `rm`, `status`, `index`).
     Resource {
         #[command(subcommand)]
@@ -136,7 +135,9 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum InboxCmd {
+    /// Add graph work for an agent to process later.
     Add {
+        #[arg(long)]
         summary: String,
         #[arg(long)]
         details: Option<String>,
@@ -146,43 +147,63 @@ enum InboxCmd {
         source_refs: Vec<String>,
         #[arg(long = "subgraph")]
         suspected_subgraphs: Vec<String>,
+        /// A name, or a JSON object.
+        #[arg(long)]
+        created_by: Option<String>,
     },
+    /// List items, the last changed first.
     List {
         #[arg(long)]
-        status: Option<String>,
+        status: Vec<String>,
+        #[arg(long)]
+        claimed_by: Option<String>,
+        #[arg(long)]
+        subgraph: Option<String>,
+        #[arg(long)]
+        source_ref: Option<String>,
+        #[arg(long, value_parser = parse_timestamp)]
+        since: Option<Timestamp>,
+        #[arg(long, value_parser = parse_timestamp)]
+        until: Option<Timestamp>,
         #[arg(long, default_value_t = 50)]
-        limit: u64,
+        limit: i64,
     },
     Show {
         item_id: String,
     },
+    /// Keep other agents off an item while you work on it.
     Claim {
         item_id: String,
-        #[arg(long)]
-        actor: Option<String>,
-        #[arg(long, default_value_t = 300)]
-        lease_secs: i64,
+        #[arg(long, visible_alias = "claimed-by")]
+        by: Option<String>,
     },
     MarkApplied {
         item_id: String,
         #[arg(long)]
-        actor: Option<String>,
+        plan: Option<String>,
         #[arg(long)]
-        plan_id: Option<String>,
-        #[arg(long)]
-        mutation_id: Option<String>,
+        mutation: Option<String>,
+        #[arg(long, visible_alias = "closed-by")]
+        by: Option<String>,
     },
     MarkRejected {
         item_id: String,
         #[arg(long)]
-        reason: String,
-        #[arg(long)]
-        actor: Option<String>,
+        reason: Option<String>,
+        #[arg(long, visible_alias = "closed-by")]
+        by: Option<String>,
     },
+    /// Close an item with a plan, a mutation or a reason.
     Close {
         item_id: String,
         #[arg(long)]
-        actor: Option<String>,
+        plan: Option<String>,
+        #[arg(long)]
+        mutation: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long, visible_alias = "closed-by")]
+        by: Option<String>,
     },
 }
 
@@ -268,6 +289,11 @@ enum DaemonCmd {
 
 #[derive(Debug, Subcommand)]
 enum GraphCmd {
+    /// Graph work that waits for an agent.
+    Inbox {
+        #[command(subcommand)]
+        action: InboxCmd,
+    },
     Catalog,
     Status,
     Describe {
@@ -361,10 +387,14 @@ async fn main() {
     let json_mode = cli.json;
     let home = cli.home.clone().unwrap_or_else(default_home);
 
+    let graph = matches!(cli.command, Commands::Graph { .. });
+
     match run(cli, &home).await {
         Ok(value) => {
             emit_ok(json_mode, &value);
-            std::process::exit(EXIT_OK);
+            // The graph refused the change and said why in the result.
+            let refused = graph && value["ok"] == false;
+            std::process::exit(if refused { EXIT_VALIDATION } else { EXIT_OK });
         }
         Err(err) => {
             emit_err(json_mode, &err);
@@ -467,7 +497,6 @@ async fn run(cli: Cli, home: &Path) -> Result<serde_json::Value, ClientError> {
         Commands::Config { action } => run_config(home, pot_ref, action),
         Commands::Daemon { action } => run_daemon(home, action).await,
         Commands::Graph { action } => run_graph(home, pot_ref, action).await,
-        Commands::Inbox { action } => run_inbox(home, pot_ref, action).await,
         Commands::Resource { action } => run_resource(home, pot_ref, action).await,
         Commands::Ui { no_open: _ } => {
             let client = DaemonClient::connect(home, true).await?;
@@ -619,6 +648,7 @@ async fn run_graph(
 ) -> Result<serde_json::Value, ClientError> {
     let client = DaemonClient::connect(home, true).await?;
     match action {
+        GraphCmd::Inbox { action } => run_inbox(&client, pot_ref, action).await,
         GraphCmd::Catalog => {
             client
                 .call(Operation::Catalog, pot_ref, serde_json::json!({}))
@@ -817,114 +847,108 @@ async fn run_graph(
 }
 
 async fn run_inbox(
-    home: &Path,
+    client: &DaemonClient,
     pot_ref: Option<&str>,
     action: InboxCmd,
 ) -> Result<serde_json::Value, ClientError> {
-    let client = DaemonClient::connect(home, true).await?;
-    match action {
+    let payload = match action {
         InboxCmd::Add {
             summary,
             details,
             evidence,
             source_refs,
             suspected_subgraphs,
-        } => {
-            client
-                .call(
-                    Operation::InboxAdd,
-                    pot_ref,
-                    serde_json::json!({
-                        "summary": summary,
-                        "details": details,
-                        "evidence": evidence,
-                        "source_refs": source_refs,
-                        "suspected_subgraphs": suspected_subgraphs,
-                    }),
-                )
-                .await
-        }
-        InboxCmd::List { status, limit } => {
-            client
-                .call(
-                    Operation::InboxList,
-                    pot_ref,
-                    serde_json::json!({ "status": status, "limit": limit }),
-                )
-                .await
-        }
-        InboxCmd::Show { item_id } => {
-            client
-                .call(
-                    Operation::InboxShow,
-                    pot_ref,
-                    serde_json::json!({ "item_id": item_id }),
-                )
-                .await
-        }
-        InboxCmd::Claim {
+            created_by,
+        } => Payload::InboxAdd(InboxAddRequest {
+            summary,
+            details,
+            evidence,
+            source_refs,
+            suspected_subgraphs,
+            created_by: parse_created_by(created_by.as_deref())?,
+        }),
+        InboxCmd::List {
+            status,
+            claimed_by,
+            subgraph,
+            source_ref,
+            since,
+            until,
+            limit,
+        } => Payload::InboxList(InboxListRequest {
+            status,
+            claimed_by,
+            suspected_subgraph: subgraph,
+            source_ref,
+            since,
+            until,
+            limit,
+        }),
+        InboxCmd::Show { item_id } => Payload::InboxShow(InboxShowRequest { item_id }),
+        InboxCmd::Claim { item_id, by } => Payload::InboxClaim(InboxClaimRequest {
             item_id,
-            actor,
-            lease_secs,
-        } => {
-            client
-                .call(
-                    Operation::InboxClaim,
-                    pot_ref,
-                    serde_json::json!({
-                        "item_id": item_id,
-                        "actor": actor,
-                        "lease_secs": lease_secs,
-                    }),
-                )
-                .await
-        }
+            claimed_by: by,
+        }),
         InboxCmd::MarkApplied {
             item_id,
-            actor,
-            plan_id,
-            mutation_id,
-        } => {
-            client
-                .call(
-                    Operation::InboxMarkApplied,
-                    pot_ref,
-                    serde_json::json!({
-                        "item_id": item_id,
-                        "actor": actor,
-                        "plan_id": plan_id,
-                        "mutation_id": mutation_id,
-                    }),
-                )
-                .await
-        }
+            plan,
+            mutation,
+            by,
+        } => Payload::InboxMarkApplied(InboxMarkAppliedRequest {
+            item_id,
+            closed_by: by,
+            linked_plan_id: plan,
+            linked_mutation_id: mutation,
+        }),
         InboxCmd::MarkRejected {
             item_id,
             reason,
-            actor,
-        } => {
-            client
-                .call(
-                    Operation::InboxMarkRejected,
-                    pot_ref,
-                    serde_json::json!({
-                        "item_id": item_id,
-                        "reason": reason,
-                        "actor": actor,
-                    }),
-                )
-                .await
+            by,
+        } => Payload::InboxMarkRejected(InboxMarkRejectedRequest {
+            item_id,
+            closed_by: by,
+            rejection_reason: reason,
+        }),
+        InboxCmd::Close {
+            item_id,
+            plan,
+            mutation,
+            reason,
+            by,
+        } => Payload::InboxClose(InboxCloseRequest {
+            item_id,
+            closed_by: by,
+            linked_plan_id: plan,
+            linked_mutation_id: mutation,
+            rejection_reason: reason,
+        }),
+    };
+    let result = client.run(pot_ref, payload).await?;
+    serde_json::to_value(result).map_err(|e| ClientError::validation("encode_error", e.to_string()))
+}
+
+fn parse_timestamp(text: &str) -> Result<Timestamp, String> {
+    Timestamp::parse(text).ok_or_else(|| "expected an ISO 8601 date or time".to_owned())
+}
+
+fn parse_created_by(value: Option<&str>) -> Result<JsonMap, ClientError> {
+    let text = value.unwrap_or_default().trim();
+    let mut created_by = if text.starts_with('{') {
+        serde_json::from_str(text).map_err(|e| {
+            ClientError::validation(
+                "validation_error",
+                format!("invalid --created-by JSON: {e}"),
+            )
+        })?
+    } else {
+        let mut named = JsonMap::new();
+        if !text.is_empty() {
+            named.insert("actor".to_owned(), text.into());
         }
-        InboxCmd::Close { item_id, actor } => {
-            client
-                .call(
-                    Operation::InboxClose,
-                    pot_ref,
-                    serde_json::json!({ "item_id": item_id, "actor": actor }),
-                )
-                .await
-        }
-    }
+        named
+    };
+    created_by.entry("surface").or_insert_with(|| "cli".into());
+    Ok(created_by)
 }
 
 async fn run_resource(

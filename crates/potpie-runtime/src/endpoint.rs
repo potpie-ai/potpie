@@ -23,8 +23,9 @@ use tokio::sync::Notify;
 use potpie_protocol::{
     decode_request, encode_failure, encode_success, http_status, is_confirmed, request_identity,
     BoundaryError, Call, Control, DaemonBuild, DaemonStatusResult, ErrorCategory, HandshakePayload,
-    HandshakeResult, Operation, OperationRequest, RequestBody, RetryPosture, Selector, Served,
-    ShutdownResult, TicketScope, DEFAULT_MAX_REQUEST_BYTES, PROTOCOL_RANGE, PROTOCOL_VERSION,
+    HandshakeResult, Operation, OperationRequest, RequestBody, ResponseValue, RetryPosture,
+    Selector, Served, ShutdownResult, TicketScope, DEFAULT_MAX_REQUEST_BYTES, PROTOCOL_RANGE,
+    PROTOCOL_VERSION,
 };
 
 use crate::config::{LocalPotCatalog, LocalStateError};
@@ -426,9 +427,11 @@ where
         request_id: &str,
         operation: &str,
         body: RequestBody,
-    ) -> Result<serde_json::Value, (u16, BoundaryError)> {
+    ) -> Result<ResponseValue, (u16, BoundaryError)> {
         match body {
-            RequestBody::Handshake(payload) => json(self.handshake(&payload)?),
+            RequestBody::Handshake(payload) => {
+                self.handshake(&payload).map(ResponseValue::Handshake)
+            }
             RequestBody::Status {
                 compatibility_ticket,
             } => {
@@ -437,7 +440,7 @@ where
                     operation,
                     compatibility_ticket.as_deref(),
                 )?;
-                json(DaemonStatusResult {
+                Ok(ResponseValue::Status(DaemonStatusResult {
                     instance_id: self.identity.host_id.clone(),
                     pid: i64::from(self.identity.pid),
                     lifecycle_state: self.coordinator.lifecycle_state(),
@@ -445,7 +448,7 @@ where
                     ui_url: self.identity.ui_url.clone(),
                     version: self.identity.version.clone(),
                     build: self.identity.build.clone(),
-                })
+                }))
             }
             RequestBody::Shutdown {
                 compatibility_ticket,
@@ -457,7 +460,7 @@ where
                     compatibility_ticket.as_deref(),
                 )?;
                 self.shutdown_signal.trigger();
-                json(ShutdownResult { accepted: true })
+                Ok(ResponseValue::Shutdown(ShutdownResult { accepted: true }))
             }
             RequestBody::Operation(request) => {
                 self.compatibility.check(
@@ -525,13 +528,14 @@ where
         &self,
         request_id: &str,
         request: OperationRequest,
-    ) -> Result<serde_json::Value, (u16, BoundaryError)> {
+    ) -> Result<ResponseValue, (u16, BoundaryError)> {
         let failed = |error: BoundaryError| (http_status(error.category), error);
-        // `served` registers every implemented operation by name.
-        let Call::Extension { name, payload } = request.call else {
-            return Err(failed(internal(request_id)));
-        };
-        let operation = Operation::from_name(&name).ok_or_else(|| failed(internal(request_id)))?;
+        let operation = match &request.call {
+            Call::Catalog(payload) => Some(payload.operation()),
+            // `served` registers an untyped operation by its catalog name.
+            Call::Extension { name, .. } => Operation::from_name(name),
+        }
+        .ok_or_else(|| failed(internal(request_id)))?;
 
         let pot_id = self.resolve_selector(&request.selector).map_err(failed)?;
         if !is_confirmed(
@@ -562,17 +566,10 @@ where
         // Store work blocks, so it runs off the async workers.
         let runtime = Arc::clone(&self.runtime);
         let actor_id = self.actor_id.clone();
-        tokio::task::spawn_blocking(move || {
-            runtime.dispatch(
-                &pot_id,
-                operation,
-                &serde_json::Value::Object(payload),
-                &actor_id,
-            )
-        })
-        .await
-        .map_err(|_| failed(internal(request_id)))?
-        .map_err(failed)
+        tokio::task::spawn_blocking(move || runtime.call(&pot_id, request.call, &actor_id))
+            .await
+            .map_err(|_| failed(internal(request_id)))?
+            .map_err(failed)
     }
 
     fn resolve_selector(&self, selector: &Selector) -> Result<PotId, BoundaryError> {
@@ -621,10 +618,6 @@ fn internal(request_id: &str) -> BoundaryError {
     )
     .detail("request_id", request_id)
     .next_action("inspect daemon logs")
-}
-
-fn json<T: serde::Serialize>(value: T) -> Result<serde_json::Value, (u16, BoundaryError)> {
-    serde_json::to_value(value).map_err(|_| (500, internal("")))
 }
 
 /// Refuses a request that was not decoded, with whatever identity it had.
@@ -1113,75 +1106,86 @@ mod tests {
             }
         };
 
-        // 1. All 7 inbox ops
+        // 1. The inbox, in the protocol's own shapes
         let added = call(
             "inb-1",
             "inbox_add",
-            serde_json::json!({ "summary": "Gateway timeout bumped to 30s", "evidence": ["pr-42"] }),
+            serde_json::json!({
+                "summary": "  Gateway timeout bumped to 30s ",
+                "evidence": ["pr-42", " pr-42", ""]
+            }),
         )
         .await;
-        let item_id = added["item_id"].as_str().unwrap().to_string();
-        assert_eq!(added["status"], "pending");
-
-        let listed = call(
-            "inb-2",
-            "inbox_list",
-            serde_json::json!({ "status": "pending" }),
-        )
-        .await;
-        assert_eq!(listed["count"], 1);
-
-        let shown = call(
-            "inb-3",
-            "inbox_show",
-            serde_json::json!({ "item_id": item_id }),
-        )
-        .await;
-        assert_eq!(shown["summary"], "Gateway timeout bumped to 30s");
+        assert_eq!(added["action"], "add");
+        assert_eq!(added["graph_contract_version"], "v2");
+        assert_eq!(added["item"]["summary"], "Gateway timeout bumped to 30s");
+        assert_eq!(added["item"]["evidence"], serde_json::json!(["pr-42"]));
+        assert_eq!(
+            added["item"]["created_by"],
+            serde_json::json!({ "surface": "cli" })
+        );
+        let item_id = &added["item"]["item_id"];
 
         let claimed = call(
-            "inb-4",
+            "inb-2",
             "inbox_claim",
-            serde_json::json!({ "item_id": item_id, "actor": "agent-1", "lease_secs": 120 }),
+            serde_json::json!({ "item_id": item_id, "claimed_by": "agent-1" }),
         )
         .await;
-        assert_eq!(claimed["status"], "claimed");
+        assert_eq!(claimed["ok"], true);
+        assert_eq!(claimed["item"]["status"], "claimed");
 
-        let applied = call(
-            "inb-5",
-            "inbox_mark_applied",
-            serde_json::json!({ "item_id": item_id, "plan_id": "plan-1" }),
-        )
-        .await;
-        assert_eq!(applied["status"], "applied");
+        // Another agent may not close what agent-1 holds.
+        let close = |req_id: &'static str, actor: &'static str| {
+            call(
+                req_id,
+                "inbox_mark_applied",
+                serde_json::json!({
+                    "item_id": item_id, "closed_by": actor, "linked_plan_id": "plan-1"
+                }),
+            )
+        };
+        let stolen = close("inb-3", "agent-2").await;
+        assert_eq!(stolen["ok"], false);
+        assert_eq!(stolen["action"], "mark-applied");
+        assert_eq!(
+            stolen["detail"],
+            format!(
+                "inbox item is already claimed by 'agent-1' until {}",
+                claimed["item"]["claim_expires_at"]
+                    .as_str()
+                    .unwrap()
+                    .replacen(' ', "T", 1)
+            )
+        );
+        let applied = close("inb-4", "agent-1").await;
+        assert_eq!(applied["ok"], true);
+        assert_eq!(applied["item"]["linked_plan_id"], "plan-1");
+        let again = close("inb-5", "agent-1").await;
+        assert_eq!(
+            again["detail"],
+            "inbox item is applied and cannot be changed"
+        );
 
-        let item2 = call(
+        let listed = call(
             "inb-6",
-            "inbox_add",
-            serde_json::json!({ "summary": "Duplicate finding" }),
+            "inbox_list",
+            serde_json::json!({ "status": ["Applied, pending"], "limit": 9999 }),
         )
         .await;
-        let rej = call(
+        assert_eq!(listed["items"], serde_json::json!([applied["item"]]));
+        assert_eq!(
+            listed["filters"],
+            serde_json::json!({ "limit": 500, "status": ["applied", "pending"] })
+        );
+        let shown = call(
             "inb-7",
-            "inbox_mark_rejected",
-            serde_json::json!({ "item_id": item2["item_id"], "reason": "already tracked" }),
+            "inbox_show",
+            serde_json::json!({ "item_id": "graph-inbox:none" }),
         )
         .await;
-        assert_eq!(rej["status"], "rejected");
-
-        let item3 = call(
-            "inb-8",
-            "inbox_add",
-            serde_json::json!({ "summary": "Obsolete note" }),
-        )
-        .await;
-        let closed = call(
-            "inb-9",
-            "inbox_close",
-            serde_json::json!({ "item_id": item3["item_id"] }),
-        )
-        .await;
-        assert_eq!(closed["status"], "closed");
+        assert_eq!(shown["ok"], false);
+        assert_eq!(shown["item"], serde_json::Value::Null);
 
         // 2. All 8 resource ops + hybrid search
         let imp = call(

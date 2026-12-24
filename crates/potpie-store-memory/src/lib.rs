@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 use potpie_core::claims::{
     apply_claim_to_rows, close_claim_at, default_singleton_predicates,
@@ -26,10 +26,11 @@ use potpie_core::snapshot::{
 use potpie_store_api::{
     AppliedMutation, ClaimQuery, ClaimQueryFilter, CommitDetail, CommitSummary, Embedder,
     EntityKey, Fingerprint, GraphAnalytics, GraphCounts, GraphEntity, GraphFreshness,
-    GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot,
-    MutationExecutionLookup, MutationId, MutationReceipt, MutationResult, PlanId, PlanRecord,
-    PlanStore, PotId, PreparedMutation, ProvenanceContext, ReserveOutcome, Revision, StoreError,
-    StoredRollbackPreview, VectorIndex, WriteDisposition,
+    GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot, InboxChange,
+    InboxFilter, InboxItem, InboxRefusal, InboxStore, MutationExecutionLookup, MutationId,
+    MutationReceipt, MutationResult, PlanId, PlanRecord, PlanStore, PotId, PreparedMutation,
+    ProvenanceContext, ReserveOutcome, Revision, StoreError, StoredRollbackPreview, VectorIndex,
+    WriteDisposition,
 };
 use roaring::RoaringBitmap;
 use sha2::{Digest, Sha256};
@@ -1806,226 +1807,76 @@ impl Embedder for HashEmbedder {
 
 #[derive(Debug, Default)]
 pub struct MemoryInboxStore {
-    items: RwLock<BTreeMap<(String, String), potpie_store_api::InboxItem>>,
-    seq: std::sync::atomic::AtomicU64,
+    /// Items by pot and item ID.
+    items: Mutex<BTreeMap<(String, String), InboxItem>>,
 }
 
 impl MemoryInboxStore {
     pub fn new() -> Self {
         Self::default()
     }
+
+    fn lock(&self) -> Result<InboxItems<'_>, StoreError> {
+        self.items
+            .lock()
+            .map_err(|_| StoreError::Internal("poisoned lock".into()))
+    }
 }
 
-impl potpie_store_api::InboxStore for MemoryInboxStore {
-    fn add_inbox_item(
-        &self,
-        pot_id: &PotId,
-        item: potpie_store_api::NewInboxItem,
-    ) -> Result<potpie_store_api::InboxItem, StoreError> {
-        use potpie_store_api::{InboxItem, InboxStatus};
-        if item.summary.trim().is_empty() {
-            return Err(StoreError::Validation(
-                "inbox summary must not be empty".into(),
-            ));
+type InboxItems<'a> = std::sync::MutexGuard<'a, BTreeMap<(String, String), InboxItem>>;
+
+fn inbox_key(pot_id: &PotId, item_id: &str) -> (String, String) {
+    (pot_id.0.clone(), item_id.to_owned())
+}
+
+impl InboxStore for MemoryInboxStore {
+    fn add_inbox_item(&self, item: &InboxItem) -> Result<(), StoreError> {
+        let mut items = self.lock()?;
+        let key = inbox_key(&item.pot_id, &item.item_id);
+        if items.contains_key(&key) {
+            return Err(StoreError::Validation(format!(
+                "inbox item '{}' already exists",
+                item.item_id
+            )));
         }
-        let n = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        let item_id = item
-            .item_id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("inb-{n:06}"));
-        let rec = InboxItem {
-            item_id: item_id.clone(),
-            pot_id: pot_id.clone(),
-            status: InboxStatus::Pending,
-            summary: item.summary,
-            details: item.details,
-            evidence: item.evidence,
-            source_refs: item.source_refs,
-            suspected_subgraphs: item.suspected_subgraphs,
-            created_by: item.created_by,
-            created_at: item.created_at,
-            claimed_by: None,
-            claimed_at: None,
-            claim_expires_at: None,
-            closed_by: None,
-            closed_at: None,
-            linked_plan_id: None,
-            linked_mutation_id: None,
-            rejection_reason: None,
-        };
-        let mut guard = self
-            .items
-            .write()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-        guard.insert((pot_id.0.clone(), item_id), rec.clone());
-        Ok(rec)
+        items.insert(key, item.clone());
+        Ok(())
     }
 
     fn get_inbox_item(
         &self,
         pot_id: &PotId,
         item_id: &str,
-    ) -> Result<Option<potpie_store_api::InboxItem>, StoreError> {
-        let guard = self
-            .items
-            .read()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-        Ok(guard.get(&(pot_id.0.clone(), item_id.to_string())).cloned())
+    ) -> Result<Option<InboxItem>, StoreError> {
+        Ok(self.lock()?.get(&inbox_key(pot_id, item_id)).cloned())
     }
 
     fn list_inbox_items(
         &self,
         pot_id: &PotId,
-        status: Option<potpie_store_api::InboxStatus>,
+        filter: &InboxFilter,
         limit: usize,
-    ) -> Result<Vec<potpie_store_api::InboxItem>, StoreError> {
-        let guard = self
-            .items
-            .read()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-        let mut out: Vec<_> = guard
-            .iter()
-            .filter(|((p, _), item)| {
-                p == pot_id.as_str() && status.is_none_or(|s| item.status == s)
-            })
-            .map(|(_, item)| item.clone())
+    ) -> Result<Vec<InboxItem>, StoreError> {
+        let found = self
+            .lock()?
+            .values()
+            .filter(|item| item.pot_id == *pot_id && filter.matches(item))
+            .cloned()
             .collect();
-        out.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
-                .then_with(|| a.item_id.cmp(&b.item_id))
-        });
-        out.truncate(limit);
-        Ok(out)
+        Ok(InboxFilter::newest(found, limit))
     }
 
-    fn claim_inbox_item(
+    fn change_inbox_item(
         &self,
         pot_id: &PotId,
         item_id: &str,
-        actor: &str,
-        now: UtcMicros,
-        lease_secs: i64,
-    ) -> Result<potpie_store_api::InboxItem, StoreError> {
-        use potpie_store_api::InboxStatus;
-        let mut guard = self
-            .items
-            .write()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-        let Some(rec) = guard.get_mut(&(pot_id.0.clone(), item_id.to_string())) else {
-            return Err(StoreError::NotFound(format!("inbox item '{item_id}'")));
-        };
-        if rec.status.is_terminal() {
-            return Err(StoreError::Lifecycle(format!(
-                "inbox item '{item_id}' is already {:?}",
-                rec.status
-            )));
-        }
-        if rec.status == InboxStatus::Claimed {
-            let active = rec.claim_expires_at.is_some_and(|exp| exp > now)
-                && rec.claimed_by.as_deref() != Some(actor);
-            if active {
-                return Err(StoreError::Lifecycle(format!(
-                    "inbox item '{item_id}' is actively claimed by {:?}",
-                    rec.claimed_by
-                )));
-            }
-        }
-        rec.status = InboxStatus::Claimed;
-        rec.claimed_by = Some(actor.to_string());
-        rec.claimed_at = Some(now);
-        rec.claim_expires_at = Some(UtcMicros(
-            now.0
-                .saturating_add(lease_secs.max(1).saturating_mul(UtcMicros::MICROS_PER_SEC)),
-        ));
-        Ok(rec.clone())
-    }
-
-    fn mark_inbox_applied(
-        &self,
-        pot_id: &PotId,
-        item_id: &str,
-        actor: &str,
-        now: UtcMicros,
-        plan_id: Option<String>,
-        mutation_id: Option<String>,
-    ) -> Result<potpie_store_api::InboxItem, StoreError> {
-        use potpie_store_api::InboxStatus;
-        let mut guard = self
-            .items
-            .write()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-        let Some(rec) = guard.get_mut(&(pot_id.0.clone(), item_id.to_string())) else {
-            return Err(StoreError::NotFound(format!("inbox item '{item_id}'")));
-        };
-        if rec.status.is_terminal() {
-            return Err(StoreError::Lifecycle(format!(
-                "inbox item '{item_id}' is already {:?}",
-                rec.status
-            )));
-        }
-        rec.status = InboxStatus::Applied;
-        rec.closed_by = Some(actor.to_string());
-        rec.closed_at = Some(now);
-        rec.linked_plan_id = plan_id;
-        rec.linked_mutation_id = mutation_id;
-        Ok(rec.clone())
-    }
-
-    fn mark_inbox_rejected(
-        &self,
-        pot_id: &PotId,
-        item_id: &str,
-        actor: &str,
-        now: UtcMicros,
-        reason: String,
-    ) -> Result<potpie_store_api::InboxItem, StoreError> {
-        use potpie_store_api::InboxStatus;
-        let mut guard = self
-            .items
-            .write()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-        let Some(rec) = guard.get_mut(&(pot_id.0.clone(), item_id.to_string())) else {
-            return Err(StoreError::NotFound(format!("inbox item '{item_id}'")));
-        };
-        if rec.status.is_terminal() {
-            return Err(StoreError::Lifecycle(format!(
-                "inbox item '{item_id}' is already {:?}",
-                rec.status
-            )));
-        }
-        rec.status = InboxStatus::Rejected;
-        rec.closed_by = Some(actor.to_string());
-        rec.closed_at = Some(now);
-        rec.rejection_reason = Some(reason);
-        Ok(rec.clone())
-    }
-
-    fn close_inbox_item(
-        &self,
-        pot_id: &PotId,
-        item_id: &str,
-        actor: &str,
-        now: UtcMicros,
-    ) -> Result<potpie_store_api::InboxItem, StoreError> {
-        use potpie_store_api::InboxStatus;
-        let mut guard = self
-            .items
-            .write()
-            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
-        let Some(rec) = guard.get_mut(&(pot_id.0.clone(), item_id.to_string())) else {
-            return Err(StoreError::NotFound(format!("inbox item '{item_id}'")));
-        };
-        if rec.status.is_terminal() {
-            return Err(StoreError::Lifecycle(format!(
-                "inbox item '{item_id}' is already {:?}",
-                rec.status
-            )));
-        }
-        rec.status = InboxStatus::Closed;
-        rec.closed_by = Some(actor.to_string());
-        rec.closed_at = Some(now);
-        Ok(rec.clone())
+        change: &InboxChange,
+    ) -> Result<Option<(InboxItem, Option<InboxRefusal>)>, StoreError> {
+        let mut items = self.lock()?;
+        Ok(items.get_mut(&inbox_key(pot_id, item_id)).map(|item| {
+            let refusal = item.apply(change);
+            (item.clone(), refusal)
+        }))
     }
 }
 

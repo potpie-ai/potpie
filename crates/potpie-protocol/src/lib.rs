@@ -23,10 +23,10 @@ pub use catalog::{
     OperationSet, OperationSpec, Payload, Safety, Served,
 };
 pub use envelope::{
-    decode_request, decode_response, encode_failure, encode_success, request_identity, Call,
-    DaemonBuild, DaemonStatusResult, DestructiveIntent, HandshakePayload, HandshakeResult,
-    LifecycleState, OperationRequest, Request, RequestBody, Response, ResponseValue, Selector,
-    ShutdownResult,
+    decode_payload, decode_request, decode_response, encode_failure, encode_success,
+    request_identity, Call, DaemonBuild, DaemonStatusResult, DestructiveIntent, HandshakePayload,
+    HandshakeResult, LifecycleState, OperationRequest, Request, RequestBody, Response,
+    ResponseValue, Selector, ShutdownResult,
 };
 pub use error::{BoundaryError, ErrorCategory, RetryPosture};
 pub use policy::{http_status, is_confirmed, ProtocolRange, TicketScope};

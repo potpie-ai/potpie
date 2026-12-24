@@ -9,6 +9,7 @@
 pub mod claims;
 pub mod fts;
 pub mod identity;
+pub mod inbox;
 pub mod journal;
 pub mod mutations;
 pub mod ontology;

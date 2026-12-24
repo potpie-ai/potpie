@@ -22,19 +22,22 @@ use potpie_core::ranking::{
 };
 use potpie_core::snapshot::{normalize_snapshot_v2, validate_snapshot_merge};
 use potpie_embed_onnx::{ConfigurableEmbedder, EmbedderMode};
-use potpie_protocol::{BoundaryError, ErrorCategory, Operation, RetryPosture};
+use potpie_protocol::{
+    BoundaryError, Call, ErrorCategory, Operation, OperationResult, Payload, ResponseValue,
+    RetryPosture,
+};
 use potpie_store_api::{
     ClaimQuery, ClaimQueryFilter, Embedder, EntityKey, Fingerprint, GraphAnalytics,
-    GraphInspection, GraphJournal, GraphMutationDoor, GraphSnapshot, InboxStatus, InboxStore,
-    LocalStoreOptions, MutationExecutionLookup, MutationId, NewInboxItem, PlanId, PlanRecord,
-    PlanStatus, PlanStore, PotId, PreparedMutation, ProvenanceContext, ReserveOutcome,
-    ResourceChunk, ResourceDocument, ResourceIndex, ResourceStore, Revision, StoreError,
-    VectorIndex, WriteDisposition,
+    GraphInspection, GraphJournal, GraphMutationDoor, GraphSnapshot, InboxStore, LocalStoreOptions,
+    MutationExecutionLookup, MutationId, PlanId, PlanRecord, PlanStatus, PlanStore, PotId,
+    PreparedMutation, ProvenanceContext, ReserveOutcome, ResourceChunk, ResourceDocument,
+    ResourceIndex, ResourceStore, Revision, StoreError, VectorIndex, WriteDisposition,
 };
 use roaring::RoaringBitmap;
 use sha2::{Digest, Sha256};
 
 use crate::config::ConfigStore;
+use crate::inbox;
 
 /// Resolve the active `ConfigurableEmbedder` from `ConfigStore` (`embedder`,
 /// `embedding_model`, `embedding_cache`).
@@ -323,7 +326,58 @@ where
         self.embedder.as_deref().map(|e| e as &dyn Embedder)
     }
 
-    /// Dispatch one typed `Operation` against `pot_id`.
+    /// Runs one decoded call against `pot_id`.
+    pub fn call(
+        &self,
+        pot_id: &PotId,
+        call: Call,
+        actor_id: &str,
+    ) -> Result<ResponseValue, BoundaryError> {
+        match call {
+            Call::Catalog(payload) => self.execute(pot_id, payload).map(ResponseValue::Operation),
+            Call::Extension { name, payload } => {
+                let operation = Operation::from_name(&name).ok_or_else(|| unregistered(&name))?;
+                self.dispatch(pot_id, operation, &payload.into(), actor_id)
+                    .map(ResponseValue::Extension)
+            }
+        }
+    }
+
+    /// Runs an operation that uses its typed payload and result.
+    ///
+    /// `crate::protocol::typed` names them.
+    pub fn execute(
+        &self,
+        pot_id: &PotId,
+        payload: Payload,
+    ) -> Result<OperationResult, BoundaryError> {
+        match payload {
+            Payload::InboxAdd(request) => {
+                inbox::add(self.require_inbox()?, pot_id, request).map(OperationResult::InboxAdd)
+            }
+            Payload::InboxList(request) => {
+                inbox::list(self.require_inbox()?, pot_id, &request).map(OperationResult::InboxList)
+            }
+            Payload::InboxShow(request) => {
+                inbox::show(self.require_inbox()?, pot_id, &request).map(OperationResult::InboxShow)
+            }
+            Payload::InboxClaim(request) => inbox::claim(self.require_inbox()?, pot_id, &request)
+                .map(OperationResult::InboxClaim),
+            Payload::InboxMarkApplied(request) => {
+                inbox::mark_applied(self.require_inbox()?, pot_id, &request)
+                    .map(OperationResult::InboxMarkApplied)
+            }
+            Payload::InboxMarkRejected(request) => {
+                inbox::mark_rejected(self.require_inbox()?, pot_id, &request)
+                    .map(OperationResult::InboxMarkRejected)
+            }
+            Payload::InboxClose(request) => inbox::close(self.require_inbox()?, pot_id, &request)
+                .map(OperationResult::InboxClose),
+            other => Err(unregistered(other.operation().as_str())),
+        }
+    }
+
+    /// Runs an operation that still reads and writes the draft's own shapes.
     pub fn dispatch(
         &self,
         pot_id: &PotId,
@@ -362,13 +416,6 @@ where
             Operation::ApplyPreview => self.op_apply_preview(pot_id, payload),
             Operation::DisableRollback => self.op_disable_rollback(pot_id),
             Operation::Quality => self.op_quality(pot_id),
-            Operation::InboxAdd => self.op_inbox_add(pot_id, payload, actor_id),
-            Operation::InboxList => self.op_inbox_list(pot_id, payload),
-            Operation::InboxShow => self.op_inbox_show(pot_id, payload),
-            Operation::InboxClaim => self.op_inbox_claim(pot_id, payload, actor_id),
-            Operation::InboxMarkApplied => self.op_inbox_mark_applied(pot_id, payload, actor_id),
-            Operation::InboxMarkRejected => self.op_inbox_mark_rejected(pot_id, payload, actor_id),
-            Operation::InboxClose => self.op_inbox_close(pot_id, payload, actor_id),
             Operation::ResourceImport => self.op_resource_import(pot_id, payload),
             Operation::ResourceGet => self.op_resource_get(pot_id, payload),
             Operation::ResourceList => self.op_resource_list(pot_id),
@@ -377,11 +424,7 @@ where
             Operation::ResourceIndexStatus => self.op_resource_index_status(pot_id),
             Operation::ResourceIndexBuild => self.op_resource_index_build(pot_id),
             Operation::ResourceIndexRebuild => self.op_resource_index_rebuild(pot_id),
-            other => Err(BoundaryError::protocol(
-                "operation_unknown",
-                "the requested operation is not registered",
-            )
-            .detail("operation", other.as_str())),
+            other => Err(unregistered(other.as_str())),
         }
     }
 
@@ -1539,237 +1582,16 @@ where
         }))
     }
 
-    // -----------------------------------------------------------------------
-    // Inbox operations (7 ops)
-    // -----------------------------------------------------------------------
-
-    fn require_inbox(&self) -> Result<&Arc<dyn InboxStore>, BoundaryError> {
-        self.inbox
-            .as_ref()
-            .ok_or_else(|| unavailable("inbox_unavailable", "no inbox store configured on runtime"))
-    }
-
-    fn op_inbox_add(
-        &self,
-        pot_id: &PotId,
-        payload: &serde_json::Value,
-        actor_id: &str,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let inbox = self.require_inbox()?;
-        let summary = payload
-            .get("summary")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| BoundaryError::domain("validation_error", "summary is required"))?
-            .to_string();
-        let details = payload
-            .get("details")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
-        let item_id = payload
-            .get("item_id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
-        let string_vec = |key: &str| -> Vec<String> {
-            payload
-                .get(key)
-                .and_then(serde_json::Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(serde_json::Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let created = inbox
-            .add_inbox_item(
-                pot_id,
-                NewInboxItem {
-                    item_id,
-                    summary,
-                    details,
-                    evidence: string_vec("evidence"),
-                    source_refs: string_vec("source_refs"),
-                    suspected_subgraphs: string_vec("suspected_subgraphs"),
-                    created_by: payload
-                        .get("created_by")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or(actor_id)
-                        .to_string(),
-                    created_at: now_utc_micros(),
-                },
+    fn require_inbox(&self) -> Result<&dyn InboxStore, BoundaryError> {
+        self.inbox.as_deref().ok_or_else(|| {
+            BoundaryError::domain(
+                "not_implemented",
+                "Capability not implemented: graph.inbox.store — \
+                 graph inbox persistence is not configured",
             )
-            .map_err(store_to_proto)?;
-        serde_json::to_value(created)
-            .map_err(|e| BoundaryError::domain("internal_error", e.to_string()))
-    }
-
-    fn op_inbox_list(
-        &self,
-        pot_id: &PotId,
-        payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let inbox = self.require_inbox()?;
-        let status = match payload.get("status").and_then(serde_json::Value::as_str) {
-            None | Some("") | Some("all") => None,
-            Some("pending") => Some(InboxStatus::Pending),
-            Some("claimed") => Some(InboxStatus::Claimed),
-            Some("applied") => Some(InboxStatus::Applied),
-            Some("rejected") => Some(InboxStatus::Rejected),
-            Some("closed") => Some(InboxStatus::Closed),
-            Some(other) => {
-                return Err(BoundaryError::domain(
-                    "validation_error",
-                    format!("unknown inbox status '{other}'"),
-                ));
-            }
-        };
-        let limit = payload
-            .get("limit")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(50)
-            .clamp(1, 500) as usize;
-        let items = inbox
-            .list_inbox_items(pot_id, status, limit)
-            .map_err(store_to_proto)?;
-        Ok(serde_json::json!({
-            "pot_id": pot_id.as_str(),
-            "count": items.len(),
-            "items": items,
-        }))
-    }
-
-    fn op_inbox_show(
-        &self,
-        pot_id: &PotId,
-        payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let inbox = self.require_inbox()?;
-        let item_id = payload
-            .get("item_id")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| BoundaryError::domain("validation_error", "item_id is required"))?;
-        let item = inbox
-            .get_inbox_item(pot_id, item_id)
-            .map_err(store_to_proto)?
-            .ok_or_else(|| {
-                BoundaryError::domain("not_found", format!("inbox item '{item_id}' not found"))
-            })?;
-        serde_json::to_value(item)
-            .map_err(|e| BoundaryError::domain("internal_error", e.to_string()))
-    }
-
-    fn op_inbox_claim(
-        &self,
-        pot_id: &PotId,
-        payload: &serde_json::Value,
-        actor_id: &str,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let inbox = self.require_inbox()?;
-        let item_id = payload
-            .get("item_id")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| BoundaryError::domain("validation_error", "item_id is required"))?;
-        let actor = payload
-            .get("actor")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(actor_id);
-        let lease_secs = payload
-            .get("lease_secs")
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(300)
-            .clamp(1, 86_400);
-        let item = inbox
-            .claim_inbox_item(pot_id, item_id, actor, now_utc_micros(), lease_secs)
-            .map_err(store_to_proto)?;
-        serde_json::to_value(item)
-            .map_err(|e| BoundaryError::domain("internal_error", e.to_string()))
-    }
-
-    fn op_inbox_mark_applied(
-        &self,
-        pot_id: &PotId,
-        payload: &serde_json::Value,
-        actor_id: &str,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let inbox = self.require_inbox()?;
-        let item_id = payload
-            .get("item_id")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| BoundaryError::domain("validation_error", "item_id is required"))?;
-        let actor = payload
-            .get("actor")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(actor_id);
-        let plan_id = payload
-            .get("plan_id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
-        let mutation_id = payload
-            .get("mutation_id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
-        let item = inbox
-            .mark_inbox_applied(
-                pot_id,
-                item_id,
-                actor,
-                now_utc_micros(),
-                plan_id,
-                mutation_id,
-            )
-            .map_err(store_to_proto)?;
-        serde_json::to_value(item)
-            .map_err(|e| BoundaryError::domain("internal_error", e.to_string()))
-    }
-
-    fn op_inbox_mark_rejected(
-        &self,
-        pot_id: &PotId,
-        payload: &serde_json::Value,
-        actor_id: &str,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let inbox = self.require_inbox()?;
-        let item_id = payload
-            .get("item_id")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| BoundaryError::domain("validation_error", "item_id is required"))?;
-        let actor = payload
-            .get("actor")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(actor_id);
-        let reason = payload
-            .get("reason")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| BoundaryError::domain("validation_error", "reason is required"))?
-            .to_string();
-        let item = inbox
-            .mark_inbox_rejected(pot_id, item_id, actor, now_utc_micros(), reason)
-            .map_err(store_to_proto)?;
-        serde_json::to_value(item)
-            .map_err(|e| BoundaryError::domain("internal_error", e.to_string()))
-    }
-
-    fn op_inbox_close(
-        &self,
-        pot_id: &PotId,
-        payload: &serde_json::Value,
-        actor_id: &str,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let inbox = self.require_inbox()?;
-        let item_id = payload
-            .get("item_id")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| BoundaryError::domain("validation_error", "item_id is required"))?;
-        let actor = payload
-            .get("actor")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(actor_id);
-        let item = inbox
-            .close_inbox_item(pot_id, item_id, actor, now_utc_micros())
-            .map_err(store_to_proto)?;
-        serde_json::to_value(item)
-            .map_err(|e| BoundaryError::domain("internal_error", e.to_string()))
+            .detail("detail", "graph inbox persistence is not configured")
+            .next_action("Use a host profile that wires GraphInboxStorePort.")
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -2211,6 +2033,14 @@ pub fn store_to_proto(err: StoreError) -> BoundaryError {
         .retry(RetryPosture::Unsafe),
         StoreError::Internal(msg) => unavailable("internal_error", msg),
     }
+}
+
+fn unregistered(operation: &str) -> BoundaryError {
+    BoundaryError::protocol(
+        "operation_unknown",
+        "the requested operation is not registered",
+    )
+    .detail("operation", operation)
 }
 
 /// The engine cannot answer now, and the same request may be sent again.

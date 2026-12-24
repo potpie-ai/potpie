@@ -277,17 +277,19 @@ def test_inbox_and_sqlite_fts5_resources_persist_across_reopen(tmp_path: Path) -
     with create_engine(home_dir=home, pot_id="pot-full", memory_budget_mb=0) as eng:
         added_out = eng.inbox_add("Verify OAuth token expiry", evidence=["incident-7"])
         assert isinstance(added_out, Success)
-        added = added_out.value
+        added = added_out.value["item"]
         item_id = added["item_id"]
         assert added["status"] == "pending"
 
-        claimed_out = eng.inbox_claim(item_id, actor="triage-bot", lease_secs=60)
+        claimed_out = eng.inbox_claim(item_id, claimed_by="triage-bot")
         assert isinstance(claimed_out, Success)
-        assert claimed_out.value["status"] == "claimed"
+        assert claimed_out.value["item"]["status"] == "claimed"
 
-        applied_out = eng.inbox_mark_applied(item_id, plan_id="plan-42")
+        applied_out = eng.inbox_mark_applied(
+            item_id, closed_by="triage-bot", linked_plan_id="plan-42"
+        )
         assert isinstance(applied_out, Success)
-        assert applied_out.value["status"] == "applied"
+        assert applied_out.value["item"]["status"] == "applied"
 
         imp_out = eng.resource_import(
             "oauth-spec",
@@ -301,8 +303,8 @@ def test_inbox_and_sqlite_fts5_resources_persist_across_reopen(tmp_path: Path) -
     with create_engine(home_dir=home, pot_id="pot-full", memory_budget_mb=0) as eng2:
         shown_out = eng2.inbox_show(item_id)
         assert isinstance(shown_out, Success)
-        assert shown_out.value["status"] == "applied"
-        assert shown_out.value["linked_plan_id"] == "plan-42"
+        assert shown_out.value["item"]["status"] == "applied"
+        assert shown_out.value["item"]["linked_plan_id"] == "plan-42"
 
         idx_out = eng2.resource_index_status()
         assert isinstance(idx_out, Success)

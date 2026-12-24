@@ -12,6 +12,8 @@ pub mod conformance;
 use std::collections::BTreeMap;
 
 use potpie_core::claims::{ClaimRow, UtcMicros};
+use potpie_core::inbox::refuse_change;
+pub use potpie_core::inbox::{InboxRefusal, InboxStatus};
 use potpie_core::journal::{
     AccessLevel, CommitReceipt, JournalState, ResourceGuard, RestoreMode, RestorePlan,
 };
@@ -558,22 +560,6 @@ pub trait Embedder: Send + Sync {
 // Inbox Store (Graph V2 staging queue)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InboxStatus {
-    Pending,
-    Claimed,
-    Applied,
-    Rejected,
-    Closed,
-}
-
-impl InboxStatus {
-    pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::Applied | Self::Rejected | Self::Closed)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxItem {
     pub item_id: String,
@@ -584,7 +570,7 @@ pub struct InboxItem {
     pub evidence: Vec<String>,
     pub source_refs: Vec<String>,
     pub suspected_subgraphs: Vec<String>,
-    pub created_by: String,
+    pub created_by: serde_json::Map<String, serde_json::Value>,
     pub created_at: UtcMicros,
     pub claimed_by: Option<String>,
     pub claimed_at: Option<UtcMicros>,
@@ -596,64 +582,150 @@ pub struct InboxItem {
     pub rejection_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NewInboxItem {
-    pub item_id: Option<String>,
-    pub summary: String,
-    pub details: Option<String>,
-    pub evidence: Vec<String>,
-    pub source_refs: Vec<String>,
-    pub suspected_subgraphs: Vec<String>,
-    pub created_by: String,
-    pub created_at: UtcMicros,
+/// One actor's attempt to move an item on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxChange {
+    pub actor: String,
+    pub now: UtcMicros,
+    pub step: InboxStep,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboxStep {
+    /// Takes the item, or renews the actor's own claim, until `lease_end`.
+    Claim {
+        lease_end: UtcMicros,
+    },
+    Apply {
+        plan_id: Option<String>,
+        mutation_id: Option<String>,
+    },
+    Reject {
+        reason: String,
+    },
+    Close {
+        plan_id: Option<String>,
+        mutation_id: Option<String>,
+        reason: Option<String>,
+    },
+}
+
+impl InboxItem {
+    /// Applies `change`, or leaves the item as it is and says why.
+    pub fn apply(&mut self, change: &InboxChange) -> Option<InboxRefusal> {
+        let refusal = refuse_change(
+            self.status,
+            self.claimed_by.as_deref(),
+            self.claim_expires_at,
+            &change.actor,
+            change.now,
+        );
+        if refusal.is_some() {
+            return refusal;
+        }
+        let actor = Some(change.actor.clone());
+        let (status, plan_id, mutation_id, reason) = match change.step.clone() {
+            InboxStep::Claim { lease_end } => {
+                self.status = InboxStatus::Claimed;
+                self.claimed_by = actor;
+                self.claimed_at = Some(change.now);
+                self.claim_expires_at = Some(lease_end);
+                return None;
+            }
+            InboxStep::Apply {
+                plan_id,
+                mutation_id,
+            } => (InboxStatus::Applied, plan_id, mutation_id, None),
+            InboxStep::Reject { reason } => (InboxStatus::Rejected, None, None, Some(reason)),
+            InboxStep::Close {
+                plan_id,
+                mutation_id,
+                reason,
+            } => (InboxStatus::Closed, plan_id, mutation_id, reason),
+        };
+        self.status = status;
+        self.closed_by = actor;
+        self.closed_at = Some(change.now);
+        self.linked_plan_id = plan_id;
+        self.linked_mutation_id = mutation_id;
+        self.rejection_reason = reason;
+        None
+    }
+}
+
+/// Which items a worklist holds. An empty filter matches every item.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InboxFilter {
+    pub statuses: Vec<InboxStatus>,
+    pub claimed_by: Option<String>,
+    pub suspected_subgraph: Option<String>,
+    /// Matches a source reference or a piece of evidence.
+    pub source_ref: Option<String>,
+    pub since: Option<UtcMicros>,
+    pub until: Option<UtcMicros>,
+}
+
+impl InboxFilter {
+    pub fn matches(&self, item: &InboxItem) -> bool {
+        let in_window = |at: UtcMicros| {
+            self.since.is_none_or(|since| at >= since) && self.until.is_none_or(|until| at <= until)
+        };
+        (self.statuses.is_empty() || self.statuses.contains(&item.status))
+            && (self.claimed_by.is_none() || self.claimed_by == item.claimed_by)
+            && self
+                .suspected_subgraph
+                .as_ref()
+                .is_none_or(|wanted| item.suspected_subgraphs.contains(wanted))
+            && self.source_ref.as_ref().is_none_or(|wanted| {
+                item.source_refs.contains(wanted) || item.evidence.contains(wanted)
+            })
+            && [Some(item.created_at), item.claimed_at, item.closed_at]
+                .into_iter()
+                .flatten()
+                .any(in_window)
+    }
+
+    /// Keeps the `limit` items that changed last, newest first.
+    pub fn newest(mut items: Vec<InboxItem>, limit: usize) -> Vec<InboxItem> {
+        items.sort_by(|a, b| {
+            let changed = |item: &InboxItem| {
+                item.closed_at
+                    .or(item.claimed_at)
+                    .unwrap_or(item.created_at)
+            };
+            changed(b)
+                .cmp(&changed(a))
+                .then_with(|| a.item_id.cmp(&b.item_id))
+        });
+        items.truncate(limit);
+        items
+    }
 }
 
 pub trait InboxStore: Send + Sync {
-    fn add_inbox_item(&self, pot_id: &PotId, item: NewInboxItem) -> Result<InboxItem, StoreError>;
+    /// Adds an item. Its `item_id` must be new to its pot.
+    fn add_inbox_item(&self, item: &InboxItem) -> Result<(), StoreError>;
     fn get_inbox_item(
         &self,
         pot_id: &PotId,
         item_id: &str,
     ) -> Result<Option<InboxItem>, StoreError>;
+    /// Up to `limit` matching items, in the order of [`InboxFilter::newest`].
     fn list_inbox_items(
         &self,
         pot_id: &PotId,
-        status: Option<InboxStatus>,
+        filter: &InboxFilter,
         limit: usize,
     ) -> Result<Vec<InboxItem>, StoreError>;
-    /// Atomically claim a `Pending` item or take over an expired `Claimed` lease.
-    fn claim_inbox_item(
+    /// Runs [`InboxItem::apply`] and stores the item in one transaction
+    /// (INB-4). Returns the item as it is stored now, and the refusal if it did
+    /// not change, or `None` when the pot has no such item.
+    fn change_inbox_item(
         &self,
         pot_id: &PotId,
         item_id: &str,
-        actor: &str,
-        now: UtcMicros,
-        lease_secs: i64,
-    ) -> Result<InboxItem, StoreError>;
-    fn mark_inbox_applied(
-        &self,
-        pot_id: &PotId,
-        item_id: &str,
-        actor: &str,
-        now: UtcMicros,
-        plan_id: Option<String>,
-        mutation_id: Option<String>,
-    ) -> Result<InboxItem, StoreError>;
-    fn mark_inbox_rejected(
-        &self,
-        pot_id: &PotId,
-        item_id: &str,
-        actor: &str,
-        now: UtcMicros,
-        reason: String,
-    ) -> Result<InboxItem, StoreError>;
-    fn close_inbox_item(
-        &self,
-        pot_id: &PotId,
-        item_id: &str,
-        actor: &str,
-        now: UtcMicros,
-    ) -> Result<InboxItem, StoreError>;
+        change: &InboxChange,
+    ) -> Result<Option<(InboxItem, Option<InboxRefusal>)>, StoreError>;
 }
 
 // ---------------------------------------------------------------------------
