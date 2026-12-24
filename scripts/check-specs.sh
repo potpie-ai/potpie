@@ -36,6 +36,7 @@ run_tlc() {
 # A weakened version of a contract must fail on the property that it breaks.
 expect_violation() {
   local module="$1" cfg="$2" property="$3" out
+  local message="${4:-(Invariant|Action property) $property is violated}"
   out="$(mktemp)"
   if run_tlc "$module" "$cfg" >"$out" 2>&1; then
     cat "$out"
@@ -43,7 +44,7 @@ expect_violation() {
     echo "$cfg passed, but it must violate $property" >&2
     exit 1
   fi
-  if ! grep -Eq "(Invariant|Action property) $property is violated" "$out"; then
+  if ! grep -Eq "$message" "$out"; then
     cat "$out"
     rm -f "$out"
     echo "$cfg failed, but not on $property" >&2
@@ -91,6 +92,22 @@ echo "== Rust-port DocumentHalf without each part of its stamp (must fail) =="
 expect_violation DocumentHalf DocumentHalfReplay.cfg NewerChangeStays
 expect_violation DocumentHalf DocumentHalfUpTo.cfg NewerChangeStays
 expect_violation DocumentHalf DocumentHalfStamp.cfg DoneIsDone
+
+echo
+echo "== Rust-port ClaimIndex contract (vectors beside LMDB, two processes) =="
+run_tlc ClaimIndex ClaimIndex.cfg
+
+echo
+echo "== Rust-port ClaimIndex without each of its seven guards (must fail) =="
+expect_violation ClaimIndex ClaimIndexSplit.cfg MeasuredIsCurrent
+expect_violation ClaimIndex ClaimIndexRecheck.cfg MeasuredIsCurrent
+expect_violation ClaimIndex ClaimIndexCompare.cfg MeasuredIsCurrent
+expect_violation ClaimIndex ClaimIndexSync.cfg MeasuredIsDurable
+expect_violation ClaimIndex ClaimIndexRemap.cfg SlotsAreCurrent
+expect_violation ClaimIndex ClaimIndexNested.cfg NoCircularWait
+# TLC does not name a liveness property, but this version checks only one.
+expect_violation ClaimIndex ClaimIndexTurnstile.cfg DrainFinishes \
+  "Temporal properties were violated"
 
 echo
 echo "All Rust-port TLA+ specifications passed."

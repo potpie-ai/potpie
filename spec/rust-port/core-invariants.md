@@ -282,3 +282,25 @@ A host can fill a pot from several repositories, or from other sources that it n
 - **VIS-8 (Writes):** A write is checked against all claims, because a hidden claim can conflict with it or be the same claim. A write that would end a hidden claim is refused with `scope_restricted`, because nobody should overrule what they cannot read. The refusal names no hidden record. A document's own structure is the exception: an import or a delete ends all of it (DOC-3), and its answer names only claims that the reader sees.
 
 The conformance suite in `potpie-store-api` runs VIS-4 against each store: the answer for a restricted reader must equal the answer from a pot that never had the hidden records.
+
+## 22. Claim Vectors (`potpie_store_api::ClaimIndex`)
+
+The claims of a pot are in LMDB. Their vectors are in files beside it, because a scan over dense files is faster and the files can be made again from the claims. The two share no transaction, and the agent's process and the daemon can use one pot at the same time.
+
+- **IDX-1 (Marked in the Commit):** The transaction that writes a claim marks it as pending if its text is new or changed, or if the claim is gone. The delta, the revision, the journal, the receipt and the marks land together or not at all.
+- **IDX-2 (Never the Answer of a Write):** Embedding starts after the commit. If it fails, the write has still landed, its answer says so, and the marks stay for the next drain.
+- **IDX-3 (Only Current Vectors):** A search measures only claims that are not pending. A pending claim is still found by its words. A read never embeds a stored claim.
+- **IDX-4 (Order of a Drain):** A drain embeds without a lock. Then it locks the files, skips every claim whose mark changed meanwhile, writes the vectors, syncs the files, and clears the marks that are still the same. If it stops anywhere, the marks are still there and the next drain does the work again.
+- **IDX-5 (One Writer, Many Readers):** A drain holds the file lock alone, and searches share it. The system releases the lock of a dead process. Every writer raises the generation of the files before it changes them. A process that finds another generation reads the slots and maps the vectors again before it uses them.
+- **IDX-6 (Lock Order):** Nobody waits for the file lock inside an LMDB transaction. A drain that holds the file lock may have to grow the map, and growing waits for the readers of its process.
+- **IDX-7 (Turnstile):** A search passes a second lock before it shares the files, and a waiting drain holds that lock. Searches that overlap can therefore not keep a drain waiting forever.
+- **IDX-8 (One Embedder):** The files name their embedder. Another embedder is refused until the index is made again, which marks every claim before it empties the files.
+
+A vector has the ordinal of its claim in LMDB, which no other claim ever gets. A vector that is left behind is therefore never measured.
+
+`tla/ClaimIndex.tla` checks IDX-1 and IDX-3 to IDX-7 with two processes, a claim that changes, processes that die at every step and a power failure. Seven weaker versions must fail: a mark that is set after the commit, a drain that does not look again under the lock, one that clears every mark, one that does not sync, a process that keeps its old slots, a search that waits inside its LMDB read, and a lock without the turnstile.
+
+### Two processes on one pot
+
+- **MAP-1 (Growth):** A process that needs more room grows the map of the pot. Another process that finds the map larger than its own takes over the new size and runs its transaction again. The caller of either sees no error.
+- **MAP-2 (Cached Bitmaps):** A cached bitmap belongs to the revision of the transaction that reads it. A write that changes a bitmap always changes the revision, so a process never answers from a bitmap that another process has replaced.
