@@ -14,8 +14,8 @@ use potpie_core::mutations::{
     GraphEntityRef, MutationActor, MutationBatch, SemanticMutation, SemanticMutationRequest,
 };
 use potpie_core::ontology::{
-    EdgeType, EndpointPattern, EntityLabel, RecordType, SemanticMutationOp, SourceAuthority,
-    TruthClass, GRAPH_CONTRACT_VERSION, ONTOLOGY_VERSION,
+    EdgeType, EndpointPattern, EntityLabel, SemanticMutationOp, SourceAuthority, TruthClass,
+    GRAPH_CONTRACT_VERSION,
 };
 use potpie_core::snapshot::{normalize_snapshot_v2, validate_snapshot_merge};
 use potpie_embed_onnx::{ConfigurableEmbedder, EmbedderMode};
@@ -26,8 +26,8 @@ use potpie_protocol::{
     ResponseValue, RetryPosture,
 };
 use potpie_store_api::{
-    ClaimQuery, ClaimQueryFilter, Embedder, EntityKey, Fingerprint, GraphAnalytics,
-    GraphInspection, GraphJournal, GraphMutationDoor, GraphSnapshot, InboxStore, LocalStoreOptions,
+    ClaimQuery, ClaimQueryFilter, Embedder, Fingerprint, GraphAnalytics, GraphInspection,
+    GraphJournal, GraphMutationDoor, GraphSnapshot, InboxStore, LocalStoreOptions,
     MutationExecutionLookup, MutationId, MutationResult, PlanId, PlanRecord, PlanStatus, PlanStore,
     PotId, PreparedMutation, ProvenanceContext, ReserveOutcome, ResourceChunk, ResourceDocument,
     ResourceIndex, ResourceStore, Revision, StoreError, VectorIndex, WriteDisposition,
@@ -38,7 +38,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::ConfigStore;
 use crate::read::Question;
-use crate::{inbox, inspection, read, record};
+use crate::{inbox, inspection, read, record, workbench};
 
 /// The least similarity of a claim that contains the query word for word.
 const QUOTED_SIMILARITY: f64 = 0.85;
@@ -406,6 +406,12 @@ where
                 let written = self.write(pot_id, &prepared.request, None, "record", actor_id);
                 record::receipt(pot_id, &prepared, written).map(OperationResult::Record)
             }
+            Payload::Catalog(request) => {
+                workbench::catalog(&request, self.match_mode()).map(OperationResult::Catalog)
+            }
+            Payload::Describe(request) => {
+                workbench::describe(&request).map(OperationResult::Describe)
+            }
             Payload::Neighborhood(request) => {
                 inspection::neighborhood(&*self.graph, pot_id, &request)
                     .map(OperationResult::Neighborhood)
@@ -438,13 +444,11 @@ where
         actor_id: &str,
     ) -> Result<serde_json::Value, BoundaryError> {
         match operation {
-            Operation::Catalog => self.op_catalog(pot_id),
             Operation::Mutate => self.op_mutate(pot_id, payload, actor_id),
             Operation::Propose => self.op_propose(pot_id, payload, actor_id),
             Operation::Commit => self.op_commit(pot_id, payload),
             Operation::CommitStatus => self.op_commit_status(pot_id, payload),
             Operation::History => self.op_history(pot_id, payload),
-            Operation::Describe => self.op_describe(pot_id, payload),
             Operation::Read => self.op_read(pot_id, payload),
             Operation::SearchEntities => self.op_search_entities(pot_id, payload),
             Operation::ExportSnapshot => self.op_export_snapshot(pot_id),
@@ -497,6 +501,14 @@ where
         Ok(())
     }
 
+    /// How this runtime compares a query with a claim.
+    fn match_mode(&self) -> &'static str {
+        match self.embedder {
+            Some(_) => "vector",
+            None => "lexical",
+        }
+    }
+
     /// Matches `DefaultGraphService.data_plane_status`.
     fn data_plane_status(&self, pot_id: &PotId) -> Result<DataPlaneStatus, BoundaryError> {
         let summary = self.graph.claim_summary(pot_id).map_err(store_to_proto)?;
@@ -525,55 +537,9 @@ where
                 ),
                 ("claim_count".to_owned(), json!(summary.claims)),
             ]),
-            match_mode: match self.embedder {
-                Some(_) => "vector".to_owned(),
-                None => "lexical".to_owned(),
-            },
+            match_mode: self.match_mode().to_owned(),
             detail: None,
         })
-    }
-
-    fn op_catalog(&self, pot_id: &PotId) -> Result<serde_json::Value, BoundaryError> {
-        let counts = self.graph.counts(pot_id).map_err(store_to_proto)?;
-        let freshness = self.graph.freshness(pot_id).map_err(store_to_proto)?;
-        let entity_types: Vec<serde_json::Value> = EntityLabel::ALL
-            .iter()
-            .map(|lbl| {
-                let spec = lbl.spec();
-                serde_json::json!({
-                    "label": spec.name,
-                    "key_prefix": spec.key_prefix,
-                    "count": counts.entities_by_label.get(spec.name).copied().unwrap_or(0),
-                })
-            })
-            .collect();
-        let predicates: Vec<serde_json::Value> = EdgeType::ALL
-            .iter()
-            .map(|edge| {
-                let spec = edge.spec();
-                serde_json::json!({
-                    "predicate": spec.name,
-                    "subgraph": subgraph_for_predicate(spec.name),
-                    "singleton": spec.singleton,
-                    "category": spec.category,
-                    "count": counts.claims_by_predicate.get(spec.name).copied().unwrap_or(0),
-                })
-            })
-            .collect();
-        let record_types: Vec<&str> = RecordType::ALL.iter().map(|r| r.spec().name).collect();
-
-        Ok(serde_json::json!({
-            "pot_id": pot_id.as_str(),
-            "contract_version": GRAPH_CONTRACT_VERSION,
-            "ontology_version": ONTOLOGY_VERSION,
-            "entity_count": counts.entity_count,
-            "active_claim_count": counts.active_claim_count,
-            "total_claim_count": counts.total_claim_count,
-            "entity_types": entity_types,
-            "predicates": predicates,
-            "record_types": record_types,
-            "freshness": freshness,
-        }))
     }
 
     fn op_mutate(
@@ -1066,62 +1032,6 @@ where
             .into_iter()
             .map(|(id, score)| (id, f64::from(score).clamp(0.0, 1.0)))
             .collect())
-    }
-
-    fn op_describe(
-        &self,
-        pot_id: &PotId,
-        payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, BoundaryError> {
-        let key_str = payload
-            .get("key")
-            .or_else(|| payload.get("entity_key"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| BoundaryError::domain("validation_error", "key is required"))?;
-        let ek = EntityKey(key_str.to_string());
-
-        let labels_map = self
-            .graph
-            .entity_labels(pot_id, std::slice::from_ref(&ek))
-            .map_err(store_to_proto)?;
-        let props_map = self
-            .graph
-            .entity_properties_many(pot_id, std::slice::from_ref(&ek))
-            .map_err(store_to_proto)?;
-
-        if !labels_map.contains_key(&ek) {
-            return Err(BoundaryError::domain(
-                "entity_not_found",
-                format!("no entity matching '{key_str}'"),
-            ));
-        }
-
-        let outgoing = self
-            .graph
-            .find_claims(&ClaimQueryFilter {
-                pot_id: pot_id.as_str().to_string(),
-                subject_keys: vec![key_str.to_string()],
-                ..Default::default()
-            })
-            .map_err(store_to_proto)?;
-        let incoming = self
-            .graph
-            .find_claims(&ClaimQueryFilter {
-                pot_id: pot_id.as_str().to_string(),
-                object_keys: vec![key_str.to_string()],
-                ..Default::default()
-            })
-            .map_err(store_to_proto)?;
-
-        Ok(serde_json::json!({
-            "pot_id": pot_id.as_str(),
-            "key": key_str,
-            "labels": labels_map.get(&ek).cloned().unwrap_or_default(),
-            "properties": props_map.get(&ek).cloned().unwrap_or_default(),
-            "outgoing_claims": outgoing,
-            "incoming_claims": incoming,
-        }))
     }
 
     fn op_read(

@@ -299,10 +299,19 @@ enum GraphCmd {
         #[command(subcommand)]
         action: InboxCmd,
     },
-    Catalog,
+    /// The views, types and writes that the graph offers.
+    Catalog {
+        #[arg(long)]
+        subgraph: Option<String>,
+    },
     Status,
+    /// The contract of one subgraph, or of one of its views.
     Describe {
-        key: String,
+        subgraph: String,
+        #[arg(long)]
+        view: Option<String>,
+        #[arg(long)]
+        examples: bool,
     },
     Read {
         #[arg(long)]
@@ -659,9 +668,13 @@ async fn run_graph(
     let client = DaemonClient::connect(home, true).await?;
     match action {
         GraphCmd::Inbox { action } => run_inbox(&client, pot_ref, action).await,
-        GraphCmd::Catalog => {
+        GraphCmd::Catalog { subgraph } => {
             client
-                .call(Operation::Catalog, pot_ref, serde_json::json!({}))
+                .call(
+                    Operation::Catalog,
+                    pot_ref,
+                    serde_json::json!({ "subgraph": subgraph }),
+                )
                 .await
         }
         GraphCmd::Status => {
@@ -669,12 +682,20 @@ async fn run_graph(
                 .call(Operation::DataPlaneStatus, pot_ref, serde_json::json!({}))
                 .await
         }
-        GraphCmd::Describe { key } => {
+        GraphCmd::Describe {
+            subgraph,
+            view,
+            examples,
+        } => {
             client
                 .call(
                     Operation::Describe,
                     pot_ref,
-                    serde_json::json!({ "key": key }),
+                    serde_json::json!({
+                        "subgraph": subgraph,
+                        "view": view,
+                        "include_examples": examples,
+                    }),
                 )
                 .await
         }

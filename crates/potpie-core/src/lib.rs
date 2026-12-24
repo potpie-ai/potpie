@@ -19,3 +19,4 @@ pub mod ranking;
 pub mod record;
 pub mod repository;
 pub mod snapshot;
+pub mod workbench;

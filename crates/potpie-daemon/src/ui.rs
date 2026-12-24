@@ -25,7 +25,7 @@ use potpie_core::identity::entity_key_prefix;
 use potpie_core::inspection::{Overview, Walk};
 use potpie_core::journal::RestoreMode;
 use potpie_core::ontology::EntityLabel;
-use potpie_protocol::requests::DataPlaneStatusRequest;
+use potpie_protocol::requests::{CatalogRequest, DataPlaneStatusRequest};
 use potpie_protocol::{BoundaryError, Operation, OperationResult, Payload};
 use potpie_runtime::config::{LocalPotCatalog, LocalStateError};
 use potpie_runtime::endpoint::{constant_time_eq, OperationEndpoint};
@@ -585,13 +585,9 @@ where
         Ok(id) => id,
         Err(r) => return r,
     };
-    match state.endpoint.runtime().dispatch(
-        &pot_id,
-        Operation::Catalog,
-        &serde_json::json!({}),
-        "ui",
-    ) {
-        Ok(val) => Json(val).into_response(),
+    let request = Payload::Catalog(CatalogRequest::default());
+    match state.endpoint.runtime().execute(&pot_id, request, "ui") {
+        Ok(catalog) => Json(catalog).into_response(),
         Err(e) => proto_to_ui_error(e),
     }
 }

@@ -104,6 +104,16 @@ def test_lmdb_engine_lifecycle_reopen_persistence_and_rollback(tmp_path: Path) -
     assert isinstance(sr, Success)
     assert len(sr.value["items"]) == 1
 
+    views = engine.catalog(subgraph="knowledge")
+    assert isinstance(views, Success)
+    assert [v["view"] for v in views.value["views"]] == [
+        "document_context",
+        "document_passages",
+    ]
+    contract = engine.describe("debugging", view="prior_occurrences")
+    assert isinstance(contract, Success)
+    assert contract.value["document"]["view"]["name"] == "debugging.prior_occurrences"
+
     around = engine.neighborhood("service:billing-api", predicates=["uses"], limit=1)
     assert isinstance(around, Success)
     assert [n["key"] for n in around.value["nodes"]] == [

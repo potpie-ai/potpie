@@ -23,9 +23,9 @@ use tokio::sync::Notify;
 use potpie_protocol::{
     decode_request, encode_failure, encode_success, http_status, is_confirmed, request_identity,
     BoundaryError, Call, Control, DaemonBuild, DaemonStatusResult, ErrorCategory, HandshakePayload,
-    HandshakeResult, Operation, OperationRequest, RequestBody, ResponseValue, RetryPosture,
-    Selector, Served, ShutdownResult, TicketScope, DEFAULT_MAX_REQUEST_BYTES, PROTOCOL_RANGE,
-    PROTOCOL_VERSION,
+    HandshakeResult, Operation, OperationRequest, OperationResult, Payload, RequestBody,
+    ResponseValue, RetryPosture, Selector, Served, ShutdownResult, TicketScope,
+    DEFAULT_MAX_REQUEST_BYTES, PROTOCOL_RANGE, PROTOCOL_VERSION,
 };
 
 use crate::config::LocalPotCatalog;
@@ -33,6 +33,7 @@ use crate::coordinator::OperationCoordinator;
 use crate::protocol::{conflict_requirements, draft_catalog_fingerprint, implemented, served};
 use crate::selection::{catalog_unavailable, select};
 use crate::service::EngineRuntime;
+use crate::workbench;
 
 pub const STATELESS_TICKET: &str = "stateless";
 pub const HOST_CONTROL_REFUSED: &str = "host_control_refused";
@@ -537,6 +538,13 @@ where
             Call::Extension { name, .. } => Operation::from_name(name),
         }
         .ok_or_else(|| failed(internal(request_id)))?;
+
+        // The contract is the same for every pot, so this selects none.
+        if let Call::Catalog(Payload::Describe(request)) = &request.call {
+            return workbench::describe(request)
+                .map(|contract| ResponseValue::Operation(OperationResult::Describe(contract)))
+                .map_err(failed);
+        }
 
         let pot_id = self.select(&request.selector, operation).map_err(failed)?;
         if !is_confirmed(
@@ -1253,6 +1261,11 @@ mod tests {
                 ask("catalog", explicit("old"), null.clone()),
                 200,
                 "pot_archived",
+            ),
+            (
+                ask("describe", explicit("none"), null.clone()),
+                200,
+                "validation_error",
             ),
             (
                 ask("commit_status", active.clone(), null.clone()),

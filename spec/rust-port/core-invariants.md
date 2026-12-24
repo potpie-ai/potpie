@@ -121,3 +121,12 @@ Kani proves the coverage of INC-2 for every count. `tests/contracts/include_fami
 - **INS-5 (Stable Cut):** Claims order by subject, object, predicate, claim key and record ID, so the same cut keeps the same claims on every store. A walk applies the order within each hop. The whole pot puts the sections of documents after everything else.
 
 Kani proves INS-2 for every depth and limit. The store conformance suite checks the other rules on each store, and random comparison with the reference covers both drawings. FalkorDB reads the outgoing claims of a hop before the incoming ones, so a limited walk in both directions can keep other claims there than the in-memory reference and the Rust stores do.
+
+## 11. The Workbench Contract (`potpie_core::workbench`)
+
+`catalog` lists the views, types and operations of the graph workbench. `describe` explains one subgraph. Both answer from `crates/potpie-core/src/workbench.json`, which is the contract of `core/graph_workbench_ontology.py` and `core/graph_views.py`.
+
+- **WB-1 (One Contract):** The file is equal to the reference's contract. It names exactly the entity types and predicates of `potpie_core::ontology`, with the same prefixes, categories and singletons. Each context family of `potpie_core::include` has the one view that the family names.
+- **WB-2 (Helpful Refusal):** An unknown subgraph or view is refused with the known names. If the caller gave the name of a context family, or a view of another subgraph, the refusal names the right view and a command that works. A known subgraph is never read as a family.
+
+A Python test compares the file with the reference, and Rust tests compare it with the Rust tables. The file is data, so it needs no proof.

@@ -163,11 +163,24 @@ class ContextEngine:
 
     # --- Graph workbench convenience methods ---
 
-    def catalog(self) -> Outcome[dict[str, Any]]:
-        return self.call("catalog")
+    def catalog(self, *, subgraph: str | None = None) -> Outcome[dict[str, Any]]:
+        return self.call("catalog", {"subgraph": subgraph})
 
-    def describe(self, key: str) -> Outcome[dict[str, Any]]:
-        return self.call("describe", {"key": key})
+    def describe(
+        self,
+        subgraph: str,
+        *,
+        view: str | None = None,
+        include_examples: bool = False,
+    ) -> Outcome[dict[str, Any]]:
+        return self.call(
+            "describe",
+            {
+                "subgraph": subgraph,
+                "view": view,
+                "include_examples": include_examples,
+            },
+        )
 
     def neighborhood(
         self,
