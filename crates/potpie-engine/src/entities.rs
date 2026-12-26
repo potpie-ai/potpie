@@ -27,7 +27,7 @@ pub(crate) struct Search<'a> {
     identity: Option<ExactIdentity>,
     entity_type: Option<Cow<'a, str>>,
     predicate: Option<Cow<'a, str>>,
-    environment: Option<String>,
+    pub environment: Option<String>,
     source_refs: Vec<String>,
     /// The texts that a claim must hold to be in the scope.
     scope: Vec<String>,
@@ -36,8 +36,8 @@ pub(crate) struct Search<'a> {
 
 /// A claim that passed the filters, with its likeness to the query.
 pub(crate) struct Scored {
-    claim: ClaimRow,
-    score: f64,
+    pub claim: ClaimRow,
+    pub score: f64,
 }
 
 #[derive(Default)]
@@ -142,31 +142,23 @@ impl<'a> Search<'a> {
         (self.identity.is_none() && !self.query.is_empty()).then_some(self.query)
     }
 
-    pub fn pool_size(&self) -> usize {
-        pool_size(self.limit)
-    }
-
     /// The best claims, in order (FND-4). An exact lookup keeps them all.
-    pub fn pool(&self, claims: Vec<ClaimRow>, score: impl Fn(&ClaimRow) -> f64) -> Vec<Scored> {
-        let mut pool: Vec<_> = claims
-            .into_iter()
-            .map(|claim| Scored {
-                score: score(&claim),
-                claim,
-            })
-            .collect();
+    pub fn pool(&self, mut pool: Vec<Scored>) -> Vec<Scored> {
         let by_likeness = self.similarity_query().is_some();
-        pool.sort_unstable_by(|a, b| {
+        let best_first = |a: &Scored, b: &Scored| {
             if by_likeness {
                 let likeness = b.score.total_cmp(&a.score);
                 likeness.then_with(|| tie_order(&a.claim, &b.claim))
             } else {
                 newest_first(&a.claim, &b.claim)
             }
-        });
-        if self.identity.is_none() {
-            pool.truncate(self.pool_size());
+        };
+        let keep = pool_size(self.limit);
+        if self.identity.is_none() && pool.len() > keep {
+            pool.select_nth_unstable_by(keep, best_first);
+            pool.truncate(keep);
         }
+        pool.sort_unstable_by(best_first);
         pool
     }
 

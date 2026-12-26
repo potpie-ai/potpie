@@ -24,7 +24,7 @@ use potpie_core::ranking::{
 use potpie_core::redaction::redact;
 use potpie_core::scope::CodeScope;
 use potpie_core::search::QueryWords;
-use potpie_store::{claim_text, ClaimQueryFilter, PotId, ResourceHit};
+use potpie_store::{claim_text, ClaimPaths, ClaimQueryFilter, PotId, ResourceHit};
 use serde_json::{json, Value};
 
 use crate::engine::{now_utc_micros, MAX_ANSWER_BYTES};
@@ -183,6 +183,26 @@ impl Question {
     /// The one document whose passages to read.
     pub fn document(&self) -> Option<&str> {
         names(&self.scope, "doc").next()
+    }
+
+    /// Only a standalone, text-free topology read can narrow the graph before
+    /// ranking. Other families and the nearest 500 can need unrelated rows.
+    pub fn paths(&self) -> Option<ClaimPaths> {
+        if !self.query.trim().is_empty() || self.families != [Include::InfraTopology] {
+            return None;
+        }
+        let roots = anchors(&self.scope, Include::InfraTopology);
+        let environment = names(&self.scope, "environment")
+            .next()
+            .filter(|_| !flag(self.scope.get("include_unqualified_environment")))
+            .map(|name| short_name(name).to_lowercase());
+        (!roots.is_empty()).then_some(ClaimPaths {
+            roots,
+            steps: self.walk.steps as usize,
+            inward: self.walk.inward,
+            outward: self.walk.outward,
+            environment,
+        })
     }
 
     /// Whether only the whole of a claim shows if it fits (RET-5).

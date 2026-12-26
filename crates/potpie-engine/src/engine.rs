@@ -782,7 +782,15 @@ impl ScopedPot {
         let mut pool = read::Pool::default();
         let (mut claims, similar) = match question.claims() {
             Some(filter) if question.needs_every_claim() => {
-                self.similar_claims(&filter, query, MAX_SIMILAR_CLAIMS)?
+                if let Some(paths) = question.paths() {
+                    let rows = self.graph().path_candidates(&self.reader, &filter, &paths);
+                    (
+                        self.seen().clean(rows).map_err(store_to_proto)?,
+                        BTreeMap::new(),
+                    )
+                } else {
+                    self.similar_claims(&filter, query)?
+                }
             }
             Some(filter) => {
                 let (found, similar) = self.candidates(&filter, query, question.max_items)?;
@@ -920,24 +928,53 @@ impl ScopedPot {
     ) -> Result<GraphEntitySearchResult, BoundaryError> {
         let search = entities::Search::new(request);
         let likeness = search.similarity_query();
-        let (mut claims, mut similar) = (Vec::new(), BTreeMap::new());
+        let mut pool = Vec::new();
         for filter in search.claims(now_utc_micros()) {
-            // All of them, because the request narrows them down further.
-            let query = likeness.unwrap_or_default();
-            let (found, scores) = self.similar_claims(&filter, query, usize::MAX)?;
-            claims.extend(found);
-            similar.extend(scores);
+            if let (Some(query), Some(embedder)) = (likeness, self.embedder()) {
+                let near = Near {
+                    embedder_id: embedder.embedder_id(),
+                    vector: &embedder.embed(query).map_err(store_to_proto)?,
+                    limit: usize::MAX,
+                };
+                let found = if self.is_restricted() {
+                    // A citation or scope can match only after redaction.
+                    let mut found = self.seen().find_similar_claims(&filter, &near)?;
+                    found.retain(|(claim, _)| search.wants(claim));
+                    found
+                } else {
+                    self.graph()
+                        .score_matching(
+                            &self.reader,
+                            &filter,
+                            &near,
+                            search.environment.as_deref(),
+                            &|claim| search.wants(claim),
+                        )
+                        .map_err(store_to_proto)?
+                };
+                pool.extend(found.into_iter().map(|(claim, score)| entities::Scored {
+                    claim,
+                    score: f64::from(score.unwrap_or_default()).clamp(0.0, 1.0),
+                }));
+            } else {
+                let mut add = |claim: ClaimRow| {
+                    if search.wants(&claim) {
+                        let score = likeness.map_or(0.0, |query| {
+                            word_similarity(query, claim.fact.as_deref().unwrap_or_default())
+                        });
+                        pool.push(entities::Scored { claim, score });
+                    }
+                };
+                if self.is_restricted() {
+                    self.seen().find_claims(&filter)?.into_iter().for_each(add);
+                } else {
+                    self.graph()
+                        .visit_claims(&self.reader, &filter, &mut add)
+                        .map_err(store_to_proto)?;
+                }
+            }
         }
-        claims.retain(|claim| search.wants(claim));
-        let pool = match likeness {
-            Some(_) if self.embedder().is_some() => search.pool(claims, |claim| {
-                similar.get(&claim.record_id).copied().unwrap_or(0.0)
-            }),
-            Some(query) => search.pool(claims, |claim| {
-                word_similarity(query, claim.fact.as_deref().unwrap_or_default())
-            }),
-            None => search.pool(claims, |_| 0.0),
-        };
+        let pool = search.pool(pool);
         let keys = search.keys(&pool);
         let labels = self.seen().entity_labels(&keys)?;
         let properties = self.seen().entity_properties(&keys)?;
@@ -950,13 +987,12 @@ impl ScopedPot {
         })
     }
 
-    /// The claims that `filter` finds, and how close the `limit` nearest of them
+    /// The claims that `filter` finds, and how close the 500 nearest of them
     /// are to the query, by record ID.
     fn similar_claims(
         &self,
         filter: &ClaimQueryFilter,
         query: &str,
-        limit: usize,
     ) -> Result<(Vec<ClaimRow>, BTreeMap<String, f64>), BoundaryError> {
         let Some(embedder) = self.embedder().filter(|_| !query.is_empty()) else {
             return Ok((self.seen().find_claims(filter)?, BTreeMap::new()));
@@ -964,7 +1000,7 @@ impl ScopedPot {
         let near = Near {
             embedder_id: embedder.embedder_id(),
             vector: &embedder.embed(query).map_err(store_to_proto)?,
-            limit,
+            limit: MAX_SIMILAR_CLAIMS,
         };
         let mut similar = BTreeMap::new();
         let found = self.seen().find_similar_claims(filter, &near)?;

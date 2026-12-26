@@ -56,7 +56,11 @@ impl ScopedGraph<'_> {
         near: &Near<'_>,
     ) -> Result<Vec<(ClaimRow, Option<f32>)>, BoundaryError> {
         let found = self.store.find_similar_claims(self.reader, filter, near);
-        let (claims, scores): (Vec<_>, Vec<_>) = found.map_err(store_to_proto)?.into_iter().unzip();
+        let found = found.map_err(store_to_proto)?;
+        if self.reader.allowed.is_none() {
+            return Ok(found);
+        }
+        let (claims, scores): (Vec<_>, Vec<_>) = found.into_iter().unzip();
         let claims = self.clean(Ok(claims)).map_err(store_to_proto)?;
         Ok(claims.into_iter().zip(scores).collect())
     }
@@ -69,6 +73,9 @@ impl ScopedGraph<'_> {
     ) -> Result<Candidates, BoundaryError> {
         let found = self.store.find_candidates(self.reader, filter, lookup);
         let found = found.map_err(store_to_proto)?;
+        if self.reader.allowed.is_none() {
+            return Ok(found);
+        }
         let (claims, scores): (Vec<_>, Vec<_>) = found.claims.into_iter().unzip();
         let claims = self.clean(Ok(claims)).map_err(store_to_proto)?;
         Ok(Candidates {

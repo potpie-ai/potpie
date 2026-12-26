@@ -16,7 +16,7 @@ pub mod db;
 pub mod resources;
 mod vector;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use heed::byteorder::BE;
@@ -40,9 +40,9 @@ use potpie_store::restore::{
 };
 use potpie_store::{
     claim_text, AppliedMutation, Candidates, ClaimCounter, ClaimIndex, ClaimIndexStatus,
-    ClaimQuery, ClaimQueryFilter, ClaimSummary, Embedder, EntityKey, Fingerprint, GraphAnalytics,
-    GraphCounts, GraphEntity, GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice,
-    GraphSnapshot, InboxChange, InboxFilter, InboxItem, InboxRefusal, InboxStore,
+    ClaimPaths, ClaimQuery, ClaimQueryFilter, ClaimSummary, Embedder, EntityKey, Fingerprint,
+    GraphAnalytics, GraphCounts, GraphEntity, GraphInspection, GraphJournal, GraphMutationDoor,
+    GraphSlice, GraphSnapshot, InboxChange, InboxFilter, InboxItem, InboxRefusal, InboxStore,
     LocalStoreOptions, Lookup, MutationExecutionLookup, MutationId, MutationReceipt,
     MutationResult, Near, PlanId, PlanRecord, PlanStore, PotId, PreparedMutation,
     ProvenanceContext, Reader, Revision, StoreError, WriteDisposition,
@@ -937,6 +937,57 @@ fn allowed_claims(
     Ok(candidates)
 }
 
+/// Imported names can have different spellings for the same folded name.
+fn matching_names(
+    index: &Database<Str, Bytes>,
+    rtxn: &RoTxn<'_>,
+    accept: impl Fn(&str) -> bool,
+) -> Result<RoaringBitmap, StoreError> {
+    let mut matching = RoaringBitmap::new();
+    for item in index.iter(rtxn).map_err(map_heed_err)? {
+        let (name, bytes) = item.map_err(map_heed_err)?;
+        if accept(name) {
+            matching |= RoaringBitmap::deserialize_from(bytes)
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+        }
+    }
+    Ok(matching)
+}
+
+fn in_environment(
+    db: &PotDb,
+    rtxn: &RoTxn<'_>,
+    filter: &ClaimQueryFilter,
+    environment: Option<&str>,
+) -> Result<RoaringBitmap, StoreError> {
+    let mut allowed = allowed_claims(db, rtxn, filter)?;
+    if let Some(wanted) = environment.filter(|name| !name.is_empty()) {
+        allowed &= matching_names(&db.idx_environment, rtxn, |name| {
+            name.trim().to_lowercase() == wanted
+        })?;
+    }
+    Ok(allowed)
+}
+
+fn incident(
+    db: &PotDb,
+    rtxn: &RoTxn<'_>,
+    frontier: &BTreeSet<String>,
+    outward: bool,
+    inward: bool,
+) -> Result<RoaringBitmap, StoreError> {
+    let mut touching = RoaringBitmap::new();
+    for key in frontier {
+        if outward {
+            touching |= read_bitmap(&db.idx_subject, rtxn, key)?;
+        }
+        if inward {
+            touching |= read_bitmap(&db.idx_object, rtxn, key)?;
+        }
+    }
+    Ok(touching)
+}
+
 /// The visible rows of one read, before ordering or taking a page.
 fn visit_allowed(
     db: &PotDb,
@@ -1021,6 +1072,45 @@ impl ClaimQuery for LmdbStore {
         db.read_txn(|rtxn| {
             let found = matching_claims(&db, rtxn, reader, filter)?;
             Ok(found.into_iter().map(|(_, claim)| claim).collect())
+        })
+    }
+
+    fn path_candidates(
+        &self,
+        reader: &Reader,
+        filter: &ClaimQueryFilter,
+        paths: &ClaimPaths,
+    ) -> Result<Vec<ClaimRow>, StoreError> {
+        if filter.limit.is_some() {
+            return self.find_claims(reader, filter);
+        }
+        let db = self.pool.get_or_open(&reader.pot_id)?;
+        db.read_txn(|rtxn| {
+            let mut left = in_environment(&db, rtxn, filter, paths.environment.as_deref())?;
+            let mut frontier: BTreeSet<_> = paths.roots.iter().cloned().collect();
+            let mut visited = frontier.clone();
+            let mut found = Vec::new();
+            for step in 0..paths.steps {
+                if frontier.is_empty() || left.is_empty() {
+                    break;
+                }
+                let mut hop = incident(&db, rtxn, &frontier, paths.outward, paths.inward)?;
+                hop &= &left;
+                left -= &hop;
+                frontier.clear();
+                visit_allowed(&db, rtxn, reader, filter, &hop, |_, row| {
+                    if step + 1 < paths.steps {
+                        for key in [&row.subject_key, &row.object_key] {
+                            if visited.insert(key.clone()) {
+                                frontier.insert(key.clone());
+                            }
+                        }
+                    }
+                    found.push(row);
+                })?;
+            }
+            found.sort_unstable_by(|a, b| a.record_id.cmp(&b.record_id));
+            Ok(found)
         })
     }
 
@@ -1256,9 +1346,34 @@ impl ClaimIndex for LmdbStore {
         filter: &ClaimQueryFilter,
         near: &Near<'_>,
     ) -> Result<Vec<(ClaimRow, Option<f32>)>, StoreError> {
+        self.score_matching(reader, filter, near, None, &|_| true)
+    }
+
+    fn score_matching(
+        &self,
+        reader: &Reader,
+        filter: &ClaimQueryFilter,
+        near: &Near<'_>,
+        environment: Option<&str>,
+        wants: &dyn Fn(&ClaimRow) -> bool,
+    ) -> Result<Vec<(ClaimRow, Option<f32>)>, StoreError> {
+        // Moving a predicate ahead of either cut could promote a different row.
+        let before = filter.limit.is_none() && near.limit == usize::MAX;
         let db = self.pool.get_or_open(&reader.pot_id)?;
         let (found, measured) = db.read_txn(|rtxn| {
-            let found = matching_claims(&db, rtxn, reader, filter)?;
+            let found = if before {
+                let allowed = in_environment(&db, rtxn, filter, environment)?;
+                let mut found = Vec::new();
+                visit_allowed(&db, rtxn, reader, filter, &allowed, |ord, row| {
+                    if wants(&row) {
+                        found.push((ord, row));
+                    }
+                })?;
+                found.sort_unstable_by(|(_, a), (_, b)| a.record_id.cmp(&b.record_id));
+                found
+            } else {
+                matching_claims(&db, rtxn, reader, filter)?
+            };
             let mut measured: RoaringBitmap = found.iter().map(|(ordinal, _)| *ordinal).collect();
             for mark in db.claim_pending.iter(rtxn).map_err(map_heed_err)? {
                 measured.remove(mark.map_err(map_heed_err)?.0);
@@ -1277,9 +1392,11 @@ impl ClaimIndex for LmdbStore {
         let similarity: BTreeMap<u32, f32> = hits.into_iter().collect();
         let found = found.into_iter();
         Ok(found
+            .filter(|(_, claim)| before || wants(claim))
             .map(|(ordinal, claim)| (claim, similarity.get(&ordinal).copied()))
             .collect())
     }
+
     fn find_candidates(
         &self,
         reader: &Reader,
@@ -1414,32 +1531,14 @@ impl GraphInspection for LmdbStore {
             if seen_entity(&db, rtxn, reader, &walk.root)?.is_none() {
                 return Ok(GraphSlice::default());
             }
-            // The index keeps the original spellings, including imported ones.
-            let matching = if let Some(accept) = walk.predicate_filter() {
-                let mut matching = RoaringBitmap::new();
-                for item in db.idx_predicate.iter(rtxn).map_err(map_heed_err)? {
-                    let (name, bytes) = item.map_err(map_heed_err)?;
-                    if accept(name) {
-                        matching |= RoaringBitmap::deserialize_from(bytes)
-                            .map_err(|e| StoreError::Internal(e.to_string()))?;
-                    }
-                }
-                Some(matching)
-            } else {
-                None
-            };
+            let matching = walk
+                .predicate_filter()
+                .map(|accept| matching_names(&db.idx_predicate, rtxn, accept))
+                .transpose()?;
             // Claims that were returned before, and those that never are.
             let mut done = read_bitmap(&db.idx_minority, rtxn, "_retired")?;
             let (keys, drawn) = walk.run(|frontier| {
-                let mut touching = RoaringBitmap::new();
-                for key in frontier {
-                    if walk.outward {
-                        touching |= read_bitmap(&db.idx_subject, rtxn, key)?;
-                    }
-                    if walk.inward {
-                        touching |= read_bitmap(&db.idx_object, rtxn, key)?;
-                    }
-                }
+                let mut touching = incident(&db, rtxn, frontier, walk.outward, walk.inward)?;
                 if let Some(matching) = &matching {
                     touching &= matching;
                 }

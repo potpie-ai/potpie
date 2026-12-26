@@ -623,12 +623,34 @@ pub trait GraphMutationDoor: Send + Sync {
     ) -> Result<AppliedMutation, StoreError>;
 }
 
+/// Hints for an anchored read. Unlike an inspection this has no per-hop
+/// limit. The caller applies the exact path and citation rules afterwards.
+pub struct ClaimPaths {
+    pub roots: Vec<String>,
+    pub steps: usize,
+    pub outward: bool,
+    pub inward: bool,
+    /// A required environment, trimmed and lowercased, if any.
+    pub environment: Option<String>,
+}
+
 pub trait ClaimQuery: Send + Sync {
     fn find_claims(
         &self,
         reader: &Reader,
         filter: &ClaimQueryFilter,
     ) -> Result<Vec<ClaimRow>, StoreError>;
+
+    /// May omit claims that no path can reach. Never split a read into
+    /// separate transactions for its hops (RET-6).
+    fn path_candidates(
+        &self,
+        reader: &Reader,
+        filter: &ClaimQueryFilter,
+        _paths: &ClaimPaths,
+    ) -> Result<Vec<ClaimRow>, StoreError> {
+        self.find_claims(reader, filter)
+    }
 
     /// Visits the same rows in unspecified order, in one read. The visitor
     /// runs inside the read and must not call a store or wait for a lock.
@@ -859,6 +881,23 @@ pub trait ClaimIndex: Send + Sync {
         filter: &ClaimQueryFilter,
         near: &Near<'_>,
     ) -> Result<Vec<(ClaimRow, Option<f32>)>, StoreError>;
+
+    /// As `find_similar_claims`, keeping only the rows that `wants` accepts.
+    /// Entity search scores every row (FND-4), so it can discard unwanted
+    /// claims before reading their vectors. A top-k search must filter later.
+    /// `environment` is a required, folded name implied by `wants`.
+    fn score_matching(
+        &self,
+        reader: &Reader,
+        filter: &ClaimQueryFilter,
+        near: &Near<'_>,
+        _environment: Option<&str>,
+        wants: &dyn Fn(&ClaimRow) -> bool,
+    ) -> Result<Vec<(ClaimRow, Option<f32>)>, StoreError> {
+        let mut found = self.find_similar_claims(reader, filter, near)?;
+        found.retain(|(row, _)| wants(row));
+        Ok(found)
+    }
 
     /// The claims that should compete for an answer (`RET-4` to `RET-6`).
     fn find_candidates(
