@@ -165,7 +165,7 @@ def _build_operation(
                 ),
             },
             "object": target,
-            "description": " • ".join(p for p in (summary, symptom) if p),
+            "description": _join_distinct(summary, symptom),
         }
 
     if record_type == "fix":
@@ -200,7 +200,7 @@ def _build_operation(
                 "truth": "agent_claim",
                 "subject": bug,
                 "object": target,
-                "description": " • ".join(p for p in (summary, symptom) if p),
+                "description": _join_distinct(summary, symptom),
             },
             {
                 **base,
@@ -224,7 +224,7 @@ def _build_operation(
                 # RESOLVED / ATTEMPTED_FIX_FAILED are Fix -> BugPattern; derive
                 # the bug from the symptom.
                 "object": bug,
-                "description": " • ".join(p for p in (summary, symptom) if p),
+                "description": _join_distinct(summary, symptom),
             },
         ]
         for attempt in _as_list(details.get("attempted_failed_fixes")):
@@ -316,7 +316,7 @@ def _build_operation(
                 "truth": "user_decision",
                 "subject": decision,
                 "object": target,
-                "description": " • ".join(p for p in (summary, title) if p),
+                "description": _join_distinct(summary, title),
             }
         ]
         for affected in _as_list(details.get("affects_refs")):
@@ -492,6 +492,15 @@ def _entity_ref_for_key(
         if label:
             return {"key": value, "type": label}
     return {"key": f"observation:{_slug(value)}", "type": "Observation"}
+
+
+def _join_distinct(*parts: str | None) -> str:
+    """Join non-empty parts with the card separator, skipping repeats.
+
+    An omitted ``symptom_signature`` or ``title`` falls back to the summary, so
+    joining without this check would store the summary twice ("X • X").
+    """
+    return " • ".join(dict.fromkeys(p for p in parts if p))
 
 
 def _str(value: Any) -> str | None:
