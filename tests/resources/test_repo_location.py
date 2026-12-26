@@ -18,6 +18,13 @@ def test_normalize_repo_ref_keeps_port_without_credentials() -> None:
     )
 
 
+def test_normalize_repo_ref_strips_git_suffix_before_trailing_slash() -> None:
+    assert (
+        normalize_repo_ref("https://github.com/potpie-ai/potpie.git/")
+        == "github.com/potpie-ai/potpie"
+    )
+
+
 @pytest.mark.parametrize(
     "value",
     (
