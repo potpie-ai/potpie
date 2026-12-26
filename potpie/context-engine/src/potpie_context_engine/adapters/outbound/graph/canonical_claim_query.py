@@ -20,6 +20,7 @@ from potpie_context_engine.core.claim_codec import (
     CONTRACT_EDGE_KEYS,
     RESERVED_EDGE_KEYS,
     _as_utc,
+    claim_is_applicable,
     iso,
     parse_dt,
     row_from_record,
@@ -60,28 +61,6 @@ def claim_query_params(
         "subject_label": filter_.subject_label,
         "object_label": filter_.object_label,
     }
-
-
-def claim_is_applicable(row: ClaimRow, *, as_of: datetime | None = None) -> bool:
-    """Return whether a claim applies in the half-open valid-time interval."""
-    # Malformed persisted times cannot establish applicability. Diagnostic
-    # reads with include_invalidated retain the row for explicit inspection.
-    if any(
-        value is not None and (value.tzinfo is None or value.utcoffset() is None)
-        for value in (row.valid_at, row.valid_until, row.invalid_at)
-    ):
-        return False
-    point = _as_utc(as_of or datetime.now(timezone.utc))
-    start = _as_utc(row.valid_at) if row.valid_at is not None else None
-    valid_until = _as_utc(row.valid_until) if row.valid_until is not None else None
-    invalid_at = _as_utc(row.invalid_at) if row.invalid_at is not None else None
-    if start is not None and start > point:
-        return False
-    if valid_until is not None and point >= valid_until:
-        return False
-    if invalid_at is not None and point >= invalid_at:
-        return False
-    return True
 
 
 def claim_matches_time_filter(
@@ -348,25 +327,58 @@ def _unreadable_cypher(value: str, *, ids: bool) -> str:
     )
 
 
+# Every adapter's reads name the claim edge ``r``; its predicate is ``r.name``.
+_CLAIM_EDGE = "r"
+
+
 def visible_cypher(element: str) -> str:
     """A predicate that holds when every source ``element`` records is allowed.
 
     The in-query form of ``repository_visibility.is_hidden``, over the
-    ``$allowed_ids``, ``$allowed_repos``, ``$any_source`` and ``$hidden_repos``
-    parameters of ``allowed_params``: an element marked known outside sources,
-    or recording none, holds too.
+    ``$allowed_ids``, ``$allowed_repos``, ``$any_source``, ``$hidden_repos``
+    and ``$require_ids`` parameters of ``allowed_params``: an element that
+    records no source holds too. On the claim edge a source also passes when
+    it opened the edge's predicate (``$opened_ids`` / ``$opened_repos``,
+    ``"id|PREDICATE"`` and ``"repository|PREDICATE"``); the bridge then cuts
+    such a claim to its structure. With ``$only_opened`` the claim edge holds
+    only when it needs such an opening.
     """
+    opened_id = opened_repo = "false"
+    needs_opening = ""
+    if element == _CLAIM_EDGE:
+        # One that has ended is not opened: when it ended is not structure.
+        current = f"{element}.invalid_at IS NULL AND coalesce({element}.retired, false) = false"
+        opened_id = (
+            f"({current} AND (toString(prov_id) + '|' + {element}.name) IN $opened_ids)"
+        )
+        opened_repo = (
+            f"({current} AND (prov_repo + '|' + {element}.name) IN $opened_repos)"
+        )
     ids = _stored_list_cypher(f"{element}.prov_sources", ids=True)
-    names = _stored_list_cypher(f"{element}.prov_repositories", ids=False)
+    stored_names = _stored_list_cypher(f"{element}.prov_repositories", ids=False)
+    names = f"[prov_name IN {stored_names} WHERE prov_name <> '{NO_REPOSITORY}']"
     unreadable = " OR ".join(
         _unreadable_cypher(f"{element}.{name}", ids=name == "prov_sources")
         for name in ("prov_sources", "prov_repositories")
     )
+    if element == _CLAIM_EDGE:
+        needs_opening = (
+            f" AND NOT ($only_opened AND all(prov_id IN {ids} WHERE prov_id IN $allowed_ids)"
+            f" AND all(prov_repo IN {names} WHERE prov_repo IN $allowed_repos))"
+        )
+    authors = _stored_list_cypher(f"{element}.prov_authors", ids=False)
     return (
-        f"(NOT ({unreadable}) AND ('{NO_REPOSITORY}' IN {names}"
-        f" OR (all(prov_id IN {ids} WHERE $any_source OR prov_id IN $allowed_ids)"
+        f"(NOT ({unreadable}) AND ((size({ids}) = 0 AND size({names}) = 0"
+        f" AND ($viewer IS NULL OR ($viewer IN {authors}"
+        f" AND NOT '{NO_REPOSITORY}' IN {stored_names}"
+        f" AND NOT ($complete_notes_only AND coalesce({element}.prov_partial, false)))))"
+        f" OR ((size({ids}) > 0 OR size({names}) > 0)"
+        f" AND NOT ($require_ids AND size({ids}) = 0)"
+        f" AND all(prov_id IN {ids} WHERE $any_source OR prov_id IN $allowed_ids"
+        f" OR {opened_id})"
         f" AND all(prov_repo IN {names} WHERE NOT prov_repo IN $hidden_repos"
-        f" AND ($any_source OR prov_repo IN $allowed_repos)))))"
+        f" AND ($any_source OR prov_repo IN $allowed_repos OR {opened_repo}))))"
+        f"{needs_opening})"
     )
 
 
@@ -376,6 +388,12 @@ def allowed_params(allowed: AllowedSources) -> dict[str, object]:
         "allowed_repos": sorted(allowed.repositories),
         "any_source": allowed.any_source,
         "hidden_repos": sorted(allowed.hidden_repositories),
+        "require_ids": allowed.require_source_ids,
+        "viewer": allowed.viewer,
+        "complete_notes_only": allowed.complete_notes_only,
+        "only_opened": allowed.only_opened,
+        "opened_ids": sorted(f"{i}|{p}" for i, p in allowed.opened_ids),
+        "opened_repos": sorted(f"{n}|{p}" for n, p in allowed.opened_repositories),
     }
 
 

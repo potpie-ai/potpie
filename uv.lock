@@ -2407,6 +2407,7 @@ all = [
     { name = "opentelemetry-instrumentation-openai", marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
     { name = "opentelemetry-sdk", marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
     { name = "psycopg", extra = ["binary", "pool"], marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
+    { name = "pydantic-ai-harness", marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
     { name = "pydantic-ai-slim", marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
     { name = "pydantic-deep", marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
     { name = "pygithub", marker = "extra == 'extra-21-potpie-context-engine-all' or extra == 'extra-21-potpie-context-engine-embeddings' or extra != 'extra-21-potpie-context-engine-embeddings-gpu' or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-all' and extra == 'extra-6-potpie-embeddings-gpu') or (extra == 'extra-21-potpie-context-engine-embeddings-gpu' and extra == 'extra-6-potpie-embeddings' and extra == 'extra-6-potpie-embeddings-gpu')" },
@@ -2470,6 +2471,7 @@ postgres = [
     { name = "sqlalchemy" },
 ]
 reconciliation-agent = [
+    { name = "pydantic-ai-harness" },
     { name = "pydantic-ai-slim" },
     { name = "pydantic-deep" },
 ]
@@ -2505,6 +2507,7 @@ requires-dist = [
     { name = "potpie-parsing", editable = "potpie/parsing" },
     { name = "psycopg", extras = ["binary", "pool"], marker = "extra == 'postgres'", specifier = ">=3.2" },
     { name = "pydantic", specifier = ">=2.0" },
+    { name = "pydantic-ai-harness", marker = "extra == 'reconciliation-agent'", specifier = "<1" },
     { name = "pydantic-ai-slim", marker = "extra == 'reconciliation-agent'", specifier = ">=2.53.0" },
     { name = "pydantic-deep", marker = "extra == 'reconciliation-agent'", specifier = ">=0.3.0" },
     { name = "pygithub", marker = "extra == 'github'", specifier = ">=2.8.0" },
@@ -2940,6 +2943,20 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/74/b5/b3b05fcf78a6e4920fb38fbdfe1c62c8b2435e1080dc12a7d9427545933f/pydantic_ai_shields-0.3.4.tar.gz", hash = "sha256:3142dd026d58a568f08f51b801905b7086d589bdcac964c789b60a75aee866ea", size = 390641, upload-time = "2026-06-01T15:44:47.724Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/e6/72/da81aba33d620fa8dd4e26236a82a74900c5950917062e5187df365a9fa5/pydantic_ai_shields-0.3.4-py3-none-any.whl", hash = "sha256:0f31133287c36eac378fd4dc966aa5db8cd55c4c035c22291c5b35be94fbe8c6", size = 15652, upload-time = "2026-06-01T15:44:46.436Z" },
+]
+
+[[package]]
+name = "pydantic-ai-harness"
+version = "0.83.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "genai-prices" },
+    { name = "httpx2" },
+    { name = "pydantic-ai-slim" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/75/25/5debeee831913869ed4a9056642760281c30a0bccdce6f136009015b6700/pydantic_ai_harness-0.83.0.tar.gz", hash = "sha256:bcb628d0c54148dcdb9090bac24b8b1e54722018026d005d97651ffe6bac29f2", size = 2555153, upload-time = "2026-12-19T14:22:34.943Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e1/3a/be6006a0319c1d9f64b2d09306bb19f64141d33c61f9aad4ff31798fcbf4/pydantic_ai_harness-0.83.0-py3-none-any.whl", hash = "sha256:5bcab7429e7191526394779c1bddaaba6a2090c7e0ea59772a26b07c7f549ee0", size = 3021901, upload-time = "2026-12-19T14:22:23.442Z" },
 ]
 
 [[package]]

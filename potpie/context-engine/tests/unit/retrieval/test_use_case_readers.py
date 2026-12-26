@@ -2136,6 +2136,52 @@ def test_prior_bugs_reader_matching_reproduction_expands_to_known_fix() -> None:
     assert {"REPRODUCES", "RESOLVED"} <= predicates
 
 
+@pytest.mark.parametrize("query", [None, "search index timeout"])
+def test_prior_bugs_reader_scoped_bug_survives_other_services_filling_the_limit(
+    query: str | None,
+) -> None:
+    store = InMemoryClaimQueryStore()
+    for index in range(60):
+        store.add(
+            _row(
+                predicate="REPRODUCES",
+                subject_key=f"bug_pattern:search-{index}",
+                object_key="service:search",
+                fact=f"search index timeout {index}",
+            )
+        )
+    # Older and a worse match than every search bug, so it ranks past the limit.
+    older = _NOW - timedelta(days=30)
+    store.add(
+        _row(
+            predicate="REPRODUCES",
+            subject_key="bug_pattern:payments",
+            object_key="service:payments",
+            fact="payments timeout",
+            valid_at=older,
+        )
+    )
+    store.add(
+        _row(
+            predicate="RESOLVED",
+            subject_key="fix:payments",
+            object_key="bug_pattern:payments",
+            fact="retry the payments call",
+            valid_at=older,
+        )
+    )
+    reader = PriorBugsReader(claim_query=store, ranker=RankingService())
+
+    response = reader.read(
+        ReadRequest(pot_id="pot-1", scope={"service": "payments"}, query=query)
+    )
+
+    assert {r.candidate.payload["subject_key"] for r in response.items} == {
+        "bug_pattern:payments",
+        "fix:payments",
+    }
+
+
 def test_prior_bugs_reader_section_claims_do_not_crowd_or_leak_into_prior_bugs() -> (
     None
 ):

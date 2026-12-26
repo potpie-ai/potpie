@@ -151,9 +151,10 @@ def test_pots_api_includes_counts_for_selector() -> None:
         def __init__(self):
             self.p1 = Pot("p1", "empty", True)
             self.p2 = Pot("p2", "review")
+            self.p3 = Pot("p3", "unavailable")
 
         def list_pots(self):
-            return [self.p1, self.p2]
+            return [self.p1, self.p2, self.p3]
 
         def active_pot(self):
             return self.p1
@@ -167,6 +168,8 @@ def test_pots_api_includes_counts_for_selector() -> None:
 
     class Graph:
         def data_plane_status(self, pot_id):
+            if pot_id == "p3":
+                raise RuntimeError("graph counts unavailable")
             return Status(
                 {"claims": 82, "entities": 46} if pot_id == "p2" else {"claims": 0}
             )
@@ -180,6 +183,9 @@ def test_pots_api_includes_counts_for_selector() -> None:
     assert body["pots"][0]["counts"]["claims"] == 0
     assert body["pots"][1]["source_count"] == 1
     assert body["pots"][1]["counts"] == {"claims": 82, "entities": 46}
+    assert body["pots"][2]["id"] == "p3"
+    assert "claims" not in body["pots"][2].get("counts", {})
+    assert body["counts_complete"] is False
 
 
 def test_ui_session_beacon_records_usage_without_sensitive_payload(

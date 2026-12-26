@@ -28,7 +28,7 @@ from potpie_context_engine.core.ports.graph.mutation import (
     MutationExecutionState,
 )
 
-from .repository_visibility import writing
+from .repository_visibility import HiddenFromWriter, guard_writes, writing
 from .mutation_state import (
     _CONFLICT_NEXT_ACTION,
     _apply_if_current,
@@ -43,6 +43,7 @@ from .mutation_state import (
     _conflict_message,
     _errored_commit_result,
     _execution_matches_record,
+    _hidden_from_writer,
     _lookup_mutation_execution,
     _provenance_for_commit,
     _subgraph_versions,
@@ -91,7 +92,7 @@ def commit_mutation(
     """
     now = datetime.now(timezone.utc)
     record = self.plan_store.get(pot_id=pot_id, plan_id=plan_id)
-    if record is None:
+    if record is None or _hidden_from_writer(self, record):
         return GraphMutationCommitResult(
             ok=False,
             plan_id=plan_id,
@@ -233,7 +234,7 @@ def commit_mutation(
         if answer is not None:
             return answer
         landed, landed_count = _commits_landed_since(
-            self.plan_store,
+            self,
             pot_id=pot_id,
             since=record.created_at,
             exclude_plan_id=record.plan_id,
@@ -265,6 +266,23 @@ def commit_mutation(
             claim_keys=_claim_keys_from_record(conflicted),
             detail=conflicted.detail,
             recommended_next_action=_CONFLICT_NEXT_ACTION,
+        )
+
+    try:
+        # Judged again as the plan takes effect: its writer may have lost a
+        # source since they proposed it.
+        guard_writes(
+            record.lowered_batch,
+            pot_id=pot_id,
+            allowed=self.allowed_sources(pot_id) if self.allowed_sources else None,
+            query=self.backend.claim_query,
+        )
+    except HiddenFromWriter as exc:
+        return _errored_commit_result(
+            record,
+            current_subgraph_versions=current_versions,
+            detail=str(exc),
+            recommended_next_action="Reread current graph state and propose a new plan.",
         )
 
     approval = record.approval
@@ -583,6 +601,10 @@ def _complete_execution(
             pot_id=record.pot_id,
             record=committed,
             definition=self.definition,
+            # The write reads everything; its answer is for this caller.
+            allowed=(
+                self.allowed_sources(record.pot_id) if self.allowed_sources else None
+            ),
         )
         if verify and not defer_verification
         else None

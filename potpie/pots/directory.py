@@ -93,6 +93,10 @@ class PotDirectory(Protocol):
         self, *, pot_id: str, kind: str, location: str, name: str | None = None
     ) -> SourceInfo: ...
 
+    def remove_source(self, *, pot_id: str, source_id: str) -> bool | None:
+        """Whether a source was removed, or None if the host didn't report it."""
+        ...
+
     def list_repo_sources(self) -> list[PotRepoSource]:
         """The repo→pot index: every live pot's repo sources, joined to it."""
         ...
@@ -127,9 +131,9 @@ class LocalPotDirectory:
     """The local host's pot service, behind the :class:`PotDirectory` port.
 
     Forwards to the in-process ``PotResourceService`` this machine composes.
-    Local-only lifecycle (rename, archive, source removal and status) is
-    reached through the same object, so a command that has one directory in
-    hand never has to ask which origin it is on to call them.
+    Local-only lifecycle (rename, archive, and source status) is reached
+    through the same object, so a command that has one directory in hand
+    never has to ask which origin it is on to call them.
     """
 
     origin: str = LOCAL
@@ -220,8 +224,8 @@ class LocalPotDirectory:
     def source_status(self, *, pot_id: str, source_id: str) -> SourceInfo:
         return self._pots.source_status(pot_id=pot_id, source_id=source_id)
 
-    def remove_source(self, *, pot_id: str, source_id: str) -> None:
-        self._pots.remove_source(pot_id=pot_id, source_id=source_id)
+    def remove_source(self, *, pot_id: str, source_id: str) -> bool:
+        return self._pots.remove_source(pot_id=pot_id, source_id=source_id)
 
     def list_repo_defaults(self) -> dict[str, str]:
         return dict(self._pots.list_repo_defaults())
