@@ -74,3 +74,9 @@ test("labels name the host only when both are listed", () => {
     "api",
   );
 });
+
+test("an unread claim count is not shown as zero", () => {
+  const pot: PotRef = { id: "p", name: "api", origin: "local", counts: {} };
+  assert.equal(potLabel(pot, false), "api");
+  assert.equal(potLabel({ ...pot, counts: { claims: 0 } }, false), "api - 0 claims");
+});
