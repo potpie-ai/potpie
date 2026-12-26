@@ -20,7 +20,8 @@ from .claim_codec import (
 )
 from .claim_lifecycle import REVIEW_FIELDS
 from .claim_preparation import assertion_row
-from .ports.claim_query import ClaimQueryFilter
+from .ports.claim_query import AllowedSources, ClaimQueryFilter
+from .repository_visibility import RECORDED_PROPERTIES, WITHHELD, disallowed_knew
 
 
 @dataclass
@@ -131,7 +132,16 @@ def _expected_claims(record):
     return expected, tuple(dict.fromkeys(unresolved))
 
 
-def claim_content_readback(backend, *, pot_id, record, query_time: datetime):
+def claim_content_readback(
+    backend, *, pot_id, record, query_time: datetime, allowed: AllowedSources | None
+):
+    """Compare the plan's content with what is stored now.
+
+    The comparison reads everything. Of an element that a source or author
+    ``allowed`` hides has known since, only that it differs is told, not what
+    is stored or when it holds. Where an element came from is compared only
+    for a reader of everything: the plan holds the sources it had before.
+    """
     batch = record.lowered_batch
     if batch is None:
         return {
@@ -173,7 +183,7 @@ def claim_content_readback(backend, *, pot_id, record, query_time: datetime):
         else:
             if row.claim_key:
                 readback_keys.append(row.claim_key)
-            differences = _claim_differences(intended, row)
+            differences = _claim_differences(intended, row, allowed)
             # A later shortening/retirement changes current lifecycle without
             # disputing the original receipt. Widening/removing an end remains a
             # mismatch; there is no evidence here of why any change occurred.
@@ -199,6 +209,12 @@ def claim_content_readback(backend, *, pot_id, record, query_time: datetime):
                     "state": "unknown",
                     "temporal_diagnostics": dict(row.temporal_diagnostics),
                 }
+            if disallowed_knew((row.properties,), allowed):
+                properties = differences.pop("properties", None)
+                differences = _withheld(differences)
+                if properties:
+                    differences["properties"] = _withheld(properties)
+                lifecycle = None
         if differences:
             outcome = "mismatched"
             mismatches.append(
@@ -216,7 +232,7 @@ def claim_content_readback(backend, *, pot_id, record, query_time: datetime):
                 "lifecycle": lifecycle,
             }
         )
-    entity_mismatches = _entity_readback(backend, pot_id, batch.entity_upserts)
+    entity_mismatches = _entity_readback(backend, pot_id, batch.entity_upserts, allowed)
     mismatches.extend(entity_mismatches)
     # Soft ontology repair can drop a requested edge before the batch is frozen,
     # so the expectations above never include it. A write missing an edge it
@@ -275,7 +291,7 @@ def claim_content_readback(backend, *, pot_id, record, query_time: datetime):
     }
 
 
-def _claim_differences(intended, row):
+def _claim_differences(intended, row, allowed):
     differences = {}
     for name, value in intended.fields.items():
         actual = getattr(row, name)
@@ -300,6 +316,7 @@ def _claim_differences(intended, row):
             if k not in row.temporal_diagnostics
         },
         row.properties,
+        allowed,
     )
     if property_diff:
         differences["properties"] = property_diff
@@ -314,7 +331,7 @@ def _claim_differences(intended, row):
     return differences
 
 
-def _entity_readback(backend, pot_id, entities):
+def _entity_readback(backend, pot_id, entities, allowed):
     mismatches = []
     if not entities:
         return mismatches
@@ -332,7 +349,7 @@ def _entity_readback(backend, pot_id, entities):
         actual = backend.claim_query.entity_properties(pot_id=pot_id, entity_key=key)
         differences = {
             "properties." + k: v
-            for k, v in _property_differences(props, actual).items()
+            for k, v in _property_differences(props, actual, allowed).items()
         }
         if key not in labels:
             differences["entity"] = {"expected": "present", "actual": "missing"}
@@ -341,14 +358,25 @@ def _entity_readback(backend, pot_id, entities):
                 "expected": sorted(wanted_labels),
                 "actual": labels.get(key, ()),
             }
+        if disallowed_knew((actual,), allowed):
+            differences = _withheld(differences)
         if differences:
             mismatches.append({"entity_key": key, "fields": differences})
     return mismatches
 
 
-def _property_differences(expected, actual):
+def _withheld(differences):
+    return {
+        name: {**difference, "actual": WITHHELD.value}
+        for name, difference in differences.items()
+    }
+
+
+def _property_differences(expected, actual, allowed):
     differences = {}
     for key, value in expected.items():
+        if allowed is not None and key in RECORDED_PROPERTIES:
+            continue
         found = _normalize_persisted_json(value, actual.get(key))
         if _comparison(value, temporal=key in ENTITY_TEMPORAL_FIELDS) != _comparison(
             found, temporal=key in ENTITY_TEMPORAL_FIELDS

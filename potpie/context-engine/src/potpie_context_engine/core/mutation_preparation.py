@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import Any
 
 from potpie_context_engine.core.graph_contract import (
@@ -28,8 +30,12 @@ from potpie_context_engine.core.semantic_mutations import (
 
 from .graph_mutations import ProvenanceContext
 from .claim_preparation import prepare_claim_assertions
-from .repository_identity import normalize_repo_ref
-from .repository_visibility import checked_source_id, record_sources, writing
+from .repository_visibility import (
+    HiddenFromWriter,
+    guard_writes,
+    record_sources,
+    writing,
+)
 from .reconciliation_validation import validate_mutation_batch
 from .errors import MutationBatchValidationError
 from .claim_lifecycle import ClaimLifecycleConflict
@@ -45,6 +51,7 @@ from .mutation_state import (
     _commit_next_action,
     _conflict_message,
     _expected_versions,
+    _hidden_from_writer,
     _lowered_operation_summary,
     _plan_for_idempotency_key,
     _proposal_from_record,
@@ -52,6 +59,7 @@ from .mutation_state import (
     _status_for_proposal,
     _subgraph_versions,
     _version_conflict,
+    _writer_of,
 )
 from .mutation_workflow import MutationWorkflow
 
@@ -85,6 +93,16 @@ def propose_mutation(
     expires_at = now + timedelta(
         seconds=max(1, int(ttl_seconds or self.default_plan_ttl_seconds))
     )
+    retry = partial(
+        propose_mutation,
+        self,
+        payload,
+        pot_id=pot_id,
+        ttl_seconds=ttl_seconds,
+        approved_by=approved_by,
+        provenance_context=provenance_context,
+        resolve_operations=resolve_operations,
+    )
     payload_with_pot = deepcopy(dict(payload))
     payload_with_pot["pot_id"] = pot_id
     # This reserved fingerprint input is written only from trusted host context.
@@ -100,6 +118,15 @@ def propose_mutation(
         matching = _plan_for_idempotency_key(
             self.plan_store, pot_id=pot_id, idempotency_key=idempotency_key
         )
+        while matching is not None and _hidden_from_writer(self, matching):
+            # Someone else's plan holds the key, and this caller may not learn
+            # of it: the write goes on under a key of the caller's own, or the
+            # next one if a hidden plan was saved under that too.
+            idempotency_key = _own_key(self, idempotency_key, pot_id)
+            payload_with_pot["idempotency_key"] = idempotency_key
+            matching = _plan_for_idempotency_key(
+                self.plan_store, pot_id=pot_id, idempotency_key=idempotency_key
+            )
         if matching is not None:
             if _request_fingerprint(matching.original_payload) == _request_fingerprint(
                 payload_with_pot
@@ -176,11 +203,12 @@ def propose_mutation(
             current_subgraph_versions=current_versions,
             detail=str(exc),
         )
-        record, _ = _persist_preparation(self, record, idempotency_key)
-        return _proposal_from_record(
+        return _save_proposal(
+            self,
             record,
-            ok=False,
+            idempotency_key,
             recommended_next_action="Fix the mutation JSON and use a new idempotency_key.",
+            retry=retry,
         )
 
     semantic_plan = self.validator(request)
@@ -226,19 +254,36 @@ def propose_mutation(
                 query=self.backend.claim_query,
                 definition=self.definition,
             )
+            # Judged by the writer's own allow list: a write sees everything,
+            # so what it may end is checked apart from what it reads.
+            guard_writes(
+                semantic_plan.batch,
+                pot_id=pot_id,
+                allowed=self.allowed_sources(pot_id) if self.allowed_sources else None,
+                query=self.backend.claim_query,
+            )
             record_sources(
                 semantic_plan.batch,
                 pot_id=pot_id,
                 repository=self.source_repository,
                 source_id=self.source_id,
                 query=self.backend.claim_query,
+                author=self.note_author,
             )
-        except (ClaimLifecycleConflict, MutationBatchValidationError) as exc:
+        except (
+            ClaimLifecycleConflict,
+            MutationBatchValidationError,
+            HiddenFromWriter,
+        ) as exc:
             status = GraphMutationPlanStatus.invalid.value
             semantic_plan.issues = (
                 *semantic_plan.issues,
                 SemanticMutationValidationIssue(
-                    code="invalid_endpoints" if dropped else "claim_lifecycle_conflict",
+                    code="hidden_from_writer"
+                    if isinstance(exc, HiddenFromWriter)
+                    else "invalid_endpoints"
+                    if dropped
+                    else "claim_lifecycle_conflict",
                     message=str(exc),
                 ),
             )
@@ -341,16 +386,43 @@ def propose_mutation(
         approval=approval,
         detail=detail,
     )
+    return _save_proposal(
+        self, record, idempotency_key, recommended_next_action=recommended, retry=retry
+    )
+
+
+def _save_proposal(
+    self: MutationWorkflow,
+    record: GraphMutationPlanRecord,
+    key: str,
+    *,
+    recommended_next_action: str | None,
+    retry: Callable[[], GraphMutationProposal],
+) -> GraphMutationProposal:
+    """Save a plan under its key and answer with the plan that holds the key.
+
+    When a plan the caller may not see took the key since it was looked up,
+    ``retry`` proposes again, and finds it.
+    """
     try:
-        stored, inserted = _persist_preparation(self, record, idempotency_key)
+        stored, inserted = _persist_preparation(self, record, key)
     except ValueError as exc:
-        return _proposal_from_record(
-            replace(
-                record, status=GraphMutationPlanStatus.invalid.value, detail=str(exc)
-            ),
-            ok=False,
-            recommended_next_action="Use a new idempotency_key for different content.",
+        holder = _plan_for_idempotency_key(
+            self.plan_store, pot_id=record.pot_id, idempotency_key=key
         )
+        if holder is None or not _hidden_from_writer(self, holder):
+            return _proposal_from_record(
+                replace(
+                    record,
+                    status=GraphMutationPlanStatus.invalid.value,
+                    detail=str(exc),
+                ),
+                ok=False,
+                recommended_next_action="Use a new idempotency_key for different content.",
+            )
+        return retry()
+    if not inserted and _hidden_from_writer(self, stored):
+        return retry()
     return _proposal_from_record(
         stored,
         ok=stored.status
@@ -358,10 +430,16 @@ def propose_mutation(
             GraphMutationPlanStatus.validated.value,
             GraphMutationPlanStatus.review_required.value,
         },
-        recommended_next_action=recommended
+        recommended_next_action=recommended_next_action
         if inserted
         else "Reuse the existing plan_id; conflict or expiry requires a new idempotency_key.",
     )
+
+
+def _own_key(self: MutationWorkflow, key: str, pot_id: str) -> str:
+    allowed = self.allowed_sources(pot_id) if self.allowed_sources else None
+    caller = (*_writer_of(self, pot_id), allowed.viewer if allowed else None)
+    return f"{key}:own:{hashlib.sha256(repr(caller).encode()).hexdigest()[:12]}"
 
 
 def _persist_preparation(
@@ -369,18 +447,10 @@ def _persist_preparation(
 ) -> tuple[GraphMutationPlanRecord, bool]:
     # A plan holds the write's content whether or not it is ever applied,
     # so it is hidden with the source it came from.
-    if self.source_repository is not None:
-        record = replace(
-            record,
-            source_repository=normalize_repo_ref(
-                self.source_repository(record.pot_id) or ""
-            )
-            or None,
-        )
-    if self.source_id is not None:
-        record = replace(
-            record, source_id=checked_source_id(self.source_id(record.pot_id))
-        )
+    source_id, repository, author = _writer_of(self, record.pot_id)
+    record = replace(
+        record, source_id=source_id, source_repository=repository, note_author=author
+    )
     if not key:
         self.plan_store.save(record)
         return record, True

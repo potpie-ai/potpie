@@ -197,6 +197,8 @@ class GraphMutationPlanRecord:
     """The repository the host tied this plan's write to, normalized."""
     source_id: int | None = None
     """The source id the host tied this plan's write to."""
+    note_author: str | None = None
+    """The verified author of a plan tied to no source, as the host named them."""
 
     def validate_prepared(self) -> None:
         prepared = self.prepared
@@ -270,6 +272,7 @@ class GraphMutationPlanRecord:
             "ontology_version": self.ontology_version,
             "source_repository": self.source_repository,
             "source_id": self.source_id,
+            "note_author": self.note_author,
         }
         return out
 
@@ -331,6 +334,7 @@ class GraphMutationPlanRecord:
             ontology_version=str(raw.get("ontology_version") or ONTOLOGY_VERSION),
             source_repository=str(raw.get("source_repository") or "") or None,
             source_id=raw.get("source_id"),
+            note_author=raw.get("note_author"),
         )
         record.validate_prepared()
         return record
@@ -581,6 +585,11 @@ def _validate_plan_payload(raw: Mapping[str, Any]) -> None:
     source_id = raw.get("source_id")
     if source_id is not None and (type(source_id) is not int or source_id <= 0):
         raise MutationPersistenceError("invalid plan source_id")
+    note_author = raw.get("note_author")
+    if note_author is not None and (
+        not isinstance(note_author, str) or not note_author
+    ):
+        raise MutationPersistenceError("invalid plan note_author")
 
 
 def mutation_batch_to_dict(batch: MutationBatch) -> dict[str, Any]:
