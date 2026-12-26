@@ -1279,6 +1279,7 @@ mod tests {
     fn memory_graph_passes_claim_index_conformance() {
         conformance::verify_claim_index_contract(&MemoryGraphStore::new());
         conformance::verify_candidates_contract(&MemoryGraphStore::new());
+        conformance::verify_claim_times_contract(&MemoryGraphStore::new());
     }
 
     #[test]
