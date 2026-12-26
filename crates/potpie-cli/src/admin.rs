@@ -5,9 +5,9 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use clap::Subcommand;
-use potpie_protocol::requests::PotStatusRequest;
-use potpie_protocol::{OperationResult, Payload, Timestamp};
-use potpie_runtime::config::{find_setting, ConfigStore, SETTINGS};
+use potpie_cli::runtime::config::{find_setting, ConfigStore, SETTINGS};
+use potpie_core::protocol::requests::PotStatusRequest;
+use potpie_core::protocol::{OperationResult, Payload, Timestamp};
 use serde_json::{json, Value};
 
 use crate::client::{log_path, wrong_answer, ClientError, Daemon};

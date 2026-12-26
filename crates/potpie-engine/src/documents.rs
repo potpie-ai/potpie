@@ -16,19 +16,17 @@ use potpie_core::mutations::{
     SemanticMutationRequest,
 };
 use potpie_core::ontology::GRAPH_CONTRACT_VERSION;
-use potpie_core::redaction::redact_text;
-use potpie_protocol::requests::{
+use potpie_core::protocol::requests::{
     ResourceGetRequest, ResourceImportRequest, ResourceIndexBuildRequest, ResourceListRequest,
 };
-use potpie_protocol::results::{
+use potpie_core::protocol::results::{
     Chunk, DocumentManifest, DrainReport, IndexReport, ResourceBatchResult, ResourceDeleteResult,
     ResourceImportResult, ResourceIndexRebuildResult, ResourceIndexStatus, ResourceListResult,
     ResourceReadOutcome, ResourceStoreStatus, SectionManifest,
 };
-use potpie_protocol::{BoundaryError, JsonMap};
-use potpie_store_api::{
-    ClaimQueryFilter, Embedder, GraphStore, Indexed, PotId, Reader, StoreError,
-};
+use potpie_core::protocol::{BoundaryError, JsonMap};
+use potpie_core::redaction::redact_text;
+use potpie_store::{ClaimQueryFilter, Embedder, GraphStore, Indexed, PotId, Reader, StoreError};
 use serde_json::{json, Value};
 
 use crate::engine::{now_utc_micros, scope_restricted, store_to_proto, ResourceBackend, ScopedPot};
@@ -74,8 +72,8 @@ fn required(doc: &str) -> Result<&str, BoundaryError> {
     Ok(doc)
 }
 
-fn chunk_ref(chunk: &ChunkRef) -> potpie_protocol::results::ChunkRef {
-    potpie_protocol::results::ChunkRef {
+fn chunk_ref(chunk: &ChunkRef) -> potpie_core::protocol::results::ChunkRef {
+    potpie_core::protocol::results::ChunkRef {
         seq: chunk.seq.into(),
         label: chunk.label.clone(),
         page: chunk.page,
@@ -322,7 +320,7 @@ impl Review<'_> {
 
 /// How the graph half of a call went.
 struct GraphHalf {
-    result: potpie_protocol::results::SemanticMutationResult,
+    result: potpie_core::protocol::results::SemanticMutationResult,
     marked: Vec<String>,
     errors: Vec<String>,
     /// The claims that this or an earlier attempt made.
@@ -1001,8 +999,8 @@ fn read_error(pot_id: &PotId, asked: &str, error: DocumentError) -> JsonMap {
 
 #[cfg(test)]
 mod tests {
-    use potpie_protocol::requests::ExportSnapshotRequest;
-    use potpie_protocol::{OperationResult, Payload};
+    use potpie_core::protocol::requests::ExportSnapshotRequest;
+    use potpie_core::protocol::{OperationResult, Payload};
 
     use super::*;
     use crate::engine::memory_pot;
@@ -1199,8 +1197,8 @@ mod tests {
     fn an_import_repairs_a_structure_that_a_rollback_took_back() {
         let runtime = memory_pot();
         let ask = |operation: &str, payload: Value| {
-            let operation = potpie_protocol::Operation::from_name(operation).unwrap();
-            let payload = potpie_protocol::decode_payload(operation, &payload.to_string());
+            let operation = potpie_core::protocol::Operation::from_name(operation).unwrap();
+            let payload = potpie_core::protocol::decode_payload(operation, &payload.to_string());
             let answer = runtime.execute(payload.unwrap()).unwrap();
             serde_json::to_value(answer).unwrap()["document"].take()
         };

@@ -115,9 +115,9 @@ let answer = pot.resolve(request).await?;
 - A call that has started runs to its end, also if its caller goes away. A drain refuses new calls with `daemon_draining` and waits for the started ones.
 - The daemon calls the same `ScopedPot` for each request that it decodes, so a direct call and a request get the same answer.
 
-## 5. Stores (`potpie-store-api`)
+## 5. Stores (`potpie-store`)
 
-The traits in `crates/potpie-store-api/src/lib.rs` are the contract, and `conformance.rs` is its test. These rules hold for every store:
+The traits in `crates/potpie-store/src/lib.rs` are the contract, and `conformance.rs` is its test. These rules hold for every store:
 
 - **A write is one transaction.** `compare_and_apply` looks for a receipt, then compares the revision, then writes the records, the receipt and the journal entry together (`GraphWrite.tla`).
 - **A read takes a `Reader`.** The store leaves out what the reader does not see before it applies a limit, follows a step or counts (`VIS-4`).

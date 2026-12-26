@@ -4,14 +4,14 @@
 use std::path::PathBuf;
 
 use clap::Args;
+use potpie_cli::runtime::config::{find_setting, ConfigStore};
+use potpie_cli::runtime::local::{build_embedder_from_config, embedding_cache};
+use potpie_cli::runtime::upgrade;
 use potpie_core::repository::RepositoryIdentity;
-use potpie_embed_onnx::{
+use potpie_engine::embed::{
     ConfigurableEmbedder, EmbedderMode, OnnxEmbedder, OnnxEmbedderConfig, DEFAULT_ONNX_MODEL_ID,
 };
-use potpie_runtime::config::{find_setting, ConfigStore};
-use potpie_runtime::local::{build_embedder_from_config, embedding_cache};
-use potpie_runtime::upgrade;
-use potpie_store_api::Embedder;
+use potpie_store::Embedder;
 use serde_json::{json, Value};
 
 use crate::answer::Answer;

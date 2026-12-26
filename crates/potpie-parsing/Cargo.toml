@@ -4,6 +4,7 @@ version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 
 # The Python package in `potpie/parsing` builds this crate too, so the library
 # has the name of the module.

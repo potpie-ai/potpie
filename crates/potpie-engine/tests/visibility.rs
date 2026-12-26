@@ -5,12 +5,13 @@
 
 use std::sync::Arc;
 
+use potpie_core::protocol::{decode_payload, Operation, OperationSet};
 use potpie_core::visibility::{Allowed, Origin};
 use potpie_engine::{Actor, Engine, ScopedPot, Stores};
-use potpie_protocol::{decode_payload, Operation, OperationSet};
-use potpie_store_memory::{
-    HashEmbedder, MemoryGraphStore, MemoryInboxStore, MemoryPlanStore, MemoryResourceStore,
+use potpie_store::memory::{
+    MemoryGraphStore, MemoryInboxStore, MemoryPlanStore, MemoryResourceStore,
 };
+use potpie_store::HashEmbedder;
 use serde_json::{json, Value};
 
 const SECRET_CHUNK: &str = "potpie://res/secret-plan/a/0000@rev1";

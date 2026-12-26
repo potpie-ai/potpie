@@ -5,9 +5,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
-use potpie_protocol::{BoundaryError, OperationResult, Payload, Selector};
-use potpie_runtime::config::{find_setting, ConfigStore};
-use potpie_runtime::ledger::{captured_position, progress, Follower, Pot, Stream, Trouble};
+use potpie_cli::runtime::config::{find_setting, ConfigStore};
+use potpie_cli::runtime::ledger::{captured_position, progress, Follower, Pot, Stream, Trouble};
+use potpie_core::protocol::{BoundaryError, OperationResult, Payload, Selector};
 use serde_json::{json, Value};
 
 use crate::client::ClientError;

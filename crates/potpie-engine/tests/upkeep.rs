@@ -3,11 +3,12 @@
 
 use std::sync::Arc;
 
+use potpie_core::protocol::{decode_payload, Operation};
 use potpie_core::snapshot::SnapshotV2;
 use potpie_engine::{Engine, ScopedPot, Stores};
-use potpie_protocol::{decode_payload, Operation};
-use potpie_store_api::{GraphSnapshot, PotId, Revision};
-use potpie_store_memory::{HashEmbedder, MemoryGraphStore, MemoryPlanStore};
+use potpie_store::memory::{MemoryGraphStore, MemoryPlanStore};
+use potpie_store::HashEmbedder;
+use potpie_store::{GraphSnapshot, PotId, Revision};
 use serde_json::{json, Value};
 
 fn engine_with(graph: MemoryGraphStore) -> Engine {

@@ -1,17 +1,15 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/potpie-protocol",
-    "crates/potpie-core",
-    "crates/potpie-store-api",
-    "crates/potpie-store-memory",
-    "crates/potpie-store-lmdb",
-    "crates/potpie-embed-onnx",
-    "crates/potpie-engine",
-    "crates/potpie-runtime",
-    "crates/potpie-daemon",
-    "crates/potpie-cli",
     "crates/potpie-parsing",
+    "crates/potpie-integrations",
+    "crates/potpie-core",
+    "crates/potpie-store",
+    "crates/potpie-engine",
+    "crates/potpie-store-local",
+    "crates/potpie-store-postgres",
+    "crates/potpie-store-falkordb",
+    "crates/potpie-cli",
 ]
 
 [workspace.package]
@@ -19,6 +17,7 @@ version = "2.2.0"
 edition = "2021"
 rust-version = "1.89"
 license = "Apache-2.0"
+publish = false
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

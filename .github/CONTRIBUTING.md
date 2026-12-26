@@ -58,11 +58,11 @@ Build both programs, and run the CLI from the checkout:
 
 ```bash
 uvx pre-commit install
-cargo build -p potpie-cli -p potpie-daemon
+cargo build -p potpie-cli
 target/debug/potpie --help
 ```
 
-The CLI starts the `potpie-daemon` that is in its own folder, so build both. To
+The CLI starts the `potpie-daemon` that is in its own folder. `potpie-cli` builds both. To
 work with the graph explorer and the embedding model too, build a release:
 
 ```bash
@@ -92,8 +92,8 @@ locations are:
 
 | Area | Location |
 | --- | --- |
-| CLI and local daemon | [`crates/potpie-cli/`](../crates/potpie-cli/) and [`crates/potpie-daemon/`](../crates/potpie-daemon/) |
-| Engine, rules, protocol, and stores | [`crates/`](../crates/) |
+| CLI, local daemon and local runtime | [`crates/potpie-cli/`](../crates/potpie-cli/) |
+| Engine, rules, protocol, and stores | [`crates/`](../crates/), one crate each, with its boundary at the top of its `lib.rs` |
 | Specifications and models | [`spec/rust-port/`](../spec/rust-port/) |
 | Agent skills | [`crates/potpie-cli/templates/`](../crates/potpie-cli/templates/) |
 | Native parser | [`crates/potpie-parsing/`](../crates/potpie-parsing/), and its Python module in [`potpie/parsing/`](../potpie/parsing/) |
@@ -137,7 +137,7 @@ A rule in `spec/rust-port/core-invariants.md` has a name, such as `SCP-5`. If yo
 change what a rule says, change the rule, its proof or model, and its test
 together. The Kani proofs run in CI. To run them yourself, install
 [Kani](https://model-checking.github.io/kani/) and run
-`cargo kani -p potpie-core -p potpie-protocol`.
+`cargo kani -p potpie-core`.
 
 CI also builds the programs for each platform, installs them on a machine without
 Python, and upgrades the home of each released Python version with

@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 
 use clap::Subcommand;
-use potpie_protocol::requests::{CommitRequest, DataPlaneStatusRequest, ProposeRequest};
-use potpie_protocol::{JsonMap, OperationResult, Payload};
+use potpie_core::protocol::requests::{CommitRequest, DataPlaneStatusRequest, ProposeRequest};
+use potpie_core::protocol::{JsonMap, OperationResult, Payload};
 use serde_json::{json, Value};
 
 use crate::answer::Notes;

@@ -2262,29 +2262,32 @@ dependencies = [
 name = "potpie-cli"
 version = "2.2.0"
 dependencies = [
+ "axum",
  "base64 0.22.1",
  "clap",
  "flate2",
+ "fs4",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "indexmap",
  "potpie-core",
- "potpie-daemon",
- "potpie-embed-onnx",
  "potpie-engine",
  "potpie-parsing",
- "potpie-protocol",
- "potpie-runtime",
- "potpie-store-api",
+ "potpie-store",
+ "potpie-store-local",
  "reqwest",
  "rpassword",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tar",
  "tempfile",
+ "thiserror",
  "tokio",
+ "tower",
  "url",
  "uuid",
  "windows-sys 0.61.2",
@@ -2295,8 +2298,10 @@ dependencies = [
 name = "potpie-core"
 version = "2.2.0"
 dependencies = [
+ "memchr",
  "proptest",
  "serde",
+ "serde_ignored",
  "serde_json",
  "sha1",
  "sha2 0.10.9",
@@ -2304,58 +2309,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "potpie-daemon"
-version = "2.2.0"
-dependencies = [
- "axum",
- "clap",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "potpie-core",
- "potpie-engine",
- "potpie-protocol",
- "potpie-runtime",
- "potpie-store-api",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tower",
- "uuid",
-]
-
-[[package]]
-name = "potpie-embed-onnx"
-version = "2.2.0"
-dependencies = [
- "ort",
- "potpie-store-api",
- "potpie-store-memory",
- "serde_json",
- "tempfile",
- "tokenizers",
-]
-
-[[package]]
 name = "potpie-engine"
 version = "2.2.0"
 dependencies = [
  "indexmap",
+ "ort",
  "potpie-core",
- "potpie-protocol",
- "potpie-store-api",
- "potpie-store-lmdb",
- "potpie-store-memory",
+ "potpie-store",
+ "potpie-store-local",
  "serde",
  "serde_json",
  "sha1",
  "tempfile",
  "thiserror",
+ "tokenizers",
  "tokio",
  "uuid",
 ]
+
+[[package]]
+name = "potpie-integrations"
+version = "2.2.0"
 
 [[package]]
 name = "potpie-parsing"
@@ -2408,59 +2382,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "potpie-protocol"
+name = "potpie-store"
 version = "2.2.0"
 dependencies = [
- "memchr",
- "serde",
- "serde_ignored",
- "serde_json",
-]
-
-[[package]]
-name = "potpie-runtime"
-version = "2.2.0"
-dependencies = [
- "axum",
- "fs4",
- "indexmap",
  "potpie-core",
- "potpie-embed-onnx",
- "potpie-engine",
- "potpie-protocol",
- "potpie-store-api",
- "potpie-store-lmdb",
- "potpie-store-memory",
- "reqwest",
- "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "tempfile",
  "thiserror",
- "tokio",
- "uuid",
 ]
 
 [[package]]
-name = "potpie-store-api"
+name = "potpie-store-falkordb"
 version = "2.2.0"
-dependencies = [
- "potpie-core",
- "serde",
- "serde_json",
- "thiserror",
-]
 
 [[package]]
-name = "potpie-store-lmdb"
+name = "potpie-store-local"
 version = "2.2.0"
 dependencies = [
  "heed",
  "memmap2",
  "potpie-core",
- "potpie-store-api",
- "potpie-store-memory",
+ "potpie-store",
  "proptest",
  "roaring",
  "rusqlite",
@@ -2471,15 +2414,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "potpie-store-memory"
+name = "potpie-store-postgres"
 version = "2.2.0"
-dependencies = [
- "potpie-core",
- "potpie-store-api",
- "serde",
- "serde_json",
- "sha2 0.10.9",
-]
 
 [[package]]
 name = "ppv-lite86"

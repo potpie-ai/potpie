@@ -2,9 +2,9 @@
 
 use std::path::PathBuf;
 
+use potpie_cli::runtime::config::LocalPotCatalog;
+use potpie_core::protocol::{decode_payload, Operation, OperationResult, Payload, Selector};
 use potpie_core::repository::RepositoryIdentity;
-use potpie_protocol::{decode_payload, Operation, OperationResult, Payload, Selector};
-use potpie_runtime::config::LocalPotCatalog;
 use serde_json::Value;
 use tokio::sync::OnceCell;
 

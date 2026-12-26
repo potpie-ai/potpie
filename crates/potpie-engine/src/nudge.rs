@@ -8,9 +8,9 @@ use std::sync::{Mutex, PoisonError};
 use indexmap::IndexMap;
 use potpie_core::nudge::{Action, Event};
 use potpie_core::ontology::{GRAPH_CONTRACT_VERSION, ONTOLOGY_VERSION};
-use potpie_protocol::requests::{NudgeRequest, ReadRequest};
-use potpie_protocol::results::GraphNudgeResult;
-use potpie_protocol::{BoundaryError, JsonMap};
+use potpie_core::protocol::requests::{NudgeRequest, ReadRequest};
+use potpie_core::protocol::results::GraphNudgeResult;
+use potpie_core::protocol::{BoundaryError, JsonMap};
 use serde_json::{json, Value};
 
 use crate::engine::ScopedPot;

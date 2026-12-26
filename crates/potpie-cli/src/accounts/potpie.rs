@@ -69,7 +69,7 @@ fn store_key(context: &Context, key: &str, url: Option<&str>) -> Result<Value, C
     }))
 }
 
-fn entry(auth_type: &str) -> potpie_protocol::JsonMap {
+fn entry(auth_type: &str) -> potpie_core::protocol::JsonMap {
     as_map(json!({ "auth_type": auth_type, "token_storage": "file", "created_at": now() }))
 }
 

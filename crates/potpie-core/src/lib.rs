@@ -1,8 +1,14 @@
 //! Pure, zero-I/O canonical domain core for Potpie.
 //!
-//! Enforces `#![forbid(unsafe_code)]` and implements the formal invariants
-//! specified in `spec/rust-port/core-invariants.md`, verified with Kani
-//! harnesses (`cargo kani`) and `proptest`.
+//! **Owns:** graph rules, grants, the v3 wire contract and operation catalog
+//! (`protocol`), and provider-neutral values. It implements the formal
+//! invariants in `spec/rust-port/core-invariants.md`, verified with Kani
+//! harnesses (`cargo kani -p potpie-core`) and `proptest`.
+//!
+//! **May depend on:** no other Potpie crate.
+//!
+//! **Must never touch:** files, clocks, the network, an async runtime or
+//! storage.
 
 #![forbid(unsafe_code)]
 
@@ -18,6 +24,7 @@ pub mod journal;
 pub mod mutations;
 pub mod nudge;
 pub mod ontology;
+pub mod protocol;
 pub mod quality;
 pub mod ranking;
 pub mod record;

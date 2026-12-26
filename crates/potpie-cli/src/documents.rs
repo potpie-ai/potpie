@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::client::ClientError;
 use crate::session::{current_remote, working_folder, Session};
-use potpie_runtime::config::ConfigStore;
+use potpie_cli::runtime::config::ConfigStore;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// A larger blob cannot be a parsed document.

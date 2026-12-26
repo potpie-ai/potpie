@@ -6,13 +6,13 @@
 
 use potpie_core::claims::UtcMicros;
 use potpie_core::ontology::ONTOLOGY_VERSION;
-use potpie_protocol::requests::{
+use potpie_core::protocol::requests::{
     InboxAddRequest, InboxClaimRequest, InboxCloseRequest, InboxListRequest,
     InboxMarkAppliedRequest, InboxMarkRejectedRequest, InboxShowRequest,
 };
-use potpie_protocol::results::{GraphInboxItem, GraphInboxResult};
-use potpie_protocol::{BoundaryError, JsonMap, Timestamp};
-use potpie_store_api::{
+use potpie_core::protocol::results::{GraphInboxItem, GraphInboxResult};
+use potpie_core::protocol::{BoundaryError, JsonMap, Timestamp};
+use potpie_store::{
     InboxChange, InboxFilter, InboxItem, InboxRefusal, InboxStatus, InboxStep, InboxStore, PotId,
 };
 

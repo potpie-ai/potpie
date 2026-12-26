@@ -10,20 +10,20 @@ use potpie_core::inspection::{Overview, Walk};
 use potpie_core::journal::RestoreMode;
 use potpie_core::mutations::request_fingerprint;
 use potpie_core::ontology::{GRAPH_CONTRACT_VERSION, ONTOLOGY_VERSION};
-use potpie_core::search::{word_similarity, QueryWords};
-use potpie_core::visibility::{Allowed, Origin};
-use potpie_protocol::requests::{
+use potpie_core::protocol::requests::{
     DataPlaneStatusRequest, NeighborhoodRequest, ReadRequest, RecordRequest, ResolveRequest,
     SearchEntitiesRequest, SearchRequest,
 };
-use potpie_protocol::results::{
+use potpie_core::protocol::results::{
     AgentEnvelope, DataPlaneStatus, GraphEntitySearchResult, GraphReadResult, RecordReceipt,
 };
-use potpie_protocol::{
+use potpie_core::protocol::{
     BoundaryError, ErrorCategory, JsonMap, LifecycleState, Operation, OperationResult, Payload,
     RetryPosture, Safety,
 };
-use potpie_store_api::{
+use potpie_core::search::{word_similarity, QueryWords};
+use potpie_core::visibility::{Allowed, Origin};
+use potpie_store::{
     claim_text, Candidates, ClaimQueryFilter, Embedder, GraphCounts, GraphSlice, GraphStore,
     InboxStore, Lookup, Near, PlanStore, PotId, Reader, ResourceHit, ResourceIndex, ResourceStore,
     StoreError,
@@ -1054,9 +1054,10 @@ fn unavailable(code: &str, message: impl Into<String>) -> BoundaryError {
 /// A pot in memory, for the tests of this crate.
 #[cfg(test)]
 pub(crate) fn memory_pot() -> ScopedPot {
-    use potpie_store_memory::{
-        HashEmbedder, MemoryGraphStore, MemoryInboxStore, MemoryPlanStore, MemoryResourceStore,
+    use potpie_store::memory::{
+        MemoryGraphStore, MemoryInboxStore, MemoryPlanStore, MemoryResourceStore,
     };
+    use potpie_store::HashEmbedder;
     let engine = Engine::new(Stores {
         graph: Arc::new(MemoryGraphStore::new()),
         plans: Arc::new(MemoryPlanStore::new()),

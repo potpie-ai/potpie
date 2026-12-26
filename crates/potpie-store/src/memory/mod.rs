@@ -1,0 +1,1312 @@
+//! Thread-safe in-memory reference oracle for the store traits.
+//!
+//! Serves two roles:
+//! 1. Fast, deterministic test double with zero disk I/O.
+//! 2. Differential reference oracle against which every persistent storage
+//!    backend (LMDB, SQLite, FalkorDB, Postgres) is tested for exact parity.
+//!
+//! Only tests link it, through the `test-support` feature.
+
+mod documents;
+
+pub use documents::MemoryResourceStore;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, PoisonError, RwLock};
+
+use crate::delta::{ClaimView, Delta, GraphView};
+use crate::restore::{
+    self, commit_sequence, AppliedRestore, CommitFilter, CommitPage, JournalView, RestoreRequest,
+};
+use crate::{
+    claim_text, AppliedMutation, Candidates, ClaimIndex, ClaimIndexStatus, ClaimQuery,
+    ClaimQueryFilter, ClaimSummary, Embedder, EntityKey, Fingerprint, GraphAnalytics, GraphCounts,
+    GraphEntity, GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot,
+    InboxChange, InboxFilter, InboxItem, InboxRefusal, InboxStore, Lookup, MutationExecutionLookup,
+    MutationId, MutationReceipt, MutationResult, Near, PlanId, PlanRecord, PlanStore, PotId,
+    PreparedMutation, ProvenanceContext, Reader, Revision, StoreError, WriteDisposition,
+};
+use potpie_core::claims::{ClaimRow, UtcMicros};
+use potpie_core::inspection::{Overview, Walk, MAX_NODES};
+use potpie_core::journal::{
+    CommitHeader, JournalLimits, JournalState, ResourceGuard, RestorePlan, RestorePreview,
+};
+use potpie_core::mutations::MutationBatch;
+use potpie_core::ontology::EntityLabel;
+use potpie_core::snapshot::{
+    normalize_snapshot_v2, validate_snapshot_merge, SnapshotClaim, SnapshotEntity, SnapshotV2,
+    SNAPSHOT_FORMAT_VERSION,
+};
+
+#[derive(Debug, Clone)]
+struct PotState {
+    revision: Revision,
+    entities: BTreeMap<String, GraphEntity>,
+    claims: BTreeMap<String, ClaimRow>,
+    receipts: BTreeMap<String, MutationReceipt>,
+    journal: JournalState,
+    commits: Vec<CommitHeader>,
+    /// What each of `commits` changed.
+    deltas: Vec<Delta>,
+    previews: BTreeMap<String, RestorePreview>,
+    next_id: u64,
+    index: ClaimVectors,
+}
+
+impl PotState {
+    fn new(pot_id: &str) -> Self {
+        Self {
+            revision: Revision(0),
+            entities: BTreeMap::new(),
+            claims: BTreeMap::new(),
+            receipts: BTreeMap::new(),
+            journal: JournalState {
+                pot_id: pot_id.to_string(),
+                generation: "gen-1".to_string(),
+                sequence: 0,
+                head: None,
+                coverage_start: 1,
+                resource_generation: 0,
+                resource_guard: None,
+                rollback_enabled: true,
+                limits: JournalLimits::default(),
+            },
+            commits: Vec::new(),
+            deltas: Vec::new(),
+            previews: BTreeMap::new(),
+            next_id: 1,
+            index: ClaimVectors::default(),
+        }
+    }
+
+    fn alloc_id(&mut self, prefix: &str) -> String {
+        let id = self.next_id;
+        self.next_id += 1;
+        format!("{prefix}-{id}")
+    }
+}
+
+/// Thread-safe in-memory implementation of the Potpie graph traits.
+#[derive(Debug, Default)]
+pub struct MemoryGraphStore {
+    pots: RwLock<BTreeMap<String, PotState>>,
+}
+
+impl MemoryGraphStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn with_pot_read<T, F>(&self, pot_id: &PotId, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(Option<&PotState>) -> Result<T, StoreError>,
+    {
+        let guard = self
+            .pots
+            .read()
+            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
+        f(guard.get(pot_id.as_str()))
+    }
+
+    fn with_pot_write<T, F>(&self, pot_id: &PotId, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&mut PotState) -> Result<T, StoreError>,
+    {
+        let mut guard = self
+            .pots
+            .write()
+            .map_err(|_| StoreError::Internal("poisoned lock".into()))?;
+        let state = guard
+            .entry(pot_id.0.clone())
+            .or_insert_with(|| PotState::new(&pot_id.0));
+        f(state)
+    }
+}
+
+impl ClaimView for PotState {
+    type Error = StoreError;
+
+    fn claim(&mut self, record_id: &str) -> Result<Option<ClaimRow>, StoreError> {
+        Ok(self.claims.get(record_id).cloned())
+    }
+
+    fn claims_from(&mut self, subject: &str, predicate: &str) -> Result<Vec<ClaimRow>, StoreError> {
+        let claims = self.claims.values();
+        let found = claims.filter(|one| one.subject_key == subject && one.predicate == predicate);
+        Ok(found.cloned().collect())
+    }
+
+    fn claims_touching(&mut self, entity: &str) -> Result<Vec<ClaimRow>, StoreError> {
+        let claims = self.claims.values();
+        let found = claims.filter(|one| one.subject_key == entity || one.object_key == entity);
+        Ok(found.cloned().collect())
+    }
+}
+
+impl GraphView for PotState {
+    fn entity(&mut self, key: &str) -> Result<Option<GraphEntity>, StoreError> {
+        Ok(self.entities.get(key).cloned())
+    }
+
+    fn new_id(&mut self, prefix: &str) -> Result<String, StoreError> {
+        Ok(self.alloc_id(prefix))
+    }
+}
+
+/// Applies `delta`, moves the revision on and adds the commit to the journal.
+fn commit(
+    state: &mut PotState,
+    delta: Delta,
+    provenance: Option<&ProvenanceContext>,
+    rollback_supported: bool,
+    fingerprint: &str,
+) -> Result<CommitHeader, StoreError> {
+    let stored =
+        serde_json::to_vec(&delta).map_err(|error| StoreError::Internal(error.to_string()))?;
+    for change in &delta.entities {
+        match (&change.before, &change.after) {
+            (_, Some(entity)) => {
+                state.entities.insert(entity.key.0.clone(), entity.clone());
+            }
+            (Some(entity), None) => {
+                state.entities.remove(&entity.key.0);
+            }
+            (None, None) => {}
+        }
+    }
+    let revision = state.revision.0 + 1;
+    for change in &delta.claims {
+        let text = |claim: &Option<ClaimRow>| claim.as_ref().map(claim_text);
+        if text(&change.before) != text(&change.after) {
+            let changed = change.shown().map(|claim| claim.record_id.clone());
+            let marks = &mut state.index.pending;
+            marks.extend(changed.map(|record_id| (record_id, revision)));
+        }
+        match (&change.before, &change.after) {
+            (_, Some(claim)) => {
+                state.claims.insert(claim.record_id.clone(), claim.clone());
+            }
+            (Some(claim), None) => {
+                state.claims.remove(&claim.record_id);
+            }
+            (None, None) => {}
+        }
+    }
+    state.revision.0 = revision;
+    let header = delta.header(
+        &state.journal,
+        provenance,
+        rollback_supported,
+        fingerprint,
+        &stored,
+    );
+    state.journal.sequence = header.sequence;
+    state.journal.head = Some(header.commit_id.clone());
+    state.commits.push(header.clone());
+    state.deltas.push(delta);
+    Ok(header)
+}
+
+/// The place of a commit in the lists of a pot.
+fn index(sequence: u64) -> Option<usize> {
+    usize::try_from(sequence.checked_sub(1)?).ok()
+}
+
+impl JournalView for PotState {
+    fn journal(&mut self) -> Result<JournalState, StoreError> {
+        Ok(self.journal.clone())
+    }
+
+    fn header(&mut self, sequence: u64) -> Result<Option<CommitHeader>, StoreError> {
+        Ok(index(sequence).and_then(|at| self.commits.get(at).cloned()))
+    }
+
+    fn delta(&mut self, sequence: u64) -> Result<Option<Delta>, StoreError> {
+        Ok(index(sequence).and_then(|at| self.deltas.get(at).cloned()))
+    }
+
+    fn preview(&mut self, preview_id: &str) -> Result<Option<RestorePreview>, StoreError> {
+        Ok(self.previews.get(preview_id).cloned())
+    }
+
+    fn put_preview(&mut self, preview: &RestorePreview) -> Result<(), StoreError> {
+        let preview_id = preview.preview_id.clone();
+        self.previews.insert(preview_id, preview.clone());
+        Ok(())
+    }
+
+    fn commit(
+        &mut self,
+        delta: &Delta,
+        provenance: &ProvenanceContext,
+        fingerprint: &str,
+    ) -> Result<CommitHeader, StoreError> {
+        commit(self, delta.clone(), Some(provenance), true, fingerprint)
+    }
+}
+
+impl GraphMutationDoor for MemoryGraphStore {
+    fn current_version(&self, pot_id: &PotId) -> Result<Revision, StoreError> {
+        self.with_pot_read(pot_id, |state| {
+            Ok(state.map(|s| s.revision).unwrap_or(Revision(0)))
+        })
+    }
+
+    fn lookup_execution(
+        &self,
+        pot_id: &PotId,
+        mutation_id: &MutationId,
+        batch_fingerprint: &Fingerprint,
+    ) -> Result<MutationExecutionLookup, StoreError> {
+        self.with_pot_read(pot_id, |state| {
+            let Some(st) = state else {
+                return Ok(MutationExecutionLookup::NotFound);
+            };
+            match st.receipts.get(mutation_id.as_str()) {
+                None => Ok(MutationExecutionLookup::NotFound),
+                Some(receipt) if &receipt.batch_fingerprint == batch_fingerprint => {
+                    Ok(MutationExecutionLookup::Found(receipt.clone()))
+                }
+                Some(receipt) => Ok(MutationExecutionLookup::FingerprintMismatch {
+                    expected: receipt.batch_fingerprint.clone(),
+                    actual: batch_fingerprint.clone(),
+                }),
+            }
+        })
+    }
+
+    fn compare_and_apply(
+        &self,
+        pot_id: &PotId,
+        expected_version: Revision,
+        prepared: &PreparedMutation,
+        provenance: Option<&ProvenanceContext>,
+    ) -> Result<AppliedMutation, StoreError> {
+        self.with_pot_write(pot_id, |state| {
+            // Step 1 (GraphWrite.tla): Check receipt BEFORE version check.
+            if let Some(mid) = &prepared.mutation_id {
+                if let Some(existing) = state.receipts.get(mid.as_str()) {
+                    if existing.batch_fingerprint == prepared.batch_fingerprint {
+                        return Ok(AppliedMutation {
+                            disposition: WriteDisposition::Replayed,
+                            revision: existing.revision,
+                            result: existing.result.clone(),
+                        });
+                    }
+                    return Err(StoreError::MutationExecutionReuse {
+                        mutation_id: mid.0.clone(),
+                    });
+                }
+            }
+
+            // Step 2: Optimistic concurrency version check.
+            if state.revision != expected_version {
+                return Err(StoreError::VersionConflict {
+                    expected: expected_version,
+                    actual: state.revision,
+                });
+            }
+
+            if !prepared.batch.has_work() {
+                let result = MutationResult::default();
+                if let Some(mid) = &prepared.mutation_id {
+                    state.receipts.insert(
+                        mid.0.clone(),
+                        MutationReceipt {
+                            pot_id: pot_id.clone(),
+                            mutation_id: mid.clone(),
+                            batch_fingerprint: prepared.batch_fingerprint.clone(),
+                            revision: state.revision,
+                            result: result.clone(),
+                        },
+                    );
+                }
+                return Ok(AppliedMutation {
+                    disposition: WriteDisposition::Applied,
+                    revision: state.revision,
+                    result,
+                });
+            }
+
+            let mutation_id = prepared.mutation_id.as_ref();
+            let (delta, mut result) = Delta::of_batch(state, pot_id, mutation_id, &prepared.batch)?;
+            let fingerprint = prepared.batch_fingerprint.as_str();
+            result.commit_id = Some(commit(state, delta, provenance, true, fingerprint)?.commit_id);
+            if let Some(mid) = &prepared.mutation_id {
+                state.receipts.insert(
+                    mid.0.clone(),
+                    MutationReceipt {
+                        pot_id: pot_id.clone(),
+                        mutation_id: mid.clone(),
+                        batch_fingerprint: prepared.batch_fingerprint.clone(),
+                        revision: state.revision,
+                        result: result.clone(),
+                    },
+                );
+            }
+
+            Ok(AppliedMutation {
+                disposition: WriteDisposition::Applied,
+                revision: state.revision,
+                result,
+            })
+        })
+    }
+
+    fn reset_pot(
+        &self,
+        pot_id: &PotId,
+        mutation_id: Option<&MutationId>,
+        provenance: Option<&ProvenanceContext>,
+    ) -> Result<AppliedMutation, StoreError> {
+        let reset_fp = Fingerprint::from("reset_pot");
+        self.with_pot_write(pot_id, |state| {
+            // JournalRestore.tla: ResetBlockedWhileGuardActive
+            if let Some(guard) = &state.journal.resource_guard {
+                return Err(StoreError::ResourceGuardActive {
+                    operation_id: guard.operation_id.clone(),
+                });
+            }
+
+            // Receipt check first.
+            if let Some(mid) = mutation_id {
+                if let Some(existing) = state.receipts.get(mid.as_str()) {
+                    if existing.batch_fingerprint == reset_fp {
+                        return Ok(AppliedMutation {
+                            disposition: WriteDisposition::Replayed,
+                            revision: existing.revision,
+                            result: existing.result.clone(),
+                        });
+                    }
+                    return Err(StoreError::MutationExecutionReuse {
+                        mutation_id: mid.0.clone(),
+                    });
+                }
+            }
+
+            let entities = state.entities.values().cloned();
+            let delta = Delta::removal(entities, state.claims.values().cloned());
+            // Prior receipts are preserved (`ReceiptsNeverLost`).
+            let header = commit(state, delta, provenance, false, reset_fp.as_str())?;
+            let result = MutationResult {
+                commit_id: Some(header.commit_id),
+                ..MutationResult::default()
+            };
+
+            if let Some(mid) = mutation_id {
+                state.receipts.insert(
+                    mid.0.clone(),
+                    MutationReceipt {
+                        pot_id: pot_id.clone(),
+                        mutation_id: mid.clone(),
+                        batch_fingerprint: reset_fp,
+                        revision: state.revision,
+                        result: result.clone(),
+                    },
+                );
+            }
+
+            Ok(AppliedMutation {
+                disposition: WriteDisposition::Applied,
+                revision: state.revision,
+                result,
+            })
+        })
+    }
+}
+
+impl ClaimQuery for MemoryGraphStore {
+    fn find_claims(
+        &self,
+        reader: &Reader,
+        filter: &ClaimQueryFilter,
+    ) -> Result<Vec<ClaimRow>, StoreError> {
+        self.with_pot_read(&reader.pot_id, |state| {
+            let Some(st) = state else {
+                return Ok(Vec::new());
+            };
+            let mut out: Vec<ClaimRow> = st
+                .claims
+                .values()
+                .filter(|c| matches_filter(c, filter) && reader.sees(&c.properties))
+                .cloned()
+                .collect();
+            out.sort_by(|a, b| a.record_id.cmp(&b.record_id));
+            if let Some(limit) = filter.limit {
+                out.truncate(limit);
+            }
+            Ok(out)
+        })
+    }
+
+    fn claims_by_id(
+        &self,
+        reader: &Reader,
+        record_ids: &[String],
+    ) -> Result<Vec<ClaimRow>, StoreError> {
+        self.with_pot_read(&reader.pot_id, |state| {
+            let claims = state.map(|state| &state.claims);
+            let found = record_ids.iter().filter_map(|id| claims?.get(id));
+            let seen = found.filter(|claim| reader.sees(&claim.properties));
+            Ok(seen.cloned().collect())
+        })
+    }
+
+    fn entity_labels(
+        &self,
+        reader: &Reader,
+        keys: &[EntityKey],
+    ) -> Result<BTreeMap<EntityKey, Vec<EntityLabel>>, StoreError> {
+        self.with_pot_read(&reader.pot_id, |state| {
+            let mut out = BTreeMap::new();
+            let Some(st) = state else {
+                return Ok(out);
+            };
+            for key in keys {
+                let found = st.entities.get(key.as_str());
+                if let Some(ent) = found.filter(|one| reader.sees(&one.properties)) {
+                    out.insert(key.clone(), ent.labels.clone());
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn entity_properties_many(
+        &self,
+        reader: &Reader,
+        keys: &[EntityKey],
+    ) -> Result<BTreeMap<EntityKey, BTreeMap<String, serde_json::Value>>, StoreError> {
+        self.with_pot_read(&reader.pot_id, |state| {
+            let mut out = BTreeMap::new();
+            let Some(st) = state else {
+                return Ok(out);
+            };
+            for key in keys {
+                let found = st.entities.get(key.as_str());
+                if let Some(ent) = found.filter(|one| reader.sees(&one.properties)) {
+                    out.insert(key.clone(), ent.properties.clone());
+                }
+            }
+            Ok(out)
+        })
+    }
+}
+
+fn matches_filter(claim: &ClaimRow, filter: &ClaimQueryFilter) -> bool {
+    if !filter.include_retired && claim.retired {
+        return false;
+    }
+    if !filter.allows(claim.interval) {
+        return false;
+    }
+    if let Some(sub) = &filter.subgraph {
+        if claim.subgraph.as_deref() != Some(sub.as_str()) {
+            return false;
+        }
+    }
+    if !filter.predicates.is_empty() && !filter.predicates.contains(&claim.predicate) {
+        return false;
+    }
+    if !filter.subject_keys.is_empty() && !filter.subject_keys.contains(&claim.subject_key) {
+        return false;
+    }
+    if !filter.object_keys.is_empty() && !filter.object_keys.contains(&claim.object_key) {
+        return false;
+    }
+    if let Some(env) = &filter.environment {
+        if claim.environment.as_deref() != Some(env.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+impl GraphInspection for MemoryGraphStore {
+    fn neighborhood(&self, reader: &Reader, walk: &Walk) -> Result<GraphSlice, StoreError> {
+        self.with_pot_read(&reader.pot_id, |state| {
+            let sees = |one: &&GraphEntity| reader.sees(&one.properties);
+            let has_root = |st: &&PotState| st.entities.get(&walk.root).filter(sees).is_some();
+            let Some(st) = state.filter(has_root) else {
+                return Ok(GraphSlice::default());
+            };
+            let mut returned = BTreeSet::new();
+            let (keys, drawn) = walk.run(|frontier| {
+                let touching = st.claims.values().filter(|claim| {
+                    (walk.outward && frontier.contains(&claim.subject_key)
+                        || walk.inward && frontier.contains(&claim.object_key))
+                        && reader.sees(&claim.properties)
+                        && returned.insert(claim.record_id.as_str())
+                });
+                Ok::<_, StoreError>(touching.cloned().collect())
+            })?;
+            let entities = keys.iter().filter_map(|key| st.entities.get(key));
+            let entities = entities.filter(sees).cloned();
+            Ok(GraphSlice::new(entities.collect(), drawn))
+        })
+    }
+
+    fn overview(&self, reader: &Reader, view: &Overview) -> Result<GraphSlice, StoreError> {
+        self.with_pot_read(&reader.pot_id, |state| {
+            let Some(st) = state else {
+                return Ok(GraphSlice::default());
+            };
+            let entities = st.entities.iter();
+            let (last, first): (Vec<_>, Vec<_>) = entities
+                .filter(|(_, one)| reader.sees(&one.properties))
+                .map(|(key, _)| key)
+                .partition(|key| Overview::comes_last(key));
+            let mut keys: Vec<&str> = first.into_iter().chain(last).map(String::as_str).collect();
+            let cut = keys.len() > MAX_NODES;
+            keys.truncate(MAX_NODES);
+            let mut by_subject: BTreeMap<&str, Vec<&ClaimRow>> = BTreeMap::new();
+            for claim in st
+                .claims
+                .values()
+                .filter(|one| reader.sees(&one.properties))
+            {
+                by_subject
+                    .entry(&claim.subject_key)
+                    .or_default()
+                    .push(claim);
+            }
+            let mut drawn = view.run(&keys, |key| {
+                let claims = by_subject.get(key).into_iter().flatten();
+                Ok::<_, StoreError>(claims.map(|&claim| claim.clone()).collect())
+            })?;
+            drawn.truncated |= cut;
+            let entities = keys.iter().map(|&key| st.entities[key].clone());
+            Ok(GraphSlice::new(entities.collect(), drawn))
+        })
+    }
+}
+
+impl GraphAnalytics for MemoryGraphStore {
+    fn all_labels(&self, pot_id: &PotId) -> Result<Vec<(EntityKey, Vec<EntityLabel>)>, StoreError> {
+        self.with_pot_read(pot_id, |state| {
+            let entities = state.into_iter().flat_map(|state| state.entities.values());
+            let labels = entities.map(|one| (one.key.clone(), one.labels.clone()));
+            Ok(labels.collect())
+        })
+    }
+
+    /// It finds everything in the claims themselves.
+    fn check_indexes(&self, _: &PotId, _: bool) -> Result<BTreeMap<String, usize>, StoreError> {
+        Ok(BTreeMap::new())
+    }
+
+    fn claim_summary(&self, reader: &Reader) -> Result<ClaimSummary, StoreError> {
+        self.with_pot_read(&reader.pot_id, |state| {
+            let claims = state.into_iter().flat_map(|state| state.claims.values());
+            let seen = claims.filter(|claim| reader.sees(&claim.properties));
+            ClaimSummary::of(seen.map(|claim| Ok(claim.into())))
+        })
+    }
+
+    fn counts(&self, reader: &Reader) -> Result<GraphCounts, StoreError> {
+        self.with_pot_read(&reader.pot_id, |state| {
+            let Some(st) = state else {
+                return Ok(GraphCounts::default());
+            };
+            let mut by_label: BTreeMap<String, usize> = BTreeMap::new();
+            let seen = st
+                .entities
+                .values()
+                .filter(|one| reader.sees(&one.properties));
+            let mut entity_count = 0;
+            for ent in seen {
+                entity_count += 1;
+                for lbl in &ent.labels {
+                    *by_label.entry(lbl.spec().name.to_string()).or_insert(0) += 1;
+                }
+            }
+            let mut by_pred: BTreeMap<String, usize> = BTreeMap::new();
+            let mut active = 0usize;
+            let mut total = 0usize;
+            for c in st
+                .claims
+                .values()
+                .filter(|one| reader.sees(&one.properties))
+            {
+                total += 1;
+                *by_pred.entry(c.predicate.clone()).or_insert(0) += 1;
+                if !c.retired && c.interval.end().is_none() {
+                    active += 1;
+                }
+            }
+            Ok(GraphCounts {
+                entity_count,
+                active_claim_count: active,
+                total_claim_count: total,
+                entities_by_label: by_label,
+                claims_by_predicate: by_pred,
+            })
+        })
+    }
+}
+
+fn state_to_snapshot_parts(state: &PotState) -> (Vec<SnapshotEntity>, Vec<SnapshotClaim>) {
+    let mut entities: Vec<SnapshotEntity> = state
+        .entities
+        .values()
+        .map(|e| {
+            let mut props = e.properties.clone();
+            props.insert(
+                "record_id".into(),
+                serde_json::Value::String(e.record_id.clone()),
+            );
+            let mut labels: Vec<String> =
+                e.labels.iter().map(|l| l.spec().name.to_string()).collect();
+            labels.sort();
+            SnapshotEntity {
+                key: e.key.0.clone(),
+                labels,
+                properties: props,
+            }
+        })
+        .collect();
+    entities.sort_by(|a, b| a.key.cmp(&b.key));
+
+    let mut claims: Vec<SnapshotClaim> = state
+        .claims
+        .values()
+        .filter(|c| !c.retired)
+        .map(|c| SnapshotClaim {
+            record_id: Some(c.record_id.clone()),
+            claim_key: c.claim_key.clone(),
+            predicate: c.predicate.clone(),
+            subject_key: c.subject_key.clone(),
+            object_key: c.object_key.clone(),
+            source_system: c.source_system.clone(),
+            source_ref: c.source_ref.clone(),
+            fact: c.fact.clone(),
+            subgraph: c.subgraph.clone(),
+            truth: c.truth.map(|t| t.as_str().to_string()),
+            description: c.description.clone(),
+            environment: c.environment.clone(),
+            mutation_id: c.mutation_id.clone(),
+            graph_contract_version: None,
+            ontology_version: None,
+            valid_at: c.interval.valid_at.map(UtcMicros::to_iso8601),
+            invalid_at: c.interval.invalid_at.map(UtcMicros::to_iso8601),
+            observed_at: c.observed_at.map(UtcMicros::to_iso8601),
+            valid_until: c.interval.valid_until.map(UtcMicros::to_iso8601),
+            confidence: c.confidence,
+            evidence_strength: c.evidence_strength.as_str().to_string(),
+            source_refs: c.source_refs.clone(),
+            evidence: c.evidence.clone(),
+            fact_embedding: c.fact_embedding.clone(),
+            properties: c.properties.clone(),
+        })
+        .collect();
+    claims.sort_by(|a, b| {
+        a.snapshot_identity()
+            .unwrap_or_default()
+            .cmp(&b.snapshot_identity().unwrap_or_default())
+    });
+    (entities, claims)
+}
+
+impl GraphSnapshot for MemoryGraphStore {
+    fn export_snapshot(&self, pot_id: &PotId) -> Result<SnapshotV2, StoreError> {
+        self.with_pot_read(pot_id, |state| {
+            let Some(st) = state else {
+                return Ok(SnapshotV2 {
+                    format_version: SNAPSHOT_FORMAT_VERSION.to_string(),
+                    pot_id: pot_id.0.clone(),
+                    entities: Vec::new(),
+                    claims: Vec::new(),
+                });
+            };
+            let (entities, claims) = state_to_snapshot_parts(st);
+            Ok(SnapshotV2 {
+                format_version: SNAPSHOT_FORMAT_VERSION.to_string(),
+                pot_id: pot_id.0.clone(),
+                entities,
+                claims,
+            })
+        })
+    }
+
+    fn import_snapshot(
+        &self,
+        pot_id: &PotId,
+        snapshot: &SnapshotV2,
+        expected_version: Revision,
+        execution: Option<(&MutationId, &Fingerprint)>,
+        provenance: Option<&ProvenanceContext>,
+    ) -> Result<AppliedMutation, StoreError> {
+        let raw =
+            serde_json::to_value(snapshot).map_err(|e| StoreError::Snapshot(e.to_string()))?;
+        let normalized = normalize_snapshot_v2(&raw, pot_id.as_str())
+            .map_err(|e| StoreError::Snapshot(e.to_string()))?;
+
+        self.with_pot_write(pot_id, |state| {
+            if let Some((mutation_id, fingerprint)) = execution {
+                if let Some(before) = state.receipts.get(mutation_id.as_str()) {
+                    if &before.batch_fingerprint != fingerprint {
+                        return Err(StoreError::MutationExecutionReuse {
+                            mutation_id: mutation_id.0.clone(),
+                        });
+                    }
+                    return Ok(AppliedMutation {
+                        disposition: WriteDisposition::Replayed,
+                        revision: before.revision,
+                        result: before.result.clone(),
+                    });
+                }
+            }
+            if state.revision != expected_version {
+                return Err(StoreError::VersionConflict {
+                    expected: expected_version,
+                    actual: state.revision,
+                });
+            }
+
+            let (existing_entities, existing_claims) = state_to_snapshot_parts(state);
+            validate_snapshot_merge(&existing_entities, &existing_claims, &normalized)
+                .map_err(|e| StoreError::Snapshot(e.to_string()))?;
+
+            let (delta, mut result) = Delta::of_snapshot(state, pot_id, &normalized)?;
+            let written = execution.map_or("snapshot-import", |(_, one)| one.as_str());
+            result.commit_id = Some(commit(state, delta, provenance, true, written)?.commit_id);
+            if let Some((mutation_id, fingerprint)) = execution {
+                let receipt = MutationReceipt {
+                    pot_id: pot_id.clone(),
+                    mutation_id: mutation_id.clone(),
+                    batch_fingerprint: fingerprint.clone(),
+                    revision: state.revision,
+                    result: result.clone(),
+                };
+                state.receipts.insert(mutation_id.0.clone(), receipt);
+            }
+            Ok(AppliedMutation {
+                disposition: WriteDisposition::Applied,
+                revision: state.revision,
+                result,
+            })
+        })
+    }
+}
+
+impl GraphJournal for MemoryGraphStore {
+    fn journal_status(&self, pot_id: &PotId) -> Result<JournalState, StoreError> {
+        self.with_pot_read(pot_id, |state| {
+            Ok(state
+                .map(|s| s.journal.clone())
+                .unwrap_or_else(|| PotState::new(&pot_id.0).journal))
+        })
+    }
+
+    fn is_durable(&self) -> bool {
+        false
+    }
+
+    fn disable_rollback(&self, pot_id: &PotId) -> Result<JournalState, StoreError> {
+        self.with_pot_write(pot_id, |state| {
+            state.journal.rollback_enabled = false;
+            Ok(state.journal.clone())
+        })
+    }
+
+    fn set_resource_guard(
+        &self,
+        pot_id: &PotId,
+        guard: Option<ResourceGuard>,
+    ) -> Result<(), StoreError> {
+        self.with_pot_write(pot_id, |state| {
+            state.journal.resource_guard = guard;
+            Ok(())
+        })
+    }
+
+    fn list_commits(
+        &self,
+        pot_id: &PotId,
+        filter: &CommitFilter<'_>,
+    ) -> Result<CommitPage, StoreError> {
+        self.with_pot_read(pot_id, |state| {
+            let commits = state.map_or(&[][..], |state| &state.commits);
+            let before = filter.before.unwrap_or(u64::MAX);
+            let older = commits.iter().rev().filter(|one| one.sequence < before);
+            CommitPage::read(older.cloned().map(Ok), filter)
+        })
+    }
+
+    fn get_commit(
+        &self,
+        pot_id: &PotId,
+        commit_id: &str,
+    ) -> Result<Option<(CommitHeader, Delta)>, StoreError> {
+        self.with_pot_read(pot_id, |state| {
+            let at = commit_sequence(commit_id).and_then(index);
+            let found = state.zip(at).and_then(|(state, at)| {
+                let header = state.commits.get(at)?;
+                Some((header.clone(), state.deltas.get(at)?.clone()))
+            });
+            Ok(found.filter(|(header, _)| header.commit_id == commit_id))
+        })
+    }
+
+    fn create_restore_preview(
+        &self,
+        pot_id: &PotId,
+        request: &RestoreRequest<'_>,
+    ) -> Result<(RestorePreview, RestorePlan), StoreError> {
+        self.with_pot_write(pot_id, |state| restore::create_preview(state, request))
+    }
+
+    fn apply_restore_preview(
+        &self,
+        pot_id: &PotId,
+        preview_id: &str,
+        actor: &str,
+        host: &str,
+        now: UtcMicros,
+    ) -> Result<AppliedRestore, StoreError> {
+        self.with_pot_write(pot_id, |state| {
+            restore::apply_preview(state, preview_id, actor, host, now)
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MemoryPlanStore (IdempotencyKeyV2.tla reference oracle)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+pub struct MemoryPlanStore {
+    /// Keyed by `(pot_id, plan_id)`.
+    plans: RwLock<BTreeMap<(String, String), (PlanRecord, MutationBatch)>>,
+}
+
+impl MemoryPlanStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+fn poisoned<T>(_: PoisonError<T>) -> StoreError {
+    StoreError::Internal("poisoned lock".into())
+}
+
+fn owns(plan: &PlanRecord, pot_id: &PotId, key: &str) -> bool {
+    plan.pot_id == *pot_id
+        && plan.reserves_idempotency
+        && plan.idempotency_key.as_deref() == Some(key)
+}
+
+fn plan_key(pot_id: &PotId, plan_id: &PlanId) -> (String, String) {
+    (pot_id.0.clone(), plan_id.0.clone())
+}
+
+impl PlanStore for MemoryPlanStore {
+    fn get(&self, pot_id: &PotId, plan_id: &PlanId) -> Result<Option<PlanRecord>, StoreError> {
+        let plans = self.plans.read().map_err(poisoned)?;
+        let found = plans.get(&plan_key(pot_id, plan_id));
+        Ok(found.map(|(plan, _)| plan.clone()))
+    }
+
+    fn list(&self, pot_id: &PotId) -> Result<Vec<PlanRecord>, StoreError> {
+        let plans = self.plans.read().map_err(poisoned)?;
+        let plans = plans.values().map(|(plan, _)| plan);
+        Ok(plans
+            .filter(|plan| plan.pot_id == *pot_id)
+            .cloned()
+            .collect())
+    }
+
+    fn change(
+        &self,
+        pot_id: &PotId,
+        plan_id: &PlanId,
+    ) -> Result<Option<MutationBatch>, StoreError> {
+        let plans = self.plans.read().map_err(poisoned)?;
+        let found = plans.get(&plan_key(pot_id, plan_id));
+        Ok(found.map(|(_, change)| change.clone()))
+    }
+
+    fn add(
+        &self,
+        plan: &PlanRecord,
+        change: &MutationBatch,
+    ) -> Result<Option<PlanRecord>, StoreError> {
+        let mut plans = self.plans.write().map_err(poisoned)?;
+        if let Some(key) = &plan.idempotency_key {
+            let mut owners = plans.values_mut().map(|(owner, _)| owner);
+            let owner = owners.find(|owner| owns(owner, &plan.pot_id, key));
+            if let Some(owner) = owner {
+                if owner.request_fingerprint != plan.request_fingerprint {
+                    return Err(StoreError::IdempotencyConflict { key: key.clone() });
+                }
+                if !owner.status.has_failed() {
+                    return Ok(Some(owner.clone()));
+                }
+                owner.reserves_idempotency = false;
+            }
+        }
+        let key = plan_key(&plan.pot_id, &plan.plan_id);
+        plans.insert(key, (plan.clone(), change.clone()));
+        Ok(None)
+    }
+
+    fn owner_of(
+        &self,
+        pot_id: &PotId,
+        idempotency_key: &str,
+    ) -> Result<Option<PlanRecord>, StoreError> {
+        let plans = self.plans.read().map_err(poisoned)?;
+        let mut plans = plans.values().map(|(plan, _)| plan);
+        Ok(plans
+            .find(|plan| owns(plan, pot_id, idempotency_key))
+            .cloned())
+    }
+
+    fn compare_and_set(
+        &self,
+        expected: &PlanRecord,
+        replacement: &PlanRecord,
+    ) -> Result<bool, StoreError> {
+        let mut plans = self.plans.write().map_err(poisoned)?;
+        let found = plans.get_mut(&plan_key(&expected.pot_id, &expected.plan_id));
+        match found {
+            Some((plan, _)) if plan == expected => {
+                plan.clone_from(replacement);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ClaimIndex (exact, the reference for the stores on disk)
+// ---------------------------------------------------------------------------
+
+fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let mut dot = 0.0_f64;
+    let mut na = 0.0_f64;
+    let mut nb = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xf = x as f64;
+        let yf = y as f64;
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom == 0.0 || !denom.is_finite() {
+        0.0
+    } else {
+        (dot / denom) as f32
+    }
+}
+
+/// The vectors of a pot's claims, by record ID.
+#[derive(Debug, Clone, Default)]
+struct ClaimVectors {
+    /// The revision that made a claim pending (`IDX-1`).
+    pending: BTreeMap<String, u64>,
+    vectors: BTreeMap<String, Vec<f32>>,
+    embedder: Option<(String, usize)>,
+}
+
+impl ClaimVectors {
+    fn check(&self, embedder_id: &str, dims: usize) -> Result<(), StoreError> {
+        match &self.embedder {
+            Some((own, size)) if own != embedder_id || *size != dims => {
+                Err(StoreError::EmbedderMismatch {
+                    expected: format!("{own} ({size}d)"),
+                    actual: format!("{embedder_id} ({dims}d)"),
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl ClaimIndex for MemoryGraphStore {
+    fn claim_index_status(&self, pot_id: &PotId) -> Result<ClaimIndexStatus, StoreError> {
+        self.with_pot_read(pot_id, |state| {
+            let index = state.map(|state| &state.index);
+            Ok(
+                index.map_or_else(ClaimIndexStatus::default, |index| ClaimIndexStatus {
+                    pending: index.pending.len(),
+                    embedder: index.embedder.clone(),
+                }),
+            )
+        })
+    }
+
+    fn embed_claims(
+        &self,
+        pot_id: &PotId,
+        embedder: &dyn Embedder,
+        budget: usize,
+    ) -> Result<(usize, usize), StoreError> {
+        let batch: Vec<(String, u64, Option<String>)> = self.with_pot_read(pot_id, |state| {
+            let marks = state.into_iter().flat_map(|state| {
+                let text = |id: &String| state.claims.get(id).map(claim_text);
+                let marks = state.index.pending.iter();
+                marks.map(move |(id, since)| (id.clone(), *since, text(id)))
+            });
+            Ok(marks.take(budget).collect())
+        })?;
+        let texts: Vec<_> = batch.iter().filter_map(|one| one.2.as_deref()).collect();
+        let mut vectors = match texts.as_slice() {
+            [] => Vec::new(),
+            texts => embedder.embed_batch(texts)?,
+        }
+        .into_iter();
+        self.with_pot_write(pot_id, |state| {
+            let index = &mut state.index;
+            let mut done = 0;
+            for (id, since, text) in &batch {
+                let vector = text.as_ref().and_then(|_| vectors.next());
+                if index.pending.get(id) != Some(since) {
+                    continue;
+                }
+                match vector {
+                    Some(vector) => {
+                        let (embedder_id, dims) = (embedder.embedder_id(), embedder.dimensions());
+                        index.check(embedder_id, dims)?;
+                        index.embedder = Some((embedder_id.to_owned(), dims));
+                        index.vectors.insert(id.clone(), vector);
+                    }
+                    None => {
+                        index.vectors.remove(id);
+                    }
+                }
+                index.pending.remove(id);
+                done += 1;
+            }
+            Ok((done, index.pending.len()))
+        })
+    }
+
+    fn rebuild_claim_index(&self, pot_id: &PotId) -> Result<(), StoreError> {
+        self.with_pot_write(pot_id, |state| {
+            let claims = state.claims.keys();
+            state.index = ClaimVectors {
+                pending: claims.map(|id| (id.clone(), state.revision.0)).collect(),
+                ..ClaimVectors::default()
+            };
+            Ok(())
+        })
+    }
+
+    fn find_similar_claims(
+        &self,
+        reader: &Reader,
+        filter: &ClaimQueryFilter,
+        near: &Near<'_>,
+    ) -> Result<Vec<(ClaimRow, Option<f32>)>, StoreError> {
+        let found = self.find_claims(reader, filter)?;
+        self.with_pot_read(&reader.pot_id, |state| {
+            let Some(index) = state.map(|state| &state.index) else {
+                return Ok(Vec::new());
+            };
+            if found
+                .iter()
+                .any(|one| !index.pending.contains_key(&one.record_id))
+            {
+                index.check(near.embedder_id, near.vector.len())?;
+            }
+            let mut scored: Vec<(&str, f32)> = found
+                .iter()
+                .map(|claim| claim.record_id.as_str())
+                .filter(|id| !index.pending.contains_key(*id))
+                .filter_map(|id| Some((id, cosine_similarity(near.vector, index.vectors.get(id)?))))
+                .collect();
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+            scored.truncate(near.limit);
+            let scored: BTreeMap<String, f32> = scored
+                .into_iter()
+                .map(|(id, score)| (id.to_owned(), score))
+                .collect();
+            let similarity = |claim: ClaimRow| {
+                let score = scored.get(&claim.record_id).copied();
+                (claim, score)
+            };
+            Ok(found.into_iter().map(similarity).collect())
+        })
+    }
+    /// Everything is in memory, so everything is a candidate.
+    fn find_candidates(
+        &self,
+        reader: &Reader,
+        filter: &ClaimQueryFilter,
+        lookup: &Lookup<'_>,
+    ) -> Result<Candidates, StoreError> {
+        let claims = match &lookup.near {
+            Some(near) => {
+                let every = Near {
+                    limit: usize::MAX,
+                    ..*near
+                };
+                self.find_similar_claims(reader, filter, &every)?
+            }
+            None => {
+                let found = self.find_claims(reader, filter)?.into_iter();
+                found.map(|claim| (claim, None)).collect()
+            }
+        };
+        let allowed = claims.len();
+        Ok(Candidates { claims, allowed })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MemoryInboxStore (Graph V2 inbox staging oracle)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+pub struct MemoryInboxStore {
+    /// Items by pot and item ID.
+    items: Mutex<BTreeMap<(String, String), InboxItem>>,
+}
+
+impl MemoryInboxStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> Result<InboxItems<'_>, StoreError> {
+        self.items
+            .lock()
+            .map_err(|_| StoreError::Internal("poisoned lock".into()))
+    }
+}
+
+type InboxItems<'a> = std::sync::MutexGuard<'a, BTreeMap<(String, String), InboxItem>>;
+
+fn inbox_key(pot_id: &PotId, item_id: &str) -> (String, String) {
+    (pot_id.0.clone(), item_id.to_owned())
+}
+
+impl InboxStore for MemoryInboxStore {
+    fn add_inbox_item(&self, item: &InboxItem) -> Result<(), StoreError> {
+        let mut items = self.lock()?;
+        let key = inbox_key(&item.pot_id, &item.item_id);
+        if items.contains_key(&key) {
+            return Err(StoreError::Validation(format!(
+                "inbox item '{}' already exists",
+                item.item_id
+            )));
+        }
+        items.insert(key, item.clone());
+        Ok(())
+    }
+
+    fn get_inbox_item(
+        &self,
+        pot_id: &PotId,
+        item_id: &str,
+    ) -> Result<Option<InboxItem>, StoreError> {
+        Ok(self.lock()?.get(&inbox_key(pot_id, item_id)).cloned())
+    }
+
+    fn list_inbox_items(
+        &self,
+        pot_id: &PotId,
+        filter: &InboxFilter,
+        limit: usize,
+    ) -> Result<Vec<InboxItem>, StoreError> {
+        let found = self
+            .lock()?
+            .values()
+            .filter(|item| item.pot_id == *pot_id && filter.matches(item))
+            .cloned()
+            .collect();
+        Ok(InboxFilter::newest(found, limit))
+    }
+
+    fn change_inbox_item(
+        &self,
+        pot_id: &PotId,
+        item_id: &str,
+        change: &InboxChange,
+    ) -> Result<Option<(InboxItem, Option<InboxRefusal>)>, StoreError> {
+        let mut items = self.lock()?;
+        Ok(items.get_mut(&inbox_key(pot_id, item_id)).map(|item| {
+            let refusal = item.apply(change);
+            (item.clone(), refusal)
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conformance;
+    use crate::HashEmbedder;
+
+    #[test]
+    fn memory_graph_passes_mutation_door_conformance() {
+        let store = MemoryGraphStore::new();
+        conformance::verify_mutation_door_contract(&store);
+        conformance::verify_settled_write_contract(&store);
+    }
+
+    #[test]
+    fn memory_plan_store_passes_conformance() {
+        let plans = MemoryPlanStore::new();
+        conformance::verify_plan_store_contract(&plans);
+    }
+
+    #[test]
+    fn memory_graph_passes_snapshot_and_query_conformance() {
+        let store = MemoryGraphStore::new();
+        conformance::verify_snapshot_and_query_contract(&store);
+    }
+
+    #[test]
+    fn memory_graph_passes_visibility_conformance() {
+        let store = MemoryGraphStore::new();
+        conformance::verify_visibility_contract(&store);
+    }
+
+    #[test]
+    fn memory_graph_passes_journal_restore_conformance() {
+        let store = MemoryGraphStore::new();
+        conformance::verify_journal_restore_contract(&store);
+    }
+
+    #[test]
+    fn memory_graph_passes_claim_index_conformance() {
+        conformance::verify_claim_index_contract(&MemoryGraphStore::new());
+        conformance::verify_candidates_contract(&MemoryGraphStore::new());
+    }
+
+    #[test]
+    fn memory_inspection_passes_conformance() {
+        conformance::verify_inspection_contract(&MemoryGraphStore::new());
+    }
+
+    #[test]
+    fn memory_inbox_store_passes_conformance() {
+        let inbox = MemoryInboxStore::new();
+        conformance::verify_inbox_store_contract(&inbox);
+    }
+
+    #[test]
+    fn memory_resource_store_passes_conformance() {
+        let res = MemoryResourceStore::new();
+        let emb = HashEmbedder::default();
+        conformance::verify_resource_store_and_index_contract(&res, &emb);
+    }
+
+    #[test]
+    fn hash_embedder_is_deterministic_and_unit_normalized() {
+        let embedder = HashEmbedder::default();
+        let v1 = embedder.embed("checkout service latency spike").unwrap();
+        let v2 = embedder.embed("Checkout Service Latency Spike!").unwrap();
+        assert_eq!(v1.len(), 384);
+        assert_eq!(v1, v2);
+        let norm: f32 = v1.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5);
+    }
+}

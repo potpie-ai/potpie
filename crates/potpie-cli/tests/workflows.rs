@@ -7,12 +7,12 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use potpie_daemon::{DaemonConfig, RunningDaemon};
-use potpie_protocol::{
+use potpie_cli::daemon::{DaemonConfig, RunningDaemon};
+use potpie_cli::runtime::config::LocalPotCatalog;
+use potpie_core::protocol::{
     decode_request, encode_failure, encode_success, BoundaryError, Call, ErrorCategory,
     HandshakeResult, LifecycleState, OperationSet, Payload, RequestBody, Served,
 };
-use potpie_runtime::config::LocalPotCatalog;
 use serde_json::{json, Value};
 use tempfile::{tempdir, TempDir};
 
@@ -183,7 +183,7 @@ async fn setup_prepares_a_machine_and_can_run_again() {
 #[test]
 fn setup_upgrades_a_python_home_and_puts_it_back() {
     let user = User::new();
-    let old = Path::new(env!("CARGO_MANIFEST_DIR")).join("../potpie-runtime/tests/homes/2.0.0");
+    let old = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/homes/2.0.0");
     for file in std::fs::read_dir(old).unwrap() {
         let file = file.unwrap();
         std::fs::copy(file.path(), user.path("potpie").join(file.file_name())).unwrap();

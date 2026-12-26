@@ -10,14 +10,14 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
-use potpie_protocol::{
+use potpie_cli::runtime::config::{read_daemon_connection, DaemonDiscovery, LocalStateError};
+use potpie_cli::runtime::upgrade::{stores_folder, UpgradeError};
+use potpie_core::protocol::{
     decode_response, BoundaryError, Call, DaemonStatusResult, DestructiveIntent, ErrorCategory,
     HandshakePayload, LifecycleState, Operation, OperationRequest, OperationResult, Payload,
     Request as WireRequest, RequestBody, ResponseValue, Safety, Selector, ShutdownResult,
     PROTOCOL_VERSION,
 };
-use potpie_runtime::config::{read_daemon_connection, DaemonDiscovery, LocalStateError};
-use potpie_runtime::upgrade::{stores_folder, UpgradeError};
 use serde_json::{json, Value};
 
 use crate::hosts::ManagedHost;

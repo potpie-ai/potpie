@@ -68,8 +68,8 @@ jobs:
           key: native-${{ matrix.target }}
       - name: Build
         run: >-
-          cargo build --release --locked -p potpie-cli -p potpie-daemon
-          --features potpie-cli/onnx-runtime,potpie-daemon/onnx-runtime
+          cargo build --release --locked -p potpie-cli
+          --features potpie-cli/onnx-runtime
       - uses: actions/download-artifact@v4
         with:
           name: native-ui

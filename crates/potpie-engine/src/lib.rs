@@ -5,14 +5,20 @@
 //! caller's view of one pot, and every operation runs on it. A Rust agent calls
 //! it directly. The daemon calls it for each request that it decodes.
 //!
-//! The rules are pure and live in `potpie-core`. The stores implement
-//! `potpie-store-api`. This crate knows no transport, no files and no
-//! configuration.
+//! **Owns:** pot permissions, graph operations, authorized imports, resource
+//! indexing, embedding (`embed`), retrieval, ranking and recovery.
+//!
+//! **May depend on:** `potpie-core` and `potpie-store`. Its tests may also use
+//! `potpie-store-local` and the `test-support` feature of `potpie-store`.
+//!
+//! **Must never touch:** checkout traversal, provider APIs, credentials, a
+//! concrete store, SQL or Cypher. It knows no transport and no files of a home.
 
 #![forbid(unsafe_code)]
 
 pub mod coordinator;
 mod documents;
+pub mod embed;
 pub mod engine;
 mod entities;
 mod graph;

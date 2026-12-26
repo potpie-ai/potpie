@@ -4,16 +4,16 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
-use potpie_protocol::requests::{
+use potpie_core::protocol::requests::{
     CommitRequest, CommitStatusRequest, DataPlaneStatusRequest, ExportSnapshotRequest,
     InboxAddRequest, InboxClaimRequest, InboxCloseRequest, InboxListRequest,
     InboxMarkAppliedRequest, InboxMarkRejectedRequest, InboxShowRequest, NeighborhoodRequest,
     PotStatusRequest, QualityRequest, VerifyCommitRequest,
 };
-use potpie_protocol::results::{
+use potpie_core::protocol::results::{
     GraphEdge, GraphIngestionVerificationResult, GraphMutationCommitResult,
 };
-use potpie_protocol::{JsonMap, Operation, OperationResult, Payload, Selector, Timestamp};
+use potpie_core::protocol::{JsonMap, Operation, OperationResult, Payload, Selector, Timestamp};
 
 use crate::answer::{time_bounds, Answer, Notes};
 use crate::bulk::BulkCmd;
