@@ -212,3 +212,30 @@ def test_timeline_still_answers_nothing_for_a_task_nothing_matches() -> None:
 
     assert [i for i in env.items if i.include == "timeline"] == []
     assert _timeline_coverage(env).candidate_pool == 0
+
+
+def test_a_short_query_page_is_not_reported_as_full_or_high_confidence() -> None:
+    store = InMemoryClaimQueryStore()
+    store.add(
+        ClaimRow(
+            pot_id="p1",
+            predicate="DECIDED",
+            subject_key="decision:postgres",
+            object_key="service:ledger",
+            evidence_strength="attested",
+            fact="use postgres for ledger storage",
+        )
+    )
+    orch = ReadOrchestrator(claim_query=store)
+
+    env = orch.resolve(
+        pot_id="p1",
+        include=["decisions"],
+        query="postgres ledger storage",
+        max_items=12,
+    )
+
+    (coverage,) = env.to_dict()["coverage"]
+    # One hit answers the query, but the page holds 1 of 12 requested rows.
+    assert (coverage["status"], coverage["page_status"]) == ("complete", "sparse")
+    assert env.overall_confidence == "low"

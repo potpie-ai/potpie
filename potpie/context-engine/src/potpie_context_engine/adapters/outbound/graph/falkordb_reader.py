@@ -254,6 +254,13 @@ class FalkorDBClaimQueryStore:
     def match_mode(self) -> str:
         return "vector" if self._embedder is not None else "lexical"
 
+    @property
+    def scores_calibrated(self) -> bool:
+        """Whether query scores come from an embedder whose scale was measured."""
+        return bool(
+            self._embedder is not None and getattr(self._embedder, "calibrated", False)
+        )
+
     def _get_graph(self, pot_id: str) -> Any:
         if self._graph is not None:
             return self._graph
@@ -388,7 +395,8 @@ class FalkorDBClaimQueryStore:
         matches = stamp_scored_rows(
             sorted(positive, key=order)
             if slots is None
-            else heapq.nsmallest(slots, positive, key=order)
+            else heapq.nsmallest(slots, positive, key=order),
+            lexical=True,
         )
         annotate(text_matches=len(matches))
         return matches

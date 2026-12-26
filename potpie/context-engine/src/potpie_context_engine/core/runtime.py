@@ -240,6 +240,10 @@ class _ClaimQueryPortBridge:
     def match_mode(self) -> str:
         return getattr(self._target, "match_mode", "lexical")
 
+    @property
+    def scores_calibrated(self) -> bool:
+        return bool(getattr(self._target, "scores_calibrated", False))
+
     def _asked(
         self, filter_: ClaimQueryFilter, allowed: AllowedSources
     ) -> ClaimQueryFilter:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import re
@@ -15,6 +15,7 @@ from potpie_context_engine.application.search_identity import (
 from potpie_context_engine.core.repository_identity import github_scope_name
 from potpie_context_engine.core.ports.claim_query import ClaimRow
 from potpie_context_engine.core.ports.resource_store import RESOURCE_URI_PREFIX
+from potpie_context_engine.domain.stopwords import FILLER_WORDS
 from potpie_context_engine.core.search_profile import search_span
 from potpie_context_engine.core.source_references import evidence_review_fields
 from potpie_context_engine.domain.ranking import (
@@ -240,6 +241,8 @@ def claim_payload(
     if extra:
         payload.update(extra)
     payload.update(evidence_review_fields(row.properties))
+    if row.properties.get("similarity_mode") == "lexical":
+        payload["similarity_mode"] = "lexical"
     return payload
 
 
@@ -422,6 +425,121 @@ def relative_relevance_floor(
     return max(best * fraction, minimum)
 
 
+def keep_relevant_rows(
+    rows: list[ClaimRow],
+    req: ReadRequest,
+    *,
+    group: Callable[[ClaimRow], str | None] = lambda row: row.subject_key,
+) -> list[ClaimRow]:
+    """Drop rows a query read only fetched because they were nearest.
+
+    A vector query returns its k nearest rows however far away they are.
+    With a query, a scored row stays only at or above the caller's
+    ``query_threshold`` or, without one, :func:`relative_relevance_floor`. An
+    unscored row (a neighbour fetched to explain a match, such as a bug's fix)
+    stays only when it belongs to the same ``group`` as a scored row that
+    stayed: by default the same subject, such as one decision. It does not
+    spread through a shared object, so a person or service two decisions both
+    touch does not bring back the decision that was cut. Order is preserved.
+    """
+    if not (req.query and req.query.strip()):
+        return rows
+    floor = (
+        req.query_threshold
+        if req.query_threshold is not None
+        else relative_relevance_floor(rows)
+    )
+    if not any(claim_semantic_similarity(row) is not None for row in rows):
+        return rows
+    keep = [
+        (similarity := claim_semantic_similarity(row)) is not None
+        and similarity >= floor
+        for row in rows
+    ]
+    kept_groups = {group(row) for row, kept in zip(rows, keep) if kept} - {None}
+    return [
+        row
+        for row, kept in zip(rows, keep)
+        if kept
+        or (claim_semantic_similarity(row) is None and group(row) in kept_groups)
+    ]
+
+
+def best_similarity(rows: Iterable[ClaimRow]) -> float | None:
+    """The highest query similarity in a pool, or ``None`` when none was scored."""
+    scores = [
+        similarity
+        for row in rows
+        if (similarity := claim_semantic_similarity(row)) is not None
+    ]
+    return max(scores) if scores else None
+
+
+def coverage_status_for(
+    *,
+    items: Iterable[RankedItem],
+    req: ReadRequest,
+    match_mode: str | None = None,
+    calibrated: bool = False,
+) -> str:
+    """Coverage label for a reader's final items.
+
+    Without a query this is :func:`coverage_status_from_count`. With one,
+    rows have already been cut to the relevant ones, so page fill says
+    nothing: one exact match is the answer, and twelve rows near nothing are
+    not. It is ``complete`` when a kept row matched the query by similarity
+    (at the caller's ``query_threshold``, if set), ``sparse`` when rows came
+    back but none was measured as a match.
+
+    When the store scored by word overlap (``match_mode == "lexical"``), or
+    by an embedder whose scale was never measured (``calibrated`` is false,
+    as for the bundled hashing embedder, which gives unrelated text 0.05 to
+    0.10), a match must also share a content word with the query: sharing
+    only "the" earns a score but answers nothing, and a query of filler words
+    alone never matches.
+    """
+    found = list(items)
+    if not (req.query and req.query.strip()):
+        return coverage_status_from_count(found=len(found), requested=req.max_items)
+    if not found:
+        return "empty"
+    floor = (
+        req.query_threshold
+        if req.query_threshold is not None
+        else RELEVANCE_FLOOR_MINIMUM
+    )
+    query_words = _content_words(req.query)
+
+    def needs_shared_word(item: RankedItem) -> bool:
+        # The store's configured mode, or the row's own scoring: a row scored
+        # by word overlap after an embedder failure, or a text match added to
+        # a vector page, is lexical whatever the store is set up for.
+        return (
+            not calibrated
+            or match_mode == "lexical"
+            or item.candidate.payload.get("similarity_mode") == "lexical"
+        )
+
+    matched = any(
+        item.candidate.semantic_similarity is not None
+        and item.candidate.semantic_similarity >= floor
+        and (
+            not needs_shared_word(item)
+            or bool(
+                query_words & _content_words(str(item.candidate.payload.get("fact")))
+            )
+        )
+        for item in found
+    )
+    return "complete" if matched else "sparse"
+
+
+def _content_words(text: str) -> set[str]:
+    return {
+        word for word in re.findall(r"\w+", text.casefold()) if word not in FILLER_WORDS
+    }
+
+
 def row_matches_query(
     row: ClaimRow,
     query: str | None,
@@ -476,8 +594,9 @@ def _query_haystack(row: ClaimRow) -> str:
         row.source_ref or "",
         " ".join(row.source_refs),
     ]
-    for value in row.properties.values():
-        if isinstance(value, str):
+    for key, value in row.properties.items():
+        # Scoring metadata the store stamped, not authored text.
+        if isinstance(value, str) and key != "similarity_mode":
             parts.append(value)
     return " ".join(part for part in parts if part).lower()
 
@@ -585,9 +704,12 @@ __all__ = [
     "claim_payload",
     "claim_semantic_similarity",
     "code_scope_conflicts",
+    "best_similarity",
+    "coverage_status_for",
     "coverage_status_from_count",
     "dedupe_claim_rows",
     "graph_read_scope",
+    "keep_relevant_rows",
     "make_task_context",
     "rank_candidates",
     "relative_relevance_floor",

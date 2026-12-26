@@ -58,6 +58,15 @@ class CoverageReport:
     whose magnitude means nothing.
     """
 
+    page_status: str | None = None
+    """Whether the family filled the requested page, on the ``status`` scale.
+
+    ``None`` means the same as ``status``. A query read sets it apart: its
+    ``status`` says whether a kept row matched the query, which one exact hit
+    satisfies, while a caller paging through results still needs to know the
+    page came back short.
+    """
+
 
 @dataclass(frozen=True, slots=True)
 class UnsupportedInclude:
@@ -104,7 +113,7 @@ class AgentEnvelope:
                     "completeness": self.metadata.get("readers", {})
                     .get(report.include, {})
                     .get("completeness", "unknown"),
-                    "page_status": report.status,
+                    "page_status": report.page_status or report.status,
                     "candidate_pool": report.candidate_pool,
                     "candidate_pool_unit": self.metadata.get("readers", {})
                     .get(report.include, {})
@@ -367,7 +376,11 @@ def derive_overall_confidence(*, coverage: Sequence[CoverageReport]) -> str:
     """
     if not coverage:
         return "unknown"
-    worst_status = min(_STATUS_RANKS.get(c.status, 0) for c in coverage)
+    # Page fill, not query match: one weak hit for an uncalibrated index
+    # "matches", and nothing measured lowers the band below it.
+    worst_status = min(
+        _STATUS_RANKS.get(c.page_status or c.status, 0) for c in coverage
+    )
     confidence = _RANK_TO_CONFIDENCE[worst_status]
 
     measured = [c.best_relevance for c in coverage if c.best_relevance is not None]

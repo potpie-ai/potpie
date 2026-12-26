@@ -519,3 +519,24 @@ def test_passage_limit_reports_known_omissions_in_passage_units():
     assert len(result.items) == 1 and len(index.calls) == 1
     assert result.meta["candidate_pool_unit"] == "passages"
     assert result.meta["ranking_omitted"] == 2
+
+
+def test_index_counts_only_the_content_terms_it_searched(tmp_path):
+    index = SqliteFtsResourceIndex(home=tmp_path)
+    manifest, chunks = build_conformance_document(pot_id="p", doc="d")
+    index.index_document(pot_id=manifest.pot_id, manifest=manifest, chunks=chunks)
+    padded = index.search(pot_id="p", query="the ERR_QUOTA_EXCEEDED")
+    two = index.search(pot_id="p", query="ERR_QUOTA_EXCEEDED quota")
+    stopwords = index.search(pot_id="p", query="the in")
+    # A stopword must not turn a one-word query into a two-word one, and a
+    # query of stopwords alone has no content terms.
+    assert (padded.query_terms, two.query_terms, stopwords.query_terms) == (1, 2, 0)
+
+
+def test_term_coverage_counts_a_repeated_query_word_once() -> None:
+    from potpie_context_engine.adapters.outbound.resources.index.sqlite_fts import (
+        term_coverage,
+    )
+
+    terms = ["auth"] * 5 + ["billing"]
+    assert term_coverage("auth tokens rotate daily", terms) == 0.5
