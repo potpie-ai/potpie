@@ -1485,6 +1485,11 @@ where
         let open = (0..times.len()).filter(|number| !has_ended(number));
         let counts = store.counts(&reader, UtcMicros(at)).unwrap();
         assert_eq!(counts.active_claim_count, open.count(), "at {at}");
+        assert_eq!(
+            store.totals(&reader, UtcMicros(at)).unwrap(),
+            (counts.entity_count, counts.active_claim_count),
+            "at {at}"
+        );
     }
     // Without a moment there is no clock.
     for (filter, asked) in &questions {
@@ -1881,6 +1886,8 @@ where
         store.counts(&restricted, later()).unwrap(),
         store.counts(&whole, later()).unwrap()
     );
+    assert_eq!(store.totals(&restricted, later()).unwrap(), (4, 3));
+    assert_eq!(store.totals(&nobody, later()).unwrap(), (0, 0));
     assert_eq!(
         store.claim_summary(&restricted).unwrap(),
         store.claim_summary(&whole).unwrap()

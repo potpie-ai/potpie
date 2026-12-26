@@ -28,9 +28,8 @@ use potpie_core::inspection::{Overview, Walk};
 use potpie_core::journal::RestoreMode;
 use potpie_core::ontology::EntityLabel;
 use potpie_core::protocol::requests::{
-    CatalogRequest, CommitShowRequest, CommitsRequest, DataPlaneStatusRequest, HistoryRequest,
-    JournalStatusRequest, ReadRequest, RevertPreviewRequest, RollbackPreviewRequest,
-    SearchEntitiesRequest,
+    CatalogRequest, CommitShowRequest, CommitsRequest, HistoryRequest, JournalStatusRequest,
+    ReadRequest, RevertPreviewRequest, RollbackPreviewRequest, SearchEntitiesRequest,
 };
 use potpie_core::protocol::{BoundaryError, OperationResult, Payload};
 use potpie_engine::engine::now_utc_micros;
@@ -476,7 +475,13 @@ fn proto_to_ui_error(err: BoundaryError) -> Response {
     (status, Json(serde_json::json!({ "detail": err }))).into_response()
 }
 
-async fn ui_pots(State(state): State<UiState>) -> Response {
+#[derive(Deserialize)]
+struct PotListQuery {
+    #[serde(default)]
+    names_only: bool,
+}
+
+async fn ui_pots(State(state): State<UiState>, Query(q): Query<PotListQuery>) -> Response {
     let listed = match state.endpoint.pots().list_pots() {
         Ok(l) => l,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -485,23 +490,20 @@ async fn ui_pots(State(state): State<UiState>) -> Response {
     let mut active = serde_json::Value::Null;
     let mut counts_complete = true;
     for p in listed.into_iter().filter(|p| !p.archived) {
-        let pot = state.pot(&PotId(p.pot_id.clone()));
         let mut row = serde_json::json!({
             "id": p.pot_id,
             "name": p.name,
             "origin": "local",
             "active": p.active,
         });
-        // A pot whose counts can't be read is listed without them, never as empty.
-        match pot.counts().await {
-            Ok(c) => {
-                row["counts"] = serde_json::json!({
-                    "entities": c.entity_count,
-                    "claims": c.active_claim_count,
-                });
+        // Listing names must not open any graphs. Older pages request all totals.
+        if !q.names_only {
+            let pot = state.pot(&PotId(p.pot_id.clone()));
+            if let Ok((entities, claims)) = pot.totals().await {
+                row["counts"] = serde_json::json!({ "entities": entities, "claims": claims });
             }
-            Err(_) => counts_complete = false,
         }
+        counts_complete &= row.get("counts").is_some();
         if p.active {
             active = serde_json::json!({ "id": p.pot_id, "name": p.name, "origin": "local" });
         }
@@ -522,24 +524,37 @@ struct PotQuery {
     pot: Option<String>,
 }
 
-async fn ui_status(State(state): State<UiState>, Query(q): Query<PotQuery>) -> Response {
+#[derive(Deserialize)]
+struct StatusQuery {
+    pot: Option<String>,
+    #[serde(default)]
+    with_active_count: bool,
+}
+
+async fn ui_status(State(state): State<UiState>, Query(q): Query<StatusQuery>) -> Response {
     let pot_id = match resolve_ui_pot(state.endpoint.pots(), q.pot.as_deref()) {
         Ok(id) => id,
         Err(r) => return r,
     };
-    let request = Payload::DataPlaneStatus(DataPlaneStatusRequest {});
-    match state.pot(&pot_id).call(request).await {
-        Ok(OperationResult::DataPlaneStatus(status)) => Json(serde_json::json!({
-            "pot_id": status.pot_id,
-            "origin": "local",
-            "backend_profile": status.backend_profile,
-            "backend_ready": status.backend_ready,
-            "counts": status.counts,
-        }))
-        .into_response(),
-        Ok(_) => unreachable!("a status request has a status result"),
-        Err(e) => proto_to_ui_error(e),
+    let pot = state.pot(&pot_id);
+    let status = match pot.status().await {
+        Ok(status) => status,
+        Err(e) => return proto_to_ui_error(e),
+    };
+    let mut result = serde_json::json!({
+        "pot_id": status.pot_id,
+        "origin": "local",
+        "backend_profile": status.backend_profile,
+        "backend_ready": status.backend_ready,
+        "counts": status.counts,
+    });
+    // Status includes ended claims. The picker only counts active ones.
+    if q.with_active_count {
+        if let Ok((_, claims)) = pot.totals().await {
+            result["active_claim_count"] = claims.into();
+        }
     }
+    Json(result).into_response()
 }
 
 async fn ui_catalog(State(state): State<UiState>, Query(q): Query<PotQuery>) -> Response {

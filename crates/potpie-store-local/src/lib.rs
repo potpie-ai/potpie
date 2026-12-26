@@ -1594,6 +1594,22 @@ impl GraphInspection for LmdbStore {
 // GraphAnalytics (Bitmap cardinality counts)
 // ---------------------------------------------------------------------------
 
+fn active_count(
+    db: &PotDb,
+    txn: &RoTxn<'_>,
+    all: &RoaringBitmap,
+    at: UtcMicros,
+) -> Result<usize, StoreError> {
+    // CLM-9 counts a claim until its end, even before its start.
+    let ended = all & read_bitmap(&db.idx_minority, txn, "_invalidated")?;
+    let open = holding(db, txn, &ended, Some(at), |one| {
+        one.end().is_some_and(|end| end > at)
+    })?;
+    let mut inactive = read_bitmap(&db.idx_minority, txn, "_retired")?;
+    inactive |= ended - open;
+    Ok(all.difference_len(&inactive) as usize)
+}
+
 impl GraphAnalytics for LmdbStore {
     fn all_labels(&self, pot_id: &PotId) -> Result<Vec<(EntityKey, Vec<EntityLabel>)>, StoreError> {
         let db = self.pool.get_or_open(pot_id)?;
@@ -1648,6 +1664,19 @@ impl GraphAnalytics for LmdbStore {
         })
     }
 
+    fn totals(&self, reader: &Reader, at: UtcMicros) -> Result<(usize, usize), StoreError> {
+        if reader.allowed.is_some() {
+            let counts = self.counts(reader, at)?;
+            return Ok((counts.entity_count, counts.active_claim_count));
+        }
+        let db = self.pool.get_or_open(&reader.pot_id)?;
+        db.read_txn(|txn| {
+            let entities = db.entities.len(txn).map_err(map_heed_err)?;
+            let all = read_bitmap(&db.meta, txn, ALL_CLAIMS)?;
+            Ok((entities as usize, active_count(&db, txn, &all, at)?))
+        })
+    }
+
     fn counts(&self, reader: &Reader, at: UtcMicros) -> Result<GraphCounts, StoreError> {
         let db = self.pool.get_or_open(&reader.pot_id)?;
         db.read_txn(|rtxn| {
@@ -1678,15 +1707,7 @@ impl GraphAnalytics for LmdbStore {
                 })?;
                 all = visible;
             }
-            // The index holds every claim with an end, also one that is still ahead.
-            let with_end = read_bitmap(&db.idx_minority, rtxn, "_invalidated")?;
-            let ended = &all & &with_end;
-            let open = holding(&db, rtxn, &ended, Some(at), |one| {
-                one.end().is_some_and(|end| end > at)
-            })?;
-            let mut inactive = read_bitmap(&db.idx_minority, rtxn, "_retired")?;
-            inactive |= ended - open;
-            let active = (&all - &inactive).len() as usize;
+            let active = active_count(&db, rtxn, &all, at)?;
 
             let mut by_pred: BTreeMap<String, usize> = BTreeMap::new();
             for item in db.idx_predicate.iter(rtxn).map_err(map_heed_err)? {

@@ -690,7 +690,8 @@ mod tests {
         assert_eq!(graph["edges"].as_array().unwrap().len(), 1);
         assert_eq!(graph["edges"][0]["predicate"], "DEPENDS_ON");
 
-        // The pot picker reads each pot's claim count from `counts`.
+        // Older pages still get every count. The picker asks for names first
+        // and gets the chosen pot's active count with its status.
         let (st, _, body) = http_tcp(
             ui_addr,
             "GET",
@@ -705,6 +706,19 @@ mod tests {
         assert_eq!(pots["pots"][0]["counts"]["claims"], 1, "{pots}");
         assert_eq!(pots["counts_complete"], true);
 
+        let (st, _, body) = http_tcp(
+            ui_addr,
+            "GET",
+            "/ui/api/status?with_active_count=true",
+            &host,
+            &[("cookie", cookie_pair)],
+            vec![],
+        )
+        .await;
+        assert_eq!(st, 200);
+        let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status["active_claim_count"], 1);
+
         // Graceful shutdown cleans up discovery.json and credential.
         daemon.shutdown().await;
         assert!(!dir.path().join("discovery.json").exists());
@@ -718,7 +732,7 @@ mod tests {
             .await
             .unwrap();
         let pots = LocalPotCatalog::new(dir.path());
-        pots.create("empty", true).unwrap();
+        let (empty, _) = pots.create("empty", true).unwrap();
         let (unread, _) = pots.create("unread", false).unwrap();
         // The store can't open a pot when a file is in the place of its folder.
         let graphs = crate::runtime::upgrade::stores_folder(dir.path())
@@ -726,6 +740,27 @@ mod tests {
             .join("graphs");
         let folder = potpie_core::identity::pot_dir_name(&unread.pot_id);
         std::fs::write(graphs.join(folder), "").unwrap();
+
+        let (status, _, body) = http_tcp(
+            daemon.ui_addr,
+            "GET",
+            "/ui/api/pots?names_only=true",
+            &daemon.ui_addr.to_string(),
+            &[("authorization", &format!("Bearer {}", daemon.token))],
+            vec![],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let names: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let rows = names["pots"].as_array().unwrap();
+        assert!(rows.iter().any(|p| p["name"] == "empty"));
+        assert!(rows.iter().any(|p| p["name"] == "unread"));
+        assert_eq!(names["active"]["id"], empty.pot_id);
+        assert!(rows.iter().all(|p| p.get("counts").is_none()));
+        assert_eq!(names["counts_complete"], false);
+        assert!(!graphs
+            .join(potpie_core::identity::pot_dir_name(&empty.pot_id))
+            .exists());
 
         let (status, _, body) = http_tcp(
             daemon.ui_addr,

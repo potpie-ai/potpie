@@ -63,9 +63,8 @@ export function initialTarget(
 }
 
 /** Option label: the host is named only when pots from both are listed. */
-export function potLabel(pot: PotRef, mixed: boolean): string {
+export function potLabel(pot: PotRef, mixed: boolean, claims = pot.counts?.claims): string {
   const host = mixed ? ` (${pot.origin})` : "";
-  const claims = pot.counts?.claims;
   return `${pot.name}${host}${claims == null ? "" : ` - ${claims} claims`}`;
 }
 

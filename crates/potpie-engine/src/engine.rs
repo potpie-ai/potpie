@@ -253,6 +253,16 @@ impl ScopedPot {
         self.turn(Operation::DataPlaneStatus, read).await
     }
 
+    /// The two counts in the explorer's pot list: entities and active claims.
+    pub async fn totals(&self) -> Result<(usize, usize), BoundaryError> {
+        self.turn(Operation::DataPlaneStatus, |pot| {
+            pot.graph()
+                .totals(&pot.reader, now_utc_micros())
+                .map_err(store_to_proto)
+        })
+        .await
+    }
+
     /// Runs `work` with the locks of `operation`.
     async fn turn<T: Send + 'static>(
         &self,
