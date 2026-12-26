@@ -1381,6 +1381,106 @@ where
     assert!(!found.contains("hidden") && allowed == found.len());
 }
 
+/// Verify `CLM-9` for every order of a start, two ends and a moment, also before
+/// 1970, and for questions about one claim, some and all.
+pub fn verify_claim_times_contract<S>(store: &S)
+where
+    S: GraphMutationDoor + ClaimQuery + ClaimIndex + GraphAnalytics,
+{
+    let pot = PotId::from("pot-times");
+    let reader = Reader::whole(&pot);
+    let mut times: Vec<[Option<i64>; 3]> = Vec::new();
+    for start in [None, Some(-1), Some(0), Some(1)] {
+        for invalid in [None, Some(-1), Some(0), Some(1), Some(2)] {
+            for until in [None, Some(-1), Some(0), Some(1), Some(2)] {
+                let ends = [invalid, until].into_iter().flatten();
+                if ends.into_iter().all(|end| start.is_none_or(|at| at < end)) {
+                    times.push([start, invalid, until]);
+                }
+            }
+        }
+    }
+    let mut batch = MutationBatch::default();
+    for (number, times) in times.iter().enumerate() {
+        let mut one = sample_batch(&format!("t{number}"), "t", UtcMicros(0));
+        let edge = &mut one.edge_upserts[0];
+        for (field, time) in ["valid_at", "invalid_at", "valid_until"].iter().zip(times) {
+            let time = time.map(|time| UtcMicros(time).to_iso8601());
+            let field = (*field).to_owned();
+            edge.properties.insert(field, serde_json::json!(time));
+        }
+        // The two halves have an index key of their own.
+        let half = if number % 2 == 0 { "even" } else { "odd" };
+        let subgraph = serde_json::json!(half);
+        edge.properties.insert("subgraph".into(), subgraph);
+        batch.entity_upserts.extend(one.entity_upserts);
+        batch.edge_upserts.extend(one.edge_upserts);
+    }
+    let prepared = PreparedMutation::from_batch(Some(MutationId::from("times")), batch);
+    store
+        .compare_and_apply(&pot, Revision(0), &prepared, None)
+        .unwrap();
+
+    let key = |number: usize| format!("service:t{number}");
+    let every = 0..times.len();
+    let mut questions: Vec<(ClaimQueryFilter, Vec<usize>)> = Vec::new();
+    questions.push((ClaimQueryFilter::default(), every.clone().collect()));
+    let odd = ClaimQueryFilter {
+        subgraph: Some("odd".into()),
+        ..Default::default()
+    };
+    questions.push((
+        odd,
+        every.clone().filter(|number| number % 2 == 1).collect(),
+    ));
+    questions.extend(every.map(|number| {
+        let filter = ClaimQueryFilter {
+            subject_keys: vec![key(number)],
+            ..Default::default()
+        };
+        (filter, vec![number])
+    }));
+    let words = QueryWords::new("owned");
+    let lookup = Lookup {
+        words: &words,
+        near: None,
+        whole: 0,
+        by_words: usize::MAX,
+        newest: 0,
+    };
+    for at in [i64::MIN, -2, -1, 0, 1, 2, i64::MAX] {
+        let has_ended = |number: &usize| {
+            let [_, invalid, until] = times[*number];
+            [invalid, until].into_iter().flatten().any(|end| end <= at)
+        };
+        for (filter, asked) in &questions {
+            let filter = ClaimQueryFilter {
+                active_at: Some(UtcMicros(at)),
+                ..filter.clone()
+            };
+            let has_begun = |number: &usize| times[*number][0].is_none_or(|start| start <= at);
+            let open = asked.iter().filter(|number| !has_ended(number));
+            let held: BTreeSet<_> = open.filter(|one| has_begun(one)).map(|n| key(*n)).collect();
+            let found = store.find_claims(&reader, &filter).unwrap().into_iter();
+            let found: BTreeSet<_> = found.map(|claim| claim.subject_key).collect();
+            assert_eq!(found, held, "at {at} of {filter:?}");
+            let found = store.find_candidates(&reader, &filter, &lookup).unwrap();
+            let found = found.claims.into_iter();
+            let found: BTreeSet<_> = found.map(|(claim, _)| claim.subject_key).collect();
+            assert_eq!(found, held, "candidates at {at} of {filter:?}");
+        }
+        let open = (0..times.len()).filter(|number| !has_ended(number));
+        let counts = store.counts(&reader, UtcMicros(at)).unwrap();
+        assert_eq!(counts.active_claim_count, open.count(), "at {at}");
+    }
+    // Without a moment there is no clock.
+    for (filter, asked) in &questions {
+        let kept = asked.iter().filter(|number| times[**number][1].is_none());
+        let found = store.find_claims(&reader, filter).unwrap();
+        assert_eq!(found.len(), kept.count(), "{filter:?}");
+    }
+}
+
 /// Verify that `InboxStore` stores items whole, filters and orders them, and
 /// changes each one by the rules INB-1 to INB-4.
 pub fn verify_inbox_store_contract<I: crate::InboxStore>(store: &I) {

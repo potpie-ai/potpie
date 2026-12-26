@@ -3,19 +3,21 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
 use heed::byteorder::BE;
-use heed::types::{Bytes, Str, U32, U64};
-use heed::{Database, Env, EnvFlags, EnvOpenOptions, MdbError, RoTxn, RwTxn, WithoutTls};
+use heed::types::{Bytes, Str, I64, U32, U64};
+use heed::{Database, Env, EnvFlags, EnvOpenOptions, MdbError, RoRange, RoTxn, RwTxn, WithoutTls};
+use potpie_core::claims::{ClaimInterval, UtcMicros};
 use potpie_core::identity::pot_dir_name;
 use potpie_core::journal::{JournalLimits, JournalState};
-use potpie_store::{DurabilityMode, LocalStoreOptions, PotId, Revision, StoreError};
+use potpie_store::{ClaimFacts, DurabilityMode, LocalStoreOptions, PotId, Revision, StoreError};
 use roaring::RoaringBitmap;
 
-pub const MAX_NAMED_DBS: u32 = 20;
+pub const MAX_NAMED_DBS: u32 = 21;
 /// How many reads all processes together can have open on one pot. LMDB allows
 /// 126 by default, and the engine runs two for each core. The process that opens
 /// a pot first sets the size for all that join it.
@@ -109,6 +111,9 @@ pub struct PotDb {
     /// The claims whose vector is not up to date, under their ordinal, and the
     /// revision that made them so (`IDX-1`).
     pub claim_pending: Database<U32<BE>, U64<BE>>,
+    /// The start of each claim that has an end, under [`end_entry`]'s key. It is
+    /// only as good as [`PotDb::has_every_end`] says (`MAP-3`).
+    pub claim_ends: Database<Bytes, I64<BE>>,
     /// Revision-keyed hot RoaringBitmap cache invalidated on every write commit.
     bitmap_cache: RwLock<HotBitmapCache>,
     write_epoch: AtomicU64,
@@ -214,10 +219,26 @@ impl PotDb {
             .create_database(&mut wtxn, Some("claim_pending"))
             .map_err(map_heed_err)?;
         wtxn.commit().map_err(map_heed_err)?;
+        // An older build made the pots that lack this table, and one of them can
+        // have a full map.
+        let claim_ends = loop {
+            let made = env.write_txn().and_then(|mut wtxn| {
+                let table = env.create_database(&mut wtxn, Some("claim_ends"))?;
+                wtxn.commit()?;
+                Ok(table)
+            });
+            let size = match made {
+                Err(heed::Error::Mdb(MdbError::MapFull)) => env.info().map_size * 2,
+                Err(heed::Error::Mdb(MdbError::MapResized)) => 0,
+                made => break made.map_err(map_heed_err)?,
+            };
+            // SAFETY: nobody else has this environment yet.
+            unsafe { env.resize(size) }.map_err(map_heed_err)?;
+        };
         // A process that died while it read would keep old pages in use.
         env.clear_stale_readers().map_err(map_heed_err)?;
 
-        Ok(Self {
+        let db = Self {
             pot_id: pot_id.to_string(),
             env,
             meta,
@@ -240,11 +261,64 @@ impl PotDb {
             inbox,
             idx_word,
             claim_pending,
+            claim_ends,
             bitmap_cache: RwLock::new(HotBitmapCache::default()),
             write_epoch: AtomicU64::new(1),
             resize_gate: RwLock::new(()),
             last_used: AtomicU64::new(0),
+        };
+        // A pot with a claim that cannot be read, or on a full disk, still opens.
+        // Its questions then read the claims themselves.
+        let _ = db.complete_ends();
+        Ok(db)
+    }
+
+    /// Whether `claim_ends` has the end of every claim. An older build writes
+    /// claims without it, and so moves the revision away from the mark.
+    pub fn has_every_end(&self, txn: &RoTxn<'_>) -> Result<bool, StoreError> {
+        let marked = self.meta.get(txn, "ends_revision").map_err(map_heed_err)?;
+        Ok(marked == Some(&self.read_revision(txn)?.0.to_le_bytes()))
+    }
+
+    pub fn mark_every_end(&self, wtxn: &mut RwTxn<'_>) -> Result<(), TxnErr> {
+        let revision = self.read_revision(wtxn)?.0.to_le_bytes();
+        self.meta
+            .put(wtxn, "ends_revision", &revision)
+            .map_err(TxnErr::from_heed)
+    }
+
+    /// Makes `claim_ends` again if an older build wrote to the pot.
+    fn complete_ends(&self) -> Result<(), StoreError> {
+        if self.read_txn(|rtxn| self.has_every_end(rtxn))? {
+            return Ok(());
+        }
+        self.write_txn(|wtxn| {
+            let mut ends = BTreeMap::new();
+            for ordinal in &read_bitmap(&self.idx_minority, wtxn, "_invalidated")? {
+                let stored = self.claims.get(wtxn, &ordinal);
+                if let Some(bytes) = stored.map_err(TxnErr::from_heed)? {
+                    ends.extend(end_entry(read_interval(ordinal, bytes)?, ordinal));
+                }
+            }
+            self.claim_ends.clear(wtxn).map_err(TxnErr::from_heed)?;
+            for (key, start) in &ends {
+                self.claim_ends
+                    .put(wtxn, key, start)
+                    .map_err(TxnErr::from_heed)?;
+            }
+            self.mark_every_end(wtxn)
         })
+    }
+
+    /// The entries of `claim_ends` whose end is after `at`.
+    pub fn ends_after<'txn>(
+        &self,
+        txn: &'txn RoTxn<'_>,
+        at: UtcMicros,
+    ) -> Result<RoRange<'txn, Bytes, I64<BE>>, StoreError> {
+        let last = end_key(at, u32::MAX);
+        let after = (Bound::Excluded(&last[..]), Bound::Unbounded);
+        self.claim_ends.range(txn, &after).map_err(map_heed_err)
     }
 
     /// Read a `RoaringBitmap` from LMDB, using the per-pot hot bitmap cache
@@ -379,9 +453,14 @@ impl PotDb {
     }
 
     pub fn write_revision(&self, wtxn: &mut RwTxn<'_>, rev: Revision) -> Result<(), TxnErr> {
+        let had_every_end = self.has_every_end(wtxn)?;
         self.meta
             .put(wtxn, "revision", &rev.0.to_le_bytes())
-            .map_err(TxnErr::from_heed)
+            .map_err(TxnErr::from_heed)?;
+        match had_every_end {
+            true => self.mark_every_end(wtxn),
+            false => Ok(()),
+        }
     }
 
     pub fn alloc_id(&self, wtxn: &mut RwTxn<'_>, prefix: &str) -> Result<String, TxnErr> {
@@ -474,6 +553,43 @@ impl From<StoreError> for TxnErr {
 
 pub fn map_heed_err(err: heed::Error) -> StoreError {
     StoreError::Internal(format!("LMDB error: {err}"))
+}
+
+/// Sorts by the end, and then by the claim.
+type EndKey = [u8; 12];
+
+fn end_key(end: UtcMicros, ordinal: u32) -> EndKey {
+    let mut key = [0; 12];
+    // With the sign bit flipped, the bytes are in the order of the times.
+    key[..8].copy_from_slice(&(end.0 ^ i64::MIN).to_be_bytes());
+    key[8..].copy_from_slice(&ordinal.to_be_bytes());
+    key
+}
+
+/// The entry of a claim in `claim_ends`. No start is the same as the first one.
+pub fn end_entry(interval: ClaimInterval, ordinal: u32) -> Option<(EndKey, i64)> {
+    let start = interval.valid_at.map_or(i64::MIN, |start| start.0);
+    Some((end_key(interval.end()?, ordinal), start))
+}
+
+/// The claim of an entry, and an interval that holds when the claim does.
+pub fn read_end(key: &[u8], start: i64) -> Result<(u32, ClaimInterval), StoreError> {
+    let parts = key.split_first_chunk::<8>();
+    let parts = parts.and_then(|(end, ordinal)| Some((end, ordinal.try_into().ok()?)));
+    let (end, ordinal) = parts.ok_or_else(|| StoreError::Internal("corrupt claim end".into()))?;
+    let interval = ClaimInterval {
+        valid_at: Some(UtcMicros(start)),
+        invalid_at: Some(UtcMicros(i64::from_be_bytes(*end) ^ i64::MIN)),
+        valid_until: None,
+    };
+    Ok((u32::from_be_bytes(ordinal), interval))
+}
+
+/// The times of a stored claim.
+pub fn read_interval(ordinal: u32, bytes: &[u8]) -> Result<ClaimInterval, StoreError> {
+    let claim: ClaimFacts<'_> = serde_json::from_slice(bytes)
+        .map_err(|e| StoreError::Internal(format!("corrupt claim {ordinal}: {e}")))?;
+    Ok(claim.interval)
 }
 
 /// LMDB refuses an empty key and a longer one, so none is stored.

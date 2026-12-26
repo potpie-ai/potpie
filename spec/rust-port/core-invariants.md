@@ -310,6 +310,7 @@ A vector has the ordinal of its claim in LMDB, which no other claim ever gets. A
 
 - **MAP-1 (Growth):** A process that needs more room grows the map of the pot. Another process that finds the map larger than its own takes over the new size and runs its transaction again. The caller of either sees no error.
 - **MAP-2 (Cached Bitmaps):** A cached bitmap belongs to the revision of the transaction that reads it. A write that changes a bitmap always changes the revision, so a process never answers from a bitmap that another process has replaced.
+- **MAP-3 (Claim Ends):** `claim_ends` lists every claim that has an end, in the order of the ends, with its start. The transaction that writes a claim moves its entry. A question at a moment reads only the ends after it, and finds the claims that CLM-9 allows. If that takes longer than to read the claims it asks about, it reads those. The mark `ends_revision` equals the revision of the pot while the table is complete. A build that does not know the table moves the revision and not the mark. From then on every question reads the claims, until a process opens the pot again and makes the table from them. If a claim cannot be read then, the pot still opens, and its questions go on reading the claims.
 
 ### What a write costs
 
@@ -354,7 +355,7 @@ A plain `search` with the hash embedder, a release build and strict durability, 
 
 ## 24. Repair (`potpie_engine::repair`)
 
-- **FIX-1 (Indexes):** `check_indexes` makes every index of a pot again from its claims, in one transaction, and counts the keys that differ. A repair replaces exactly those and moves the revision on, because a cached bitmap belongs to its revision (MAP-2). It changes no claim, so it is no commit. The `integrity` report runs the same check and writes nothing.
+- **FIX-1 (Indexes):** `check_indexes` makes every index of a pot again from its claims, in one transaction, and counts the keys that differ, also those of the ends (MAP-3). A repair replaces exactly those and moves the revision on, because a cached bitmap belongs to its revision (MAP-2). It changes no claim, so it is no commit. The `integrity` report runs the same check and writes nothing.
 - **FIX-2 (Types):** The prefix of a key says what an entity is. A write to an entity leaves only that type on it. A repair writes to each entity that has another one, as one commit that can be undone.
 - **FIX-3 (Summaries):** A reader makes a missing name or summary from what is stored (INS-5), and the store keeps only what someone wrote. There is nothing to repair, and the count is 0.
 - **FIX-4 (Vectors):** A repair embeds every claim that waits. If the caller names `semantic_index`, or if the vectors are from another embedder, it makes all of them again. A failure is a finding in the answer, because everything else is repaired.
