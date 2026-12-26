@@ -3,8 +3,10 @@
 //! The rules are `JRN-4` to `JRN-8` in `spec/rust-port/core-invariants.md`. A
 //! refusal is an answer with `ok: false`, a `status` and `reasons`.
 
+use std::collections::BTreeMap;
+
 use potpie_core::claims::UtcMicros;
-use potpie_core::identity::sha256_hex;
+use potpie_core::identity::{entity_record_id, sha256_hex};
 use potpie_core::journal::{
     CommitHeader, JournalError, JournalState, RestoreMode, INVALID_JOURNAL,
 };
@@ -223,7 +225,7 @@ fn detail(graph: &ScopedGraph<'_>, request: &CommitShowRequest) -> Result<Value,
         "header": header(&commit),
         "changes": changes,
         "next_offset": (end < delta.len()).then_some(end),
-        "display_context": claim_context(&delta, offset, limit),
+        "display_context": claim_context(graph.pot_id(), &delta, offset, limit),
         "historical_view": "partial changed fields with recorded context",
     });
     if size(&shown) > MAX_ANSWER_BYTES {
@@ -234,25 +236,45 @@ fn detail(graph: &ScopedGraph<'_>, request: &CommitShowRequest) -> Result<Value,
 }
 
 /// What the claims of a page say. A change to a claim names only its fields.
-fn claim_context(delta: &Delta, offset: usize, limit: usize) -> Vec<Value> {
+///
+/// The graph explorer draws a claim as an edge between the record IDs of its
+/// ends, and names those ends from this context.
+fn claim_context(pot_id: &PotId, delta: &Delta, offset: usize, limit: usize) -> Vec<Value> {
     let entities = delta.entities.len();
     let first = offset.saturating_sub(entities);
     let end = offset.saturating_add(limit).saturating_sub(entities);
     let claims = delta.claims.iter().take(end).skip(first);
-    claims
-        .filter_map(|change| change.shown())
-        .map(|claim| {
-            json!({
-                "record_id": claim.record_id,
-                "logical_key": claim.claim_key,
-                "kind": "claim",
-                "subject_key": claim.subject_key,
-                "predicate": claim.predicate,
-                "object_key": claim.object_key,
-                "fact": claim.fact,
-            })
-        })
-        .collect()
+    let mut context = Vec::new();
+    let mut ends = BTreeMap::new();
+    for claim in claims.filter_map(|change| change.shown()) {
+        let subject = entity_record_id(pot_id.as_str(), &claim.subject_key);
+        let object = entity_record_id(pot_id.as_str(), &claim.object_key);
+        context.push(json!({
+            "record_id": claim.record_id,
+            "logical_key": claim.claim_key,
+            "kind": "claim",
+            "labels": [],
+            "name": claim.fact.as_deref().unwrap_or_default(),
+            "predicate": claim.predicate,
+            "endpoint_record_ids": [subject, object],
+        }));
+        ends.insert(subject, claim.subject_key.as_str());
+        ends.insert(object, claim.object_key.as_str());
+    }
+    for (record_id, key) in ends {
+        let mut entities = delta.entities.iter().filter_map(|change| change.shown());
+        let found = entities.find(|one| one.key.as_str() == key);
+        let labels = found.map(|one| one.labels.clone()).unwrap_or_default();
+        let name = found.and_then(|one| one.properties.get("name"));
+        context.push(json!({
+            "record_id": record_id,
+            "logical_key": key,
+            "kind": "entity",
+            "labels": labels,
+            "name": name.and_then(Value::as_str).unwrap_or(key),
+        }));
+    }
+    context
 }
 
 pub(crate) fn preview(

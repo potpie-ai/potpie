@@ -255,6 +255,29 @@ async fn cli_e2e_over_real_daemon_uds_and_ui_handoff() {
     assert_eq!(code, 0, "{shown}");
     assert_eq!(shown["changes"].as_array().unwrap().len(), 1, "{shown}");
     assert_eq!(shown["next_offset"], 1);
+    // The graph explorer draws the call as an edge between its two services.
+    let (code, shown) = run_cli(home, &["graph", "commit-show", &commit_id]);
+    assert_eq!(code, 0, "{shown}");
+    let context = shown["display_context"].as_array().unwrap();
+    let call = context.iter().find(|one| one["kind"] == "claim").unwrap();
+    assert_eq!(call["predicate"], "DEPENDS_ON", "{shown}");
+    let ends = call["endpoint_record_ids"].as_array().unwrap();
+    let keys: Vec<_> = ends
+        .iter()
+        .map(|end| {
+            let named = context.iter().find(|one| one["record_id"] == *end);
+            named.map(|one| one["logical_key"].clone())
+        })
+        .collect();
+    let services = ["service:checkout-web", "service:payments-api"];
+    assert_eq!(keys, services.map(|key| Some(key.into())), "{shown}");
+    let changes = shown["changes"].as_array().unwrap();
+    let change = changes
+        .iter()
+        .find(|one| one["record_id"] == call["record_id"]);
+    let fields = &change.unwrap()["after_record"]["fields"];
+    let named = [&fields["subject_record_id"], &fields["object_record_id"]];
+    assert_eq!(named, [&ends[0], &ends[1]], "{shown}");
     let (code, unknown) = run_cli(home, &["graph", "commit-show", "nope"]);
     assert_eq!(code, 1, "{unknown}");
     assert_eq!(unknown["reasons"][0]["code"], "invalid_detail");
