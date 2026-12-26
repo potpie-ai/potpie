@@ -254,3 +254,34 @@ fn two_processes_can_open_a_pot_at_the_same_time() {
         });
     }
 }
+
+/// The file that holds the documents of the one pot in `home`.
+fn documents_file(home: &Path) -> std::path::PathBuf {
+    let mut folders = vec![home.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.file_name().unwrap() == "documents.sqlite" {
+                return path;
+            }
+        }
+    }
+    panic!("no documents in {}", home.display());
+}
+
+/// A pot that has its tables opens with reads only, so it does not wait for a
+/// process that writes.
+#[test]
+fn a_pot_opens_while_another_process_writes() {
+    let home = tempfile::tempdir().unwrap();
+    let [first, second] = two_document_stores(home.path());
+    first.documents(&pot()).unwrap();
+    let writer = rusqlite::Connection::open(documents_file(home.path())).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let started = std::time::Instant::now();
+    assert!(second.documents(&pot()).unwrap().is_empty());
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
