@@ -162,6 +162,9 @@ struct Switched {
     backup: String,
     /// The hash of each old file that the upgrade read.
     read: BTreeMap<String, String>,
+    /// What the upgrade would have read, but was not there.
+    #[serde(default)]
+    absent: Vec<String>,
     /// The old graph files that are not in the home, by the name in `read`.
     outside: BTreeMap<String, PathBuf>,
     /// The hash of what a caller can write, for each pot (`UPG-8`).
@@ -187,12 +190,12 @@ enum Found {
 fn find(home: &Path) -> Result<Found, UpgradeError> {
     let path = home.join(FORMAT_FILE);
     let Some(marker) = read_json::<Marker>(&path)? else {
-        let is_old = OLD.iter().any(|(name, ..)| home.join(name).exists()) || names_old(home)?;
-        if !is_old {
-            return Ok(Found::Fresh);
+        if let Err(lost) = refuse_switched(home) {
+            // Someone else can have made the marker and then the stores since.
+            return if path.exists() { find(home) } else { Err(lost) };
         }
-        refuse_switched(home)?;
-        return Ok(Found::Old(1));
+        let is_old = OLD.iter().any(|(name, ..)| home.join(name).exists()) || names_old(home)?;
+        return Ok(if is_old { Found::Old(1) } else { Found::Fresh });
     };
     match marker.format {
         FORMAT => Ok(Found::Current(Box::new(marker))),
@@ -212,7 +215,7 @@ fn find(home: &Path) -> Result<Found, UpgradeError> {
     }
 }
 
-/// Refuses a home that was switched to this format and does not say so any more
+/// Refuses a home that was in this format and does not say so any more
 /// (`UPG-10`). Its stores can have the only copy of a write.
 fn refuse_switched(home: &Path) -> Result<(), UpgradeError> {
     let stores = home.join(STORES);
@@ -222,14 +225,14 @@ fn refuse_switched(home: &Path) -> Result<(), UpgradeError> {
     }
     let marker = home.join(FORMAT_FILE);
     let message = format!(
-        "{} was upgraded to format {FORMAT}, but {} is lost or older than its data",
+        "{} was in format {FORMAT}, but {} is lost or older than its data",
         home.display(),
         marker.display()
     );
     let next = match stores.exists() {
         true => format!(
             "keep the folder 'stores', and put format.json back. Without a copy of it, write \
-             {{\"format\": {FORMAT}}} to it to go on with the upgraded data"
+             {{\"format\": {FORMAT}}} to it to go on with that data"
         ),
         false => "put format.json and the folder 'stores' back from a copy of the home".to_owned(),
     };
@@ -547,7 +550,11 @@ impl<'a> Attempt<'a> {
         let free = fs4::available_space(home).map_err(|error| io(home, error))?;
         check_space(needed, free)?;
 
-        let (read, outside) = hashes(home, &graph)?;
+        let Hashes {
+            read,
+            absent,
+            outside,
+        } = hashes(home, &graph)?;
         let staging = home.join(PARTIAL);
         let scratch = staging.join("scratch");
         fs::create_dir_all(&scratch).map_err(|error| io(&scratch, error))?;
@@ -632,6 +639,7 @@ impl<'a> Attempt<'a> {
                 from,
                 backup: format!("{}-f{from}-to-f{FORMAT}", stamp()),
                 read,
+                absent,
                 outside,
                 start,
                 late: None,
@@ -644,7 +652,7 @@ impl<'a> Attempt<'a> {
 
     /// Nothing wrote to the old stores since they were read (`UPG-5`).
     fn check(&self) -> Result<(), UpgradeError> {
-        if hashes(self.home, &self.graph)?.0 == self.switched.read {
+        if hashes(self.home, &self.graph)?.read == self.switched.read {
             return Ok(());
         }
         let message = "an old release changed the home during its upgrade".to_owned();
@@ -741,6 +749,7 @@ fn finish(home: &Path, mut marker: Marker) -> Result<Vec<String>, UpgradeError> 
     let is_new = |name: &&String| {
         name.ends_with(".late")
             || name.starts_with("resources/")
+            || switched.absent.iter().any(|one| is_part(name, one))
             || folder(name).is_some_and(|one| one != "context_graph" && read_folders.contains(&one))
     };
     let mut late: Vec<String> = Vec::new();
@@ -922,6 +931,15 @@ fn check_backup(home: &Path, backup: &Path, switched: &Switched) -> Result<(), U
         }
     }
     let kept = switched.kept.as_ref().unwrap_or(&switched.read);
+    let is_added = |name: &&&str| now.contains_key(**name) && !kept.contains_key(**name);
+    if let Some(name) = SETTINGS.iter().find(is_added) {
+        let message = format!(
+            "{name} is in the backup {}, but the old home did not have it",
+            backup.display()
+        );
+        return Err(UpgradeError::new("backup_damaged", message)
+            .next("remove that file, or keep the upgraded home, which did not change"));
+    }
     let mut kept = kept.iter().filter(|(name, _)| !name.starts_with(OUTSIDE));
     let changed = kept.find(|(name, sum)| now.get(*name) != Some(*sum));
     // A file outside of the home stayed where it was, and can have new writes.
@@ -1045,16 +1063,29 @@ fn check_space(needed: u64, free: u64) -> Result<(), UpgradeError> {
 /// Starts the name of a file that does not move to the backup.
 const OUTSIDE: &str = "outside:";
 
-type Hashes = (BTreeMap<String, String>, BTreeMap<String, PathBuf>);
+/// What the upgrade reads, as in [`Switched`].
+struct Hashes {
+    read: BTreeMap<String, String>,
+    absent: Vec<String>,
+    outside: BTreeMap<String, PathBuf>,
+}
+
+/// Whether `name` is `whole`, or a file in that folder.
+fn is_part(name: &str, whole: &str) -> bool {
+    let rest = name.strip_prefix(whole);
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
 
 /// The hashes of what the upgrade reads, by the name in the home. A graph file
 /// that is not in one of the usual places gets a name of its own.
 fn hashes(home: &Path, graph: &Graph) -> Result<Hashes, UpgradeError> {
-    let mut hashes = BTreeMap::new();
+    let mut read = BTreeMap::new();
     let mut outside = BTreeMap::new();
+    let mut names = Vec::new();
     for (name, is_read, _) in OLD {
         if is_read {
-            sources::hash(&home.join(name), name, &mut hashes)?;
+            sources::hash(&home.join(name), name, &mut read)?;
+            names.push(name.to_owned());
         }
     }
     for file in graph.files() {
@@ -1069,9 +1100,15 @@ fn hashes(home: &Path, graph: &Graph) -> Result<Hashes, UpgradeError> {
             outside.insert(name.clone(), file.clone());
             name
         });
-        sources::hash(&file, &name, &mut hashes)?;
+        sources::hash(&file, &name, &mut read)?;
+        names.push(name);
     }
-    Ok((hashes, outside))
+    names.retain(|name| !read.keys().any(|one| is_part(one, name)));
+    Ok(Hashes {
+        read,
+        absent: names,
+        outside,
+    })
 }
 
 /// Says which other graphs the home has.
