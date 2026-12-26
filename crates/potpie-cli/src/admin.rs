@@ -8,6 +8,7 @@ use clap::Subcommand;
 use potpie_protocol::requests::PotStatusRequest;
 use potpie_protocol::{OperationResult, Payload, Timestamp};
 use potpie_runtime::config::{find_setting, ConfigStore, SETTINGS};
+use potpie_runtime::upgrade::is_in_use;
 use serde_json::{json, Value};
 
 use crate::client::{log_path, wrong_answer, ClientError, Daemon};
@@ -253,6 +254,8 @@ pub fn run_config(session: &Session, action: ConfigCmd) -> Result<Value, ClientE
                 );
             }
             store.set(&key, value, pot)?;
+            let mut value = value.to_owned();
+            shown(&key, &mut value);
             Ok(json!({ "key": key, "value": value, "persisted": true, "pot_id": pot }))
         }
         ConfigCmd::Unset { key } => {
@@ -261,7 +264,10 @@ pub fn run_config(session: &Session, action: ConfigCmd) -> Result<Value, ClientE
         }
         ConfigCmd::Explain { key } => {
             let setting = find_setting(&key).ok_or_else(|| unknown(&key))?;
-            let item = store.resolve(&key, pot, None)?;
+            let mut item = store.resolve(&key, pot, None)?;
+            if let Some(value) = &mut item.value {
+                shown(&key, value);
+            }
             Ok(json!({
                 "key": key,
                 "value": item.value,
@@ -275,9 +281,9 @@ pub fn run_config(session: &Session, action: ConfigCmd) -> Result<Value, ClientE
     }
 }
 
-/// Hides a key and the password of an address, which old releases stored among
-/// the settings.
-fn shown(key: &str, value: &mut String) {
+/// Hides a key, and what can hold one in an address: the user, the query and
+/// the fragment.
+pub fn shown(key: &str, value: &mut String) {
     const SECRET: [&str; 7] = [
         "token",
         "secret",
@@ -292,14 +298,21 @@ fn shown(key: &str, value: &mut String) {
         *value = "<redacted>".into();
         return;
     }
-    let Ok(mut url) = url::Url::parse(value) else {
+    if !name.contains("url") && !value.contains("://") || !value.contains(['@', '?', '#']) {
         return;
-    };
-    if !url.username().is_empty() || url.password().is_some() {
-        let _ = url.set_username("");
-        let _ = url.set_password(None);
-        *value = url.as_str().into();
     }
+    let url = url::Url::parse(value).ok().filter(url::Url::has_host);
+    *value = match url {
+        Some(mut url) => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.set_query(None);
+            url.set_fragment(None);
+            url.into()
+        }
+        // Nobody can tell which part of it is secret.
+        None => "<redacted>".into(),
+    };
 }
 
 pub async fn run_backend(session: &Session, action: BackendCmd) -> Result<Value, ClientError> {
@@ -339,9 +352,16 @@ pub async fn run_daemon(session: &Session, action: DaemonCmd) -> Result<Value, C
             to_json(daemon.shutdown("cli_stop").await?)
         }
         DaemonCmd::Restart => {
-            if let Ok(daemon) = Daemon::connect_to_stop(home).await {
-                daemon.shutdown("cli_restart").await?;
-                wait_until_gone(home).await?;
+            match Daemon::connect_to_stop(home).await {
+                Ok(daemon) => {
+                    daemon.shutdown("cli_restart").await?;
+                    wait_until_gone(home).await?;
+                }
+                // Something runs that this command cannot stop.
+                Err(error) if error.code != "daemon_not_running" && is_in_use(home) => {
+                    return Err(error);
+                }
+                Err(_) => {}
             }
             to_json(Daemon::connect(home, true).await?.status().await?)
         }
@@ -416,8 +436,9 @@ fn read_tail(
         0 => 0,
         tail => lines.len().saturating_sub(tail),
     };
-    // A line without a time belongs to the one before it.
-    let mut wanted = since.is_none();
+    // A line without a time belongs to the one before it. Without one, nobody
+    // knows how old it is, and it can be the failure that someone looks for.
+    let mut wanted = true;
     let kept = lines[first..].iter().filter(|line| {
         if let (Some(since), Some(time)) = (since, line_time(line)) {
             wanted = time >= since;

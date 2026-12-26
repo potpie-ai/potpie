@@ -50,7 +50,7 @@ potpie skills update --agent <agent>
 
 After you install or update skills, restart the coding agent.
 
-If `skills status` reports a skill as `drifted`, someone edited the installed files. `update` keeps your edited skills. To replace an edited skill with the bundled version, run `potpie skills install <skill-id> --agent <agent>`.
+If `skills status` reports a skill as `drifted`, someone edited the installed files. `update` keeps your edited skills. To replace an edited skill with the bundled version, run `potpie skills install <skill-id> --agent <agent>`. `remove` deletes only the files that Potpie wrote, and lists the folders where it left yours.
 
 ## Fix document search
 

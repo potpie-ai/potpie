@@ -19,7 +19,26 @@ $machine = switch ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture)
 $name = "potpie-windows-$machine.zip"
 $root = $env:POTPIE_INSTALL_DIR
 if (-not $root) { $root = Join-Path $env:LOCALAPPDATA 'Programs\potpie' }
+# PATH needs a folder that is right from everywhere.
+$root = [IO.Path]::GetFullPath([IO.Path]::Combine((Get-Location).ProviderPath, $root))
 New-Item -ItemType Directory -Force $root | Out-Null
+
+# The version of the programs in a folder, if both work.
+function Get-Installed($folder) {
+    $versions = foreach ($program in 'potpie.exe', 'potpie-daemon.exe') {
+        $path = Join-Path $folder $program
+        if (-not (Test-Path $path)) { throw "$program is missing" }
+        $said = & $path --version
+        if ($LASTEXITCODE -ne 0 -or -not $said) { throw "$program does not run on this machine" }
+        "$said".Split(' ')[-1]
+    }
+    if ($versions[0] -ne $versions[1]) { throw 'potpie and potpie-daemon differ' }
+    if (-not (Test-Path (Join-Path $folder 'ui/index.html'))) {
+        throw 'the pages of the graph explorer are missing'
+    }
+    $versions[0]
+}
+
 $work = Join-Path $root ".install.$PID"
 New-Item -ItemType Directory -Force $work | Out-Null
 try {
@@ -43,20 +62,35 @@ try {
     }
     $new = Join-Path $work 'new'
     Expand-Archive $archive $new
-    $version = (& (Join-Path $new 'potpie.exe') --version).Split(' ')[-1]
-    if ($LASTEXITCODE -ne 0) { throw 'the programs do not run on this machine' }
+    $version = Get-Installed $new
 
     # Windows does not replace a program that runs, so stop the daemon first.
     $target = Join-Path $root 'bin'
+    # Not in $work, which goes away also after a failure.
+    $old = Join-Path $root ".old.$PID"
     if (Test-Path $target) {
         & (Join-Path $target 'potpie.exe') daemon stop 2>&1 | Out-Null
-        $old = Join-Path $work 'old'
         for ($try = 1; ; $try++) {
             try { Move-Item $target $old; break }
             catch { if ($try -eq 20) { throw }; Start-Sleep -Milliseconds 250 }
         }
     }
-    Move-Item $new $target
+    try {
+        Move-Item $new $target
+        if ((Get-Installed $target) -ne $version) { throw "the programs in $target do not run" }
+    } catch {
+        if (Test-Path $old) {
+            try {
+                if (Test-Path $target) { Remove-Item -Recurse -Force $target }
+                Move-Item $old $target
+            } catch {
+                Write-Host "the release from before is in $old. Move it to $target"
+            }
+        }
+        throw
+    }
+    Get-ChildItem -Force $root -Filter '.old.*' |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     Write-Host "installed potpie $version in $target"
 
     $path = [Environment]::GetEnvironmentVariable('Path', 'User')

@@ -39,20 +39,23 @@ An extension is named `ext.<vendor>.<operation>`, in lower case. The crate defin
   A 2.0.1 daemon gives a ticket only to a client that names protocol 2 and that release's own catalog. `potpie daemon stop` and `restart` do that, only to stop it, because `setup` asks for a stopped daemon.
 - **PRO-12 (Pot status).** `host.pot_status` answers with the selected pot in `active_pot`. If the caller cannot see the pot, the answer is the same as for a pot that does not exist.
 - **PRO-13 (Mixed catalogs).** Peers with overlapping ranges work together although their catalogs differ. The catalog fingerprint is information for released clients and decides nothing. A host refuses an operation (PRO-7) or a field (PRO-3) that it does not know, by name and before it runs anything. A client does not send an operation that the handshake does not list in `capabilities`. In each of these cases it reports `not_implemented` with exit code 2 and names what the host lacks.
-- **PRO-14 (Lost reply).** A client sends a request once. After a lost reply, a request that may have changed something is **unknown**, and the client never sends it again by itself. Only `compatibility_ticket_invalid`, `daemon_authentication_failed` and a connection that never opened prove that nothing ran, so only then may a client handshake and send again.
+- **PRO-14 (Lost reply).** A client sends a request once. After a lost reply, a request that may have changed something is **unknown**, and the client never sends it again by itself. Only `compatibility_ticket_invalid`, `daemon_authentication_failed` and a connection that never opened prove that nothing ran, so only then may a client handshake and send again. HTTP 413 also proves that nothing ran, and the client reports `request_too_large` without a second attempt.
 
 PRO-8 to PRO-10 are pure functions, and Kani proves them on the real code. `HostTicket.tla` checks PRO-11, PRO-13 and PRO-14 while the daemon restarts as another version.
 
 ## Pot selection
 
-A host selects the pot after it authenticates the caller, and before it checks the confirmation. `potpie/runtime/selection.py` is the reference.
+A host selects the pot after it authenticates the caller, and before it checks the confirmation. `potpie/runtime/selection.py` is the reference, except for SEL-1, SEL-7 and SEL-8, where it can choose the wrong pot.
 
-- **SEL-1 (Explicit).** The value is an exact pot ID or name. A live pot wins over an archived one, and in each group an ID wins over a name. A name that only an archived pot has is `pot_archived`. No match is `pot_not_found`.
+- **SEL-1 (Explicit).** The value is an exact pot ID or name. An ID wins over a name, and among pots with one name the live one wins. No pot can get the ID of a pot as its name, also not from `setup`. A name that only an archived pot has is `pot_archived`. No match is `pot_not_found`.
 - **SEL-2 (Active).** This is the active pot. Without one the answer is `no_active_pot`.
 - **SEL-3 (Repository).** The first of these that applies decides: the repository's default pot if it is live, the only live pot with a matching repository source, the active pot if several match and it is one of them, and `ambiguous_pot` if several match and it is not. Only when no pot matches is the active pot used.
 - **SEL-4 (No guess).** If the catalog cannot be read, or a URL names no repository, the answer is `context_selection_unavailable`. A host never falls back to the active pot then, because a write could go to the wrong pot.
 - **SEL-5 (Archived pot).** The exact ID of an archived pot selects it, but it serves only `reset_context`. Any other operation is `pot_archived` with category `authorization`.
-- **SEL-6 (Repository identity).** Spellings of one remote are equal: `https://host/o/r.git`, `git@host:o/r` and `host/o/r`. Credentials never enter an identity. A URL drops its scheme's default port and keeps any other. Sources that older releases stored with the default port still match. A selector without a scheme matches a source only if it is already in the `host/o/r` form.
+- **SEL-6 (Repository identity).** An absolute path of any system is no remote, also if it contains `@` or `:`. It keeps its root and its case, and no managed host gets it. Spellings of one remote are equal: `https://host/o/r.git`, `git@host:o/r` and `host/o/r`. Credentials never enter an identity. A URL drops its scheme's default port and keeps any other. Sources that older releases stored with the default port still match. A selector without a scheme matches a source only if it is already in the `host/o/r` form.
+
+- **SEL-7 (Archiving).** `pot archive` marks the pot as archived first, and removes its data then. The engine looks at the mark again in the turn of each operation, so one that waited while the pot was archived is refused, and one that had started ends before the data is removed. The mark `clearing` stays in `pots.json` until the data is gone. The next start of the daemon, or the same command, goes on from there.
+- **SEL-8 (Named repository).** The fallback of SEL-3 to the active pot is for a checkout that a program found by itself. The CLI resolves a checkout on this machine and sends its pot, so whoever sends a repository to the local daemon has named it. Without a live pot for it, the answer is `repository_not_registered`. `potpie-sdk` asks a managed host for the default pot of the repository first, and gives the same answer without one.
 
 The choice in SEL-3 is one pure function, `route_repository` in `potpie-core`, and Kani proves it.
 

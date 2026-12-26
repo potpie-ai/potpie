@@ -32,8 +32,40 @@ name="potpie-$system-$machine.tar.gz"
 
 root="${POTPIE_INSTALL_DIR:-$HOME/.local/share/potpie}"
 mkdir -p "$root"
+# The links need a path that is right from every folder.
+root="$(cd "$root" && pwd)"
 work="$(mktemp -d "$root/.install.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
+target=''
+is_placed=''
+is_done=''
+: >"$work/links"
+
+# Without a finished installation, everything goes back to what it was.
+finish() {
+    status=$?
+    trap - EXIT
+    if [ -z "$is_done" ] && [ -n "$target" ]; then
+        while read -r kind place; do
+            case "$kind" in
+            new) rm -f "$place" ;;
+            *) mv -f "$work/$kind.before" "$place" || status=1 ;;
+            esac
+        done <"$work/links"
+        # Before that, the folder is the release from before.
+        if [ -e "$work/old" ] || [ -n "$is_placed" ]; then
+            rm -rf "$target"
+        fi
+        if [ -e "$work/old" ] && ! mv "$work/old" "$target"; then
+            say "error: the release from before is in $work/old. Move it to $target"
+            exit 1
+        fi
+        say "nothing changed"
+    fi
+    rm -rf "$work"
+    exit "$status"
+}
+trap finish EXIT
+trap 'exit 130' HUP INT TERM
 
 if [ -n "${POTPIE_ARCHIVE:-}" ]; then
     cp "$POTPIE_ARCHIVE" "$work/$name"
@@ -59,18 +91,33 @@ fi
 
 mkdir "$work/new"
 tar -xzf "$work/$name" -C "$work/new"
-version="$("$work/new/potpie" --version)" || stop "the programs do not run on this machine"
-version="${version##* }"
+# Prints the version of the programs in a folder, if both work.
+check() {
+    one="$("$1/potpie" --version)" && other="$("$1/potpie-daemon" --version)" || return 1
+    [ -n "${one##* }" ] && [ "${one##* }" = "${other##* }" ] && printf '%s' "${one##* }"
+}
+version="$(check "$work/new")" ||
+    stop "potpie and potpie-daemon of this archive do not run on this machine, or differ"
+[ -f "$work/new/ui/index.html" ] || stop "the archive has no pages of the graph explorer"
 target="$root/$version"
 if [ -e "$target" ]; then
     mv "$target" "$work/old"
 fi
+is_placed=1
 mv "$work/new" "$target"
 
 # A link that this script made, or a free name.
 is_free() { [ ! -e "$1" ] && [ ! -L "$1" ] || case "$(readlink "$1" || true)" in "$root"/*) true ;; *) false ;; esac }
+count=0
 link() {
+    count=$((count + 1))
     ln -s "$target/$1" "$work/$1.link"
+    if [ -L "$2/$1" ]; then
+        ln -s "$(readlink "$2/$1")" "$work/$count.before"
+        printf '%s %s\n' "$count" "$2/$1" >>"$work/links"
+    else
+        printf 'new %s\n' "$2/$1" >>"$work/links"
+    fi
     mv -f "$work/$1.link" "$2/$1"
 }
 mkdir -p "$root/bin" "$HOME/.local/bin"
@@ -86,6 +133,8 @@ else
     say "  $folder/potpie setup"
     say "Then remove the old one, such as with 'uv tool uninstall potpie', and run this script again."
 fi
+[ "$(check "$folder")" = "$version" ] || stop "the programs in $folder do not run"
+is_done=1
 say "installed potpie $version in $target"
 case ":$PATH:" in
 *":$folder:"*) ;;

@@ -2,7 +2,7 @@
 //! `spec/rust-port/interfaces.md`). Every command only touches files of this
 //! machine.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
@@ -142,6 +142,10 @@ struct Record {
     version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sha256: Option<String>,
+    /// The digest of each file that an install wrote, by its path in the bundle.
+    /// Releases before 2.2.0 recorded only `SKILL.md`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    files: BTreeMap<String, String>,
     /// The user removed it by name, so an install of everything skips it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     disabled: bool,
@@ -337,21 +341,52 @@ impl Target {
         })
     }
 
-    /// Whether someone changed the skill after it was installed.
+    /// Whether a file of a skill is the user's: nothing recorded what is in it
+    /// now, and this build does not carry it.
+    fn is_foreign(&self, path: &str, record: Option<&Record>) -> bool {
+        let Ok(now) = std::fs::read(self.skills.join(path)) else {
+            // A folder or a file that nobody can read is not ours either.
+            return self.skills.join(path).symlink_metadata().is_ok();
+        };
+        let now = digest(&now);
+        let carried = BUNDLE.iter().find(|(name, _)| *name == path);
+        if carried.is_some_and(|(_, text)| digest(text.as_bytes()) == now) {
+            return false;
+        }
+        let Some(record) = record else {
+            return true;
+        };
+        if let Some(written) = record.files.get(path) {
+            return *written != now;
+        }
+        match &record.sha256 {
+            Some(written) if path.ends_with(SKILL_FILE) => *written != now,
+            // An older release wrote it, and did not say so.
+            Some(_) => !record.files.is_empty(),
+            None => record.version.is_none(),
+        }
+    }
+
+    /// The files of a skill, from this build and from the last install.
+    fn paths<'a>(&self, id: &'a str, record: Option<&'a Record>) -> BTreeSet<&'a str> {
+        let written = record.into_iter().flat_map(|record| record.files.keys());
+        let carried = files(id).map(|(path, _)| path);
+        carried.chain(written.map(String::as_str)).collect()
+    }
+
+    /// Whether an install would replace something that the user wrote.
     fn is_edited(&self, id: &str, record: Option<&Record>) -> bool {
-        let written = record.and_then(|record| record.sha256.as_deref());
-        let now = std::fs::read(self.file(id)).ok();
-        written
-            .zip(now)
-            .is_some_and(|(written, now)| written != digest(&now))
+        files(id).any(|(path, _)| self.is_foreign(path, record))
     }
 
     fn write(&self, skill: &Skill, record: &mut Record) -> Result<(), ClientError> {
         for (path, text) in files(skill.id) {
             write(&self.skills.join(path), text)?;
+            let written = digest(text.as_bytes());
             if path.ends_with(SKILL_FILE) {
-                record.sha256 = Some(digest(text.as_bytes()));
+                record.sha256 = Some(written.clone());
             }
+            record.files.insert(path.to_owned(), written);
         }
         record.version = Some(skill.version.to_owned());
         Ok(())
@@ -625,6 +660,16 @@ pub fn run(home: &Path, action: SkillsCmd) -> Result<Value, ClientError> {
     }
 }
 
+/// Refuses an agent that gets no skills.
+pub fn check_agent(home: &Path, agent: &str) -> Result<(), ClientError> {
+    let place = Place {
+        agent: agent.to_owned(),
+        scope: "global".to_owned(),
+        path: None,
+    };
+    Target::new(home, &place).map(drop)
+}
+
 fn list(target: &Target) -> Result<Value, ClientError> {
     let records = target.records();
     let rows = catalog().into_iter().map(|skill| {
@@ -705,7 +750,7 @@ fn install(target: &Target, named: Option<&str>, update: bool) -> Result<Value, 
             continue;
         }
         let replaces = named.is_some() && !update;
-        if installed && !replaces && target.is_edited(skill.id, record) {
+        if !replaces && target.is_edited(skill.id, record) {
             preserved.push(skill.id);
             continue;
         }
@@ -736,7 +781,7 @@ fn install(target: &Target, named: Option<&str>, update: bool) -> Result<Value, 
 fn remove(target: &Target, named: Option<&str>) -> Result<Value, ClientError> {
     let mut records = target.records();
     let skills = catalog();
-    let (mut removed, mut absent) = (Vec::new(), Vec::new());
+    let (mut removed, mut absent, mut kept) = (Vec::new(), Vec::new(), Vec::new());
     let ids = skills.iter().map(|skill| skill.id);
     let ids: Vec<_> = match named {
         Some(id) => ids.filter(|one| *one == id).collect(),
@@ -750,18 +795,41 @@ fn remove(target: &Target, named: Option<&str>) -> Result<Value, ClientError> {
             absent.push(id);
             continue;
         }
+        let record = records.get(id);
+        let paths = target.paths(id, record).into_iter();
+        for path in paths.filter(|path| !target.is_foreign(path, record)) {
+            let path = target.skills.join(path);
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(blocked(&path, &e))
+                }
+                _ => prune(&path, &target.root),
+            }
+        }
+        // What is left belongs to the user from now on.
+        let disabled = named.is_some() || record.is_some_and(|record| record.disabled);
+        let record = Record {
+            disabled,
+            ..Record::default()
+        };
+        records.insert(id.to_owned(), record);
+        match target.is_installed(id) {
+            true => {}
+            false => removed.push(id),
+        }
         let folder = target.skills.join(id);
-        std::fs::remove_dir_all(&folder).map_err(|e| blocked(&folder, &e))?;
-        prune(&folder, &target.root);
-        let record = records.entry(id.to_owned()).or_default();
-        record.version = None;
-        record.disabled |= named.is_some();
-        removed.push(id);
+        if folder.exists() {
+            kept.push(folder.display().to_string());
+        }
         target.save(&records)?;
     }
     let mut metadata = target.metadata();
     if !absent.is_empty() {
         metadata["not_installed"] = json!(absent);
+    }
+    if !kept.is_empty() {
+        // Files here that no install wrote, or that the user changed.
+        metadata["kept_user_files"] = json!(kept);
     }
     if named.is_none() {
         target.route(false, &mut metadata)?;
@@ -969,6 +1037,53 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&notes).unwrap(), "# Mine\n");
         assert!(!folder.path().join(".claude").exists());
         assert!(remove(&target, Some("nope")).is_err());
+    }
+
+    /// CLI-8: a file belongs to the user unless an install wrote what is in it.
+    #[test]
+    fn a_file_that_no_install_wrote_is_kept() {
+        let (home, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let target = target(home.path(), folder.path());
+        let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+        let reference = target.skills.join("potpie-graph/references/protocols.md");
+        write(&target.file("potpie-cli"), "mine").unwrap();
+        write(&reference, "mine too").unwrap();
+        let done = install(&target, None, false).unwrap();
+        assert_eq!(
+            done["metadata"]["preserved_user_edits"],
+            json!(["potpie-cli", "potpie-graph"])
+        );
+        assert_eq!(read(&target.file("potpie-cli")), "mine");
+        assert_eq!(read(&reference), "mine too");
+
+        for id in ["potpie-cli", "potpie-graph"] {
+            install(&target, Some(id), false).unwrap();
+        }
+        let note = target.skills.join("potpie-cli/note.txt");
+        write(&note, "a note").unwrap();
+        write(&reference, "mine again").unwrap();
+        let removed = remove(&target, None).unwrap();
+        assert_eq!(
+            removed["removed"].as_array().unwrap().len(),
+            catalog().len()
+        );
+        let kept = ["potpie-cli", "potpie-graph"].map(|id| target.skills.join(id));
+        assert_eq!(removed["metadata"]["kept_user_files"], json!(kept));
+        assert_eq!(
+            (read(&note), read(&reference)),
+            ("a note".into(), "mine again".into())
+        );
+        assert!(!target.is_installed("potpie-graph"));
+        assert!(!target.skills.join("potpie-graph/agents").exists());
+        assert!(!target.skills.join("potpie-debug-memory").exists());
+
+        // An edited skill stays where it is, and says so.
+        let edited = target.file("potpie-debug-memory");
+        install(&target, Some("potpie-debug-memory"), false).unwrap();
+        std::fs::write(&edited, "mine").unwrap();
+        let refused = remove(&target, Some("potpie-debug-memory")).unwrap();
+        assert_eq!(refused["removed"], json!([]));
+        assert_eq!(read(&edited), "mine");
     }
 
     #[test]

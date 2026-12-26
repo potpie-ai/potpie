@@ -22,7 +22,7 @@ impl Following {
         let (stop, mut stopped) = watch::channel(false);
         let task = tokio::spawn(async move {
             if let Err(reason) = follow(home, stream, pot, &mut stopped).await {
-                eprintln!("potpie-daemon stopped following the ledger: {reason}");
+                crate::log!("potpie-daemon stopped following the ledger: {reason}");
             }
         });
         Self { stop, task }
@@ -92,7 +92,7 @@ async fn follow(
             Err(trouble) => {
                 let wait = failed.next();
                 let seconds = wait.as_secs();
-                eprintln!("potpie-daemon: {trouble}; it asks again in {seconds} s");
+                crate::log!("potpie-daemon: {trouble}; it asks again in {seconds} s");
                 wait
             }
         };
@@ -106,7 +106,7 @@ async fn follow(
 fn report(pass: &Pass) {
     if let Some((event, reason)) = pass.refused.first() {
         let count = pass.refused.len();
-        eprintln!("potpie-daemon: {count} merges of the ledger wait; {event}: {reason}");
+        crate::log!("potpie-daemon: {count} merges of the ledger wait; {event}: {reason}");
     }
 }
 

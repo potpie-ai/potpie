@@ -100,7 +100,11 @@ pub async fn run(session: &Session, action: LedgerCmd) -> Result<Value, ClientEr
     let config = ConfigStore::new(&session.home);
     let saved = |key: &str| -> Result<Option<String>, ClientError> {
         debug_assert!(find_setting(key).is_some());
-        Ok(config.resolve(key, None, None)?.value)
+        let mut value = config.resolve(key, None, None)?.value;
+        if let Some(value) = &mut value {
+            crate::admin::shown(key, value);
+        }
+        Ok(value)
     };
     match action {
         LedgerCmd::Status => {
@@ -145,7 +149,10 @@ pub async fn run(session: &Session, action: LedgerCmd) -> Result<Value, ClientEr
             }
             Ok(json!({
                 "binding": known,
-                "url": url,
+                "url": match url {
+                    Some(_) => saved("ledger.url")?,
+                    None => None,
+                },
                 "org": org,
                 "persisted": true,
                 "active": false,

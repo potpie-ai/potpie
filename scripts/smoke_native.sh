@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Installs an archive of the native programs in an empty home and uses it as a
 # new user does. Argument: the archive. It downloads the embedding model.
+# EXPECT_UI_URL and EXPECT_API_URL are the addresses that the build was given.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -10,7 +11,10 @@ export HOME="$work/user" USERPROFILE="$work/user" POTPIE_KEEP_PATH=1
 export POTPIE_INSTALL_DIR="$work/potpie"
 # Nothing of the person or the runner that starts this.
 unset CONTEXT_ENGINE_HOME CONTEXT_ENGINE_EMBEDDER ORT_DYLIB_PATH XDG_CONFIG_HOME
+unset POTPIE_UI_URL POTPIE_API_URL
 mkdir -p "$HOME" "$work/repo"
+
+command -v curl >/dev/null || { echo "this test needs curl" >&2; exit 1; }
 
 if [[ "$archive" == *.zip ]]; then
     export USERPROFILE="$(cygpath -w "$HOME")"
@@ -35,10 +39,31 @@ git remote add origin https://github.com/acme/widget.git
 expect() { grep -qiF -- "$1" || { echo "'$1' is missing from: $2" >&2; return 1; }; }
 record() { potpie record --type decision --summary "$1" --detail "rationale=$1" >/dev/null; }
 
+echo "--- the addresses of Potpie"
+said="$(POTPIE_AUTH_TIMEOUT_SECONDS=1 potpie login 2>&1 </dev/null || true)"
+if [ -n "${EXPECT_UI_URL:-}" ]; then
+    expect "Sign in at ${EXPECT_UI_URL%/}/sign-in?" "$said" <<<"$said"
+else
+    expect 'does not know the address' "$said" <<<"$said"
+fi
+# A sign-out would send this key to the real server.
+said="$(potpie login --api-key sk-smoke 2>&1 || true)"
+accounts="$HOME/.config/potpie"
+if [ -n "${EXPECT_API_URL:-}" ]; then
+    expect "\"api_base_url\": \"${EXPECT_API_URL%/}\"" "$said" <"$accounts/credentials.json"
+else
+    expect 'does not know which server' "$said" <<<"$said"
+fi
+rm -rf "$accounts"
+
 echo "--- the built-in embedder"
 potpie telemetry disable >/dev/null
 potpie setup --embeddings local --agent claude
-test -f "$HOME/.claude/skills/potpie-cli/SKILL.md" || ls -R "$HOME/.claude"
+test -f "$HOME/.claude/skills/potpie-cli/SKILL.md" || {
+    echo "setup installed no skill" >&2
+    ls -R "$HOME/.claude" >&2 || true
+    exit 1
+}
 record 'Keep invoices in Postgres because they need transactions'
 record 'Retry a failed job three times with a growing delay'
 record 'Ship the mobile app every second Thursday'
@@ -58,9 +83,14 @@ expect 'Retry a failed job' "$found" <<<"$found"
 
 echo "--- the explorer"
 url="$(potpie --json ui --no-open | sed -n 's/.*"\(http[^"]*\)".*/\1/p' | head -1)"
-if command -v curl >/dev/null; then
-    page="$(curl -fsSL -c "$work/cookies" -b "$work/cookies" "$url")"
-    expect '/assets/' "$page" <<<"$page"
+page="$(curl -fsSL -c "$work/cookies" -b "$work/cookies" "$url")"
+expect '/assets/' "$page" <<<"$page"
+api="${url%%/ui\?*}/ui/api"
+found="$(curl -fsS -b "$work/cookies" "$api/search?q=invoices")"
+expect 'Keep invoices' "$found" <<<"$found"
+if curl -fsS "$api/pots" >/dev/null 2>&1; then
+    echo "the explorer answers someone who did not sign in" >&2
+    exit 1
 fi
 
 echo "--- installing again keeps the data"

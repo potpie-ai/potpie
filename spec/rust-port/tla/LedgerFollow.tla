@@ -7,7 +7,8 @@
 (* The ledger, the journal and the pot share no transaction. The follower  *)
 (* can stop at every step, and then loses the page and the plan that it    *)
 (* only holds in memory. The ledger drops its oldest deliveries, and can   *)
-(* start again under a new identity. A plan can end without a write.       *)
+(* start again under a new identity. A plan can end without a write, and   *)
+(* a reset or a restore of the pot can take back what a plan wrote.        *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -19,7 +20,8 @@ CONSTANTS
   OnePage,     \* whether a page and its cursor are saved in one transaction
   SayGap,      \* whether an expired cursor stops the follower
   OwnKey,      \* whether a merge always asks for its plan with its own key
-  LandFirst    \* whether a receipt waits for the verified commit
+  LandFirst,   \* whether a receipt waits for the verified commit
+  AskAfterUndo \* whether a merge asks for another plan if its plan was undone
 
 VARIABLES
   head, floor, stream,         \* the ledger: deliveries floor+1..head are there
@@ -28,12 +30,13 @@ VARIABLES
   page, held,                  \* memory: a page, and merge -> unsaved plan
   plan, plans,                 \* the pot: plan -> its merge and state
   landed,                      \* ghost: merge -> how often it was written
+  undone,                      \* ghost: merge -> how often that was taken back
   accepted,                    \* ghost: deliveries that an operator gave up
   crashes
 
 ledger == <<head, floor, stream>>
 journal == <<cursor, known, inbox, routed, work, saved>>
-pot == <<plan, plans, landed>>
+pot == <<plan, plans, landed, undone>>
 vars == <<ledger, journal, page, held, pot, accepted, crashes>>
 
 \* Two deliveries report the first merge, and the second reports none.
@@ -54,6 +57,7 @@ Init ==
   /\ plan = [p \in 1..MaxPlans |-> NoPlan]
   /\ plans = 0
   /\ landed = [m \in Merges |-> 0]
+  /\ undone = [m \in Merges |-> 0]
   /\ accepted = {}
   /\ crashes = 0
 
@@ -147,14 +151,15 @@ Route ==
 
 \* --- the pot ---
 
-Ended(p) == p # 0 /\ plan[p].state = "ended"
+Ended(p) == p # 0 /\ plan[p].state \in {"ended", "undone"}
+AsksAgain(p) == Ended(p) /\ (AskAfterUndo \/ plan[p].state = "ended")
 Live(m) == {p \in 1..plans : plan[p].merge = m /\ ~Ended(p)}
 
 Propose(m) ==
   /\ page = NoPage
   /\ work[m] = "pending"
   /\ held[m] = 0
-  /\ (saved[m] = 0) = ~Ended(saved[m])
+  /\ saved[m] = 0 \/ AsksAgain(saved[m])
   /\ IF OwnKey /\ Live(m) # {}
      THEN /\ held' = [held EXCEPT ![m] = CHOOSE p \in Live(m) : TRUE]
           /\ UNCHANGED <<plan, plans>>
@@ -162,7 +167,7 @@ Propose(m) ==
           /\ plans' = plans + 1
           /\ plan' = [plan EXCEPT ![plans + 1] = [merge |-> m, state |-> "open"]]
           /\ held' = [held EXCEPT ![m] = plans + 1]
-  /\ UNCHANGED <<ledger, journal, page, landed, accepted, crashes>>
+  /\ UNCHANGED <<ledger, journal, page, landed, undone, accepted, crashes>>
 
 SavePlan(m) ==
   /\ page = NoPage
@@ -182,13 +187,21 @@ Commit(m) ==
   /\ IsOpen(m)
   /\ plan' = [plan EXCEPT ![saved[m]].state = "landed"]
   /\ landed' = [landed EXCEPT ![m] = @ + 1]
-  /\ UNCHANGED <<ledger, journal, page, held, plans, accepted, crashes>>
+  /\ UNCHANGED <<ledger, journal, page, held, plans, undone, accepted, crashes>>
 
 \* The pot moved on, or the deadline passed. One plan is left for each merge.
 EndPlan(m) ==
   /\ IsOpen(m)
   /\ plans + Cardinality(Merges) <= MaxPlans
   /\ plan' = [plan EXCEPT ![saved[m]].state = "ended"]
+  /\ UNCHANGED <<ledger, journal, page, held, plans, landed, undone, accepted, crashes>>
+
+\* A reset or a restore, also after the receipt is saved (PLN-6).
+Undo(p) ==
+  /\ plan[p].state = "landed"
+  /\ plans + Cardinality(Merges) <= MaxPlans
+  /\ plan' = [plan EXCEPT ![p].state = "undone"]
+  /\ undone' = [undone EXCEPT ![plan[p].merge] = @ + 1]
   /\ UNCHANGED <<ledger, journal, page, held, plans, landed, accepted, crashes>>
 
 \* Whoever asks for a landed plan again gets the same answer.
@@ -215,6 +228,7 @@ Next ==
   \/ Deliver \/ Expire \/ NewStream
   \/ Fetch \/ FetchRest \/ Save \/ Route
   \/ \E m \in Merges : Publish(m) \/ EndPlan(m)
+  \/ \E p \in 1..plans : Undo(p)
   \/ Crash
 
 \* Each pass publishes what is saved before it asks for the next page.
@@ -239,7 +253,8 @@ NothingLost == \A d \in 1..cursor : d \in inbox \cup routed \cup accepted
 \* What is routed is work, or it was no merge.
 SkipIsNoMerge == \A d \in routed : MergeOf[d] # 0 => work[MergeOf[d]] # "none"
 
-LandsOnce == \A m \in Merges : landed[m] <= 1
+\* A merge is written again only if its write was taken back.
+LandsOnce == \A m \in Merges : landed[m] <= 1 + undone[m]
 
 ReceiptIsTrue == \A m \in Merges : work[m] = "done" => landed[m] >= 1
 

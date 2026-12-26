@@ -266,7 +266,8 @@ pub struct UiState {
 impl UiState {
     /// The page shows everything to the owner of the machine.
     fn pot(&self, pot_id: &PotId) -> ScopedPot {
-        self.endpoint.engine().pot(pot_id.clone(), "ui")
+        let pots = self.endpoint.pots();
+        pots.open(self.endpoint.engine(), pot_id.clone(), "ui")
     }
 }
 
@@ -336,12 +337,31 @@ async fn require_api_auth_and_origin(
 #[derive(Deserialize)]
 struct ShellQuery {
     k: Option<String>,
+    host: Option<String>,
+    pot: Option<String>,
+}
+
+impl ShellQuery {
+    /// The page without the code, which works only once. It still shows the pot
+    /// that the address names.
+    fn page(&self) -> String {
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        for (name, value) in [("host", &self.host), ("pot", &self.pot)] {
+            if let Some(value) = value {
+                query.append_pair(name, value);
+            }
+        }
+        match query.finish().as_str() {
+            "" => "/ui".to_owned(),
+            query => format!("/ui?{query}"),
+        }
+    }
 }
 
 async fn ui_shell(State(state): State<UiState>, Query(q): Query<ShellQuery>) -> Response {
     if let Some(code) = q.k.as_deref() {
         if let Some(session) = state.auth.redeem_code(code) {
-            let mut resp = Redirect::to("/ui").into_response();
+            let mut resp = Redirect::to(&q.page()).into_response();
             if let Ok(val) = HeaderValue::from_str(&state.auth.session_cookie_header(&session)) {
                 resp.headers_mut().insert(header::SET_COOKIE, val);
             }

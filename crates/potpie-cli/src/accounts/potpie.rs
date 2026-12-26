@@ -8,6 +8,7 @@ use reqwest::Url;
 use serde_json::{json, Value};
 
 use super::callback::{listen, wait, Reply, Visit};
+use super::store::Accounts;
 use super::{as_map, denied, field, is_safe, now, say, setting, text, Context, SIGN_IN_LIMIT};
 use crate::client::ClientError;
 
@@ -15,8 +16,8 @@ const API_KEY: &str = "potpie_api_key";
 const ID_TOKEN: &str = "potpie_firebase_id_token";
 const REFRESH_TOKEN: &str = "potpie_firebase_refresh_token";
 const FIREBASE_KEY: &str = "potpie_firebase_api_key";
-const API_URL: &str = "http://localhost:8001";
-const UI_URL: &str = "http://localhost:3000";
+/// Where a key was issued. Only that server can revoke it.
+const API_BASE_URL: &str = "api_base_url";
 
 #[derive(Debug, Args)]
 pub struct LoginArgs {
@@ -35,30 +36,38 @@ pub async fn login(context: &Context, arguments: LoginArgs) -> Result<Value, Cli
     }
 }
 
+/// The API of the environment, or the one that this build was made for. There is
+/// no other default, because a key must not go to a server that nobody chose.
+fn default_api() -> Option<String> {
+    setting("POTPIE_API_URL", option_env!("POTPIE_API_URL"))
+}
+
 fn store_key(context: &Context, key: &str, url: Option<&str>) -> Result<Value, ClientError> {
     let failed = |reason: &str| denied("potpie_login_failed", reason);
     let key = key.trim();
     if !key.starts_with("sk-") {
         return Err(failed("Potpie API key must start with sk-."));
     }
-    let url = url.map(|url| url.trim().trim_end_matches('/'));
-    if url.is_some_and(|url| !url.is_empty() && !is_safe(url)) {
+    let typed = url.map(str::trim).filter(|url| !url.is_empty());
+    let Some(url) = typed.map(str::to_owned).or_else(default_api) else {
+        return Err(
+            failed("this build does not know which server the key is for")
+                .next("add '--url' with the address of the Potpie API"),
+        );
+    };
+    let url = url.trim_end_matches('/');
+    if !is_safe(url) {
         return Err(failed(
             "the key can go only to an https:// address or to this machine",
         ));
     }
     context.store.change(|accounts| {
+        forget(accounts);
         accounts.set_secret(API_KEY, key);
         accounts.set_provider("potpie", entry("api_key"));
-        match url {
-            Some("") => drop(accounts.metadata.remove("api_base_url")),
-            Some(url) => drop(
-                accounts
-                    .metadata
-                    .insert("api_base_url".to_owned(), url.into()),
-            ),
-            None => {}
-        }
+        accounts
+            .metadata
+            .insert(API_BASE_URL.to_owned(), url.into());
         Ok(())
     })?;
     Ok(json!({
@@ -69,20 +78,32 @@ fn store_key(context: &Context, key: &str, url: Option<&str>) -> Result<Value, C
     }))
 }
 
+/// Removes what every kind of sign-in left, so that none outlives the next one.
+fn forget(accounts: &mut Accounts) {
+    for name in [API_KEY, ID_TOKEN, REFRESH_TOKEN, FIREBASE_KEY] {
+        accounts.forget_secret(name);
+    }
+    accounts.metadata.remove(API_BASE_URL);
+    accounts.forget_provider("potpie");
+}
+
 fn entry(auth_type: &str) -> potpie_protocol::JsonMap {
     as_map(json!({ "auth_type": auth_type, "token_storage": "file", "created_at": now() }))
 }
 
 /// What the page of Potpie sends back after a sign-in.
-struct Grant {
-    token: String,
-    key: String,
+pub(super) struct Grant {
+    pub(super) token: String,
+    pub(super) key: String,
 }
 
 async fn browser_login(context: &Context) -> Result<Value, ClientError> {
     let failed = |reason: String| denied("potpie_login_failed", reason);
     let site = setting("POTPIE_UI_URL", option_env!("POTPIE_UI_URL"));
-    let site = site.unwrap_or_else(|| UI_URL.to_owned());
+    let site = site.ok_or_else(|| {
+        failed("this build does not know the address of the Potpie site".into())
+            .next("set POTPIE_UI_URL to that address, or use 'potpie login --api-key'")
+    })?;
     let mut page = Url::parse(site.trim_end_matches('/'))
         .ok()
         .filter(|_| is_safe(&site))
@@ -164,7 +185,7 @@ fn receive(visit: &Visit, path: &str, state: &str) -> (Reply, Option<Grant>) {
     }
 }
 
-async fn exchange(context: &Context, grant: &Grant) -> Result<(), String> {
+pub(super) async fn exchange(context: &Context, grant: &Grant) -> Result<(), String> {
     let identity = &context.services.google_identity;
     let request = context
         .http
@@ -179,6 +200,7 @@ async fn exchange(context: &Context, grant: &Grant) -> Result<(), String> {
         return Err(format!("the token exchange failed: {said}"));
     };
     let saved = context.store.change(|accounts| {
+        forget(accounts);
         accounts.set_secret(REFRESH_TOKEN, &refresh);
         accounts.set_secret(FIREBASE_KEY, &grant.key);
         accounts.set_secret(ID_TOKEN, &id);
@@ -194,22 +216,18 @@ pub async fn logout(context: &Context) -> Result<Value, ClientError> {
     let accounts = context.store.load()?;
     let is_key = field(&accounts.provider("potpie"), "auth_type").as_deref() == Some("api_key");
     if let Some(key) = accounts.secret(API_KEY).filter(|_| is_key) {
-        let stored = field(&accounts.metadata, "api_base_url");
-        let api = setting("POTPIE_API_URL", None).or(stored);
-        let api = api.or_else(|| setting("", option_env!("POTPIE_API_URL")));
-        let api = api.unwrap_or_else(|| API_URL.to_owned());
+        // Older releases did not always store the address.
+        let api = field(&accounts.metadata, API_BASE_URL).or_else(default_api);
+        let api = api.ok_or_else(|| {
+            denied("potpie_logout_failed", "the server of the key is not known")
+                .next("set POTPIE_API_URL to the address of the Potpie API")
+        })?;
         revoke(context, &api, &key)
             .await
             .map_err(|reason| denied("potpie_logout_failed", reason))?;
     }
     context.store.change(|accounts| {
-        if is_key {
-            accounts.forget_secret(API_KEY);
-        }
-        for name in [ID_TOKEN, REFRESH_TOKEN, FIREBASE_KEY] {
-            accounts.forget_secret(name);
-        }
-        accounts.forget_provider("potpie");
+        forget(accounts);
         Ok(())
     })?;
     Ok(json!({ "ok": true }))

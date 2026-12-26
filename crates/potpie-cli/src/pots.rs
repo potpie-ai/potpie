@@ -1,6 +1,7 @@
 //! `potpie pot`, `source`, `use` and `whoami`, for the pots of any host.
 
 use clap::Subcommand;
+use potpie_core::repository::is_local_path;
 use potpie_protocol::requests::{
     GrantListRequest, GrantRevokeRequest, GrantSetRequest, PotCreateRequest, PotListRequest,
     PotStatusRequest, PotUseRequest, RepoDefaultClearRequest, RepoDefaultSetRequest,
@@ -477,8 +478,9 @@ pub async fn use_pot(
     }))
 }
 
-/// Clears a pot first and retires it then. A retired pot that kept its claims
-/// would be out of reach of every command.
+/// Retires a pot first and clears it then, so no write can come in between
+/// (SEL-7). If it stops halfway, the same command or the next start of the
+/// daemon goes on.
 async fn archive(session: Session, pot_ref: &str, given: bool) -> Result<Value, ClientError> {
     let (session, _) = at(session, pot_ref)?;
     local_only(&session, "pot archive")?;
@@ -490,10 +492,15 @@ async fn archive(session: Session, pot_ref: &str, given: bool) -> Result<Value, 
         "--confirm",
         "archiving a pot removes all its claims and documents",
     )?;
-    let done = reset(&session, Selector::Explicit(target.pot_id.clone())).await?;
+    let selector = Selector::Explicit(target.pot_id.clone());
     if !target.archived {
+        // A daemon that does not answer leaves the pot as it was.
+        let request = Payload::DataPlaneStatus(Default::default());
+        session.run_in(selector.clone(), request, false).await?;
         pots.archive(&target.pot_id)?;
     }
+    let done = reset(&session, selector).await?;
+    pots.cleared(&target.pot_id)?;
     Ok(json!({
         "id": target.pot_id,
         "name": target.name,
@@ -533,7 +540,9 @@ pub async fn repository(session: &Session, typed: &str) -> Result<String, Client
             Some(remote) => remote,
             None => working_folder()?.display().to_string(),
         },
-        _ if typed.starts_with(['.', '~']) => {
+        // A path of another system, such as `C:\work` on Linux, stays as it is.
+        _ if is_local_path(typed) && !std::path::Path::new(typed).is_absolute() => typed.to_owned(),
+        _ if typed.starts_with(['.', '~']) || is_local_path(typed) => {
             let path = match (typed.strip_prefix('~'), std::env::home_dir()) {
                 (Some(rest), Some(home)) => home.join(rest.trim_start_matches('/')),
                 _ => typed.into(),
@@ -550,7 +559,7 @@ pub async fn repository(session: &Session, typed: &str) -> Result<String, Client
         })?,
         _ => typed.to_owned(),
     };
-    if session.origin == Origin::Managed && std::path::Path::new(&location).is_absolute() {
+    if session.origin == Origin::Managed && is_local_path(&location) {
         return Err(ClientError::validation(
             "validation_error",
             "This is a local path; a managed host registers repositories by their git remote.",
@@ -561,6 +570,15 @@ pub async fn repository(session: &Session, typed: &str) -> Result<String, Client
         ));
     }
     Ok(location)
+}
+
+/// A typed repository without the credentials that its address can hold.
+pub fn shown_repository(typed: &str) -> String {
+    let typed = typed.trim();
+    if typed.starts_with(['.', '~']) || !typed.contains(['@', ':']) {
+        return typed.to_owned();
+    }
+    public_remote(typed).unwrap_or_else(|| "<redacted>".to_owned())
 }
 
 async fn set_default(session: &Session, pot: &str, repo: String) -> Result<String, ClientError> {

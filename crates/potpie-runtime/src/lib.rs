@@ -10,7 +10,8 @@
 //! - `upgrade`: a home of a Python release, made into a native one.
 //! - `ledger`: the follower that records the merges of a ledger stream.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(windows), forbid(unsafe_code))]
+#![cfg_attr(windows, deny(unsafe_code))]
 
 pub mod config;
 pub mod directory;

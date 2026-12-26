@@ -1,4 +1,4 @@
-//! Which pot a request selects (SEL-1 to SEL-6 in
+//! Which pot a request selects (SEL-1 to SEL-8 in
 //! `spec/rust-port/protocol.md`), matching `potpie/runtime/selection.py`.
 
 use std::path::{Component, Path, PathBuf};
@@ -66,14 +66,38 @@ fn repository<'a>(
     if identity.is_none() && value.contains("://") {
         return Err(catalog_unavailable());
     }
+    let is_source = is_source(value, identity.as_ref());
+    route(state, value, identity.as_ref(), active, is_source)
+}
+
+/// Whether a stored source is the repository that `value` names.
+fn is_source<'a>(
+    value: &str,
+    identity: Option<&'a RepositoryIdentity>,
+) -> impl Fn(&str) -> bool + 'a {
     // Bare text matches a source only in its canonical form. Lowering a local
     // path could merge two directories.
-    let sought = identity
-        .as_ref()
-        .filter(|one| value.contains("://") || one.key() == value);
-    route(state, value, identity.as_ref(), active, |reference| {
-        sought.is_some_and(|sought| sought.matches(reference))
-    })
+    let sought = identity.filter(|one| value.contains("://") || one.key() == value);
+    move |reference| sought.is_some_and(|sought| sought.matches(reference))
+}
+
+/// Refuses a repository that no live pot has (SEL-8).
+pub(crate) fn require_registered(state: &PotsFile, value: &str) -> Result<(), BoundaryError> {
+    let identity = RepositoryIdentity::parse(value);
+    let is_source = is_source(value, identity.as_ref());
+    if live_default(state, value, identity.as_ref()).is_some()
+        || !pots_with(state, is_source).is_empty()
+    {
+        return Ok(());
+    }
+    Err(BoundaryError::selection(
+        "repository_not_registered",
+        "No live pot has this repository as a source.",
+    )
+    .next_action(
+        "check its spelling, register it with 'potpie source add repo <repository>', or name \
+         the pot",
+    ))
 }
 
 /// The pot of the repository in `folder` on this machine (SEL-3). Its sources

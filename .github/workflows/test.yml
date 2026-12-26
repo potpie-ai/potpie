@@ -264,6 +264,10 @@ jobs:
         run: |
           cargo build -p potpie-daemon --locked
           cargo test --workspace --locked
+      - name: Test the installers
+        run: |
+          sh scripts/test_install.sh
+          pwsh -NoProfile -File scripts/test_install.ps1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.10.7"

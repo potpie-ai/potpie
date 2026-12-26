@@ -357,6 +357,42 @@ async fn a_key_stays_until_the_server_has_revoked_it() {
     assert_eq!(key(), None);
 }
 
+/// ACC-5: a key is revoked where it was issued, and no old secret stays.
+#[tokio::test]
+async fn a_new_sign_in_replaces_all_of_the_last_one() {
+    let answer = |_: &Seen| (200, json!({ "idToken": "id", "refreshToken": "fresh" }));
+    let (first, context, _folder) = Fake::start(answer).await;
+    let (second, _, _other) = Fake::start(answer).await;
+    let sign_in = |key: &str, url: Option<&str>| {
+        let (api_key, url) = (Some(key.to_owned()), url.map(str::to_owned));
+        potpie::login(&context, LoginArgs { api_key, url })
+    };
+    let secret = |name: &str| context.store.load().unwrap().secret(name);
+    sign_in("sk-1", Some(&first.url)).await.unwrap();
+    // Nothing says where this key is from. The last address is a guess.
+    let refused = sign_in("sk-2", None).await.unwrap_err();
+    assert_eq!(refused.code, "potpie_login_failed");
+    assert_eq!(secret("potpie_api_key").as_deref(), Some("sk-1"));
+    sign_in("sk-2", Some(&second.url)).await.unwrap();
+    potpie::logout(&context).await.unwrap();
+    assert!(first.seen.lock().unwrap().is_empty());
+    assert_eq!(second.seen.lock().unwrap().len(), 1);
+
+    sign_in("sk-3", Some(&second.url)).await.unwrap();
+    let grant = potpie::Grant {
+        token: "a.b.c".to_owned(),
+        key: "k".to_owned(),
+    };
+    potpie::exchange(&context, &grant).await.unwrap();
+    assert_eq!(secret("potpie_api_key"), None);
+    assert_eq!(
+        secret("potpie_firebase_refresh_token").as_deref(),
+        Some("fresh")
+    );
+    potpie::logout(&context).await.unwrap();
+    assert!(context.store.load().unwrap() == Accounts::default());
+}
+
 #[tokio::test]
 async fn a_callback_ends_with_the_first_visit_that_is_accepted() {
     use super::callback::{listen, wait, Reply};

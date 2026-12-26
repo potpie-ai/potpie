@@ -5,7 +5,8 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
@@ -36,14 +37,24 @@ pub enum LocalStateError {
     },
     #[error("corrupt or unreadable local JSON at {path}: {message}")]
     CorruptJson { path: PathBuf, message: String },
+    /// Someone else can have written or read it.
+    #[error("{path} is not safe to use: {message}")]
+    Unsafe { path: PathBuf, message: String },
     #[error("invalid setting {key:?}: {message}")]
     InvalidSetting { key: String, message: String },
     #[error("pot not found: {0}")]
     PotNotFound(String),
     #[error("pot is archived and cannot accept writes or selection: {0}")]
     PotArchived(String),
+    #[error(
+        "'{0}' is another pot's id; a name that shadows an id makes every reference to that \
+         pot ambiguous."
+    )]
+    PotNameIsId(String),
     #[error("no active pot selected; run `potpie pot use <name>` or `potpie setup`")]
     NoActivePot,
+    #[error("{0}")]
+    Home(crate::upgrade::UpgradeError),
     #[error("invalid daemon discovery or credential: {0}")]
     Discovery(String),
 }
@@ -66,9 +77,55 @@ pub fn open_lock(path: &Path) -> io::Result<fs::File> {
     options.read(true).append(true).create(true).open(path)
 }
 
-/// Atomically write bytes to `path` via sibling temp file + `sync_all` + rename,
-/// setting `0600` permissions on Unix when `private` is true.
+/// Holds the lock of a file of the home, `<file>.lock`, until it is dropped.
+fn hold_lock(path: &Path) -> Result<fs::File, LocalStateError> {
+    let lock_path = path.with_extension("json.lock");
+    let folder = path.parent().unwrap_or(path);
+    let opened = fs::create_dir_all(folder).and_then(|()| open_lock(&lock_path));
+    let held = opened.and_then(|file| file.lock().map(|()| file));
+    held.map_err(|source| LocalStateError::Io {
+        path: lock_path,
+        source,
+    })
+}
+
+/// Atomically write bytes to `path` via sibling temp file + `sync_all` + rename.
+/// With `private`, only this user can open the file and its folder. The folder
+/// is one that Potpie owns; see [`replace_private`] for a file that can be a link.
 pub fn atomic_write_file(path: &Path, bytes: &[u8], private: bool) -> Result<(), LocalStateError> {
+    replace(path, bytes, private, private)
+}
+
+/// Replaces a private file, and keeps a link a link. The folder that a link
+/// leads to can hold other things, so its permissions stay as they are.
+pub fn replace_private(path: &Path, bytes: &[u8]) -> Result<(), LocalStateError> {
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let folder = |path: &Path| {
+        path.parent()
+            .and_then(|folder| fs::canonicalize(folder).ok())
+    };
+    let is_ours = target == path || folder(path) == folder(&target);
+    #[cfg(unix)]
+    if let Some(folder) = target.parent().filter(|_| !is_ours) {
+        use std::os::unix::fs::MetadataExt;
+        let mode = fs::metadata(folder).map_or(0, |found| found.mode());
+        // Without the sticky bit, anyone could put another file in its place.
+        if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+            return Err(LocalStateError::Unsafe {
+                path: target.clone(),
+                message: format!("every user can change its folder {}", folder.display()),
+            });
+        }
+    }
+    replace(&target, bytes, true, is_ours)
+}
+
+fn replace(
+    path: &Path,
+    bytes: &[u8],
+    private: bool,
+    close_folder: bool,
+) -> Result<(), LocalStateError> {
     let parent = path.parent().ok_or_else(|| LocalStateError::Io {
         path: path.to_path_buf(),
         source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "path lacks parent"),
@@ -79,10 +136,12 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8], private: bool) -> Result<(),
     })?;
 
     #[cfg(unix)]
-    if private {
+    if close_folder {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
+    #[cfg(not(unix))]
+    let _ = close_folder;
 
     let tmp_name = format!(
         ".{}.{}.tmp",
@@ -97,6 +156,10 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8], private: bool) -> Result<(),
         if private {
             use std::os::unix::fs::PermissionsExt;
             f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        #[cfg(windows)]
+        if private {
+            close_to_others(&tmp_path)?;
         }
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -117,6 +180,54 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8], private: bool) -> Result<(),
         });
     }
     Ok(())
+}
+
+/// Lets only the owner, the system and administrators open a file. Without this
+/// a file gets the rights of its folder, and a home outside of the user's own
+/// folder can be open to everyone on the machine.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn close_to_others(path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        SetFileSecurityW, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    let rights = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)";
+    let rights: Vec<u16> = rights.encode_utf16().chain([0]).collect();
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut descriptor = std::ptr::null_mut();
+    // SAFETY: both texts end with a zero and outlive the calls. The first call
+    // allocates `descriptor`, which is freed once and not used after that.
+    let done = unsafe {
+        let parsed = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            rights.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        );
+        if parsed == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let what = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+        let set = SetFileSecurityW(name.as_ptr(), what, descriptor);
+        let error = io::Error::last_os_error();
+        LocalFree(descriptor);
+        if set == 0 {
+            Err(error)
+        } else {
+            Ok(())
+        }
+    };
+    // A file system such as exFAT has no such rights.
+    let none = [ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED].map(|code| Some(code as i32));
+    match done {
+        Err(error) if none.contains(&error.raw_os_error()) => Ok(()),
+        done => done,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -352,7 +463,7 @@ impl ConfigStore {
         }
     }
 
-    pub fn save(&self, cfg: &LocalConfigFile) -> Result<(), LocalStateError> {
+    fn save(&self, cfg: &LocalConfigFile) -> Result<(), LocalStateError> {
         let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| LocalStateError::CorruptJson {
             path: self.path(),
             message: e.to_string(),
@@ -382,9 +493,23 @@ impl ConfigStore {
                 settings.insert(key.to_owned(), value.into());
             });
         }
+        self.update(|global| global.insert(key.to_owned(), value.to_owned()))?;
+        Ok(())
+    }
+
+    /// Reads the global settings, changes them and replaces the file, under the
+    /// lock that an upgrade takes too.
+    fn update<T>(
+        &self,
+        change: impl FnOnce(&mut BTreeMap<String, String>) -> T,
+    ) -> Result<T, LocalStateError> {
+        let _lock = hold_lock(&self.path())?;
+        // The upgrade finds the old graph through the settings (UPG-12).
+        crate::upgrade::refuse_old(&self.home)?;
         let mut cfg = self.load()?;
-        cfg.global.insert(key.to_string(), value.to_string());
-        self.save(&cfg)
+        let changed = change(&mut cfg.global);
+        self.save(&cfg)?;
+        Ok(changed)
     }
 
     /// The settings that one pot has of its own. They are in its row of
@@ -439,12 +564,7 @@ impl ConfigStore {
         if let Some(pot_id) = pot_id {
             return self.change_pot_settings(pot_id, |settings| settings.remove(key).is_some());
         }
-        let mut cfg = self.load()?;
-        let removed = cfg.global.remove(key).is_some();
-        if removed {
-            self.save(&cfg)?;
-        }
-        Ok(removed)
+        self.update(|global| global.remove(key).is_some())
     }
 
     /// 5-layer resolution: `request > pot > env > global > default`.
@@ -565,6 +685,9 @@ pub struct PotSummary {
     pub active: bool,
 }
 
+/// A field of an archived pot until its data is gone.
+const CLEARING: &str = "clearing";
+
 #[derive(Debug, Clone)]
 pub struct LocalPotCatalog {
     home: PathBuf,
@@ -589,10 +712,20 @@ impl LocalPotCatalog {
         if raw.trim_ascii().is_empty() {
             return Ok(PotsFile::default());
         }
-        serde_json::from_slice(&raw).map_err(|e| LocalStateError::CorruptJson {
-            path,
-            message: e.to_string(),
-        })
+        let corrupt = |message| LocalStateError::CorruptJson {
+            path: path.clone(),
+            message,
+        };
+        let state: PotsFile =
+            serde_json::from_slice(&raw).map_err(|error| corrupt(error.to_string()))?;
+        // The rest of the program takes either for the other.
+        match state.pots.iter().find(|(id, pot)| **id != pot.pot_id) {
+            Some((id, pot)) => Err(corrupt(format!(
+                "the pot {id:?} has the ID {:?} in its own record",
+                pot.pot_id
+            ))),
+            None => Ok(state),
+        }
     }
 
     /// Reads the catalog, changes it and replaces it under the lock that the
@@ -603,14 +736,7 @@ impl LocalPotCatalog {
     ) -> Result<T, LocalStateError> {
         // A linked catalog stays a link, and its lock is next to the target.
         let path = fs::canonicalize(self.path()).unwrap_or_else(|_| self.path());
-        let lock_path = path.with_extension("json.lock");
-        let _lock = fs::create_dir_all(&self.home)
-            .and_then(|()| open_lock(&lock_path))
-            .and_then(|file| file.lock().map(|()| file))
-            .map_err(|source| LocalStateError::Io {
-                path: lock_path,
-                source,
-            })?;
+        let _lock = hold_lock(&path)?;
         let mut state = self.load()?;
         let changed = change(&mut state)?;
         let bytes =
@@ -618,7 +744,7 @@ impl LocalPotCatalog {
                 path: path.clone(),
                 message: e.to_string(),
             })?;
-        atomic_write_file(&path, &bytes, true)?;
+        replace_private(&self.path(), &bytes)?;
         Ok(changed)
     }
 
@@ -670,6 +796,9 @@ impl LocalPotCatalog {
                 .find(|r| r.name == trimmed && !r.archived)
                 .map(|r| r.pot_id.clone());
             let created = existing.is_none();
+            if created {
+                refuse_id(state, trimmed)?;
+            }
             let pot_id = existing.unwrap_or_else(|| {
                 let hex = Uuid::new_v4().simple().to_string();
                 format!("pot_{}", &hex[..12])
@@ -702,15 +831,37 @@ impl LocalPotCatalog {
         })
     }
 
+    /// Retires a pot before its data is removed, so that nothing new gets in.
+    /// [`Self::cleared`] ends the archiving (SEL-7).
     pub fn archive(&self, pot_ref: &str) -> Result<PotSummary, LocalStateError> {
         self.update(|state| {
             let id = find_pot_in_state(state, pot_ref)?.pot_id.clone();
-            state.pots[&id].archived = true;
+            let pot = &mut state.pots[&id];
+            pot.archived = true;
+            pot.other.insert(CLEARING.to_owned(), true.into());
             if state.active.as_ref() == Some(&id) {
                 state.active = None;
             }
             Ok(summary(state, &id))
         })
+    }
+
+    /// Notes that an archived pot has no data left.
+    pub fn cleared(&self, pot_id: &str) -> Result<(), LocalStateError> {
+        self.update(|state| {
+            if let Some(pot) = state.pots.get_mut(pot_id) {
+                pot.other.remove(CLEARING);
+            }
+            Ok(())
+        })
+    }
+
+    /// The archived pots that can still have data, because their archiving
+    /// stopped halfway.
+    pub fn uncleared(&self) -> Result<Vec<String>, LocalStateError> {
+        let pots = self.load()?.pots.into_iter();
+        let left = pots.filter(|(_, pot)| pot.archived && pot.other.contains_key(CLEARING));
+        Ok(left.map(|(id, _)| id).collect())
     }
 
     /// Resolve an explicit pot reference (pot_id or name), or fall back to active pot.
@@ -748,25 +899,27 @@ pub(crate) fn summary(state: &PotsFile, pot_id: &str) -> PotSummary {
     }
 }
 
-/// A live pot wins over an archived one, and in each group an ID over a name.
+/// A reference finds an ID first, so a pot with the ID of another as its name
+/// could not be reached by name.
+pub(crate) fn refuse_id(state: &PotsFile, name: &str) -> Result<(), LocalStateError> {
+    match state.pots.contains_key(name) {
+        true => Err(LocalStateError::PotNameIsId(name.to_owned())),
+        false => Ok(()),
+    }
+}
+
+/// An ID wins over a name, and a live pot with a name over an archived one.
 pub(crate) fn find_pot_in_state<'a>(
     state: &'a PotsFile,
     pot_ref: &str,
 ) -> Result<&'a PotRecord, LocalStateError> {
-    let by_id = state.pots.get(pot_ref);
     let named = |archived: bool| {
-        let id = by_id.filter(|pot| pot.archived == archived);
-        id.or_else(|| {
-            state
-                .pots
-                .values()
-                .find(|pot| pot.name == pot_ref && pot.archived == archived)
-        })
+        let mut pots = state.pots.values();
+        pots.find(|pot| pot.name == pot_ref && pot.archived == archived)
     };
-    if let Some(found) = named(false).or_else(|| named(true)) {
-        return Ok(found);
-    }
-    Err(LocalStateError::PotNotFound(pot_ref.to_string()))
+    let found = state.pots.get(pot_ref);
+    let found = found.or_else(|| named(false)).or_else(|| named(true));
+    found.ok_or_else(|| LocalStateError::PotNotFound(pot_ref.to_owned()))
 }
 
 // ---------------------------------------------------------------------------
@@ -829,7 +982,8 @@ pub fn generate_bearer_token() -> String {
     format!("{}{}", a.simple(), b.simple())
 }
 
-/// Compute a private UDS path respecting the 90-byte conservative `sun_path` limit.
+/// Where the socket of `home` goes. A system limits the length of its path, so a
+/// long home gets a private folder for temporary files instead.
 #[cfg(unix)]
 pub fn select_uds_path(home: &Path) -> PathBuf {
     let candidate = home.join("daemon.sock");
@@ -841,9 +995,17 @@ pub fn select_uds_path(home: &Path) -> PathBuf {
     for &b in &digest[..8] {
         hex.push_str(&format!("{b:02x}"));
     }
-    env::temp_dir()
-        .join(format!("potpie-runtime-{}", owner(home)))
-        .join(format!("{hex}.sock"))
+    let inside = |folder: PathBuf| {
+        folder
+            .join(format!("potpie-runtime-{}", owner(home)))
+            .join(format!("{hex}.sock"))
+    };
+    let chosen = inside(env::temp_dir());
+    match chosen.as_os_str().len() <= CONSERVATIVE_UDS_PATH_LIMIT {
+        true => chosen,
+        // TMPDIR can be long too.
+        false => inside("/tmp".into()),
+    }
 }
 
 /// The user who owns `home`. Others can write to the folder for temporary files.
@@ -899,17 +1061,57 @@ pub fn write_daemon_records(
     Ok(())
 }
 
+fn is_this_machine(address: &str) -> bool {
+    let parsed: Result<IpAddr, _> = address.parse();
+    address == "localhost" || parsed.is_ok_and(|address| address.is_loopback())
+}
+
+/// Reads a file that only this user can have written or read. `None` means
+/// that there is none.
+fn read_private(path: &Path) -> Result<Option<Vec<u8>>, LocalStateError> {
+    let failed = |source| LocalStateError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(failed(error)),
+    };
+    // The file that is open, because the name can lead elsewhere by now.
+    let found = file.metadata().map_err(failed)?;
+    let refuse = |message: String| {
+        let path = path.to_owned();
+        Err(LocalStateError::Unsafe { path, message })
+    };
+    if !found.is_file() {
+        return refuse("it is not a file".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if found.uid() != rustix::process::geteuid().as_raw() {
+            return refuse("it belongs to another user".to_owned());
+        }
+        if found.mode() & 0o077 != 0 {
+            return refuse(format!(
+                "other users can open it; run 'chmod 600 {}'",
+                path.display()
+            ));
+        }
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(failed)?;
+    Ok(Some(bytes))
+}
+
 pub fn read_daemon_connection(home: &Path) -> Result<(DaemonDiscovery, String), LocalStateError> {
     let disc_path = home.join(DISCOVERY_FILENAME);
-    if !disc_path.exists() {
+    let Some(raw) = read_private(&disc_path)? else {
         return Err(LocalStateError::Discovery(
             "daemon discovery.json is missing; daemon is not running".into(),
         ));
-    }
-    let raw = fs::read(&disc_path).map_err(|e| LocalStateError::Io {
-        path: disc_path.clone(),
-        source: e,
-    })?;
+    };
     let discovery: DaemonDiscovery =
         serde_json::from_slice(&raw).map_err(|e| LocalStateError::CorruptJson {
             path: disc_path.clone(),
@@ -921,14 +1123,16 @@ pub fn read_daemon_connection(home: &Path) -> Result<(DaemonDiscovery, String), 
             discovery.schema_version
         )));
     }
-    let cred_path = home.join(CREDENTIAL_FILENAME);
-    let token = fs::read_to_string(&cred_path)
-        .map_err(|e| LocalStateError::Io {
-            path: cred_path,
-            source: e,
-        })?
+    if discovery.transport.kind == "tcp" && !is_this_machine(&discovery.transport.address) {
+        return Err(LocalStateError::Unsafe {
+            path: disc_path,
+            message: "it names another machine, and the credential must not go there".into(),
+        });
+    }
+    let token = read_private(&home.join(CREDENTIAL_FILENAME))?;
+    let token = String::from_utf8_lossy(&token.unwrap_or_default())
         .trim()
-        .to_string();
+        .to_owned();
     if token.len() < 32 {
         return Err(LocalStateError::Discovery(
             "daemon credential is invalid".into(),
@@ -973,6 +1177,96 @@ mod tests {
         assert!(private_folder(&link, dir.path()).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_path_fits_whatever_the_folders_are() {
+        let long = format!("/{}", "long/".repeat(30));
+        let chosen = select_uds_path(Path::new(&long));
+        assert!(chosen.as_os_str().len() <= CONSERVATIVE_UDS_PATH_LIMIT);
+        assert_ne!(chosen, select_uds_path(&Path::new(&long).join("other")));
+    }
+
+    /// The daemon's token goes only where its own files say, and only if nobody
+    /// else can have written them.
+    #[test]
+    fn the_files_of_a_daemon_are_checked_before_use() {
+        let home = tempfile::tempdir().unwrap();
+        let publish = |address: &str| {
+            let transport = DiscoveryTransport {
+                kind: "tcp".into(),
+                address: address.into(),
+                port: Some(9),
+            };
+            let discovery = DaemonDiscovery::new(home.path(), "i".into(), 1, transport);
+            write_daemon_records(home.path(), &discovery, &"k".repeat(64)).unwrap();
+        };
+        let is_unsafe = || {
+            let read = read_daemon_connection(home.path());
+            matches!(read, Err(LocalStateError::Unsafe { .. }))
+        };
+        publish("127.0.0.1");
+        assert!(read_daemon_connection(home.path()).is_ok());
+        for other in ["192.0.2.1", "0.0.0.0", "localhost.example"] {
+            publish(other);
+            assert!(is_unsafe(), "{other}");
+        }
+        publish("::1");
+        #[cfg(unix)]
+        for name in [CREDENTIAL_FILENAME, DISCOVERY_FILENAME] {
+            use std::os::unix::fs::PermissionsExt;
+            let set = |mode| {
+                let mode = fs::Permissions::from_mode(mode);
+                fs::set_permissions(home.path().join(name), mode).unwrap();
+            };
+            set(0o644);
+            assert!(is_unsafe(), "{name}");
+            set(0o600);
+            assert!(!is_unsafe());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_catalog_leaves_its_folder_as_it_was() {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let set = |mode| {
+            fs::set_permissions(other.path(), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let target = other.path().join("pots.json");
+        fs::write(&target, "{}").unwrap();
+        let catalog = LocalPotCatalog::new(home.path());
+        std::os::unix::fs::symlink(&target, catalog.path()).unwrap();
+        set(0o755);
+        catalog.create("one", true).unwrap();
+        assert_eq!((mode(other.path()), mode(&target)), (0o755, 0o600));
+        assert!(catalog.path().is_symlink());
+        // Everyone could replace the file there.
+        set(0o777);
+        assert!(catalog.create("two", true).is_err());
+        assert_eq!(mode(other.path()), 0o777);
+
+        // The home itself is Potpie's.
+        fs::set_permissions(home.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_file(catalog.path()).unwrap();
+        catalog.create("one", true).unwrap();
+        assert_eq!(mode(home.path()), 0o700);
+    }
+
+    #[test]
+    fn a_catalog_with_two_ids_for_a_pot_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let catalog = LocalPotCatalog::new(home.path());
+        let written = r#"{"pots": {"pot_one": {"pot_id": "pot_two", "name": "default"}}}"#;
+        fs::write(catalog.path(), written).unwrap();
+        let corrupt = |error| matches!(error, LocalStateError::CorruptJson { .. });
+        assert!(corrupt(catalog.create("default", true).unwrap_err()));
+        let renamed = catalog.rename("default", "other").unwrap_err();
+        assert_eq!(renamed.code, "local_state_unreadable");
+        assert_eq!(fs::read_to_string(catalog.path()).unwrap(), written);
+    }
+
     #[test]
     fn a_catalog_change_keeps_unknown_fields_and_pot_order() {
         let home = tempfile::tempdir().unwrap();
@@ -1003,6 +1297,32 @@ mod tests {
         assert_eq!(after.pots["pot_z"].other["settings"]["search.code"], "on");
         let order: Vec<_> = after.pots.keys().map(String::as_str).collect();
         assert_eq!(order, ["pot_z", "pot_a", &created.pot_id]);
+    }
+
+    #[test]
+    fn competing_settings_all_land() {
+        let home = tempfile::tempdir().unwrap();
+        let keys = [
+            "embedding_cache",
+            "embedding_model",
+            "profile",
+            "ledger.org",
+        ];
+        std::thread::scope(|scope| {
+            for key in keys {
+                let store = ConfigStore::new(home.path());
+                scope.spawn(move || {
+                    for turn in 0..10 {
+                        store.set(key, &turn.to_string(), None).unwrap();
+                    }
+                });
+            }
+        });
+        let stored = ConfigStore::new(home.path()).load().unwrap().global;
+        assert_eq!(
+            stored,
+            keys.map(|key| (key.to_owned(), "9".to_owned())).into()
+        );
     }
 
     #[test]

@@ -31,5 +31,5 @@ mod verify;
 pub mod view;
 pub mod workbench;
 
-pub use engine::{Actor, Engine, ScopedPot, Stores};
+pub use engine::{Actor, Admission, Engine, ScopedPot, Stores};
 pub use plans::stored_request_fingerprint;

@@ -9,7 +9,8 @@ use std::net::Ipv6Addr;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepositoryIdentity {
     key: String,
-    /// What older releases stored for a URL that spells out its default port.
+    /// What older releases stored for a URL that spells out its default port,
+    /// and for a local path.
     older_key: Option<String>,
 }
 
@@ -58,13 +59,30 @@ impl RepositoryIdentity {
     }
 }
 
-fn normalize(text: &str, keep_default_port: bool) -> Option<String> {
+/// Whether text is an absolute path on some system: `/a`, `C:\a`, `C:/a` or
+/// `\\host\a`. Such a path can contain `@` and `:`, and is no remote.
+pub fn is_local_path(text: &str) -> bool {
+    let text = text.trim();
+    let is_drive = matches!(
+        text.as_bytes(),
+        [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic()
+    );
+    is_drive || text.starts_with(['/', '\\'])
+}
+
+/// `older` gives what releases up to 2.2.0 stored.
+fn normalize(text: &str, older: bool) -> Option<String> {
     let text = text.trim();
     let text = text.strip_prefix("repo:").unwrap_or(text);
+    if !older && is_local_path(text) {
+        // Two paths that differ in their case can be two folders.
+        let path = text.trim_end_matches(['/', '\\']);
+        return (!path.is_empty()).then(|| path.to_owned());
+    }
     let text = text.trim_end_matches('/');
     let text = text.strip_suffix(".git").unwrap_or(text);
     let key = if text.contains("://") {
-        url_key(text, keep_default_port)?
+        url_key(text, older)?
     } else if let Some((host, path)) = split_scp(text) {
         format!("{host}/{}", path.trim_matches('/'))
     } else if text
@@ -201,6 +219,27 @@ mod tests {
         ] {
             assert!(!expected.matches(other), "{other}");
         }
+    }
+
+    #[test]
+    fn a_local_path_keeps_its_root_and_its_case() {
+        for path in [
+            "/dev@team/repo",
+            "/Work/Api",
+            r"C:\Work\Widget",
+            "C:/Work/Widget",
+            r"\\server\Share\api",
+            "/srv/a:b@c/Repo",
+        ] {
+            let identity = RepositoryIdentity::parse(path).unwrap();
+            assert_eq!(identity.key(), path);
+        }
+        let path = RepositoryIdentity::parse("/Work/Api").unwrap();
+        assert!(!path.matches("/work/api"));
+        // Older releases stored it as if it was a remote.
+        let path = RepositoryIdentity::parse("/srv/Git/api.git").unwrap();
+        assert!(path.matches("srv/git/api"));
+        assert!(!is_local_path("git@github.com:acme/api") && !is_local_path("c:api"));
     }
 
     #[test]

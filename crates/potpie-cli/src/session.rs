@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use potpie_core::repository::RepositoryIdentity;
+use potpie_core::repository::{is_local_path, RepositoryIdentity};
 use potpie_protocol::{decode_payload, Operation, OperationResult, Payload, Selector};
 use potpie_runtime::config::LocalPotCatalog;
 use serde_json::Value;
@@ -62,10 +62,29 @@ impl Session {
         })
     }
 
-    /// A session for the same host and pot, which a command can change.
+    /// A new connection to the same host and pot.
     pub fn again(&self) -> Result<Self, ClientError> {
-        let (home, pot) = (self.home.clone(), self.pot.as_deref());
-        Self::new(home, Some(self.origin), pot, self.json)
+        let client = match self.client.get() {
+            // Its address and key can have changed in the meantime.
+            Some(Client::Remote(remote)) => Some(Client::Remote(remote.again()?)),
+            _ => None,
+        };
+        Ok(Self {
+            home: self.home.clone(),
+            hosts: Registry::new(&self.home),
+            origin: self.origin,
+            pot: self.pot.clone(),
+            json: self.json,
+            client: OnceCell::new_with(client),
+        })
+    }
+
+    /// The same session for the pot with this ID, whatever pot is active later.
+    pub fn pinned(&self, pot_id: String) -> Result<Self, ClientError> {
+        Ok(Self {
+            pot: Some(pot_id),
+            ..self.again()?
+        })
     }
 
     pub fn pots(&self) -> LocalPotCatalog {
@@ -93,7 +112,9 @@ impl Session {
         }
         let remote = current_remote().await;
         Ok(match self.origin {
-            Origin::Managed => remote.map_or(Selector::Active, Selector::Repository),
+            Origin::Managed => remote
+                .filter(|remote| !is_local_path(remote))
+                .map_or(Selector::Active, Selector::Repository),
             Origin::Local => {
                 let pot = self
                     .pots()
@@ -177,6 +198,9 @@ pub async fn current_remote() -> Option<String> {
 /// A remote as it may be stored and sent. A URL keeps its scheme, which says
 /// what its port means.
 pub fn public_remote(remote: &str) -> Option<String> {
+    if is_local_path(remote) {
+        return Some(remote.trim().to_owned());
+    }
     let identity = RepositoryIdentity::parse(remote)?;
     let Some((scheme, rest)) = remote.trim().split_once("://") else {
         return Some(identity.key().to_owned());

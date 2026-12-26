@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use potpie_protocol::JsonMap;
-use potpie_runtime::config::{atomic_write_file, open_lock};
+use potpie_runtime::config::{open_lock, replace_private};
 use serde_json::Value;
 
 use crate::client::ClientError;
@@ -154,9 +154,7 @@ fn write(path: &Path, content: &JsonMap) -> Result<(), ClientError> {
     let mut bytes =
         serde_json::to_vec_pretty(content).map_err(|error| failed(path, &error.to_string()))?;
     bytes.push(b'\n');
-    // A linked file stays a link.
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-    atomic_write_file(&target, &bytes, true).map_err(|error| failed(path, &error.to_string()))
+    replace_private(path, &bytes).map_err(|error| failed(path, &error.to_string()))
 }
 
 #[cfg(test)]
