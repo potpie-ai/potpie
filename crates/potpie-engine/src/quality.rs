@@ -2,17 +2,18 @@
 //!
 //! The rules are `QLT-1` to `QLT-5` in `spec/rust-port/core-invariants.md`.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
 
 use indexmap::{IndexMap, IndexSet};
 use potpie_core::claims::{newest_first, ClaimRow, UtcMicros};
-use potpie_core::identity::entity_key_prefix;
+use potpie_core::identity::{entity_key_prefix, short_name};
 use potpie_core::ontology::{EdgeType, EntityLabel, ONTOLOGY_VERSION};
 use potpie_core::protocol::requests::QualityRequest;
 use potpie_core::protocol::results::{GraphQualityFinding, GraphQualityResult};
 use potpie_core::protocol::{BoundaryError, JsonMap};
 use potpie_core::quality::{exclusive_family, finding_limit, scan_limit, Conflict, Report};
-use potpie_store::{ClaimFacts, ClaimQueryFilter, ClaimSummary, EntityKey};
+use potpie_store::{ClaimCounter, ClaimQueryFilter, ClaimSummary, EntityKey};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 
@@ -46,6 +47,30 @@ struct Found {
     findings: Vec<GraphQualityFinding>,
     metrics: JsonMap,
 }
+
+/// The oldest claim is at the top of the heap. The order includes the record
+/// ID, so a different store scan order never changes a tie at the cut.
+struct Recent(Box<ClaimRow>);
+
+impl Ord for Recent {
+    fn cmp(&self, other: &Self) -> Ordering {
+        newest_first(&self.0, &other.0)
+    }
+}
+
+impl PartialOrd for Recent {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Recent {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Recent {}
 
 pub(crate) fn quality(
     graph: &ScopedGraph<'_>,
@@ -123,22 +148,48 @@ pub(crate) fn quality(
         Report::Summary | Report::StaleFacts | Report::OrphanEntities
     );
     let summary = report == Report::Summary;
-    let mut claims = graph.find_claims(&ClaimQueryFilter {
+    let subgraph = subgraph.map(short_name);
+    let filter = ClaimQueryFilter {
         // The summary counts the whole pot from the same read.
-        subgraph: subgraph.filter(|_| !summary).map(str::to_owned),
+        subgraph: subgraph.as_ref().filter(|_| !summary).cloned(),
         active_at: (!ended).then_some(now),
         include_invalidated: ended,
         ..Default::default()
-    })?;
-    let counts = match summary {
-        true => Some(ClaimSummary::of(claims.iter().map(facts)).map_err(store_to_proto)?),
-        false => None,
     };
-    if let (true, Some(name)) = (summary, subgraph) {
-        claims.retain(|claim| claim.subgraph.as_deref() == Some(name));
-    }
-    claims.sort_unstable_by(newest_first);
     let size = scan_limit(limit);
+    let mut counts = summary.then(ClaimCounter::default);
+    // A row outside the newest `size` of its own group cannot make the
+    // combined sample. Keep the groups separate so expired rows never crowd
+    // out the current sample, and no claim needs to be copied.
+    let mut current = BinaryHeap::<Recent>::new();
+    let mut other = BinaryHeap::<Recent>::new();
+    graph
+        .store
+        .visit_claims(graph.reader, &filter, &mut |claim| {
+            if let Some(counts) = &mut counts {
+                counts.observe(&claim);
+                if subgraph.is_some() && claim.subgraph != subgraph {
+                    return;
+                }
+            }
+            let keep = if claim.interval.is_active_at(now) {
+                &mut current
+            } else {
+                &mut other
+            };
+            if keep.len() < size {
+                keep.push(Recent(Box::new(claim)));
+            } else if let Some(mut oldest) = keep.peek_mut() {
+                if newest_first(&claim, &oldest.0).is_lt() {
+                    *oldest.0 = claim;
+                }
+            }
+        })
+        .map_err(store_to_proto)?;
+    let counts = counts.map(ClaimCounter::finish);
+    let claims = current.into_iter().chain(other).map(|one| *one.0).collect();
+    let mut claims = graph.clean(Ok(claims)).map_err(store_to_proto)?;
+    claims.sort_unstable_by(newest_first);
     let applies = |claim: &&ClaimRow| claim.interval.is_active_at(now);
     let current: Vec<_> = claims.iter().filter(applies).take(size).collect();
     let keys: BTreeSet<&str> = ends(&current).collect();
@@ -740,16 +791,6 @@ fn finding(
         suggested_action: JsonMap::new(),
         payload: JsonMap::new(),
     }
-}
-
-fn facts(claim: &ClaimRow) -> Result<ClaimFacts<'_>, potpie_store::StoreError> {
-    Ok(ClaimFacts {
-        subject_key: (&claim.subject_key).into(),
-        predicate: (&claim.predicate).into(),
-        object_key: (&claim.object_key).into(),
-        interval: claim.interval,
-        retired: claim.retired,
-    })
 }
 
 fn ends<'a>(claims: impl IntoIterator<Item = &'a &'a ClaimRow>) -> impl Iterator<Item = &'a str> {

@@ -440,7 +440,17 @@ Python releases wrote homes in format 1, 2 and 3. The native release writes form
 - **UPG-11 (Settings and Pots):** A restore puts `config.json` and `pots.json` back with the graph that they belong to. If the new ones differ, they stay in the backup as `<name>.format4`, and the answer names them.
 
 - **UPG-12 (Which Graph):** The settings of an old home say where its graph is, so no command changes them before the upgrade. The upgrade reads both layouts of `config.json`. If the graph that they name is not there and another one is, it stops with `old_graph_unclear`, and `CONTEXT_ENGINE_BACKEND` names the right one.
-- **UPG-13 (Long Names):** The Python releases had no limit for a name, and the new stores have one (MUT-9). The upgrade shortens a longer entity key as REC-5 does, so that a repeated record finds its entity, and a longer environment or subgraph to 48 bytes and the same digest of its lowercase form. Claims, claim keys and plans get the new names. The full name stays in the property `legacy_key`, `legacy_environment` or `legacy_subgraph`, and the answer says how many names changed. A read for the full environment, or with the full entity key in its scope, still finds its claims. A landed plan with a longer idempotency key does not reserve it, because no request can bring that key again.
+- **UPG-13 (Long Names):** Python releases allowed names longer than 511 bytes (MUT-9). The upgrade shortens long entity keys as REC-5 does so that a repeated record finds its entity. For a long environment or subgraph, it keeps up to 48 bytes of the lowercase name and appends the digest from REC-5. Claims, claim keys and plans use the new names. The upgrade keeps each full name in `legacy_key`, `legacy_environment` or `legacy_subgraph` and reports how many names changed. A landed plan no longer reserves an overlong idempotency key because no new request can supply it.
+
+  After the upgrade, these lookups accept the full names:
+
+  - `read`, `search` and `resolve` accept full entity keys and environment names in their scopes. `read` also accepts the full `environment` outside the scope.
+  - `inspect` and `neighborhood` accept the full entity key.
+  - `search_entities` accepts a full entity key as the query or in the scope. Its environment and subgraph filters accept full names.
+  - `history` accepts the full entity key, the full subgraph name or both.
+  - `quality` accepts the full subgraph name when filtering claims. This filter does not change the summary's pot counts or the integrity check.
+
+  Record IDs and plan IDs still require exact matches. The `claim_key` filter in `history` must match the claim key stored after the upgrade.
 
 A home can hold the data of several backends. The upgrade converts the one that its settings name. The others go to the backup, and the answer names each that has data.
 

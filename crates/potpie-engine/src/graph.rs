@@ -135,7 +135,7 @@ impl ScopedGraph<'_> {
     }
 
     /// Takes the hidden sources and documents out of shown claims.
-    fn clean(
+    pub(crate) fn clean(
         &self,
         claims: Result<Vec<ClaimRow>, StoreError>,
     ) -> Result<Vec<ClaimRow>, StoreError> {

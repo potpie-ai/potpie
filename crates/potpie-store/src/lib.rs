@@ -424,26 +424,63 @@ impl ClaimSummary {
     pub fn of<'a>(
         claims: impl IntoIterator<Item = Result<ClaimFacts<'a>, StoreError>>,
     ) -> Result<Self, StoreError> {
-        let mut summary = Self::default();
-        let (mut entities, mut predicates) = (HashSet::new(), HashSet::new());
+        let mut counts = ClaimCounter::default();
         for claim in claims {
             let claim = claim?;
             if claim.retired {
                 continue;
             }
-            summary.claims += 1;
-            summary.invalidated += u64::from(claim.interval.invalid_at.is_some());
-            if let Some(start) = claim.interval.valid_at {
-                summary.stamped += 1;
-                summary.oldest = Some(summary.oldest.map_or(start, |oldest| oldest.min(start)));
-                summary.newest = summary.newest.max(Some(start));
-            }
-            entities.extend([claim.subject_key, claim.object_key]);
-            predicates.insert(claim.predicate);
+            counts.count(claim.interval);
+            counts
+                .entities
+                .extend([claim.subject_key, claim.object_key]);
+            counts.predicates.insert(claim.predicate);
         }
-        summary.entities = entities.len() as u64;
-        summary.predicates = predicates.len() as u64;
-        Ok(summary)
+        Ok(counts.finish())
+    }
+}
+
+/// Counts a stream of claims. Only distinct names outlive a row.
+#[derive(Default)]
+pub struct ClaimCounter<'a> {
+    summary: ClaimSummary,
+    entities: HashSet<Cow<'a, str>>,
+    predicates: HashSet<Cow<'a, str>>,
+}
+
+impl ClaimCounter<'_> {
+    fn count(&mut self, interval: ClaimInterval) {
+        let summary = &mut self.summary;
+        summary.claims += 1;
+        summary.invalidated += u64::from(interval.invalid_at.is_some());
+        if let Some(start) = interval.valid_at {
+            summary.stamped += 1;
+            summary.oldest = Some(summary.oldest.map_or(start, |oldest| oldest.min(start)));
+            summary.newest = summary.newest.max(Some(start));
+        }
+    }
+
+    pub fn observe(&mut self, claim: &ClaimRow) {
+        if claim.retired {
+            return;
+        }
+        self.count(claim.interval);
+        for key in [&claim.subject_key, &claim.object_key] {
+            if !self.entities.contains(key.as_str()) {
+                self.entities.insert(Cow::Owned(key.clone()));
+            }
+        }
+        if !self.predicates.contains(claim.predicate.as_str()) {
+            self.predicates.insert(Cow::Owned(claim.predicate.clone()));
+        }
+    }
+
+    pub fn finish(self) -> ClaimSummary {
+        ClaimSummary {
+            entities: self.entities.len() as u64,
+            predicates: self.predicates.len() as u64,
+            ..self.summary
+        }
     }
 }
 
@@ -592,6 +629,20 @@ pub trait ClaimQuery: Send + Sync {
         reader: &Reader,
         filter: &ClaimQueryFilter,
     ) -> Result<Vec<ClaimRow>, StoreError>;
+
+    /// Visits the same rows in unspecified order, in one read. The visitor
+    /// runs inside the read and must not call a store or wait for a lock.
+    fn visit_claims(
+        &self,
+        reader: &Reader,
+        filter: &ClaimQueryFilter,
+        visit: &mut dyn FnMut(ClaimRow),
+    ) -> Result<(), StoreError> {
+        self.find_claims(reader, filter)?
+            .into_iter()
+            .for_each(visit);
+        Ok(())
+    }
 
     /// The claims with these record IDs, also the ended and the retired ones.
     /// An ID that the pot does not have is left out.

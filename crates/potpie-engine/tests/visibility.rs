@@ -277,6 +277,44 @@ fn no_answer_tells_a_restricted_reader_about_a_hidden_source() {
     }
 }
 
+#[test]
+fn quality_counts_every_visible_claim_but_samples_current_ones_separately() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = LmdbStore::open(dir.path(), LocalStoreOptions::default()).unwrap();
+    let engine = engine_on(Arc::new(store));
+    let pot = from(&engine, 1);
+    write(&pot, link("service:web", "service:cache", &["pr-1"]));
+    write(
+        &from(&engine, 2),
+        link("service:web", "service:secret", &[]),
+    );
+    get(
+        &pot,
+        "resource_import",
+        document("guide", "a different subgraph"),
+    );
+    // These fill the entire 100-row sample, but none has started yet.
+    let later: Vec<_> = (0..101)
+        .map(|i| {
+            let mut op = link("service:web", &format!("service:future-{i}"), &["pr-2"]);
+            op["valid_from"] = json!("2099-01-01T00:00:00Z");
+            op
+        })
+        .collect();
+    write(&pot, json!({"operations": later}));
+
+    let reader = restricted(&engine, 1);
+    let request = json!({"report":"summary", "subgraph":"infra_topology", "limit":1});
+    let summary = get(&reader, "quality", request);
+    let metrics = &summary["metrics"];
+    let status = get(&reader, "data_plane_status", json!({}));
+    assert_eq!(metrics["counts"]["claims"], 103);
+    assert_eq!(metrics["counts"], status["counts"]);
+    let reports = &metrics["quality_reports"];
+    assert_eq!(reports["orphan-entities"]["metrics"]["scanned_claims"], 100);
+    assert_eq!(reports["low-confidence"]["metrics"]["scanned_claims"], 1);
+}
+
 /// VIS-3 and VIS-8.
 #[test]
 fn a_restricted_writer_cannot_overrule_what_they_cannot_read() {

@@ -164,6 +164,16 @@ fn an_upgrade_keeps_what_a_release_wrote() {
     }
 }
 
+fn history_record_ids(history: &Value) -> Vec<&Value> {
+    history["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["kind"] == "claim")
+        .map(|entry| &entry["id"])
+        .collect()
+}
+
 /// UPG-13. 2.1.0 wrote this home with a long decision, and with a plan that has
 /// a long service, environment and idempotency key.
 #[test]
@@ -204,6 +214,17 @@ fn an_upgrade_shortens_names_that_the_stores_cannot_hold() {
         .find(|one| one.predicate == "DEPENDS_ON")
         .unwrap();
     assert_eq!(link.properties["legacy_environment"], environment.as_str());
+
+    // The decision kept its record ID, but history needs its new claim key.
+    let decided = claims
+        .iter()
+        .find(|one| one.predicate == "DECIDED")
+        .unwrap();
+    let current = serde_json::json!({"claim_key": decided.claim_key});
+    let legacy = serde_json::json!({"claim_key": old[0]["claim_key"]});
+    let history = ask(dir.path(), pot, "history", current);
+    assert_eq!(history_record_ids(&history), [&old[0]["record_id"]]);
+    assert!(history_record_ids(&ask(dir.path(), pot, "history", legacy)).is_empty());
 
     // The same decision again is the one that is there.
     let summary = "Use LMDB for the graph store because it needs no server and ".repeat(12);
@@ -280,13 +301,30 @@ fn reads_find_upgraded_names_on_both_sides_of_the_byte_limit() {
         assert_eq!(found["match_status"], "exact_match");
         assert_eq!(found["entities"][0]["key"], stored);
         assert_eq!(found["entities"].as_array().unwrap().len(), 2);
-        let history = run(
-            "history",
+        for filter in [
+            serde_json::json!({"entity_key": key}),
+            serde_json::json!({"subgraph": subgraph}),
             serde_json::json!({"entity_key": key, "subgraph": subgraph}),
-        );
-        assert_eq!(history["filters"]["entity"], key);
-        assert_eq!(history["filters"]["subgraph"], subgraph);
-        assert!(!history["entries"].as_array().unwrap().is_empty());
+        ] {
+            let history = run("history", filter.clone());
+            assert_eq!(history["filters"]["entity"], filter["entity_key"]);
+            assert_eq!(history["filters"]["subgraph"], filter["subgraph"]);
+            assert_eq!(
+                history_record_ids(&history),
+                [&old[1]["record_id"]],
+                "{filter}"
+            );
+        }
+        let quality = |report| {
+            let request = serde_json::json!({"report": report, "subgraph": subgraph});
+            let result = run("quality", request);
+            assert_eq!(result["filters"]["subgraph"], subgraph);
+            result["metrics"].clone()
+        };
+        assert_eq!(quality("low-confidence")["scanned_claims"], 1);
+        let summary = quality("summary");
+        let low = &summary["quality_reports"]["low-confidence"];
+        assert_eq!(low["metrics"]["scanned_claims"], 1);
     }
 }
 

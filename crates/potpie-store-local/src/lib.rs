@@ -39,13 +39,13 @@ use potpie_store::restore::{
     self, commit_sequence, AppliedRestore, CommitFilter, CommitPage, JournalView, RestoreRequest,
 };
 use potpie_store::{
-    claim_text, AppliedMutation, Candidates, ClaimIndex, ClaimIndexStatus, ClaimQuery,
-    ClaimQueryFilter, ClaimSummary, Embedder, EntityKey, Fingerprint, GraphAnalytics, GraphCounts,
-    GraphEntity, GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot,
-    InboxChange, InboxFilter, InboxItem, InboxRefusal, InboxStore, LocalStoreOptions, Lookup,
-    MutationExecutionLookup, MutationId, MutationReceipt, MutationResult, Near, PlanId, PlanRecord,
-    PlanStore, PotId, PreparedMutation, ProvenanceContext, Reader, Revision, StoreError,
-    WriteDisposition,
+    claim_text, AppliedMutation, Candidates, ClaimCounter, ClaimIndex, ClaimIndexStatus,
+    ClaimQuery, ClaimQueryFilter, ClaimSummary, Embedder, EntityKey, Fingerprint, GraphAnalytics,
+    GraphCounts, GraphEntity, GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice,
+    GraphSnapshot, InboxChange, InboxFilter, InboxItem, InboxRefusal, InboxStore,
+    LocalStoreOptions, Lookup, MutationExecutionLookup, MutationId, MutationReceipt,
+    MutationResult, Near, PlanId, PlanRecord, PlanStore, PotId, PreparedMutation,
+    ProvenanceContext, Reader, Revision, StoreError, WriteDisposition,
 };
 use roaring::RoaringBitmap;
 use serde::Serialize;
@@ -937,8 +937,28 @@ fn allowed_claims(
     Ok(candidates)
 }
 
-/// The claims of `allowed` that `filter` finds, with their ordinals, by record
-/// ID.
+/// The visible rows of one read, before ordering or taking a page.
+fn visit_allowed(
+    db: &PotDb,
+    rtxn: &RoTxn<'_>,
+    reader: &Reader,
+    filter: &ClaimQueryFilter,
+    allowed: &RoaringBitmap,
+    mut visit: impl FnMut(u32, ClaimRow),
+) -> Result<(), StoreError> {
+    for ord in allowed {
+        if let Some(bytes) = db.claims.get(rtxn, &ord).map_err(map_heed_err)? {
+            let row: ClaimRow = serde_json::from_slice(bytes)
+                .map_err(|e| StoreError::Internal(format!("corrupt claim: {e}")))?;
+            if filter.allows(row.interval) && reader.sees(&row.properties) {
+                visit(ord, row);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The claims of `allowed` that `filter` finds, with their ordinals, by record ID.
 fn read_allowed(
     db: &PotDb,
     rtxn: &RoTxn<'_>,
@@ -947,15 +967,9 @@ fn read_allowed(
     allowed: &RoaringBitmap,
 ) -> Result<Vec<(u32, ClaimRow)>, StoreError> {
     let mut out = Vec::with_capacity(allowed.len().min(256) as usize);
-    for ord in allowed {
-        if let Some(bytes) = db.claims.get(rtxn, &ord).map_err(map_heed_err)? {
-            let row: ClaimRow = serde_json::from_slice(bytes)
-                .map_err(|e| StoreError::Internal(format!("corrupt claim: {e}")))?;
-            if filter.allows(row.interval) && reader.sees(&row.properties) {
-                out.push((ord, row));
-            }
-        }
-    }
+    visit_allowed(db, rtxn, reader, filter, allowed, |ord, row| {
+        out.push((ord, row))
+    })?;
     out.sort_by(|(_, a), (_, b)| a.record_id.cmp(&b.record_id));
     if let Some(limit) = filter.limit {
         out.truncate(limit);
@@ -1007,6 +1021,26 @@ impl ClaimQuery for LmdbStore {
         db.read_txn(|rtxn| {
             let found = matching_claims(&db, rtxn, reader, filter)?;
             Ok(found.into_iter().map(|(_, claim)| claim).collect())
+        })
+    }
+
+    fn visit_claims(
+        &self,
+        reader: &Reader,
+        filter: &ClaimQueryFilter,
+        visit: &mut dyn FnMut(ClaimRow),
+    ) -> Result<(), StoreError> {
+        if filter.limit.is_some() {
+            // A limit chooses rows in record ID order, not ordinal order.
+            self.find_claims(reader, filter)?
+                .into_iter()
+                .for_each(visit);
+            return Ok(());
+        }
+        let db = self.pool.get_or_open(&reader.pot_id)?;
+        db.read_txn(|rtxn| {
+            let allowed = allowed_claims(&db, rtxn, filter)?;
+            visit_allowed(&db, rtxn, reader, filter, &allowed, |_, row| visit(row))
         })
     }
 
@@ -1495,9 +1529,15 @@ impl GraphAnalytics for LmdbStore {
         db.read_txn(|rtxn| {
             let claims = db.claims.iter(rtxn).map_err(map_heed_err)?;
             if reader.allowed.is_some() {
-                let all = read_bitmap(&db.meta, rtxn, "all_ordinals")?;
-                let seen = seen_claims(&db, rtxn, reader, &all)?;
-                return ClaimSummary::of(seen.iter().map(|claim| Ok(claim.into())));
+                let mut counts = ClaimCounter::default();
+                for item in claims {
+                    let (_, bytes) = item.map_err(map_heed_err)?;
+                    let claim: ClaimRow = decode(bytes)?;
+                    if reader.sees(&claim.properties) {
+                        counts.observe(&claim);
+                    }
+                }
+                return Ok(counts.finish());
             }
             ClaimSummary::of(claims.map(|item| {
                 let (ordinal, bytes) = item.map_err(map_heed_err)?;
@@ -1527,12 +1567,15 @@ impl GraphAnalytics for LmdbStore {
 
             let mut all = read_bitmap(&db.meta, rtxn, "all_ordinals")?;
             if reader.allowed.is_some() {
-                for ordinal in &all.clone() {
-                    let one = RoaringBitmap::from_iter([ordinal]);
-                    if seen_claims(&db, rtxn, reader, &one)?.is_empty() {
-                        all.remove(ordinal);
-                    }
-                }
+                let mut visible = RoaringBitmap::new();
+                let any_time = ClaimQueryFilter {
+                    include_invalidated: true,
+                    ..Default::default()
+                };
+                visit_allowed(&db, rtxn, reader, &any_time, &all, |ordinal, _| {
+                    visible.insert(ordinal);
+                })?;
+                all = visible;
             }
             // The index holds every claim with an end, also one that is still ahead.
             let with_end = read_bitmap(&db.idx_minority, rtxn, "_invalidated")?;
