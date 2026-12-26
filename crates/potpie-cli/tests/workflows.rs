@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use potpie_cli::daemon::{DaemonConfig, RunningDaemon};
@@ -42,14 +42,14 @@ impl User {
         self.folder.path().join(name)
     }
 
-    fn run(&self, args: &[&str]) -> (i32, Value) {
+    fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_potpie"));
         for (name, _) in std::env::vars() {
             if name.starts_with("POTPIE_") || name.starts_with("CONTEXT_ENGINE_") {
                 command.env_remove(name);
             }
         }
-        let out = command
+        command
             .env("HOME", self.path("home"))
             .env("XDG_CONFIG_HOME", self.path("home").join(".config"))
             .envs(self.environment.iter().map(|(name, value)| (name, value)))
@@ -57,9 +57,12 @@ impl User {
             .arg("--home")
             .arg(self.path("potpie"))
             .arg("--json")
-            .args(args)
-            .output()
-            .unwrap();
+            .args(args);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> (i32, Value) {
+        let out = self.command(args).output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         let answer = serde_json::from_str(&text).unwrap_or_else(|error| {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -430,4 +433,234 @@ async fn a_managed_host_gets_its_own_key_and_no_local_path() {
     let (code, refused) = user.run(&["pot", "create", "stray"]);
     assert_eq!(code, 1, "{refused}");
     assert!(!user.path("potpie").join("pots.json").exists());
+}
+
+/// SEL-1: setup must not give a new pot the ID of another one as its name.
+#[test]
+fn setup_never_names_a_pot_after_an_id() {
+    let user = User::new();
+    let old = user.ok(&["pot", "create", "old"])["id"].clone();
+    let live = user.ok(&["pot", "create", "live"])["id"].clone();
+    let other = user.ok(&["pot", "create", "other", "--use"]);
+    LocalPotCatalog::new(user.path("potpie"))
+        .archive("old")
+        .unwrap();
+    let setup = |pot: &Value| {
+        let pot = pot.as_str().unwrap();
+        let options = [
+            "--in-process",
+            "--embeddings",
+            "local",
+            "--agent",
+            "default",
+        ];
+        user.run(&[&["--pot", pot, "setup"], &options[..]].concat())
+    };
+    let (code, refused) = setup(&old);
+    assert_eq!((code, &refused["code"]), (1, &json!("pot_archived")));
+    assert_eq!(user.ok(&["pot", "info"])["active_pot"]["id"], other["id"]);
+
+    let (code, done) = setup(&live);
+    assert_eq!(code, 0, "{done}");
+    assert_eq!(user.ok(&["pot", "info"])["active_pot"]["id"], live);
+    let pots = user.ok(&["pot", "list", "--archived"]);
+    assert_eq!(pots["pots"].as_array().unwrap().len(), 3, "{pots}");
+    let linked = user.ok(&["pot", "linked", "--summary"]);
+    assert_eq!(linked["candidates"][0]["pot_id"], live, "{linked}");
+}
+
+/// CLI-4: another process activates a pot while the input is still open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bulk_run_stays_in_the_pot_that_it_reports() {
+    let user = User::new();
+    let daemon = user.daemon().await;
+    let first = user.ok(&["pot", "create", "first", "--use"])["id"].clone();
+    user.ok(&["pot", "create", "second"]);
+    let mut bulk = user
+        .command(&["graph", "bulk", "apply"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Long enough for the command to wait for its input.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    user.ok(&["use", "second"]);
+    let entity = json!({ "op": "link_entities", "subject": "service:a", "predicate": "DEPENDS_ON",
+        "object": "service:b", "description": "a calls b" });
+    let mut input = bulk.stdin.take().unwrap();
+    input.write_all(entity.to_string().as_bytes()).unwrap();
+    drop(input);
+    let done = bulk.wait_with_output().unwrap();
+    let answer: Value = serde_json::from_slice(&done.stdout).unwrap();
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["pot_id"], first, "{answer}");
+    let claims = |pot| {
+        let status = user.ok(&["status", "--pot", pot]);
+        status["data_plane"]["counts"]["claims"].clone()
+    };
+    assert_eq!((claims("first"), claims("second")), (json!(1), json!(0)));
+    daemon.shutdown().await;
+}
+
+/// SEL-6: a path can look like a remote.
+#[test]
+fn a_local_path_with_an_at_sign_stays_a_path() {
+    let user = User::new();
+    let checkout = user.path("dev@team").join("Repo");
+    std::fs::create_dir_all(&checkout).unwrap();
+    let checkout = checkout.canonicalize().unwrap();
+    user.ok(&["pot", "create", "mine"]);
+    user.ok(&["pot", "create", "other", "--use"]);
+    let path = checkout.to_str().unwrap();
+    let added = user.ok(&["source", "add", "repo", path, "--pot", "mine"]);
+    assert_eq!(
+        (&added["location"], &added["repo_key"]),
+        (&json!(path), &json!(path))
+    );
+    let linked = user.ok(&["pot", "linked", "--repo", path, "--summary"]);
+    assert_eq!(linked["candidates"][0]["name"], "mine", "{linked}");
+    let pots = LocalPotCatalog::new(user.path("potpie"));
+    assert_eq!(pots.checkout(None, &checkout).unwrap().name, "mine");
+}
+
+/// CLI-7.
+#[test]
+fn a_dry_run_restores_nothing() {
+    let user = User::new();
+    let (code, refused) = user.run(&["setup", "--dry-run", "--restore-backup"]);
+    assert_eq!((code, &refused["code"]), (1, &json!("usage_error")));
+}
+
+/// PRO-14: a host that refuses the size of a request did not run it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_import_works_and_a_refused_size_is_certain() {
+    let mut user = User::new();
+    let daemon = user.daemon().await;
+    // The web framework allows 2 MiB by itself.
+    let section = |at: usize| format!("# Part {at}\n\n{}\n\n", "Some plain words. ".repeat(60));
+    let text: String = (0..2500).map(section).collect();
+    assert!(text.len() > 2 << 20);
+    std::fs::write(user.path("work").join("large.md"), text).unwrap();
+    let import = ["resource", "import", "large.md", "--doc", "large"];
+    user.ok(&import);
+    daemon.shutdown().await;
+
+    // A gateway in front of a managed host has its own limit and its own page.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            read_request(&mut stream);
+            let answer = "HTTP/1.1 413 Too Large\r\ncontent-length: 4\r\n\
+                          connection: close\r\n\r\nbig!";
+            stream.write_all(answer.as_bytes()).unwrap();
+        }
+    });
+    user.environment = vec![
+        ("POTPIE_MANAGED_URL", address),
+        ("POTPIE_MANAGED_TOKEN", "key".to_owned()),
+    ];
+    let managed = [&["--host", "managed", "--pot", "shop"][..], &import].concat();
+    let (code, refused) = user.run(&managed);
+    assert_eq!((code, &refused["code"]), (1, &json!("request_too_large")));
+    assert!(refused["detail"].is_null(), "{refused}");
+}
+
+/// CLI-2: people type keys into addresses, and no answer repeats one.
+#[test]
+fn no_answer_repeats_the_key_in_an_address() {
+    let mut user = User::new();
+    let secret = "https://me:hunter2@ledger.example/x?key=hunter2#hunter2";
+    user.environment = vec![("POTPIE_MANAGED_URL", secret.to_owned())];
+    let host = ["host", "set", "http://127.0.0.1:9", "--no-check"];
+    let commands: [&[&str]; 8] = [
+        &["config", "set", "ledger.url", secret],
+        &["config", "get", "ledger.url"],
+        &["config", "explain", "ledger.url"],
+        &["config", "list"],
+        &["ledger", "status"],
+        &["ledger", "use", "self-hosted", secret],
+        &["setup", "--dry-run", "--repo", secret],
+        &host,
+    ];
+    for command in commands {
+        let answer = user.ok(command).to_string();
+        assert!(!answer.contains("hunter2"), "{command:?}: {answer}");
+    }
+    let shadowed = &user.ok(&host)["shadowed_by_env"];
+    assert_eq!(shadowed, "POTPIE_MANAGED_URL");
+}
+
+/// CLI-7: setup keeps the settings that work and does not hide a failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_never_stores_settings_that_stop_the_daemon() {
+    let user = User::new();
+    let daemon = user.daemon().await;
+    let with = |options: &[&str]| user.run(&[&["setup", "--in-process"], options].concat());
+    let (code, done) = with(&["--agent", "default", "--embeddings", "local"]);
+    assert_eq!(code, 0, "{done}");
+    let next = done["next_steps"].to_string();
+    assert!(next.contains("potpie daemon restart"), "{next}");
+    let (_, again) = with(&["--agent", "default", "--embeddings", "local"]);
+    let next = again["next_steps"].to_string();
+    assert!(!next.contains("potpie daemon restart"), "{next}");
+
+    let broken = ["--embeddings", "onnx", "--embedding-model", "not-a-model"];
+    let (code, failed) = with(&[&broken[..], &["--agent", "default"]].concat());
+    assert_eq!((code, &failed["ok"]), (3, &json!(false)), "{failed}");
+    let stored = user.ok(&["config", "list"]);
+    assert_eq!(stored["config"]["embedder"], "local", "{stored}");
+    assert!(stored["config"]["embedding_model"].is_null(), "{stored}");
+
+    let (code, refused) = with(&["--agent", "nobody"]);
+    assert_eq!((code, &refused["code"]), (1, &json!("validation_error")));
+    daemon.shutdown().await;
+}
+
+/// CLI-4: a dry run takes no key, and no command replaces a file unasked.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dry_run_and_an_export_leave_other_files_and_keys_alone() {
+    let user = User::new();
+    let daemon = user.daemon().await;
+    let work = user.path("work");
+    let write = |name: &str| {
+        let operation = json!({
+            "op": "upsert_entity",
+            "subject": { "key": format!("service:{name}"), "type": "Service", "name": name },
+        });
+        let input = json!({ "operations": [operation] }).to_string();
+        std::fs::write(work.join("input.json"), &input).unwrap();
+        input
+    };
+    let bulk = |more: &[&str]| {
+        let apply = ["graph", "bulk", "apply", "--file", "input.json"];
+        user.run(&[&apply[..], &["--idempotency-key", "k"], more].concat())
+    };
+    let input = write("a");
+    std::os::unix::fs::symlink("input.json", work.join("alias.json")).unwrap();
+    for manifest in ["input.json", "../work/input.json", "alias.json"] {
+        let (code, refused) = bulk(&["--dry-run", "--manifest", manifest]);
+        assert_eq!(code, 1, "{refused}");
+        let left = std::fs::read_to_string(work.join("input.json")).unwrap();
+        assert_eq!(left, input);
+    }
+    let (code, checked) = bulk(&["--dry-run", "--manifest", "report.json"]);
+    assert_eq!(code, 0, "{checked}");
+    // Other input under the same key. Only a commit takes the key.
+    write("b");
+    let (code, done) = bulk(&["--manifest", "report.json"]);
+    assert_eq!(code, 0, "{done}");
+    let report = std::fs::read(work.join("report.json")).unwrap();
+    let report: Value = serde_json::from_slice(&report).unwrap();
+    assert_eq!(report["chunks_committed"], 1, "{report}");
+
+    std::fs::write(work.join("other.json.partial"), "mine").unwrap();
+    user.ok(&["graph", "export", "other.json"]);
+    let partial = std::fs::read_to_string(work.join("other.json.partial"));
+    assert_eq!(partial.unwrap(), "mine");
+    assert_ne!(user.run(&["graph", "export", "other.json"]).0, 0);
+    user.ok(&["graph", "export", "other.json", "--overwrite"]);
+    daemon.shutdown().await;
 }

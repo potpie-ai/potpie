@@ -31,7 +31,8 @@ pub struct ApplyArgs {
     /// Leave out the chunks before this one. The first is 1.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     start_chunk: u32,
-    /// Check every chunk and commit none.
+    /// Check every chunk and commit none. The history of the pot shows the
+    /// plans of the check. They end at once and do not use up the key.
     #[arg(long)]
     dry_run: bool,
     /// Go on with the next chunk after one that failed.
@@ -185,7 +186,8 @@ impl Run {
             return Ok(());
         };
         let text = format!("{:#}\n", self.report);
-        std::fs::write(path, text).map_err(|e| {
+        // An interrupted run leaves the last whole report.
+        crate::publish(path, text.as_bytes(), true).map_err(|e| {
             invalid(format!(
                 "cannot write bulk manifest {}: {e}",
                 path.display()
@@ -219,6 +221,17 @@ pub async fn run(
     notes: &mut Notes,
 ) -> Result<Value, ClientError> {
     let BulkCmd::Apply(args) = action;
+    let place = |path: &Option<PathBuf>| path.as_deref()?.canonicalize().ok();
+    if place(&args.manifest).is_some_and(|one| Some(one) == place(&args.file)) {
+        return Err(
+            invalid("--manifest names the input file, and would replace it")
+                .next("pass another file to --manifest"),
+        );
+    }
+    // The input can take a while, and a managed host resolves a name each time.
+    let pot_id = crate::pots::pot_id(session, session.selector().await?).await?;
+    notes.pot_id = Some(pot_id.clone());
+    let session = &session.pinned(pot_id)?;
     let key = args.idempotency_key.as_deref();
     let input = mutations(&read_text(args.file.as_deref())?)?;
     let chunks = chunks(input, args.chunk_size as usize, key);
@@ -324,9 +337,14 @@ async fn apply(
     let (index, operations) = (chunk.index, chunk.operations);
     let mut attempt = 1;
     let result = loop {
+        let mut mutation = chunk.mutation.clone();
+        if args.dry_run {
+            // The real run would get this plan, or a refusal for other input.
+            mutation.remove("idempotency_key");
+        }
         let request = Payload::Propose(ProposeRequest {
-            mutation: chunk.mutation.clone(),
-            ttl_seconds: Some(args.ttl),
+            mutation,
+            ttl_seconds: Some(if args.dry_run { 1 } else { args.ttl }),
             approved_by: None,
         });
         let proposal = match session.run(request).await {
@@ -469,7 +487,7 @@ fn advice(run: &Value, pot: &str) -> Option<String> {
     let pot = quote(pot);
     let dry = run["dry_run"] == true;
     if run["ok"] == true {
-        return dry.then(|| "Rerun without --dry-run to commit the proposed chunks.".to_owned());
+        return dry.then(|| "Rerun without --dry-run to commit the chunks.".to_owned());
     }
     let mut parts = Vec::new();
     let (mut landed, mut missing) = (Vec::new(), Vec::new());

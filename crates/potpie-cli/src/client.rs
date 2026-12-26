@@ -2,27 +2,36 @@
 //! managed host over HTTPS. PRO-13 and PRO-14 in `protocol.md` say what it does
 //! with another version and with a lost reply.
 
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
-use potpie_cli::runtime::config::{read_daemon_connection, DaemonDiscovery, LocalStateError};
-use potpie_cli::runtime::upgrade::{stores_folder, UpgradeError};
+use potpie_cli::runtime::config::{
+    open_lock, read_daemon_connection, DaemonDiscovery, LocalStateError,
+};
+use potpie_cli::runtime::upgrade::{is_in_use, stores_folder, UpgradeError};
 use potpie_core::protocol::{
     decode_response, BoundaryError, Call, DaemonStatusResult, DestructiveIntent, ErrorCategory,
     HandshakePayload, LifecycleState, Operation, OperationRequest, OperationResult, Payload,
     Request as WireRequest, RequestBody, ResponseValue, Safety, Selector, ShutdownResult,
-    PROTOCOL_VERSION,
+    DEFAULT_MAX_REQUEST_BYTES, PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
 
 use crate::hosts::ManagedHost;
 
 const MANAGED_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a daemon may take to say that it is there.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long it may work on one operation, such as a large import.
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// How long it may load its stores and its model. One that fails ends at once.
+const START_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 pub struct ClientError {
@@ -208,24 +217,49 @@ impl Daemon {
             Ok(daemon) => return Ok(daemon),
             Err(error) => error,
         };
-        // Another daemon cannot help a file that nobody can read.
-        if !auto_start || refused.code == "local_state_unreadable" {
+        // Another daemon helps neither with a file that nobody can read nor with
+        // a process that has the stores and hangs.
+        let is_hopeless = |error: &ClientError| {
+            ["local_state_unreadable", "daemon_unresponsive"].contains(&error.code.as_str())
+        };
+        if !auto_start || is_hopeless(&refused) {
             return Err(refused);
         }
         // The daemon would stop at once, where nobody sees why.
         stores_folder(home)?;
-        spawn_daemon_process(home)?;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + START_TIMEOUT;
+        // Two starts at once would leave a second daemon that waits for the
+        // first to stop, and then takes its place.
+        let _starting = hold_start(home, deadline).await?;
+        match Self::try_connect(home).await {
+            Ok(daemon) => return Ok(daemon),
+            Err(error) if is_hopeless(&error) => return Err(error),
+            Err(_) => {}
+        }
+        let log = log_path(home);
+        let logged = std::fs::metadata(&log).map_or(0, |log| log.len());
+        let mut child = spawn_daemon_process(home)?;
         while Instant::now() < deadline {
             if let Ok(daemon) = Self::try_connect(home).await {
+                if daemon.discovery.pid != child.id() {
+                    // Someone else started that one. Ours still waits.
+                    let _ = child.kill().and_then(|()| child.wait().map(drop));
+                }
                 return Ok(daemon);
+            }
+            if let Ok(Some(_)) = child.try_wait() {
+                return Err(start_failed(home, &log, logged));
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         Err(ClientError::unavailable(
             "daemon_start_timeout",
-            "potpie-daemon did not become ready within 5 seconds",
-            Some("run 'potpie daemon status' or read 'potpie daemon logs'".to_owned()),
+            format!(
+                "potpie-daemon (pid {}) is not ready after {} seconds",
+                child.id(),
+                START_TIMEOUT.as_secs()
+            ),
+            Some("read 'potpie daemon logs', then try 'potpie daemon status' again".to_owned()),
         ))
     }
 
@@ -331,6 +365,34 @@ impl Daemon {
             .header("authorization", format!("Bearer {}", self.token))
             .body(Full::new(Bytes::from(encode(request)?)))
             .map_err(|e| ClientError::validation("request_build_error", e.to_string()))?;
+        let limit = match request.body {
+            RequestBody::Operation(_) => OPERATION_TIMEOUT,
+            _ => PROBE_TIMEOUT,
+        };
+        let (status, body) = tokio::time::timeout(limit, self.post(request, http))
+            .await
+            .unwrap_or_else(|_| Err(self.unresponsive(request, limit)))?;
+        read_answer(request, status, &body)
+    }
+
+    /// The daemon got the request, and nothing came back in time.
+    fn unresponsive(&self, request: &WireRequest, limit: Duration) -> ClientError {
+        let (pid, seconds) = (self.discovery.pid, limit.as_secs());
+        let message = format!("the daemon (pid {pid}) did not answer within {seconds} seconds");
+        let error = lost(request, "daemon_unresponsive", message);
+        match error.outcome_unknown {
+            true => error,
+            false => error.next(format!(
+                "try again; if it stays so, end the process {pid} and run 'potpie daemon start'"
+            )),
+        }
+    }
+
+    async fn post(
+        &self,
+        request: &WireRequest,
+        http: Request<Full<Bytes>>,
+    ) -> Result<(u16, Bytes), ClientError> {
         let transport = &self.discovery.transport;
         let unreachable = |address: &str, error: std::io::Error| {
             ClientError::unavailable(
@@ -362,12 +424,19 @@ impl Daemon {
                 ));
             }
         };
-        let body = body.map_err(|e| lost(request, "daemon_connection_lost", e.to_string()))?;
-        read_answer(request, &body)
+        body.map_err(|e| lost(request, "daemon_connection_lost", e.to_string()))
     }
 
     /// Mint a single-use UI handoff code via `POST /ui/api/handoff`.
     pub async fn mint_ui_handoff(&self, ui_url: &str) -> Result<(String, u64), ClientError> {
+        let asked = tokio::time::timeout(PROBE_TIMEOUT, self.ask_ui_handoff(ui_url));
+        asked.await.unwrap_or_else(|_| {
+            let message = format!("the explorer at {ui_url} did not answer");
+            Err(ClientError::unavailable("ui_unreachable", message, None))
+        })
+    }
+
+    async fn ask_ui_handoff(&self, ui_url: &str) -> Result<(String, u64), ClientError> {
         let authority = ui_url
             .strip_prefix("http://")
             .and_then(|s| s.split('/').next())
@@ -433,7 +502,7 @@ impl Daemon {
 async fn post<S>(
     stream: S,
     request: Request<Full<Bytes>>,
-) -> Result<Result<Bytes, hyper::Error>, ClientError>
+) -> Result<Result<(u16, Bytes), hyper::Error>, ClientError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -445,7 +514,8 @@ where
     });
     let answer = async {
         let response = sender.send_request(request).await?;
-        Ok(response.into_body().collect().await?.to_bytes())
+        let status = response.status().as_u16();
+        Ok((status, response.into_body().collect().await?.to_bytes()))
     };
     Ok(answer.await)
 }
@@ -467,6 +537,11 @@ impl Remote {
             .build()
             .map_err(|e| ClientError::unavailable("host_transport_failed", e.to_string(), None))?;
         Ok(Self { host, http })
+    }
+
+    /// The same host over a new connection.
+    pub fn again(&self) -> Result<Self, ClientError> {
+        Self::new(self.host.clone())
     }
 
     /// Refuses a host that is not ready or speaks another protocol.
@@ -531,20 +606,41 @@ impl Remote {
                 Some("check the address with 'potpie host list'".to_owned()),
             ));
         }
-        read_answer(request, &body)
+        read_answer(request, status, &body)
     }
 }
 
 fn encode(request: &WireRequest) -> Result<Vec<u8>, ClientError> {
-    serde_json::to_vec(request).map_err(|e| ClientError::validation("encode_error", e.to_string()))
+    let body = serde_json::to_vec(request)
+        .map_err(|e| ClientError::validation("encode_error", e.to_string()))?;
+    // A host can close the connection before a longer request is sent, and
+    // then its answer is lost.
+    if body.len() > DEFAULT_MAX_REQUEST_BYTES {
+        return Err(too_large());
+    }
+    Ok(body)
+}
+
+/// A request that no host reads to its end, so nothing of it ran (PRO-14).
+fn too_large() -> ClientError {
+    ClientError::validation(
+        "request_too_large",
+        "the request is larger than the host accepts",
+    )
+    .next("send less in one request, such as fewer files in one resource import")
 }
 
 /// The answer to `request`. One that cannot be read says nothing about what
 /// the host did.
 fn read_answer(
     request: &WireRequest,
+    status: u16,
     body: &[u8],
 ) -> Result<Result<ResponseValue, BoundaryError>, ClientError> {
+    // It does not name the request, which the host did not read.
+    if status == 413 {
+        return Err(too_large());
+    }
     let response = decode_response(body, request)
         .map_err(|error| lost(request, &error.code, error.message.clone()))?;
     if response.request_id != request.request_id {
@@ -637,7 +733,7 @@ pub fn log_path(home: &Path) -> PathBuf {
 }
 
 /// Starts `potpie-daemon` for `home`. Its output goes to its log.
-fn spawn_daemon_process(home: &Path) -> Result<(), ClientError> {
+fn spawn_daemon_process(home: &Path) -> Result<Child, ClientError> {
     let log = log_path(home);
     let open = std::fs::create_dir_all(home.join("logs")).and_then(|()| {
         std::fs::OpenOptions::new()
@@ -679,8 +775,59 @@ fn spawn_daemon_process(home: &Path) -> Result<(), ClientError> {
                 format!("failed to start {}: {e}", program.display()),
                 Some("ensure 'potpie-daemon' is installed alongside 'potpie'".to_owned()),
             )
-        })?;
-    Ok(())
+        })
+}
+
+/// Waits until no other command starts a daemon for `home`.
+async fn hold_start(home: &Path, deadline: Instant) -> Result<File, ClientError> {
+    let path = home.join("daemon.start.lock");
+    let failed = |reason: String| {
+        let message = format!("cannot lock {}: {reason}", path.display());
+        ClientError::unavailable("daemon_start_failed", message, None)
+    };
+    let file = open_lock(&path).map_err(|error| failed(error.to_string()))?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(error) => return Err(failed(error.to_string())),
+        }
+    }
+}
+
+/// Why a daemon ended before it was ready. It wrote that at the end of its log.
+fn start_failed(home: &Path, log: &Path, logged: u64) -> ClientError {
+    if is_in_use(home) {
+        let pid = std::fs::read_to_string(home.join("daemon.pid")).unwrap_or_default();
+        let process = match pid.trim() {
+            "" => "the process that uses it".to_owned(),
+            pid => format!("the process {pid}"),
+        };
+        return ClientError::unavailable(
+            "home_in_use",
+            format!(
+                "another daemon or an upgrade uses {}, and discovery.json does not lead to it",
+                home.display()
+            ),
+            Some(format!("end {process}, then run 'potpie daemon start'")),
+        );
+    }
+    let written = std::fs::read(log).unwrap_or_default();
+    let new = written.get(logged as usize..).unwrap_or_default();
+    let new = String::from_utf8_lossy(new);
+    let lines = || new.lines().map(str::trim).filter(|line| !line.is_empty());
+    let said = lines().find_map(|line| line.split_once("failed to start: "));
+    let said = said
+        .map(|(_, reason)| reason)
+        .or_else(|| lines().next_back());
+    let said = said.unwrap_or("it wrote no reason to its log");
+    ClientError::unavailable(
+        "daemon_start_failed",
+        format!("potpie-daemon could not start: {said}"),
+        Some("repair that, or read 'potpie daemon logs'".to_owned()),
+    )
 }
 
 /// Keeps the input and output of this process from the daemon. A new process on

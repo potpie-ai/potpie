@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 
 use clap::Args;
-use potpie_cli::runtime::config::{find_setting, ConfigStore};
-use potpie_cli::runtime::local::{build_embedder_from_config, embedding_cache};
+use potpie_cli::runtime::config::{find_setting, ConfigStore, LocalStateError};
+use potpie_cli::runtime::local::embedding_cache;
 use potpie_cli::runtime::upgrade;
 use potpie_core::repository::RepositoryIdentity;
 use potpie_engine::embed::{
@@ -21,15 +21,20 @@ use crate::skills::{self, Place, SkillsCmd};
 use crate::{accounts, pots};
 
 const DEFAULT_POT: &str = "default";
+const DEFAULT_REPO: &str = ".";
+const DEFAULT_AGENT: &str = "claude";
+/// The settings that a daemon reads when it starts.
+const DAEMON_SETTINGS: [&str; 3] = ["backend", "embedder", "embedding_model"];
 
 #[derive(Debug, Args)]
 pub struct SetupArgs {
-    /// The repository to register in the pot.
-    #[arg(long, default_value = ".")]
-    repo: String,
-    /// The coding agent that gets the skills, or `default` for none.
-    #[arg(long, default_value = "claude")]
-    agent: String,
+    /// The repository to register in the pot. The default is the current one.
+    #[arg(long)]
+    repo: Option<String>,
+    /// The coding agent that gets the skills, or `default` for none. Without
+    /// it, `claude` gets them.
+    #[arg(long)]
+    agent: Option<String>,
     /// The storage profile that the daemon uses.
     #[arg(long)]
     backend: Option<String>,
@@ -58,7 +63,7 @@ pub struct SetupArgs {
     #[arg(long, value_name = "PYTHON")]
     reader: Option<PathBuf>,
     /// Put back the home as it was before its upgrade, and do nothing else.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "dry_run")]
     restore_backup: bool,
 }
 
@@ -80,20 +85,23 @@ fn skipped(detail: impl Into<String>) -> Outcome {
     Ok((State::Skipped, detail.into()))
 }
 
-/// The steps in order, what each does, and whether setup fails without it.
+/// The steps in order, what each does, and whether setup always fails without
+/// it. The others fail it if the user asked for them.
 const STEPS: [(&str, &str, bool); 8] = [
     (
         "migrator.migrate",
         "upgrade the data of an older release",
         true,
     ),
-    ("config", "write the settings", true),
-    ("installer", "find potpie-daemon and what PATH starts", true),
+    // Before the settings, because a daemon cannot start with a model that does
+    // not load.
     (
         "embeddings.model",
         "fetch and load the embedding model",
         false,
     ),
+    ("config", "write the settings", true),
+    ("installer", "find potpie-daemon and what PATH starts", true),
     ("pot.default", "create the pot and make it active", true),
     ("daemon", "start the daemon, which opens the stores", true),
     ("source", "register the repository in the pot", false),
@@ -105,6 +113,36 @@ struct Setup<'a> {
     arguments: SetupArgs,
     pot: String,
     steps: Vec<Value>,
+    /// The new embedding settings do not work, so the old ones stay.
+    keeps_embedder: bool,
+    /// A daemon runs with settings that are no longer the stored ones.
+    is_daemon_old: bool,
+}
+
+impl SetupArgs {
+    fn repo(&self) -> &str {
+        self.repo.as_deref().unwrap_or(DEFAULT_REPO).trim()
+    }
+
+    fn agent(&self) -> &str {
+        self.agent.as_deref().unwrap_or(DEFAULT_AGENT).trim()
+    }
+
+    fn embedder(&self) -> Option<&str> {
+        self.embeddings.as_deref().map(mode)
+    }
+
+    /// Whether setup fails without a step.
+    fn needs(&self, step: &str, embedder: Option<&str>) -> bool {
+        match step {
+            "installer" | "daemon" => !self.in_process,
+            // `auto` has a fallback. A model that the user names has none.
+            "embeddings.model" => embedder == Some("onnx") || self.embedding_model.is_some(),
+            "source" => self.repo.is_some(),
+            "skills" => self.agent.is_some(),
+            step => STEPS.iter().any(|(name, _, hard)| *name == step && *hard),
+        }
+    }
 }
 
 /// The name of a mode of the Python release, as this one knows it.
@@ -117,15 +155,20 @@ fn mode(typed: &str) -> &str {
 
 pub async fn run(session: &Session, arguments: SetupArgs) -> Result<Answer, ClientError> {
     if arguments.restore_backup {
-        let format = upgrade::restore(&session.home)?;
+        let restored = upgrade::restore(&session.home)?;
         let next = "use the release that wrote it; this one upgrades it again with 'potpie setup'";
-        return Ok(json!({ "restored_format": format, "next_steps": [next] }).into());
+        return Ok(json!({
+            "restored_format": restored.format,
+            "set_aside": restored.set_aside,
+            "next_steps": [next],
+        })
+        .into());
     }
     let config = ConfigStore::new(&session.home);
     // A wrong value must not stop halfway.
     for (key, value) in [
         ("backend", arguments.backend.as_deref()),
-        ("embedder", arguments.embeddings.as_deref().map(mode)),
+        ("embedder", arguments.embedder()),
     ] {
         let choices = find_setting(key).map_or(&[][..], |setting| setting.choices);
         if let Some(value) = value.filter(|value| !choices.contains(value)) {
@@ -133,6 +176,10 @@ pub async fn run(session: &Session, arguments: SetupArgs) -> Result<Answer, Clie
             return Err(ClientError::validation("validation_error", message)
                 .next(format!("use one of: {}", choices.join(", "))));
         }
+    }
+    let agent = arguments.agent();
+    if !agent.eq_ignore_ascii_case("default") {
+        skills::check_agent(&session.home, agent)?;
     }
     let effective = |key: &str, given: Option<&str>| -> Result<Option<String>, ClientError> {
         let given = given.map(str::to_owned);
@@ -146,23 +193,30 @@ pub async fn run(session: &Session, arguments: SetupArgs) -> Result<Answer, Clie
         .pot
         .clone()
         .unwrap_or_else(|| DEFAULT_POT.to_owned());
+    let embedder = effective("embedder", arguments.embedder())?;
     let plan = json!({
         "mode": "local",
         "host_mode": host_mode,
         "backend": effective("backend", arguments.backend.as_deref())?,
-        "repo": arguments.repo,
+        "repo": pots::shown_repository(arguments.repo()),
         "pot": pot,
-        "agent": arguments.agent,
+        "agent": arguments.agent(),
         "scan": arguments.scan,
-        "embeddings": effective("embedder", arguments.embeddings.as_deref().map(mode))?,
+        "embeddings": embedder,
         "embedding_model": effective("embedding_model", arguments.embedding_model.as_deref())?,
     });
+    // The ID of a pot is no name for a new one.
+    let known = session.pots().load().ok();
+    let known = known.and_then(|state| state.pots.get(&pot).cloned());
+    if let Some(archived) = known.filter(|known| known.archived) {
+        return Err(LocalStateError::PotArchived(archived.pot_id).into());
+    }
     if arguments.dry_run {
-        let steps = STEPS.map(|(step, action, hard)| {
+        let steps = STEPS.map(|(step, action, _)| {
             let skips = arguments.in_process && matches!(step, "installer" | "daemon");
             json!({
                 "step": step,
-                "hard": hard && !skips,
+                "hard": arguments.needs(step, embedder.as_deref()),
                 "action": action,
                 "skip_reason": skips.then_some("setup starts no daemon"),
             })
@@ -175,8 +229,10 @@ pub async fn run(session: &Session, arguments: SetupArgs) -> Result<Answer, Clie
         arguments,
         pot,
         steps: Vec::new(),
+        keeps_embedder: false,
+        is_daemon_old: false,
     };
-    let ok = setup.run_steps(&config).await;
+    let ok = setup.run_steps(&config, embedder.as_deref()).await;
     let report = json!({
         "ok": ok,
         "plan": plan,
@@ -198,24 +254,28 @@ pub async fn run(session: &Session, arguments: SetupArgs) -> Result<Answer, Clie
 impl Setup<'_> {
     /// Runs every step that can still help. Only a home in another format
     /// stops the rest, because they would write to it.
-    async fn run_steps(&mut self, config: &ConfigStore) -> bool {
+    async fn run_steps(&mut self, config: &ConfigStore, embedder: Option<&str>) -> bool {
         let mut ok = true;
-        for (step, _, hard) in STEPS {
+        for (step, _, _) in STEPS {
             let starts = !self.arguments.in_process;
             let outcome = match step {
                 "migrator.migrate" => self.upgrade_home(),
-                "config" => self.write_settings(config),
+                "config" => self.write_settings(config).await,
                 "installer" | "daemon" if !starts => skipped("setup starts no daemon"),
                 "installer" => check_programs(),
-                "embeddings.model" => prepare_model(config).await,
-                "pot.default" => self.create_pot(),
+                "embeddings.model" => {
+                    let model = self.arguments.embedding_model.as_deref();
+                    prepare_model(config, embedder, model).await
+                }
+                "pot.default" => self.choose_pot(),
                 "daemon" => self.start_daemon().await,
                 "source" => self.register_repository().await,
                 _ => self.install_skills(),
             };
-            let hard = hard && (starts || !matches!(step, "installer" | "daemon"));
+            let hard = self.arguments.needs(step, embedder);
             let failed = !self.report(step, hard, outcome);
             ok &= !(failed && hard);
+            self.keeps_embedder |= failed && hard && step == "embeddings.model";
             if failed && step == "migrator.migrate" {
                 break;
             }
@@ -259,23 +319,42 @@ impl Setup<'_> {
         }
     }
 
-    fn write_settings(&self, config: &ConfigStore) -> Outcome {
+    async fn write_settings(&mut self, config: &ConfigStore) -> Outcome {
         config.set("profile", "local", None)?;
+        let now = || -> Result<Vec<_>, LocalStateError> {
+            let read = |key| Ok(config.resolve(key, None, None)?.value);
+            DAEMON_SETTINGS.into_iter().map(read).collect()
+        };
+        let before = now()?;
         let arguments = &self.arguments;
         for (key, value) in [
             ("backend", arguments.backend.as_deref()),
-            ("embedder", arguments.embeddings.as_deref().map(mode)),
+            ("embedder", arguments.embedder()),
             ("embedding_model", arguments.embedding_model.as_deref()),
         ] {
-            if let Some(value) = value {
+            let keeps = self.keeps_embedder && key != "backend";
+            if let Some(value) = value.filter(|_| !keeps) {
                 config.set(key, value, None)?;
             }
         }
-        done(config.path().display().to_string())
+        let home = &self.session.home;
+        self.is_daemon_old = before != now()? && Daemon::connect(home, false).await.is_ok();
+        let path = config.path().display().to_string();
+        done(match self.keeps_embedder {
+            true => format!("{path}, with the embedding settings from before"),
+            false => path,
+        })
     }
 
-    fn create_pot(&self) -> Outcome {
-        let (pot, created) = self.session.pots().create(&self.pot, true)?;
+    /// Makes the pot active, and creates it if the name is new. The steps after
+    /// this one use its ID.
+    fn choose_pot(&mut self) -> Outcome {
+        let pots = self.session.pots();
+        let (pot, created) = match pots.load()?.pots.contains_key(&self.pot) {
+            true => (pots.use_pot(&self.pot)?, false),
+            false => pots.create(&self.pot, true)?,
+        };
+        self.pot.clone_from(&pot.pot_id);
         let word = if created { "created" } else { "found" };
         done(format!(
             "{word} '{}' ({}), now the active pot",
@@ -286,14 +365,18 @@ impl Setup<'_> {
     async fn start_daemon(&self) -> Outcome {
         let daemon = Daemon::connect(&self.session.home, true).await?;
         let status = daemon.status().await?;
+        let old = match self.is_daemon_old {
+            true => ". It still uses the settings from before",
+            false => "",
+        };
         done(format!(
-            "ready with the profile '{}' (pid {})",
+            "ready with the profile '{}' (pid {}){old}",
             status.backend_profile, status.pid
         ))
     }
 
     async fn register_repository(&self) -> Outcome {
-        let typed = self.arguments.repo.trim();
+        let typed = self.arguments.repo();
         if typed.is_empty() {
             return skipped("no repository was named");
         }
@@ -323,7 +406,7 @@ impl Setup<'_> {
     }
 
     fn install_skills(&self) -> Outcome {
-        let agent = self.arguments.agent.trim();
+        let agent = self.arguments.agent();
         if agent.eq_ignore_ascii_case("default") {
             return skipped("no agent was named");
         }
@@ -338,12 +421,25 @@ impl Setup<'_> {
         };
         let answer = skills::run(&self.session.home, action)?;
         let changed = answer["changed"].as_array().map_or(0, Vec::len);
-        done(format!("{changed} skills written for {agent}"))
+        let kept = &answer["metadata"]["preserved_user_edits"];
+        let kept: Vec<_> = kept.as_array().into_iter().flatten().collect();
+        let mut detail = format!("{changed} skills written for {agent}");
+        if !kept.is_empty() {
+            let kept: Vec<_> = kept.iter().filter_map(|id| id.as_str()).collect();
+            detail += &format!(
+                "; kept your own files of {}. 'potpie skills install <id> --agent {agent}' replaces them",
+                kept.join(", ")
+            );
+        }
+        done(detail)
     }
 
     /// What setup leaves to the user, because it needs a decision.
     fn next_steps(&self) -> Vec<&'static str> {
         let mut next = vec!["run 'potpie status' to see what the pot has"];
+        if self.is_daemon_old {
+            next.insert(0, "run 'potpie daemon restart' to use the new settings");
+        }
         let accounts = accounts::Store::open().load();
         if !accounts.is_ok_and(|accounts| accounts::has_github(&accounts)) {
             next.push("run 'potpie github login' to read your repositories");
@@ -381,20 +477,24 @@ fn check_programs() -> Outcome {
 }
 
 /// Fetches the model and loads it as the daemon will, so that a problem shows
-/// here.
-async fn prepare_model(config: &ConfigStore) -> Outcome {
-    let wanted = config.resolve("embedder", None, None)?.value;
-    let wanted = wanted.as_deref().and_then(EmbedderMode::parse);
-    if matches!(wanted, Some(EmbedderMode::None | EmbedderMode::Local)) {
+/// here, before the settings change.
+async fn prepare_model(
+    config: &ConfigStore,
+    embedder: Option<&str>,
+    model: Option<&str>,
+) -> Outcome {
+    let wanted = embedder.and_then(EmbedderMode::parse).unwrap_or_default();
+    if matches!(wanted, EmbedderMode::None | EmbedderMode::Local) {
         return skipped("this embedding mode needs no model");
     }
-    let model = config.resolve("embedding_model", None, None)?.value;
-    let model = model.as_deref().unwrap_or(DEFAULT_ONNX_MODEL_ID);
+    let stored = config.resolve("embedding_model", None, None)?.value;
+    let model = model.or(stored.as_deref());
+    let model = model.unwrap_or(DEFAULT_ONNX_MODEL_ID);
     let cache = embedding_cache(config);
     let is_new = OnnxEmbedder::is_runtime_compiled() && crate::model::fetch(&cache, model).await?;
     let unavailable =
         |error: String| ClientError::unavailable("embedding_model_unavailable", error, None);
-    let loaded = build_embedder_from_config(config);
+    let loaded = ConfigurableEmbedder::resolve(wanted, Some(model), &cache);
     match loaded.map_err(|error| unavailable(error.to_string()))? {
         Some(ConfigurableEmbedder::Onnx(one)) => {
             one.embed("ready")

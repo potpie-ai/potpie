@@ -57,7 +57,7 @@ async fn main() {
     };
 
     let ledger = Stream::from_env(|name| std::env::var(name).ok()).unwrap_or_else(|reason| {
-        eprintln!("potpie-daemon does not follow a ledger: {reason}");
+        potpie_cli::log!("potpie-daemon does not follow a ledger: {reason}");
         None
     });
 
@@ -73,7 +73,7 @@ async fn main() {
     let daemon = match RunningDaemon::start(config).await {
         Ok(d) => d,
         Err(err) => {
-            eprintln!("potpie-daemon failed to start: {err}");
+            potpie_cli::log!("potpie-daemon failed to start: {err}");
             std::process::exit(2);
         }
     };

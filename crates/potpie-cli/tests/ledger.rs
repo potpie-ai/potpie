@@ -182,6 +182,35 @@ impl Pot for LosesAnswer {
     }
 }
 
+/// Says of the first commit that a reset or a restore took it back.
+struct Undoes(ScopedPot, AtomicBool);
+
+impl Pot for Undoes {
+    async fn ask(&self, payload: Payload) -> Result<OperationResult, BoundaryError> {
+        let mut answer = self.0.call(payload).await?;
+        if let OperationResult::Commit(commit) = &mut answer {
+            if !self.1.swap(true, Ordering::SeqCst) {
+                commit.ok = false;
+                commit.status = "undone".to_owned();
+            }
+        }
+        Ok(answer)
+    }
+}
+
+/// LED-5: an undone plan is no reason to refuse its merge.
+#[tokio::test]
+async fn a_merge_whose_plan_was_undone_asks_for_another_one() {
+    let ledger = Ledger::start(vec![delivery("a", &merged(1))]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let pot = Undoes(open_pot(dir.path()), AtomicBool::new(false));
+    let mut follower = Follower::open(dir.path(), ledger.stream(), pot)
+        .unwrap()
+        .unwrap();
+    let done = pass(&mut follower).await.unwrap();
+    assert_eq!((done.verified, &done.refused), (1, &Vec::new()));
+}
+
 #[test]
 fn a_journal_is_where_the_python_follower_left_it() {
     // Both names are from `stream_directory` in `ledger_follow.py`.

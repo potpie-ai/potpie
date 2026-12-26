@@ -132,9 +132,14 @@ impl Engine {
                 allowed: None,
             },
             actor: actor.into(),
+            admission: None,
         }
     }
 }
+
+/// Says whether a pot still takes an operation. It is asked in the turn of the
+/// operation, when nothing that excludes it can run.
+pub type Admission = Arc<dyn Fn(Operation) -> Result<(), BoundaryError> + Send + Sync>;
 
 /// Who asks, and which source they write from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -159,9 +164,18 @@ pub struct ScopedPot {
     engine: Engine,
     reader: Reader,
     actor: Actor,
+    admission: Option<Admission>,
 }
 
 impl ScopedPot {
+    /// Asks `admission` before each operation, because a host can retire a pot
+    /// while an operation waits for its turn.
+    #[must_use]
+    pub fn admitted_by(mut self, admission: Admission) -> Self {
+        self.admission = Some(admission);
+        self
+    }
+
     /// Restricts the view to `allowed`. A second call can only take more away
     /// (`VIS-3`).
     #[must_use]
@@ -260,7 +274,12 @@ impl ScopedPot {
             // Taken after the locks, so whoever has a slot never waits for a
             // lock of someone who waits for a slot.
             let _slot = shared.slots.acquire().await.map_err(|_| stopped())?;
-            let run = tokio::task::spawn_blocking(move || work(&pot));
+            let run = tokio::task::spawn_blocking(move || {
+                if let Some(admission) = &pot.admission {
+                    admission(operation)?;
+                }
+                work(&pot)
+            });
             run.await.map_err(|_| stopped())?
         });
         running.await.map_err(|_| stopped())?

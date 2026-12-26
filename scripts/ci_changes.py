@@ -18,7 +18,7 @@ RULES = (
     ((".github/workflows/docs-*.yml", ".github/*.md"), ()),
     ((".github/workflows/ledger-image.yml", ".github/workflows/release_*.yml"), ()),
     (("spec/*", "sdk/*", "ui/*"), ("rust",)),
-    (("scripts/*.sh", "scripts/install.ps1", "scripts/test_upgrades.py"), ("rust",)),
+    (("scripts/*.sh", "scripts/*.ps1", "scripts/test_upgrades.py"), ("rust",)),
     # `potpie/parsing` builds this crate as a Python module.
     (("crates/potpie-parsing/*",), JOBS),
     # The Python contract tests start the native programs.

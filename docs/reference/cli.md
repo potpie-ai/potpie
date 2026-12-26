@@ -58,7 +58,7 @@ Document scope requires `--include resources` alone because the summary reader d
 
 | Command | Purpose |
 | --- | --- |
-| `potpie login` | Sign in to Potpie in the browser. Options: `--api-key` stores a key instead, `--url` sets the API URL for that key. |
+| `potpie login` | Sign in to Potpie in the browser. Options: `--api-key` stores a key instead, `--url` sets the API URL for that key. `potpie logout` revokes the key at that URL. |
 | `potpie logout` | Remove Potpie account credentials. |
 | `potpie whoami` | Show the identity that the current host sees. |
 | `potpie auth status` | Show integration connections. Option: `--verify` makes a read-only API call to each connected provider. |
@@ -185,7 +185,7 @@ Skills use these commands to read and write the graph directly.
 | `potpie graph rollback --to <commit-id> --expected-head <id> --preview` | Preview a rollback of every commit after the target. |
 | `potpie graph apply-preview <preview-id>` | Apply a revert or rollback preview. Option: `--yes`. See [Confirm destructive commands](#confirm-destructive-commands). |
 | `potpie graph journal-status` | Show change journal coverage and limits. |
-| `potpie graph disable-rollback` | Turn off rollback and keep the change journal. Admin only. |
+| `potpie graph disable-rollback` | Turn off rollback for good and keep the change journal. Asks first, unless you pass `--yes`. Admin only. |
 | `potpie graph rebuild-commits` | Rebuild the commit listing index. Admin only. |
 | `potpie graph inbox add\|list\|show\|claim\|mark-applied\|mark-rejected\|close` | Manage pending graph work. |
 | `potpie graph quality <report>` | Read-only reports: `summary`, `duplicate-candidates`, `stale-facts`, `conflicting-claims`, `orphan-entities`, `low-confidence`, `entity-label-drift`, `projection-drift`. |

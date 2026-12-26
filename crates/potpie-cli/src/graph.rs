@@ -25,8 +25,15 @@ use crate::{confirm, parse_scope};
 
 const RECEIPT_READS: usize = 3;
 const RECEIPT_INTERVAL: Duration = Duration::from_millis(500);
-/// The states in which a plan stays.
-const SETTLED: [&str; 5] = ["committed", "conflict", "invalid", "expired", "abandoned"];
+/// The states in which the outcome of a plan is known.
+const SETTLED: [&str; 6] = [
+    "committed",
+    "conflict",
+    "invalid",
+    "expired",
+    "abandoned",
+    "undone",
+];
 
 #[derive(Debug, Subcommand)]
 pub enum InboxCmd {
@@ -368,7 +375,10 @@ pub enum GraphCmd {
         yes: bool,
     },
     /// Turn rollback off for good. The journal still records every commit.
-    DisableRollback,
+    DisableRollback {
+        #[arg(long, short)]
+        yes: bool,
+    },
     /// Find claims and entities that need attention.
     Quality {
         #[command(subcommand)]
@@ -441,6 +451,13 @@ pub async fn run_graph(session: &Session, action: GraphCmd, command: String) -> 
         pot_id: named_pot(session).await,
         ..Notes::default()
     };
+    // Each step of the command must mean the pot that the answer names, also if
+    // someone activates another one meanwhile.
+    let pinned = match (&notes.pot_id, session.origin) {
+        (Some(pot), Origin::Local) => session.pinned(pot.clone()).ok(),
+        _ => None,
+    };
+    let session = pinned.as_ref().unwrap_or(session);
     match run(session, action, &mut notes).await.map(document) {
         Ok(mut result) => {
             // A managed host names the pot in its answer.
@@ -846,11 +863,11 @@ async fn run(
             };
             let bytes = serde_json::to_vec_pretty(&snapshot.payload)
                 .map_err(|e| ClientError::validation("encode_error", e.to_string()))?;
-            // A failure leaves the file from before as it was.
-            let partial = PathBuf::from(format!("{}.partial", file.display()));
-            std::fs::write(&partial, bytes)
-                .and_then(|()| std::fs::rename(&partial, &file))
-                .map_err(|e| ClientError::validation("io_error", e.to_string()))?;
+            // Another program can have made the file during the export.
+            crate::publish(&file, &bytes, overwrite).map_err(|e| {
+                let message = format!("cannot write {}: {e}", file.display());
+                ClientError::validation("io_error", message)
+            })?;
             Ok(snapshot_answer(
                 &file,
                 &snapshot.format_version,
@@ -982,7 +999,11 @@ async fn run(
                 )
                 .await
         }
-        GraphCmd::DisableRollback => {
+        GraphCmd::DisableRollback { yes } => {
+            let pot = crate::pots::pot_id(session, session.selector().await?).await?;
+            let what = format!("nobody can roll back a commit of the pot {pot} after this");
+            confirm(session, yes, "--yes", &what)?;
+            let session = &session.pinned(pot)?;
             session
                 .call(Operation::DisableRollback, serde_json::json!({}))
                 .await

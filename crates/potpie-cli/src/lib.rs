@@ -15,7 +15,9 @@
 //! The library holds what both programs and the tests link: `runtime` and
 //! `daemon`. The commands live in the `potpie` program.
 
-#![forbid(unsafe_code)]
+// Windows needs one call that is not in the standard library.
+#![cfg_attr(not(windows), forbid(unsafe_code))]
+#![cfg_attr(windows, deny(unsafe_code))]
 
 pub mod daemon;
 pub mod runtime;

@@ -121,7 +121,7 @@ Potpie 2.1 and earlier are Python packages, and they store their data in another
 
 Setup keeps pots, records, history, and documents, and moves the old files to `~/.potpie/backups`. A graph plan that was proposed and not committed becomes a conflict, so propose it again.
 
-To go back, run `potpie setup --restore-backup`. This works until the new release writes to the graph. After that, Potpie refuses, because the backup does not have the new records.
+To go back, run `potpie setup --restore-backup`. This works until the new release writes to the graph. After that, Potpie refuses, because the backup does not have the new records. It also refuses if the backup is damaged or the list of pots is incomplete. If you changed pots or settings since the upgrade, the answer names the files in `set_aside` that keep your changes.
 
 ## Uninstall
 
@@ -131,7 +131,7 @@ To remove the skills from your coding agent, run this command first:
 potpie skills remove --all --agent <agent>
 ```
 
-This command removes the global skills. If the agent has an instruction file, it also removes the Potpie block from that file. If you installed skills into a repository, also run it from the repository root with `--scope project --path .`.
+This command removes the global skills. It keeps files that you wrote or changed, and names their folders. If the agent has an instruction file, it also removes the Potpie block from that file. If you installed skills into a repository, also run it from the repository root with `--scope project --path .`.
 
 Stop the daemon, then delete the programs. On macOS and Linux:
 

@@ -8,6 +8,19 @@
 //! 3. `discovery.json`, `daemon.credential` (`0600`), and `daemon.pid` in
 //!    `$CONTEXT_ENGINE_HOME`, cleaned up strictly by `instance_id` on exit.
 
+/// Writes a line of the daemon's log, with its time.
+#[macro_export]
+macro_rules! log {
+    ($($text:tt)*) => {
+        eprintln!(
+            "{} {}",
+            // One word, as `potpie daemon logs --since` reads it.
+            potpie_core::protocol::Timestamp::now().to_string().replace(' ', "T"),
+            format_args!($($text)*)
+        )
+    };
+}
+
 mod follower;
 pub mod ui;
 
@@ -19,7 +32,7 @@ use std::sync::Arc;
 
 use crate::runtime::config::{
     generate_bearer_token, remove_daemon_records, write_daemon_records, ConfigStore,
-    DaemonDiscovery, DiscoveryTransport, LocalPotCatalog,
+    DaemonDiscovery, DiscoveryTransport, LocalPotCatalog, LocalStateError,
 };
 #[cfg(unix)]
 use crate::runtime::config::{private_folder, select_uds_path};
@@ -32,14 +45,15 @@ use crate::runtime::local::{
 };
 use crate::runtime::upgrade::hold_as_daemon;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use potpie_core::protocol::LifecycleState;
+use potpie_core::protocol::{LifecycleState, OperationResult, Payload};
 use potpie_engine::{Engine, ScopedPot};
 use potpie_store::DurabilityMode;
 use tokio::net::TcpListener;
@@ -102,6 +116,17 @@ impl RunningDaemon {
     /// Start the daemon: open `LmdbStore`, bind UI and operations listeners,
     /// mark coordinator `Ready`, and publish `discovery.json` + `daemon.credential`.
     pub async fn start(config: DaemonConfig) -> Result<Self, String> {
+        let mut config = config;
+        for (what, address) in [("--tcp", config.tcp_addr), ("the UI", Some(config.ui_addr))] {
+            // The credential and the graph would cross the network in the open.
+            if let Some(other) = address.filter(|address| !address.ip().is_loopback()) {
+                return Err(format!(
+                    "{what} can listen only on this machine, and {other} is not a loopback address"
+                ));
+            }
+        }
+        // Clients in other folders read this path in `discovery.json`.
+        config.home = std::path::absolute(&config.home).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&config.home)
             .map_err(|e| format!("failed to create home dir {}: {e}", config.home.display()))?;
 
@@ -111,7 +136,8 @@ impl RunningDaemon {
         let token = generate_bearer_token();
 
         let cfg_store = ConfigStore::new(&config.home);
-        let mut store_opts = local_store_options_from_config(&cfg_store);
+        let mut store_opts = local_store_options_from_config(&cfg_store)
+            .map_err(|e| format!("failed to read the settings: {e}"))?;
         store_opts.durability = config.durability;
         let embedder = build_embedder_from_config(&cfg_store)
             .map_err(|e| format!("failed to initialize embedder: {e}"))?;
@@ -121,23 +147,24 @@ impl RunningDaemon {
 
         let pots = LocalPotCatalog::new(&config.home);
         // Ensure a default pot exists if catalog is completely empty so first-run works immediately.
-        if pots.list_pots().map(|l| l.is_empty()).unwrap_or(false) {
-            let _ = pots.create("default", true);
+        let unreadable = |e: LocalStateError| format!("failed to read the pots: {e}");
+        if pots.list_pots().map_err(unreadable)?.is_empty() {
+            pots.create("default", true)
+                .map_err(|e| format!("failed to create the default pot: {e}"))?;
         }
+        let known = pots.list_pots().map_err(unreadable)?;
 
         let ledger = config.ledger.filter(|stream| {
-            let pots = pots.list_pots().unwrap_or_default();
-            let is_there = pots
+            let is_there = known
                 .iter()
                 .any(|pot| pot.pot_id == stream.pot && !pot.archived);
             if !is_there {
-                eprintln!("potpie-daemon does not follow a ledger: LEDGER_POT_ID names no pot");
+                log!("potpie-daemon does not follow a ledger: LEDGER_POT_ID names no pot");
             }
             is_there
         });
 
-        let live = pots.list_pots().unwrap_or_default();
-        let live = live.into_iter().filter(|pot| !pot.archived);
+        let live = known.iter().filter(|pot| !pot.archived);
         let live: Vec<_> = live
             .map(|pot| engine.pot(pot.pot_id.as_str().into(), "daemon"))
             .collect();
@@ -168,7 +195,7 @@ impl RunningDaemon {
 
         let endpoint = Arc::new(OperationEndpoint::new(
             engine.clone(),
-            pots,
+            pots.clone(),
             identity,
             &token,
             CompatibilityPolicy::per_boot(&instance_id),
@@ -195,6 +222,7 @@ impl RunningDaemon {
         // Start operations server (`POST /v1/operations`) on UDS or TCP.
         let ops_router = Router::new()
             .route("/v1/operations", post(handle_operations))
+            .layer(DefaultBodyLimit::max(endpoint.max_request_bytes()))
             .with_state(Arc::clone(&endpoint));
         let (ops_stop_tx, ops_stop_rx) = oneshot::channel::<()>();
 
@@ -276,6 +304,7 @@ impl RunningDaemon {
         };
 
         engine.coordinator().set_ready();
+        clear_archived(&engine, &pots).await;
 
         let discovery = DaemonDiscovery::new(
             &config.home,
@@ -287,7 +316,7 @@ impl RunningDaemon {
             .map_err(|e| format!("failed to write daemon records: {e}"))?;
 
         let following = ledger.map(|stream| {
-            let pot = engine.pot(stream.pot.as_str().into(), "ledger");
+            let pot = pots.open(&engine, stream.pot.as_str().into(), "ledger");
             Following::start(config.home.clone(), stream, pot)
         });
 
@@ -347,6 +376,26 @@ impl RunningDaemon {
     }
 }
 
+/// Ends what an archiving that stopped halfway left (`SEL-7`).
+async fn clear_archived(engine: &Engine, pots: &LocalPotCatalog) {
+    for id in pots.uncleared().unwrap_or_default() {
+        let pot = engine.pot(id.as_str().into(), "daemon");
+        let reset = pot.call(Payload::ResetContext(Default::default())).await;
+        let done = match reset {
+            Ok(OperationResult::ResetContext(done)) if done.reset => pots.cleared(&id),
+            Ok(_) => continue,
+            Err(error) => {
+                let why = error.message;
+                log!("potpie-daemon could not clear the archived pot {id}: {why}");
+                continue;
+            }
+        };
+        if let Err(error) = done {
+            log!("potpie-daemon could not note that the pot {id} is clear: {error}");
+        }
+    }
+}
+
 /// Embeds what an upgrade, a crash or another embedder left (`IDX-9`). Searches
 /// go on meanwhile, so each step is small.
 fn embed_waiting(pots: &[ScopedPot], is_stopping: &AtomicBool) {
@@ -360,7 +409,7 @@ fn embed_waiting(pots: &[ScopedPot], is_stopping: &AtomicBool) {
                 Ok(false) => break,
                 Err(error) => {
                     let id = pot.pot_id().as_str();
-                    eprintln!("potpie-daemon left claims of {id} without vectors: {error}");
+                    log!("potpie-daemon left claims of {id} without vectors: {error}");
                     break;
                 }
             }
@@ -371,7 +420,7 @@ fn embed_waiting(pots: &[ScopedPot], is_stopping: &AtomicBool) {
 async fn handle_operations(
     State(endpoint): State<Arc<OperationEndpoint>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let mut lower_headers = BTreeMap::new();
     for (k, v) in &headers {
@@ -379,7 +428,11 @@ async fn handle_operations(
             lower_headers.insert(k.as_str().to_ascii_lowercase(), val.to_string());
         }
     }
-    let resp = endpoint.handle(&body, &lower_headers).await;
+    let resp = match body {
+        Ok(body) => endpoint.handle(&body, &lower_headers).await,
+        Err(cut) if cut.status() == StatusCode::PAYLOAD_TOO_LARGE => endpoint.refuse_too_large(),
+        Err(cut) => return cut.into_response(),
+    };
     let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut builder = Response::builder().status(status);
     for (k, v) in resp.headers {
@@ -602,9 +655,11 @@ mod tests {
         let handoff: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let code = handoff["code"].as_str().unwrap();
 
-        let (st, hdrs, _) =
-            http_tcp(ui_addr, "GET", &format!("/ui?k={code}"), &host, &[], vec![]).await;
+        // The page goes on with the pot that the address names.
+        let asked = format!("/ui?host=local&pot=a%26b&k={code}");
+        let (st, hdrs, _) = http_tcp(ui_addr, "GET", &asked, &host, &[], vec![]).await;
         assert_eq!(st, 303);
+        assert_eq!(hdrs["location"], "/ui?host=local&pot=a%26b");
         let set_cookie = hdrs
             .get("set-cookie")
             .unwrap()
@@ -639,6 +694,83 @@ mod tests {
         daemon.shutdown().await;
         assert!(!dir.path().join("discovery.json").exists());
         assert!(!dir.path().join("daemon.credential").exists());
+    }
+
+    #[tokio::test]
+    async fn a_daemon_starts_only_with_state_that_it_can_read() {
+        let start = |home: &std::path::Path| RunningDaemon::start(DaemonConfig::for_home(home));
+        for file in ["pots.json", "config.json"] {
+            let dir = tempdir().unwrap();
+            start(dir.path()).await.unwrap().shutdown().await;
+            std::fs::write(dir.path().join(file), "{").unwrap();
+            let refused = start(dir.path()).await.err().unwrap();
+            assert!(refused.contains(file), "{refused}");
+            assert!(!dir.path().join("discovery.json").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_daemon_listens_only_on_this_machine() {
+        let dir = tempdir().unwrap();
+        let open = SocketAddr::from(([0, 0, 0, 0], 0));
+        let mut config = DaemonConfig::for_home(dir.path());
+        config.tcp_addr = Some(open);
+        assert!(RunningDaemon::start(config).await.is_err());
+        let mut config = DaemonConfig::for_home(dir.path());
+        config.ui_addr = open;
+        assert!(RunningDaemon::start(config).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_socket_takes_what_the_protocol_allows() {
+        let dir = tempdir().unwrap();
+        let daemon = RunningDaemon::start(DaemonConfig::for_home(dir.path()))
+            .await
+            .unwrap();
+        let sock = PathBuf::from(&daemon.discovery.transport.address);
+        // The quotes of the JSON string count too.
+        let text = |bytes: usize| "x".repeat(bytes - 2).into();
+        let limit = 64 << 20;
+        let (status, read) = http_uds(&sock, &daemon.token, text(limit)).await;
+        assert_eq!(status, 400);
+        assert_ne!(read["outcome"]["error"]["code"], "request_too_large");
+        let (status, refused) = http_uds(&sock, &daemon.token, text(limit + 1)).await;
+        assert_eq!(status, 413);
+        assert_eq!(refused["outcome"]["error"]["code"], "request_too_large");
+        daemon.shutdown().await;
+    }
+
+    /// SEL-7: the archiving stopped after the pot was retired.
+    #[tokio::test]
+    async fn a_daemon_clears_a_pot_whose_archiving_stopped() {
+        let dir = tempdir().unwrap();
+        let pots = LocalPotCatalog::new(dir.path());
+        let (pot, _) = pots.create("shop", true).unwrap();
+        let start = || RunningDaemon::start(DaemonConfig::for_home(dir.path()));
+        let counts = |daemon: &RunningDaemon| {
+            let pot = daemon.engine.pot(pot.pot_id.as_str().into(), "test");
+            async move { pot.status().await.unwrap().counts["claims"] }
+        };
+        let daemon = start().await.unwrap();
+        let note = serde_json::json!({
+            "record_type": "preference", "summary": "use uv for Python",
+            "details": { "policy_kind": "tooling", "prescription": "use uv for Python" },
+        });
+        let writer = pots.open(&daemon.engine, pot.pot_id.as_str().into(), "test");
+        let record = || writer.record(serde_json::from_value(note.clone()).unwrap());
+        record().await.unwrap();
+        pots.archive("shop").unwrap();
+        // This caller chose the pot while it was live.
+        assert_eq!(record().await.unwrap_err().code, "pot_archived");
+        assert!(counts(&daemon).await > 0);
+        drop(writer);
+        daemon.shutdown().await;
+
+        let daemon = start().await.unwrap();
+        assert_eq!(counts(&daemon).await, 0);
+        assert!(pots.uncleared().unwrap().is_empty());
+        daemon.shutdown().await;
     }
 
     #[tokio::test]

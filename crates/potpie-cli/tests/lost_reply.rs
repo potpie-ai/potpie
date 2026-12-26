@@ -35,6 +35,19 @@ fn read_message(stream: &mut UnixStream) -> Vec<u8> {
     }
 }
 
+/// The same receipt, as a pot answers after a reset took the commit back.
+fn as_undone(reply: &[u8]) -> Vec<u8> {
+    let head = reply.windows(4).position(|four| four == b"\r\n\r\n");
+    let mut body: Value = serde_json::from_slice(&reply[head.unwrap() + 4..]).unwrap();
+    let receipt = &mut body["outcome"]["value"];
+    assert_eq!(receipt["status"], "committed", "{receipt}");
+    receipt["status"] = "undone".into();
+    receipt["ok"] = false.into();
+    let body = body.to_string();
+    let head = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close";
+    format!("{head}\r\ncontent-length: {}\r\n\r\n{body}", body.len()).into_bytes()
+}
+
 fn cli(home: &Path, args: &[&str]) -> (i32, Value) {
     let out = Command::new(env!("CARGO_BIN_EXE_potpie"))
         .arg("--home")
@@ -69,8 +82,10 @@ async fn a_lost_commit_reply_ends_in_its_receipt_or_in_unknown() {
     std::fs::write(&discovery, found.to_string()).unwrap();
     let commits = Arc::new(AtomicUsize::new(0));
     let hide_receipt = Arc::new(AtomicUsize::new(0));
+    let undo = Arc::new(AtomicUsize::new(0));
     let listener = UnixListener::bind(&proxy).unwrap();
     let (seen, hidden) = (Arc::clone(&commits), Arc::clone(&hide_receipt));
+    let undone = Arc::clone(&undo);
     std::thread::spawn(move || {
         for client in listener.incoming() {
             let mut client = client.unwrap();
@@ -85,6 +100,10 @@ async fn a_lost_commit_reply_ends_in_its_receipt_or_in_unknown() {
                 continue;
             }
             if is("commit_status") && hidden.load(Ordering::SeqCst) == 1 {
+                continue;
+            }
+            if is("commit_status") && undone.load(Ordering::SeqCst) == 1 {
+                client.write_all(&as_undone(&reply)).unwrap();
                 continue;
             }
             client.write_all(&reply).unwrap();
@@ -116,6 +135,15 @@ async fn a_lost_commit_reply_ends_in_its_receipt_or_in_unknown() {
     assert_eq!(done["result"]["verification"]["ok"], true, "{done}");
     assert_eq!(commits.load(Ordering::SeqCst), 1);
 
+    // Someone reset the pot before the CLI read the receipt. That is an answer.
+    undo.store(1, Ordering::SeqCst);
+    let plan = propose("service:queue");
+    let (code, undone) = cli(home, &["graph", "commit", &plan]);
+    assert_eq!(code, 1, "{undone}");
+    assert_eq!(undone["error"]["code"], "undone", "{undone}");
+    assert_eq!(commits.load(Ordering::SeqCst), 2);
+    undo.store(0, Ordering::SeqCst);
+
     // Without a receipt the CLI says that it does not know, and stops.
     hide_receipt.store(1, Ordering::SeqCst);
     let plan = propose("service:db");
@@ -127,5 +155,5 @@ async fn a_lost_commit_reply_ends_in_its_receipt_or_in_unknown() {
         next.contains(&format!("graph history --plan {plan}")),
         "{next}"
     );
-    assert_eq!(commits.load(Ordering::SeqCst), 2);
+    assert_eq!(commits.load(Ordering::SeqCst), 3);
 }

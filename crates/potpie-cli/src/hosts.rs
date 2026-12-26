@@ -238,6 +238,14 @@ impl Registry {
         self.environment.url.as_deref().map(str::trim)
     }
 
+    /// What wins over a stored address. An address that cannot be used can hold
+    /// a key, so only its variable is named.
+    fn shadow(&self) -> Option<&str> {
+        let url = self.environment_url()?;
+        let opt_in = self.environment.opt_in.as_deref();
+        Some(check_url(url, opt_in).map_or(URL_ENV, |_| url))
+    }
+
     fn read(&self) -> Result<JsonMap, ClientError> {
         let unreadable = |reason: String| ClientError {
             next_action: Some(format!(
@@ -515,7 +523,7 @@ pub async fn run_host(hosts: &Registry, action: HostCmd) -> Result<Value, Client
                 "endpoint": host.base_url,
                 "checked": !no_check,
                 "allow_insecure_host": host.allow_insecure_host,
-                "shadowed_by_env": hosts.environment_url(),
+                "shadowed_by_env": hosts.shadow(),
             });
             // Nothing is stored before the check, so a typo cannot cost a
             // working address and the only copy of its key.

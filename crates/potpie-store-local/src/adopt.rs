@@ -7,8 +7,8 @@ use potpie_core::claims::ClaimRow;
 use potpie_core::mutations::MutationBatch;
 use potpie_store::delta::Change;
 use potpie_store::{
-    Documents, GraphEntity, InboxItem, MutationReceipt, PlanRecord, PotId, ResourceStore, Revision,
-    StoreError,
+    Documents, GraphEntity, InboxItem, MutationReceipt, PlanRecord, PlanStatus, PotId,
+    ResourceStore, Revision, StoreError,
 };
 use rusqlite::params;
 use serde::de::DeserializeOwned;
@@ -33,6 +33,17 @@ pub struct WholePot {
 impl WholePot {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Whether nobody ever wrote to the pot. A plan that nobody started to
+    /// commit is no write.
+    pub fn is_unwritten(&self) -> bool {
+        !self.plans.iter().any(|(plan, _)| is_started(plan))
+            && self.revision == Revision::default()
+            && self.entities.is_empty()
+            && self.claims.is_empty()
+            && self.receipts.is_empty()
+            && self.inbox.is_empty()
     }
 
     /// Puts the lists in their order. Two records with one ID are refused.
@@ -63,6 +74,10 @@ impl WholePot {
         by("plan", &mut self.plans, |one| one.0.plan_id.as_str())?;
         by("inbox item", &mut self.inbox, |one| &one.item_id)
     }
+}
+
+fn is_started(plan: &PlanRecord) -> bool {
+    matches!(plan.status, PlanStatus::Committing | PlanStatus::Committed)
 }
 
 impl LmdbStore {
@@ -155,7 +170,8 @@ impl LmdbStore {
         Ok(pot)
     }
 
-    /// A hash of everything that a caller can write in a pot.
+    /// A hash of everything that a caller wrote in a pot. A plan that nobody
+    /// started to commit is not in it.
     pub fn content_hash(&self, pot_id: &PotId) -> Result<String, StoreError> {
         let db = self.pool.get_or_open(pot_id)?;
         db.read_txn(|txn| {
@@ -163,9 +179,15 @@ impl LmdbStore {
             hash.update(db.read_revision(txn)?.0.to_be_bytes());
             let journal = db.read_journal_state(txn)?;
             hash.update(encode(&journal)?);
-            for table in [&db.plans, &db.inbox, &db.receipts, &db.previews] {
+            for (at, table) in [&db.plans, &db.inbox, &db.receipts, &db.previews]
+                .into_iter()
+                .enumerate()
+            {
                 for item in table.iter(txn).map_err(map_heed_err)? {
                     let (key, bytes) = item.map_err(map_heed_err)?;
+                    if at == 0 && !is_started(&decode(bytes)?) {
+                        continue;
+                    }
                     for part in [key.as_bytes(), bytes] {
                         hash.update((part.len() as u64).to_be_bytes());
                         hash.update(part);

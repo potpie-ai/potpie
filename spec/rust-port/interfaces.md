@@ -17,13 +17,13 @@ What people, programs and stores can rely on. `README.md` lists the decisions be
 | Rule | What holds |
 | --- | --- |
 | CLI-1 | Every command and flag in `tests/contracts/cli_surface.json` exists. A script for the Python CLI finds it, also when the flag does nothing here. |
-| CLI-2 | With `--json`, stdout has exactly one JSON value. An error outside `graph` is `{code, message, detail, recommended_next_action}`, without a wrapper. Prompts, progress and warnings go to stderr. |
+| CLI-2 | With `--json`, stdout has exactly one JSON value. An error outside `graph` is `{code, message, detail, recommended_next_action}`, without a wrapper. Prompts, progress and warnings go to stderr. No output repeats a stored or typed address with its user, query or fragment, which can hold a key. |
 | CLI-3 | Each `graph` command answers with one envelope: `ok`, `command`, `graph_contract_version`, `pot_id`, `result`, `warnings`, `unsupported`, `recommended_next_action`, and `error` only when `ok` is false. |
-| CLI-4 | `graph bulk apply` cuts its input into the same chunks each time. With `--idempotency-key`, each chunk gets a key of its own from it, so the same command after a failure writes nothing twice. A chunk whose plan conflicts gets a new plan, at most twice, because a conflict wrote nothing. A dry run commits nothing. |
+| CLI-4 | `graph bulk apply` cuts its input into the same chunks each time. With `--idempotency-key`, each chunk gets a key of its own from it, so the same command after a failure writes nothing twice. A chunk whose plan conflicts gets a new plan, at most twice, because a conflict wrote nothing. A dry run commits nothing and sends no key, so it cannot take the key of the real run. Its plans stay in the history of the pot and end after a second. The manifest is replaced as a whole and is never the input file. The command chooses its pot before it reads its input, and stays in it. |
 | CLI-5 | Only this machine reads the code of a checkout, and it sends none of it to a host. An answer without code still counts when the code cannot be read. |
 | CLI-6 | `telemetry` keeps the choice in the file that the Python release reads. An unreadable file counts as a refusal. This CLI sends nothing itself, so its sinks report `disabled`. |
-| CLI-7 | `setup` can run again at any time. It asks nothing, keeps a default pot that the user chose, and exits 3 if a hard step fails. Its first step upgrades a home of a Python release (UPG-1 to UPG-8 in `core-invariants.md`): `--reader` names the Python that reads a FalkorDB or Ladybug graph, and `--restore-backup` goes back. If that step fails, setup writes nothing more. `--dry-run` writes nothing at all. |
-| CLI-8 | `skills` replaces an edited skill only when the user asks for it. In the instructions of an agent it changes only its own note. |
+| CLI-7 | `setup` can run again at any time. It asks nothing, keeps a default pot that the user chose, and exits 3 if a hard step fails. A step is also hard if the user asked for what it does: `onnx` or a model by name, a repository, an agent. A value that does not exist is refused before the first step. The model loads before the settings change, and settings that do not load are not stored. Setup says if a running daemon still uses the old ones. Its first step upgrades a home of a Python release (UPG-1 to UPG-12 in `core-invariants.md`): `--reader` names the Python that reads a FalkorDB or Ladybug graph, and `--restore-backup` goes back. If that step fails, setup writes nothing more. `--dry-run` writes nothing at all, and cannot be combined with `--restore-backup`. |
+| CLI-8 | A file of a skill belongs to the user unless an install recorded what is in it now, or this build carries the same text. `skills` replaces such a file only when the user names the skill, and never removes one. It removes only empty folders. In the instructions of an agent it changes only its own note. |
 
 These differ from the Python CLI on purpose: `setup` has no wizard, a cancelled prompt exits 1 and not 130, `linear logout` without an account succeeds, and no command loads a `.env` file from the working directory.
 
@@ -42,10 +42,10 @@ These differ from the Python CLI on purpose: `setup` has no wizard, a cancelled 
 | Rule | What holds |
 | --- | --- |
 | ACC-1 | Accounts are in `credentials.json` and `integration_secrets.json`, which the Python release also reads. A change holds a lock, writes the token first, keeps unknown fields and never replaces a file that cannot be read. |
-| ACC-2 | A token goes only to HTTPS or loopback, and no redirect is followed. |
+| ACC-2 | A token goes only to HTTPS or loopback, and no redirect is followed. The addresses of Potpie come from the environment or from the build. A build without them refuses to sign in and guesses none. |
 | ACC-3 | The browser returns to a loopback address. Only the right path with the right state ends the sign-in. |
 | ACC-4 | A token is stored only after the service accepted it. |
-| ACC-5 | A sign-out removes the token here. A Potpie API key is first revoked on the server. |
+| ACC-5 | A sign-out removes every token of the service here. A Potpie API key is first revoked on the server that it was stored with, whatever the environment says now. A new Potpie sign-in removes the secrets and the address of the last one. |
 
 ### Supported Command Groups
 
@@ -64,7 +64,7 @@ These differ from the Python CLI on purpose: `setup` has no wizard, a cancelled 
 
 - Transport: local private Unix domain socket (`<home>/daemon.sock`, `0600`) or loopback TCP on Windows; HTTPS for managed hosts.
 - Auth: `Authorization: Bearer <token>` (256-bit per-boot local secret in `<home>/daemon.credential`).
-- Payload limit: `DEFAULT_MAX_REQUEST_BYTES = 64 MiB`; oversized payloads return `request_too_large`.
+- Payload limit: `DEFAULT_MAX_REQUEST_BYTES = 64 MiB`; the endpoint and its HTTP server share this limit, and oversized payloads return 413 with `request_too_large`. The clients refuse them before they send anything.
 - Handshake: `daemon.handshake` exchanges `protocol_min..=protocol_max`, `instance_id`, `lifecycle_state`, `capabilities`, `operation_catalog_fingerprint` and `compatibility_ticket` (PRO-11 and PRO-13 in `protocol.md`).
 - Evolution rules (matching `potpie/runtime/codec.py` and `tests/contracts/operation_schema_baseline.json`):
   - Requests omit default-valued fields recursively.
@@ -96,9 +96,14 @@ A refusal never looks like an outage: it has a code, and the same request gets i
 - Preserved JSON files (atomic temp-file + `fsync` + rename, `0600` on sensitive files, fail-closed on unreadable/corrupt JSON):
   - `config.json` (17 typed settings in `SETTINGS`, 5-layer precedence `request > pot > env > global > default`)
   - `cli_hosts.json` (active origin `local|managed`, managed endpoint + token + insecure opt-in, `.corrupt` quarantine on `host clear`)
-  - `discovery.json` (`schema_version: 1`), `daemon.credential`, `daemon.pid`, `daemon.runtime.lock`
+  - `discovery.json` (`schema_version: 1`), `daemon.credential`, `daemon.pid`, `daemon.runtime.lock`, `daemon.start.lock`
   - `skill_manifest_<agent>_<scope>.json`
   - `format.json` (home data format version + backup metadata)
+- **HOME-1 (Private files).** Only the owner can open these files, on Windows through an access list of their own. A client and the SDK refuse a `discovery.json` or a `daemon.credential` that belongs to another user, or that others can open on Unix, and one that names another machine. A linked file stays a link, and the permissions of the folder that it leads to do not change.
+- **HOME-2 (One start).** A client holds `daemon.start.lock` while it starts a daemon, and looks again for a running one first. So one stop ends what any number of starts began. The client reports why a daemon ended early, and `home_in_use` if a daemon that `discovery.json` does not lead to has the stores.
+- **HOME-3 (Bounded waits).** A daemon that does not answer a handshake or a control within 5 seconds is `daemon_unresponsive`. An operation has 15 minutes, and a change that got no answer is unknown (PRO-14).
+- **HOME-4 (Readable state).** A daemon is ready only after it read `config.json` and `pots.json`. A default is for a setting that is absent. In `pots.json`, each key equals the ID in its record.
+- **HOME-5 (Local listeners).** The daemon listens only on loopback addresses. It resolves its home first, so its socket has the same path for every client. A path that is too long for a socket is replaced by one in a private temporary folder.
 - Portable snapshot format: **Snapshot v2** (`format_version: "2"`, deterministic sorted entities and claims with physical `record_id` incarnation identities).
 
 ## 4. Engine (`potpie-engine`)
