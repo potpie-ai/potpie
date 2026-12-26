@@ -44,7 +44,7 @@ test: test-sdk ## Test the native programs, then the Python SDK
 
 test-sdk: ## Test the Python SDK against this checkout's debug build
 	cargo build --locked -p potpie-cli
-	uv run --no-project --isolated --with pytest --with ./sdk/python \
+	uv run --no-cache --no-project --isolated --with pytest --with ./sdk/python \
 	  python -m pytest -q -c /dev/null --rootdir sdk/python sdk/python/tests
 
 test-python: ## Test the Python that a managed host imports, the parser and the hosted ledger

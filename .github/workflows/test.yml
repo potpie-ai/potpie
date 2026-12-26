@@ -270,8 +270,9 @@ jobs:
       - name: Test the Python SDK on the oldest and newest Python
         run: |
           cargo build -p potpie-cli --locked
+          # With its cache, uv would test the SDK of an earlier run.
           for python in 3.10 3.14; do
-            uv run --no-project --isolated --python "$python" --with pytest --with ./sdk/python \
+            uv run --no-cache --no-project --isolated --python "$python" --with pytest --with ./sdk/python \
               python -m pytest -q -c /dev/null --rootdir sdk/python sdk/python/tests
           done
       - name: Build and lint with ONNX Runtime embeddings
