@@ -1,4 +1,5 @@
-//! Nudges, the check of a commit, and repairs (`NDG`, `VFY` and `FIX`).
+//! Nudges, the check of a commit, repairs and snapshots (`NDG`, `VFY`, `FIX` and
+//! `SNP`).
 
 use std::sync::Arc;
 
@@ -9,16 +10,19 @@ use potpie_store_api::{GraphSnapshot, PotId, Revision};
 use potpie_store_memory::{HashEmbedder, MemoryGraphStore, MemoryPlanStore};
 use serde_json::{json, Value};
 
-fn pot_with(graph: MemoryGraphStore) -> ScopedPot {
-    let engine = Engine::new(Stores {
+fn engine_with(graph: MemoryGraphStore) -> Engine {
+    Engine::new(Stores {
         graph: Arc::new(graph),
         plans: Arc::new(MemoryPlanStore::new()),
         embedder: Some(Arc::new(HashEmbedder::default())),
         inbox: None,
         resources: None,
         profile: "memory",
-    });
-    engine.pot("pot".into(), "test")
+    })
+}
+
+fn pot_with(graph: MemoryGraphStore) -> ScopedPot {
+    engine_with(graph).pot("pot".into(), "test")
 }
 
 fn ask(pot: &ScopedPot, operation: &str, payload: Value) -> Value {
@@ -148,4 +152,25 @@ fn a_repair_gives_entities_the_type_of_their_key() {
     let payload = json!({ "targets": ["everything"] }).to_string();
     let payload = decode_payload(Operation::Repair, &payload).unwrap();
     assert_eq!(pot.execute(payload).unwrap_err().code, "validation_error");
+}
+
+/// SNP-2: a snapshot of one pot goes into another pot that has records of its
+/// own, such as the pot of a teammate.
+#[test]
+fn a_snapshot_merges_into_a_pot_with_other_records() {
+    let engine = engine_with(MemoryGraphStore::new());
+    let mine = engine.pot("mine".into(), "test");
+    let theirs = engine.pot("theirs".into(), "test");
+    rule(&mine, "use uv");
+    rule(&theirs, "use ruff");
+    let claims = |pot: &ScopedPot| {
+        let status = ask(pot, "data_plane_status", json!({}));
+        status["counts"]["claims"].as_i64().unwrap()
+    };
+    let wanted = claims(&mine) + claims(&theirs);
+
+    let exported = ask(&mine, "export_snapshot", json!({ "version": 2 }));
+    let import = json!({ "version": 2, "payload": exported["payload"] });
+    ask(&theirs, "import_snapshot", import);
+    assert_eq!(claims(&theirs), wanted);
 }

@@ -501,6 +501,12 @@ pub fn claim_record_id(pot_id: &str, mutation_id: &str, index: usize) -> String 
     url_uuid(&format!("potpie:claim:{pot_id}:{mutation_id}:{index}"))
 }
 
+/// The record ID of an entity (`SNP-3`). It has the pot and the key in it, so
+/// no two entities of any pots share one.
+pub fn entity_record_id(pot_id: &str, entity_key: &str) -> String {
+    url_uuid(&format!("potpie:entity:{pot_id}:{entity_key}"))
+}
+
 /// The UUID of version 5 for `name` in the namespace of URLs.
 pub fn url_uuid(name: &str) -> String {
     const NAMESPACE_URL: u128 = 0x6ba7b811_9dad_11d1_80b4_00c04fd430c8;

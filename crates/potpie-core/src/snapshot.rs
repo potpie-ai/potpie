@@ -36,8 +36,6 @@ pub enum SnapshotError {
     DuplicateEntity(String),
     #[error("duplicate claim identity: {0}")]
     DuplicateClaim(String),
-    #[error("duplicate snapshot incarnation record_id: {0}")]
-    DuplicateRecordId(String),
     #[error("snapshot claims reference missing entities: {0:?}")]
     MissingEntities(Vec<String>),
     #[error("snapshot incarnation conflicts with target: {0}")]
@@ -51,6 +49,16 @@ pub struct SnapshotEntity {
     pub key: String,
     pub labels: Vec<String>,
     pub properties: BTreeMap<String, serde_json::Value>,
+}
+
+impl SnapshotEntity {
+    /// SNP-3: what the entity says, without the record ID that its pot gave it.
+    pub fn without_id(&self) -> Self {
+        let mut entity = self.clone();
+        entity.properties.remove("record_id");
+        entity.properties.remove("uuid");
+        entity
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -565,9 +573,6 @@ pub fn normalize_snapshot_v2(
         ));
     }
 
-    // Unique physical record_id across entities and claims.
-    snapshot_identity_index(&entities, &claims)?;
-
     entities.sort_by(|a, b| a.key.cmp(&b.key));
     claims.sort_by(|a, b| {
         a.snapshot_identity()
@@ -583,68 +588,19 @@ pub fn normalize_snapshot_v2(
     })
 }
 
-fn entity_record_id(entity: &SnapshotEntity) -> Result<Option<String>, SnapshotError> {
-    let rid = extract_opt_nonempty_string(
-        entity.properties.get("record_id"),
-        "entity.properties.record_id",
-    )?;
-    let uuid =
-        extract_opt_nonempty_string(entity.properties.get("uuid"), "entity.properties.uuid")?;
-    Ok(rid.or(uuid))
-}
-
-fn snapshot_identity_index(
-    entities: &[SnapshotEntity],
-    claims: &[SnapshotClaim],
-) -> Result<BTreeMap<String, (&'static str, String)>, SnapshotError> {
-    let mut seen: BTreeMap<String, (&'static str, String)> = BTreeMap::new();
-    for entity in entities {
-        if let Some(rid) = entity_record_id(entity)? {
-            if seen
-                .insert(rid.clone(), ("entity", entity.key.clone()))
-                .is_some()
-            {
-                return Err(SnapshotError::DuplicateRecordId(rid));
-            }
-        }
-    }
-    for claim in claims {
-        if let Some(rid) = claim.record_identity()? {
-            if seen
-                .insert(rid.clone(), ("claim", claim.claim_key.clone()))
-                .is_some()
-            {
-                return Err(SnapshotError::DuplicateRecordId(rid));
-            }
-        }
-    }
-    Ok(seen)
-}
-
 /// SNP-2: Validate merging an incoming Snapshot v2 into existing entities and claims.
 pub fn validate_snapshot_merge(
     existing_entities: &[SnapshotEntity],
     existing_claims: &[SnapshotClaim],
     incoming: &SnapshotV2,
 ) -> Result<(), SnapshotError> {
-    let existing_ids = snapshot_identity_index(existing_entities, existing_claims)?;
-    let incoming_ids = snapshot_identity_index(&incoming.entities, &incoming.claims)?;
-
-    for (rid, logical) in incoming_ids {
-        if let Some(prev_logical) = existing_ids.get(&rid) {
-            if prev_logical != &logical {
-                return Err(SnapshotError::MergeConflict(rid));
-            }
-        }
-    }
-
     let existing_entity_map: BTreeMap<&str, &SnapshotEntity> = existing_entities
         .iter()
         .map(|e| (e.key.as_str(), e))
         .collect();
     for entity in &incoming.entities {
         if let Some(&prior) = existing_entity_map.get(entity.key.as_str()) {
-            if prior != entity {
+            if prior.without_id() != entity.without_id() {
                 return Err(SnapshotError::MergeConflict(entity.key.clone()));
             }
         }
@@ -749,11 +705,10 @@ mod tests {
         assert!(validate_snapshot_merge(&snap.entities, &snap.claims, &snap).is_ok());
 
         let mut reassigned = snap.clone();
-        reassigned.entities[0].key = "service:other".into();
-        reassigned.claims[0].subject_key = "service:other".into();
+        reassigned.claims[0].claim_key = "claim:pot-1:other".into();
         assert!(matches!(
             validate_snapshot_merge(&snap.entities, &snap.claims, &reassigned),
-            Err(SnapshotError::MergeConflict(id)) if id == "ent-1"
+            Err(SnapshotError::MergeConflict(key)) if key == "claim:pot-1:other"
         ));
     }
 }
