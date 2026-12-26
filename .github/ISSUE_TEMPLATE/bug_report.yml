@@ -43,11 +43,10 @@ body:
       label: Install source
       description: How are you running Potpie locally?
       options:
-        - uv tool install potpie (no extras)
-        - uv tool install with extras, e.g. 'potpie[all]'
-        - pip or pipx from PyPI
+        - Install script
+        - Archive from the releases page
+        - Python release (2.1 or earlier) from PyPI
         - Source checkout
-        - Editable/local build
         - Other
     validations:
       required: true
@@ -56,8 +55,8 @@ body:
     id: system
     attributes:
       label: System
-      description: Share your operating system and Python version.
-      placeholder: "macOS 15.5, Python 3.13.5"
+      description: Share your operating system and processor.
+      placeholder: "macOS 15.5, Apple Silicon"
     validations:
       required: true
 

@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://docs.potpie.ai"><img src="https://img.shields.io/badge/Docs-potpie.ai-111827?style=for-the-badge&logo=readthedocs&logoColor=white&labelColor=22c55e" alt="Docs"></a>
   <a href="https://github.com/potpie-ai/potpie/actions/workflows/test.yml"><img src="https://img.shields.io/github/actions/workflow/status/potpie-ai/potpie/test.yml?branch=main&style=for-the-badge&label=Tests&logo=githubactions&logoColor=white&labelColor=111827" alt="Tests"></a>
-  <a href="https://pypi.org/project/potpie/"><img src="https://img.shields.io/pypi/v/potpie?style=for-the-badge&label=PyPI&logo=pypi&logoColor=white&labelColor=111827&color=3775A9" alt="PyPI"></a>
+  <a href="https://github.com/potpie-ai/potpie/releases/latest"><img src="https://img.shields.io/github/v/release/potpie-ai/potpie?style=for-the-badge&label=Release&logo=github&logoColor=white&labelColor=111827&color=3775A9" alt="Release"></a>
   <a href="https://discord.gg/ryk5CMD5v6"><img src="https://img.shields.io/badge/Discord-Join-5865F2?style=for-the-badge&logo=discord&logoColor=white&labelColor=111827" alt="Discord"></a>
   <a href="https://github.com/potpie-ai/potpie/blob/main/LICENSE"><img src="https://img.shields.io/github/license/potpie-ai/potpie?style=for-the-badge&label=License&color=64748b&labelColor=111827" alt="Apache 2.0"></a>
 </p>
@@ -18,23 +18,27 @@
 
 ## Get started
 
-Potpie needs Python 3.12, 3.13, or 3.14. Install the CLI from [PyPI](https://pypi.org/project/potpie/) with `uv`:
+Install the CLI on macOS or Linux:
 
 ```bash
-uv tool install potpie
+curl -fsSL https://github.com/potpie-ai/potpie/releases/latest/download/install.sh | sh
 ```
 
-If you use `pip` instead, run `python3 -m pip install --user potpie`. The `uv tool` install keeps Potpie and its dependencies out of your system Python packages.
+On Windows, run this command in PowerShell:
 
-In the repository that you want your coding agent to work on, run the setup wizard:
+```powershell
+irm https://github.com/potpie-ai/potpie/releases/latest/download/install.ps1 | iex
+```
+
+Potpie is two native programs, and needs no Python. To move from Potpie 2.1 or earlier, which is a Python package, follow [Move from a Python release](https://github.com/potpie-ai/potpie/blob/main/docs/installation.md#move-from-a-python-release).
+
+In the repository that you want your coding agent to work on, run setup, and name the agent: `claude`, `codex`, `cursor`, or `opencode`:
 
 ```bash
-potpie setup
+potpie setup --agent claude
 ```
 
-The wizard creates the Potpie home directory (`~/.potpie`), provisions the local graph database, and starts the daemon. It then asks which integrations to connect and which coding agents get Potpie skills. Last, it creates your first pot and registers the current repository as a source of that pot.
-
-![The Potpie setup wizard with its checklist of setup steps](https://raw.githubusercontent.com/potpie-ai/potpie/main/assets/wiz_screen.png)
+Setup creates the Potpie home directory (`~/.potpie`), downloads the embedding model, and starts the daemon. It then creates your first pot, registers the current repository as a source of that pot, and installs the Potpie skills for your coding agent.
 
 Open your coding agent in the same repository and ask it to use Potpie, for example "Use Potpie to build a baseline for this repository." The installed skills tell the agent which `potpie` commands to run. You do not run a separate ingestion command. Registering a source stores only its location, and the agent reads the source and records the facts.
 
@@ -54,7 +58,7 @@ The quickstart in the [Potpie documentation](https://docs.potpie.ai) walks throu
 
 | Command | Purpose |
 | --- | --- |
-| `potpie setup` | Create the config, graph database, daemon, first pot, and agent skills. Safe to run again. |
+| `potpie setup` | Create the config, first pot, daemon, and agent skills. Safe to run again. |
 | `potpie status` | Show the daemon state, the active pot, backend readiness, graph counts, and missing skills. |
 | `potpie doctor` | Diagnose the daemon and the graph backend. To check skill drift, run `potpie skills status`. |
 | `potpie login` | Sign in to a Potpie account. Local use needs no account. |
@@ -72,7 +76,7 @@ The quickstart in the [Potpie documentation](https://docs.potpie.ai) walks throu
 Examples:
 
 ```bash
-potpie setup --repo . --agent codex --yes
+potpie setup --repo . --agent codex
 potpie status
 potpie resolve "what should I know before working in this repository?"
 potpie search "authentication flow"
@@ -80,8 +84,6 @@ potpie record --type decision \
   --summary "Prefer the Potpie CLI for graph work" \
   --detail rationale="Agents and people use the same commands"
 ```
-
-On a rerun in a repository that already uses another pot, pass `--pot <your existing pot>` to `potpie setup --yes`, or setup switches the repository's default pot to `default`.
 
 For every command and option, see the [Potpie documentation](https://docs.potpie.ai).
 
@@ -118,7 +120,7 @@ Potpie signs in to the following project tools and installs skills into the foll
 
 ## Architecture
 
-People and coding agents use the same `potpie` commands. The CLI sends graph reads and writes to the local daemon (`potpie-daemon`), which stores the graph in an embedded database under `~/.potpie`. To share a graph with a team, you save a managed host with `potpie host set <url>`, then select it with `potpie host use managed`.
+People and coding agents use the same `potpie` commands. The CLI sends graph reads and writes to the local daemon (`potpie-daemon`), which stores each pot in an LMDB database under `~/.potpie`. To share a graph with a team, you save a managed host with `potpie host set <url>`, then select it with `potpie host use managed`.
 
 The documentation source is in [`docs/`](https://github.com/potpie-ai/potpie/tree/main/docs) and is published at [docs.potpie.ai](https://docs.potpie.ai).
 

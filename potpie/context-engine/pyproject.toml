@@ -63,9 +63,7 @@ github = [
     "pygithub>=2.8.0",
 ]
 reconciliation-agent = [
-    "pydantic-deep>=0.3.0",
-    # pydantic-deep 0.3.x sets no upper limit and imports a name that 1.0 removed.
-    "pydantic-ai-harness<1",
+    "pydantic-deep>=0.5.1",
     "pydantic-ai-slim>=2.53.0",
 ]
 hatchet = [

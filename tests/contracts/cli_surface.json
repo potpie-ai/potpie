@@ -1,0 +1,1380 @@
+{
+ "auth status": {
+  "arguments": [],
+  "flags": [
+   "--verify"
+  ],
+  "required": []
+ },
+ "backend doctor": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "backend list": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "backend status": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "backend use": {
+  "arguments": [
+   "profile"
+  ],
+  "flags": [],
+  "required": []
+ },
+ "cloud": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "cloud login": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "cloud pull": {
+  "arguments": [],
+  "flags": [
+   "--pot"
+  ],
+  "required": []
+ },
+ "cloud push": {
+  "arguments": [],
+  "flags": [
+   "--pot"
+  ],
+  "required": []
+ },
+ "cloud skills": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "cloud skills sync": {
+  "arguments": [],
+  "flags": [
+   "--agent"
+  ],
+  "required": []
+ },
+ "cloud status": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "code outline": {
+  "arguments": [
+   "file"
+  ],
+  "flags": [],
+  "required": []
+ },
+ "code search": {
+  "arguments": [
+   "query"
+  ],
+  "flags": [
+   "--limit",
+   "--paths",
+   "--root"
+  ],
+  "required": []
+ },
+ "code symbols": {
+  "arguments": [
+   "query"
+  ],
+  "flags": [
+   "--limit",
+   "--root"
+  ],
+  "required": []
+ },
+ "config explain": {
+  "arguments": [
+   "key"
+  ],
+  "flags": [
+   "--pot"
+  ],
+  "required": []
+ },
+ "config get": {
+  "arguments": [
+   "key"
+  ],
+  "flags": [
+   "--pot"
+  ],
+  "required": []
+ },
+ "config list": {
+  "arguments": [],
+  "flags": [
+   "--pot"
+  ],
+  "required": []
+ },
+ "config set": {
+  "arguments": [
+   "key",
+   "value"
+  ],
+  "flags": [
+   "--pot"
+  ],
+  "required": []
+ },
+ "config unset": {
+  "arguments": [
+   "key"
+  ],
+  "flags": [
+   "--pot"
+  ],
+  "required": []
+ },
+ "confluence login": {
+  "arguments": [],
+  "flags": [
+   "--api-token",
+   "--email",
+   "--force",
+   "--site-subdomain"
+  ],
+  "required": []
+ },
+ "confluence logout": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "confluence ls": {
+  "arguments": [],
+  "flags": [
+   "--limit",
+   "-n"
+  ],
+  "required": []
+ },
+ "confluence select": {
+  "arguments": [],
+  "flags": [
+   "--key",
+   "--limit",
+   "-k",
+   "-n"
+  ],
+  "required": []
+ },
+ "daemon logs": {
+  "arguments": [],
+  "flags": [
+   "--follow",
+   "--since",
+   "--tail",
+   "-f",
+   "-n"
+  ],
+  "required": []
+ },
+ "daemon restart": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "daemon start": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "daemon status": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "daemon stop": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "doctor": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "gitbucket login": {
+  "arguments": [],
+  "flags": [
+   "--force",
+   "--host",
+   "--token"
+  ],
+  "required": []
+ },
+ "gitbucket logout": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "gitbucket repos": {
+  "arguments": [],
+  "flags": [
+   "--limit",
+   "-n"
+  ],
+  "required": []
+ },
+ "github login": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "github logout": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "github repos": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "gitlab login": {
+  "arguments": [],
+  "flags": [
+   "--force",
+   "--instance",
+   "--token",
+   "-i",
+   "-t"
+  ],
+  "required": []
+ },
+ "gitlab logout": {
+  "arguments": [],
+  "flags": [
+   "--instance",
+   "-i"
+  ],
+  "required": []
+ },
+ "gitlab ls": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "gitlab repos": {
+  "arguments": [],
+  "flags": [
+   "--instance",
+   "--limit",
+   "-i",
+   "-n"
+  ],
+  "required": []
+ },
+ "gitlab select": {
+  "arguments": [],
+  "flags": [
+   "--instance",
+   "--limit",
+   "--project",
+   "-i",
+   "-n",
+   "-p"
+  ],
+  "required": []
+ },
+ "graph apply-preview": {
+  "arguments": [
+   "preview_id"
+  ],
+  "flags": [
+   "--pot",
+   "--yes",
+   "-y"
+  ],
+  "required": []
+ },
+ "graph bulk apply": {
+  "arguments": [],
+  "flags": [
+   "--approved-by",
+   "--chunk-size",
+   "--continue-on-error",
+   "--dry-run",
+   "--file",
+   "--idempotency-key",
+   "--manifest",
+   "--pot",
+   "--start-chunk",
+   "--ttl",
+   "--verify"
+  ],
+  "required": []
+ },
+ "graph catalog": {
+  "arguments": [],
+  "flags": [
+   "--format",
+   "--pot",
+   "--profile",
+   "--subgraph",
+   "--task"
+  ],
+  "required": []
+ },
+ "graph commit": {
+  "arguments": [
+   "plan_id"
+  ],
+  "flags": [
+   "--approved-by",
+   "--no-recover-stale",
+   "--pot",
+   "--recover-stale",
+   "--verify"
+  ],
+  "required": []
+ },
+ "graph commit-show": {
+  "arguments": [
+   "commit_id"
+  ],
+  "flags": [
+   "--limit",
+   "--offset",
+   "--pot"
+  ],
+  "required": []
+ },
+ "graph commits": {
+  "arguments": [],
+  "flags": [
+   "--actor",
+   "--cursor",
+   "--entity",
+   "--limit",
+   "--origin",
+   "--pot"
+  ],
+  "required": []
+ },
+ "graph describe": {
+  "arguments": [
+   "subgraph"
+  ],
+  "flags": [
+   "--examples",
+   "--pot",
+   "--view"
+  ],
+  "required": []
+ },
+ "graph disable-rollback": {
+  "arguments": [],
+  "flags": [
+   "--pot"
+  ],
+  "required": []
+ },
+ "graph export": {
+  "arguments": [
+   "file"
+  ],
+  "flags": [
+   "--graph-only",
+   "--no-resources",
+   "--overwrite",
+   "--pot"
+  ],
+  "required": []
+ },
+ "graph history": {
+  "arguments": [],
+  "flags": [
+   "--claim",
+   "--entity",
+   "--limit",
+   "--mutation",
+   "--plan",
+   "--pot",
+   "--since",
+   "--subgraph",
+   "--until",
+   "--until-plan"
+  ],
+  "required": []
+ },
+ "graph import": {
+  "arguments": [
+   "file"
+  ],
+  "flags": [
+   "--graph-only",
+   "--mutation-id",
+   "--no-resources",
+   "--pot",
+   "--yes",
+   "-y"
+  ],
+  "required": []
+ },
+ "graph inbox add": {
+  "arguments": [],
+  "flags": [
+   "--created-by",
+   "--details",
+   "--evidence",
+   "--pot",
+   "--source-ref",
+   "--subgraph",
+   "--summary"
+  ],
+  "required": []
+ },
+ "graph inbox claim": {
+  "arguments": [
+   "item_id"
+  ],
+  "flags": [
+   "--by",
+   "--claimed-by",
+   "--pot"
+  ],
+  "required": []
+ },
+ "graph inbox close": {
+  "arguments": [
+   "item_id"
+  ],
+  "flags": [
+   "--by",
+   "--closed-by",
+   "--mutation",
+   "--plan",
+   "--pot",
+   "--reason"
+  ],
+  "required": []
+ },
+ "graph inbox list": {
+  "arguments": [],
+  "flags": [
+   "--claimed-by",
+   "--limit",
+   "--pot",
+   "--since",
+   "--source-ref",
+   "--status",
+   "--subgraph",
+   "--until"
+  ],
+  "required": []
+ },
+ "graph inbox mark-applied": {
+  "arguments": [
+   "item_id"
+  ],
+  "flags": [
+   "--by",
+   "--closed-by",
+   "--mutation",
+   "--plan",
+   "--pot"
+  ],
+  "required": []
+ },
+ "graph inbox mark-rejected": {
+  "arguments": [
+   "item_id"
+  ],
+  "flags": [
+   "--by",
+   "--closed-by",
+   "--pot",
+   "--reason"
+  ],
+  "required": []
+ },
+ "graph inbox show": {
+  "arguments": [
+   "item_id"
+  ],
+  "flags": [
+   "--pot"
+  ],
+  "required": []
+ },
+ "graph journal-status": {
+  "arguments": [],
+  "flags": [
+   "--pot"
+  ],
+  "required": []
+ },
+ "graph mutation-template": {
+  "arguments": [],
+  "flags": [
+   "--kind",
+   "--pot"
+  ],
+  "required": []
+ },
+ "graph neighborhood": {
+  "arguments": [],
+  "flags": [
+   "--depth",
+   "--detail",
+   "--direction",
+   "--entity",
+   "--limit",
+   "--pot",
+   "--predicate",
+   "--unbounded"
+  ],
+  "required": [
+   "--entity"
+  ]
+ },
+ "graph nudge": {
+  "arguments": [],
+  "flags": [
+   "--event",
+   "--limit",
+   "--path",
+   "--pot",
+   "--query",
+   "--scope",
+   "--session"
+  ],
+  "required": [
+   "--event",
+   "--session"
+  ]
+ },
+ "graph propose": {
+  "arguments": [],
+  "flags": [
+   "--approved-by",
+   "--file",
+   "--pot",
+   "--ttl"
+  ],
+  "required": []
+ },
+ "graph quality conflicting-claims": {
+  "arguments": [],
+  "flags": [
+   "--limit",
+   "--pot",
+   "--subgraph"
+  ],
+  "required": []
+ },
+ "graph quality duplicate-candidates": {
+  "arguments": [],
+  "flags": [
+   "--limit",
+   "--pot",
+   "--subgraph"
+  ],
+  "required": []
+ },
+ "graph quality entity-label-drift": {
+  "arguments": [],
+  "flags": [
+   "--limit",
+   "--pot",
+   "--subgraph"
+  ],
+  "required": []
+ },
+ "graph quality low-confidence": {
+  "arguments": [],
+  "flags": [
+   "--limit",
+   "--pot",
+   "--subgraph",
+   "--threshold"
+  ],
+  "required": []
+ },
+ "graph quality orphan-entities": {
+  "arguments": [],
+  "flags": [
+   "--limit",
+   "--pot",
+   "--subgraph"
+  ],
+  "required": []
+ },
+ "graph quality projection-drift": {
+  "arguments": [],
+  "flags": [
+   "--limit",
+   "--pot",
+   "--subgraph"
+  ],
+  "required": []
+ },
+ "graph quality stale-facts": {
+  "arguments": [],
+  "flags": [
+   "--limit",
+   "--pot",
+   "--subgraph"
+  ],
+  "required": []
+ },
+ "graph quality summary": {
+  "arguments": [],
+  "flags": [
+   "--pot"
+  ],
+  "required": []
+ },
+ "graph read": {
+  "arguments": [],
+  "flags": [
+   "--current",
+   "--dedupe",
+   "--depth",
+   "--detail",
+   "--direction",
+   "--environment",
+   "--format",
+   "--limit",
+   "--pot",
+   "--query",
+   "--query-threshold",
+   "--relations",
+   "--repo",
+   "--scope",
+   "--since",
+   "--sort",
+   "--source-ref",
+   "--subgraph",
+   "--time-window",
+   "--until",
+   "--view",
+   "--window"
+  ],
+  "required": []
+ },
+ "graph rebuild-commits": {
+  "arguments": [],
+  "flags": [
+   "--pot"
+  ],
+  "required": []
+ },
+ "graph repair": {
+  "arguments": [],
+  "flags": [
+   "--all",
+   "--entity-labels",
+   "--entity-summaries",
+   "--pot",
+   "--semantic-index",
+   "--yes",
+   "-y"
+  ],
+  "required": []
+ },
+ "graph revert": {
+  "arguments": [
+   "commit_id"
+  ],
+  "flags": [
+   "--expected-head",
+   "--pot",
+   "--preview"
+  ],
+  "required": [
+   "--expected-head"
+  ]
+ },
+ "graph rollback": {
+  "arguments": [],
+  "flags": [
+   "--expected-head",
+   "--pot",
+   "--preview",
+   "--to"
+  ],
+  "required": [
+   "--expected-head",
+   "--to"
+  ]
+ },
+ "graph search-entities": {
+  "arguments": [
+   "query_arg"
+  ],
+  "flags": [
+   "--environment",
+   "--external-id",
+   "--limit",
+   "--pot",
+   "--predicate",
+   "--query",
+   "--scope",
+   "--since",
+   "--source-family",
+   "--source-ref",
+   "--source-system",
+   "--subgraph",
+   "--supporting-claims",
+   "--truth",
+   "--type",
+   "--until"
+  ],
+  "required": []
+ },
+ "graph status": {
+  "arguments": [],
+  "flags": [
+   "--pot"
+  ],
+  "required": []
+ },
+ "host clear": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "host list": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "host set": {
+  "arguments": [
+   "url"
+  ],
+  "flags": [
+   "--allow-insecure",
+   "--check",
+   "--no-check",
+   "--token"
+  ],
+  "required": []
+ },
+ "host use": {
+  "arguments": [
+   "origin"
+  ],
+  "flags": [],
+  "required": []
+ },
+ "jira login": {
+  "arguments": [],
+  "flags": [
+   "--api-token",
+   "--email",
+   "--force",
+   "--site-subdomain"
+  ],
+  "required": []
+ },
+ "jira logout": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "jira ls": {
+  "arguments": [],
+  "flags": [
+   "--limit",
+   "-n"
+  ],
+  "required": []
+ },
+ "jira select": {
+  "arguments": [],
+  "flags": [
+   "--key",
+   "--limit",
+   "-k",
+   "-n"
+  ],
+  "required": []
+ },
+ "ledger disconnect": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "ledger follow": {
+  "arguments": [],
+  "flags": [
+   "--accept-expired",
+   "--feed",
+   "--max-idle-seconds",
+   "--once",
+   "--pot",
+   "--source"
+  ],
+  "required": [
+   "--pot",
+   "--source"
+  ]
+ },
+ "ledger progress": {
+  "arguments": [],
+  "flags": [
+   "--feed",
+   "--pot",
+   "--source"
+  ],
+  "required": [
+   "--pot",
+   "--source"
+  ]
+ },
+ "ledger pull": {
+  "arguments": [],
+  "flags": [
+   "--filter",
+   "--pot",
+   "--source"
+  ],
+  "required": [
+   "--source"
+  ]
+ },
+ "ledger query": {
+  "arguments": [],
+  "flags": [
+   "--limit",
+   "--pot",
+   "--since",
+   "--source",
+   "--type",
+   "--until"
+  ],
+  "required": []
+ },
+ "ledger sources list": {
+  "arguments": [],
+  "flags": [
+   "--pot"
+  ],
+  "required": []
+ },
+ "ledger status": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "ledger use": {
+  "arguments": [
+   "binding",
+   "url"
+  ],
+  "flags": [
+   "--org"
+  ],
+  "required": []
+ },
+ "linear login": {
+  "arguments": [],
+  "flags": [
+   "--add",
+   "--force"
+  ],
+  "required": []
+ },
+ "linear logout": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "linear ls": {
+  "arguments": [],
+  "flags": [
+   "--limit",
+   "-n"
+  ],
+  "required": []
+ },
+ "linear select": {
+  "arguments": [],
+  "flags": [
+   "--key",
+   "--limit",
+   "--org",
+   "-k",
+   "-n",
+   "-o"
+  ],
+  "required": []
+ },
+ "login": {
+  "arguments": [],
+  "flags": [
+   "--api-key",
+   "--url",
+   "-k",
+   "-u"
+  ],
+  "required": []
+ },
+ "logout": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "pot archive": {
+  "arguments": [
+   "ref"
+  ],
+  "flags": [
+   "--confirm"
+  ],
+  "required": []
+ },
+ "pot create": {
+  "arguments": [
+   "name"
+  ],
+  "flags": [
+   "--no-default",
+   "--repo",
+   "--use"
+  ],
+  "required": []
+ },
+ "pot default clear": {
+  "arguments": [],
+  "flags": [
+   "--repo"
+  ],
+  "required": []
+ },
+ "pot default set": {
+  "arguments": [
+   "ref"
+  ],
+  "flags": [
+   "--repo"
+  ],
+  "required": []
+ },
+ "pot default show": {
+  "arguments": [],
+  "flags": [
+   "--repo",
+   "--with-candidates"
+  ],
+  "required": []
+ },
+ "pot grant": {
+  "arguments": [
+   "ref",
+   "actor_id"
+  ],
+  "flags": [
+   "--role"
+  ],
+  "required": []
+ },
+ "pot grants": {
+  "arguments": [
+   "ref"
+  ],
+  "flags": [],
+  "required": []
+ },
+ "pot info": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "pot linked": {
+  "arguments": [],
+  "flags": [
+   "--repo",
+   "--summary"
+  ],
+  "required": []
+ },
+ "pot list": {
+  "arguments": [],
+  "flags": [
+   "--all",
+   "--archived",
+   "--local",
+   "--managed"
+  ],
+  "required": []
+ },
+ "pot rename": {
+  "arguments": [
+   "ref",
+   "new_name"
+  ],
+  "flags": [],
+  "required": []
+ },
+ "pot reset": {
+  "arguments": [
+   "ref"
+  ],
+  "flags": [
+   "--confirm"
+  ],
+  "required": []
+ },
+ "pot revoke": {
+  "arguments": [
+   "ref",
+   "actor_id"
+  ],
+  "flags": [],
+  "required": []
+ },
+ "pot use": {
+  "arguments": [
+   "ref"
+  ],
+  "flags": [
+   "--also-default-for-current-repo"
+  ],
+  "required": []
+ },
+ "record": {
+  "arguments": [],
+  "flags": [
+   "--detail",
+   "--pot",
+   "--scope",
+   "--summary",
+   "--type"
+  ],
+  "required": [
+   "--summary",
+   "--type"
+  ]
+ },
+ "resolve": {
+  "arguments": [
+   "task"
+  ],
+  "flags": [
+   "--code",
+   "--include",
+   "--intent",
+   "--limit",
+   "--mode",
+   "--no-code",
+   "--pot"
+  ],
+  "required": []
+ },
+ "resource discover": {
+  "arguments": [
+   "root"
+  ],
+  "flags": [
+   "--limit"
+  ],
+  "required": []
+ },
+ "resource get": {
+  "arguments": [
+   "resource_ids"
+  ],
+  "flags": [
+   "--full",
+   "--pot",
+   "--with-neighbors"
+  ],
+  "required": []
+ },
+ "resource import": {
+  "arguments": [
+   "source"
+  ],
+  "flags": [
+   "--allow-degraded",
+   "--doc",
+   "--pot",
+   "--source-kind",
+   "--source-ref"
+  ],
+  "required": [
+   "--doc"
+  ]
+ },
+ "resource index build": {
+  "arguments": [],
+  "flags": [
+   "--doc",
+   "--pot",
+   "--wait"
+  ],
+  "required": []
+ },
+ "resource index rebuild": {
+  "arguments": [],
+  "flags": [
+   "--confirm",
+   "--doc",
+   "--pot"
+  ],
+  "required": []
+ },
+ "resource index status": {
+  "arguments": [],
+  "flags": [
+   "--pot"
+  ],
+  "required": []
+ },
+ "resource list": {
+  "arguments": [],
+  "flags": [
+   "--doc",
+   "--full",
+   "--limit",
+   "--pot",
+   "--section"
+  ],
+  "required": [
+   "--doc"
+  ]
+ },
+ "resource parse": {
+  "arguments": [
+   "source"
+  ],
+  "flags": [
+   "--allow-degraded",
+   "--out"
+  ],
+  "required": [
+   "--out"
+  ]
+ },
+ "resource rm": {
+  "arguments": [
+   "doc"
+  ],
+  "flags": [
+   "--confirm",
+   "--pot"
+  ],
+  "required": []
+ },
+ "search": {
+  "arguments": [
+   "query"
+  ],
+  "flags": [
+   "--code",
+   "--include",
+   "--intent",
+   "--limit",
+   "--no-code",
+   "--pot",
+   "--profile",
+   "--profile-plan",
+   "--scope"
+  ],
+  "required": []
+ },
+ "setup": {
+  "arguments": [],
+  "flags": [
+   "--agent",
+   "--backend",
+   "--daemon",
+   "--dry-run",
+   "--embedding-model",
+   "--embeddings",
+   "--in-process",
+   "--pot",
+   "--repo",
+   "--scan",
+   "--yes",
+   "-y"
+  ],
+  "required": []
+ },
+ "skills add": {
+  "arguments": [
+   "source"
+  ],
+  "flags": [],
+  "required": []
+ },
+ "skills install": {
+  "arguments": [
+   "skill_id"
+  ],
+  "flags": [
+   "--agent",
+   "--path",
+   "--scope"
+  ],
+  "required": []
+ },
+ "skills list": {
+  "arguments": [],
+  "flags": [
+   "--agent",
+   "--path",
+   "--scope"
+  ],
+  "required": []
+ },
+ "skills remove": {
+  "arguments": [
+   "skill_id"
+  ],
+  "flags": [
+   "--agent",
+   "--all",
+   "--path",
+   "--scope"
+  ],
+  "required": []
+ },
+ "skills status": {
+  "arguments": [],
+  "flags": [
+   "--agent",
+   "--path",
+   "--scope"
+  ],
+  "required": []
+ },
+ "skills update": {
+  "arguments": [
+   "skill_id"
+  ],
+  "flags": [
+   "--agent",
+   "--all",
+   "--path",
+   "--scope"
+  ],
+  "required": []
+ },
+ "source add": {
+  "arguments": [
+   "kind",
+   "location"
+  ],
+  "flags": [
+   "--default",
+   "--name",
+   "--no-default",
+   "--pot"
+  ],
+  "required": []
+ },
+ "source list": {
+  "arguments": [],
+  "flags": [
+   "--pot"
+  ],
+  "required": []
+ },
+ "source remove": {
+  "arguments": [
+   "source_id"
+  ],
+  "flags": [
+   "--pot"
+  ],
+  "required": []
+ },
+ "source status": {
+  "arguments": [
+   "source_id"
+  ],
+  "flags": [
+   "--pot"
+  ],
+  "required": []
+ },
+ "status": {
+  "arguments": [],
+  "flags": [
+   "--harness",
+   "--intent",
+   "--pot",
+   "--verify"
+  ],
+  "required": []
+ },
+ "telemetry disable": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "telemetry enable": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "telemetry status": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ },
+ "timeline recent": {
+  "arguments": [],
+  "flags": [
+   "--detail",
+   "--format",
+   "--limit",
+   "--pot",
+   "--query",
+   "--query-threshold",
+   "--relations",
+   "--service",
+   "--since",
+   "--time-window",
+   "--until",
+   "--window"
+  ],
+  "required": []
+ },
+ "ui": {
+  "arguments": [],
+  "flags": [
+   "--no-open",
+   "--open",
+   "--pot"
+  ],
+  "required": []
+ },
+ "use": {
+  "arguments": [
+   "ref"
+  ],
+  "flags": [
+   "--also-default-for-current-repo",
+   "--local",
+   "--managed"
+  ],
+  "required": []
+ },
+ "whoami": {
+  "arguments": [],
+  "flags": [],
+  "required": []
+ }
+}

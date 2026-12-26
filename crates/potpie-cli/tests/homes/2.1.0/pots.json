@@ -1,0 +1,1 @@
+{"pots":{"pot_a42832706d8a":{"pot_id":"pot_a42832706d8a","name":"default","archived":false}},"active":"pot_a42832706d8a","sources":{"pot_a42832706d8a":[{"source_id":"src_4d52f831","kind":"repo","name":"/tmp/up/homes/2.1.0-embedded/repo","location":"/tmp/up/homes/2.1.0-embedded/repo"}]},"repo_defaults":{"/tmp/up/homes/2.1.0-embedded/repo":"pot_a42832706d8a"}}

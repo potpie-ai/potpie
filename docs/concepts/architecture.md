@@ -21,7 +21,7 @@ Potpie **skills** are instruction files that `potpie` installs into a coding age
 
 ## Local daemon and context engine
 
-`potpie setup` starts the daemon. The daemon keeps the graph available between terminal commands and agent sessions. The daemon also serves the [graph explorer](/products/potpie/guides/graph-explorer/). Run `potpie ui` to inspect the entities and claims in a browser. Without `--pot`, the explorer opens the active pot, not the repository's default pot that lookups use. To inspect the pot that a lookup used, pass it, as in `potpie ui --pot payments`. The explorer needs the daemon. If `CONTEXT_ENGINE_HOST_MODE=in_process` is set, setup does not start the daemon, and `potpie ui` fails with `daemon_unavailable`. If a local lookup cannot connect, run `potpie status` before you rephrase the question. It reports the host, pot, backend, and skill readiness.
+`potpie setup` starts the daemon. The daemon keeps the graph available between terminal commands and agent sessions. The daemon also serves the [graph explorer](/products/potpie/guides/graph-explorer/). Run `potpie ui` to inspect the entities and claims in a browser. Without `--pot`, the explorer opens the active pot, not the repository's default pot that lookups use. To inspect the pot that a lookup used, pass it, as in `potpie ui --pot payments`. If a local lookup cannot connect, run `potpie status` before you rephrase the question. It reports the host, pot, backend, and skill readiness.
 
 ## Local and managed hosts
 

@@ -1,0 +1,2184 @@
+{
+  "commands": [
+    "catalog",
+    "read",
+    "search-entities",
+    "mutate"
+  ],
+  "truth_classes": [
+    "authoritative_fact",
+    "source_observation",
+    "agent_claim",
+    "user_decision",
+    "preference",
+    "timeline_event",
+    "quality_finding"
+  ],
+  "mutation_operations": [
+    "append_event",
+    "upsert_entity",
+    "link_entities",
+    "assert_claim",
+    "end_relation_validity",
+    "retract_claim",
+    "patch_entity",
+    "transition_state",
+    "supersede_claim",
+    "merge_duplicate_entities"
+  ],
+  "review_required_operations": [],
+  "deferred_operations": [],
+  "mutation_policies": [
+    {
+      "operation": "append_event",
+      "availability": "applicable",
+      "description": "Accepted by the semantic validator and directly applicable through the V1.5 write door when risk policy allows.",
+      "requires_review": false,
+      "applies_to_subgraphs": []
+    },
+    {
+      "operation": "upsert_entity",
+      "availability": "applicable",
+      "description": "Accepted by the semantic validator and directly applicable through the V1.5 write door when risk policy allows.",
+      "requires_review": false,
+      "applies_to_subgraphs": []
+    },
+    {
+      "operation": "link_entities",
+      "availability": "applicable",
+      "description": "Accepted by the semantic validator and directly applicable through the V1.5 write door when risk policy allows.",
+      "requires_review": false,
+      "applies_to_subgraphs": []
+    },
+    {
+      "operation": "assert_claim",
+      "availability": "applicable",
+      "description": "Accepted by the semantic validator and directly applicable through the V1.5 write door when risk policy allows.",
+      "requires_review": false,
+      "applies_to_subgraphs": []
+    },
+    {
+      "operation": "end_relation_validity",
+      "availability": "applicable",
+      "description": "Accepted by the semantic validator and directly applicable through the V1.5 write door when risk policy allows.",
+      "requires_review": false,
+      "applies_to_subgraphs": []
+    },
+    {
+      "operation": "retract_claim",
+      "availability": "applicable",
+      "description": "Accepted by the semantic validator and directly applicable through the V1.5 write door when risk policy allows.",
+      "requires_review": false,
+      "applies_to_subgraphs": []
+    },
+    {
+      "operation": "patch_entity",
+      "availability": "applicable",
+      "description": "Accepted by the semantic validator and directly applicable through the V1.5 write door when risk policy allows.",
+      "requires_review": false,
+      "applies_to_subgraphs": []
+    },
+    {
+      "operation": "transition_state",
+      "availability": "applicable",
+      "description": "Accepted by the semantic validator and directly applicable through the V1.5 write door when risk policy allows.",
+      "requires_review": false,
+      "applies_to_subgraphs": []
+    },
+    {
+      "operation": "supersede_claim",
+      "availability": "applicable",
+      "description": "Accepted by the semantic validator and directly applicable through the V1.5 write door when risk policy allows.",
+      "requires_review": false,
+      "applies_to_subgraphs": []
+    },
+    {
+      "operation": "merge_duplicate_entities",
+      "availability": "applicable",
+      "description": "Accepted by the semantic validator and directly applicable through the V1.5 write door when risk policy allows.",
+      "requires_review": false,
+      "applies_to_subgraphs": []
+    }
+  ],
+  "source_authority_rules": [
+    {
+      "authority": "agent_observation",
+      "strength": "supporting",
+      "description": "Useful as supporting evidence, but not strong enough alone for objective durable facts."
+    },
+    {
+      "authority": "authoritative_code",
+      "strength": "strong",
+      "description": "Can satisfy durable-write evidence requirements."
+    },
+    {
+      "authority": "ci_run",
+      "strength": "strong",
+      "description": "Can satisfy durable-write evidence requirements."
+    },
+    {
+      "authority": "external_system",
+      "strength": "strong",
+      "description": "Can satisfy durable-write evidence requirements."
+    },
+    {
+      "authority": "repository_metadata",
+      "strength": "strong",
+      "description": "Can satisfy durable-write evidence requirements."
+    },
+    {
+      "authority": "user_statement",
+      "strength": "strong",
+      "description": "Can satisfy durable-write evidence requirements."
+    }
+  ],
+  "entity_types": [
+    {
+      "label": "Repository",
+      "category": "topology",
+      "description": "A source code repository.",
+      "identity": {
+        "entity_type": "Repository",
+        "key_prefix": "repo",
+        "identity_class": "slug_alias",
+        "identity_policy": "repo:<host>/<org>/<name>",
+        "scope": true,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [],
+      "lifecycle_transitions": {},
+      "public": true
+    },
+    {
+      "label": "Service",
+      "category": "topology",
+      "description": "A deployable/runnable unit (service, worker, cronjob, frontend, gateway, library).",
+      "identity": {
+        "entity_type": "Service",
+        "key_prefix": "service",
+        "identity_class": "slug_alias",
+        "identity_policy": "service:<slug>",
+        "scope": true,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [],
+      "lifecycle_transitions": {},
+      "public": true
+    },
+    {
+      "label": "Environment",
+      "category": "topology",
+      "description": "A named runtime target (prod, staging, dev, preview).",
+      "identity": {
+        "entity_type": "Environment",
+        "key_prefix": "environment",
+        "identity_class": "slug_alias",
+        "identity_policy": "environment:<slug>",
+        "scope": true,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [],
+      "lifecycle_transitions": {},
+      "public": true
+    },
+    {
+      "label": "DataStore",
+      "category": "topology",
+      "description": "A stateful backing resource (postgres, mysql, redis, kafka, s3, ...).",
+      "identity": {
+        "entity_type": "DataStore",
+        "key_prefix": "datastore",
+        "identity_class": "slug_alias",
+        "identity_policy": "datastore:<slug>",
+        "scope": true,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [],
+      "lifecycle_transitions": {},
+      "public": true
+    },
+    {
+      "label": "Cluster",
+      "category": "topology",
+      "description": "The cloud account / cluster / region an environment runs on.",
+      "identity": {
+        "entity_type": "Cluster",
+        "key_prefix": "cluster",
+        "identity_class": "slug_alias",
+        "identity_policy": "cluster:<slug>",
+        "scope": true,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [],
+      "lifecycle_transitions": {},
+      "public": true
+    },
+    {
+      "label": "Dependency",
+      "category": "topology",
+      "description": "A third-party package / library a service depends on.",
+      "identity": {
+        "entity_type": "Dependency",
+        "key_prefix": "dependency",
+        "identity_class": "external_id",
+        "identity_policy": "dependency:<ecosystem>:<name>",
+        "scope": false,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [],
+      "lifecycle_transitions": {},
+      "public": true
+    },
+    {
+      "label": "APIContract",
+      "category": "topology",
+      "description": "One operation in an OpenAPI / RPC spec \u2014 a (path, method) pair a service exposes.",
+      "identity": {
+        "entity_type": "APIContract",
+        "key_prefix": "api_contract",
+        "identity_class": "external_id",
+        "identity_policy": "api_contract:<service>:<method>:<path>",
+        "scope": false,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [],
+      "lifecycle_transitions": {},
+      "public": true
+    },
+    {
+      "label": "Adapter",
+      "category": "topology",
+      "description": "A runtime or integration adapter selected by a service, often with environment-specific bindings (graph backend, payment provider, auth provider).",
+      "identity": {
+        "entity_type": "Adapter",
+        "key_prefix": "adapter",
+        "identity_class": "slug_alias",
+        "identity_policy": "adapter:<domain>:<slug>",
+        "scope": false,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [],
+      "lifecycle_transitions": {},
+      "public": true
+    },
+    {
+      "label": "ConfigVariable",
+      "category": "topology",
+      "description": "A named environment/config value that selects behavior for a service or adapter.",
+      "identity": {
+        "entity_type": "ConfigVariable",
+        "key_prefix": "config",
+        "identity_class": "slug_alias",
+        "identity_policy": "config:<service-or-env>:<name>",
+        "scope": false,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [],
+      "lifecycle_transitions": {},
+      "public": true
+    },
+    {
+      "label": "DeploymentTarget",
+      "category": "topology",
+      "description": "A concrete deployment mechanism/target such as a Kubernetes workload, container app, serverless function, or preview target.",
+      "identity": {
+        "entity_type": "DeploymentTarget",
+        "key_prefix": "deployment_target",
+        "identity_class": "slug_alias",
+        "identity_policy": "deployment_target:<environment>:<slug>",
+        "scope": true,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [],
+      "lifecycle_transitions": {},
+      "public": true
+    },
+    {
+      "label": "CodeAsset",
+      "category": "code",
+      "description": "A repository code anchor: file, directory, module, class, function, symbol, or generated-code unit. Used when project memory needs a first-class code endpoint instead of a free-form path property.",
+      "identity": {
+        "entity_type": "CodeAsset",
+        "key_prefix": "code",
+        "identity_class": "slug_alias",
+        "identity_policy": "code:<repo-or-service>:<path-or-symbol>",
+        "scope": false,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [],
+      "lifecycle_transitions": {},
+      "public": true
+    },
+    {
+      "label": "Feature",
+      "category": "product",
+      "description": "A user-facing or system-facing capability a repository or service provides (e.g. checkout, SSO login, usage metering).",
+      "identity": {
+        "entity_type": "Feature",
+        "key_prefix": "feature",
+        "identity_class": "slug_alias",
+        "identity_policy": "feature:<slug>",
+        "scope": false,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [],
+      "lifecycle_transitions": {},
+      "public": true
+    },
+    {
+      "label": "Team",
+      "category": "people",
+      "description": "An owning group / squad.",
+      "identity": {
+        "entity_type": "Team",
+        "key_prefix": "team",
+        "identity_class": "slug_alias",
+        "identity_policy": "team:<slug>",
+        "scope": false,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [],
+      "lifecycle_transitions": {},
+      "public": true
+    },
+    {
+      "label": "Person",
+      "category": "people",
+      "description": "An individual contributor / owner.",
+      "identity": {
+        "entity_type": "Person",
+        "key_prefix": "person",
+        "identity_class": "slug_alias",
+        "identity_policy": "person:<handle>",
+        "scope": false,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [],
+      "lifecycle_transitions": {},
+      "public": true
+    },
+    {
+      "label": "Activity",
+      "category": "timeline",
+      "description": "A timestamped event \u2014 something that happened (PR merged, deploy, alert, discussion, decision). The unit of the activity timeline.",
+      "identity": {
+        "entity_type": "Activity",
+        "key_prefix": "activity",
+        "identity_class": "external_id",
+        "identity_policy": "activity:<source>:<id>",
+        "scope": false,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [],
+      "lifecycle_transitions": {},
+      "public": true
+    },
+    {
+      "label": "Period",
+      "category": "timeline",
+      "description": "A timeline bucket (daily by default) anchoring activities for windowed timeline queries.",
+      "identity": {
+        "entity_type": "Period",
+        "key_prefix": "period",
+        "identity_class": "slug_alias",
+        "identity_policy": "timeline:period:daily:<pot>:<yyyy-mm-dd>",
+        "scope": false,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [],
+      "lifecycle_transitions": {},
+      "public": true
+    },
+    {
+      "label": "Preference",
+      "category": "memory",
+      "description": "A coding preference / policy with scope-qualified prescription (language / framework / repo / service).",
+      "identity": {
+        "entity_type": "Preference",
+        "key_prefix": "preference",
+        "identity_class": "slug_alias",
+        "identity_policy": "preference:<slug>",
+        "scope": false,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [],
+      "lifecycle_transitions": {},
+      "public": true
+    },
+    {
+      "label": "Policy",
+      "category": "memory",
+      "description": "A named project-wide policy (typically a strong/hard preference).",
+      "identity": {
+        "entity_type": "Policy",
+        "key_prefix": "policy",
+        "identity_class": "slug_alias",
+        "identity_policy": "policy:<slug>",
+        "scope": false,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [
+        "active",
+        "deprecated",
+        "proposed"
+      ],
+      "lifecycle_transitions": {
+        "active": [
+          "deprecated"
+        ],
+        "proposed": [
+          "active",
+          "deprecated"
+        ]
+      },
+      "public": true
+    },
+    {
+      "label": "BugPattern",
+      "category": "memory",
+      "description": "A reproducible failure pattern \u2014 the symptom side of a fix.",
+      "identity": {
+        "entity_type": "BugPattern",
+        "key_prefix": "bug_pattern",
+        "identity_class": "slug_alias",
+        "identity_policy": "bug_pattern:<slug>",
+        "scope": false,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [],
+      "lifecycle_transitions": {},
+      "public": true
+    },
+    {
+      "label": "Fix",
+      "category": "memory",
+      "description": "A bug-fix observation retrievable later by symptom. Carries ``verification_status`` and links to its BugPattern via RESOLVED / ATTEMPTED_FIX_FAILED claims.",
+      "identity": {
+        "entity_type": "Fix",
+        "key_prefix": "fix",
+        "identity_class": "content_hash",
+        "identity_policy": "fix:<hash>",
+        "scope": false,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [],
+      "lifecycle_transitions": {},
+      "public": true
+    },
+    {
+      "label": "Decision",
+      "category": "memory",
+      "description": "An ADR-style architectural decision with title, rationale, alternatives_rejected.",
+      "identity": {
+        "entity_type": "Decision",
+        "key_prefix": "decision",
+        "identity_class": "content_hash",
+        "identity_policy": "decision:<hash>",
+        "scope": false,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [
+        "accepted",
+        "deprecated",
+        "proposed",
+        "rejected",
+        "superseded"
+      ],
+      "lifecycle_transitions": {
+        "accepted": [
+          "deprecated",
+          "superseded"
+        ],
+        "proposed": [
+          "accepted",
+          "rejected"
+        ],
+        "superseded": [
+          "deprecated"
+        ]
+      },
+      "public": true
+    },
+    {
+      "label": "Document",
+      "category": "evidence",
+      "description": "A named document ingested into the pot \u2014 a PDF, spreadsheet, runbook, or design note. The graph holds its identity and section structure; the payload bytes live in the resource store as chunk files, never as node properties.",
+      "identity": {
+        "entity_type": "Document",
+        "key_prefix": "document",
+        "identity_class": "slug_alias",
+        "identity_policy": "document:<slug>",
+        "scope": false,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [],
+      "lifecycle_transitions": {},
+      "public": true
+    },
+    {
+      "label": "DocumentSection",
+      "category": "evidence",
+      "description": "One structural division of a document \u2014 a heading, sheet, or chapter. It carries the agent-authored summary that is the only index into its chunks; the chunk payloads live in the resource store, never in the graph.",
+      "identity": {
+        "entity_type": "DocumentSection",
+        "key_prefix": "docsection",
+        "identity_class": "slug_alias",
+        "identity_policy": "docsection:<doc>:<section>",
+        "scope": false,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [],
+      "lifecycle_transitions": {},
+      "public": true
+    },
+    {
+      "label": "Observation",
+      "category": "evidence",
+      "description": "Generic observation / signal (soft-fail fallback for unrecognized entities).",
+      "identity": {
+        "entity_type": "Observation",
+        "key_prefix": "observation",
+        "identity_class": "content_hash",
+        "identity_policy": "observation:<hash>",
+        "scope": false,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [],
+      "lifecycle_transitions": {},
+      "public": false
+    },
+    {
+      "label": "QualityIssue",
+      "category": "hygiene",
+      "description": "Internal marker the soft-fail path attaches to record an ontology downgrade.",
+      "identity": {
+        "entity_type": "QualityIssue",
+        "key_prefix": "quality",
+        "identity_class": "content_hash",
+        "identity_policy": "quality:<hash>",
+        "scope": false,
+        "canonical_prefix_rule": "Entity-key prefixes are exact; underscore prefixes are canonical and hyphenated prefixes are not aliases."
+      },
+      "patchable_properties": [
+        "description",
+        "name",
+        "summary",
+        "title"
+      ],
+      "lifecycle_states": [],
+      "lifecycle_transitions": {},
+      "public": false
+    }
+  ],
+  "relation_types": [
+    {
+      "name": "DEFINED_IN",
+      "category": "topology",
+      "description": "A service's code lives in a repository (edge prop ``path`` carries the subtree).",
+      "allowed_pairs": [
+        [
+          "Service",
+          "Repository"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "DEPLOYED_TO",
+      "category": "topology",
+      "description": "A service runs in an environment.",
+      "allowed_pairs": [
+        [
+          "Service",
+          "Environment"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "DEPENDS_ON",
+      "category": "topology",
+      "description": "A service depends on / calls another service.",
+      "allowed_pairs": [
+        [
+          "Service",
+          "Service"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "USES",
+      "category": "topology",
+      "description": "A service uses a datastore or third-party dependency.",
+      "allowed_pairs": [
+        [
+          "Service",
+          "DataStore"
+        ],
+        [
+          "Service",
+          "Dependency"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "USES_ADAPTER",
+      "category": "topology",
+      "description": "A service selects or binds to a runtime/integration adapter. The edge may be environment-qualified.",
+      "allowed_pairs": [
+        [
+          "Service",
+          "Adapter"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "CONFIGURES",
+      "category": "topology",
+      "description": "A service or adapter is configured by a named config variable.",
+      "allowed_pairs": [
+        [
+          "Service",
+          "ConfigVariable"
+        ],
+        [
+          "Adapter",
+          "ConfigVariable"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "DEPLOYED_WITH",
+      "category": "topology",
+      "description": "A service is deployed through a concrete deployment target/mechanism.",
+      "allowed_pairs": [
+        [
+          "Service",
+          "DeploymentTarget"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "EXPOSES",
+      "category": "topology",
+      "description": "A service exposes an API operation (path + method) defined by an OpenAPI / RPC contract.",
+      "allowed_pairs": [
+        [
+          "Service",
+          "APIContract"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "HOSTED_ON",
+      "category": "topology",
+      "description": "An environment runs on a cluster / platform.",
+      "allowed_pairs": [
+        [
+          "Environment",
+          "Cluster"
+        ],
+        [
+          "DeploymentTarget",
+          "Cluster"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "PROVIDES",
+      "category": "topology",
+      "description": "A repository or service provides a feature / capability. The spine of 'what does this repo do'.",
+      "allowed_pairs": [
+        [
+          "Repository",
+          "Feature"
+        ],
+        [
+          "Service",
+          "Feature"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "IMPLEMENTED_IN",
+      "category": "topology",
+      "description": "A feature's implementation lives in a repository, service, or code asset. The navigation backlink from capability to code.",
+      "allowed_pairs": [
+        [
+          "Feature",
+          "Repository"
+        ],
+        [
+          "Feature",
+          "Service"
+        ],
+        [
+          "Feature",
+          "CodeAsset"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "OWNED_BY",
+      "category": "ownership",
+      "description": "A service or repo is owned by a team or person (one live owner at a time).",
+      "allowed_pairs": [
+        [
+          "Service",
+          "Team"
+        ],
+        [
+          "Service",
+          "Person"
+        ],
+        [
+          "Repository",
+          "Team"
+        ],
+        [
+          "Repository",
+          "Person"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": true,
+      "public": true
+    },
+    {
+      "name": "MEMBER_OF",
+      "category": "people",
+      "description": "A person is a member of a team.",
+      "allowed_pairs": [
+        [
+          "Person",
+          "Team"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "TOUCHED",
+      "category": "timeline",
+      "description": "An activity changed / affected a scope (service, datastore, environment, repo) or code asset. The spine of 'what changed in X'.",
+      "allowed_pairs": [
+        [
+          "@Activity",
+          "@Scope"
+        ],
+        [
+          "@Activity",
+          "CodeAsset"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "PERFORMED",
+      "category": "timeline",
+      "description": "A person or team performed an activity. Direction: actor \u2192 activity.",
+      "allowed_pairs": [
+        [
+          "Person",
+          "@Activity"
+        ],
+        [
+          "Team",
+          "@Activity"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "AUTHORED",
+      "category": "timeline",
+      "description": "A person/team authored content referenced by an activity (commit, PR body, comment). Looser than PERFORMED \u2014 captures originating authorship that may differ from the activity actor.",
+      "allowed_pairs": [
+        [
+          "Person",
+          "@Activity"
+        ],
+        [
+          "Team",
+          "@Activity"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "IN_PERIOD",
+      "category": "timeline",
+      "description": "An activity falls within a timeline period bucket (daily by default).",
+      "allowed_pairs": [
+        [
+          "@Activity",
+          "Period"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "MENTIONS",
+      "category": "timeline",
+      "description": "An activity's body referenced an entity (provenance / recall; looser than TOUCHED \u2014 the F4 link so timeline recall doesn't fall through).",
+      "allowed_pairs": [
+        [
+          "@Activity",
+          "*"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "POLICY_APPLIES_TO",
+      "category": "memory",
+      "description": "A preference / policy applies to a scope or code asset. Backs the coding_preferences reader.",
+      "allowed_pairs": [
+        [
+          "Preference",
+          "@Scope"
+        ],
+        [
+          "Preference",
+          "CodeAsset"
+        ],
+        [
+          "Policy",
+          "@Scope"
+        ],
+        [
+          "Policy",
+          "CodeAsset"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "REPRODUCES",
+      "category": "memory",
+      "description": "A bug pattern reproduces in a given scope (service / environment / code asset). Backs the prior_bugs reader's symptom-to-scope lookup.",
+      "allowed_pairs": [
+        [
+          "BugPattern",
+          "@Scope"
+        ],
+        [
+          "BugPattern",
+          "CodeAsset"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "RESOLVED",
+      "category": "memory",
+      "description": "A fix resolved a bug pattern (verified or unverified \u2014 see Fix.verification_status).",
+      "allowed_pairs": [
+        [
+          "Fix",
+          "BugPattern"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "ATTEMPTED_FIX_FAILED",
+      "category": "memory",
+      "description": "A fix was attempted against a bug pattern but did not resolve it. Surfaced by prior_bugs reader so agents avoid repeating failed attempts.",
+      "allowed_pairs": [
+        [
+          "Fix",
+          "BugPattern"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "VERIFIED",
+      "category": "memory",
+      "description": "An activity (or actor) independently confirmed a fix worked. Folded into prior_bugs ranking as verification corroboration.",
+      "allowed_pairs": [
+        [
+          "@Activity",
+          "Fix"
+        ],
+        [
+          "Person",
+          "Fix"
+        ],
+        [
+          "Team",
+          "Fix"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "DECIDED",
+      "category": "memory",
+      "description": "A decision was made on a scope (service / repo / environment).",
+      "allowed_pairs": [
+        [
+          "Decision",
+          "@Scope"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "AFFECTS",
+      "category": "memory",
+      "description": "A decision affects a scope, code asset, or downstream entity. Looser than DECIDED \u2014 captures downstream impact, not the choice itself.",
+      "allowed_pairs": [
+        [
+          "Decision",
+          "@Scope"
+        ],
+        [
+          "Decision",
+          "CodeAsset"
+        ],
+        [
+          "Decision",
+          "*"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "SECTION_OF",
+      "category": "knowledge",
+      "description": "A section belongs to a document. Singleton on purpose: a section has exactly one parent, so re-parenting supersedes the prior claim instead of leaving the section attached to two documents.",
+      "allowed_pairs": [
+        [
+          "DocumentSection",
+          "Document"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": true,
+      "public": true
+    },
+    {
+      "name": "DOCUMENTS",
+      "category": "knowledge",
+      "description": "A document, or one of its sections, is reference material for an entity \u2014 the structural answer to 'what documentation covers service:payments-api'. doc_reference records emit this predicate. The source label is ambiguous between Document and DocumentSection, so neither is inferred.",
+      "allowed_pairs": [
+        [
+          "Document",
+          "*"
+        ],
+        [
+          "DocumentSection",
+          "*"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": true
+    },
+    {
+      "name": "RELATED_TO",
+      "category": "generic",
+      "description": "Generic association (soft-fail fallback for unrecognized edge types).",
+      "allowed_pairs": [
+        [
+          "*",
+          "*"
+        ]
+      ],
+      "required_properties": [],
+      "singleton": false,
+      "public": false
+    }
+  ],
+  "views": [
+    {
+      "inputs": [
+        "project",
+        "repo",
+        "service",
+        "scope",
+        "path",
+        "environment",
+        "query"
+      ],
+      "description": "Active coding preferences / policies that apply to a scope, ranked by relevance, strength, recency, and scope overlap.",
+      "contract": {
+        "name": "decisions.preferences_for_scope",
+        "subgraph": "decisions",
+        "view": "preferences_for_scope",
+        "purpose": "Return active preferences and policy claims that apply to a repo, service, path, or code asset.",
+        "when_to_use": [
+          "Use before writing or reviewing code so local project preferences are visible."
+        ],
+        "v1_include": "coding_preferences",
+        "backed": true,
+        "required_scope": [],
+        "required_any_scope": [
+          "project",
+          "repo",
+          "scope",
+          "service",
+          "path",
+          "environment",
+          "query",
+          "language"
+        ],
+        "optional_scope": [
+          "repo",
+          "project",
+          "scope",
+          "service",
+          "path",
+          "file_path",
+          "language",
+          "framework",
+          "environment",
+          "query",
+          "source_ref"
+        ],
+        "result_shape": "entity_relations",
+        "ranking_inputs": [
+          "semantic_similarity",
+          "strength",
+          "recency",
+          "scope_overlap",
+          "corroboration"
+        ],
+        "supported_filters": [
+          "repo",
+          "project",
+          "scope",
+          "service",
+          "path",
+          "file_path",
+          "language",
+          "framework",
+          "audience",
+          "environment",
+          "query",
+          "source_ref",
+          "query_threshold"
+        ],
+        "inline_relations": [
+          "POLICY_APPLIES_TO"
+        ],
+        "traversal": false,
+        "extra": {
+          "query_threshold": {
+            "supported": true,
+            "metric": "semantic_similarity",
+            "requires_query": true,
+            "requires_calibrated_index": false,
+            "requires_vector_backend": true,
+            "fallback": "separate_unfiltered_context",
+            "probability": false
+          }
+        },
+        "examples": [
+          {
+            "command": "potpie graph read --subgraph decisions --view preferences_for_scope --scope path:potpie/context-engine --query \"testing\" --json",
+            "description": "Read scoped coding preferences.",
+            "json": true
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "query",
+        "service",
+        "repo",
+        "time_window"
+      ],
+      "description": "Prior bug occurrences matching a symptom, with their fix / verification relations inlined.",
+      "contract": {
+        "name": "debugging.prior_occurrences",
+        "subgraph": "debugging",
+        "view": "prior_occurrences",
+        "purpose": "Return prior matching bug patterns with fix and verification relations inlined.",
+        "when_to_use": [
+          "Use before debugging a symptom so old fixes and failed attempts are not missed."
+        ],
+        "v1_include": "prior_bugs",
+        "backed": true,
+        "required_scope": [],
+        "required_any_scope": [
+          "query",
+          "service",
+          "repo"
+        ],
+        "optional_scope": [
+          "query",
+          "service",
+          "repo",
+          "source_ref"
+        ],
+        "result_shape": "entity_relations",
+        "ranking_inputs": [
+          "semantic_similarity",
+          "recency",
+          "scope_overlap",
+          "corroboration"
+        ],
+        "supported_filters": [
+          "query",
+          "service",
+          "repo",
+          "path",
+          "file_path",
+          "source_ref"
+        ],
+        "inline_relations": [
+          "REPRODUCES",
+          "RESOLVED",
+          "ATTEMPTED_FIX_FAILED",
+          "VERIFIED"
+        ],
+        "traversal": false,
+        "extra": {
+          "query_threshold": {
+            "supported": false,
+            "metric": null,
+            "requires_query": true,
+            "requires_calibrated_index": false,
+            "requires_vector_backend": false,
+            "fallback": "separate_unfiltered_context",
+            "probability": false
+          },
+          "time_window": {
+            "supported": false,
+            "semantics": "occurrence_time",
+            "reason": "Occurrence timestamps are not reliably recorded; claim validity, fix time and observation time are not occurrence time.",
+            "related_context": "Fixes and verifications may predate a future supported occurrence window.",
+            "alternative_view": "recent_changes.timeline",
+            "alternative_semantics": "event_time, not bug occurrence time"
+          }
+        },
+        "examples": [
+          {
+            "command": "potpie graph read --subgraph debugging --view prior_occurrences --query \"staging timeout\" --json",
+            "description": "Read prior failures matching a symptom.",
+            "json": true
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "scope",
+        "time_window",
+        "query"
+      ],
+      "description": "Recent activity (PRs, tickets, deploys) touching a scope, ordered by time.",
+      "contract": {
+        "name": "recent_changes.timeline",
+        "subgraph": "recent_changes",
+        "view": "timeline",
+        "purpose": "Return recent project activity ordered by event time.",
+        "when_to_use": [
+          "Use when diagnosing regressions or checking what changed in a time window."
+        ],
+        "v1_include": "timeline",
+        "backed": true,
+        "required_scope": [],
+        "required_any_scope": [],
+        "optional_scope": [
+          "scope",
+          "time_window",
+          "query",
+          "source_ref"
+        ],
+        "result_shape": "events",
+        "ranking_inputs": [
+          "semantic_similarity",
+          "recency",
+          "scope_overlap"
+        ],
+        "supported_filters": [
+          "scope",
+          "query",
+          "since",
+          "until",
+          "time_window",
+          "service",
+          "repo",
+          "path",
+          "file_path",
+          "source_ref"
+        ],
+        "inline_relations": [
+          "TOUCHED",
+          "PERFORMED",
+          "MENTIONS"
+        ],
+        "traversal": false,
+        "extra": {
+          "query_threshold": {
+            "supported": false,
+            "metric": null,
+            "requires_query": true,
+            "requires_calibrated_index": false,
+            "requires_vector_backend": false,
+            "fallback": "separate_unfiltered_context",
+            "probability": false
+          }
+        },
+        "examples": [
+          {
+            "command": "potpie graph read --subgraph recent_changes --view timeline --time-window 7d --json",
+            "description": "Read recent activity.",
+            "json": true
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "service",
+        "depth",
+        "direction",
+        "environment"
+      ],
+      "description": "Depth-bounded, direction-aware service neighborhood with environment-qualified dependency and binding edges.",
+      "contract": {
+        "name": "infra_topology.service_neighborhood",
+        "subgraph": "infra_topology",
+        "view": "service_neighborhood",
+        "purpose": "Return a bounded service neighborhood with dependency, deployment, config, ownership, and adapter edges.",
+        "when_to_use": [
+          "Use before touching service boundaries, deployment behavior, dependencies, adapters, or environment-specific config."
+        ],
+        "v1_include": "infra_topology",
+        "backed": true,
+        "required_scope": [],
+        "required_any_scope": [
+          "service",
+          "anchor_entity_key"
+        ],
+        "optional_scope": [
+          "service",
+          "depth",
+          "direction",
+          "environment",
+          "include_unqualified_environment",
+          "query",
+          "source_ref"
+        ],
+        "result_shape": "entity_relations",
+        "ranking_inputs": [],
+        "supported_filters": [
+          "service",
+          "anchor_entity_key",
+          "depth",
+          "direction",
+          "environment",
+          "include_unqualified_environment",
+          "query",
+          "source_ref"
+        ],
+        "inline_relations": [
+          "DEPENDS_ON",
+          "USES",
+          "USES_ADAPTER",
+          "CONFIGURES",
+          "DEPLOYED_WITH",
+          "DEPLOYED_TO",
+          "DEFINED_IN",
+          "HOSTED_ON",
+          "OWNED_BY",
+          "EXPOSES"
+        ],
+        "traversal": true,
+        "extra": {
+          "query_threshold": {
+            "supported": false,
+            "metric": null,
+            "requires_query": true,
+            "requires_calibrated_index": false,
+            "requires_vector_backend": false,
+            "fallback": "separate_unfiltered_context",
+            "probability": false
+          },
+          "environment_filter": {
+            "default": "qualified_only",
+            "include_unqualified_scope_key": "include_unqualified_environment",
+            "rule": "When environment is set, only rows with the same environment qualifier are traversed unless the scope explicitly sets include_unqualified_environment=true."
+          },
+          "default_depth": 2,
+          "max_depth": 4
+        },
+        "examples": [
+          {
+            "command": "potpie graph read --subgraph infra_topology --view service_neighborhood --scope service:payments-api --environment staging --depth 2 --json",
+            "description": "Read a service neighborhood in one environment.",
+            "json": true
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "scope",
+        "service",
+        "query"
+      ],
+      "description": "Features / capabilities a repository or service provides (PROVIDES) and where they are implemented (IMPLEMENTED_IN). Answers 'what does this repo do?'. Anchor with scope anchor_entity_key:<repo-or-service-key>, or omit scope for every feature in the pot.",
+      "contract": {
+        "name": "features.feature_context",
+        "subgraph": "features",
+        "view": "feature_context",
+        "purpose": "Return capabilities a repository or service provides and where they are implemented.",
+        "when_to_use": [
+          "Use to learn what a repo/service does or to locate feature implementation anchors."
+        ],
+        "v1_include": "features",
+        "backed": true,
+        "required_scope": [],
+        "required_any_scope": [],
+        "optional_scope": [
+          "scope",
+          "service",
+          "repo",
+          "anchor_entity_key",
+          "query",
+          "source_ref"
+        ],
+        "result_shape": "entity_relations",
+        "ranking_inputs": [
+          "recency",
+          "scope_overlap"
+        ],
+        "supported_filters": [
+          "scope",
+          "service",
+          "repo",
+          "anchor_entity_key",
+          "query",
+          "source_ref"
+        ],
+        "inline_relations": [
+          "PROVIDES",
+          "IMPLEMENTED_IN"
+        ],
+        "traversal": true,
+        "extra": {
+          "query_threshold": {
+            "supported": false,
+            "metric": null,
+            "requires_query": true,
+            "requires_calibrated_index": false,
+            "requires_vector_backend": false,
+            "fallback": "separate_unfiltered_context",
+            "probability": false
+          },
+          "browse": {
+            "scope": "selected_pot",
+            "bounded": true,
+            "unit": "entity_rows"
+          }
+        },
+        "examples": [
+          {
+            "command": "potpie graph read --subgraph features --view feature_context --limit 12",
+            "description": "Browse a bounded feature overview in the selected pot.",
+            "json": true
+          },
+          {
+            "command": "potpie graph read --subgraph features --view feature_context --repo current --limit 12",
+            "description": "Explicitly narrow the feature overview to the current repository.",
+            "json": true
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "description": "The whole canonical subgraph for the graph explorer (operators / visualization, not a use-case slice).",
+      "contract": {
+        "name": "admin.inspection_slice",
+        "subgraph": "admin",
+        "view": "inspection_slice",
+        "purpose": "Return the raw canonical graph slice for operator inspection.",
+        "when_to_use": [
+          "Use for admin/debug visualization, not for ordinary task context."
+        ],
+        "v1_include": "raw_graph",
+        "backed": true,
+        "required_scope": [],
+        "required_any_scope": [],
+        "optional_scope": [
+          "source_ref"
+        ],
+        "result_shape": "raw_graph",
+        "ranking_inputs": [],
+        "supported_filters": [
+          "source_ref"
+        ],
+        "inline_relations": [],
+        "traversal": false,
+        "extra": {
+          "query_threshold": {
+            "supported": false,
+            "metric": null,
+            "requires_query": true,
+            "requires_calibrated_index": false,
+            "requires_vector_backend": false,
+            "fallback": "separate_unfiltered_context",
+            "probability": false
+          }
+        },
+        "examples": []
+      }
+    },
+    {
+      "inputs": [
+        "scope",
+        "query"
+      ],
+      "description": "Active architectural decisions affecting a scope.",
+      "contract": {
+        "name": "decisions.active_decisions",
+        "subgraph": "decisions",
+        "view": "active_decisions",
+        "purpose": "Return active architectural decisions affecting a scope.",
+        "when_to_use": [
+          "Use before architecture-sensitive work, migrations, or behavior changes."
+        ],
+        "v1_include": "decisions",
+        "backed": true,
+        "required_scope": [],
+        "required_any_scope": [
+          "scope",
+          "query",
+          "service",
+          "repo",
+          "path"
+        ],
+        "optional_scope": [
+          "scope",
+          "query",
+          "source_ref"
+        ],
+        "result_shape": "flat_claims",
+        "ranking_inputs": [
+          "semantic_similarity",
+          "recency"
+        ],
+        "supported_filters": [
+          "scope",
+          "query",
+          "service",
+          "repo",
+          "path",
+          "file_path",
+          "source_ref"
+        ],
+        "inline_relations": [
+          "DECIDED",
+          "AFFECTS"
+        ],
+        "traversal": false,
+        "extra": {
+          "query_threshold": {
+            "supported": false,
+            "metric": null,
+            "requires_query": true,
+            "requires_calibrated_index": false,
+            "requires_vector_backend": false,
+            "fallback": "separate_unfiltered_context",
+            "probability": false
+          }
+        },
+        "examples": []
+      }
+    },
+    {
+      "inputs": [
+        "scope"
+      ],
+      "description": "Who owns a service / repo and their team context.",
+      "contract": {
+        "name": "code_topology.ownership_by_path",
+        "subgraph": "code_topology",
+        "view": "ownership_by_path",
+        "purpose": "Return service/repo/path ownership and team context.",
+        "when_to_use": [
+          "Use before routing reviews, asking owners, or changing owned code."
+        ],
+        "v1_include": "owners",
+        "backed": true,
+        "required_scope": [],
+        "required_any_scope": [
+          "scope",
+          "path",
+          "repo",
+          "service",
+          "anchor_entity_key"
+        ],
+        "optional_scope": [
+          "scope",
+          "source_ref"
+        ],
+        "result_shape": "entity_relations",
+        "ranking_inputs": [],
+        "supported_filters": [
+          "scope",
+          "path",
+          "file_path",
+          "repo",
+          "service",
+          "anchor_entity_key",
+          "source_ref"
+        ],
+        "inline_relations": [
+          "OWNED_BY",
+          "MEMBER_OF"
+        ],
+        "traversal": false,
+        "extra": {
+          "query_threshold": {
+            "supported": false,
+            "metric": null,
+            "requires_query": true,
+            "requires_calibrated_index": false,
+            "requires_vector_backend": false,
+            "fallback": "separate_unfiltered_context",
+            "probability": false
+          }
+        },
+        "examples": []
+      }
+    },
+    {
+      "inputs": [
+        "query",
+        "repo"
+      ],
+      "description": "Places in the pot's local checkouts that match a query: definitions by name, files by path, and lines by text, each collapsed to its enclosing definition with a path, line range and snippet.",
+      "contract": {
+        "name": "code_topology.code_matches",
+        "subgraph": "code_topology",
+        "view": "code_matches",
+        "purpose": "Places in the pot's local checkouts that match a query: definitions by name, files by path, and lines by text, each collapsed to its enclosing definition with a path, line range and snippet.",
+        "when_to_use": [
+          "Places in the pot's local checkouts that match a query: definitions by name, files by path, and lines by text, each collapsed to its enclosing definition with a path, line range and snippet."
+        ],
+        "v1_include": "code",
+        "backed": true,
+        "required_scope": [],
+        "required_any_scope": [],
+        "optional_scope": [
+          "query",
+          "repo",
+          "source_ref"
+        ],
+        "result_shape": "flat_claims",
+        "ranking_inputs": [
+          "semantic_similarity"
+        ],
+        "supported_filters": [
+          "query",
+          "repo",
+          "source_ref"
+        ],
+        "inline_relations": [],
+        "traversal": false,
+        "extra": {
+          "query_threshold": {
+            "supported": false,
+            "metric": null,
+            "requires_query": true,
+            "requires_calibrated_index": false,
+            "requires_vector_backend": false,
+            "fallback": "separate_unfiltered_context",
+            "probability": false
+          }
+        },
+        "examples": []
+      }
+    },
+    {
+      "inputs": [
+        "scope",
+        "query"
+      ],
+      "description": "Reference documentation for a scope \u2014 ingested documents and their sections, plus the older free-form doc notes.",
+      "contract": {
+        "name": "knowledge.document_context",
+        "subgraph": "knowledge",
+        "view": "document_context",
+        "purpose": "Return the documents and document sections that are reference material for a scope, plus older free-form doc notes.",
+        "when_to_use": [
+          "Use when an ingested document, a runbook, or a source doc may hold the authoritative answer."
+        ],
+        "v1_include": "docs",
+        "backed": true,
+        "required_scope": [],
+        "required_any_scope": [
+          "scope",
+          "query",
+          "service",
+          "repo",
+          "path"
+        ],
+        "optional_scope": [
+          "scope",
+          "query",
+          "source_ref"
+        ],
+        "result_shape": "flat_claims",
+        "ranking_inputs": [
+          "semantic_similarity"
+        ],
+        "supported_filters": [
+          "scope",
+          "query",
+          "service",
+          "repo",
+          "path",
+          "file_path",
+          "source_ref"
+        ],
+        "inline_relations": [],
+        "traversal": false,
+        "extra": {
+          "query_threshold": {
+            "supported": false,
+            "metric": null,
+            "requires_query": true,
+            "requires_calibrated_index": false,
+            "requires_vector_backend": false,
+            "fallback": "separate_unfiltered_context",
+            "probability": false
+          }
+        },
+        "examples": []
+      }
+    },
+    {
+      "inputs": [
+        "query",
+        "doc"
+      ],
+      "description": "Passages from ingested documents, retrieved from the resource index rather than the claim store. Answers 'which text actually says this' where knowledge.document_context answers 'which document covers it, and what did we say about it'. A hit is a snippet plus the chunk id `potpie resource get` takes, and carries the Document / DocumentSection keys so no second lookup is needed.",
+      "contract": {
+        "name": "knowledge.document_passages",
+        "subgraph": "knowledge",
+        "view": "document_passages",
+        "purpose": "Passages from ingested documents, retrieved from the resource index rather than the claim store. Answers 'which text actually says this' where knowledge.document_context answers 'which document covers it, and what did we say about it'. A hit is a snippet plus the chunk id `potpie resource get` takes, and carries the Document / DocumentSection keys so no second lookup is needed.",
+        "when_to_use": [
+          "Passages from ingested documents, retrieved from the resource index rather than the claim store. Answers 'which text actually says this' where knowledge.document_context answers 'which document covers it, and what did we say about it'. A hit is a snippet plus the chunk id `potpie resource get` takes, and carries the Document / DocumentSection keys so no second lookup is needed."
+        ],
+        "v1_include": "resources",
+        "backed": true,
+        "required_scope": [],
+        "required_any_scope": [],
+        "optional_scope": [
+          "query",
+          "doc",
+          "source_ref"
+        ],
+        "result_shape": "flat_claims",
+        "ranking_inputs": [
+          "semantic_similarity"
+        ],
+        "supported_filters": [
+          "query",
+          "doc",
+          "source_ref",
+          "query_threshold"
+        ],
+        "inline_relations": [],
+        "traversal": false,
+        "extra": {
+          "query_threshold": {
+            "supported": true,
+            "metric": "calibrated_semantic_similarity",
+            "requires_query": true,
+            "requires_calibrated_index": true,
+            "requires_vector_backend": false,
+            "fallback": "separate_unfiltered_context",
+            "probability": false
+          }
+        },
+        "examples": []
+      }
+    }
+  ],
+  "subgraphs": [
+    {
+      "name": "debugging",
+      "purpose": "Recall prior failures, symptoms, attempted fixes, and verifications.",
+      "when_to_use": [
+        "Use before investigating bugs, failing tests, alerts, incidents, or regressions."
+      ],
+      "entity_types": [
+        "BugPattern",
+        "Fix",
+        "Activity",
+        "Service",
+        "CodeAsset"
+      ],
+      "relation_types": [
+        "REPRODUCES",
+        "RESOLVED",
+        "ATTEMPTED_FIX_FAILED",
+        "VERIFIED"
+      ],
+      "examples": [
+        {
+          "command": "potpie graph read --subgraph debugging --view prior_occurrences --query \"timeout\" --json",
+          "description": "Find prior bug/fix memories for a symptom.",
+          "json": true
+        }
+      ]
+    },
+    {
+      "name": "recent_changes",
+      "purpose": "Read recent activity such as PRs, deploys, incidents, and decisions.",
+      "when_to_use": [
+        "Use when a task asks what changed recently or a regression may have followed a change."
+      ],
+      "entity_types": [
+        "Activity",
+        "Period",
+        "Person",
+        "Team",
+        "Service",
+        "CodeAsset"
+      ],
+      "relation_types": [
+        "TOUCHED",
+        "PERFORMED",
+        "AUTHORED",
+        "IN_PERIOD",
+        "MENTIONS"
+      ],
+      "examples": [
+        {
+          "command": "potpie graph read --subgraph recent_changes --view timeline --time-window 7d --json",
+          "description": "Read the recent project timeline.",
+          "json": true
+        }
+      ]
+    },
+    {
+      "name": "infra_topology",
+      "purpose": "Inspect services, environments, dependencies, adapters, config, and deployment edges.",
+      "when_to_use": [
+        "Use before changes that touch services, environments, integrations, dependencies, or deployment behavior."
+      ],
+      "entity_types": [
+        "Service",
+        "Repository",
+        "Environment",
+        "DataStore",
+        "Cluster",
+        "Dependency",
+        "APIContract",
+        "Adapter",
+        "ConfigVariable",
+        "DeploymentTarget"
+      ],
+      "relation_types": [
+        "DEFINED_IN",
+        "DEPLOYED_TO",
+        "DEPENDS_ON",
+        "USES",
+        "USES_ADAPTER",
+        "CONFIGURES",
+        "DEPLOYED_WITH",
+        "EXPOSES",
+        "HOSTED_ON",
+        "OWNED_BY",
+        "PROVIDES"
+      ],
+      "examples": [
+        {
+          "command": "potpie graph read --subgraph infra_topology --view service_neighborhood --scope service:payments-api --depth 2 --json",
+          "description": "Read a bounded service neighborhood.",
+          "json": true
+        }
+      ]
+    },
+    {
+      "name": "decisions",
+      "purpose": "Retrieve preferences, policies, and architectural decisions that apply to a scope.",
+      "when_to_use": [
+        "Use before writing code, reviewing risky changes, or checking policy and decision context."
+      ],
+      "entity_types": [
+        "Preference",
+        "Policy",
+        "Decision",
+        "Repository",
+        "Service",
+        "CodeAsset"
+      ],
+      "relation_types": [
+        "POLICY_APPLIES_TO",
+        "DECIDED",
+        "AFFECTS"
+      ],
+      "examples": [
+        {
+          "command": "potpie graph read --subgraph decisions --view preferences_for_scope --scope path:src/app.py --query \"testing\" --json",
+          "description": "Read active preferences for a coding scope.",
+          "json": true
+        }
+      ]
+    },
+    {
+      "name": "features",
+      "purpose": "Describe product or system capabilities a repo or service provides.",
+      "when_to_use": [
+        "Use when learning what a repository/service does or locating implementation context for a feature."
+      ],
+      "entity_types": [
+        "Feature",
+        "Repository",
+        "Service",
+        "CodeAsset"
+      ],
+      "relation_types": [
+        "PROVIDES",
+        "IMPLEMENTED_IN"
+      ],
+      "examples": [
+        {
+          "command": "potpie graph read --subgraph features --view feature_context --scope repo:github.com/acme/app --json",
+          "description": "Read capabilities provided by a repo.",
+          "json": true
+        }
+      ]
+    },
+    {
+      "name": "code_topology",
+      "purpose": "Resolve ownership and code-anchor context.",
+      "when_to_use": [
+        "Use when routing code ownership questions or checking who owns a service/repo/path."
+      ],
+      "entity_types": [
+        "Repository",
+        "Service",
+        "CodeAsset",
+        "Team",
+        "Person"
+      ],
+      "relation_types": [
+        "OWNED_BY",
+        "MEMBER_OF",
+        "DEFINED_IN"
+      ],
+      "examples": [
+        {
+          "command": "potpie graph read --subgraph code_topology --view ownership_by_path --scope path:src/app.py --json",
+          "description": "Read owners for a path or service scope.",
+          "json": true
+        }
+      ]
+    },
+    {
+      "name": "knowledge",
+      "purpose": "Locate durable documentation and notes for a scope.",
+      "when_to_use": [
+        "Use when looking for docs, runbooks, design notes, or written references."
+      ],
+      "entity_types": [
+        "Document",
+        "DocumentSection",
+        "Observation",
+        "Repository",
+        "Service",
+        "CodeAsset"
+      ],
+      "relation_types": [
+        "DOCUMENTS",
+        "SECTION_OF",
+        "RELATED_TO",
+        "MENTIONS",
+        "AFFECTS"
+      ],
+      "examples": [
+        {
+          "command": "potpie graph read --subgraph knowledge --view document_context --scope service:payments-api --json",
+          "description": "Read documentation pointers for a scope.",
+          "json": true
+        }
+      ]
+    },
+    {
+      "name": "admin",
+      "purpose": "Operator-only inspection of the canonical graph slice.",
+      "when_to_use": [
+        "Use for graph explorer/admin inspection, not ordinary agent memory reads."
+      ],
+      "entity_types": [
+        "Repository",
+        "Service",
+        "Environment",
+        "DataStore",
+        "Cluster",
+        "Dependency",
+        "APIContract",
+        "Adapter",
+        "ConfigVariable",
+        "DeploymentTarget",
+        "CodeAsset",
+        "Feature",
+        "Team",
+        "Person",
+        "Activity",
+        "Period",
+        "Preference",
+        "Policy",
+        "BugPattern",
+        "Fix",
+        "Decision",
+        "Document",
+        "DocumentSection",
+        "Observation",
+        "QualityIssue"
+      ],
+      "relation_types": [
+        "DEFINED_IN",
+        "DEPLOYED_TO",
+        "DEPENDS_ON",
+        "USES",
+        "USES_ADAPTER",
+        "CONFIGURES",
+        "DEPLOYED_WITH",
+        "EXPOSES",
+        "HOSTED_ON",
+        "PROVIDES",
+        "IMPLEMENTED_IN",
+        "OWNED_BY",
+        "MEMBER_OF",
+        "TOUCHED",
+        "PERFORMED",
+        "AUTHORED",
+        "IN_PERIOD",
+        "MENTIONS",
+        "POLICY_APPLIES_TO",
+        "REPRODUCES",
+        "RESOLVED",
+        "ATTEMPTED_FIX_FAILED",
+        "VERIFIED",
+        "DECIDED",
+        "AFFECTS",
+        "SECTION_OF",
+        "DOCUMENTS",
+        "RELATED_TO"
+      ],
+      "examples": [
+        {
+          "command": "potpie graph read --subgraph admin --view inspection_slice --json",
+          "description": "Read an operator inspection slice.",
+          "json": true
+        }
+      ]
+    }
+  ]
+}
