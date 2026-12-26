@@ -2169,6 +2169,31 @@ reviews: vec![],
         assert!(failed.is_empty(), "{} failed: {}", failed.len(), failed[0]);
     }
 
+    /// A reader slot is free again when its read ends, and not only when its
+    /// thread does. So more threads than slots can read, one after another.
+    #[test]
+    fn a_thread_that_has_read_holds_no_slot() {
+        const THREADS: usize = 1_100;
+        let (_dir, store) = temp_store();
+        let db = store.pool.get_or_open(&PotId::from("pot")).unwrap();
+        // Every thread is still alive when the last one reads.
+        let all_read = std::sync::Barrier::new(THREADS);
+        let failed: Vec<_> = std::thread::scope(|threads| {
+            let readers: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    threads.spawn(|| {
+                        let read = db.read_txn(|_| Ok(()));
+                        all_read.wait();
+                        read
+                    })
+                })
+                .collect();
+            let read = readers.into_iter().map(|reader| reader.join().unwrap());
+            read.filter_map(Result::err).collect()
+        });
+        assert!(failed.is_empty(), "{} failed: {}", failed.len(), failed[0]);
+    }
+
     #[test]
     fn lru_eviction_and_bulk_sync_across_many_pots() {
         let dir = TempDir::new().unwrap();
