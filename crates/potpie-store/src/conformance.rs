@@ -560,6 +560,9 @@ pub fn verify_snapshot_and_query_contract<
     assert_eq!(exported.format_version, "2");
     assert_eq!(exported.entities.len(), 3);
     assert_eq!(exported.claims.len(), 2);
+    let mut file = Vec::new();
+    assert_eq!(store.write_snapshot(&pot_a, &mut file).unwrap(), (3, 2));
+    assert_eq!(file, serde_json::to_vec(&exported).unwrap());
 
     let imported = store
         .import_snapshot(&pot_b, &exported, Revision(0), None, None)

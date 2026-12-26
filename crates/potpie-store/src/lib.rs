@@ -716,6 +716,20 @@ pub trait GraphAnalytics: Send + Sync {
 
 pub trait GraphSnapshot: Send + Sync {
     fn export_snapshot(&self, pot_id: &PotId) -> Result<SnapshotV2, StoreError>;
+
+    /// Writes the same JSON and returns the entity and claim counts. A store
+    /// can stream in snapshot order instead of materializing the graph. The
+    /// caller publishes the file only after the write and flush both succeed.
+    fn write_snapshot(
+        &self,
+        pot_id: &PotId,
+        out: &mut dyn std::io::Write,
+    ) -> Result<(usize, usize), StoreError> {
+        let graph = self.export_snapshot(pot_id)?;
+        serde_json::to_writer(out, &graph).map_err(|e| StoreError::Snapshot(e.to_string()))?;
+        Ok((graph.entities.len(), graph.claims.len()))
+    }
+
     /// Merges a snapshot. With `execution`, a repeated call finds its receipt
     /// before anything else is checked, and writes nothing.
     fn import_snapshot(

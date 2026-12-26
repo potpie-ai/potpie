@@ -17,6 +17,7 @@ pub mod resources;
 mod vector;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::PathBuf;
 
 use heed::byteorder::BE;
@@ -48,6 +49,7 @@ use potpie_store::{
     ProvenanceContext, Reader, Revision, StoreError, WriteDisposition,
 };
 use roaring::RoaringBitmap;
+use serde::ser::{SerializeSeq, Serializer};
 use serde::Serialize;
 
 use crate::db::{
@@ -1712,47 +1714,63 @@ impl GraphAnalytics for LmdbStore {
 // GraphSnapshot
 // ---------------------------------------------------------------------------
 
-fn maps_to_snapshot_parts(
-    entities_map: &BTreeMap<String, GraphEntity>,
-    claims_map: &BTreeMap<String, ClaimRow>,
-) -> (Vec<SnapshotEntity>, Vec<SnapshotClaim>) {
-    let mut entities: Vec<SnapshotEntity> = entities_map
-        .values()
-        .map(|e| {
-            let mut props = e.properties.clone();
-            props.insert(
-                "record_id".into(),
-                serde_json::Value::String(e.record_id.clone()),
-            );
-            let mut labels: Vec<String> =
-                e.labels.iter().map(|l| l.spec().name.to_string()).collect();
-            labels.sort();
-            SnapshotEntity {
-                key: e.key.0.clone(),
-                labels,
-                properties: props,
-            }
+fn snapshot_entities<'a>(
+    db: &PotDb,
+    txn: &'a RoTxn<'_>,
+) -> Result<impl Iterator<Item = Result<SnapshotEntity, StoreError>> + 'a, StoreError> {
+    let entities = db.entities.iter(txn).map_err(map_heed_err)?;
+    Ok(entities.map(|item| {
+        let (key, bytes) = item.map_err(map_heed_err)?;
+        let mut e: GraphEntity = decode(bytes)?;
+        if e.key.as_str() != key {
+            return Err(StoreError::Internal(format!("wrong entity at {key:?}")));
+        }
+        e.properties.insert("record_id".into(), e.record_id.into());
+        let mut labels: Vec<_> = e.labels.iter().map(|l| l.spec().name.to_owned()).collect();
+        labels.sort_unstable();
+        Ok(SnapshotEntity {
+            key: e.key.0,
+            labels,
+            properties: e.properties,
         })
-        .collect();
-    entities.sort_by(|a, b| a.key.cmp(&b.key));
+    }))
+}
 
-    let mut claims: Vec<SnapshotClaim> = claims_map
-        .values()
-        .filter(|c| !c.retired)
-        .map(|c| SnapshotClaim {
-            record_id: Some(c.record_id.clone()),
-            claim_key: c.claim_key.clone(),
-            predicate: c.predicate.clone(),
-            subject_key: c.subject_key.clone(),
-            object_key: c.object_key.clone(),
-            source_system: c.source_system.clone(),
-            source_ref: c.source_ref.clone(),
-            fact: c.fact.clone(),
-            subgraph: c.subgraph.clone(),
+/// Every stored claim has a record ID. Its index already has snapshot order,
+/// unlike the ordinal table. Don't publish a partial graph if the index needs repair.
+fn snapshot_claims<'a>(
+    db: &'a PotDb,
+    txn: &'a RoTxn<'_>,
+) -> Result<impl Iterator<Item = Result<SnapshotClaim, StoreError>> + 'a, StoreError> {
+    let ids = &db.claim_by_record_id;
+    let broken = || StoreError::Internal("corrupt claim record ID index; run graph repair".into());
+    if ids.len(txn).map_err(map_heed_err)? != db.claims.len(txn).map_err(map_heed_err)? {
+        return Err(broken());
+    }
+    let rows = ids.iter(txn).map_err(map_heed_err)?.map(move |item| {
+        let (id, ordinal) = item.map_err(map_heed_err)?;
+        let bytes = db.claims.get(txn, &ordinal).map_err(map_heed_err)?;
+        let c: ClaimRow = decode(bytes.ok_or_else(broken)?)?;
+        if c.record_id != id {
+            return Err(broken());
+        }
+        if c.retired {
+            return Ok(None);
+        }
+        Ok(Some(SnapshotClaim {
+            record_id: Some(c.record_id),
+            claim_key: c.claim_key,
+            predicate: c.predicate,
+            subject_key: c.subject_key,
+            object_key: c.object_key,
+            source_system: c.source_system,
+            source_ref: c.source_ref,
+            fact: c.fact,
+            subgraph: c.subgraph,
             truth: c.truth.map(|t| t.as_str().to_string()),
-            description: c.description.clone(),
-            environment: c.environment.clone(),
-            mutation_id: c.mutation_id.clone(),
+            description: c.description,
+            environment: c.environment,
+            mutation_id: c.mutation_id,
             graph_contract_version: None,
             ontology_version: None,
             valid_at: c.interval.valid_at.map(UtcMicros::to_iso8601),
@@ -1761,33 +1779,64 @@ fn maps_to_snapshot_parts(
             valid_until: c.interval.valid_until.map(UtcMicros::to_iso8601),
             confidence: c.confidence,
             evidence_strength: c.evidence_strength.as_str().to_string(),
-            source_refs: c.source_refs.clone(),
-            evidence: c.evidence.clone(),
-            fact_embedding: c.fact_embedding.clone(),
-            properties: c.properties.clone(),
-        })
-        .collect();
-    claims.sort_by(|a, b| {
-        a.snapshot_identity()
-            .unwrap_or_default()
-            .cmp(&b.snapshot_identity().unwrap_or_default())
+            source_refs: c.source_refs,
+            evidence: c.evidence,
+            fact_embedding: c.fact_embedding,
+            properties: c.properties,
+        }))
     });
-    (entities, claims)
+    Ok(rows.filter_map(Result::transpose))
+}
+
+fn write_rows<T: Serialize>(
+    out: &mut dyn Write,
+    rows: impl Iterator<Item = Result<T, StoreError>>,
+) -> Result<usize, StoreError> {
+    let error = |e: serde_json::Error| StoreError::Snapshot(e.to_string());
+    let mut json = serde_json::Serializer::new(out);
+    let mut array = json.serialize_seq(None).map_err(error)?;
+    let mut count = 0;
+    for row in rows {
+        array.serialize_element(&row?).map_err(error)?;
+        count += 1;
+    }
+    array.end().map_err(error)?;
+    Ok(count)
 }
 
 impl GraphSnapshot for LmdbStore {
     fn export_snapshot(&self, pot_id: &PotId) -> Result<SnapshotV2, StoreError> {
         let db = self.pool.get_or_open(pot_id)?;
         db.read_txn(|rtxn| {
-            let entities_map = load_all_entities(&db, rtxn)?;
-            let claims_map = load_all_claims(&db, rtxn)?;
-            let (entities, claims) = maps_to_snapshot_parts(&entities_map, &claims_map);
             Ok(SnapshotV2 {
                 format_version: SNAPSHOT_FORMAT_VERSION.to_string(),
                 pot_id: pot_id.0.clone(),
-                entities,
-                claims,
+                entities: snapshot_entities(&db, rtxn)?.collect::<Result<_, _>>()?,
+                claims: snapshot_claims(&db, rtxn)?.collect::<Result<_, _>>()?,
             })
+        })
+    }
+
+    fn write_snapshot(
+        &self,
+        pot_id: &PotId,
+        out: &mut dyn Write,
+    ) -> Result<(usize, usize), StoreError> {
+        let db = self.pool.get_or_open(pot_id)?;
+        let error = |e: std::io::Error| StoreError::Snapshot(e.to_string());
+        db.read_txn(|txn| {
+            write!(
+                out,
+                "{{\"format_version\":{},\"pot_id\":{},\"entities\":",
+                serde_json::json!(SNAPSHOT_FORMAT_VERSION),
+                serde_json::json!(pot_id),
+            )
+            .map_err(error)?;
+            let entities = write_rows(out, snapshot_entities(&db, txn)?)?;
+            out.write_all(b",\"claims\":").map_err(error)?;
+            let claims = write_rows(out, snapshot_claims(&db, txn)?)?;
+            out.write_all(b"}").map_err(error)?;
+            Ok((entities, claims))
         })
     }
 
@@ -1819,10 +1868,8 @@ impl GraphSnapshot for LmdbStore {
                 }));
             }
 
-            let (existing_entities, existing_claims) = maps_to_snapshot_parts(
-                &load_all_entities(&db, wtxn)?,
-                &load_all_claims(&db, wtxn)?,
-            );
+            let existing_entities = snapshot_entities(&db, wtxn)?.collect::<Result<Vec<_>, _>>()?;
+            let existing_claims = snapshot_claims(&db, wtxn)?.collect::<Result<Vec<_>, _>>()?;
             validate_snapshot_merge(&existing_entities, &existing_claims, &normalized)
                 .map_err(|e| TxnErr::Store(StoreError::Snapshot(e.to_string())))?;
             let mut view = TxnView { db: &db, txn: wtxn };
@@ -2317,11 +2364,14 @@ mod tests {
         assert_eq!(found["claim ends"], 2);
         assert!(found["words"] > 3);
         assert_eq!(store.current_version(&pot).unwrap(), revision);
+        // There are as many record IDs as claims, but one points to another row.
+        assert!(store.write_snapshot(&pot, &mut std::io::sink()).is_err());
 
         assert_eq!(store.check_indexes(&pot, true).unwrap(), found);
         assert_eq!(store.check_indexes(&pot, false).unwrap(), BTreeMap::new());
         assert!(store.current_version(&pot).unwrap() > revision);
         assert_eq!(find(), before);
+        store.write_snapshot(&pot, &mut std::io::sink()).unwrap();
     }
 
     #[test]

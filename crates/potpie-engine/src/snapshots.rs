@@ -4,6 +4,7 @@
 //! `spec/rust-port/core-invariants.md`. The graph goes first, and the documents
 //! follow at the revision where it landed.
 
+use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use potpie_core::claims::UtcMicros;
@@ -15,13 +16,14 @@ use potpie_core::protocol::results::{
     ExecutionMetadata, ExportSnapshotResult, ResetContextResult, SnapshotManifest,
 };
 use potpie_core::protocol::{BoundaryError, JsonMap, Timestamp};
-use potpie_core::snapshot::normalize_snapshot_v2;
+use potpie_core::snapshot::{normalize_snapshot_v2, SNAPSHOT_FORMAT_VERSION};
 use potpie_store::{
     AppliedMutation, Documents, Fingerprint, MutationExecutionLookup, MutationId,
     ProvenanceContext, StoreError,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tempfile::NamedTempFile;
 
 use crate::engine::{now_utc_micros, store_to_proto, ScopedPot};
 use crate::read::fields;
@@ -92,35 +94,48 @@ impl ScopedPot {
         if !inline && destination.is_empty() {
             return Err(invalid("destination is required"));
         }
-        // A store without documents has none to leave out.
-        let documents = match self.stores().resources.as_deref() {
-            Some(store) if inline && request.include_resources => {
-                Some(store.export(self.pot_id()).map_err(store_to_proto)?)
-            }
-            _ => None,
-        };
-        let graph = self.graph().export_snapshot(self.pot_id());
-        let graph = graph.map_err(store_to_proto)?;
         let mut answer = ExportSnapshotResult {
             pot_id: self.pot_id().0.clone(),
             location: destination.to_owned(),
-            format_version: graph.format_version.clone(),
-            entity_count: graph.entities.len() as i64,
-            claim_count: graph.claims.len() as i64,
+            format_version: SNAPSHOT_FORMAT_VERSION.into(),
+            entity_count: 0,
+            claim_count: 0,
             metadata: JsonMap::new(),
             payload: None,
         };
         if !inline {
             let path = Path::new(destination);
-            let bytes = serde_json::to_vec(&graph);
-            let bytes = bytes.map_err(|error| file_error("write", destination, error))?;
-            // A reader never sees half a file.
-            let partial = path.with_extension("partial");
-            std::fs::write(&partial, bytes)
-                .and_then(|()| std::fs::rename(&partial, path))
-                .map_err(|error| file_error("write", destination, error))?;
+            // Two destinations can have the same stem. Stage each file in
+            // its own inode beside the destination, then replace it atomically.
+            let error = |e| file_error("write", destination, e);
+            let parent = path.parent().unwrap_or(Path::new("."));
+            let mut partial = NamedTempFile::new_in(parent).map_err(error)?;
+            let mut out = BufWriter::new(&mut partial);
+            let written = self.graph().write_snapshot(self.pot_id(), &mut out);
+            let (entities, claims) = written.map_err(|e| match e {
+                StoreError::Snapshot(message) => file_error("write", destination, message),
+                other => store_to_proto(other),
+            })?;
+            out.flush().map_err(error)?;
+            drop(out);
+            partial.persist(path).map_err(|e| error(e.error))?;
+            answer.entity_count = entities as i64;
+            answer.claim_count = claims as i64;
             return Ok(answer);
         }
+        // A store without documents has none to leave out.
+        let documents = match self.stores().resources.as_deref() {
+            Some(store) if request.include_resources => {
+                Some(store.export(self.pot_id()).map_err(store_to_proto)?)
+            }
+            _ => None,
+        };
+        let graph = self
+            .graph()
+            .export_snapshot(self.pot_id())
+            .map_err(store_to_proto)?;
+        answer.entity_count = graph.entities.len() as i64;
+        answer.claim_count = graph.claims.len() as i64;
         let Value::Object(mut payload) = json!(graph) else {
             unreachable!("a snapshot is an object");
         };
