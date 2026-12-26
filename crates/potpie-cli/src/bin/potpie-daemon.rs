@@ -77,6 +77,13 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    potpie_cli::log!(
+        "potpie-daemon {} is ready (pid {}, home {}, explorer {})",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id(),
+        daemon.home.display(),
+        daemon.ui_url,
+    );
 
     let signal = daemon.shutdown_signal.clone();
     tokio::spawn(async move {
@@ -103,4 +110,5 @@ async fn main() {
     });
 
     daemon.wait_and_shutdown().await;
+    potpie_cli::log!("potpie-daemon stopped (pid {})", std::process::id());
 }

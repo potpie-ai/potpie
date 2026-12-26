@@ -432,6 +432,22 @@ async fn run(cli: Cli, name: String) -> Result<Answer, ClientError> {
             return Ok(reading::recent(session, args).await);
         }
         Commands::Setup(arguments) => return setup::run(session, arguments).await,
+        Commands::Resource { action } => return resources::run_resource(session, action).await,
+        Commands::Daemon { action } => {
+            let is_log = matches!(action, DaemonCmd::Logs { .. });
+            let mut answer = Answer::from(admin::run_daemon(session, action).await?);
+            // A person reads the log as it is, one line under the other.
+            let lines = answer.json["lines"].as_array().filter(|_| is_log);
+            let lines: Vec<_> = lines
+                .into_iter()
+                .flatten()
+                .filter_map(|one| one.as_str())
+                .collect();
+            if !lines.is_empty() {
+                answer.shown = Some(lines.join("\n").into());
+            }
+            return Ok(answer);
+        }
         command => command,
     };
     let is_reading = matches!(command, Commands::Search { .. } | Commands::Resolve { .. });
@@ -450,6 +466,8 @@ async fn answer(session: &Session, command: Commands) -> Result<serde_json::Valu
         | Commands::Graph { .. }
         | Commands::Timeline { .. }
         | Commands::Setup(_)
+        | Commands::Resource { .. }
+        | Commands::Daemon { .. }
         | Commands::Account(_)
         | Commands::Telemetry { .. } => Err(wrong_answer()),
         Commands::Ledger { action } => ledger::run(session, action).await,
@@ -532,8 +550,6 @@ async fn answer(session: &Session, command: Commands) -> Result<serde_json::Valu
         Commands::Whoami => pots::whoami(session).await,
         Commands::Config { action } => admin::run_config(session, action),
         Commands::Backend { action } => admin::run_backend(session, action).await,
-        Commands::Daemon { action } => admin::run_daemon(session, action).await,
-        Commands::Resource { action } => resources::run_resource(session, action).await,
         Commands::Ui { open: _, no_open } => admin::open_ui(session, !no_open).await,
     }
 }

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 use potpie_core::protocol::Operation;
 
+use crate::answer::Answer;
 use crate::client::ClientError;
 use crate::documents::{self, limit};
 use crate::session::Session;
@@ -107,13 +108,10 @@ pub enum ResourceIndexCmd {
     },
 }
 
-pub async fn run_resource(
-    session: &Session,
-    action: ResourceCmd,
-) -> Result<serde_json::Value, ClientError> {
+pub async fn run_resource(session: &Session, action: ResourceCmd) -> Result<Answer, ClientError> {
     let (operation, payload) = match action {
         ResourceCmd::Discover { root, limit } => {
-            return documents::discover(&root, limit as usize);
+            return documents::discover(&root, limit as usize).map(Answer::from);
         }
         ResourceCmd::Parse {
             source,
@@ -122,7 +120,7 @@ pub async fn run_resource(
         } => {
             let mut report = documents::parse(&source, &out, allow_degraded, true).await?;
             report["output"] = serde_json::json!(out);
-            return Ok(report);
+            return Ok(report.into());
         }
         ResourceCmd::Import {
             source,
@@ -156,7 +154,7 @@ pub async fn run_resource(
             if let Some(report) = report {
                 imported["parsing"] = report;
             }
-            return Ok(imported);
+            return Ok(imported_answer(imported));
         }
         ResourceCmd::Get {
             resource_ids,
@@ -173,6 +171,11 @@ pub async fn run_resource(
                 crate::reading::fit(&mut answer, "chunks");
             }
             answer["count"] = answer["chunks"].as_array().map_or(0, Vec::len).into();
+            let found_none = answer["status"] == "error";
+            let mut answer = Answer::from(answer);
+            if found_none {
+                answer.exit = crate::EXIT_VALIDATION;
+            }
             return Ok(answer);
         }
         ResourceCmd::List {
@@ -200,7 +203,7 @@ pub async fn run_resource(
             answer["chunk_count"] = chunk_count.into();
             answer["returned_section_count"] = shown.into();
             answer["omitted_section_count"] = (all - shown).into();
-            return Ok(answer);
+            return Ok(answer.into());
         }
         ResourceCmd::Rm { doc, confirm } => {
             crate::confirm(
@@ -209,8 +212,18 @@ pub async fn run_resource(
                 "--confirm",
                 "removing a document deletes its text",
             )?;
-            let payload = serde_json::json!({ "doc": doc });
-            return session.call_confirmed(Operation::ResourceRm, payload).await;
+            let payload = serde_json::json!({ "doc": &doc });
+            let removed = session
+                .call_confirmed(Operation::ResourceRm, payload)
+                .await?;
+            let said = match removed["removed"] == true {
+                true => format!("removed document '{doc}' (chunks and section claims)"),
+                false => format!("no document '{doc}' stored in this pot"),
+            };
+            return Ok(Answer {
+                shown: Some(said.into()),
+                ..removed.into()
+            });
         }
         ResourceCmd::Status => (Operation::ResourceStatus, serde_json::json!({})),
         ResourceCmd::Index { action } => match action {
@@ -233,7 +246,69 @@ pub async fn run_resource(
             }
         },
     };
-    session.call(operation, payload).await
+    session.call(operation, payload).await.map(Answer::from)
+}
+
+/// What a person reads after an import. The whole answer, with the claims that
+/// the import wrote, is what `--json` prints.
+fn imported_answer(json: serde_json::Value) -> Answer {
+    let manifest = &json["manifest"];
+    let names = |field: &str| {
+        let names = manifest[field].as_array().into_iter().flatten();
+        names.filter_map(|one| one.as_str()).collect::<Vec<_>>()
+    };
+    let doc = manifest["doc"].as_str().unwrap_or_default();
+    let revision = &manifest["revision"];
+    let sections = manifest["sections"].as_array().map_or(0, Vec::len);
+    let changed = [
+        ("added", "sections_added"),
+        ("kept", "sections_kept"),
+        ("removed", "sections_removed"),
+    ];
+    let changed = changed.iter().filter_map(|(word, field)| {
+        let count = names(field).len();
+        (count > 0).then(|| format!("{count} {word}"))
+    });
+    let mut lines = vec![
+        format!("imported {doc} revision {revision}"),
+        format!(
+            "  sections: {sections} ({})",
+            changed.collect::<Vec<_>>().join(", ")
+        ),
+        format!("  chunks: {}", json["index"]["chunks"]),
+        format!(
+            "  graph: {}",
+            json["graph"]["status"].as_str().unwrap_or("not written")
+        ),
+    ];
+    let sections = manifest["sections"].as_array().into_iter().flatten();
+    let pending = sections.filter(|one| one["summary_pending"] == true);
+    let pending: Vec<_> = pending.filter_map(|one| one["slug"].as_str()).collect();
+    let mut notes = Vec::new();
+    if !pending.is_empty() {
+        let pending = pending.join(", ");
+        lines.push(format!("  summary pending: {pending}"));
+        notes.push(format!(
+            "! {} section(s) imported without a summary: {pending}. Summaries improve graph \
+             context retrieval; indexed chunk text is searchable with 'potpie search <phrase> \
+             --include resources'.",
+            pending.split(", ").count()
+        ));
+    }
+    // Every section cites only its own document, which the check calls weak
+    // evidence. Nobody who imports can do anything about that.
+    let issues = json["graph"]["issues"].as_array().into_iter().flatten();
+    let issues = issues.filter(|one| one["code"] != "weak_evidence");
+    notes.extend(
+        issues
+            .filter_map(|one| one["message"].as_str())
+            .map(|one| format!("! {one}")),
+    );
+    Answer {
+        shown: Some(lines.join("\n").into()),
+        notes,
+        ..json.into()
+    }
 }
 
 /// The files of a chunk directory, by their path in it. They travel with the
