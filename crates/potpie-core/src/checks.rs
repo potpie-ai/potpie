@@ -1,13 +1,16 @@
 //! Reads the operations of a request and says everything that is wrong with
 //! them.
 //!
-//! Enforces `MUT-2`, `MUT-3` and `MUT-6` to `MUT-8` from
+//! Enforces `MUT-2`, `MUT-3` and `MUT-6` to `MUT-9` from
 //! `spec/rust-port/core-invariants.md`.
 
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::identity::{entity_key_matches_label, entity_key_prefix, normalize_entity_key};
+use crate::identity::{
+    canonical_entity_key, entity_key_matches_label, entity_key_prefix, normalize_entity_key,
+    MAX_NAME_BYTES,
+};
 use crate::mutations::{op_risk, GraphEntityRef, MutationRisk, SemanticMutation};
 use crate::ontology::{EdgeType, EntityLabel, SemanticMutationOp, TruthClass};
 use crate::workbench::entity_type;
@@ -218,6 +221,9 @@ impl Check<'_> {
             let message = format!("extra key {field:?} is reserved for the engine");
             self.err("reserved_extra", message);
         }
+        for (name, field) in [(&op.environment, "environment"), (&op.subgraph, "subgraph")] {
+            self.length(name.as_deref().unwrap_or_default(), field);
+        }
         self.entity(op.object.as_ref(), "object");
         self.entity(op.superseded_by.as_ref(), "superseded_by");
         self.entity(op.actor.as_ref(), "actor");
@@ -244,6 +250,17 @@ impl Check<'_> {
         }
     }
 
+    /// `MUT-9`.
+    fn length(&mut self, name: &str, what: &str) {
+        if name.len() > MAX_NAME_BYTES {
+            let message = format!(
+                "{what} has {} bytes; a name has at most {MAX_NAME_BYTES}",
+                name.len()
+            );
+            self.err("name_too_long", message);
+        }
+    }
+
     /// `MUT-3`, and `MUT-7` for the properties.
     fn entity(&mut self, entity: Option<&GraphEntityRef>, role: &str) {
         let Some(entity) = entity else { return };
@@ -251,6 +268,7 @@ impl Check<'_> {
         if key.is_empty() {
             return self.err("missing_entity", format!("{role} entity has no key"));
         }
+        self.length(&canonical_entity_key(key), &format!("{role} key"));
         let label = label_of(entity);
         match (entity.entity_type, label) {
             (Some(declared), _) if !entity_key_matches_label(key, declared) => {

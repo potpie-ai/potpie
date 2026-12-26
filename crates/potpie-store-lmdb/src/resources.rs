@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use potpie_core::document::{
     self, came_before, DocumentError, Imported, Manifest, ResourceId, Source,
@@ -22,7 +23,9 @@ use potpie_store_api::{
     ResourceHit, ResourceIndex, ResourceIndexStatus, ResourceStore, Revision, StoreError,
 };
 use roaring::RoaringBitmap;
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{
+    params, Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior,
+};
 
 use crate::vector::VectorFiles;
 
@@ -30,6 +33,8 @@ const RRF_K: f64 = 60.0;
 /// How many windows one call to the embedder takes.
 const EMBED_BATCH: usize = 64;
 const SNIPPET_CHARS: usize = 240;
+/// How long a statement waits for another process.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct PotSqlite {
     conn: Connection,
@@ -49,11 +54,11 @@ impl PotSqlite {
             DurabilityMode::Strict => "FULL",
             DurabilityMode::Bulk => "NORMAL",
         };
+        conn.busy_timeout(BUSY_TIMEOUT).map_err(map_sql_err)?;
+        use_wal(&conn).map_err(map_sql_err)?;
         conn.execute_batch(&format!(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = {sync_mode};
+            "PRAGMA synchronous = {sync_mode};
              PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;
              CREATE TABLE IF NOT EXISTS pot (
                  id INTEGER PRIMARY KEY CHECK (id = 1),
                  -- The graph revision of the last reset.
@@ -125,6 +130,24 @@ impl PotSqlite {
             conn,
             last_used: AtomicU64::new(0),
         })
+    }
+}
+
+/// Switches a new file to WAL. SQLite reads the file before it locks it for the
+/// switch, and it never waits to upgrade a lock, so the busy timeout does not
+/// apply when another process switches the same file.
+fn use_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let deadline = Instant::now() + BUSY_TIMEOUT;
+    loop {
+        match conn.execute_batch("PRAGMA journal_mode = WAL") {
+            Err(error)
+                if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done => return done,
+        }
     }
 }
 
@@ -230,7 +253,12 @@ impl SqliteResourceStore {
         let handle = self.get_or_open(pot_id)?;
         let mut pot = lock(&handle);
         let mut gone = Vec::new();
-        let txn = pot.conn.transaction().map_err(map_sql_err)?;
+        // Every change reads first, and SQLite refuses to turn a read into a
+        // write once another process has written. So it locks from the start.
+        let txn = pot
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
         let answer = change(&txn, &mut gone)?;
         txn.commit().map_err(map_sql_err)?;
         Ok((answer, gone))

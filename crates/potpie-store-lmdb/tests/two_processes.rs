@@ -6,14 +6,16 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+use potpie_core::document::Source;
 use potpie_core::mutations::{EdgeUpsert, EntityUpsert, MutationBatch};
 use potpie_core::ontology::EntityLabel;
 use potpie_store_api::restore::CommitFilter;
 use potpie_store_api::{
     ClaimIndex, ClaimQueryFilter, Embedder, GraphJournal, GraphMutationDoor, GraphSnapshot,
-    LocalStoreOptions, MutationId, Near, PotId, PreparedMutation, Reader, StoreError,
+    LocalStoreOptions, MutationId, Near, PotId, PreparedMutation, Reader, ResourceStore, Revision,
+    StoreError,
 };
-use potpie_store_lmdb::LmdbStore;
+use potpie_store_lmdb::{LmdbStore, SqliteResourceStore};
 use potpie_store_memory::{HashEmbedder, MemoryGraphStore};
 use serde_json::json;
 
@@ -198,4 +200,56 @@ fn a_killed_process_leaves_a_whole_pot() {
     }
     assert!(beside.wait().unwrap().success());
     assert!(check(home.path()) >= 60);
+}
+
+/// Two stores on one home. Each has its own connection to the documents of a
+/// pot, as each process has.
+fn two_document_stores(home: &Path) -> [SqliteResourceStore; 2] {
+    [(); 2].map(|()| SqliteResourceStore::open(home, LocalStoreOptions::default()).unwrap())
+}
+
+fn document(text: &str) -> Source {
+    let section = json!({ "slug": "body", "title": "Body", "summary": "s",
+        "chunks": [{ "seq": 0, "label": "all" }] });
+    let meta = json!({ "source_ref": "docs/a.md", "sections": [section] });
+    let files = [
+        ("meta.json".to_owned(), meta.to_string()),
+        ("body/0000.txt".to_owned(), text.to_owned()),
+    ];
+    Source::read(&files.into(), false).unwrap()
+}
+
+#[test]
+fn two_processes_can_import_documents_at_the_same_time() {
+    let home = tempfile::tempdir().unwrap();
+    let stores = two_document_stores(home.path());
+    // Both have the pot open before the race, so only the imports compete.
+    for store in &stores {
+        store.documents(&pot()).unwrap();
+    }
+    std::thread::scope(|threads| {
+        for (name, store) in ["a", "b"].into_iter().zip(&stores) {
+            threads.spawn(move || {
+                for round in 0..200 {
+                    let source = document(&format!("{name} text {round}"));
+                    let imported = store.import(&pot(), name, source, Revision(1));
+                    let (imported, _) = imported.unwrap();
+                    assert_eq!(imported.revision.manifest.revision, round + 1);
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn two_processes_can_open_a_pot_at_the_same_time() {
+    for _ in 0..50 {
+        let home = tempfile::tempdir().unwrap();
+        let stores = two_document_stores(home.path());
+        std::thread::scope(|threads| {
+            for store in &stores {
+                threads.spawn(|| store.documents(&pot()).unwrap());
+            }
+        });
+    }
 }

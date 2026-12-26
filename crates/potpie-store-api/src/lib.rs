@@ -306,10 +306,24 @@ pub struct ClaimQueryFilter {
     pub subject_keys: Vec<String>,
     pub object_keys: Vec<String>,
     pub environment: Option<String>,
+    /// Only claims that hold at this moment. Without it, every claim that
+    /// nothing retracted or superseded, whenever it holds (`CLM-9`).
     pub active_at: Option<UtcMicros>,
+    /// Also claims that `active_at` or its absence would leave out.
     pub include_invalidated: bool,
     pub include_retired: bool,
     pub limit: Option<usize>,
+}
+
+impl ClaimQueryFilter {
+    /// Whether a claim with these times passes (`CLM-9`).
+    pub fn allows(&self, interval: ClaimInterval) -> bool {
+        self.include_invalidated
+            || match self.active_at {
+                Some(at) => interval.is_active_at(at),
+                None => interval.invalid_at.is_none(),
+            }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -435,6 +449,8 @@ pub enum PlanStatus {
     Committed,
     Conflict,
     Expired,
+    /// It was committed, and a reset or a restore took the commit back.
+    Undone,
 }
 
 impl PlanStatus {
@@ -446,13 +462,19 @@ impl PlanStatus {
             Self::Committed => "committed",
             Self::Conflict => "conflict",
             Self::Expired => "expired",
+            Self::Undone => "undone",
         }
     }
 
-    /// Whether the plan ended without a write. Its idempotency key is then free
-    /// for a new plan (`IdempotencyKeyV2.tla`).
+    /// Whether the plan ended and the pot has nothing of it. Its idempotency
+    /// key is then free for a new plan (`IdempotencyKeyV2.tla`).
     pub const fn has_failed(self) -> bool {
-        matches!(self, Self::Conflict | Self::Expired)
+        matches!(self, Self::Conflict | Self::Expired | Self::Undone)
+    }
+
+    /// Whether the plan was written, also if that was undone since.
+    pub const fn has_landed(self) -> bool {
+        matches!(self, Self::Committed | Self::Undone)
     }
 }
 

@@ -498,11 +498,7 @@ fn matches_filter(claim: &ClaimRow, filter: &ClaimQueryFilter) -> bool {
     if !filter.include_retired && claim.retired {
         return false;
     }
-    if let Some(at) = filter.active_at {
-        if !filter.include_invalidated && !claim.interval.is_active_at(at) {
-            return false;
-        }
-    } else if !filter.include_invalidated && claim.interval.end().is_some() {
+    if !filter.allows(claim.interval) {
         return false;
     }
     if let Some(sub) = &filter.subgraph {

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use potpie_core::checks::{check_operation, parse_operations, Issue};
 use potpie_core::claims::{ClaimInterval as Interval, UtcMicros};
+use potpie_core::journal::CommitHeader;
 use potpie_core::mutations::{
     batch_fingerprint, lower_semantic_request, request_fingerprint, validate_contract_version,
     MutationBatch, MutationRisk, SemanticMutation, SemanticMutationRequest,
@@ -21,6 +22,7 @@ use potpie_protocol::results::{
 };
 use potpie_protocol::{BoundaryError, ErrorCategory, JsonMap, RetryPosture, Timestamp};
 use potpie_store_api::delta::{settle_batch, StoredClaims};
+use potpie_store_api::restore::{commit_sequence, still_holds, CommitFilter};
 use potpie_store_api::{
     EntityKey, Fingerprint, GraphStore, MutationExecutionLookup, MutationId, PlanApproval, PlanId,
     PlanRecord, PlanStatus, PlanStore, PotId, PreparedMutation, ProvenanceContext, Reader,
@@ -37,6 +39,8 @@ const PLAN_LIFE: i64 = 3_600;
 const LONGEST_PLAN_LIFE: i64 = 365 * 86_400;
 /// How often a write in one call plans again after another write came first.
 const ATTEMPTS: usize = 3;
+/// How many commits one read of the journal takes.
+const COMMITS_READ: usize = 1_000;
 
 /// A write that someone asks for.
 pub(crate) struct Ask<'a> {
@@ -226,7 +230,11 @@ impl Plans<'_> {
                     return Ok(Err(key_reused(key)));
                 }
                 Some(owner) if !owner.status.has_failed() => {
-                    return self.known(owner, issues);
+                    let change = self.change(&owner)?;
+                    let owner = self.unless_undone(owner, &change)?;
+                    if !owner.status.has_failed() {
+                        return self.known(owner, issues);
+                    }
                 }
                 _ => {}
             }
@@ -471,6 +479,80 @@ impl Plans<'_> {
         Ok((stored.map_err(store_to_proto)?.unwrap_or(plan), false))
     }
 
+    /// The plan, marked as undone if the pot no longer has what it wrote.
+    fn unless_undone(
+        &self,
+        plan: PlanRecord,
+        change: &MutationBatch,
+    ) -> Result<PlanRecord, BoundaryError> {
+        let Some(undone) = self.undone(&plan, change).map_err(store_to_proto)? else {
+            return Ok(plan);
+        };
+        Ok(self.swap(plan, undone)?.0)
+    }
+
+    /// The plan as undone, if it landed and a reset or a restore took that back
+    /// (`PLN-6`).
+    fn undone(
+        &self,
+        plan: &PlanRecord,
+        change: &MutationBatch,
+    ) -> Result<Option<PlanRecord>, StoreError> {
+        if !matches!(plan.status, PlanStatus::Committing | PlanStatus::Committed) {
+            return Ok(None);
+        }
+        let fingerprint = &plan.batch_fingerprint;
+        let found = self
+            .graph
+            .lookup_execution(self.pot_id, &plan.mutation_id, fingerprint)?;
+        let receipt = match found {
+            MutationExecutionLookup::Found(receipt) => Some(receipt),
+            _ if plan.status == PlanStatus::Committing => return Ok(None),
+            _ => None,
+        };
+        let mut made = change.claim_resolutions.iter().filter(|one| !one.existing);
+        let holds = if let Some(made) = made.next() {
+            // A later write can end a claim, but only an undo removes it.
+            let ids = [made.record_id.clone()];
+            let whole = Reader::whole(self.pot_id);
+            !self.graph.claims_by_id(&whole, &ids)?.is_empty()
+        } else {
+            // The records were there before, so only the journal can tell. An
+            // upgraded plan is older than the journal.
+            let commit_id = receipt
+                .as_ref()
+                .and_then(|one| one.result.commit_id.as_ref());
+            let sequence = commit_id.and_then(|id| commit_sequence(id)).unwrap_or(0);
+            still_holds(sequence, &self.commits_after(sequence)?)
+        };
+        Ok((!holds).then(|| PlanRecord {
+            status: PlanStatus::Undone,
+            committed_revision: receipt.map(|one| one.revision).or(plan.committed_revision),
+            ..plan.clone()
+        }))
+    }
+
+    /// The commits after `sequence`, oldest first.
+    fn commits_after(&self, sequence: u64) -> Result<Vec<CommitHeader>, StoreError> {
+        let mut commits = Vec::new();
+        let mut before = None;
+        loop {
+            let filter = CommitFilter {
+                before,
+                limit: COMMITS_READ,
+                ..CommitFilter::default()
+            };
+            let page = self.graph.list_commits(self.pot_id, &filter)?;
+            let later = page.commits.into_iter();
+            commits.extend(later.take_while(|one| one.sequence > sequence));
+            before = page.next_before.filter(|&next| next > sequence + 1);
+            if before.is_none() {
+                commits.reverse();
+                return Ok(commits);
+            }
+        }
+    }
+
     /// Writes a plan (`PLN-2` to `PLN-6`).
     ///
     /// Without `take_over`, it leaves a plan alone that another caller started.
@@ -481,6 +563,7 @@ impl Plans<'_> {
         take_over: bool,
     ) -> Result<Commit, BoundaryError> {
         let change = self.change(&plan)?;
+        let plan = self.unless_undone(plan, &change)?;
         self.commit_change(plan, change, approved_by, take_over)
     }
 
@@ -519,6 +602,10 @@ impl Plans<'_> {
                 PlanStatus::Expired => {
                     let detail = "the plan expired before its commit".to_owned();
                     return refuse(plan, change, detail, REPLAN.to_owned());
+                }
+                PlanStatus::Undone => {
+                    let detail = "a reset or a restore took back what the plan wrote".to_owned();
+                    return refuse(plan, change, detail, REPLAN_UNDONE.to_owned());
                 }
                 PlanStatus::Committing if !take_over => {
                     let detail = "another caller has started this plan".to_owned();
@@ -610,6 +697,17 @@ impl Plans<'_> {
                         .detail("plan_id", plan.plan_id.as_str())
                         .next_action(next));
                 }
+                // The store looked for the receipt first, so nothing landed, and
+                // this change never will (`PLN-11`).
+                Err(error @ (StoreError::Validation(_) | StoreError::Lifecycle(_))) => {
+                    next.status = PlanStatus::Conflict;
+                    next.updated_at = now_utc_micros();
+                    // The next commit is refused too, so a lost change is harmless.
+                    let _ = self.plans.compare_and_set(&plan, &next);
+                    return Err(store_to_proto(error)
+                        .detail("plan_id", plan.plan_id.as_str())
+                        .next_action(REPLAN));
+                }
                 Err(error) => return Err(store_to_proto(error)),
             }
         }
@@ -663,13 +761,16 @@ impl Plans<'_> {
                 plan.committed_revision = Some(receipt.revision);
             }
         }
+        let undone = self.undone(&plan, &change).map_err(store_to_proto)?;
+        let plan = undone.unwrap_or(plan);
         let end = match plan.status {
             PlanStatus::Committed => End::Landed { before: true },
             status => End::Refused {
                 detail: format!("plan is {}", status.as_str()),
-                next_action: match status.has_failed() {
-                    true => REPLAN.to_owned(),
-                    false => commit_command(&plan),
+                next_action: match status {
+                    PlanStatus::Undone => REPLAN_UNDONE.to_owned(),
+                    _ if status.has_failed() => REPLAN.to_owned(),
+                    _ => commit_command(&plan),
                 },
             },
         };
@@ -931,12 +1032,14 @@ pub(crate) fn unknown_plan(pot_id: &PotId, plan_id: String) -> GraphMutationComm
 
 const REPLAN: &str = "Run `potpie graph propose` again, then commit the new plan_id; nothing from \
                       this plan was applied.";
+const REPLAN_UNDONE: &str = "To write the change again, run `potpie graph propose` again, then \
+                             commit the new plan_id.";
 
 fn moved(expected: u64, current: u64) -> String {
     if expected == current {
-        // Only an upgrade leaves such a plan (`UPG-7`).
-        return "an older release proposed this plan, and its change cannot be checked any more; \
-                nothing from it was applied."
+        // An upgrade (`UPG-7`) or a refusal of the store (`PLN-11`) leaves such a plan.
+        return "the change of this plan cannot be written any more, such as one that an older \
+                release proposed; nothing from it was applied."
             .to_owned();
     }
     format!(

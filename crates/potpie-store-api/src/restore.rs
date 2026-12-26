@@ -209,6 +209,32 @@ fn plan<V: JournalView>(
     Ok((plan.map_err(StoreError::Journal)?, delta))
 }
 
+/// Whether the pot still has what the commit at `sequence` wrote, after the
+/// commits that follow it, oldest first. Sequence 0 is the pot before its first
+/// commit.
+pub fn still_holds(sequence: u64, later: &[CommitHeader]) -> bool {
+    // Whether it holds after each commit, from its own on.
+    let mut holds = vec![true];
+    for commit in later {
+        let after = |other: u64| {
+            let place = other.checked_sub(sequence).map(|place| place as usize);
+            place.is_some_and(|place| holds.get(place) == Some(&true))
+        };
+        let now = after(commit.sequence - 1);
+        // `apply_preview` names the target last.
+        let target = commit_sequence(&commit.message);
+        let next = match (commit.origin.as_str(), target) {
+            ("reset", _) => false,
+            ("rollback", Some(target)) => after(target),
+            // Only a revert of a commit that decided it changes it.
+            ("revert", Some(target)) if after(target) != after(target - 1) => after(target - 1),
+            _ => now,
+        };
+        holds.push(next);
+    }
+    holds.last() == Some(&true)
+}
+
 /// Which commits a page lists.
 #[derive(Debug, Clone, Default)]
 pub struct CommitFilter<'a> {

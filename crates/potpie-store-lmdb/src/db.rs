@@ -9,13 +9,17 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
 use heed::byteorder::BE;
 use heed::types::{Bytes, Str, U32, U64};
-use heed::{Database, Env, EnvFlags, EnvOpenOptions, MdbError, RoTxn, RwTxn};
+use heed::{Database, Env, EnvFlags, EnvOpenOptions, MdbError, RoTxn, RwTxn, WithoutTls};
 use potpie_core::identity::pot_dir_name;
 use potpie_core::journal::{JournalLimits, JournalState};
 use potpie_store_api::{DurabilityMode, LocalStoreOptions, PotId, Revision, StoreError};
 use roaring::RoaringBitmap;
 
 pub const MAX_NAMED_DBS: u32 = 20;
+/// How many reads all processes together can have open on one pot. LMDB allows
+/// 126 by default, and the engine runs two for each core. The process that opens
+/// a pot first sets the size for all that join it.
+const MAX_READERS: u32 = 1024;
 pub const MAX_MAP_RESIZE_ATTEMPTS: usize = 8;
 const MAX_CACHED_BITMAPS_PER_BUCKET: usize = 4096;
 
@@ -76,7 +80,7 @@ impl HotBitmapCache {
 /// All named LMDB databases inside one per-pot environment.
 pub struct PotDb {
     pub pot_id: String,
-    pub env: Env,
+    pub env: Env<WithoutTls>,
     pub meta: Database<Str, Bytes>,
     pub entities: Database<Str, Bytes>,
     pub claims: Database<U32<BE>, Bytes>,
@@ -119,8 +123,11 @@ impl PotDb {
         fs::create_dir_all(dir)
             .map_err(|e| StoreError::Internal(format!("create pot dir {}: {e}", dir.display())))?;
 
-        let mut opts = EnvOpenOptions::new();
+        // Without thread-local storage, a reader slot is free again when its read
+        // ends, and not only when its thread does.
+        let mut opts = EnvOpenOptions::new().read_txn_without_tls();
         opts.max_dbs(MAX_NAMED_DBS);
+        opts.max_readers(MAX_READERS);
         opts.map_size(options.initial_map_bytes.max(1024 * 1024));
         if options.durability == DurabilityMode::Bulk {
             // SAFETY: Bulk mode explicitly trades per-txn fsync for throughput;
@@ -470,7 +477,7 @@ pub fn map_heed_err(err: heed::Error) -> StoreError {
 }
 
 /// LMDB refuses an empty key and a longer one, so none is stored.
-const MAX_KEY_BYTES: usize = 511;
+const MAX_KEY_BYTES: usize = potpie_core::identity::MAX_NAME_BYTES;
 
 pub fn is_key(key: &str) -> bool {
     !key.is_empty() && key.len() <= MAX_KEY_BYTES

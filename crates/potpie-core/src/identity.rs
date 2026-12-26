@@ -335,6 +335,9 @@ pub fn entity_key_prefix(key: &str) -> Option<&str> {
     Some(&k[..bytes.len()])
 }
 
+/// The longest name that every store can use as a key (`MUT-9`). LMDB sets it.
+pub const MAX_NAME_BYTES: usize = 511;
+
 /// ID-7: The key an entity is stored under, in lowercase and with `_` for each
 /// run of whitespace.
 pub fn canonical_entity_key(key: &str) -> String {
@@ -499,6 +502,12 @@ fn encode_hex(bytes: &[u8]) -> String {
 /// It is the version 5 UUID that Potpie 2.1.0 gives the same claim.
 pub fn claim_record_id(pot_id: &str, mutation_id: &str, index: usize) -> String {
     url_uuid(&format!("potpie:claim:{pot_id}:{mutation_id}:{index}"))
+}
+
+/// The record ID of an entity (`SNP-3`). It has the pot and the key in it, so
+/// no two entities of any pots share one.
+pub fn entity_record_id(pot_id: &str, entity_key: &str) -> String {
+    url_uuid(&format!("potpie:entity:{pot_id}:{entity_key}"))
 }
 
 /// The UUID of version 5 for `name` in the namespace of URLs.

@@ -32,7 +32,7 @@ use potpie_store_api::restore::{
     self, commit_sequence, AppliedRestore, CommitFilter, CommitPage, JournalView, RestoreRequest,
 };
 use potpie_store_api::{
-    claim_text, AppliedMutation, Candidates, ClaimIndex, ClaimIndexStatus, ClaimQuery,
+    claim_text, AppliedMutation, Candidates, ClaimFacts, ClaimIndex, ClaimIndexStatus, ClaimQuery,
     ClaimQueryFilter, ClaimSummary, Embedder, EntityKey, Fingerprint, GraphAnalytics, GraphCounts,
     GraphEntity, GraphInspection, GraphJournal, GraphMutationDoor, GraphSlice, GraphSnapshot,
     InboxChange, InboxFilter, InboxItem, InboxRefusal, InboxStore, LocalStoreOptions, Lookup,
@@ -498,6 +498,7 @@ fn keep_receipt(
     revision: Revision,
     result: &MutationResult,
 ) -> Result<(), TxnErr> {
+    check_name("a mutation ID", mutation_id.as_str())?;
     let receipt = MutationReceipt {
         pot_id: PotId(db.pot_id.clone()),
         mutation_id: mutation_id.clone(),
@@ -510,6 +511,31 @@ fn keep_receipt(
         .map_err(TxnErr::from_heed)
 }
 
+/// Refuses a name that LMDB cannot use as a key (`MUT-9`).
+fn check_name(what: &str, name: &str) -> Result<(), StoreError> {
+    if is_key(name) {
+        return Ok(());
+    }
+    let message = format!("{what} has {} bytes; it must have 1 to 511", name.len());
+    Err(StoreError::Validation(message))
+}
+
+/// The same for every name that `delta` stores.
+fn check_names(delta: &Delta) -> Result<(), StoreError> {
+    for entity in delta.entities.iter().filter_map(|one| one.after.as_ref()) {
+        check_name("an entity key", entity.key.as_str())?;
+    }
+    for claim in delta.claims.iter().filter_map(|one| one.after.as_ref()) {
+        check_name("a record ID", &claim.record_id)?;
+        for (index, key) in index_keys(claim) {
+            if let Some(key) = key {
+                check_name(&format!("a key of the index of {}", index.name()), key)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Applies `delta`, moves the revision on and adds the commit to the journal.
 /// Returns the new revision and the commit.
 fn commit(
@@ -520,6 +546,7 @@ fn commit(
     rollback_supported: bool,
     fingerprint: &str,
 ) -> Result<(Revision, CommitHeader), TxnErr> {
+    check_names(delta)?;
     for change in &delta.entities {
         match (&change.before, &change.after) {
             (_, Some(entity)) => {
@@ -716,8 +743,8 @@ impl GraphMutationDoor for LmdbStore {
 // ClaimQuery (RoaringBitmap multi-axis intersections + minority-set subtraction)
 // ---------------------------------------------------------------------------
 
-/// The claims that `filter` allows, as far as the bitmaps can tell. Only the
-/// claim itself shows whether it holds at `active_at`, and who may see it.
+/// The claims that `filter` allows, as far as the indexes can tell. Only the
+/// claim itself shows whether it has begun at `active_at`, and who may see it.
 fn allowed_claims(
     db: &PotDb,
     rtxn: &RoTxn<'_>,
@@ -739,16 +766,6 @@ fn allowed_claims(
             "_retired",
         )?;
         candidates -= &*retired;
-    }
-    if filter.active_at.is_none() && !filter.include_invalidated {
-        let invalidated = db.read_cached_bitmap(
-            rtxn,
-            rev,
-            BitmapBucket::Minority,
-            &db.idx_minority,
-            "_invalidated",
-        )?;
-        candidates -= &*invalidated;
     }
 
     if let Some(sub) = &filter.subgraph {
@@ -790,6 +807,25 @@ fn allowed_claims(
         }
         candidates &= union;
     }
+    if !filter.include_invalidated {
+        // The index holds every claim with an end, also one that is still ahead.
+        let with_end = db.read_cached_bitmap(
+            rtxn,
+            rev,
+            BitmapBucket::Minority,
+            &db.idx_minority,
+            "_invalidated",
+        )?;
+        for ordinal in &candidates & &*with_end {
+            if let Some(bytes) = db.claims.get(rtxn, &ordinal).map_err(map_heed_err)? {
+                let claim: ClaimFacts<'_> = serde_json::from_slice(bytes)
+                    .map_err(|e| StoreError::Internal(format!("corrupt claim {ordinal}: {e}")))?;
+                if !filter.allows(claim.interval) {
+                    candidates.remove(ordinal);
+                }
+            }
+        }
+    }
 
     Ok(candidates)
 }
@@ -808,12 +844,7 @@ fn read_allowed(
         if let Some(bytes) = db.claims.get(rtxn, &ord).map_err(map_heed_err)? {
             let row: ClaimRow = serde_json::from_slice(bytes)
                 .map_err(|e| StoreError::Internal(format!("corrupt claim: {e}")))?;
-            if let Some(at) = filter.active_at {
-                if !filter.include_invalidated && !row.interval.is_active_at(at) {
-                    continue;
-                }
-            }
-            if reader.sees(&row.properties) {
+            if filter.allows(row.interval) && reader.sees(&row.properties) {
                 out.push((ord, row));
             }
         }
@@ -1122,9 +1153,10 @@ impl ClaimIndex for LmdbStore {
             for mark in db.claim_pending.iter(rtxn).map_err(map_heed_err)? {
                 waiting.insert(mark.map_err(map_heed_err)?.0);
             }
-            Ok(Some((picked, allowed - waiting)))
+            let measured = &allowed - waiting;
+            Ok(Some((picked, measured, allowed, db.read_revision(rtxn)?)))
         })?;
-        let Some((mut picked, measured)) = picked else {
+        let Some((mut picked, measured, allowed, revision)) = picked else {
             let claims = match &lookup.near {
                 Some(near) => {
                     let every = Near {
@@ -1153,7 +1185,10 @@ impl ClaimIndex for LmdbStore {
             picked.extend(similarity.keys());
         }
         db.read_txn(|rtxn| {
-            let allowed = allowed_claims(&db, rtxn, filter)?;
+            let allowed = match db.read_revision(rtxn)? == revision {
+                true => allowed,
+                false => allowed_claims(&db, rtxn, filter)?,
+            };
             picked &= &allowed;
             // A claim that changed since does not have the similarity it had.
             for ordinal in &picked {
@@ -2081,6 +2116,35 @@ reviews: vec![],
             .unwrap();
         assert_eq!(replay.disposition, WriteDisposition::Replayed);
         assert_eq!(replay.revision, Revision(1));
+    }
+
+    /// More threads than the 126 readers that LMDB allows by default.
+    #[test]
+    fn many_threads_can_read_one_pot() {
+        const THREADS: usize = 160;
+        let (_dir, store) = temp_store();
+        let db = store.pool.get_or_open(&PotId::from("pot")).unwrap();
+        // Every transaction is still open when the last one begins.
+        let all_read = std::sync::Barrier::new(THREADS);
+        let failed: Vec<_> = std::thread::scope(|threads| {
+            let readers: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    threads.spawn(|| {
+                        let read = db.read_txn(|_| {
+                            all_read.wait();
+                            Ok(())
+                        });
+                        if read.is_err() {
+                            all_read.wait();
+                        }
+                        read
+                    })
+                })
+                .collect();
+            let read = readers.into_iter().map(|reader| reader.join().unwrap());
+            read.filter_map(Result::err).collect()
+        });
+        assert!(failed.is_empty(), "{} failed: {}", failed.len(), failed[0]);
     }
 
     #[test]

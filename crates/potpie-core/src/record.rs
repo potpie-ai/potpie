@@ -1,6 +1,6 @@
 //! Turns a `record` request into semantic operations.
 //!
-//! Enforces `REC-1` to `REC-4` from `spec/rust-port/core-invariants.md`,
+//! Enforces `REC-1` to `REC-5` from `spec/rust-port/core-invariants.md`,
 //! matching `core/record_to_semantic.py`, `core/context_records.py` and
 //! `build_context_record_source_id`.
 
@@ -10,7 +10,7 @@ use std::fmt::Write;
 use serde_json::{json, Map, Value};
 use thiserror::Error;
 
-use crate::identity::{sha256_hex_prefix, slugify};
+use crate::identity::{sha256_hex_prefix, slugify, MAX_NAME_BYTES};
 use crate::ontology::{EntityLabel, RecordType};
 use crate::repository::RepositoryIdentity;
 
@@ -130,7 +130,7 @@ impl Record<'_> {
             }
         }
         let subject = json!({
-            "key": format!("{}:{}", spec.name, slug(&prescription)),
+            "key": key_of(spec.name, &prescription),
             "type": spec.anchor_label.spec().name,
             "description": self.summary,
             "properties": properties,
@@ -158,7 +158,7 @@ impl Record<'_> {
         properties.insert("kind".into(), json!(self.text("kind")?));
         let subject = json!({
             "key": key.map_or_else(
-                || format!("bug_pattern:{}", slug(&self.occurrence())),
+                || key_of("bug_pattern", &self.occurrence()),
                 |key| with_prefix(&key, "bug_pattern"),
             ),
             "type": "BugPattern",
@@ -199,7 +199,7 @@ impl Record<'_> {
         let occurrence = incident.clone().unwrap_or_else(|| self.occurrence());
         let bug = json!({
             "key": bug_pattern.map_or_else(
-                || format!("bug_pattern:{}", slug(&occurrence)),
+                || key_of("bug_pattern", &occurrence),
                 |key| with_prefix(&key, "bug_pattern"),
             ),
             "type": "BugPattern",
@@ -222,7 +222,7 @@ impl Record<'_> {
         }
         let subject = json!({
             "key": fix.or(incident).map_or_else(
-                || format!("fix:{}", slug(&occurrence)),
+                || key_of("fix", &occurrence),
                 |key| with_prefix(&key, "fix"),
             ),
             "type": "Fix",
@@ -250,7 +250,7 @@ impl Record<'_> {
             properties.insert("verification_status".into(), json!("failed"));
             properties.insert("resolution_status".into(), json!("failed"));
             let subject = json!({
-                "key": format!("fix:{}", slug(&format!("{occurrence}:{attempt}"))),
+                "key": key_of("fix", &format!("{occurrence}:{attempt}")),
                 "type": "Fix",
                 "description": attempt,
                 "properties": properties,
@@ -281,7 +281,7 @@ impl Record<'_> {
         };
         let subject = json!({
             "key": key.map_or_else(
-                || format!("activity:verification:{}", slug(&self.id())),
+                || key_of("activity:verification", &self.id()),
                 |key| with_prefix(&key, "activity"),
             ),
             "type": "Activity",
@@ -291,7 +291,7 @@ impl Record<'_> {
         let fix = if target.starts_with("fix:") {
             target
         } else {
-            format!("fix:{}", slug(&target))
+            key_of("fix", &target)
         };
         let mut operation = self.claim(
             "VERIFIED",
@@ -320,7 +320,7 @@ impl Record<'_> {
             properties.insert("alternatives_rejected".into(), json!(rejected));
         }
         let decision = json!({
-            "key": format!("decision:{}", slug(&title)),
+            "key": key_of("decision", &title),
             "type": "Decision",
             "description": self.summary,
             "properties": properties,
@@ -358,7 +358,7 @@ impl Record<'_> {
             .emits_predicate
             .map_or("RELATED_TO", |one| one.spec().name);
         let subject = json!({
-            "key": format!("{}:{}", anchor.key_prefix, slug(self.summary)),
+            "key": key_of(anchor.key_prefix, self.summary),
             "type": anchor.name,
             "description": self.summary,
             "properties": { "record_type": spec.name },
@@ -486,7 +486,7 @@ impl Record<'_> {
         let digest = sha256_hex_prefix(reference_json(&content).as_bytes(), 16);
         let name = target.split_once(':').map_or("", |(_, name)| name);
         let readable = slug(if name.is_empty() { target } else { name });
-        format!("{}-{digest}", &readable[..readable.len().min(48)])
+        shortened(&readable, &digest)
     }
 
     fn invalid(&self, message: impl Into<String>) -> RecordError {
@@ -636,6 +636,23 @@ fn slug(text: &str) -> String {
     slugify(&text.to_lowercase()).unwrap_or_else(|_| "untitled".to_owned())
 }
 
+/// The start of a slug, and the digest that tells it from others (REC-4, REC-5).
+fn shortened(slug: &str, digest: &str) -> String {
+    format!("{}-{digest}", &slug[..slug.len().min(48)])
+}
+
+/// The key of an entity that a text names. A slug that is too long for a key
+/// is cut (REC-5).
+fn key_of(prefix: &str, text: &str) -> String {
+    let slug = slug(text);
+    let key = format!("{prefix}:{slug}");
+    if key.len() <= MAX_NAME_BYTES {
+        return key;
+    }
+    let digest = sha256_hex_prefix(slug.as_bytes(), 16);
+    format!("{prefix}:{}", shortened(&slug, &digest))
+}
+
 fn joined(first: &str, second: &str) -> String {
     format!("{first} • {second}")
 }
@@ -663,7 +680,7 @@ fn named_entity(reference: &str) -> Value {
     match label {
         Some(label) => json!({ "key": reference, "type": label.spec().name }),
         None => json!({
-            "key": format!("observation:{}", slug(reference)),
+            "key": key_of("observation", reference),
             "type": "Observation",
         }),
     }

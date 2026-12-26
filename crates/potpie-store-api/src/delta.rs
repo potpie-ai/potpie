@@ -12,12 +12,16 @@ use potpie_core::claims::{
     validate_incarnation_history, ClaimInterval, ClaimLifecycleError, ClaimRow,
     ClaimWriteResolution, UtcMicros,
 };
-use potpie_core::identity::{claim_record_id, entity_key_prefix, sha256_hex};
+use potpie_core::identity::{
+    claim_record_id, entity_key_prefix, entity_record_id, sha256_hex, url_uuid,
+};
 use potpie_core::journal::{
     changed_fields, AccessLevel, CommitHeader, JournalError, JournalRecord, JournalRecordKind,
     JournalState, RecordChange, RestoreRecord, INVALID_JOURNAL,
 };
-use potpie_core::mutations::{ClosedClaim, EdgeUpsert, InvalidationOp, MutationBatch, ReviewMark};
+use potpie_core::mutations::{
+    canonical_json_bytes, ClosedClaim, EdgeUpsert, InvalidationOp, MutationBatch, ReviewMark,
+};
 use potpie_core::ontology::{EntityLabel, EvidenceStrength, TruthClass};
 use potpie_core::settle::{settle, settled_row};
 use potpie_core::snapshot::SnapshotV2;
@@ -105,7 +109,7 @@ pub fn settle_batch<V: ClaimView>(
     let singletons = default_singleton_predicates();
     let mut write = Write::new(view);
     for invalidation in &mut batch.invalidations {
-        invalidation.closed = write.invalidate(invalidation)?;
+        invalidation.closed = write.invalidate(invalidation, Some(now))?;
         let closed = invalidation.closed.iter();
         invalidation.target_claim_record_ids = closed.map(|one| one.record_id.clone()).collect();
     }
@@ -180,11 +184,11 @@ impl Delta {
     ) -> Result<(Self, MutationResult), V::Error> {
         let mut write = Write::new(view);
         for upsert in &batch.entity_upserts {
-            write.upsert_entity(upsert)?;
+            write.upsert_entity(pot_id, upsert)?;
         }
         let mut claims_closed = 0;
         for invalidation in &batch.invalidations {
-            claims_closed += write.invalidate(invalidation)?.len();
+            claims_closed += write.invalidate(invalidation, None)?.len();
         }
         for mark in &batch.reviews {
             write.ask_for_review(mark)?;
@@ -215,7 +219,9 @@ impl Delta {
         Ok((write.finish(), result))
     }
 
-    /// The delta that merges a checked snapshot into the pot.
+    /// The delta that merges a checked snapshot into the pot. An entity that is
+    /// already there stays as it is, and a new one gets an ID of this pot
+    /// (`SNP-3`).
     pub fn of_snapshot<V: GraphView>(
         view: &mut V,
         pot_id: &PotId,
@@ -223,22 +229,21 @@ impl Delta {
     ) -> Result<(Self, MutationResult), V::Error> {
         let mut entities = BTreeMap::new();
         for entity in &snapshot.entities {
-            let mut properties = entity.properties.clone();
-            let record_id = match properties.remove("record_id") {
-                Some(Value::String(record_id)) => record_id,
-                _ => view.new_id("ent")?,
-            };
+            if view.entity(&entity.key)?.is_some() {
+                continue;
+            }
+            let entity = entity.without_id();
             let labels = entity.labels.iter();
             let after = Some(GraphEntity {
                 key: EntityKey(entity.key.clone()),
-                record_id,
+                record_id: entity_record_id(pot_id.as_str(), &entity.key),
                 labels: labels
                     .filter_map(|name| EntityLabel::from_name(name))
                     .collect(),
-                properties,
+                properties: entity.properties,
             });
-            let before = view.entity(&entity.key)?;
-            entities.insert(entity.key.clone(), Change { before, after });
+            let before = None;
+            entities.insert(entity.key, Change { before, after });
         }
         let mut claims = BTreeMap::new();
         for claim in &snapshot.claims {
@@ -246,7 +251,9 @@ impl Delta {
                 .to_claim_row(pot_id.as_str())
                 .map_err(|error| StoreError::Snapshot(error.to_string()))?;
             if row.record_id.is_empty() {
-                row.record_id = view.new_id("clm")?;
+                let content = sha256_hex(&canonical_json_bytes(&json!(claim)));
+                let pot_id = pot_id.as_str();
+                row.record_id = url_uuid(&format!("potpie:import:claim:{pot_id}:{content}"));
             }
             let before = view.claim(&row.record_id)?;
             let after = Some(row.clone());
@@ -434,6 +441,7 @@ impl<V: GraphView> Write<'_, V> {
 
     fn upsert_entity(
         &mut self,
+        pot_id: &PotId,
         upsert: &potpie_core::mutations::EntityUpsert,
     ) -> Result<(), V::Error> {
         let key = &upsert.entity_key;
@@ -451,7 +459,7 @@ impl<V: GraphView> Write<'_, V> {
             Some(entity) => entity,
             None => GraphEntity {
                 key: EntityKey(key.clone()),
-                record_id: self.view.new_id("ent")?,
+                record_id: entity_record_id(pot_id.as_str(), key),
                 labels: Vec::new(),
                 properties: BTreeMap::new(),
             },
@@ -482,8 +490,16 @@ impl<'a, V: ClaimView> Write<'a, V> {
         }
     }
 
-    /// Closes the open claims that `target` names.
-    fn invalidate(&mut self, target: &InvalidationOp) -> Result<Vec<ClosedClaim>, V::Error> {
+    /// Closes the open claims that `target` names. An end that is still ahead
+    /// moves forward, and one that has come stays (`CLM-9`).
+    ///
+    /// `now` is the time of a write that is being settled. A write that is
+    /// applied has none, and trusts `target.closed` instead.
+    fn invalidate(
+        &mut self,
+        target: &InvalidationOp,
+        now: Option<UtcMicros>,
+    ) -> Result<Vec<ClosedClaim>, V::Error> {
         let named = if !target.target_claim_record_ids.is_empty() {
             let mut named = Vec::new();
             for record_id in &target.target_claim_record_ids {
@@ -507,9 +523,17 @@ impl<'a, V: ClaimView> Write<'a, V> {
                 Some(change) => change.after.clone().unwrap_or(stored),
                 None => stored,
             };
-            if claim.interval.end().is_some() {
+            let is_over = claim.interval.invalid_at.is_some_and(|end| match now {
+                Some(now) => end <= now,
+                None => !target
+                    .closed
+                    .iter()
+                    .any(|one| one.record_id == claim.record_id),
+            });
+            if is_over {
                 continue;
             }
+            // This leaves a claim alone that ends at or before `valid_to`.
             let ended =
                 close_claim_at(&claim, target.valid_to, target.valid_to).map_err(lifecycle)?;
             if ended.interval != claim.interval {
@@ -525,14 +549,12 @@ impl<'a, V: ClaimView> Write<'a, V> {
         Ok(closed)
     }
 
-    /// Marks a claim that is still open (`DOC-5`).
+    /// Marks a claim (`DOC-5`). The caller chose it among those that are open at
+    /// this revision.
     fn ask_for_review(&mut self, mark: &ReviewMark) -> Result<(), V::Error> {
         let Some(mut claim) = self.claim(&mark.record_id)? else {
             return Ok(());
         };
-        if claim.interval.end().is_some() {
-            return Ok(());
-        }
         claim.properties.extend([
             ("evidence_review_required".to_owned(), json!(true)),
             ("evidence_review_reason".to_owned(), json!(mark.reason)),

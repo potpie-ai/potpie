@@ -18,6 +18,7 @@ use potpie_core::mutations::{
 };
 use potpie_core::ontology::EntityLabel;
 use potpie_core::search::QueryWords;
+use potpie_core::snapshot::SnapshotV2;
 
 use potpie_core::visibility::{Allowed, Origin};
 
@@ -294,6 +295,48 @@ pub fn verify_settled_write_contract<S: GraphMutationDoor + ClaimQuery>(store: &
         store.compare_and_apply(&pot, revision, &prepared, None),
         Err(StoreError::VersionConflict { .. })
     ));
+
+    // CLM-9: an end counts once it has come.
+    let mut lasting = sample_batch("lease", "core", at(100));
+    let properties = &mut lasting.edge_upserts[0].properties;
+    properties.insert(
+        "valid_until".into(),
+        serde_json::json!(at(200).to_iso8601()),
+    );
+    write("s-7", lasting, 100).unwrap();
+    let held = |active_at: Option<i64>| {
+        let filter = ClaimQueryFilter {
+            subject_keys: vec!["service:lease".into()],
+            active_at: active_at.map(at),
+            ..Default::default()
+        };
+        let claims = store.find_claims(&Reader::whole(&pot), &filter).unwrap();
+        claims.len()
+    };
+    assert_eq!([99, 100, 199, 200].map(|now| held(Some(now))), [0, 1, 1, 0]);
+    assert_eq!(held(None), 1);
+
+    let retract = |id: &str, end: i64, now: i64| {
+        let batch = MutationBatch {
+            invalidations: vec![InvalidationOp {
+                target_entity_key: Some("service:lease".into()),
+                valid_to: at(end),
+                ..Default::default()
+            }],
+            ..MutationBatch::default()
+        };
+        write(id, batch, now).unwrap().result.claims_closed
+    };
+    // A retraction moves an end that is still ahead forward, and only forward.
+    assert_eq!(retract("s-8", 250, 110), 0);
+    assert_eq!(retract("s-9", 180, 110), 1);
+    assert_eq!([179, 180].map(|now| held(Some(now))), [1, 0]);
+    assert_eq!(held(None), 0);
+    assert_eq!(retract("s-10", 150, 120), 1);
+    assert_eq!([149, 150].map(|now| held(Some(now))), [1, 0]);
+    // An end that has come stays where it is.
+    assert_eq!(retract("s-11", 130, 160), 0);
+    assert_eq!(held(Some(149)), 1);
 }
 
 /// Verify that a stored plan keeps its change, and `IdempotencyKeyV2.tla` for
@@ -362,12 +405,13 @@ pub fn verify_plan_store_contract<P: PlanStore>(store: &P) {
     assert_eq!(owner.as_ref(), Some(&second));
     assert_eq!(store.owner_of(&pot, "k2").unwrap(), None);
 
-    // A plan that landed keeps its key for good.
+    // A plan that landed keeps its key until its commit is undone.
     let landed = moved(&second, PlanStatus::Committed);
-    assert_eq!(
-        store.add(&plan("plan-3", "a"), &other).unwrap(),
-        Some(landed)
-    );
+    let third = plan("plan-3", "a");
+    assert_eq!(store.add(&third, &other).unwrap(), Some(landed.clone()));
+    moved(&landed, PlanStatus::Undone);
+    assert_eq!(store.add(&third, &other).unwrap(), None);
+    assert_eq!(store.owner_of(&pot, "k1").unwrap(), Some(third));
 
     // Without a key, nothing is shared.
     for id in ["free-1", "free-2"] {
@@ -378,7 +422,7 @@ pub fn verify_plan_store_contract<P: PlanStore>(store: &P) {
         };
         assert_eq!(store.add(&free, &other).unwrap(), None);
     }
-    assert_eq!(store.list(&pot).unwrap().len(), 4);
+    assert_eq!(store.list(&pot).unwrap().len(), 5);
 }
 
 /// Verify Snapshot v2 export/import, inspection BFS/path, and analytics.
@@ -533,6 +577,99 @@ pub fn verify_snapshot_and_query_contract<
         import("b"),
         Err(StoreError::MutationExecutionReuse { .. })
     ));
+
+    verify_snapshot_merge(store);
+}
+
+/// Verify `SNP-2` and `SNP-3`: a snapshot merges into a pot that has records.
+fn verify_snapshot_merge<S: GraphMutationDoor + ClaimQuery + GraphSnapshot>(store: &S) {
+    let t1 = UtcMicros::from_secs(1_700_000_000);
+    let write = |pot: &PotId, mutation: &str, batch: MutationBatch| {
+        let prepared = PreparedMutation::from_batch(Some(MutationId::from(mutation)), batch);
+        let revision = store.current_version(pot).unwrap();
+        store
+            .compare_and_apply(pot, revision, &prepared, None)
+            .unwrap();
+    };
+    let settled = |pot: &PotId, mutation: &str, mut batch: MutationBatch| {
+        let mut view = StoredClaims {
+            graph: store,
+            reader: Reader::whole(pot),
+        };
+        settle_batch(&mut view, pot, &MutationId::from(mutation), &mut batch, t1).unwrap();
+        write(pot, mutation, batch);
+    };
+    let import = |pot: &PotId, snapshot: &SnapshotV2| {
+        let revision = store.current_version(pot).unwrap();
+        store.import_snapshot(pot, snapshot, revision, None, None)
+    };
+    let id_of = |snapshot: &SnapshotV2, key: &str| {
+        let mut entities = snapshot.entities.iter();
+        let entity = entities.find(|one| one.key == key).unwrap();
+        entity.properties["record_id"].clone()
+    };
+    let (mine, theirs) = (PotId::from("pot-merge-a"), PotId::from("pot-merge-b"));
+    settled(&mine, "m-a", sample_batch("api", "core", t1));
+    settled(&theirs, "m-b", sample_batch("search", "core", t1));
+
+    // `team:core` is in both. It is one entity, and it keeps its ID.
+    let mut snapshot = store.export_snapshot(&mine).unwrap();
+    let before = store.export_snapshot(&theirs).unwrap();
+    // Pots and snapshots of earlier versions number their entities from 1.
+    for (entity, other) in snapshot
+        .entities
+        .iter_mut()
+        .zip(before.entities.iter().rev())
+    {
+        let id = other.properties["record_id"].clone();
+        entity.properties.insert("record_id".into(), id);
+    }
+    import(&theirs, &snapshot).unwrap();
+    let merged = store.export_snapshot(&theirs).unwrap();
+    assert_eq!((merged.entities.len(), merged.claims.len()), (3, 2));
+    for key in ["service:search", "team:core"] {
+        assert_eq!(id_of(&merged, key), id_of(&before, key), "{key}");
+    }
+
+    // The merged pot writes on, and its snapshot has each ID once.
+    settled(&theirs, "m-c", sample_batch("web", "infra", t1));
+    let merged = store.export_snapshot(&theirs).unwrap();
+    let ids = merged.entities.iter();
+    let ids: BTreeSet<_> = ids
+        .map(|one| one.properties["record_id"].to_string())
+        .collect();
+    assert_eq!(ids.len(), 5, "{ids:?}");
+    let fresh = PotId::from("pot-merge-c");
+    import(&fresh, &merged).unwrap();
+    import(&fresh, &merged).unwrap();
+
+    // An entity that says something else in the target is still a conflict.
+    snapshot.entities[0]
+        .properties
+        .insert("name".into(), serde_json::json!("other"));
+    assert!(matches!(
+        import(&theirs, &snapshot),
+        Err(StoreError::Snapshot(_))
+    ));
+
+    // Claims of a legacy snapshot without IDs never replace a claim of the pot.
+    let legacy = |service: &str| {
+        let source = PotId::from(format!("pot-legacy-{service}").as_str());
+        write(&source, "m", sample_batch(service, "core", t1));
+        let mut snapshot = store.export_snapshot(&source).unwrap();
+        for claim in &mut snapshot.claims {
+            claim.record_id = None;
+        }
+        snapshot
+    };
+    let (source, target) = (PotId::from("pot-legacy-a"), PotId::from("pot-legacy-b"));
+    import(&source, &legacy("api")).unwrap();
+    import(&target, &store.export_snapshot(&source).unwrap()).unwrap();
+    import(&target, &legacy("search")).unwrap();
+    let all = store
+        .find_claims(&Reader::whole(&target), &ClaimQueryFilter::default())
+        .unwrap();
+    assert_eq!(all.len(), 2);
 }
 
 /// Verify `INS-1`, `INS-3`, `INS-4` and `INS-5`: what a drawing of the graph
@@ -1145,7 +1282,10 @@ where
     write("many", many);
     write("last", say("last", "a plain door"));
 
-    let filter = ClaimQueryFilter::default();
+    let filter = ClaimQueryFilter {
+        active_at: Some(UtcMicros(at.0 + 1)),
+        ..Default::default()
+    };
     let ask = |reader: &Reader, words: &str, near: &str| {
         let words = QueryWords::new(words);
         let vector = embedder.embed(near).unwrap();

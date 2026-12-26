@@ -58,6 +58,14 @@ echo "== Rust-port IdempotencyKeyV2 contract (resolves both open findings) =="
 run_tlc IdempotencyKeyV2 IdempotencyKeyV2.cfg
 
 echo
+echo "== Rust-port IdempotencyKeyV2 with resets and restores =="
+run_tlc IdempotencyKeyV2 IdempotencyKeyV2Undo.cfg
+
+echo
+echo "== Rust-port IdempotencyKeyV2 that keeps the key of an undone write (must fail) =="
+expect_violation IdempotencyKeyV2 IdempotencyKeyV2UndoKept.cfg DuplicateMeansPresent
+
+echo
 echo "== Rust-port OperationCoordinator contract (safety + deadlock/drain liveness) =="
 run_tlc OperationCoordinator OperationCoordinator.cfg
 
