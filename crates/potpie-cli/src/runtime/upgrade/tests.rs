@@ -237,6 +237,57 @@ fn an_upgrade_shortens_names_that_the_stores_cannot_hold() {
     });
     let found = ask(dir.path(), pot, "read", request);
     assert!(!found["items"].as_array().unwrap().is_empty(), "{found}");
+
+    let search = |env: &str, key: &str| {
+        let request = serde_json::json!({"environment": env, "scope": {"service": key}});
+        ask(dir.path(), pot, "search_entities", request)["entities"].clone()
+    };
+    let expected = search(link.environment.as_deref().unwrap(), &link.object_key);
+    assert_eq!(expected.as_array().unwrap().len(), 2);
+    assert_eq!(search(&environment.to_uppercase(), &service), expected);
+    let request = serde_json::json!({"scope": {"anchor_entity_key": decision}, "include": ["decisions"], "query": "LMDB"});
+    let found = ask(dir.path(), pot, "search", request);
+    assert!(!found["items"].as_array().unwrap().is_empty(), "{found}");
+}
+
+#[test]
+fn reads_find_upgraded_names_on_both_sides_of_the_byte_limit() {
+    let pot = "pot_24bd693b3b02";
+    for suffix in ["a", "é"] {
+        let dir = home("2.1.0-long");
+        let path = dir.path().join("graph.json");
+        let old = old_rows(dir.path());
+        let key = format!("service:{}{suffix}", "b".repeat(502));
+        let subgraph = format!("{}{suffix}", "s".repeat(510));
+        let graph = fs::read_to_string(&path)
+            .unwrap()
+            .replace(old[1]["object_key"].as_str().unwrap(), &key)
+            .replace("infra_topology", &subgraph);
+        fs::write(path, graph).unwrap();
+        upgrade(dir.path(), None, &no_env).unwrap().unwrap();
+
+        let run = |op: &str, data| ask(dir.path(), pot, op, data);
+        let read = |name: &str| run("inspect", serde_json::json!({"entity_key": name}));
+        let slice = read(&key);
+        assert_eq!(slice["edges"].as_array().unwrap().len(), 1, "{key}");
+        let stored = slice["edges"][0]["to_key"].as_str().unwrap();
+        assert_eq!(stored == key, key.len() == 511);
+        assert_eq!(read(stored), slice);
+        let found = run(
+            "search_entities",
+            serde_json::json!({"query": key, "subgraph": subgraph}),
+        );
+        assert_eq!(found["match_status"], "exact_match");
+        assert_eq!(found["entities"][0]["key"], stored);
+        assert_eq!(found["entities"].as_array().unwrap().len(), 2);
+        let history = run(
+            "history",
+            serde_json::json!({"entity_key": key, "subgraph": subgraph}),
+        );
+        assert_eq!(history["filters"]["entity"], key);
+        assert_eq!(history["filters"]["subgraph"], subgraph);
+        assert!(!history["entries"].as_array().unwrap().is_empty());
+    }
 }
 
 /// UPG-4 and UPG-5: an upgrade that stops anywhere after its switch goes on

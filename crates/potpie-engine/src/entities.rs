@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use indexmap::{IndexMap, IndexSet};
 use potpie_core::claims::{newest_first, tie_order, ClaimRow, UtcMicros};
-use potpie_core::identity::entity_key_prefix;
+use potpie_core::identity::{entity_key_prefix, short_entity_key, short_name};
 use potpie_core::mutations::display_properties;
 use potpie_core::ontology::{EdgeType, EntityLabel};
 use potpie_core::protocol::requests::SearchEntitiesRequest;
@@ -27,6 +27,7 @@ pub(crate) struct Search<'a> {
     identity: Option<ExactIdentity>,
     entity_type: Option<Cow<'a, str>>,
     predicate: Option<Cow<'a, str>>,
+    environment: Option<String>,
     source_refs: Vec<String>,
     /// The texts that a claim must hold to be in the scope.
     scope: Vec<String>,
@@ -62,6 +63,7 @@ impl<'a> Search<'a> {
             identity: ExactIdentity::parse(query),
             entity_type: given(&request.r#type).map(entity_type),
             predicate: given(&request.predicate).map(predicate),
+            environment: given(&request.environment).map(|name| folded(&short_name(name))),
             source_refs: request
                 .source_refs
                 .iter()
@@ -80,7 +82,7 @@ impl<'a> Search<'a> {
     /// The reads that together select every claim to look at.
     pub fn claims(&self, now: UtcMicros) -> Vec<ClaimQueryFilter> {
         let filter = ClaimQueryFilter {
-            subgraph: given(&self.request.subgraph).map(str::to_owned),
+            subgraph: given(&self.request.subgraph).map(short_name),
             predicates: self.predicate.iter().map(|name| name.to_string()).collect(),
             active_at: Some(now),
             ..Default::default()
@@ -114,9 +116,8 @@ impl<'a> Search<'a> {
         let micros = |time: potpie_core::protocol::Timestamp| UtcMicros(time.utc_micros());
         let truth = claim.truth.map_or("", |truth| truth.as_str());
         given(&request.truth).is_none_or(|wanted| folded(wanted) == truth)
-            && given(&request.environment).is_none_or(|wanted| {
-                claim.environment.as_deref().map(folded) == Some(folded(wanted))
-            })
+            && (self.environment.is_none()
+                || claim.environment.as_deref().map(folded) == self.environment)
             && given(&request.source_system)
                 .is_none_or(|wanted| claim.source_system.as_deref() == Some(wanted))
             && given(&request.source_family)
@@ -186,7 +187,10 @@ impl<'a> Search<'a> {
 
     /// The query as an entity key, as it is and in lowercase.
     fn query_keys(&self) -> [String; 2] {
-        [self.query.to_owned(), self.query.to_lowercase()]
+        [
+            short_entity_key(self.query),
+            short_entity_key(&self.query.to_lowercase()),
+        ]
     }
 
     /// The entities that the claims in `pool` name, best first.
@@ -319,6 +323,7 @@ fn repository_key(name: &str) -> Option<String> {
         _ if path.starts_with("github.com/") => Some(format!("repo:{path}")),
         _ => Some(format!("repo:github.com/{name}")),
     }
+    .map(|key| short_entity_key(&key))
 }
 
 fn scope_texts(field: &str, value: &Value) -> Vec<String> {
@@ -334,11 +339,12 @@ fn scope_texts(field: &str, value: &Value) -> Vec<String> {
             "service" | "services" => "service",
             "feature" | "features" => "feature",
             "environment" => "environment",
+            "anchor_entity_key" => return short_entity_key(&text),
             _ => return text,
         };
         match text.contains(':') {
-            true => text,
-            false => format!("{prefix}:{text}"),
+            true => short_entity_key(&text),
+            false => short_entity_key(&format!("{prefix}:{text}")),
         }
     };
     texts.map(as_key).collect()

@@ -264,7 +264,7 @@ impl Question {
         let mut anchors = anchors(&self.scope, family);
         if anchors.is_empty() && !asked.names_place() && takes_any_anchor(family) {
             let anchor = names(&self.scope, "anchor_entity_key").next();
-            anchors.extend(anchor.map(str::to_owned));
+            anchors.extend(anchor.map(short_entity_key));
         }
         if anchors.is_empty() && asked.is_empty() {
             return claims.into_iter().map(|claim| (claim, None)).collect();

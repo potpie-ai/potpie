@@ -8,6 +8,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
 
 use crate::claims::{ClaimRow, UtcMicros};
+use crate::identity::short_entity_key;
 
 pub const MAX_NODES: usize = 2000;
 pub const MAX_EDGES: usize = 4000;
@@ -85,7 +86,7 @@ impl Walk {
         now: UtcMicros,
     ) -> Self {
         Self {
-            root: root.to_owned(),
+            root: short_entity_key(root),
             outward: matches!(direction, "out" | "both"),
             inward: matches!(direction, "in" | "both"),
             predicates: predicates

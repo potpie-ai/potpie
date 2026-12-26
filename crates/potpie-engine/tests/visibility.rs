@@ -182,6 +182,10 @@ fn no_answer_tells_a_restricted_reader_about_a_hidden_source() {
 
     let status = get(&reader, "data_plane_status", json!({}));
     assert_eq!(status["counts"]["claims"], 3);
+    let by_id = json!({ "plan_id": plan, "include_claims": true });
+    assert_eq!(get(&reader, "history", by_id.clone())["entries"], json!([]));
+    let visible = get(&all, "history", by_id);
+    assert_eq!(visible["entries"].as_array().unwrap().len(), 2);
     let history = get(&reader, "history", json!({ "include_claims": true }));
     let entries = history["entries"].as_array().unwrap();
     assert!(entries.iter().all(|one| one["plan_id"] != json!(plan)));
